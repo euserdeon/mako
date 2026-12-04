@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use finder_core::{
-    DragState, DropTarget, FileEntry, FinderLocation, FinderModel, QuickLookContent,
-    QuickLookState, RenameState, TagColor, ViewMode,
+    DragState, DriveConnectionState, DropTarget, FileEntry, FinderLocation, FinderModel,
+    QuickLookContent, QuickLookState, RenameState, TagColor, ViewMode,
 };
 use shell_ui::RectF;
 
@@ -238,6 +238,8 @@ pub struct FinderController {
     pub traffic_lights_hovered: bool,
     pub cursor_shape: CursorShape,
     pub marquee_rect: Option<RectF>,
+    /// Smooth continuous animation phase (radians) for loading/connecting spinners.
+    pub spinner_phase: f32,
     resize_drag: Option<ResizeDrag>,
     marquee_drag: Option<MarqueeDrag>,
     viewport_width: f32,
@@ -259,6 +261,7 @@ impl FinderController {
             traffic_lights_hovered: false,
             cursor_shape: CursorShape::Arrow,
             marquee_rect: None,
+            spinner_phase: 0.0,
             resize_drag: None,
             marquee_drag: None,
             viewport_width: width,
@@ -282,9 +285,11 @@ impl FinderController {
         self.sidebar_scroll.is_animating()
             || self.content_scroll.is_animating()
             || self.miller_scroll_x.is_animating()
+            || self.model.active_tab().is_loading
+            || self.model.any_drive_connecting()
     }
 
-    /// Advances smooth scroll springs and scrollbar fades. Returns `true` if another tick is needed.
+    /// Advances smooth scroll springs, scrollbar fades, and connecting spinners.
     pub fn step_animations(&mut self, dt: f32) -> bool {
         let mut moving = false;
         if self.sidebar_scroll.step(dt) {
@@ -298,6 +303,18 @@ impl FinderController {
         if self.miller_scroll_x.step(dt) {
             moving = true;
             self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        }
+        let tab_loading = self.model.active_tab().is_loading;
+        let drive_connecting = self.model.any_drive_connecting();
+        if tab_loading || drive_connecting {
+            self.spinner_phase = (self.spinner_phase + dt * 5.2) % std::f32::consts::TAU;
+            moving = true;
+            if tab_loading {
+                self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+            }
+            if drive_connecting {
+                self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
+            }
         }
         if moving {
             self.recompute_layout();
@@ -810,6 +827,23 @@ impl FinderController {
                 }
                 self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
             }
+            FinderHitTarget::StatusActionButton => {
+                if self.model.active_tab().load_error.is_some() {
+                    self.reload_active_tab(effects);
+                } else if self.model.active_tab().is_loading {
+                    // Cancel active connecting view immediately without freezing anything.
+                    if self.model.active_tab().can_go_back() {
+                        self.navigate_back(effects);
+                    } else {
+                        let tab = self.model.active_tab_mut();
+                        tab.is_loading = false;
+                        tab.loading_message = None;
+                        tab.load_error = Some("Connection canceled by user.".to_string());
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                    }
+                }
+            }
             FinderHitTarget::ContentEmpty | FinderHitTarget::MillerColumnBg(_) => {
                 self.model.active_tab_mut().selection.clear();
                 if matches!(self.model.config.view_mode, ViewMode::List | ViewMode::Icons) {
@@ -964,6 +998,23 @@ impl FinderController {
                         window_x: x,
                         window_y: y,
                     });
+                }
+            }
+            FinderHitTarget::StatusActionButton => {
+                if self.model.active_tab().load_error.is_some() {
+                    self.reload_active_tab(effects);
+                } else if self.model.active_tab().is_loading {
+                    // Cancel active connecting view immediately without freezing anything.
+                    if self.model.active_tab().can_go_back() {
+                        self.navigate_back(effects);
+                    } else {
+                        let tab = self.model.active_tab_mut();
+                        tab.is_loading = false;
+                        tab.loading_message = None;
+                        tab.load_error = Some("Connection canceled by user.".to_string());
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                    }
                 }
             }
             FinderHitTarget::ContentEmpty | FinderHitTarget::MillerColumnBg(_) => {
@@ -1395,6 +1446,15 @@ impl FinderController {
     }
 
     pub fn navigate_to(&mut self, loc: FinderLocation, effects: &mut Vec<FinderEffect>) {
+        let is_network = loc
+            .as_dir_path()
+            .is_some_and(|p| self.model.is_network_path(p));
+        let net_label = loc.as_dir_path().and_then(|p| {
+            self.model
+                .drive_for_path(p)
+                .map(|d| d.display_name.clone())
+        });
+
         let tab = self.model.active_tab_mut();
         if !matches!(loc, FinderLocation::Search { .. }) {
             tab.search_query.clear();
@@ -1403,6 +1463,18 @@ impl FinderController {
         let changed = tab.navigate_to(loc.clone());
         let tab_id = tab.id;
         if changed || tab.is_loading {
+            if is_network {
+                let target_name = net_label.unwrap_or_else(|| loc.title());
+                self.model.active_tab_mut().loading_message =
+                    Some(format!("Connecting to {target_name}..."));
+                if let Some(dir) = loc.as_dir_path() {
+                    self.model
+                        .set_drive_state(dir, DriveConnectionState::Connecting);
+                }
+            } else {
+                self.model.active_tab_mut().loading_message =
+                    Some(format!("Opening {}...", loc.title()));
+            }
             self.content_scroll.jump_to(0.0);
             self.miller_scroll_x.jump_to(0.0);
             effects.push(FinderEffect::LoadLocation {
@@ -1458,12 +1530,35 @@ impl FinderController {
     }
 
     pub fn reload_active_tab(&mut self, effects: &mut Vec<FinderEffect>) {
+        let loc = self.model.active_tab().location.clone();
+        let is_network = loc
+            .as_dir_path()
+            .is_some_and(|p| self.model.is_network_path(p));
+        let net_label = loc.as_dir_path().and_then(|p| {
+            self.model
+                .drive_for_path(p)
+                .map(|d| d.display_name.clone())
+        });
         let tab = self.model.active_tab_mut();
         let tab_id = tab.id;
         let location = tab.location.clone();
         tab.is_loading = true;
+        tab.load_error = None;
+        tab.status_notice = None;
+        tab.entries.clear();
+        tab.visible_indices.clear();
+        tab.loading_message = Some(if is_network {
+            format!("Connecting to {}...", net_label.unwrap_or_else(|| loc.title()))
+        } else {
+            format!("Loading {}...", loc.title())
+        });
+        if is_network && let Some(dir) = location.as_dir_path() {
+            self.model
+                .set_drive_state(dir, DriveConnectionState::Connecting);
+        }
         effects.push(FinderEffect::LoadLocation { tab_id, location });
-        self.mark_dirty(DirtyRegion::CONTENT);
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
     }
 
     pub fn switch_view_mode(&mut self, mode: ViewMode, effects: &mut Vec<FinderEffect>) {
@@ -1897,5 +1992,57 @@ mod tests {
             if sources == &[PathBuf::from(r"C:\Users\Deon\readme.md")]
                 && dst_dir == &PathBuf::from(r"C:\Users\Deon\Documents")
         )));
+    }
+
+    #[test]
+    fn network_drive_shows_immediate_connecting_and_supports_cancel_and_retry() {
+        let mut ctrl = sample_controller();
+        ctrl.model.drives.push(shell_ports::DriveVolume {
+            root_path: PathBuf::from(r"P:\"),
+            label: String::new(),
+            display_name: "Network Drive (P:)".to_string(),
+            total_bytes: 0,
+            free_bytes: 0,
+            is_removable: false,
+            is_network: true,
+        });
+
+        let mut effects = Vec::new();
+        ctrl.navigate_to(FinderLocation::Directory(PathBuf::from(r"P:\")), &mut effects);
+        assert!(ctrl.model.active_tab().is_loading);
+        assert!(ctrl.model.active_tab().visible_len() == 0);
+        assert!(
+            ctrl.model
+                .active_tab()
+                .loading_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Connecting")
+        );
+        assert_eq!(
+            ctrl.model.drive_state_for_path(std::path::Path::new(r"P:\")),
+            Some(&DriveConnectionState::Connecting)
+        );
+        assert!(ctrl.is_animating());
+        assert!(ctrl.layout.status_action_btn.is_some());
+
+        // Simulate failure then click "Try Again"
+        ctrl.model.active_tab_mut().is_loading = false;
+        ctrl.model.active_tab_mut().load_error = Some("Network Drive (P:) is offline.".to_string());
+        ctrl.model.set_drive_state(
+            std::path::Path::new(r"P:\"),
+            DriveConnectionState::Failed("offline".to_string()),
+        );
+        ctrl.recompute_layout();
+        let retry_btn = ctrl.layout.status_action_btn.expect("retry button");
+        let retry_eff = ctrl.handle_input(UiInput::PointerDown {
+            x: retry_btn.center_x(),
+            y: retry_btn.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.active_tab().is_loading);
+        assert!(ctrl.model.active_tab().load_error.is_none());
+        assert!(retry_eff.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
     }
 }

@@ -48,6 +48,7 @@ pub enum FinderHitTarget {
     QuickLookOpen,
     QuickLookBody,
     QuickLookScrim,
+    StatusActionButton,
 }
 
 /// Hit-tests `(x, y)` against the computed `FinderLayout`.
@@ -190,6 +191,11 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
 
     // 9. Active Content Viewport
     if layout.content_viewport.contains(x, y) {
+        if let Some(btn) = layout.status_action_btn
+            && btn.contains(x, y)
+        {
+            return FinderHitTarget::StatusActionButton;
+        }
         for row in &layout.list_rows {
             if row.rect.contains(x, y) {
                 return FinderHitTarget::ListRow(row.visible_idx);

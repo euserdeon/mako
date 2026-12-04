@@ -1,7 +1,7 @@
 //! Complete Finder domain state: multi-tabs, navigation history, selection,
 //! Miller columns, inline rename, Quick Look, Drag & Drop, and sidebar model.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use shell_core::IconBitmap;
@@ -332,6 +332,15 @@ pub struct DragState {
     pub drop_target: Option<DropTarget>,
 }
 
+/// Live connection state of a mounted volume / network drive shown in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DriveConnectionState {
+    #[default]
+    Ready,
+    Connecting,
+    Failed(String),
+}
+
 /// Single Finder tab holding location, navigation stacks, entries, selection, and Miller columns.
 #[derive(Debug, Clone)]
 pub struct FinderTab {
@@ -347,6 +356,10 @@ pub struct FinderTab {
     pub search_active: bool,
     pub free_bytes: Option<u64>,
     pub is_loading: bool,
+    /// Optional human-readable connecting message shown immediately on click (e.g. network drive).
+    pub loading_message: Option<String>,
+    /// Non-empty when loading this location failed; renders a Retry card in the content viewport.
+    pub load_error: Option<String>,
     pub status_notice: Option<String>,
     /// Miller Column panes active in `ViewMode::Columns`.
     pub miller_columns: Vec<MillerColumn>,
@@ -367,6 +380,8 @@ impl FinderTab {
             search_active: false,
             free_bytes: None,
             is_loading: true,
+            loading_message: None,
+            load_error: None,
             status_notice: None,
             miller_columns: Vec::new(),
             active_miller_col: 0,
@@ -391,16 +406,23 @@ impl FinderTab {
 
     /// Navigates to `next`, pushing the current location onto `back_stack` and clearing `forward_stack`.
     pub fn navigate_to(&mut self, next: FinderLocation) -> bool {
-        if self.location == next {
+        if self.location == next && self.load_error.is_none() {
             return false;
         }
-        let prev = std::mem::replace(&mut self.location, next.clone());
-        self.back_stack.push(prev);
-        if self.back_stack.len() > 128 {
-            self.back_stack.remove(0);
+        if self.location != next {
+            let prev = std::mem::replace(&mut self.location, next.clone());
+            self.back_stack.push(prev);
+            if self.back_stack.len() > 128 {
+                self.back_stack.remove(0);
+            }
+            self.forward_stack.clear();
         }
-        self.forward_stack.clear();
+        self.entries.clear();
+        self.visible_indices.clear();
         self.selection.clear();
+        self.free_bytes = None;
+        self.load_error = None;
+        self.loading_message = None;
         self.status_notice = None;
         self.is_loading = true;
         self.reset_miller_for_location(&next);
@@ -411,7 +433,13 @@ impl FinderTab {
         let prev = self.back_stack.pop()?;
         let cur = std::mem::replace(&mut self.location, prev.clone());
         self.forward_stack.push(cur);
+        self.entries.clear();
+        self.visible_indices.clear();
         self.selection.clear();
+        self.free_bytes = None;
+        self.load_error = None;
+        self.loading_message = None;
+        self.status_notice = None;
         self.is_loading = true;
         self.reset_miller_for_location(&prev);
         Some(prev)
@@ -421,7 +449,13 @@ impl FinderTab {
         let next = self.forward_stack.pop()?;
         let cur = std::mem::replace(&mut self.location, next.clone());
         self.back_stack.push(cur);
+        self.entries.clear();
+        self.visible_indices.clear();
         self.selection.clear();
+        self.free_bytes = None;
+        self.load_error = None;
+        self.loading_message = None;
+        self.status_notice = None;
         self.is_loading = true;
         self.reset_miller_for_location(&next);
         Some(next)
@@ -447,6 +481,8 @@ impl FinderTab {
         self.entries = entries;
         self.free_bytes = free_bytes;
         self.is_loading = false;
+        self.loading_message = None;
+        self.load_error = None;
         self.rebuild_visible_indices();
 
         // Sync first Miller column when anchored at the same directory.
@@ -584,6 +620,8 @@ pub struct FinderModel {
     pub next_tab_id: u64,
     pub sidebar_sections: Vec<SidebarSection>,
     pub drives: Vec<DriveVolume>,
+    /// Per-drive live connection status keyed by normalized uppercase root (e.g. `"P:\\"`).
+    pub drive_states: HashMap<String, DriveConnectionState>,
     pub tag_store: TagStore,
     pub rename: Option<RenameState>,
     pub quick_look: Option<QuickLookState>,
@@ -609,6 +647,7 @@ impl FinderModel {
             next_tab_id: 2,
             sidebar_sections: Vec::new(),
             drives: Vec::new(),
+            drive_states: HashMap::new(),
             tag_store,
             rename: None,
             quick_look: None,
@@ -777,6 +816,48 @@ impl FinderModel {
                 }
             }
         }
+    }
+
+    /// Normalizes a drive root key (e.g. `P:\Sub` -> `"P:\\"`).
+    pub fn drive_root_key(path: &Path) -> Option<String> {
+        let s = path.to_string_lossy();
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            let letter = (bytes[0] as char).to_ascii_uppercase();
+            return Some(format!("{letter}:\\"));
+        }
+        None
+    }
+
+    /// Returns the matching `DriveVolume` for `path`, if any.
+    pub fn drive_for_path(&self, path: &Path) -> Option<&DriveVolume> {
+        let key = Self::drive_root_key(path)?;
+        self.drives
+            .iter()
+            .find(|d| Self::drive_root_key(&d.root_path).as_deref() == Some(key.as_str()))
+    }
+
+    /// Returns `true` if `path` resides on a mapped network drive (`DRIVE_REMOTE`).
+    pub fn is_network_path(&self, path: &Path) -> bool {
+        self.drive_for_path(path).is_some_and(|d| d.is_network)
+            || path.to_string_lossy().starts_with(r"\\")
+    }
+
+    pub fn set_drive_state(&mut self, path: &Path, state: DriveConnectionState) {
+        if let Some(key) = Self::drive_root_key(path) {
+            self.drive_states.insert(key, state);
+        }
+    }
+
+    pub fn drive_state_for_path(&self, path: &Path) -> Option<&DriveConnectionState> {
+        let key = Self::drive_root_key(path)?;
+        self.drive_states.get(&key)
+    }
+
+    pub fn any_drive_connecting(&self) -> bool {
+        self.drive_states
+            .values()
+            .any(|s| matches!(s, DriveConnectionState::Connecting))
     }
 }
 

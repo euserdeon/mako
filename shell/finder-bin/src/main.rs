@@ -25,8 +25,9 @@ mod windows_finder {
 
     use anyhow::Context;
     use finder_core::{
-        FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel, FinderThemeMode,
-        LocalDateTime, QuickLookContent, TagColor, TagStore, unix_secs_to_local_datetime,
+        DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
+        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
+        unix_secs_to_local_datetime,
     };
     use finder_render::{FinderRenderContext, FinderRenderer};
     use finder_ui::{
@@ -92,10 +93,30 @@ mod windows_finder {
         unix_secs_to_local_datetime(secs, utc_offset_secs)
     }
 
+    fn friendly_location_error(location: &FinderLocation, raw: &str) -> String {
+        let title = location.title();
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("network")
+            || lower.contains("0x80070035")
+            || lower.contains("0x800704cf")
+            || lower.contains("0x8007003b")
+            || lower.contains("0x800704b3")
+        {
+            format!("{title} is currently disconnected or unreachable.")
+        } else if lower.contains("access is denied") || lower.contains("0x80070005") {
+            format!("Access to {title} was denied.")
+        } else if lower.contains("0x80070003") || lower.contains("path not found") {
+            format!("{title} could not be found or is offline.")
+        } else {
+            format!("Could not open {title}. Check connection and try again.")
+        }
+    }
+
     enum FsJob {
         LoadSidebarDrives,
         LoadLocation {
             tab_id: u64,
+            generation: u64,
             location: FinderLocation,
             show_hidden: bool,
             tagged_paths: Vec<PathBuf>,
@@ -146,6 +167,7 @@ mod windows_finder {
         DrivesLoaded(Vec<shell_ports::DriveVolume>),
         LocationLoaded {
             tab_id: u64,
+            generation: u64,
             location: FinderLocation,
             entries: Vec<FsEntryRaw>,
             drives: Option<Vec<shell_ports::DriveVolume>>,
@@ -174,6 +196,102 @@ mod windows_finder {
         DirectoryChanged(PathBuf),
     }
 
+    fn execute_load_location(
+        fs: &Win32Filesystem,
+        location: &FinderLocation,
+        show_hidden: bool,
+        tagged_paths: Vec<PathBuf>,
+    ) -> (Vec<FsEntryRaw>, Option<Vec<shell_ports::DriveVolume>>, Option<u64>, Option<String>) {
+        match location {
+            FinderLocation::Directory(dir) => match fs.list_dir(dir, show_hidden) {
+                Ok(list) => (list, None, fs.disk_free_bytes(dir), None),
+                Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+            },
+            FinderLocation::Recents => match fs.list_recents(120) {
+                Ok(list) => (list, None, None, None),
+                Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+            },
+            FinderLocation::Applications => match fs.list_applications() {
+                Ok(list) => (list, None, None, None),
+                Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+            },
+            FinderLocation::ThisPc => match fs.list_drives() {
+                Ok(drvs) => {
+                    let free: u64 = drvs.iter().map(|d| d.free_bytes).sum();
+                    (Vec::new(), Some(drvs), Some(free), None)
+                }
+                Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+            },
+            FinderLocation::Tag(_) => {
+                let mut list = Vec::new();
+                for p in tagged_paths {
+                    if let Ok(meta) = std::fs::metadata(&p) {
+                        let is_dir = meta.is_dir();
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let ext = if is_dir {
+                            String::new()
+                        } else {
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                        };
+                        let modified = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map_or(0, |d| d.as_secs() as i64);
+                        list.push(FsEntryRaw {
+                            name,
+                            path: p,
+                            is_dir,
+                            is_hidden: false,
+                            is_system: false,
+                            is_symlink: meta.file_type().is_symlink(),
+                            size_bytes: if is_dir { 0 } else { meta.len() },
+                            modified_unix_secs: modified,
+                            created_unix_secs: modified,
+                            extension: ext,
+                        });
+                    }
+                }
+                (list, None, None, None)
+            }
+            FinderLocation::Search { .. } => (Vec::new(), None, None, None),
+        }
+    }
+
+    fn spawn_isolated_location_load(
+        tab_id: u64,
+        generation: u64,
+        location: FinderLocation,
+        show_hidden: bool,
+        tx: Sender<WorkerMsg>,
+        wake: FinderWakeHandle,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("mako-net-connect".to_string())
+            .spawn(move || {
+                let fs = Win32Filesystem;
+                let (entries, drives, free_bytes, error) =
+                    execute_load_location(&fs, &location, show_hidden, Vec::new());
+                let _ = tx.send(WorkerMsg::LocationLoaded {
+                    tab_id,
+                    generation,
+                    location,
+                    entries,
+                    drives,
+                    free_bytes,
+                    error,
+                });
+                wake.wake();
+            });
+    }
+
     fn spawn_fs_worker(
         rx: Receiver<FsJob>,
         tx: Sender<WorkerMsg>,
@@ -193,73 +311,16 @@ mod windows_finder {
                         }
                         FsJob::LoadLocation {
                             tab_id,
+                            generation,
                             location,
                             show_hidden,
                             tagged_paths,
                         } => {
-                            let (entries, drives, free_bytes, error) = match &location {
-                                FinderLocation::Directory(dir) => match fs.list_dir(dir, show_hidden) {
-                                    Ok(list) => (list, None, fs.disk_free_bytes(dir), None),
-                                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
-                                },
-                                FinderLocation::Recents => match fs.list_recents(120) {
-                                    Ok(list) => (list, None, None, None),
-                                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
-                                },
-                                FinderLocation::Applications => match fs.list_applications() {
-                                    Ok(list) => (list, None, None, None),
-                                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
-                                },
-                                FinderLocation::ThisPc => match fs.list_drives() {
-                                    Ok(drvs) => {
-                                        let free: u64 = drvs.iter().map(|d| d.free_bytes).sum();
-                                        (Vec::new(), Some(drvs), Some(free), None)
-                                    }
-                                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
-                                },
-                                FinderLocation::Tag(_) => {
-                                    let mut list = Vec::new();
-                                    for p in tagged_paths {
-                                        if let Ok(meta) = std::fs::metadata(&p) {
-                                            let is_dir = meta.is_dir();
-                                            let name = p
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("")
-                                                .to_string();
-                                            let ext = if is_dir {
-                                                String::new()
-                                            } else {
-                                                p.extension()
-                                                    .and_then(|e| e.to_str())
-                                                    .unwrap_or("")
-                                                    .to_ascii_lowercase()
-                                            };
-                                            let modified = meta
-                                                .modified()
-                                                .ok()
-                                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                                .map_or(0, |d| d.as_secs() as i64);
-                                            list.push(FsEntryRaw {
-                                                name,
-                                                path: p,
-                                                is_dir,
-                                                is_hidden: false,
-                                                is_system: false,
-                                                is_symlink: meta.file_type().is_symlink(),
-                                                size_bytes: if is_dir { 0 } else { meta.len() },
-                                                modified_unix_secs: modified,
-                                                created_unix_secs: modified,
-                                                extension: ext,
-                                            });
-                                        }
-                                    }
-                                    (list, None, None, None)
-                                }
-                                FinderLocation::Search { .. } => (Vec::new(), None, None, None),
-                            };
+                            let (entries, drives, free_bytes, error) =
+                                execute_load_location(&fs, &location, show_hidden, tagged_paths);
                             let _ = tx.send(WorkerMsg::LocationLoaded {
                                 tab_id,
+                                generation,
                                 location,
                                 entries,
                                 drives,
@@ -321,6 +382,7 @@ mod windows_finder {
                             if search_gen.load(Ordering::Relaxed) == generation {
                                 let _ = tx.send(WorkerMsg::LocationLoaded {
                                     tab_id,
+                                    generation: 0,
                                     location: FinderLocation::Search { root, query },
                                     entries: matches,
                                     drives: None,
@@ -481,6 +543,9 @@ mod windows_finder {
         worker_tx_clone: Sender<WorkerMsg>,
         wake: FinderWakeHandle,
         search_gen: Arc<AtomicU64>,
+        /// Monotonic per-tab navigation generation so abandoned/stale async loads are ignored.
+        tab_load_gen: HashMap<u64, u64>,
+        next_load_gen: u64,
         watcher: Option<Win32DirWatcher>,
         watched_dir: Option<PathBuf>,
         known_folders: Vec<(KnownFolderKind, String, PathBuf)>,
@@ -504,14 +569,23 @@ mod windows_finder {
             let _ = self.controller.model.tag_store.save(&self.tags_path);
         }
 
+        fn next_generation_for_tab(&mut self, tab_id: u64) -> u64 {
+            self.next_load_gen = self.next_load_gen.wrapping_add(1).max(1);
+            self.tab_load_gen.insert(tab_id, self.next_load_gen);
+            self.next_load_gen
+        }
+
         fn sync_watcher(&mut self) {
-            let desired = self
-                .controller
-                .model
-                .active_tab()
-                .location
-                .as_dir_path()
-                .map(PathBuf::from);
+            let tab = self.controller.model.active_tab();
+            // Never attach `ReadDirectoryChangesW` while loading, failed, or pointing at a network share.
+            let desired = if tab.is_loading || tab.load_error.is_some() {
+                None
+            } else {
+                tab.location
+                    .as_dir_path()
+                    .filter(|p| !self.controller.model.is_network_path(p))
+                    .map(PathBuf::from)
+            };
             if desired == self.watched_dir {
                 return;
             }
@@ -562,19 +636,43 @@ mod windows_finder {
             for eff in effects {
                 match eff {
                     FinderEffect::LoadLocation { tab_id, location } => {
-                        let tagged_paths = if let FinderLocation::Tag(color) = location {
-                            self.controller.model.tag_store.paths_with_tag(color)
+                        let generation = self.next_generation_for_tab(tab_id);
+                        let is_network = location
+                            .as_dir_path()
+                            .is_some_and(|p| self.controller.model.is_network_path(p));
+                        if is_network {
+                            if let Some(dir) = location.as_dir_path() {
+                                self.controller
+                                    .model
+                                    .set_drive_state(dir, DriveConnectionState::Connecting);
+                            }
+                            // Run slow/potentially disconnected network shares on an isolated thread
+                            // so local browsing on `fs-worker` stays 100% instant and unblocked!
+                            spawn_isolated_location_load(
+                                tab_id,
+                                generation,
+                                location,
+                                self.controller.model.config.show_hidden,
+                                self.worker_tx_clone.clone(),
+                                self.wake,
+                            );
                         } else {
-                            Vec::new()
-                        };
-                        let _ = self.fs_tx.send(FsJob::LoadLocation {
-                            tab_id,
-                            location,
-                            show_hidden: self.controller.model.config.show_hidden,
-                            tagged_paths,
-                        });
+                            let tagged_paths = if let FinderLocation::Tag(color) = location {
+                                self.controller.model.tag_store.paths_with_tag(color)
+                            } else {
+                                Vec::new()
+                            };
+                            let _ = self.fs_tx.send(FsJob::LoadLocation {
+                                tab_id,
+                                generation,
+                                location,
+                                show_hidden: self.controller.model.config.show_hidden,
+                                tagged_paths,
+                            });
+                        }
                         window.set_title(&format!("{} - Mako Finder", self.controller.model.active_tab().title()));
                         self.sync_watcher();
+                        self.ensure_animation_timer(window);
                     }
                     FinderEffect::LoadMillerColumn {
                         tab_id,
@@ -876,12 +974,33 @@ mod windows_finder {
                     }
                     WorkerMsg::LocationLoaded {
                         tab_id,
+                        generation,
                         location,
                         entries,
                         drives,
                         free_bytes,
                         error,
                     } => {
+                        // Always record live drive status even if the user navigated elsewhere while connecting!
+                        if let Some(dir) = location.as_dir_path() {
+                            if let Some(ref err_msg) = error {
+                                self.controller
+                                    .model
+                                    .set_drive_state(dir, DriveConnectionState::Failed(err_msg.clone()));
+                            } else {
+                                self.controller
+                                    .model
+                                    .set_drive_state(dir, DriveConnectionState::Ready);
+                            }
+                            self.controller.mark_dirty(DirtyRegion::SIDEBAR);
+                        }
+
+                        // Ignore stale responses from earlier abandoned/canceled navigations on this tab.
+                        let latest_gen = self.tab_load_gen.get(&tab_id).copied().unwrap_or(0);
+                        if generation != 0 && generation != latest_gen {
+                            continue;
+                        }
+
                         let sc = self.controller.model.config.sort_column;
                         let so = self.controller.model.config.sort_order;
                         let ff = self.controller.model.config.folders_first;
@@ -899,20 +1018,29 @@ mod windows_finder {
                         if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
                             && tab.location == location
                         {
-                            tab.set_entries(domain_entries, sc, so, ff, free_bytes);
-                            tab.status_notice = error;
-                            if let Some(target_path) = self.pending_select_and_rename.take()
-                                && let Some(vis_idx) = tab
-                                    .visible_indices
-                                    .iter()
-                                    .position(|&ei| tab.entries[ei].path == target_path)
-                            {
-                                tab.selection.select_only(vis_idx);
-                                self.controller.start_inline_rename();
+                            if let Some(err_msg) = error {
+                                tab.is_loading = false;
+                                tab.loading_message = None;
+                                tab.entries.clear();
+                                tab.visible_indices.clear();
+                                tab.load_error = Some(friendly_location_error(&location, &err_msg));
+                            } else {
+                                tab.set_entries(domain_entries, sc, so, ff, free_bytes);
+                                if let Some(target_path) = self.pending_select_and_rename.take()
+                                    && let Some(vis_idx) = tab
+                                        .visible_indices
+                                        .iter()
+                                        .position(|&ei| tab.entries[ei].path == target_path)
+                                {
+                                    tab.selection.select_only(vis_idx);
+                                    self.controller.start_inline_rename();
+                                }
                             }
                         }
                         self.controller.recompute_layout();
                         self.controller.mark_dirty(DirtyRegion::FULL);
+                        self.sync_watcher();
+                        self.ensure_animation_timer(window);
                         self.queue_visible_icons();
                     }
                     WorkerMsg::MillerColumnLoaded {
@@ -1146,6 +1274,7 @@ mod windows_finder {
                         mods: to_mods(mods),
                     });
                     self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::Wheel {
@@ -1313,8 +1442,11 @@ mod windows_finder {
 
         let initial_tab_id = controller.model.active_tab().id;
         let show_hidden = controller.model.config.show_hidden;
+        let mut tab_load_gen = HashMap::new();
+        tab_load_gen.insert(initial_tab_id, 1);
         let _ = fs_tx.send(FsJob::LoadLocation {
             tab_id: initial_tab_id,
+            generation: 1,
             location: initial_location,
             show_hidden,
             tagged_paths: Vec::new(),
@@ -1333,6 +1465,8 @@ mod windows_finder {
             worker_tx_clone: worker_tx,
             wake,
             search_gen,
+            tab_load_gen,
+            next_load_gen: 1,
             watcher: None,
             watched_dir: None,
             known_folders,

@@ -160,6 +160,10 @@ pub struct FinderLayout {
 
     // Quick Look floating modal
     pub quick_look: Option<QuickLookLayout>,
+
+    // Centered loading / error status card action button (`Cancel` or `Try Again`)
+    pub status_card_rect: Option<RectF>,
+    pub status_action_btn: Option<RectF>,
 }
 
 impl FinderLayout {
@@ -645,6 +649,30 @@ impl FinderLayout {
             }
         });
 
+        // 8. Centered Loading / Connection Error status card button (`Cancel` or `Try Again`)
+        let (status_card_rect, status_action_btn) =
+            if active_tab.load_error.is_some() || (active_tab.is_loading && active_tab.visible_len() == 0) {
+                let cw = (360.0 * s).min(content_viewport.width - 32.0 * s).max(200.0 * s);
+                let ch = (158.0 * s).min(content_viewport.height - 24.0 * s).max(110.0 * s);
+                let card = RectF::new(
+                    (content_viewport.center_x() - cw * 0.5).round(),
+                    (content_viewport.center_y() - ch * 0.5).round(),
+                    cw.round(),
+                    ch.round(),
+                );
+                let bw = (116.0 * s).round();
+                let bh = (30.0 * s).round();
+                let btn = RectF::new(
+                    (card.center_x() - bw * 0.5).round(),
+                    card.bottom() - bh - (18.0 * s).round(),
+                    bw,
+                    bh,
+                );
+                (Some(card), Some(btn))
+            } else {
+                (None, None)
+            };
+
         Self {
             width: w,
             height: h,
@@ -677,6 +705,8 @@ impl FinderLayout {
             scrollbar_track,
             scrollbar_thumb,
             quick_look,
+            status_card_rect,
+            status_action_btn,
         }
     }
 }

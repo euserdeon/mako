@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use finder_core::{
-    DropTarget, FileEntry, FinderLocation, LocalDateTime, QuickLookContent, SidebarIconKind,
-    SortColumn, SortOrder, ViewMode, format_bytes_short, format_file_size, format_macos_date,
-    format_status_bar,
+    DriveConnectionState, DropTarget, FileEntry, FinderLocation, LocalDateTime, QuickLookContent,
+    SidebarIconKind, SortColumn, SortOrder, ViewMode, format_bytes_short, format_file_size,
+    format_macos_date, format_status_bar,
 };
 use finder_ui::{DirtyRegion, FinderController, FinderHitTarget};
 use shell_core::{IconBitmap, ScreenRect};
@@ -273,11 +273,21 @@ impl FinderRenderer {
                     }
                 }
 
+                let drive_state = item
+                    .location
+                    .as_dir_path()
+                    .and_then(|p| model.drive_state_for_path(p));
+                let has_status_dot = matches!(
+                    drive_state,
+                    Some(DriveConnectionState::Connecting | DriveConnectionState::Failed(_))
+                );
+                let right_badge_pad = if has_status_dot { 20.0 * s } else { 8.0 * s };
+
                 let text_x = item_layout.rect.x + (29.0 * s).round();
                 let text_rect = RectF::new(
                     text_x,
                     item_layout.rect.y,
-                    (item_layout.rect.right() - text_x - 8.0 * s).max(20.0),
+                    (item_layout.rect.right() - text_x - right_badge_pad).max(20.0),
                     item_layout.rect.height,
                 );
                 let face = if is_active {
@@ -293,6 +303,23 @@ impl FinderRenderer {
                     item_px,
                     theme.sidebar_item_text,
                 );
+
+                // Live drive connection indicator dot on the right edge of the sidebar row.
+                if let Some(state) = drive_state {
+                    let dot_x = item_layout.rect.right() - (11.0 * s).round();
+                    let dot_y = item_layout.rect.center_y();
+                    match state {
+                        DriveConnectionState::Connecting => {
+                            let pulse = 0.45 + 0.55 * (0.5 + 0.5 * ctrl.spinner_phase.sin());
+                            let a = ((pulse * 255.0).round() as u32).min(255);
+                            sb_canvas.fill_circle(dot_x, dot_y, (3.6 * s).round(), (a << 24) | 0x0A84FF);
+                        }
+                        DriveConnectionState::Failed(_) => {
+                            sb_canvas.fill_circle(dot_x, dot_y, (3.6 * s).round(), 0xFF_FF453A);
+                        }
+                        DriveConnectionState::Ready => {}
+                    }
+                }
             }
         }
     }
@@ -629,17 +656,10 @@ impl FinderRenderer {
             theme.divider_hairline,
         );
 
-        // 2. Virtualized Rounded Zebra Rows
+        // 2. Virtualized Rounded Zebra Rows (or Connecting / Error Card)
         let mut vp = canvas.with_clip(ClipRect::from_rect_f(layout.content_viewport));
-        if tab.is_loading && tab.visible_len() == 0 {
-            self.text.draw_text_centered(
-                &mut vp,
-                "Loading...",
-                layout.content_viewport,
-                FontFace::Regular,
-                (13.0 * s).round(),
-                theme.text_muted,
-            );
+        if tab.load_error.is_some() || (tab.is_loading && tab.visible_len() == 0) {
+            self.render_status_card(&mut vp, ctx);
             return;
         }
         if tab.visible_len() == 0 {
@@ -832,9 +852,12 @@ impl FinderRenderer {
         let tab = model.active_tab();
 
         let mut vp = canvas.with_clip(ClipRect::from_rect_f(layout.content_viewport));
+        if tab.load_error.is_some() || (tab.is_loading && tab.visible_len() == 0) {
+            self.render_status_card(&mut vp, ctx);
+            return;
+        }
         if tab.visible_len() == 0 {
-            let msg = if tab.is_loading { "Loading..." } else { "This folder is empty" };
-            self.text.draw_text_centered(&mut vp, msg, layout.content_viewport, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
+            self.text.draw_text_centered(&mut vp, "This folder is empty", layout.content_viewport, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
             return;
         }
 
@@ -903,6 +926,10 @@ impl FinderRenderer {
         let tab = model.active_tab();
 
         let mut vp = canvas.with_clip(ClipRect::from_rect_f(layout.content_viewport));
+        if tab.load_error.is_some() || (tab.is_loading && tab.visible_len() == 0) {
+            self.render_status_card(&mut vp, ctx);
+            return;
+        }
         let font_px = (12.5 * s).round();
         let icon_sz = (17.0 * s).round() as u32;
         let chev_sz = (10.0 * s).round() as u32;
@@ -1072,7 +1099,15 @@ impl FinderRenderer {
             theme.divider_hairline,
         );
 
-        let text = if let Some(ref notice) = tab.status_notice {
+        let text = if let Some(ref msg) = tab.loading_message {
+            if tab.is_loading {
+                msg.clone()
+            } else {
+                format_status_bar(tab.visible_len(), tab.selection.len(), tab.free_bytes)
+            }
+        } else if tab.load_error.is_some() {
+            "Location unavailable - click Try Again to reconnect".to_string()
+        } else if let Some(ref notice) = tab.status_notice {
             notice.clone()
         } else {
             format_status_bar(tab.visible_len(), tab.selection.len(), tab.free_bytes)
@@ -1085,6 +1120,148 @@ impl FinderRenderer {
             (11.5 * s).round(),
             theme.text_muted,
         );
+    }
+
+    /// Renders a centered macOS Tahoe Liquid Glass Connecting/Loading spinner card or
+    /// Connection Failed card with a clickable `Cancel` / `Try Again` button.
+    fn render_status_card(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let ctrl = ctx.controller;
+        let layout = &ctrl.layout;
+        let theme = &ctrl.model.theme;
+        let tab = ctrl.model.active_tab();
+        let s = layout.scale;
+
+        let Some(card) = layout.status_card_rect else {
+            return;
+        };
+        let r = 14.0 * s;
+        canvas.draw_rounded_shadow(card, r, 14.0 * s, 4.0 * s, theme.sidebar_shadow);
+        canvas.fill_rounded_rect(card, r, theme.sidebar_bg);
+        canvas.stroke_rounded_rect_specular(
+            card,
+            r,
+            theme.sidebar_border_top,
+            theme.sidebar_border_bottom,
+        );
+
+        let cx = card.center_x();
+        let icon_cy = card.y + (34.0 * s).round();
+        let pad_x = (18.0 * s).round();
+        let text_w = (card.width - pad_x * 2.0).max(40.0);
+
+        if let Some(ref err_msg) = tab.load_error {
+            // Crisp macOS red/orange offline warning badge
+            canvas.fill_circle(cx, icon_cy, (13.0 * s).round(), 0x26_FF453A);
+            canvas.fill_circle(cx, icon_cy, (9.5 * s).round(), 0xFF_FF453A);
+            // Exclamation mark inside badge
+            canvas.fill_rounded_rect(
+                RectF::new(cx - 1.2 * s, icon_cy - 5.2 * s, 2.4 * s, 6.2 * s),
+                1.2 * s,
+                0xFF_FFFFFF,
+            );
+            canvas.fill_circle(cx, icon_cy + 3.8 * s, 1.4 * s, 0xFF_FFFFFF);
+
+            self.text.draw_text_centered(
+                canvas,
+                "Unable to Connect",
+                RectF::new(card.x + pad_x, icon_cy + 18.0 * s, text_w, 22.0 * s),
+                FontFace::Semibold,
+                (14.0 * s).round(),
+                theme.text_primary,
+            );
+            self.text.draw_text_centered(
+                canvas,
+                err_msg,
+                RectF::new(card.x + pad_x, icon_cy + 40.0 * s, text_w, 20.0 * s),
+                FontFace::Regular,
+                (11.5 * s).round(),
+                theme.text_secondary,
+            );
+
+            if let Some(btn) = layout.status_action_btn {
+                let hovered = ctrl.hovered == FinderHitTarget::StatusActionButton;
+                let bg = if hovered {
+                    0xFF_1E88FF
+                } else {
+                    theme.row_selected_focused_bg
+                };
+                canvas.fill_rounded_rect(btn, btn.height * 0.5, bg);
+                canvas.stroke_rounded_rect_specular(
+                    btn,
+                    btn.height * 0.5,
+                    theme.toolbar_pill_border_top,
+                    theme.toolbar_pill_border_bottom,
+                );
+                self.text.draw_text_centered(
+                    canvas,
+                    "Try Again",
+                    btn,
+                    FontFace::Semibold,
+                    (12.5 * s).round(),
+                    0xFF_FFFFFF,
+                );
+            }
+        } else {
+            // Classic smooth 8-dot macOS activity spinner wheel
+            let ring_r = 10.5 * s;
+            let dot_r = 2.1 * s;
+            let base_rgb = theme.text_primary & 0x00FF_FFFF;
+            for i in 0..8 {
+                let angle = (i as f32) * (std::f32::consts::TAU / 8.0);
+                let rel = (angle - ctrl.spinner_phase).rem_euclid(std::f32::consts::TAU)
+                    / std::f32::consts::TAU;
+                let alpha = (0.18 + 0.82 * (1.0 - rel)).clamp(0.18, 1.0);
+                let a_u8 = ((alpha * 255.0).round() as u32).min(255);
+                let dx = cx + angle.cos() * ring_r;
+                let dy = icon_cy + angle.sin() * ring_r;
+                canvas.fill_circle(dx, dy, dot_r, (a_u8 << 24) | base_rgb);
+            }
+
+            let title = tab
+                .loading_message
+                .as_deref()
+                .unwrap_or("Loading...");
+            self.text.draw_text_centered(
+                canvas,
+                title,
+                RectF::new(card.x + pad_x, icon_cy + 18.0 * s, text_w, 22.0 * s),
+                FontFace::Semibold,
+                (13.5 * s).round(),
+                theme.text_primary,
+            );
+            self.text.draw_text_centered(
+                canvas,
+                "You can keep browsing other folders while connecting",
+                RectF::new(card.x + pad_x, icon_cy + 40.0 * s, text_w, 20.0 * s),
+                FontFace::Regular,
+                (11.5 * s).round(),
+                theme.text_secondary,
+            );
+
+            if let Some(btn) = layout.status_action_btn {
+                let hovered = ctrl.hovered == FinderHitTarget::StatusActionButton;
+                let bg = if hovered {
+                    theme.toolbar_pill_hover_bg
+                } else {
+                    theme.toolbar_pill_bg
+                };
+                canvas.fill_rounded_rect(btn, btn.height * 0.5, bg);
+                canvas.stroke_rounded_rect_specular(
+                    btn,
+                    btn.height * 0.5,
+                    theme.toolbar_pill_border_top,
+                    theme.toolbar_pill_border_bottom,
+                );
+                self.text.draw_text_centered(
+                    canvas,
+                    "Cancel",
+                    btn,
+                    FontFace::Semibold,
+                    (12.0 * s).round(),
+                    theme.text_primary,
+                );
+            }
+        }
     }
 
     fn render_quick_look(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
