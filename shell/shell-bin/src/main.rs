@@ -513,7 +513,16 @@ mod windows_app {
                         if let Some(cmd) = self.model.click_action(idx) {
                             match cmd {
                                 DockCommand::LaunchApp { exec, args } => {
-                                    let _ = self.tracker.launch(&exec, &args);
+                                    let resolved = if exec.eq_ignore_ascii_case("mako-finder.exe")
+                                        && let Ok(cur) = std::env::current_exe()
+                                        && let Some(dir) = cur.parent()
+                                        && dir.join("mako-finder.exe").exists()
+                                    {
+                                        dir.join("mako-finder.exe").to_string_lossy().into_owned()
+                                    } else {
+                                        exec
+                                    };
+                                    let _ = self.tracker.launch(&resolved, &args);
                                 }
                                 DockCommand::FocusOrToggleWindow(win_id) => {
                                     let _ = self.tracker.focus_or_toggle(win_id);
