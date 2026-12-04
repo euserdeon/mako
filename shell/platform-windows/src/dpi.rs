@@ -3,10 +3,20 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+
+/// Advises Windows to release unused initialization pages from the process working set.
+pub fn trim_process_working_set() {
+    // SAFETY: Passing `usize::MAX` for both min and max is the documented Win32 way to trim
+    // the current process working set without imposing hard limits.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
 
 /// Enables Per-Monitor v2 DPI awareness so window coordinates and icons are razor-sharp.
 pub fn enable_per_monitor_v2() {

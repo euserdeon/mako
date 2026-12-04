@@ -25,8 +25,8 @@ fn main() {
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Threading::{
-        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
-        WaitForSingleObject,
+        GetCurrentProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SPI_SETWORKAREA, SPIF_SENDCHANGE,
@@ -140,8 +140,12 @@ fn main() {
         }
     }
 
-    // Kernel-wait crash failsafe mode (0% CPU until `mako-shell.exe` terminates).
+    // Kernel-wait crash failsafe mode (0% CPU & minimal RAM until `mako-shell.exe` terminates).
     if let Some(pid) = watch_pid {
+        // SAFETY: Trims unused startup pages before blocking in `WaitForSingleObject`.
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
         // SAFETY: Read-only synchronization handle to wait on process exit.
         if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
             let proc_h = OwnedHandle(proc_h);

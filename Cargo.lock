@@ -1029,7 +1029,10 @@ version = "0.1.0"
 dependencies = [
  "shell-core",
  "shell-ports",
+ "tidal-glass",
  "windows",
+ "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

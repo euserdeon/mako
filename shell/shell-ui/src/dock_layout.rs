@@ -216,6 +216,10 @@ impl DockUiState {
         self.hover_pos = pos;
     }
 
+    pub fn dismiss_tooltip_immediately(&mut self) {
+        self.tooltip_alpha = Spring1D::new(0.0);
+    }
+
     /// Triggers a macOS-style spring launch/focus bounce on item `index`.
     pub fn trigger_bounce(&mut self, index: usize) {
         if let Some(st) = self.springs.get_mut(index) {
