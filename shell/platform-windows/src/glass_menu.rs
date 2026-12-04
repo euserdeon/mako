@@ -399,13 +399,14 @@ fn rasterize_label(font: &OwnedFont, text: &str, row_height: i32) -> Option<Rend
     })
 }
 
-/// Computes exact concentric macOS Tahoe menu radii (`pill_radius == corner_radius - inset`).
+const MENU_ITEM_HEIGHT_DIPS: f32 = 28.0;
+
+/// Keeps the selection arcs centered on the outer corners at the first and last rows.
 #[inline]
 fn concentric_menu_radii(scale: f32) -> (f32, f32, f32) {
     let inset = (6.0 * scale).round();
-    let corner_radius = (16.0 * scale).round().clamp(12.0, 32.0);
-    let pill_radius = (corner_radius - inset).max(7.0);
-    (corner_radius, inset, pill_radius)
+    let pill_radius = (MENU_ITEM_HEIGHT_DIPS * scale).round() * 0.5;
+    (pill_radius + inset, inset, pill_radius)
 }
 
 #[inline]
@@ -806,8 +807,8 @@ impl GlassMenuRuntime {
         };
         let (hover_reveal, hover_y) = row_position(self.hover_y.value);
         let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal;
-        let hover_half_h = 12.5 * self.scale;
-        let hover_radius = self.pill_radius.min(hover_half_h);
+        let hover_half_h = self.pill_radius;
+        let hover_radius = hover_half_h.min(pill_w * 0.5);
         let hover_shape = [cx, hover_y, pill_w * 0.5, hover_half_h];
         if !has_shader && hover_amount > 0.001 {
             draw_selection(
@@ -1027,7 +1028,7 @@ pub fn show_glass_context_menu(
 
     let (corner_radius, inset_f, pill_radius) = concentric_menu_radii(scale);
     let inset = inset_f as i32;
-    let item_h = (28.0 * scale).round() as i32;
+    let item_h = (MENU_ITEM_HEIGHT_DIPS * scale).round() as i32;
     let sep_h = (10.0 * scale).round() as i32;
     let shadow_pad = (26.0 * scale).round() as i32;
 
@@ -1889,9 +1890,11 @@ mod tests {
 
     #[test]
     fn concentric_menu_radii_preserve_exact_concentricity() {
-        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        assert_eq!(concentric_menu_radii(1.0), (20.0, 6.0, 14.0));
+        for scale in [1.0_f32, 1.1, 1.25, 1.5, 2.0, 2.5] {
             let (outer_r, inset, inner_r) = concentric_menu_radii(scale);
-            assert!((outer_r - inset - inner_r).abs() < 1e-4);
+            assert_eq!(outer_r - inset, inner_r);
+            assert_eq!(inner_r * 2.0, (MENU_ITEM_HEIGHT_DIPS * scale).round());
         }
     }
 }

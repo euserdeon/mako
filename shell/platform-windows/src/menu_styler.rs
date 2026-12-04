@@ -37,11 +37,11 @@ impl MenuPalette {
                 destructive_icon: ColorRgb::from_xrgb(0x691714),
                 tint: [0.96, 0.96, 0.96, 0.065],
                 tone_curve: BackdropToneCurve {
-                    amplitude: 0.54,
+                    amplitude: 0.38,
                     exponent: 2.2,
-                    offset: 0.46,
+                    offset: 0.62,
                 },
-                fallback_opacity: 0.56,
+                fallback_opacity: 0.66,
             },
             DockThemeMode::Dark => Self {
                 text: ColorRgb::WHITE,

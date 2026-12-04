@@ -434,7 +434,7 @@ impl DockUiState {
             .clamp(76.0, (canvas_width as f32 - 20.0).max(76.0));
         let pill_x = (canvas_width as f32 - live_pill_w) * 0.5;
         let pill_rect = RectF::new(pill_x, pill_top, live_pill_w, pill_h);
-        let pill_corner_radius = pill_h * 0.44;
+        let pill_corner_radius = pill_h * 0.47;
 
         // macOS Dock geometry: icons rest cleanly on the glass shelf; indicator dot sits centered below.
         let baseline_y = pill_bottom - 10.5;

@@ -26,6 +26,33 @@ const MAX_CAPTURE_MARGIN: u32 = 24;
 const CAPTURE_PADDING_DIPS: f32 = 7.189;
 const HLSL: &str = include_str!("dock_glass.hlsl");
 
+fn dock_capture_rect(
+    canvas: ScreenRect,
+    [x, y, w, h]: [f32; 4],
+    scale: f32,
+    blur: f32,
+    mode: DockThemeMode,
+) -> ScreenRect {
+    let margin = (CAPTURE_PADDING_DIPS * scale + blur + 2.0).ceil() as i32;
+    // Include the liquid bulge above the pill. The light Dock also reserves its full
+    // width so the GPU can refract the expanding pill using an already captured frame.
+    let pull = (16.0 * scale).ceil() as i32;
+    let (left, right) = match mode {
+        DockThemeMode::Light => (-margin, canvas.width + margin),
+        DockThemeMode::Dark => (
+            x.floor() as i32 - margin - pull,
+            (x + w).ceil() as i32 + margin + pull,
+        ),
+    };
+    let top = y.floor() as i32 - margin - pull;
+    ScreenRect::new(
+        canvas.x + left,
+        canvas.y + top,
+        right - left,
+        (y + h).ceil() as i32 + margin - top,
+    )
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Constants {
@@ -363,22 +390,14 @@ impl GpuDockGlass {
         }
         self.canvas = canvas;
         let scale = (h / 60.0).clamp(0.75, 2.5);
-        let blur = 0.78 * scale;
-        // Rays bend inward. Keep the same capture padding for blur and the hover bulge.
-        let margin = (CAPTURE_PADDING_DIPS * scale + blur + 2.0).ceil() as i32;
-        // Reserve enough backdrop for the full hover bulge, including at the curved ends.
-        let pull = (16.0 * scale).ceil() as i32;
-        let glass_left = x.floor() as i32 - margin - pull;
-        let glass_top = y.floor() as i32 - margin - pull;
-        let region = ScreenRect::new(
-            canvas.x + glass_left,
-            canvas.y + glass_top,
-            (x + w).ceil() as i32 + margin + pull - glass_left,
-            (y + h).ceil() as i32 + margin - glass_top,
-        );
+        let (tint, frost, blur_dips) = match theme.mode {
+            DockThemeMode::Light => ([0.97, 0.97, 0.97, 0.045], 0.12, 1.20),
+            DockThemeMode::Dark => ([0.055, 0.055, 0.055, 0.055], 0.0, 0.78),
+        };
+        let blur = blur_dips * scale;
         if let Some(capture) = &self.capture {
             capture.request(
-                region,
+                dock_capture_rect(canvas, [x, y, w, h], scale, blur, theme.mode),
                 (
                     size.0 + MAX_CAPTURE_MARGIN * 2,
                     size.1 + MAX_CAPTURE_MARGIN * 2,
@@ -386,14 +405,10 @@ impl GpuDockGlass {
             );
         }
 
-        let tint = match theme.mode {
-            DockThemeMode::Light => [0.97, 0.97, 0.97, 0.045],
-            DockThemeMode::Dark => [0.055, 0.055, 0.055, 0.055],
-        };
         self.constants.pill = [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5];
         self.constants.hover = self.hover.uniform(self.constants.pill);
         self.constants.geometry = [radius, 1.0, scale, 30.0 * scale];
-        self.constants.optics = [1.52, 0.18, blur, 0.055];
+        self.constants.optics = [1.52, 0.18, blur, frost];
         self.constants.lighting = [
             -0.60,
             -0.80,
@@ -556,6 +571,23 @@ impl GpuDockGlass {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn light_crop_covers_the_full_hover_width_before_the_pill_expands() {
+        let canvas = ScreenRect::new(-800, 300, 580, 180);
+        let resting = [125.0, 88.0, 330.0, 66.0];
+        let expanded = [10.0, 88.0, 560.0, 66.0];
+        let scale = 1.1;
+        let blur = 1.20 * scale;
+        let region = dock_capture_rect(canvas, resting, scale, blur, DockThemeMode::Light);
+
+        assert_eq!(
+            region,
+            dock_capture_rect(canvas, expanded, scale, blur, DockThemeMode::Light)
+        );
+        assert!(region.x < canvas.x && region.right() > canvas.right());
+        assert!(region.y < canvas.y + 88 && region.bottom() > canvas.y + 154);
+    }
 
     #[test]
     fn hover_tracks_pointer_motion_and_releases_to_idle() {
