@@ -1,0 +1,1332 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Mako Finder entry point (`mako-finder.exe`).
+//!
+//! Zero `unsafe` in this binary crate; all OS interop lives strictly inside `platform-windows`.
+
+#[cfg(not(windows))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("mako-finder currently targets Windows (Linux Wayland window host planned for F4)");
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    windows_finder::run()
+}
+
+#[cfg(windows)]
+mod windows_finder {
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use anyhow::Context;
+    use finder_core::{
+        FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel, FinderThemeMode,
+        LocalDateTime, QuickLookContent, TagColor, TagStore, unix_secs_to_local_datetime,
+    };
+    use finder_render::{FinderRenderContext, FinderRenderer};
+    use finder_ui::{
+        ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers,
+        MouseButton, UiInput, controller::CursorShape,
+    };
+    use platform_windows::{
+        FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
+        FinderWindowHandler, Win32DirWatcher, Win32FileIconProvider, Win32Filesystem,
+        Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2, finder_vk,
+        local_utc_offset_secs, primary_monitor_metrics,
+    };
+    use shell_core::{IconBitmap, ScreenRect};
+    use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind};
+
+    struct CliArgs {
+        initial_path: Option<PathBuf>,
+        theme_override: Option<FinderThemeMode>,
+        smoke_test_ms: Option<u32>,
+    }
+
+    impl CliArgs {
+        fn parse() -> Self {
+            let mut out = Self {
+                initial_path: None,
+                theme_override: None,
+                smoke_test_ms: None,
+            };
+            let mut it = std::env::args().skip(1);
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--dark" => out.theme_override = Some(FinderThemeMode::Dark),
+                    "--light" => out.theme_override = Some(FinderThemeMode::Light),
+                    "--smoke-test-ms" => {
+                        if let Some(ms) = it.next().and_then(|v| v.parse::<u32>().ok()) {
+                            out.smoke_test_ms = Some(ms.clamp(50, 30_000));
+                        }
+                    }
+                    other if !other.starts_with('-') && out.initial_path.is_none() => {
+                        let p = PathBuf::from(other);
+                        if p.exists() {
+                            out.initial_path = Some(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+    }
+
+    fn appdata_dir() -> PathBuf {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("MakoShell")
+    }
+
+    fn now_local_datetime(utc_offset_secs: i32) -> LocalDateTime {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        unix_secs_to_local_datetime(secs, utc_offset_secs)
+    }
+
+    enum FsJob {
+        LoadLocation {
+            tab_id: u64,
+            location: FinderLocation,
+            show_hidden: bool,
+            tagged_paths: Vec<PathBuf>,
+        },
+        LoadMillerColumn {
+            tab_id: u64,
+            col_idx: usize,
+            dir: PathBuf,
+            show_hidden: bool,
+        },
+        RecursiveSearch {
+            tab_id: u64,
+            root: PathBuf,
+            query: String,
+            show_hidden: bool,
+            generation: u64,
+        },
+        CreateFolder {
+            parent: PathBuf,
+        },
+        Rename {
+            from: PathBuf,
+            new_name: String,
+        },
+        CopyItems {
+            sources: Vec<PathBuf>,
+            dst_dir: PathBuf,
+        },
+        MoveItems {
+            sources: Vec<PathBuf>,
+            dst_dir: PathBuf,
+        },
+        TrashItems {
+            paths: Vec<PathBuf>,
+        },
+        DeletePermanent {
+            paths: Vec<PathBuf>,
+        },
+    }
+
+    enum IconJob {
+        Extension { key: String, ext: String, size: u32 },
+        Path { key: String, path: PathBuf, size: u32 },
+        QuickLook { entry: FileEntry, max_w: u32, max_h: u32 },
+    }
+
+    enum WorkerMsg {
+        LocationLoaded {
+            tab_id: u64,
+            location: FinderLocation,
+            entries: Vec<FsEntryRaw>,
+            drives: Option<Vec<shell_ports::DriveVolume>>,
+            free_bytes: Option<u64>,
+            error: Option<String>,
+        },
+        MillerColumnLoaded {
+            tab_id: u64,
+            col_idx: usize,
+            dir: PathBuf,
+            entries: Vec<FsEntryRaw>,
+        },
+        MutationDone {
+            renamed: Option<(PathBuf, PathBuf)>,
+            created_folder: Option<PathBuf>,
+            notice: Option<String>,
+        },
+        IconReady {
+            key: String,
+            bitmap: IconBitmap,
+        },
+        QuickLookReady {
+            path: PathBuf,
+            content: QuickLookContent,
+        },
+        DirectoryChanged(PathBuf),
+    }
+
+    fn spawn_fs_worker(
+        rx: Receiver<FsJob>,
+        tx: Sender<WorkerMsg>,
+        wake: FinderWakeHandle,
+        search_gen: Arc<AtomicU64>,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("mako-finder-fs".to_string())
+            .spawn(move || {
+                let fs = Win32Filesystem;
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        FsJob::LoadLocation {
+                            tab_id,
+                            location,
+                            show_hidden,
+                            tagged_paths,
+                        } => {
+                            let (entries, drives, free_bytes, error) = match &location {
+                                FinderLocation::Directory(dir) => match fs.list_dir(dir, show_hidden) {
+                                    Ok(list) => (list, None, fs.disk_free_bytes(dir), None),
+                                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+                                },
+                                FinderLocation::Recents => match fs.list_recents(120) {
+                                    Ok(list) => (list, None, None, None),
+                                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+                                },
+                                FinderLocation::Applications => match fs.list_applications() {
+                                    Ok(list) => (list, None, None, None),
+                                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+                                },
+                                FinderLocation::ThisPc => match fs.list_drives() {
+                                    Ok(drvs) => {
+                                        let free: u64 = drvs.iter().map(|d| d.free_bytes).sum();
+                                        (Vec::new(), Some(drvs), Some(free), None)
+                                    }
+                                    Err(e) => (Vec::new(), None, None, Some(e.to_string())),
+                                },
+                                FinderLocation::Tag(_) => {
+                                    let mut list = Vec::new();
+                                    for p in tagged_paths {
+                                        if let Ok(meta) = std::fs::metadata(&p) {
+                                            let is_dir = meta.is_dir();
+                                            let name = p
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let ext = if is_dir {
+                                                String::new()
+                                            } else {
+                                                p.extension()
+                                                    .and_then(|e| e.to_str())
+                                                    .unwrap_or("")
+                                                    .to_ascii_lowercase()
+                                            };
+                                            let modified = meta
+                                                .modified()
+                                                .ok()
+                                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                                .map_or(0, |d| d.as_secs() as i64);
+                                            list.push(FsEntryRaw {
+                                                name,
+                                                path: p,
+                                                is_dir,
+                                                is_hidden: false,
+                                                is_system: false,
+                                                is_symlink: meta.file_type().is_symlink(),
+                                                size_bytes: if is_dir { 0 } else { meta.len() },
+                                                modified_unix_secs: modified,
+                                                created_unix_secs: modified,
+                                                extension: ext,
+                                            });
+                                        }
+                                    }
+                                    (list, None, None, None)
+                                }
+                                FinderLocation::Search { .. } => (Vec::new(), None, None, None),
+                            };
+                            let _ = tx.send(WorkerMsg::LocationLoaded {
+                                tab_id,
+                                location,
+                                entries,
+                                drives,
+                                free_bytes,
+                                error,
+                            });
+                            wake.wake();
+                        }
+                        FsJob::LoadMillerColumn {
+                            tab_id,
+                            col_idx,
+                            dir,
+                            show_hidden,
+                        } => {
+                            let entries = fs.list_dir(&dir, show_hidden).unwrap_or_default();
+                            let _ = tx.send(WorkerMsg::MillerColumnLoaded {
+                                tab_id,
+                                col_idx,
+                                dir,
+                                entries,
+                            });
+                            wake.wake();
+                        }
+                        FsJob::RecursiveSearch {
+                            tab_id,
+                            root,
+                            query,
+                            show_hidden,
+                            generation,
+                        } => {
+                            let q_lower = query.to_ascii_lowercase();
+                            let mut matches = Vec::new();
+                            let mut stack = vec![(root.clone(), 0usize)];
+                            const MAX_RESULTS: usize = 500;
+                            const MAX_DEPTH: usize = 6;
+
+                            while let Some((dir, depth)) = stack.pop() {
+                                if search_gen.load(Ordering::Relaxed) != generation {
+                                    break;
+                                }
+                                if matches.len() >= MAX_RESULTS {
+                                    break;
+                                }
+                                let Ok(items) = fs.list_dir(&dir, show_hidden) else {
+                                    continue;
+                                };
+                                for item in items {
+                                    if item.name.to_ascii_lowercase().contains(&q_lower) {
+                                        matches.push(item.clone());
+                                        if matches.len() >= MAX_RESULTS {
+                                            break;
+                                        }
+                                    }
+                                    if item.is_dir && !item.is_symlink && depth < MAX_DEPTH {
+                                        stack.push((item.path, depth + 1));
+                                    }
+                                }
+                            }
+                            if search_gen.load(Ordering::Relaxed) == generation {
+                                let _ = tx.send(WorkerMsg::LocationLoaded {
+                                    tab_id,
+                                    location: FinderLocation::Search { root, query },
+                                    entries: matches,
+                                    drives: None,
+                                    free_bytes: None,
+                                    error: None,
+                                });
+                                wake.wake();
+                            }
+                        }
+                        FsJob::CreateFolder { parent } => {
+                            let res = fs.create_folder(&parent, "Untitled Folder");
+                            let (created_folder, notice) = match res {
+                                Ok(p) => (Some(p), None),
+                                Err(e) => (None, Some(format!("Create folder failed: {e}"))),
+                            };
+                            let _ = tx.send(WorkerMsg::MutationDone {
+                                renamed: None,
+                                created_folder,
+                                notice,
+                            });
+                            wake.wake();
+                        }
+                        FsJob::Rename { from, new_name } => {
+                            let res = fs.rename_item(&from, &new_name);
+                            let (renamed, notice) = match res {
+                                Ok(to) => (Some((from, to)), None),
+                                Err(e) => (None, Some(format!("Rename failed: {e}"))),
+                            };
+                            let _ = tx.send(WorkerMsg::MutationDone {
+                                renamed,
+                                created_folder: None,
+                                notice,
+                            });
+                            wake.wake();
+                        }
+                        FsJob::CopyItems { sources, dst_dir } => {
+                            let notice = fs
+                                .copy_items(&sources, &dst_dir)
+                                .err()
+                                .map(|e| format!("Copy failed: {e}"));
+                            let _ = tx.send(WorkerMsg::MutationDone {
+                                renamed: None,
+                                created_folder: None,
+                                notice,
+                            });
+                            wake.wake();
+                        }
+                        FsJob::MoveItems { sources, dst_dir } => {
+                            let notice = fs
+                                .move_items(&sources, &dst_dir)
+                                .err()
+                                .map(|e| format!("Move failed: {e}"));
+                            let _ = tx.send(WorkerMsg::MutationDone {
+                                renamed: None,
+                                created_folder: None,
+                                notice,
+                            });
+                            wake.wake();
+                        }
+                        FsJob::TrashItems { paths } => {
+                            let notice = fs
+                                .trash_items(&paths)
+                                .err()
+                                .map(|e| format!("Move to Recycle Bin failed: {e}"));
+                            let _ = tx.send(WorkerMsg::MutationDone {
+                                renamed: None,
+                                created_folder: None,
+                                notice,
+                            });
+                            wake.wake();
+                        }
+                        FsJob::DeletePermanent { paths } => {
+                            let notice = fs
+                                .delete_permanent(&paths)
+                                .err()
+                                .map(|e| format!("Delete failed: {e}"));
+                            let _ = tx.send(WorkerMsg::MutationDone {
+                                renamed: None,
+                                created_folder: None,
+                                notice,
+                            });
+                            wake.wake();
+                        }
+                    }
+                }
+            });
+    }
+
+    fn spawn_icon_worker(rx: Receiver<IconJob>, tx: Sender<WorkerMsg>, wake: FinderWakeHandle) {
+        let _ = std::thread::Builder::new()
+            .name("mako-finder-icons".to_string())
+            .spawn(move || {
+                let mut icons = Win32FileIconProvider::new();
+                let fs = Win32Filesystem;
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        IconJob::Extension { key, ext, size } => {
+                            if let Some(bitmap) = icons.get_extension_icon(&ext, size) {
+                                let _ = tx.send(WorkerMsg::IconReady { key, bitmap });
+                                wake.wake();
+                            }
+                        }
+                        IconJob::Path { key, path, size } => {
+                            if let Some(bitmap) = icons.get_path_icon(&path, size) {
+                                let _ = tx.send(WorkerMsg::IconReady { key, bitmap });
+                                wake.wake();
+                            }
+                        }
+                        IconJob::QuickLook {
+                            entry,
+                            max_w,
+                            max_h,
+                        } => {
+                            let content = if entry.is_dir {
+                                let count = fs.list_dir(&entry.path, false).map_or(0, |v| v.len());
+                                QuickLookContent::FolderSummary { item_count: count }
+                            } else if FileKind::is_previewable_image(&entry.extension) {
+                                match fs.load_image_preview(&entry.path, max_w, max_h) {
+                                    Ok(bitmap) => QuickLookContent::Image {
+                                        natural_width: bitmap.width,
+                                        natural_height: bitmap.height,
+                                        bitmap,
+                                    },
+                                    Err(_) => QuickLookContent::MetadataOnly,
+                                }
+                            } else if entry.kind.is_previewable_text(&entry.extension)
+                                && entry.size_bytes <= 2 * 1024 * 1024
+                            {
+                                match fs.load_text_preview(&entry.path, 96 * 1024, 600) {
+                                    Ok((lines, truncated)) => {
+                                        QuickLookContent::Text { lines, truncated }
+                                    }
+                                    Err(_) => QuickLookContent::MetadataOnly,
+                                }
+                            } else {
+                                QuickLookContent::MetadataOnly
+                            };
+                            let _ = tx.send(WorkerMsg::QuickLookReady {
+                                path: entry.path,
+                                content,
+                            });
+                            wake.wake();
+                        }
+                    }
+                }
+            });
+    }
+
+    struct FinderApp {
+        config_path: PathBuf,
+        tags_path: PathBuf,
+        controller: FinderController,
+        renderer: FinderRenderer,
+        fs: Win32Filesystem,
+        fs_tx: Sender<FsJob>,
+        icon_tx: Sender<IconJob>,
+        worker_rx: Receiver<WorkerMsg>,
+        worker_tx_clone: Sender<WorkerMsg>,
+        wake: FinderWakeHandle,
+        search_gen: Arc<AtomicU64>,
+        watcher: Option<Win32DirWatcher>,
+        watched_dir: Option<PathBuf>,
+        os_icons: HashMap<String, IconBitmap>,
+        requested_icons: HashSet<String>,
+        pending_select_and_rename: Option<PathBuf>,
+        frame_buf: Vec<u32>,
+        width: usize,
+        height: usize,
+        last_tick: Instant,
+        animating: bool,
+    }
+
+    impl FinderApp {
+        fn save_config(&mut self, window: &FinderWindow) {
+            self.controller.model.config.window_rect = Some(window.window_rect());
+            let _ = self.controller.model.config.save(&self.config_path);
+        }
+
+        fn save_tags(&self) {
+            let _ = self.controller.model.tag_store.save(&self.tags_path);
+        }
+
+        fn sync_watcher(&mut self) {
+            let desired = self
+                .controller
+                .model
+                .active_tab()
+                .location
+                .as_dir_path()
+                .map(PathBuf::from);
+            if desired == self.watched_dir {
+                return;
+            }
+            self.watcher = None;
+            self.watched_dir = desired.clone();
+            if let Some(dir) = desired {
+                let tx = self.worker_tx_clone.clone();
+                let wake = self.wake;
+                self.watcher = Win32DirWatcher::start(dir, move |changed_dir| {
+                    let _ = tx.send(WorkerMsg::DirectoryChanged(changed_dir));
+                    wake.wake();
+                });
+            }
+        }
+
+        fn queue_visible_icons(&mut self) {
+            let tab = self.controller.model.active_tab();
+            let icon_size = if self.controller.model.config.view_mode == finder_core::ViewMode::Icons {
+                64
+            } else {
+                32
+            };
+            for entry in tab.entries.iter().take(256) {
+                if entry.is_dir {
+                    continue;
+                }
+                let key = entry.icon_cache_key();
+                if self.os_icons.contains_key(&key) || !self.requested_icons.insert(key.clone()) {
+                    continue;
+                }
+                if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
+                    let _ = self.icon_tx.send(IconJob::Path {
+                        key,
+                        path: entry.path.clone(),
+                        size: icon_size,
+                    });
+                } else {
+                    let _ = self.icon_tx.send(IconJob::Extension {
+                        key,
+                        ext: entry.extension.clone(),
+                        size: icon_size,
+                    });
+                }
+            }
+        }
+
+        fn dispatch_effects(&mut self, window: &mut FinderWindow, effects: Vec<FinderEffect>) {
+            for eff in effects {
+                match eff {
+                    FinderEffect::LoadLocation { tab_id, location } => {
+                        let tagged_paths = if let FinderLocation::Tag(color) = location {
+                            self.controller.model.tag_store.paths_with_tag(color)
+                        } else {
+                            Vec::new()
+                        };
+                        let _ = self.fs_tx.send(FsJob::LoadLocation {
+                            tab_id,
+                            location,
+                            show_hidden: self.controller.model.config.show_hidden,
+                            tagged_paths,
+                        });
+                        window.set_title(&format!("{} - Mako Finder", self.controller.model.active_tab().title()));
+                        self.sync_watcher();
+                    }
+                    FinderEffect::LoadMillerColumn {
+                        tab_id,
+                        col_idx,
+                        dir,
+                    } => {
+                        let _ = self.fs_tx.send(FsJob::LoadMillerColumn {
+                            tab_id,
+                            col_idx,
+                            dir,
+                            show_hidden: self.controller.model.config.show_hidden,
+                        });
+                    }
+                    FinderEffect::OpenPath(path) => {
+                        let _ = self.fs.open_item(&path);
+                    }
+                    FinderEffect::CreateFolder { parent } => {
+                        let _ = self.fs_tx.send(FsJob::CreateFolder { parent });
+                    }
+                    FinderEffect::RenamePath { from, new_name } => {
+                        let _ = self.fs_tx.send(FsJob::Rename { from, new_name });
+                    }
+                    FinderEffect::CopyToClipboard(paths) => {
+                        let _ = self.fs.clipboard_set_files(&paths, false);
+                    }
+                    FinderEffect::CutToClipboard(paths) => {
+                        let _ = self.fs.clipboard_set_files(&paths, true);
+                    }
+                    FinderEffect::PasteFromClipboard { dst_dir } => {
+                        if let Ok(Some(clip)) = self.fs.clipboard_get_files() {
+                            if clip.is_cut {
+                                let _ = self.fs_tx.send(FsJob::MoveItems {
+                                    sources: clip.paths,
+                                    dst_dir,
+                                });
+                            } else {
+                                let _ = self.fs_tx.send(FsJob::CopyItems {
+                                    sources: clip.paths,
+                                    dst_dir,
+                                });
+                            }
+                        }
+                    }
+                    FinderEffect::CopyItems { sources, dst_dir } => {
+                        let _ = self.fs_tx.send(FsJob::CopyItems { sources, dst_dir });
+                    }
+                    FinderEffect::MoveItems { sources, dst_dir } => {
+                        let _ = self.fs_tx.send(FsJob::MoveItems { sources, dst_dir });
+                    }
+                    FinderEffect::TrashItems(paths) => {
+                        let _ = self.fs_tx.send(FsJob::TrashItems { paths });
+                    }
+                    FinderEffect::DeletePermanent(paths) => {
+                        let _ = self.fs_tx.send(FsJob::DeletePermanent { paths });
+                    }
+                    FinderEffect::StartRecursiveSearch {
+                        tab_id,
+                        root,
+                        query,
+                    } => {
+                        let generation = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = self.fs_tx.send(FsJob::RecursiveSearch {
+                            tab_id,
+                            root,
+                            query,
+                            show_hidden: self.controller.model.config.show_hidden,
+                            generation,
+                        });
+                    }
+                    FinderEffect::LoadQuickLook(entry) => {
+                        let max_w = (self.width as u32 * 70 / 100).clamp(240, 1280);
+                        let max_h = (self.height as u32 * 70 / 100).clamp(200, 960);
+                        let _ = self.icon_tx.send(IconJob::QuickLook {
+                            entry,
+                            max_w,
+                            max_h,
+                        });
+                    }
+                    FinderEffect::ShowContextMenu {
+                        kind,
+                        window_x,
+                        window_y,
+                    } => {
+                        self.show_native_context_menu(window, kind, window_x, window_y);
+                    }
+                    FinderEffect::OpenInTerminal(dir) => {
+                        let _ = self.fs.open_in_terminal(&dir);
+                    }
+                    FinderEffect::RevealInExplorer(path) => {
+                        let _ = self.fs.reveal_in_os_explorer(&path);
+                    }
+                    FinderEffect::ShowProperties(path) => {
+                        let _ = self.fs.show_properties(&path);
+                    }
+                    FinderEffect::MinimizeWindow => window.minimize(),
+                    FinderEffect::ToggleMaximizeWindow => window.toggle_maximize(),
+                    FinderEffect::CloseWindow => {
+                        self.save_config(window);
+                        window.request_close();
+                    }
+                    FinderEffect::SaveConfig => {
+                        window.set_dark_mode(self.controller.model.config.theme == FinderThemeMode::Dark);
+                        self.save_config(window);
+                    }
+                    FinderEffect::SaveTags => {
+                        self.save_tags();
+                    }
+                }
+            }
+        }
+
+        fn show_native_context_menu(
+            &mut self,
+            window: &mut FinderWindow,
+            kind: ContextMenuKind,
+            wx: f32,
+            wy: f32,
+        ) {
+            let can_paste = self.controller.current_writable_dir().is_some()
+                && self.fs.clipboard_get_files().ok().flatten().is_some();
+            let can_create = self.controller.current_writable_dir().is_some();
+            let (is_item_menu, is_single_item, is_toolbar_tags_only, is_toolbar_more_only, active_tags, target_paths) =
+                match &kind {
+                    ContextMenuKind::Item { paths, active_tags, .. } => {
+                        (true, paths.len() == 1, false, false, active_tags.clone(), paths.clone())
+                    }
+                    ContextMenuKind::Background { .. } => {
+                        (false, false, false, false, Vec::new(), Vec::new())
+                    }
+                    ContextMenuKind::ToolbarTags { paths, active_tags } => {
+                        (false, paths.len() == 1, true, false, active_tags.clone(), paths.clone())
+                    }
+                    ContextMenuKind::ToolbarMore => {
+                        (false, false, false, true, Vec::new(), Vec::new())
+                    }
+                };
+            let mut mask = 0u8;
+            for (i, &c) in TagColor::ALL.iter().enumerate() {
+                if active_tags.contains(&c) {
+                    mask |= 1 << i;
+                }
+            }
+
+            let spec = FinderMenuSpec {
+                is_item_menu,
+                is_single_item,
+                is_toolbar_tags_only,
+                is_toolbar_more_only,
+                can_paste,
+                can_create_folder: can_create,
+                show_hidden: self.controller.model.config.show_hidden,
+                folders_first: self.controller.model.config.folders_first,
+                dark_mode: self.controller.model.config.theme == FinderThemeMode::Dark,
+                active_tags_mask: mask,
+            };
+
+            let Some(action) = window.show_context_menu(wx, wy, &spec) else {
+                return;
+            };
+
+            let mut effects = Vec::new();
+            match action {
+                FinderMenuAction::Open => {
+                    if let Some(entry) = self
+                        .controller
+                        .model
+                        .active_tab()
+                        .active_entry_for_view(self.controller.model.config.view_mode)
+                        .cloned()
+                    {
+                        if entry.is_dir {
+                            self.controller
+                                .navigate_to(FinderLocation::Directory(entry.path), &mut effects);
+                        } else {
+                            effects.push(FinderEffect::OpenPath(entry.path));
+                        }
+                    }
+                }
+                FinderMenuAction::QuickLook => {
+                    if let Some(entry) = self
+                        .controller
+                        .model
+                        .active_tab()
+                        .active_entry_for_view(self.controller.model.config.view_mode)
+                        .cloned()
+                    {
+                        self.controller.open_quick_look_for(entry, &mut effects);
+                    }
+                }
+                FinderMenuAction::NewFolder => {
+                    if let Some(parent) = self.controller.current_writable_dir() {
+                        effects.push(FinderEffect::CreateFolder { parent });
+                    }
+                }
+                FinderMenuAction::Cut => {
+                    if !target_paths.is_empty() {
+                        effects.push(FinderEffect::CutToClipboard(target_paths));
+                    }
+                }
+                FinderMenuAction::Copy => {
+                    if !target_paths.is_empty() {
+                        effects.push(FinderEffect::CopyToClipboard(target_paths));
+                    }
+                }
+                FinderMenuAction::Paste => {
+                    if let Some(dst_dir) = self.controller.current_writable_dir() {
+                        effects.push(FinderEffect::PasteFromClipboard { dst_dir });
+                    }
+                }
+                FinderMenuAction::Rename => {
+                    self.controller.start_inline_rename();
+                }
+                FinderMenuAction::Trash => {
+                    if !target_paths.is_empty() {
+                        effects.push(FinderEffect::TrashItems(target_paths));
+                    }
+                }
+                FinderMenuAction::DeletePermanent => {
+                    if !target_paths.is_empty() {
+                        effects.push(FinderEffect::DeletePermanent(target_paths));
+                    }
+                }
+                FinderMenuAction::OpenInTerminal => {
+                    let dir = target_paths
+                        .first()
+                        .and_then(|p| if p.is_dir() { Some(p.clone()) } else { p.parent().map(Path::to_path_buf) })
+                        .or_else(|| self.controller.current_writable_dir());
+                    if let Some(d) = dir {
+                        effects.push(FinderEffect::OpenInTerminal(d));
+                    }
+                }
+                FinderMenuAction::RevealInExplorer => {
+                    let target = target_paths
+                        .first()
+                        .cloned()
+                        .or_else(|| self.controller.current_writable_dir());
+                    if let Some(p) = target {
+                        effects.push(FinderEffect::RevealInExplorer(p));
+                    }
+                }
+                FinderMenuAction::Properties => {
+                    if let Some(p) = target_paths.first() {
+                        effects.push(FinderEffect::ShowProperties(p.clone()));
+                    }
+                }
+                FinderMenuAction::ToggleTheme => {
+                    self.controller.model.toggle_theme();
+                    self.controller.mark_dirty(DirtyRegion::FULL);
+                    effects.push(FinderEffect::SaveConfig);
+                }
+                FinderMenuAction::ToggleHidden => {
+                    self.controller.model.config.show_hidden = !self.controller.model.config.show_hidden;
+                    effects.push(FinderEffect::SaveConfig);
+                    self.controller.reload_active_tab(&mut effects);
+                }
+                FinderMenuAction::ToggleFoldersFirst => {
+                    self.controller.model.config.folders_first = !self.controller.model.config.folders_first;
+                    let sc = self.controller.model.config.sort_column;
+                    let so = self.controller.model.config.sort_order;
+                    let ff = self.controller.model.config.folders_first;
+                    self.controller.model.active_tab_mut().resort(sc, so, ff);
+                    self.controller.recompute_layout();
+                    self.controller.mark_dirty(DirtyRegion::CONTENT);
+                    effects.push(FinderEffect::SaveConfig);
+                }
+                FinderMenuAction::NewTab => {
+                    let loc = self.controller.model.active_tab().location.clone();
+                    let idx = self.controller.model.open_new_tab(loc.clone());
+                    let tab_id = self.controller.model.tabs[idx].id;
+                    effects.push(FinderEffect::LoadLocation { tab_id, location: loc });
+                    self.controller.recompute_layout();
+                    self.controller.mark_dirty(DirtyRegion::FULL);
+                }
+                FinderMenuAction::ToggleTag(idx) => {
+                    if let Some(&color) = TagColor::ALL.get(idx as usize) {
+                        for p in &target_paths {
+                            self.controller.model.tag_store.toggle_tag(p, color);
+                        }
+                        self.controller.model.refresh_entry_tags();
+                        self.controller.mark_dirty(DirtyRegion::CONTENT);
+                        effects.push(FinderEffect::SaveTags);
+                    }
+                }
+            }
+            self.dispatch_effects(window, effects);
+            self.render_if_dirty(window);
+        }
+
+        fn drain_worker_messages(&mut self, window: &mut FinderWindow) {
+            let mut reload_effects = Vec::new();
+            while let Ok(msg) = self.worker_rx.try_recv() {
+                match msg {
+                    WorkerMsg::LocationLoaded {
+                        tab_id,
+                        location,
+                        entries,
+                        drives,
+                        free_bytes,
+                        error,
+                    } => {
+                        let sc = self.controller.model.config.sort_column;
+                        let so = self.controller.model.config.sort_order;
+                        let ff = self.controller.model.config.folders_first;
+                        let domain_entries: Vec<FileEntry> = if let Some(drvs) = drives {
+                            drvs.iter().map(FileEntry::from_drive).collect()
+                        } else {
+                            entries
+                                .into_iter()
+                                .map(|raw| {
+                                    let tags = self.controller.model.tag_store.tags_for(&raw.path);
+                                    FileEntry::from_raw(raw, tags)
+                                })
+                                .collect()
+                        };
+                        if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
+                            && tab.location == location
+                        {
+                            tab.set_entries(domain_entries, sc, so, ff, free_bytes);
+                            tab.status_notice = error;
+                            if let Some(target_path) = self.pending_select_and_rename.take()
+                                && let Some(vis_idx) = tab
+                                    .visible_indices
+                                    .iter()
+                                    .position(|&ei| tab.entries[ei].path == target_path)
+                            {
+                                tab.selection.select_only(vis_idx);
+                                self.controller.start_inline_rename();
+                            }
+                        }
+                        self.controller.recompute_layout();
+                        self.controller.mark_dirty(DirtyRegion::FULL);
+                        self.queue_visible_icons();
+                    }
+                    WorkerMsg::MillerColumnLoaded {
+                        tab_id,
+                        col_idx,
+                        dir,
+                        entries,
+                    } => {
+                        let sc = self.controller.model.config.sort_column;
+                        let so = self.controller.model.config.sort_order;
+                        let ff = self.controller.model.config.folders_first;
+                        let mut domain_entries: Vec<FileEntry> = entries
+                            .into_iter()
+                            .map(|raw| {
+                                let tags = self.controller.model.tag_store.tags_for(&raw.path);
+                                FileEntry::from_raw(raw, tags)
+                            })
+                            .collect();
+                        finder_core::sort_entries(&mut domain_entries, sc, so, ff);
+                        if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
+                            && let Some(col) = tab.miller_columns.get_mut(col_idx)
+                            && col.path == dir
+                        {
+                            col.entries = domain_entries;
+                            col.is_loading = false;
+                        }
+                        self.controller.recompute_layout();
+                        self.controller.mark_dirty(DirtyRegion::CONTENT);
+                    }
+                    WorkerMsg::MutationDone {
+                        renamed,
+                        created_folder,
+                        notice,
+                    } => {
+                        if let Some((from, to)) = renamed {
+                            self.controller.model.tag_store.update_path(&from, &to);
+                            self.save_tags();
+                        }
+                        if let Some(new_dir) = created_folder {
+                            self.pending_select_and_rename = Some(new_dir);
+                        }
+                        if let Some(msg) = notice {
+                            self.controller.model.active_tab_mut().status_notice = Some(msg);
+                            self.controller.mark_dirty(DirtyRegion::STATUS);
+                        } else {
+                            self.controller.reload_active_tab(&mut reload_effects);
+                        }
+                    }
+                    WorkerMsg::IconReady { key, bitmap } => {
+                        self.os_icons.insert(key, bitmap);
+                        self.controller.mark_dirty(DirtyRegion::CONTENT);
+                    }
+                    WorkerMsg::QuickLookReady { path, content } => {
+                        if let Some(ref mut ql) = self.controller.model.quick_look
+                            && ql.entry.path == path
+                        {
+                            ql.content = content;
+                            self.controller.mark_dirty(DirtyRegion::FULL);
+                        }
+                    }
+                    WorkerMsg::DirectoryChanged(changed_dir) => {
+                        if self.controller.model.active_tab().location.as_dir_path()
+                            == Some(changed_dir.as_path())
+                        {
+                            self.controller.reload_active_tab(&mut reload_effects);
+                        }
+                    }
+                }
+            }
+            if !reload_effects.is_empty() {
+                self.dispatch_effects(window, reload_effects);
+            }
+        }
+
+        fn ensure_animation_timer(&mut self, window: &mut FinderWindow) {
+            let needs = self.controller.is_animating();
+            if needs != self.animating {
+                if needs {
+                    self.last_tick = Instant::now();
+                }
+                self.animating = needs;
+                window.set_animating(needs);
+            }
+        }
+
+        fn render_if_dirty(&mut self, window: &mut FinderWindow) {
+            let dirty = self.controller.take_dirty();
+            if dirty.is_empty() || self.width == 0 || self.height == 0 {
+                return;
+            }
+            let needed = self.width * self.height;
+            if self.frame_buf.len() != needed {
+                self.frame_buf.resize(needed, 0);
+            }
+            let now_local = now_local_datetime(self.controller.model.utc_offset_secs);
+            let ctx = FinderRenderContext {
+                controller: &self.controller,
+                os_icons: &self.os_icons,
+                now_local,
+            };
+            let rects = self
+                .renderer
+                .render(&ctx, dirty, self.width, self.height, &mut self.frame_buf);
+            let _ = window.present_rects(self.width as u32, self.height as u32, &self.frame_buf, &rects);
+        }
+    }
+
+    impl FinderWindowHandler for FinderApp {
+        fn is_drag_area(&self, local_x: f32, local_y: f32) -> bool {
+            self.controller.is_window_drag_area(local_x, local_y)
+        }
+
+        fn cursor_shape(&self) -> WinCursor {
+            match self.controller.cursor_shape {
+                CursorShape::Arrow => WinCursor::Arrow,
+                CursorShape::ResizeEw => WinCursor::ResizeEw,
+                CursorShape::Text => WinCursor::Text,
+            }
+        }
+
+        fn on_event(&mut self, window: &mut FinderWindow, event: FinderWindowEvent) {
+            match event {
+                FinderWindowEvent::WorkerWake => {
+                    self.drain_worker_messages(window);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::AnimationTick => {
+                    let now = Instant::now();
+                    let dt = (now - self.last_tick).as_secs_f32().clamp(0.004, 0.05);
+                    self.last_tick = now;
+                    let still = self.controller.step_animations(dt);
+                    self.render_if_dirty(window);
+                    if !still {
+                        self.animating = false;
+                        window.set_animating(false);
+                    }
+                }
+                FinderWindowEvent::PaintRequested => {
+                    self.controller.mark_dirty(DirtyRegion::FULL);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::SmokeTimeout | FinderWindowEvent::CloseRequested => {
+                    self.save_config(window);
+                    window.request_close();
+                }
+                FinderWindowEvent::ExternalDrop(paths) => {
+                    if let Some(dst_dir) = self.controller.current_writable_dir() {
+                        let _ = self.fs_tx.send(FsJob::CopyItems {
+                            sources: paths,
+                            dst_dir,
+                        });
+                    }
+                }
+                FinderWindowEvent::Resized {
+                    width,
+                    height,
+                    dpi_scale,
+                } => {
+                    self.width = width as usize;
+                    self.height = height as usize;
+                    let effects = self.controller.handle_input(UiInput::Resized {
+                        width: width as f32,
+                        height: height as f32,
+                        dpi_scale,
+                    });
+                    self.dispatch_effects(window, effects);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::FocusChanged(focused) => {
+                    let effects = self.controller.handle_input(UiInput::FocusChanged(focused));
+                    self.dispatch_effects(window, effects);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::MouseMove { x, y, mods } => {
+                    let effects = self.controller.handle_input(UiInput::PointerMove {
+                        x,
+                        y,
+                        mods: to_mods(mods),
+                    });
+                    self.dispatch_effects(window, effects);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::MouseLeave => {
+                    let effects = self.controller.handle_input(UiInput::PointerLeave);
+                    self.dispatch_effects(window, effects);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::MouseDown { x, y, button, mods } => {
+                    let btn = match button {
+                        0 => MouseButton::Left,
+                        1 => MouseButton::Right,
+                        2 => MouseButton::Middle,
+                        3 => MouseButton::Back,
+                        _ => MouseButton::Forward,
+                    };
+                    let effects = self.controller.handle_input(UiInput::PointerDown {
+                        x,
+                        y,
+                        button: btn,
+                        mods: to_mods(mods),
+                    });
+                    self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::MouseUp { x, y, button, mods } => {
+                    let btn = if button == 0 {
+                        MouseButton::Left
+                    } else {
+                        MouseButton::Right
+                    };
+                    let effects = self.controller.handle_input(UiInput::PointerUp {
+                        x,
+                        y,
+                        button: btn,
+                        mods: to_mods(mods),
+                    });
+                    self.dispatch_effects(window, effects);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::DoubleClick { x, y, mods } => {
+                    let effects = self.controller.handle_input(UiInput::DoubleClick {
+                        x,
+                        y,
+                        mods: to_mods(mods),
+                    });
+                    self.dispatch_effects(window, effects);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::Wheel {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                    mods,
+                } => {
+                    let effects = self.controller.handle_input(UiInput::Wheel {
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                        mods: to_mods(mods),
+                    });
+                    self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::KeyDown { vk, mods } => {
+                    if let Some(key) = map_vk(vk) {
+                        let effects = self.controller.handle_input(UiInput::KeyDown {
+                            key,
+                            mods: to_mods(mods),
+                        });
+                        self.dispatch_effects(window, effects);
+                        self.ensure_animation_timer(window);
+                        self.render_if_dirty(window);
+                    }
+                }
+                FinderWindowEvent::Char(ch) => {
+                    let effects = self.controller.handle_input(UiInput::CharInput(ch));
+                    self.dispatch_effects(window, effects);
+                    self.render_if_dirty(window);
+                }
+            }
+        }
+    }
+
+    fn to_mods(m: WinModifiers) -> Modifiers {
+        Modifiers {
+            ctrl: m.ctrl,
+            shift: m.shift,
+            alt: m.alt,
+        }
+    }
+
+    fn map_vk(vk: u16) -> Option<KeyCode> {
+        match vk {
+            finder_vk::UP => Some(KeyCode::Up),
+            finder_vk::DOWN => Some(KeyCode::Down),
+            finder_vk::LEFT => Some(KeyCode::Left),
+            finder_vk::RIGHT => Some(KeyCode::Right),
+            finder_vk::HOME => Some(KeyCode::Home),
+            finder_vk::END => Some(KeyCode::End),
+            finder_vk::PAGE_UP => Some(KeyCode::PageUp),
+            finder_vk::PAGE_DOWN => Some(KeyCode::PageDown),
+            finder_vk::ENTER => Some(KeyCode::Enter),
+            finder_vk::ESCAPE => Some(KeyCode::Escape),
+            finder_vk::BACKSPACE => Some(KeyCode::Backspace),
+            finder_vk::DELETE => Some(KeyCode::Delete),
+            finder_vk::SPACE => Some(KeyCode::Space),
+            finder_vk::TAB => Some(KeyCode::Tab),
+            finder_vk::F2 => Some(KeyCode::F2),
+            finder_vk::F5 => Some(KeyCode::F5),
+            0x30..=0x39 => Some(KeyCode::Char((vk as u8) as char)),
+            0x41..=0x5A => Some(KeyCode::Char(((vk as u8) as char).to_ascii_lowercase())),
+            0xBE => Some(KeyCode::Char('.')),
+            _ => None,
+        }
+    }
+
+    pub fn run() -> anyhow::Result<()> {
+        enable_per_monitor_v2();
+        let cli = CliArgs::parse();
+
+        let base_dir = appdata_dir();
+        let config_path = base_dir.join("finder.json");
+        let tags_path = base_dir.join("finder_tags.json");
+
+        let mut config = FinderConfig::load_or_create(&config_path);
+        if let Some(theme) = cli.theme_override {
+            config.theme = theme;
+        }
+        let tag_store = TagStore::load_or_default(&tags_path);
+        let fs = Win32Filesystem;
+
+        // Discover well-known user folders and live volumes for the sidebar.
+        let mut known_folders = Vec::new();
+        for (kind, default_label) in [
+            (KnownFolderKind::Desktop, "Desktop"),
+            (KnownFolderKind::Documents, "Documents"),
+            (KnownFolderKind::Downloads, "Downloads"),
+            (KnownFolderKind::Pictures, "Pictures"),
+            (KnownFolderKind::Music, "Music"),
+            (KnownFolderKind::Videos, "Videos"),
+            (KnownFolderKind::Home, "Home"),
+            (KnownFolderKind::OneDrive, "OneDrive"),
+        ] {
+            if let Some(path) = fs.known_folder_path(kind) {
+                let label = if kind == KnownFolderKind::Home {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(default_label)
+                        .to_string()
+                } else {
+                    default_label.to_string()
+                };
+                known_folders.push((kind, label, path));
+            }
+        }
+        let drives = fs.list_drives().unwrap_or_default();
+
+        let home_dir = fs
+            .known_folder_path(KnownFolderKind::Home)
+            .or_else(|| drives.first().map(|d| d.root_path.clone()))
+            .unwrap_or_else(|| PathBuf::from(r"C:\"));
+        let start_dir = cli.initial_path.unwrap_or(home_dir);
+        let initial_location = FinderLocation::Directory(start_dir);
+
+        let monitor = primary_monitor_metrics();
+        let default_w = 1140;
+        let default_h = 700;
+        let win_rect = config.window_rect.filter(|r| r.width >= 680 && r.height >= 420).unwrap_or_else(|| {
+            ScreenRect::new(
+                monitor.work_area.x + (monitor.work_area.width - default_w) / 2,
+                monitor.work_area.y + (monitor.work_area.height - default_h) / 2,
+                default_w,
+                default_h,
+            )
+        });
+
+        let mut model = FinderModel::new(
+            config,
+            tag_store,
+            initial_location.clone(),
+            local_utc_offset_secs(),
+        );
+        model.rebuild_sidebar(&known_folders, drives);
+
+        let dark_mode = model.config.theme == FinderThemeMode::Dark;
+        let mut window = FinderWindow::create(
+            win_rect,
+            &format!("{} - Mako Finder", model.active_tab().title()),
+            dark_mode,
+        )
+        .context("failed to create Finder window")?;
+
+        if let Some(ms) = cli.smoke_test_ms {
+            window.start_smoke_timer(ms);
+        }
+
+        let (cw, ch, dpi_scale) = window.client_size_and_dpi();
+        let fonts = Win32FontSource.load_ui_fonts();
+        let renderer = FinderRenderer::new(&fonts);
+        let controller = FinderController::new(model, cw as f32, ch as f32, dpi_scale);
+
+        let wake = window.wake_handle();
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let (fs_tx, fs_rx) = mpsc::channel();
+        let (icon_tx, icon_rx) = mpsc::channel();
+        let search_gen = Arc::new(AtomicU64::new(0));
+
+        spawn_fs_worker(fs_rx, worker_tx.clone(), wake, Arc::clone(&search_gen));
+        spawn_icon_worker(icon_rx, worker_tx.clone(), wake);
+
+        let initial_tab_id = controller.model.active_tab().id;
+        let show_hidden = controller.model.config.show_hidden;
+        let _ = fs_tx.send(FsJob::LoadLocation {
+            tab_id: initial_tab_id,
+            location: initial_location,
+            show_hidden,
+            tagged_paths: Vec::new(),
+        });
+
+        let mut app = FinderApp {
+            config_path,
+            tags_path,
+            controller,
+            renderer,
+            fs,
+            fs_tx,
+            icon_tx,
+            worker_rx,
+            worker_tx_clone: worker_tx,
+            wake,
+            search_gen,
+            watcher: None,
+            watched_dir: None,
+            os_icons: HashMap::with_capacity(64),
+            requested_icons: HashSet::with_capacity(64),
+            pending_select_and_rename: None,
+            frame_buf: vec![0u32; (cw as usize) * (ch as usize)],
+            width: cw as usize,
+            height: ch as usize,
+            last_tick: Instant::now(),
+            animating: false,
+        };
+        app.sync_watcher();
+        app.render_if_dirty(&mut window);
+        window.run_event_loop(&mut app);
+        Ok(())
+    }
+}
