@@ -1,0 +1,570 @@
+//! Fast clipped 2D premultiplied-BGRA drawing primitives with analytic anti-aliasing.
+
+use shell_core::IconBitmap;
+use shell_ui::RectF;
+use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
+use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
+
+/// Integer pixel clipping rectangle `[x0, x1) x [y0, y1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl ClipRect {
+    pub fn from_size(w: usize, h: usize) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            x1: w as i32,
+            y1: h as i32,
+        }
+    }
+
+    pub fn from_rect_f(r: RectF) -> Self {
+        Self {
+            x0: r.x.floor() as i32,
+            y0: r.y.floor() as i32,
+            x1: r.right().ceil() as i32,
+            y1: r.bottom().ceil() as i32,
+        }
+    }
+
+    #[inline]
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+}
+
+/// Mutable view over a top-down 32-bit `0xAARRGGBB` (BGRA little-endian) framebuffer with clipping.
+pub struct Canvas<'a> {
+    pub pixels: &'a mut [u32],
+    pub width: usize,
+    pub height: usize,
+    pub clip: ClipRect,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u32], width: usize, height: usize) -> Self {
+        Self {
+            pixels,
+            width,
+            height,
+            clip: ClipRect::from_size(width, height),
+        }
+    }
+
+    pub fn with_clip(&mut self, rect: ClipRect) -> Canvas<'_> {
+        let clip = self.clip.intersect(rect);
+        Canvas {
+            pixels: self.pixels,
+            width: self.width,
+            height: self.height,
+            clip,
+        }
+    }
+
+    #[inline]
+    pub fn blend_pixel(&mut self, x: i32, y: i32, premul_argb: u32) {
+        if x < self.clip.x0 || x >= self.clip.x1 || y < self.clip.y0 || y >= self.clip.y1 {
+            return;
+        }
+        let idx = (y as usize) * self.width + (x as usize);
+        self.pixels[idx] = blend_premul_over(self.pixels[idx], premul_argb);
+    }
+
+    /// Fills an axis-aligned rectangle with straight-alpha `argb` (`0xAARRGGBB`).
+    pub fn fill_rect(&mut self, rect: RectF, argb: u32) {
+        let a = (argb >> 24) & 0xFF;
+        if a == 0 {
+            return;
+        }
+        let bounds = ClipRect::from_rect_f(rect).intersect(self.clip);
+        if bounds.is_empty() {
+            return;
+        }
+        if a == 255 {
+            let solid = argb;
+            for y in bounds.y0..bounds.y1 {
+                let row = (y as usize) * self.width;
+                self.pixels[row + bounds.x0 as usize..row + bounds.x1 as usize].fill(solid);
+            }
+        } else {
+            let premul = straight_to_premul(argb);
+            for y in bounds.y0..bounds.y1 {
+                let row = (y as usize) * self.width;
+                for px in &mut self.pixels[row + bounds.x0 as usize..row + bounds.x1 as usize] {
+                    *px = blend_premul_over(*px, premul);
+                }
+            }
+        }
+    }
+
+    /// Fast analytic anti-aliased rounded rectangle fill (interior rows use `slice::fill`).
+    pub fn fill_rounded_rect(&mut self, rect: RectF, radius: f32, argb: u32) {
+        let alpha_u8 = (argb >> 24) & 0xFF;
+        if alpha_u8 == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let r = radius.clamp(0.0, (rect.width * 0.5).min(rect.height * 0.5));
+        if r <= 0.5 {
+            self.fill_rect(rect, argb);
+            return;
+        }
+        let bounds = ClipRect::from_rect_f(RectF::new(
+            rect.x - 1.0,
+            rect.y - 1.0,
+            rect.width + 2.0,
+            rect.height + 2.0,
+        ))
+        .intersect(self.clip);
+        if bounds.is_empty() {
+            return;
+        }
+
+        let base_a = alpha_u8 as f32 / 255.0;
+        let col = ColorRgb::from_xrgb(argb & 0x00FF_FFFF);
+        let full_premul = pack_premul_argb(col, base_a);
+        let is_opaque = alpha_u8 == 255;
+
+        let cx = rect.center_x();
+        let cy = rect.center_y();
+        let half_x = rect.width * 0.5;
+        let half_y = rect.height * 0.5;
+        let inner_x = (half_x - r).max(0.0);
+        let inner_y = (half_y - r).max(0.0);
+
+        // Interior fast span X bounds
+        let fast_x0 = (rect.x + r + 1.0).ceil() as i32;
+        let fast_x1 = (rect.right() - r - 1.0).floor() as i32;
+        let fast_y0 = (rect.y + r + 1.0).ceil() as i32;
+        let fast_y1 = (rect.bottom() - r - 1.0).floor() as i32;
+
+        for y in bounds.y0..bounds.y1 {
+            let fy = y as f32 + 0.5;
+            let row_off = (y as usize) * self.width;
+            let dy = (fy - cy).abs();
+            let in_mid_y = y >= fast_y0 && y < fast_y1;
+
+            if in_mid_y {
+                // Only edge pixels near left/right borders need AA; interior is pure solid fill!
+                let lx0 = bounds.x0;
+                let lx1 = ((rect.x + 1.5).ceil() as i32).clamp(bounds.x0, bounds.x1);
+                let rx0 = ((rect.right() - 1.5).floor() as i32).clamp(lx1, bounds.x1);
+                let rx1 = bounds.x1;
+
+                for x in lx0..lx1 {
+                    let fx = x as f32 + 0.5;
+                    let d = (fx - cx).abs() - half_x;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 1e-3 {
+                        let idx = row_off + x as usize;
+                        self.pixels[idx] =
+                            blend_premul_over(self.pixels[idx], pack_premul_argb(col, base_a * cov));
+                    }
+                }
+                if lx1 < rx0 {
+                    let slice = &mut self.pixels[row_off + lx1 as usize..row_off + rx0 as usize];
+                    if is_opaque {
+                        slice.fill(full_premul);
+                    } else {
+                        for px in slice {
+                            *px = blend_premul_over(*px, full_premul);
+                        }
+                    }
+                }
+                for x in rx0..rx1 {
+                    let fx = x as f32 + 0.5;
+                    let d = (fx - cx).abs() - half_x;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 1e-3 {
+                        let idx = row_off + x as usize;
+                        self.pixels[idx] =
+                            blend_premul_over(self.pixels[idx], pack_premul_argb(col, base_a * cov));
+                    }
+                }
+                continue;
+            }
+
+            let qy = (dy - inner_y).max(0.0);
+            for x in bounds.x0..bounds.x1 {
+                if x >= fast_x0 && x < fast_x1 && dy <= half_y - 1.0 {
+                    let idx = row_off + x as usize;
+                    if is_opaque {
+                        self.pixels[idx] = full_premul;
+                    } else {
+                        self.pixels[idx] = blend_premul_over(self.pixels[idx], full_premul);
+                    }
+                    continue;
+                }
+                let fx = x as f32 + 0.5;
+                let dx = (fx - cx).abs();
+                let qx = (dx - inner_x).max(0.0);
+                let d = if qx > 0.0 || qy > 0.0 {
+                    (qx * qx + qy * qy).sqrt() - r
+                } else {
+                    (dx - half_x).max(dy - half_y)
+                };
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 1e-3 {
+                    let idx = row_off + x as usize;
+                    self.pixels[idx] =
+                        blend_premul_over(self.pixels[idx], pack_premul_argb(col, base_a * cov));
+                }
+            }
+        }
+    }
+
+    /// Renders a soft macOS drop shadow behind a rounded rectangle (used for floating sidebar & Quick Look).
+    pub fn draw_rounded_shadow(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        spread: f32,
+        offset_y: f32,
+        argb: u32,
+    ) {
+        let base_a = ((argb >> 24) & 0xFF) as f32 / 255.0;
+        if base_a <= 1e-3 || spread <= 0.5 {
+            return;
+        }
+        let col = ColorRgb::from_xrgb(argb & 0x00FF_FFFF);
+        let shifted = RectF::new(rect.x, rect.y + offset_y, rect.width, rect.height);
+        let bounds = ClipRect::from_rect_f(RectF::new(
+            shifted.x - spread,
+            shifted.y - spread,
+            shifted.width + spread * 2.0,
+            shifted.height + spread * 2.0,
+        ))
+        .intersect(self.clip);
+        if bounds.is_empty() {
+            return;
+        }
+
+        let cx = shifted.center_x();
+        let cy = shifted.center_y();
+        let half_x = shifted.width * 0.5;
+        let half_y = shifted.height * 0.5;
+        let r = radius.clamp(0.0, half_x.min(half_y));
+        let inner_x = (half_x - r).max(0.0);
+        let inner_y = (half_y - r).max(0.0);
+        let inv_spread = 1.0 / spread;
+
+        for y in bounds.y0..bounds.y1 {
+            let fy = y as f32 + 0.5;
+            let dy = (fy - cy).abs();
+            let qy = (dy - inner_y).max(0.0);
+            let row_off = (y as usize) * self.width;
+            for x in bounds.x0..bounds.x1 {
+                let fx = x as f32 + 0.5;
+                let dx = (fx - cx).abs();
+                // Skip interior pixels completely covered by the foreground panel.
+                if dx < inner_x && dy < half_y - 2.0 {
+                    continue;
+                }
+                let qx = (dx - inner_x).max(0.0);
+                let d = if qx > 0.0 || qy > 0.0 {
+                    (qx * qx + qy * qy).sqrt() - r
+                } else {
+                    (dx - half_x).max(dy - half_y)
+                };
+                if d > -1.0 && d < spread {
+                    let t = (1.0 - (d.max(0.0) * inv_spread)).clamp(0.0, 1.0);
+                    let a = t * t * base_a;
+                    if a > 1e-3 {
+                        let idx = row_off + x as usize;
+                        self.pixels[idx] =
+                            blend_premul_over(self.pixels[idx], pack_premul_argb(col, a));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws the signature macOS Tahoe 1px inner specular glass rim (top brighter -> bottom subtle)
+    /// using continuous superellipse/rounded SDF for liquid-glass fidelity.
+    pub fn stroke_rounded_rect_specular(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        top_argb: u32,
+        bottom_argb: u32,
+    ) {
+        if rect.width <= 2.0 || rect.height <= 2.0 {
+            return;
+        }
+        let bounds = ClipRect::from_rect_f(RectF::new(
+            rect.x - 1.5,
+            rect.y - 1.5,
+            rect.width + 3.0,
+            rect.height + 3.0,
+        ))
+        .intersect(self.clip);
+        if bounds.is_empty() {
+            return;
+        }
+
+        let top_a = ((top_argb >> 24) & 0xFF) as f32 / 255.0;
+        let bot_a = ((bottom_argb >> 24) & 0xFF) as f32 / 255.0;
+        let top_col = ColorRgb::from_xrgb(top_argb & 0x00FF_FFFF);
+        let bot_col = ColorRgb::from_xrgb(bottom_argb & 0x00FF_FFFF);
+
+        let cx = rect.center_x();
+        let cy = rect.center_y();
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+        let r = radius.clamp(1.0, half.x.min(half.y));
+        let inv_h = 1.0 / rect.height.max(1.0);
+
+        for y in bounds.y0..bounds.y1 {
+            let fy = y as f32 + 0.5;
+            let vt = ((fy - rect.y) * inv_h).clamp(0.0, 1.0);
+            let a_line = top_a + (bot_a - top_a) * vt;
+            if a_line <= 1e-3 {
+                continue;
+            }
+            let col = top_col.lerp(bot_col, vt);
+            let dy = (fy - cy).abs();
+            let row_off = (y as usize) * self.width;
+
+            for x in bounds.x0..bounds.x1 {
+                let fx = x as f32 + 0.5;
+                let dx = (fx - cx).abs();
+                // Fast interior reject: skip everything not within 2.5px of the rim!
+                if dx < half.x - r.max(3.0) && dy < half.y - 3.0 {
+                    continue;
+                }
+                let (d, _) = sdf_rounded_squircle_with_grad(
+                    Vec2::new(fx - cx, fy - cy),
+                    half,
+                    r,
+                    2.6,
+                );
+                if d > -1.6 && d < 0.4 {
+                    let ring = (1.0 - ((d + 0.55).abs() / 0.85)).clamp(0.0, 1.0);
+                    let a = ring * a_line;
+                    if a > 1e-3 {
+                        let idx = row_off + x as usize;
+                        self.pixels[idx] =
+                            blend_premul_over(self.pixels[idx], pack_premul_argb(col, a));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws an anti-aliased solid circle.
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, argb: u32) {
+        let base_a = ((argb >> 24) & 0xFF) as f32 / 255.0;
+        if base_a <= 1e-3 || radius <= 0.1 {
+            return;
+        }
+        let col = ColorRgb::from_xrgb(argb & 0x00FF_FFFF);
+        let bounds = ClipRect::from_rect_f(RectF::new(
+            cx - radius - 1.5,
+            cy - radius - 1.5,
+            (radius + 1.5) * 2.0,
+            (radius + 1.5) * 2.0,
+        ))
+        .intersect(self.clip);
+        if bounds.is_empty() {
+            return;
+        }
+        for y in bounds.y0..bounds.y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            let row_off = (y as usize) * self.width;
+            for x in bounds.x0..bounds.x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let d = (dx * dx + dy * dy).sqrt() - radius;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 1e-3 {
+                    let idx = row_off + x as usize;
+                    self.pixels[idx] =
+                        blend_premul_over(self.pixels[idx], pack_premul_argb(col, base_a * cov));
+                }
+            }
+        }
+    }
+
+    /// Blits a premultiplied `IconBitmap` into `dst_rect` with bilinear/area filtering and clipping.
+    pub fn blit_bitmap(&mut self, bmp: &IconBitmap, dst_rect: RectF, opacity: f32) {
+        if !bmp.is_valid() || opacity <= 1e-3 || dst_rect.width <= 0.0 || dst_rect.height <= 0.0 {
+            return;
+        }
+        let bounds = ClipRect::from_rect_f(dst_rect).intersect(self.clip);
+        if bounds.is_empty() {
+            return;
+        }
+
+        let sw = bmp.width as usize;
+        let sh = bmp.height as usize;
+
+        // Ultra-fast 1:1 exact integer blit path (common for pre-cached 16px/18px/56px icons!).
+        if (dst_rect.width - sw as f32).abs() < 0.1
+            && (dst_rect.height - sh as f32).abs() < 0.1
+            && (opacity - 1.0).abs() < 1e-3
+        {
+            let ox = dst_rect.x.round() as i32;
+            let oy = dst_rect.y.round() as i32;
+            for y in bounds.y0..bounds.y1 {
+                let sy = y - oy;
+                if sy < 0 || sy >= sh as i32 {
+                    continue;
+                }
+                let src_row = &bmp.bgra_premul[(sy as usize) * sw..(sy as usize + 1) * sw];
+                let dst_row = (y as usize) * self.width;
+                for x in bounds.x0..bounds.x1 {
+                    let sx = x - ox;
+                    if sx >= 0 && sx < sw as i32 {
+                        let px = src_row[sx as usize];
+                        if px != 0 {
+                            let idx = dst_row + x as usize;
+                            self.pixels[idx] = blend_premul_over(self.pixels[idx], px);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Smooth bilinear filter when scaling (e.g. Quick Look images or resized thumbnails).
+        let scale_x = sw as f32 / dst_rect.width.max(1.0);
+        let scale_y = sh as f32 / dst_rect.height.max(1.0);
+        let max_sx = (sw - 1) as f32;
+        let max_sy = (sh - 1) as f32;
+
+        for y in bounds.y0..bounds.y1 {
+            let fy = y as f32 + 0.5;
+            let sy = ((fy - dst_rect.y) * scale_y - 0.5).clamp(0.0, max_sy);
+            let iy0 = sy as usize;
+            let iy1 = (iy0 + 1).min(sh - 1);
+            let ty = sy - iy0 as f32;
+            let ity = 1.0 - ty;
+            let srow0 = &bmp.bgra_premul[iy0 * sw..(iy0 + 1) * sw];
+            let srow1 = &bmp.bgra_premul[iy1 * sw..(iy1 + 1) * sw];
+            let drow = (y as usize) * self.width;
+
+            for x in bounds.x0..bounds.x1 {
+                let fx = x as f32 + 0.5;
+                let sx = ((fx - dst_rect.x) * scale_x - 0.5).clamp(0.0, max_sx);
+                let ix0 = sx as usize;
+                let ix1 = (ix0 + 1).min(sw - 1);
+                let tx = sx - ix0 as f32;
+                let itx = 1.0 - tx;
+
+                let p00 = srow0[ix0];
+                let p10 = srow0[ix1];
+                let p01 = srow1[ix0];
+                let p11 = srow1[ix1];
+                if (p00 | p10 | p01 | p11) == 0 {
+                    continue;
+                }
+
+                let w00 = itx * ity * opacity;
+                let w10 = tx * ity * opacity;
+                let w01 = itx * ty * opacity;
+                let w11 = tx * ty * opacity;
+
+                let a = (((p00 >> 24) & 0xFF) as f32 * w00
+                    + ((p10 >> 24) & 0xFF) as f32 * w10
+                    + ((p01 >> 24) & 0xFF) as f32 * w01
+                    + ((p11 >> 24) & 0xFF) as f32 * w11
+                    + 0.5) as u32;
+                if a == 0 {
+                    continue;
+                }
+                let a = a.min(255);
+                let r = (((p00 >> 16) & 0xFF) as f32 * w00
+                    + ((p10 >> 16) & 0xFF) as f32 * w10
+                    + ((p01 >> 16) & 0xFF) as f32 * w01
+                    + ((p11 >> 16) & 0xFF) as f32 * w11
+                    + 0.5) as u32;
+                let g = (((p00 >> 8) & 0xFF) as f32 * w00
+                    + ((p10 >> 8) & 0xFF) as f32 * w10
+                    + ((p01 >> 8) & 0xFF) as f32 * w01
+                    + ((p11 >> 8) & 0xFF) as f32 * w11
+                    + 0.5) as u32;
+                let b = ((p00 & 0xFF) as f32 * w00
+                    + (p10 & 0xFF) as f32 * w10
+                    + (p01 & 0xFF) as f32 * w01
+                    + (p11 & 0xFF) as f32 * w11
+                    + 0.5) as u32;
+
+                let sampled = (a << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
+                let idx = drow + x as usize;
+                self.pixels[idx] = blend_premul_over(self.pixels[idx], sampled);
+            }
+        }
+    }
+
+    /// Blits a single-channel alpha mask bitmap tinted with `argb` (used for monochrome SF icons & glyphs).
+    pub fn blit_alpha_mask(
+        &mut self,
+        mask: &[u8],
+        mask_w: usize,
+        mask_h: usize,
+        origin_x: i32,
+        origin_y: i32,
+        argb: u32,
+    ) {
+        let base_a = (argb >> 24) & 0xFF;
+        if base_a == 0 || mask_w == 0 || mask_h == 0 {
+            return;
+        }
+        let r = (argb >> 16) & 0xFF;
+        let g = (argb >> 8) & 0xFF;
+        let b = argb & 0xFF;
+
+        let bx0 = origin_x.max(self.clip.x0);
+        let by0 = origin_y.max(self.clip.y0);
+        let bx1 = (origin_x + mask_w as i32).min(self.clip.x1);
+        let by1 = (origin_y + mask_h as i32).min(self.clip.y1);
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+
+        for y in by0..by1 {
+            let my = (y - origin_y) as usize;
+            let mrow = &mask[my * mask_w..(my + 1) * mask_w];
+            let drow = (y as usize) * self.width;
+            for x in bx0..bx1 {
+                let cov = mrow[(x - origin_x) as usize] as u32;
+                if cov == 0 {
+                    continue;
+                }
+                let eff_a = (cov * base_a + 127) / 255;
+                if eff_a == 0 {
+                    continue;
+                }
+                let pr = (r * eff_a + 127) / 255;
+                let pg = (g * eff_a + 127) / 255;
+                let pb = (b * eff_a + 127) / 255;
+                let src = (eff_a << 24) | (pr << 16) | (pg << 8) | pb;
+                let idx = drow + x as usize;
+                self.pixels[idx] = blend_premul_over(self.pixels[idx], src);
+            }
+        }
+    }
+}
+
+/// Converts a straight-alpha `0xAARRGGBB` color to premultiplied `0xAARRGGBB`.
+#[inline]
+pub fn straight_to_premul(argb: u32) -> u32 {
+    let a = (argb >> 24) & 0xFF;
+    let r = (((argb >> 16) & 0xFF) * a + 127) / 255;
+    let g = (((argb >> 8) & 0xFF) * a + 127) / 255;
+    let b = ((argb & 0xFF) * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}

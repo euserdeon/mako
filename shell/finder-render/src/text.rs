@@ -1,0 +1,453 @@
+//! High-performance TrueType grayscale text engine backed by `fontdue` and a cached glyph atlas.
+//!
+//! Produces crisp macOS CoreText-like grayscale antialiasing with gamma-aware coverage
+//! shaping, automatic ellipsis truncation (`...`), and zero per-frame rasterization after warm-up.
+
+use std::collections::HashMap;
+
+use fontdue::{Font, FontSettings, Metrics};
+use shell_ports::SystemFonts;
+use shell_render::font::{draw_text_premul as fallback_draw_text, measure_text_width as fallback_measure};
+use shell_ui::RectF;
+
+use crate::primitives::{Canvas, ClipRect};
+
+/// Typography weight / family slot used across Finder UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontFace {
+    Regular,
+    Semibold,
+    Mono,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    face: FontFace,
+    ch: char,
+    /// Size quantized in half-pixels (`(px * 2.0).round() as u16`).
+    size_half_px: u16,
+}
+
+#[derive(Debug, Clone)]
+struct CachedGlyph {
+    metrics: Metrics,
+    bitmap: Vec<u8>,
+}
+
+/// Cached TrueType glyph rasterizer & layout helper.
+pub struct TextEngine {
+    regular: Option<Font>,
+    semibold: Option<Font>,
+    mono: Option<Font>,
+    cache: HashMap<GlyphKey, CachedGlyph>,
+    /// Gentle stem-darkening gamma LUT for crisp macOS-like legibility on dark & light backgrounds.
+    gamma_lut: [u8; 256],
+}
+
+impl Default for TextEngine {
+    fn default() -> Self {
+        Self::from_system_fonts(&SystemFonts::default())
+    }
+}
+
+impl TextEngine {
+    pub fn from_system_fonts(fonts: &SystemFonts) -> Self {
+        let settings = FontSettings {
+            collection_index: 0,
+            scale: 40.0,
+            ..FontSettings::default()
+        };
+        let regular = (!fonts.regular.is_empty())
+            .then(|| Font::from_bytes(fonts.regular.as_slice(), settings).ok())
+            .flatten();
+        let semibold = (!fonts.semibold.is_empty())
+            .then(|| Font::from_bytes(fonts.semibold.as_slice(), settings).ok())
+            .flatten();
+        let mono = (!fonts.mono.is_empty())
+            .then(|| Font::from_bytes(fonts.mono.as_slice(), settings).ok())
+            .flatten();
+
+        // Slight coverage lift (`x^0.86`) prevents thin stems at 12–13px from washing out on dark surfaces.
+        let mut gamma_lut = [0u8; 256];
+        for (i, slot) in gamma_lut.iter_mut().enumerate() {
+            let v = i as f32 / 255.0;
+            *slot = (v.powf(0.86) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+
+        Self {
+            regular,
+            semibold,
+            mono,
+            cache: HashMap::with_capacity(512),
+            gamma_lut,
+        }
+    }
+
+    pub fn has_truetype(&self) -> bool {
+        self.regular.is_some()
+    }
+
+    pub fn has_mono(&self) -> bool {
+        self.mono.is_some()
+    }
+
+    /// Installs the monospace TrueType face lazily on first Quick Look text preview.
+    pub fn set_mono_font(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.mono.is_some() {
+            return;
+        }
+        let settings = FontSettings {
+            collection_index: 0,
+            scale: 40.0,
+            ..FontSettings::default()
+        };
+        if let Ok(font) = Font::from_bytes(bytes, settings) {
+            self.mono = Some(font);
+        }
+    }
+
+    fn font_for(&self, face: FontFace) -> Option<&Font> {
+        match face {
+            FontFace::Regular => self.regular.as_ref(),
+            FontFace::Semibold => self.semibold.as_ref().or(self.regular.as_ref()),
+            FontFace::Mono => self.mono.as_ref().or(self.regular.as_ref()),
+        }
+    }
+
+    fn get_or_rasterize(&mut self, face: FontFace, ch: char, size_px: f32) -> Option<&CachedGlyph> {
+        let size_half_px = (size_px.clamp(8.0, 72.0) * 2.0).round() as u16;
+        let key = GlyphKey {
+            face,
+            ch,
+            size_half_px,
+        };
+        if !self.cache.contains_key(&key) {
+            // Bound cache memory on very long sessions with diverse Unicode filenames.
+            if self.cache.len() > 8192 {
+                self.cache.clear();
+            }
+            let font = self.font_for(face)?;
+            let actual_px = (size_half_px as f32) * 0.5;
+            let (metrics, mut bitmap) = font.rasterize(ch, actual_px);
+            for cov in &mut bitmap {
+                *cov = self.gamma_lut[*cov as usize];
+            }
+            self.cache.insert(key, CachedGlyph { metrics, bitmap });
+        }
+        self.cache.get(&key)
+    }
+
+    /// Measures horizontal advance width of `text` in pixels.
+    pub fn measure_width(&mut self, text: &str, face: FontFace, size_px: f32) -> f32 {
+        if !self.has_truetype() {
+            let scale = (size_px / 9.0).round().max(1.0) as usize;
+            return fallback_measure(text, scale) as f32;
+        }
+        let mut width = 0.0_f32;
+        for ch in text.chars() {
+            if let Some(g) = self.get_or_rasterize(face, ch, size_px) {
+                width += g.metrics.advance_width;
+            }
+        }
+        width
+    }
+
+    /// Draws single-line text clipped to `max_width` (with automatic `"…"` truncation),
+    /// vertically centered inside `rect`.
+    pub fn draw_text_in_rect(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        rect: RectF,
+        face: FontFace,
+        size_px: f32,
+        argb: u32,
+    ) {
+        if text.is_empty() || rect.width <= 4.0 || rect.height <= 4.0 {
+            return;
+        }
+        let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
+        let display = self.ellipsize(text, face, size_px, rect.width);
+        let baseline_y = rect.center_y() + size_px * 0.34;
+        self.draw_baseline(&mut sub, &display, rect.x, baseline_y, face, size_px, argb);
+    }
+
+    /// Draws right-aligned single-line text vertically centered inside `rect` (used for Size column).
+    pub fn draw_text_right(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        rect: RectF,
+        face: FontFace,
+        size_px: f32,
+        argb: u32,
+    ) {
+        if text.is_empty() || rect.width <= 4.0 {
+            return;
+        }
+        let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
+        let display = self.ellipsize(text, face, size_px, rect.width);
+        let tw = self.measure_width(&display, face, size_px);
+        let x = (rect.right() - tw).max(rect.x);
+        let baseline_y = rect.center_y() + size_px * 0.34;
+        self.draw_baseline(&mut sub, &display, x, baseline_y, face, size_px, argb);
+    }
+
+    /// Draws horizontally & vertically centered single-line text inside `rect`.
+    pub fn draw_text_centered(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        rect: RectF,
+        face: FontFace,
+        size_px: f32,
+        argb: u32,
+    ) {
+        if text.is_empty() || rect.width <= 4.0 {
+            return;
+        }
+        let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
+        let display = self.ellipsize(text, face, size_px, rect.width);
+        let tw = self.measure_width(&display, face, size_px);
+        let x = rect.x + ((rect.width - tw) * 0.5).max(0.0);
+        let baseline_y = rect.center_y() + size_px * 0.34;
+        self.draw_baseline(&mut sub, &display, x, baseline_y, face, size_px, argb);
+    }
+
+    /// Draws up to 2 centered lines of text (used for Icon/Grid View filenames).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_two_lines_centered(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        rect: RectF,
+        face: FontFace,
+        size_px: f32,
+        argb: u32,
+        selected_pill_bg: Option<u32>,
+    ) {
+        if text.is_empty() || rect.width <= 8.0 {
+            return;
+        }
+        let max_w = rect.width;
+        let (line1, line2) = self.split_two_lines(text, face, size_px, max_w);
+        let line_h = (size_px * 1.28).round();
+
+        for (i, line) in [&line1, &line2].iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let tw = self.measure_width(line, face, size_px).min(max_w);
+            let lx = rect.x + ((max_w - tw) * 0.5).max(0.0);
+            let ly = rect.y + (i as f32) * line_h;
+            if let Some(pill_bg) = selected_pill_bg {
+                let pad_x = 5.0;
+                canvas.fill_rounded_rect(
+                    RectF::new(
+                        (lx - pad_x).max(rect.x),
+                        ly,
+                        (tw + pad_x * 2.0).min(rect.width),
+                        line_h,
+                    ),
+                    4.0,
+                    pill_bg,
+                );
+            }
+            let mut sub = canvas.with_clip(ClipRect::from_rect_f(RectF::new(
+                rect.x, ly, rect.width, line_h + 2.0,
+            )));
+            self.draw_baseline(&mut sub, line, lx, ly + size_px * 0.92, face, size_px, argb);
+        }
+    }
+
+    /// Draws an editable text field with optional selection highlight and caret (for inline rename & search).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_editable_text(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        rect: RectF,
+        face: FontFace,
+        size_px: f32,
+        text_argb: u32,
+        selection: Option<(usize, usize)>,
+        selection_bg: u32,
+        cursor_char: usize,
+        caret_argb: u32,
+    ) {
+        let mut sub = canvas.with_clip(ClipRect::from_rect_f(rect));
+        let mut char_xs = Vec::with_capacity(text.chars().count() + 1);
+        let mut x_acc = 0.0_f32;
+        char_xs.push(0.0);
+        for ch in text.chars() {
+            let adv = if self.has_truetype() {
+                self.get_or_rasterize(face, ch, size_px)
+                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
+            } else {
+                6.0
+            };
+            x_acc += adv;
+            char_xs.push(x_acc);
+        }
+
+        let cur_idx = cursor_char.min(char_xs.len().saturating_sub(1));
+        let caret_rel_x = char_xs[cur_idx];
+        // Pan text left if caret exceeds available field width.
+        let scroll_x = (caret_rel_x - (rect.width - 8.0)).max(0.0);
+        let draw_x = rect.x + 4.0 - scroll_x;
+
+        if let Some((a, b)) = selection {
+            let lo = a.min(b).min(char_xs.len().saturating_sub(1));
+            let hi = a.max(b).min(char_xs.len().saturating_sub(1));
+            if hi > lo {
+                let sx0 = draw_x + char_xs[lo];
+                let sx1 = draw_x + char_xs[hi];
+                sub.fill_rounded_rect(
+                    RectF::new(sx0, rect.y + 2.0, (sx1 - sx0).max(2.0), (rect.height - 4.0).max(6.0)),
+                    3.0,
+                    selection_bg,
+                );
+            }
+        }
+
+        let baseline_y = rect.center_y() + size_px * 0.34;
+        self.draw_baseline(&mut sub, text, draw_x, baseline_y, face, size_px, text_argb);
+
+        // Crisp 1.5px caret
+        let cx = (draw_x + caret_rel_x).round();
+        sub.fill_rect(
+            RectF::new(cx, rect.y + 3.0, 1.5, (rect.height - 6.0).max(8.0)),
+            caret_argb,
+        );
+    }
+
+    /// Truncates `text` to fit within `max_width`, appending `"…"` if truncated.
+    pub fn ellipsize(&mut self, text: &str, face: FontFace, size_px: f32, max_width: f32) -> String {
+        if self.measure_width(text, face, size_px) <= max_width {
+            return text.to_string();
+        }
+        let ellipsis = "...";
+        let ell_w = self.measure_width(ellipsis, face, size_px);
+        let budget = (max_width - ell_w).max(0.0);
+        let mut out = String::new();
+        let mut acc = 0.0_f32;
+        for ch in text.chars() {
+            let w = if self.has_truetype() {
+                self.get_or_rasterize(face, ch, size_px)
+                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
+            } else {
+                6.0
+            };
+            if acc + w > budget {
+                break;
+            }
+            acc += w;
+            out.push(ch);
+        }
+        out.push_str(ellipsis);
+        out
+    }
+
+    fn split_two_lines(
+        &mut self,
+        text: &str,
+        face: FontFace,
+        size_px: f32,
+        max_w: f32,
+    ) -> (String, String) {
+        if self.measure_width(text, face, size_px) <= max_w {
+            return (text.to_string(), String::new());
+        }
+        let mut split_byte = 0usize;
+        let mut last_space = None;
+        let mut acc = 0.0_f32;
+        for (byte_idx, ch) in text.char_indices() {
+            let w = if self.has_truetype() {
+                self.get_or_rasterize(face, ch, size_px)
+                    .map_or(size_px * 0.5, |g| g.metrics.advance_width)
+            } else {
+                6.0
+            };
+            if acc + w > max_w && byte_idx > 0 {
+                split_byte = last_space.unwrap_or(byte_idx);
+                break;
+            }
+            if ch == ' ' || ch == '-' || ch == '_' {
+                last_space = Some(byte_idx + ch.len_utf8());
+            }
+            acc += w;
+            split_byte = byte_idx + ch.len_utf8();
+        }
+        let line1 = text[..split_byte].trim_end().to_string();
+        let rest = text[split_byte..].trim_start();
+        let line2 = if rest.is_empty() {
+            String::new()
+        } else {
+            self.ellipsize(rest, face, size_px, max_w)
+        };
+        (line1, line2)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_baseline(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        text: &str,
+        x0: f32,
+        baseline_y: f32,
+        face: FontFace,
+        size_px: f32,
+        argb: u32,
+    ) {
+        if !self.has_truetype() {
+            let scale = (size_px / 9.0).round().max(1.0) as usize;
+            let ty = (baseline_y - (7 * scale) as f32).round() as i32;
+            fallback_draw_text(
+                canvas.pixels,
+                (canvas.width, canvas.height),
+                text,
+                (x0.round() as i32, ty),
+                argb,
+                1.0,
+                scale,
+            );
+            return;
+        }
+
+        let mut pen_x = x0;
+        for ch in text.chars() {
+            if pen_x > canvas.clip.x1 as f32 {
+                break;
+            }
+            let glyph = match self.get_or_rasterize(face, ch, size_px) {
+                Some(g) => g,
+                None => continue,
+            };
+            let gx = (pen_x + glyph.metrics.xmin as f32).round() as i32;
+            let gy = (baseline_y - glyph.metrics.height as f32 - glyph.metrics.ymin as f32).round()
+                as i32;
+            let gw = glyph.metrics.width;
+            let gh = glyph.metrics.height;
+            let adv = glyph.metrics.advance_width;
+
+            if gw > 0 && gh > 0 && gx + gw as i32 > canvas.clip.x0 {
+                canvas.blit_alpha_mask(&glyph.bitmap, gw, gh, gx, gy, argb);
+            }
+            pen_x += adv;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_text_measures_and_ellipsizes_safely() {
+        let mut engine = TextEngine::default();
+        let w = engine.measure_width("Documents", FontFace::Regular, 13.0);
+        assert!(w > 10.0);
+        let truncated = engine.ellipsize("A_Very_Long_Filename_Example.txt", FontFace::Regular, 13.0, 50.0);
+        assert!(truncated.ends_with("..."));
+    }
+}

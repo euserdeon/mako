@@ -17,6 +17,12 @@ mod dwm_capture;
 #[cfg(windows)]
 pub mod dpi;
 #[cfg(windows)]
+pub mod finder_fonts;
+#[cfg(windows)]
+pub mod finder_fs;
+#[cfg(windows)]
+pub mod finder_window;
+#[cfg(windows)]
 pub mod glass_menu;
 #[cfg(windows)]
 pub mod hotkey;
@@ -43,6 +49,15 @@ pub mod window;
 pub use appbar::Win32AppBarHost;
 #[cfg(windows)]
 pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_working_set};
+#[cfg(windows)]
+pub use finder_fonts::Win32FontSource;
+#[cfg(windows)]
+pub use finder_fs::{Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
+#[cfg(windows)]
+pub use finder_window::{
+    FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
+    FinderWindowHandler, WinCursor, WinModifiers, vk as finder_vk,
+};
 #[cfg(windows)]
 pub use hotkey::{EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard};
 #[cfg(windows)]

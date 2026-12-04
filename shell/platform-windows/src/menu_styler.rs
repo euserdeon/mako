@@ -34,7 +34,7 @@ impl MenuPalette {
         match mode {
             DockThemeMode::Light | DockThemeMode::DynamicLight => Self {
                 text: ColorRgb::from_xrgb(0x0A0C10),
-                destructive_icon: ColorRgb::from_xrgb(0x691714),
+                destructive_icon: ColorRgb::from_xrgb(0xD70015),
                 tint: [0.96, 0.985, 1.0, 0.08],
                 tone_curve: BackdropToneCurve {
                     amplitude: 0.48,
@@ -45,7 +45,7 @@ impl MenuPalette {
             },
             DockThemeMode::Dark | DockThemeMode::DynamicDark => Self {
                 text: ColorRgb::WHITE,
-                destructive_icon: ColorRgb::from_xrgb(0xFFCDC6),
+                destructive_icon: ColorRgb::from_xrgb(0xFF3B30),
                 tint: [0.045, 0.048, 0.052, 0.07],
                 tone_curve: BackdropToneCurve {
                     amplitude: 0.44,

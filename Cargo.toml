@@ -6,9 +6,13 @@ members = [
     "shell/shell-ports",
     "shell/shell-ui",
     "shell/shell-render",
+    "shell/finder-core",
+    "shell/finder-ui",
+    "shell/finder-render",
     "shell/platform-windows",
     "shell/platform-linux",
     "shell/shell-bin",
+    "shell/finder-bin",
     "tools/shell-recovery",
 ]
 
@@ -21,11 +25,15 @@ thiserror = "2.0"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+fontdue = "0.9"
 tidal-glass = { path = "crates/tidal-glass", default-features = false }
 shell-core = { path = "shell/shell-core" }
 shell-ports = { path = "shell/shell-ports" }
 shell-ui = { path = "shell/shell-ui" }
 shell-render = { path = "shell/shell-render" }
+finder-core = { path = "shell/finder-core" }
+finder-ui = { path = "shell/finder-ui" }
+finder-render = { path = "shell/finder-render" }
 platform-windows = { path = "shell/platform-windows" }
 platform-linux = { path = "shell/platform-linux" }
 

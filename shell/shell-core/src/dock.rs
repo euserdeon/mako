@@ -40,7 +40,7 @@ pub struct DockConfig {
 }
 
 const fn default_config_version() -> u32 {
-    3
+    4
 }
 
 const fn default_icon_size() -> f32 {
@@ -62,9 +62,9 @@ impl DockConfig {
             version: default_config_version(),
             pinned: vec![
                 PinnedApp {
-                    id: "explorer".to_string(),
-                    name: "Explorer".to_string(),
-                    exec: r"C:\Windows\explorer.exe".to_string(),
+                    id: "mako-finder".to_string(),
+                    name: "Finder".to_string(),
+                    exec: "mako-finder.exe".to_string(),
                     args: Vec::new(),
                 },
                 PinnedApp {
@@ -117,11 +117,23 @@ impl DockConfig {
                 source,
             })?;
             let mut cfg = Self::from_json_str(&text)?;
-            if cfg.version < 3 {
+            if cfg.version < 4 {
                 if cfg.version < 2 && (cfg.max_magnification - 1.45).abs() < 0.02 {
                     cfg.max_magnification = default_max_magnification();
                 }
-                cfg.replace_taskbar = true;
+                if cfg.version < 3 {
+                    cfg.replace_taskbar = true;
+                }
+                if let Some(first) = cfg.pinned.first_mut()
+                    && first.id.eq_ignore_ascii_case("explorer")
+                {
+                    *first = PinnedApp {
+                        id: "mako-finder".to_string(),
+                        name: "Finder".to_string(),
+                        exec: "mako-finder.exe".to_string(),
+                        args: Vec::new(),
+                    };
+                }
                 cfg.version = default_config_version();
                 let _ = cfg.save(path);
             }

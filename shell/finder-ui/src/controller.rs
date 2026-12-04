@@ -1,0 +1,2048 @@
+//! Platform-agnostic interaction state machine for Mako Finder.
+//!
+//! Converts raw pointer and keyboard inputs into state updates, dirty-region hints,
+//! and asynchronous OS side effects (`FinderEffect`) without touching Win32/Wayland.
+
+use std::path::PathBuf;
+
+use finder_core::{
+    DragState, DriveConnectionState, DropTarget, FileEntry, FinderLocation, FinderModel,
+    QuickLookContent, QuickLookState, RenameState, TagColor, ViewMode,
+};
+use shell_ui::RectF;
+
+use crate::hit_test::{FinderHitTarget, TrafficLightKind, hit_test};
+use crate::layout::FinderLayout;
+use crate::scroll::SmoothScroller;
+
+/// Dirty-region bitmask guiding partial CPU repaints and partial `BitBlt` presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyRegion(u8);
+
+impl DirtyRegion {
+    pub const NONE: Self = Self(0);
+    pub const SIDEBAR: Self = Self(1 << 0);
+    pub const TOOLBAR: Self = Self(1 << 1);
+    pub const CONTENT: Self = Self(1 << 2);
+    pub const STATUS: Self = Self(1 << 3);
+    pub const FULL: Self = Self(0x0F);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Modifier key state attached to pointer and keyboard events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// Mouse button identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// Platform-neutral virtual key codes used by `FinderController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCode {
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Space,
+    Tab,
+    F2,
+    F5,
+    Char(char),
+}
+
+/// Desired mouse cursor shape reported back to the OS window adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorShape {
+    #[default]
+    Arrow,
+    ResizeEw,
+    Text,
+}
+
+/// Input events fed into `FinderController::handle_input`.
+#[derive(Debug, Clone, Copy)]
+pub enum UiInput {
+    PointerMove {
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+    },
+    PointerLeave,
+    PointerDown {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        mods: Modifiers,
+    },
+    PointerUp {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        mods: Modifiers,
+    },
+    DoubleClick {
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        mods: Modifiers,
+    },
+    KeyDown {
+        key: KeyCode,
+        mods: Modifiers,
+    },
+    CharInput(char),
+    FocusChanged(bool),
+    Resized {
+        width: f32,
+        height: f32,
+        dpi_scale: f32,
+    },
+}
+
+/// Context menu variant requested by right-clicking or clicking toolbar action pills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextMenuKind {
+    Item {
+        paths: Vec<PathBuf>,
+        is_single_dir: bool,
+        active_tags: Vec<TagColor>,
+    },
+    Background {
+        dir: Option<PathBuf>,
+    },
+    ToolbarTags {
+        paths: Vec<PathBuf>,
+        active_tags: Vec<TagColor>,
+    },
+    ToolbarMore,
+}
+
+/// Asynchronous OS/worker effects emitted by `FinderController`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FinderEffect {
+    LoadLocation {
+        tab_id: u64,
+        location: FinderLocation,
+    },
+    LoadMillerColumn {
+        tab_id: u64,
+        col_idx: usize,
+        dir: PathBuf,
+    },
+    OpenPath(PathBuf),
+    CreateFolder {
+        parent: PathBuf,
+    },
+    RenamePath {
+        from: PathBuf,
+        new_name: String,
+    },
+    CopyToClipboard(Vec<PathBuf>),
+    CutToClipboard(Vec<PathBuf>),
+    PasteFromClipboard {
+        dst_dir: PathBuf,
+    },
+    CopyItems {
+        sources: Vec<PathBuf>,
+        dst_dir: PathBuf,
+    },
+    MoveItems {
+        sources: Vec<PathBuf>,
+        dst_dir: PathBuf,
+    },
+    TrashItems(Vec<PathBuf>),
+    DeletePermanent(Vec<PathBuf>),
+    StartRecursiveSearch {
+        tab_id: u64,
+        root: PathBuf,
+        query: String,
+    },
+    LoadQuickLook(FileEntry),
+    ShowContextMenu {
+        kind: ContextMenuKind,
+        window_x: f32,
+        window_y: f32,
+    },
+    OpenInTerminal(PathBuf),
+    RevealInExplorer(PathBuf),
+    ShowProperties(PathBuf),
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    CloseWindow,
+    SaveConfig,
+    SaveTags,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResizeDrag {
+    Sidebar { start_x: f32, start_width: f32 },
+    ListColumn { col_idx: usize, start_x: f32, start_width: f32 },
+    MillerColumn { start_x: f32, start_width: f32 },
+    Scrollbar { grab_offset_y: f32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MarqueeDrag {
+    origin: (f32, f32),
+    current: (f32, f32),
+}
+
+/// Complete Finder UI controller combining `FinderModel`, `FinderLayout`, smooth scrollers,
+/// hover states, drag/resize gestures, and dirty-region invalidation.
+pub struct FinderController {
+    pub model: FinderModel,
+    pub layout: FinderLayout,
+    pub sidebar_scroll: SmoothScroller,
+    pub content_scroll: SmoothScroller,
+    pub miller_scroll_x: SmoothScroller,
+    pub hovered: FinderHitTarget,
+    pub traffic_lights_hovered: bool,
+    pub cursor_shape: CursorShape,
+    pub marquee_rect: Option<RectF>,
+    /// Smooth continuous animation phase (radians) for loading/connecting spinners.
+    pub spinner_phase: f32,
+    resize_drag: Option<ResizeDrag>,
+    marquee_drag: Option<MarqueeDrag>,
+    viewport_width: f32,
+    viewport_height: f32,
+    dpi_scale: f32,
+    dirty: DirtyRegion,
+}
+
+impl FinderController {
+    pub fn new(model: FinderModel, width: f32, height: f32, dpi_scale: f32) -> Self {
+        let layout = FinderLayout::compute(&model, width, height, dpi_scale, 0.0, 0.0, 0.0);
+        let mut ctrl = Self {
+            model,
+            layout,
+            sidebar_scroll: SmoothScroller::new(),
+            content_scroll: SmoothScroller::new(),
+            miller_scroll_x: SmoothScroller::new(),
+            hovered: FinderHitTarget::None,
+            traffic_lights_hovered: false,
+            cursor_shape: CursorShape::Arrow,
+            marquee_rect: None,
+            spinner_phase: 0.0,
+            resize_drag: None,
+            marquee_drag: None,
+            viewport_width: width,
+            viewport_height: height,
+            dpi_scale,
+            dirty: DirtyRegion::FULL,
+        };
+        ctrl.recompute_layout();
+        ctrl
+    }
+
+    pub fn mark_dirty(&mut self, region: DirtyRegion) {
+        self.dirty = self.dirty.union(region);
+    }
+
+    pub fn take_dirty(&mut self) -> DirtyRegion {
+        std::mem::replace(&mut self.dirty, DirtyRegion::NONE)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.sidebar_scroll.is_animating()
+            || self.content_scroll.is_animating()
+            || self.miller_scroll_x.is_animating()
+            || self.model.active_tab().is_loading
+            || self.model.any_drive_connecting()
+    }
+
+    /// Advances smooth scroll springs, scrollbar fades, and connecting spinners.
+    pub fn step_animations(&mut self, dt: f32) -> bool {
+        let mut moving = false;
+        if self.sidebar_scroll.step(dt) {
+            moving = true;
+            self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
+        }
+        if self.content_scroll.step(dt) {
+            moving = true;
+            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        }
+        if self.miller_scroll_x.step(dt) {
+            moving = true;
+            self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        }
+        let tab_loading = self.model.active_tab().is_loading;
+        let drive_connecting = self.model.any_drive_connecting();
+        if tab_loading || drive_connecting {
+            self.spinner_phase = (self.spinner_phase + dt * 5.2) % std::f32::consts::TAU;
+            moving = true;
+            if tab_loading {
+                self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+            }
+            if drive_connecting {
+                self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
+            }
+        }
+        if moving {
+            self.recompute_layout();
+        }
+        moving
+    }
+
+    pub fn recompute_layout(&mut self) {
+        self.layout = FinderLayout::compute(
+            &self.model,
+            self.viewport_width,
+            self.viewport_height,
+            self.dpi_scale,
+            self.sidebar_scroll.offset(),
+            self.content_scroll.offset(),
+            self.miller_scroll_x.offset(),
+        );
+        self.sidebar_scroll.set_bounds(
+            self.layout.sidebar_content_height,
+            self.layout.sidebar_scroll_viewport.height,
+        );
+        self.content_scroll.set_bounds(
+            self.layout.content_total_height,
+            self.layout.content_viewport.height,
+        );
+        self.miller_scroll_x.set_bounds(
+            self.layout.content_total_width,
+            self.layout.content_viewport.width,
+        );
+    }
+
+    /// Returns `true` when `(x, y)` sits in empty draggable toolbar space (Win32 `HTCAPTION`).
+    pub fn is_window_drag_area(&self, x: f32, y: f32) -> bool {
+        matches!(hit_test(&self.layout, x, y), FinderHitTarget::ToolbarDragArea)
+    }
+
+    pub fn handle_input(&mut self, input: UiInput) -> Vec<FinderEffect> {
+        let mut effects = Vec::new();
+        match input {
+            UiInput::Resized {
+                width,
+                height,
+                dpi_scale,
+            } => {
+                self.viewport_width = width;
+                self.viewport_height = height;
+                self.dpi_scale = dpi_scale;
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            UiInput::FocusChanged(focused) => {
+                if self.model.window_focused != focused {
+                    self.model.window_focused = focused;
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            UiInput::PointerLeave => {
+                if self.hovered != FinderHitTarget::None || self.traffic_lights_hovered {
+                    self.hovered = FinderHitTarget::None;
+                    self.traffic_lights_hovered = false;
+                    self.cursor_shape = CursorShape::Arrow;
+                    self.mark_dirty(DirtyRegion::SIDEBAR.union(DirtyRegion::TOOLBAR).union(DirtyRegion::CONTENT));
+                }
+            }
+            UiInput::PointerMove { x, y, mods } => {
+                self.handle_pointer_move(x, y, mods);
+            }
+            UiInput::PointerDown { x, y, button, mods } => {
+                self.handle_pointer_down(x, y, button, mods, &mut effects);
+            }
+            UiInput::PointerUp { x, y, button, mods } => {
+                self.handle_pointer_up(x, y, button, mods, &mut effects);
+            }
+            UiInput::DoubleClick { x, y, mods } => {
+                self.handle_double_click(x, y, mods, &mut effects);
+            }
+            UiInput::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                mods,
+            } => {
+                self.handle_wheel(x, y, delta_x, delta_y, mods);
+            }
+            UiInput::KeyDown { key, mods } => {
+                self.handle_key_down(key, mods, &mut effects);
+            }
+            UiInput::CharInput(ch) => {
+                self.handle_char_input(ch);
+            }
+        }
+        effects
+    }
+
+    fn handle_pointer_move(&mut self, x: f32, y: f32, mods: Modifiers) {
+        // 1. Active divider / scrollbar resize drag
+        if let Some(drag) = self.resize_drag {
+            match drag {
+                ResizeDrag::Sidebar {
+                    start_x,
+                    start_width,
+                } => {
+                    let delta = (x - start_x) / self.dpi_scale;
+                    self.model.config.sidebar_width = (start_width + delta).clamp(168.0, 340.0);
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+                ResizeDrag::ListColumn {
+                    col_idx,
+                    start_x,
+                    start_width,
+                } => {
+                    let delta = (x - start_x) / self.dpi_scale;
+                    // Adjusting divider 0 widens/narrows Name by inversely adjusting Size or Kind
+                    if col_idx == 0 {
+                        // Shift column 1..3 slightly or adjust size column
+                        let next = (self.model.config.list_column_widths[1] - delta * 0.5).clamp(64.0, 240.0);
+                        self.model.config.list_column_widths[1] = next;
+                    } else if col_idx < 4 {
+                        self.model.config.list_column_widths[col_idx] =
+                            (start_width + delta).clamp(64.0, 360.0);
+                    }
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                ResizeDrag::MillerColumn {
+                    start_x,
+                    start_width,
+                } => {
+                    let delta = (x - start_x) / self.dpi_scale;
+                    self.model.config.miller_column_width = (start_width + delta).clamp(180.0, 420.0);
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                ResizeDrag::Scrollbar { grab_offset_y } => {
+                    if let Some(thumb) = self.layout.scrollbar_thumb {
+                        let track = self.layout.scrollbar_track;
+                        let usable = (track.height - thumb.height).max(1.0);
+                        let rel = ((y - grab_offset_y - track.y) / usable).clamp(0.0, 1.0);
+                        let target = rel * self.content_scroll.max_offset;
+                        self.content_scroll.jump_to(target);
+                        self.content_scroll.scrollbar_alpha = 1.0;
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::CONTENT);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2. Active rubber-band marquee selection
+        if let Some(mut m) = self.marquee_drag {
+            m.current = (x, y);
+            self.marquee_drag = Some(m);
+            let rx = m.origin.0.min(m.current.0);
+            let ry = m.origin.1.min(m.current.1);
+            let rw = (m.origin.0 - m.current.0).abs();
+            let rh = (m.origin.1 - m.current.1).abs();
+            let rect = RectF::new(rx, ry, rw, rh);
+            self.marquee_rect = Some(rect);
+            self.update_marquee_selection(rect);
+            self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+            return;
+        }
+
+        // 3. Internal Drag & Drop of files/folders
+        if let Some(mut drag) = self.model.drag.take() {
+            drag.cursor = (x, y);
+            drag.copy_mode = mods.ctrl;
+            let dx = x - drag.origin.0;
+            let dy = y - drag.origin.1;
+            if !drag.active && (dx * dx + dy * dy) >= 25.0 {
+                drag.active = true;
+            }
+            if drag.active {
+                drag.drop_target = self.resolve_drop_target(x, y, &drag.paths);
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            self.model.drag = Some(drag);
+            return;
+        }
+
+        // 4. Normal hover state & cursor shape
+        let next_hover = hit_test(&self.layout, x, y);
+        let next_tl = self.layout.traffic_lights.group_rect.contains(x, y);
+        self.cursor_shape = match next_hover {
+            FinderHitTarget::SidebarResizeHandle
+            | FinderHitTarget::ListColumnDivider(_)
+            | FinderHitTarget::MillerColumnDivider(_) => CursorShape::ResizeEw,
+            FinderHitTarget::ToolbarSearch => CursorShape::Text,
+            _ => CursorShape::Arrow,
+        };
+
+        if next_hover != self.hovered || next_tl != self.traffic_lights_hovered {
+            let dirty = region_for_hit(self.hovered).union(region_for_hit(next_hover));
+            let dirty = if next_tl != self.traffic_lights_hovered {
+                dirty.union(DirtyRegion::SIDEBAR)
+            } else {
+                dirty
+            };
+            self.hovered = next_hover;
+            self.traffic_lights_hovered = next_tl;
+            self.mark_dirty(dirty);
+        }
+    }
+
+    fn handle_pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        mods: Modifiers,
+        effects: &mut Vec<FinderEffect>,
+    ) {
+        // Mouse Back / Forward side buttons
+        if button == MouseButton::Back {
+            self.navigate_back(effects);
+            return;
+        }
+        if button == MouseButton::Forward {
+            self.navigate_forward(effects);
+            return;
+        }
+
+        let hit = hit_test(&self.layout, x, y);
+
+        // Commit inline rename if clicking anywhere outside the row being renamed.
+        if self.model.rename.is_some() {
+            self.commit_rename(effects);
+        }
+
+        // Unfocus search bar when clicking elsewhere
+        if !matches!(hit, FinderHitTarget::ToolbarSearch | FinderHitTarget::ToolbarSearchClear)
+            && self.model.active_tab().search_active
+        {
+            self.model.active_tab_mut().search_active = false;
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::TOOLBAR);
+        }
+
+        if button == MouseButton::Right {
+            self.handle_right_click(hit, x, y, effects);
+            return;
+        }
+
+        if button == MouseButton::Middle {
+            if let FinderHitTarget::TabItem(idx) = hit
+                && self.model.close_tab(idx)
+            {
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            return;
+        }
+
+        // Left button
+        match hit {
+            FinderHitTarget::QuickLookClose | FinderHitTarget::QuickLookScrim => {
+                self.model.quick_look = None;
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            FinderHitTarget::QuickLookOpen => {
+                if let Some(ql) = self.model.quick_look.take() {
+                    effects.push(FinderEffect::OpenPath(ql.entry.path));
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::TrafficLight(TrafficLightKind::Close) => {
+                effects.push(FinderEffect::CloseWindow);
+            }
+            FinderHitTarget::TrafficLight(TrafficLightKind::Minimize) => {
+                effects.push(FinderEffect::MinimizeWindow);
+            }
+            FinderHitTarget::TrafficLight(TrafficLightKind::Maximize) => {
+                effects.push(FinderEffect::ToggleMaximizeWindow);
+            }
+            FinderHitTarget::SidebarResizeHandle => {
+                self.resize_drag = Some(ResizeDrag::Sidebar {
+                    start_x: x,
+                    start_width: self.model.config.sidebar_width,
+                });
+            }
+            FinderHitTarget::ListColumnDivider(col_idx) => {
+                self.resize_drag = Some(ResizeDrag::ListColumn {
+                    col_idx,
+                    start_x: x,
+                    start_width: self.model.config.list_column_widths[col_idx],
+                });
+            }
+            FinderHitTarget::MillerColumnDivider(_) => {
+                self.resize_drag = Some(ResizeDrag::MillerColumn {
+                    start_x: x,
+                    start_width: self.model.config.miller_column_width,
+                });
+            }
+            FinderHitTarget::ScrollbarThumb => {
+                if let Some(thumb) = self.layout.scrollbar_thumb {
+                    self.resize_drag = Some(ResizeDrag::Scrollbar {
+                        grab_offset_y: y - thumb.y,
+                    });
+                }
+            }
+            FinderHitTarget::ScrollbarTrack => {
+                let track = self.layout.scrollbar_track;
+                let rel = ((y - track.y) / track.height.max(1.0)).clamp(0.0, 1.0);
+                self.content_scroll.jump_to(rel * self.content_scroll.max_offset);
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::CONTENT);
+            }
+            FinderHitTarget::SidebarItem {
+                section_idx,
+                item_idx,
+            } => {
+                if let Some(loc) = self
+                    .model
+                    .sidebar_sections
+                    .get(section_idx)
+                    .and_then(|s| s.items.get(item_idx))
+                    .map(|it| it.location.clone())
+                {
+                    self.navigate_to(loc, effects);
+                }
+            }
+            FinderHitTarget::ToolbarBack => {
+                self.navigate_back(effects);
+            }
+            FinderHitTarget::ToolbarForward => {
+                self.navigate_forward(effects);
+            }
+            FinderHitTarget::ToolbarViewIcons => {
+                self.switch_view_mode(ViewMode::Icons, effects);
+            }
+            FinderHitTarget::ToolbarViewList => {
+                self.switch_view_mode(ViewMode::List, effects);
+            }
+            FinderHitTarget::ToolbarViewColumns => {
+                self.switch_view_mode(ViewMode::Columns, effects);
+            }
+            FinderHitTarget::ToolbarActionShare => {
+                if let Some(entry) = self
+                    .model
+                    .active_tab()
+                    .active_entry_for_view(self.model.config.view_mode)
+                {
+                    effects.push(FinderEffect::OpenPath(entry.path.clone()));
+                }
+            }
+            FinderHitTarget::ToolbarActionTag => {
+                let selected = self.selected_paths_for_active_view();
+                let active_tags = selected
+                    .first()
+                    .map(|p| self.model.tag_store.tags_for(p))
+                    .unwrap_or_default();
+                effects.push(FinderEffect::ShowContextMenu {
+                    kind: ContextMenuKind::ToolbarTags {
+                        paths: selected,
+                        active_tags,
+                    },
+                    window_x: x,
+                    window_y: self.layout.toolbar.action_pill.bottom() + 4.0,
+                });
+            }
+            FinderHitTarget::ToolbarActionMore => {
+                effects.push(FinderEffect::ShowContextMenu {
+                    kind: ContextMenuKind::ToolbarMore,
+                    window_x: x,
+                    window_y: self.layout.toolbar.action_pill.bottom() + 4.0,
+                });
+            }
+            FinderHitTarget::ToolbarSearch => {
+                self.model.active_tab_mut().search_active = true;
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::TOOLBAR);
+            }
+            FinderHitTarget::ToolbarSearchClear => {
+                self.clear_search(effects);
+            }
+            FinderHitTarget::TabItem(idx)
+                if idx < self.model.tabs.len() && idx != self.model.active_tab =>
+            {
+                self.model.active_tab = idx;
+                self.content_scroll.jump_to(0.0);
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            FinderHitTarget::TabClose(idx) if self.model.close_tab(idx) => {
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            FinderHitTarget::NewTabButton => {
+                let loc = self.model.active_tab().location.clone();
+                let tab_idx = self.model.open_new_tab(loc.clone());
+                let tab_id = self.model.tabs[tab_idx].id;
+                effects.push(FinderEffect::LoadLocation {
+                    tab_id,
+                    location: loc,
+                });
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            FinderHitTarget::ListColumnHeader(col) => {
+                if self.model.config.sort_column == col {
+                    self.model.config.sort_order = self.model.config.sort_order.toggled();
+                } else {
+                    self.model.config.sort_column = col;
+                    self.model.config.sort_order = finder_core::SortOrder::Asc;
+                }
+                let sort_col = self.model.config.sort_column;
+                let sort_order = self.model.config.sort_order;
+                let folders_first = self.model.config.folders_first;
+                self.model
+                    .active_tab_mut()
+                    .resort(sort_col, sort_order, folders_first);
+                self.recompute_layout();
+                self.mark_dirty(DirtyRegion::CONTENT);
+                effects.push(FinderEffect::SaveConfig);
+            }
+            FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) => {
+                let total = self.model.active_tab().visible_len();
+                if vis_idx < total {
+                    let already_selected = self.model.active_tab().selection.is_selected(vis_idx);
+                    if mods.ctrl {
+                        self.model.active_tab_mut().selection.toggle(vis_idx);
+                    } else if mods.shift {
+                        self.model
+                            .active_tab_mut()
+                            .selection
+                            .select_range_to(vis_idx, total);
+                    } else if !already_selected {
+                        self.model.active_tab_mut().selection.select_only(vis_idx);
+                    }
+                    // Arm Drag & Drop payload (activates once pointer moves >= 5px)
+                    let paths = self.selected_paths_for_active_view();
+                    if !paths.is_empty() {
+                        let label = self
+                            .model
+                            .active_tab()
+                            .visible_entry(vis_idx)
+                            .map(|e| e.name.clone())
+                            .unwrap_or_default();
+                        let source_dir = self
+                            .model
+                            .active_tab()
+                            .location
+                            .as_dir_path()
+                            .map(PathBuf::from);
+                        self.model.drag = Some(DragState {
+                            origin: (x, y),
+                            cursor: (x, y),
+                            active: false,
+                            paths,
+                            source_dir,
+                            label,
+                            copy_mode: mods.ctrl,
+                            drop_target: None,
+                        });
+                    }
+                    self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                }
+            }
+            FinderHitTarget::MillerRow { col_idx, entry_idx } => {
+                let tab_id = self.model.active_tab().id;
+                let next_dir = self
+                    .model
+                    .active_tab_mut()
+                    .select_miller_entry(col_idx, entry_idx);
+                if let Some(dir) = next_dir {
+                    effects.push(FinderEffect::LoadMillerColumn {
+                        tab_id,
+                        col_idx: col_idx + 1,
+                        dir,
+                    });
+                }
+                // Arm drag for Miller column entry
+                if let Some(entry) = self
+                    .model
+                    .active_tab()
+                    .miller_columns
+                    .get(col_idx)
+                    .and_then(|c| c.entries.get(entry_idx))
+                    .cloned()
+                {
+                    let source_dir = self
+                        .model
+                        .active_tab()
+                        .miller_columns
+                        .get(col_idx)
+                        .map(|c| c.path.clone());
+                    self.model.drag = Some(DragState {
+                        origin: (x, y),
+                        cursor: (x, y),
+                        active: false,
+                        paths: vec![entry.path],
+                        source_dir,
+                        label: entry.name,
+                        copy_mode: mods.ctrl,
+                        drop_target: None,
+                    });
+                }
+                self.recompute_layout();
+                // Scroll horizontally to bring the new column or inspector into view.
+                let overflow = self.miller_scroll_x.max_offset;
+                if overflow > 0.0 {
+                    self.miller_scroll_x.scroll_by(overflow - self.miller_scroll_x.target());
+                }
+                self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+            }
+            FinderHitTarget::StatusActionButton => {
+                if self.model.active_tab().load_error.is_some() {
+                    self.reload_active_tab(effects);
+                } else if self.model.active_tab().is_loading {
+                    // Cancel active connecting view immediately without freezing anything.
+                    if self.model.active_tab().can_go_back() {
+                        self.navigate_back(effects);
+                    } else {
+                        let tab = self.model.active_tab_mut();
+                        tab.is_loading = false;
+                        tab.loading_message = None;
+                        tab.load_error = Some("Connection canceled by user.".to_string());
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                    }
+                }
+            }
+            FinderHitTarget::ContentEmpty | FinderHitTarget::MillerColumnBg(_) => {
+                self.model.active_tab_mut().selection.clear();
+                if matches!(self.model.config.view_mode, ViewMode::List | ViewMode::Icons) {
+                    self.marquee_drag = Some(MarqueeDrag {
+                        origin: (x, y),
+                        current: (x, y),
+                    });
+                }
+                self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_pointer_up(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        mods: Modifiers,
+        effects: &mut Vec<FinderEffect>,
+    ) {
+        if button != MouseButton::Left {
+            return;
+        }
+        if self.resize_drag.take().is_some() {
+            effects.push(FinderEffect::SaveConfig);
+            return;
+        }
+        if self.marquee_drag.take().is_some() {
+            self.marquee_rect = None;
+            self.mark_dirty(DirtyRegion::CONTENT);
+            return;
+        }
+        if let Some(drag) = self.model.drag.take() {
+            if drag.active {
+                if let Some(target) = drag.drop_target {
+                    let dst = target.destination_dir().to_path_buf();
+                    let is_same_dir = drag.source_dir.as_deref() == Some(dst.as_path());
+                    let is_self_drop = drag.paths.iter().any(|p| p == &dst);
+                    if !is_self_drop && (!is_same_dir || drag.copy_mode) {
+                        if drag.copy_mode {
+                            effects.push(FinderEffect::CopyItems {
+                                sources: drag.paths,
+                                dst_dir: dst,
+                            });
+                        } else {
+                            effects.push(FinderEffect::MoveItems {
+                                sources: drag.paths,
+                                dst_dir: dst,
+                            });
+                        }
+                    }
+                }
+                self.mark_dirty(DirtyRegion::FULL);
+            } else if !mods.ctrl && !mods.shift {
+                // Click without drag on an already-selected multi-selection collapses to that single item.
+                let hit = hit_test(&self.layout, x, y);
+                if let FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) = hit
+                    && self.model.active_tab().selection.len() > 1
+                {
+                    self.model.active_tab_mut().selection.select_only(vis_idx);
+                    self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                }
+            }
+        }
+    }
+
+    fn handle_double_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        _mods: Modifiers,
+        effects: &mut Vec<FinderEffect>,
+    ) {
+        let hit = hit_test(&self.layout, x, y);
+        match hit {
+            FinderHitTarget::ToolbarDragArea => {
+                effects.push(FinderEffect::ToggleMaximizeWindow);
+            }
+            FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) => {
+                if let Some(entry) = self.model.active_tab().visible_entry(vis_idx).cloned() {
+                    self.activate_entry(&entry, effects);
+                }
+            }
+            FinderHitTarget::MillerRow { col_idx, entry_idx } => {
+                if let Some(entry) = self
+                    .model
+                    .active_tab()
+                    .miller_columns
+                    .get(col_idx)
+                    .and_then(|c| c.entries.get(entry_idx))
+                    .cloned()
+                {
+                    if entry.is_dir {
+                        self.navigate_to(FinderLocation::Directory(entry.path), effects);
+                    } else {
+                        effects.push(FinderEffect::OpenPath(entry.path));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_right_click(
+        &mut self,
+        hit: FinderHitTarget,
+        x: f32,
+        y: f32,
+        effects: &mut Vec<FinderEffect>,
+    ) {
+        match hit {
+            FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) => {
+                if !self.model.active_tab().selection.is_selected(vis_idx) {
+                    self.model.active_tab_mut().selection.select_only(vis_idx);
+                    self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                }
+                let selected = self.model.active_tab().selected_entries();
+                let paths: Vec<PathBuf> = selected.iter().map(|e| e.path.clone()).collect();
+                let is_single_dir = selected.len() == 1 && selected[0].is_dir;
+                let active_tags = paths
+                    .first()
+                    .map(|p| self.model.tag_store.tags_for(p))
+                    .unwrap_or_default();
+                effects.push(FinderEffect::ShowContextMenu {
+                    kind: ContextMenuKind::Item {
+                        paths,
+                        is_single_dir,
+                        active_tags,
+                    },
+                    window_x: x,
+                    window_y: y,
+                });
+            }
+            FinderHitTarget::MillerRow { col_idx, entry_idx } => {
+                if let Some(entry) = self
+                    .model
+                    .active_tab()
+                    .miller_columns
+                    .get(col_idx)
+                    .and_then(|c| c.entries.get(entry_idx))
+                    .cloned()
+                {
+                    let active_tags = self.model.tag_store.tags_for(&entry.path);
+                    effects.push(FinderEffect::ShowContextMenu {
+                        kind: ContextMenuKind::Item {
+                            paths: vec![entry.path],
+                            is_single_dir: entry.is_dir,
+                            active_tags,
+                        },
+                        window_x: x,
+                        window_y: y,
+                    });
+                }
+            }
+            FinderHitTarget::StatusActionButton => {
+                if self.model.active_tab().load_error.is_some() {
+                    self.reload_active_tab(effects);
+                } else if self.model.active_tab().is_loading {
+                    // Cancel active connecting view immediately without freezing anything.
+                    if self.model.active_tab().can_go_back() {
+                        self.navigate_back(effects);
+                    } else {
+                        let tab = self.model.active_tab_mut();
+                        tab.is_loading = false;
+                        tab.loading_message = None;
+                        tab.load_error = Some("Connection canceled by user.".to_string());
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                    }
+                }
+            }
+            FinderHitTarget::ContentEmpty | FinderHitTarget::MillerColumnBg(_) => {
+                let dir = self
+                    .model
+                    .active_tab()
+                    .location
+                    .as_dir_path()
+                    .map(PathBuf::from);
+                effects.push(FinderEffect::ShowContextMenu {
+                    kind: ContextMenuKind::Background { dir },
+                    window_x: x,
+                    window_y: y,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_wheel(&mut self, x: f32, y: f32, delta_x: f32, delta_y: f32, mods: Modifiers) {
+        // Quick Look text scrolling
+        if let Some(ref mut ql) = self.model.quick_look {
+            if let QuickLookContent::Text { ref lines, .. } = ql.content {
+                let max_scroll = ((lines.len() as f32) * 18.0 * self.dpi_scale - 240.0).max(0.0);
+                ql.scroll_y = (ql.scroll_y - delta_y * 48.0).clamp(0.0, max_scroll);
+                self.mark_dirty(DirtyRegion::FULL);
+            }
+            return;
+        }
+
+        if self.layout.sidebar_rect.contains(x, y) {
+            self.sidebar_scroll.scroll_by(-delta_y * 46.0 * self.dpi_scale);
+            self.mark_dirty(DirtyRegion::SIDEBAR);
+            return;
+        }
+
+        if self.model.config.view_mode == ViewMode::Columns {
+            if mods.shift || delta_x.abs() > 0.01 {
+                let dx = if delta_x.abs() > 0.01 { delta_x } else { -delta_y };
+                self.miller_scroll_x.scroll_by(dx * 68.0 * self.dpi_scale);
+                self.mark_dirty(DirtyRegion::CONTENT);
+                return;
+            }
+            // Scroll the Miller column under the cursor directly
+            for col_layout in &self.layout.miller_columns {
+                if col_layout.rect.contains(x, y) {
+                    let col_idx = col_layout.col_idx;
+                    let col_row_h = (25.0 * self.dpi_scale).round();
+                    if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
+                        let max_s = ((col.entries.len() as f32) * col_row_h + 10.0 - col_layout.rect.height).max(0.0);
+                        col.scroll_offset = (col.scroll_offset - delta_y * 54.0 * self.dpi_scale).clamp(0.0, max_s);
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::CONTENT);
+                    }
+                    return;
+                }
+            }
+        }
+
+        self.content_scroll.scroll_by(-delta_y * 68.0 * self.dpi_scale);
+        self.mark_dirty(DirtyRegion::CONTENT);
+    }
+
+    fn handle_key_down(&mut self, key: KeyCode, mods: Modifiers, effects: &mut Vec<FinderEffect>) {
+        // 1. Inline rename captures keys first
+        if self.model.rename.is_some() {
+            match key {
+                KeyCode::Enter => self.commit_rename(effects),
+                KeyCode::Escape => {
+                    self.model.rename = None;
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                KeyCode::Backspace => {
+                    if let Some(r) = self.model.rename.as_mut() {
+                        r.backspace();
+                    }
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                KeyCode::Delete => {
+                    if let Some(r) = self.model.rename.as_mut() {
+                        r.delete_forward();
+                    }
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                KeyCode::Left => {
+                    if let Some(r) = self.model.rename.as_mut() {
+                        r.move_left();
+                    }
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                KeyCode::Right => {
+                    if let Some(r) = self.model.rename.as_mut() {
+                        r.move_right();
+                    }
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                KeyCode::Home => {
+                    if let Some(r) = self.model.rename.as_mut() {
+                        r.move_home();
+                    }
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                KeyCode::End => {
+                    if let Some(r) = self.model.rename.as_mut() {
+                        r.move_end();
+                    }
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') if mods.ctrl => {
+                    if let Some(r) = self.model.rename.as_mut() {
+                        r.select_all();
+                    }
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. Active search bar captures navigation/typing keys
+        if self.model.active_tab().search_active {
+            match key {
+                KeyCode::Escape => {
+                    self.clear_search(effects);
+                    return;
+                }
+                KeyCode::Backspace => {
+                    let tab = self.model.active_tab_mut();
+                    tab.search_query.pop();
+                    tab.rebuild_visible_indices();
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::TOOLBAR.union(DirtyRegion::CONTENT).union(DirtyRegion::STATUS));
+                    return;
+                }
+                KeyCode::Enter => {
+                    let query = self.model.active_tab().search_query.trim().to_string();
+                    if !query.is_empty()
+                        && let Some(root) = self.current_search_root()
+                    {
+                        let tab_id = self.model.active_tab().id;
+                        self.model.active_tab_mut().search_active = false;
+                        self.model.active_tab_mut().navigate_to(FinderLocation::Search {
+                            root: root.clone(),
+                            query: query.clone(),
+                        });
+                        effects.push(FinderEffect::StartRecursiveSearch { tab_id, root, query });
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::FULL);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Quick Look overlay keys
+        if self.model.quick_look.is_some() {
+            match key {
+                KeyCode::Escape | KeyCode::Space => {
+                    self.model.quick_look = None;
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::FULL);
+                    return;
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    let delta = if key == KeyCode::Up { -1 } else { 1 };
+                    self.move_selection_linear(delta, false);
+                    if let Some(entry) = self
+                        .model
+                        .active_tab()
+                        .active_entry_for_view(self.model.config.view_mode)
+                        .cloned()
+                    {
+                        self.open_quick_look_for(entry, effects);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Global Finder shortcuts
+        if mods.alt {
+            match key {
+                KeyCode::Left => {
+                    self.navigate_back(effects);
+                    return;
+                }
+                KeyCode::Right => {
+                    self.navigate_forward(effects);
+                    return;
+                }
+                KeyCode::Up => {
+                    self.navigate_up(effects);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if mods.ctrl {
+            match key {
+                KeyCode::Char('f') | KeyCode::Char('F') => {
+                    self.model.active_tab_mut().search_active = true;
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::TOOLBAR);
+                    return;
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    let n = self.model.active_tab().visible_len();
+                    self.model.active_tab_mut().selection.select_all(n);
+                    self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                    return;
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    let paths = self.selected_paths_for_active_view();
+                    if !paths.is_empty() {
+                        effects.push(FinderEffect::CopyToClipboard(paths));
+                    }
+                    return;
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') => {
+                    let paths = self.selected_paths_for_active_view();
+                    if !paths.is_empty() {
+                        effects.push(FinderEffect::CutToClipboard(paths));
+                    }
+                    return;
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    if let Some(dst) = self.current_writable_dir() {
+                        effects.push(FinderEffect::PasteFromClipboard { dst_dir: dst });
+                    }
+                    return;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if mods.shift => {
+                    if let Some(parent) = self.current_writable_dir() {
+                        effects.push(FinderEffect::CreateFolder { parent });
+                    }
+                    return;
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    let loc = self.model.active_tab().location.clone();
+                    let tab_idx = self.model.open_new_tab(loc.clone());
+                    let tab_id = self.model.tabs[tab_idx].id;
+                    effects.push(FinderEffect::LoadLocation {
+                        tab_id,
+                        location: loc,
+                    });
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::FULL);
+                    return;
+                }
+                KeyCode::Char('w') | KeyCode::Char('W') => {
+                    if self.model.close_tab(self.model.active_tab) {
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::FULL);
+                    } else {
+                        effects.push(FinderEffect::CloseWindow);
+                    }
+                    return;
+                }
+                KeyCode::Tab => {
+                    if self.model.tabs.len() > 1 {
+                        self.model.active_tab = (self.model.active_tab + 1) % self.model.tabs.len();
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::FULL);
+                    }
+                    return;
+                }
+                KeyCode::Char('1') => {
+                    self.switch_view_mode(ViewMode::Icons, effects);
+                    return;
+                }
+                KeyCode::Char('2') => {
+                    self.switch_view_mode(ViewMode::List, effects);
+                    return;
+                }
+                KeyCode::Char('3') => {
+                    self.switch_view_mode(ViewMode::Columns, effects);
+                    return;
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.reload_active_tab(effects);
+                    return;
+                }
+                KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Char('.') => {
+                    self.model.config.show_hidden = !self.model.config.show_hidden;
+                    effects.push(FinderEffect::SaveConfig);
+                    self.reload_active_tab(effects);
+                    return;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.model.toggle_theme();
+                    effects.push(FinderEffect::SaveConfig);
+                    self.mark_dirty(DirtyRegion::FULL);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Unmodified keys
+        match key {
+            KeyCode::Space => {
+                if let Some(entry) = self
+                    .model
+                    .active_tab()
+                    .active_entry_for_view(self.model.config.view_mode)
+                    .cloned()
+                {
+                    self.open_quick_look_for(entry, effects);
+                }
+            }
+            KeyCode::F2 => {
+                self.start_inline_rename();
+            }
+            KeyCode::F5 => {
+                self.reload_active_tab(effects);
+            }
+            KeyCode::Backspace => {
+                self.navigate_up(effects);
+            }
+            KeyCode::Delete => {
+                let paths = self.selected_paths_for_active_view();
+                if !paths.is_empty() {
+                    if mods.shift {
+                        effects.push(FinderEffect::DeletePermanent(paths));
+                    } else {
+                        effects.push(FinderEffect::TrashItems(paths));
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(entry) = self
+                    .model
+                    .active_tab()
+                    .active_entry_for_view(self.model.config.view_mode)
+                    .cloned()
+                {
+                    self.activate_entry(&entry, effects);
+                }
+            }
+            KeyCode::Up => self.move_selection_linear(-1, mods.shift),
+            KeyCode::Down => self.move_selection_linear(1, mods.shift),
+            KeyCode::Left => {
+                if self.model.config.view_mode == ViewMode::Icons {
+                    self.move_selection_linear(-1, mods.shift);
+                } else if self.model.config.view_mode == ViewMode::Columns {
+                    let tab = self.model.active_tab_mut();
+                    tab.active_miller_col = tab.active_miller_col.saturating_sub(1);
+                    self.mark_dirty(DirtyRegion::CONTENT);
+                }
+            }
+            KeyCode::Right => {
+                if self.model.config.view_mode == ViewMode::Icons {
+                    self.move_selection_linear(1, mods.shift);
+                } else if self.model.config.view_mode == ViewMode::Columns {
+                    let tab = self.model.active_tab_mut();
+                    if tab.active_miller_col + 1 < tab.miller_columns.len() {
+                        tab.active_miller_col += 1;
+                        if tab.miller_columns[tab.active_miller_col].selected_index.is_none()
+                            && !tab.miller_columns[tab.active_miller_col].entries.is_empty()
+                        {
+                            let col_idx = tab.active_miller_col;
+                            let tab_id = tab.id;
+                            if let Some(dir) = tab.select_miller_entry(col_idx, 0) {
+                                effects.push(FinderEffect::LoadMillerColumn {
+                                    tab_id,
+                                    col_idx: col_idx + 1,
+                                    dir,
+                                });
+                            }
+                        }
+                        self.recompute_layout();
+                        self.mark_dirty(DirtyRegion::CONTENT);
+                    }
+                }
+            }
+            KeyCode::Home if self.model.active_tab().visible_len() > 0 => {
+                self.model.active_tab_mut().selection.select_only(0);
+                self.content_scroll.ensure_visible(
+                    0.0,
+                    self.layout.row_height,
+                    self.layout.content_viewport.height,
+                );
+                self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+            }
+            KeyCode::End => {
+                let n = self.model.active_tab().visible_len();
+                if n > 0 {
+                    self.model.active_tab_mut().selection.select_only(n - 1);
+                    let item_end = (n as f32) * self.layout.row_height;
+                    self.content_scroll.ensure_visible(
+                        item_end - self.layout.row_height,
+                        item_end,
+                        self.layout.content_viewport.height,
+                    );
+                    self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                }
+            }
+            KeyCode::PageUp => self.move_selection_linear(-12, mods.shift),
+            KeyCode::PageDown => self.move_selection_linear(12, mods.shift),
+            KeyCode::Escape => {
+                self.model.active_tab_mut().selection.clear();
+                self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_char_input(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        if let Some(ref mut rename) = self.model.rename {
+            // Reject illegal Windows filename characters immediately.
+            if !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                rename.insert_char(ch);
+                self.mark_dirty(DirtyRegion::CONTENT);
+            }
+            return;
+        }
+        if self.model.active_tab().search_active {
+            let tab = self.model.active_tab_mut();
+            tab.search_query.push(ch);
+            tab.rebuild_visible_indices();
+            self.content_scroll.jump_to(0.0);
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::TOOLBAR.union(DirtyRegion::CONTENT).union(DirtyRegion::STATUS));
+        }
+    }
+
+    pub fn navigate_to(&mut self, loc: FinderLocation, effects: &mut Vec<FinderEffect>) {
+        let is_network = loc
+            .as_dir_path()
+            .is_some_and(|p| self.model.is_network_path(p));
+        let net_label = loc.as_dir_path().and_then(|p| {
+            self.model
+                .drive_for_path(p)
+                .map(|d| d.display_name.clone())
+        });
+
+        let tab = self.model.active_tab_mut();
+        if !matches!(loc, FinderLocation::Search { .. }) {
+            tab.search_query.clear();
+            tab.search_active = false;
+        }
+        let changed = tab.navigate_to(loc.clone());
+        let tab_id = tab.id;
+        if changed || tab.is_loading {
+            if is_network {
+                let target_name = net_label.unwrap_or_else(|| loc.title());
+                self.model.active_tab_mut().loading_message =
+                    Some(format!("Connecting to {target_name}..."));
+                if let Some(dir) = loc.as_dir_path() {
+                    self.model
+                        .set_drive_state(dir, DriveConnectionState::Connecting);
+                }
+            } else {
+                self.model.active_tab_mut().loading_message =
+                    Some(format!("Opening {}...", loc.title()));
+            }
+            self.content_scroll.jump_to(0.0);
+            self.miller_scroll_x.jump_to(0.0);
+            effects.push(FinderEffect::LoadLocation {
+                tab_id,
+                location: loc,
+            });
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    pub fn navigate_back(&mut self, effects: &mut Vec<FinderEffect>) {
+        let tab_id = self.model.active_tab().id;
+        if let Some(prev) = self.model.active_tab_mut().go_back() {
+            self.content_scroll.jump_to(0.0);
+            self.miller_scroll_x.jump_to(0.0);
+            effects.push(FinderEffect::LoadLocation {
+                tab_id,
+                location: prev,
+            });
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    pub fn navigate_forward(&mut self, effects: &mut Vec<FinderEffect>) {
+        let tab_id = self.model.active_tab().id;
+        if let Some(next) = self.model.active_tab_mut().go_forward() {
+            self.content_scroll.jump_to(0.0);
+            self.miller_scroll_x.jump_to(0.0);
+            effects.push(FinderEffect::LoadLocation {
+                tab_id,
+                location: next,
+            });
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    pub fn navigate_up(&mut self, effects: &mut Vec<FinderEffect>) {
+        let parent = self
+            .model
+            .active_tab()
+            .location
+            .as_dir_path()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from);
+        if let Some(p) = parent {
+            self.navigate_to(FinderLocation::Directory(p), effects);
+        } else if !matches!(self.model.active_tab().location, FinderLocation::ThisPc) {
+            self.navigate_to(FinderLocation::ThisPc, effects);
+        }
+    }
+
+    pub fn reload_active_tab(&mut self, effects: &mut Vec<FinderEffect>) {
+        let loc = self.model.active_tab().location.clone();
+        let is_network = loc
+            .as_dir_path()
+            .is_some_and(|p| self.model.is_network_path(p));
+        let net_label = loc.as_dir_path().and_then(|p| {
+            self.model
+                .drive_for_path(p)
+                .map(|d| d.display_name.clone())
+        });
+        let tab = self.model.active_tab_mut();
+        let tab_id = tab.id;
+        let location = tab.location.clone();
+        tab.is_loading = true;
+        tab.load_error = None;
+        tab.status_notice = None;
+        tab.entries.clear();
+        tab.visible_indices.clear();
+        tab.loading_message = Some(if is_network {
+            format!("Connecting to {}...", net_label.unwrap_or_else(|| loc.title()))
+        } else {
+            format!("Loading {}...", loc.title())
+        });
+        if is_network && let Some(dir) = location.as_dir_path() {
+            self.model
+                .set_drive_state(dir, DriveConnectionState::Connecting);
+        }
+        effects.push(FinderEffect::LoadLocation { tab_id, location });
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
+    }
+
+    pub fn switch_view_mode(&mut self, mode: ViewMode, effects: &mut Vec<FinderEffect>) {
+        if self.model.config.view_mode != mode {
+            self.model.set_view_mode(mode);
+            self.content_scroll.jump_to(0.0);
+            self.miller_scroll_x.jump_to(0.0);
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+            effects.push(FinderEffect::SaveConfig);
+        }
+    }
+
+    pub fn start_inline_rename(&mut self) {
+        if let Some(vis_idx) = self.model.active_tab().selection.primary_index()
+            && let Some(entry) = self.model.active_tab().visible_entry(vis_idx).cloned()
+            && entry.kind != finder_core::FileKind::Drive
+        {
+            self.model.rename = Some(RenameState::for_entry(vis_idx, &entry));
+            self.mark_dirty(DirtyRegion::CONTENT);
+        }
+    }
+
+    pub fn commit_rename(&mut self, effects: &mut Vec<FinderEffect>) {
+        if let Some(rename) = self.model.rename.take() {
+            let trimmed = rename.buffer.trim();
+            let orig_name = rename
+                .target_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if !trimmed.is_empty() && trimmed != orig_name {
+                effects.push(FinderEffect::RenamePath {
+                    from: rename.target_path,
+                    new_name: trimmed.to_string(),
+                });
+            }
+            self.mark_dirty(DirtyRegion::CONTENT);
+        }
+    }
+
+    pub fn open_quick_look_for(&mut self, entry: FileEntry, effects: &mut Vec<FinderEffect>) {
+        self.model.quick_look = Some(QuickLookState {
+            entry: entry.clone(),
+            content: QuickLookContent::Loading,
+            scroll_y: 0.0,
+        });
+        effects.push(FinderEffect::LoadQuickLook(entry));
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
+    }
+
+    fn clear_search(&mut self, effects: &mut Vec<FinderEffect>) {
+        let was_search_loc = matches!(
+            self.model.active_tab().location,
+            FinderLocation::Search { .. }
+        );
+        let tab = self.model.active_tab_mut();
+        tab.search_query.clear();
+        tab.search_active = false;
+        tab.rebuild_visible_indices();
+        if was_search_loc {
+            self.navigate_back(effects);
+        } else {
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::TOOLBAR.union(DirtyRegion::CONTENT).union(DirtyRegion::STATUS));
+        }
+    }
+
+    fn activate_entry(&mut self, entry: &FileEntry, effects: &mut Vec<FinderEffect>) {
+        if entry.is_dir {
+            self.navigate_to(FinderLocation::Directory(entry.path.clone()), effects);
+        } else {
+            effects.push(FinderEffect::OpenPath(entry.path.clone()));
+        }
+    }
+
+    fn move_selection_linear(&mut self, delta: isize, extend: bool) {
+        if self.model.config.view_mode == ViewMode::Columns {
+            let col_idx = self.model.active_tab().active_miller_col;
+            if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx)
+                && !col.entries.is_empty()
+            {
+                let cur = col.selected_index.unwrap_or(0) as isize;
+                let next = (cur + delta).clamp(0, (col.entries.len() - 1) as isize) as usize;
+                col.selected_index = Some(next);
+                self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+            }
+            return;
+        }
+
+        let total = self.model.active_tab().visible_len();
+        if total == 0 {
+            return;
+        }
+        let step = if self.model.config.view_mode == ViewMode::Icons && delta.abs() == 12 {
+            delta.signum() * (self.layout.icon_grid_cols as isize * 3)
+        } else {
+            delta
+        };
+        let next = match self.model.active_tab().selection.lead {
+            Some(lead) => (lead as isize + step).clamp(0, (total - 1) as isize) as usize,
+            None => {
+                if step >= 0 {
+                    0
+                } else {
+                    total - 1
+                }
+            }
+        };
+        if extend {
+            self.model
+                .active_tab_mut()
+                .selection
+                .select_range_to(next, total);
+        } else {
+            self.model.active_tab_mut().selection.select_only(next);
+        }
+        // Keep selection visible inside scroll viewport
+        match self.model.config.view_mode {
+            ViewMode::List => {
+                let y0 = (next as f32) * self.layout.row_height;
+                self.content_scroll.ensure_visible(
+                    y0,
+                    y0 + self.layout.row_height + 4.0,
+                    self.layout.content_viewport.height,
+                );
+            }
+            ViewMode::Icons => {
+                let row = next / self.layout.icon_grid_cols.max(1);
+                let y0 = (row as f32) * self.layout.icon_cell_height;
+                self.content_scroll.ensure_visible(
+                    y0,
+                    y0 + self.layout.icon_cell_height + 12.0,
+                    self.layout.content_viewport.height,
+                );
+            }
+            ViewMode::Columns => {}
+        }
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+    }
+
+    fn update_marquee_selection(&mut self, marquee: RectF) {
+        let mut hit_indices = Vec::new();
+        match self.model.config.view_mode {
+            ViewMode::List => {
+                for row in &self.layout.list_rows {
+                    if rects_intersect(marquee, row.pill_rect) {
+                        hit_indices.push(row.visible_idx);
+                    }
+                }
+            }
+            ViewMode::Icons => {
+                for cell in &self.layout.icon_cells {
+                    if rects_intersect(marquee, cell.rect) {
+                        hit_indices.push(cell.visible_idx);
+                    }
+                }
+            }
+            ViewMode::Columns => {}
+        }
+        self.model.active_tab_mut().selection.set_indices(hit_indices);
+    }
+
+    fn resolve_drop_target(&self, x: f32, y: f32, dragged: &[PathBuf]) -> Option<DropTarget> {
+        let hit = hit_test(&self.layout, x, y);
+        match hit {
+            FinderHitTarget::SidebarItem {
+                section_idx,
+                item_idx,
+            } => {
+                let item = self
+                    .model
+                    .sidebar_sections
+                    .get(section_idx)?
+                    .items
+                    .get(item_idx)?;
+                let dir = item.location.as_dir_path()?.to_path_buf();
+                if dragged.iter().any(|p| p == &dir) {
+                    return None;
+                }
+                Some(DropTarget::SidebarItem {
+                    section_idx,
+                    item_idx,
+                    dir,
+                })
+            }
+            FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) => {
+                let entry = self.model.active_tab().visible_entry(vis_idx)?;
+                if !entry.is_dir || dragged.iter().any(|p| p == &entry.path) {
+                    return None;
+                }
+                Some(DropTarget::EntryFolder {
+                    entry_idx: vis_idx,
+                    dir: entry.path.clone(),
+                })
+            }
+            FinderHitTarget::MillerRow { col_idx, entry_idx } => {
+                let entry = self
+                    .model
+                    .active_tab()
+                    .miller_columns
+                    .get(col_idx)?
+                    .entries
+                    .get(entry_idx)?;
+                if !entry.is_dir || dragged.iter().any(|p| p == &entry.path) {
+                    return None;
+                }
+                Some(DropTarget::MillerFolder {
+                    col_idx,
+                    entry_idx,
+                    dir: entry.path.clone(),
+                })
+            }
+            FinderHitTarget::MillerColumnBg(col_idx) => {
+                let col = self.model.active_tab().miller_columns.get(col_idx)?;
+                Some(DropTarget::MillerColumnBackground {
+                    col_idx,
+                    dir: col.path.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn selected_paths_for_active_view(&self) -> Vec<PathBuf> {
+        match self.model.config.view_mode {
+            ViewMode::Columns => self
+                .model
+                .active_tab()
+                .active_entry_for_view(ViewMode::Columns)
+                .map(|e| vec![e.path.clone()])
+                .unwrap_or_default(),
+            ViewMode::List | ViewMode::Icons => self
+                .model
+                .active_tab()
+                .selected_entries()
+                .into_iter()
+                .map(|e| e.path.clone())
+                .collect(),
+        }
+    }
+
+    pub fn current_writable_dir(&self) -> Option<PathBuf> {
+        if self.model.config.view_mode == ViewMode::Columns {
+            return self
+                .model
+                .active_tab()
+                .miller_columns
+                .get(self.model.active_tab().active_miller_col)
+                .map(|c| c.path.clone());
+        }
+        self.model
+            .active_tab()
+            .location
+            .as_dir_path()
+            .map(PathBuf::from)
+    }
+
+    fn current_search_root(&self) -> Option<PathBuf> {
+        match &self.model.active_tab().location {
+            FinderLocation::Directory(p) => Some(p.clone()),
+            FinderLocation::Search { root, .. } => Some(root.clone()),
+            _ => self.model.drives.first().map(|d| d.root_path.clone()),
+        }
+    }
+}
+
+fn rects_intersect(a: RectF, b: RectF) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+
+fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
+    match hit {
+        FinderHitTarget::None => DirtyRegion::NONE,
+        FinderHitTarget::TrafficLight(_)
+        | FinderHitTarget::SidebarResizeHandle
+        | FinderHitTarget::SidebarItem { .. }
+        | FinderHitTarget::SidebarBackground => DirtyRegion::SIDEBAR,
+        FinderHitTarget::ToolbarBack
+        | FinderHitTarget::ToolbarForward
+        | FinderHitTarget::ToolbarViewIcons
+        | FinderHitTarget::ToolbarViewList
+        | FinderHitTarget::ToolbarViewColumns
+        | FinderHitTarget::ToolbarActionShare
+        | FinderHitTarget::ToolbarActionTag
+        | FinderHitTarget::ToolbarActionMore
+        | FinderHitTarget::ToolbarSearch
+        | FinderHitTarget::ToolbarSearchClear
+        | FinderHitTarget::ToolbarDragArea
+        | FinderHitTarget::TabItem(_)
+        | FinderHitTarget::TabClose(_)
+        | FinderHitTarget::NewTabButton => DirtyRegion::TOOLBAR,
+        FinderHitTarget::QuickLookClose
+        | FinderHitTarget::QuickLookOpen
+        | FinderHitTarget::QuickLookBody
+        | FinderHitTarget::QuickLookScrim => DirtyRegion::FULL,
+        _ => DirtyRegion::CONTENT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use finder_core::{FinderConfig, SortColumn, SortOrder, TagStore};
+    use shell_ports::FsEntryRaw;
+
+    fn sample_controller() -> FinderController {
+        let mut model = FinderModel::new(
+            FinderConfig::default(),
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon")),
+            0,
+        );
+        let entries = vec![
+            FileEntry::from_raw(
+                FsEntryRaw {
+                    name: "Documents".to_string(),
+                    path: PathBuf::from(r"C:\Users\Deon\Documents"),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_system: false,
+                    is_symlink: false,
+                    size_bytes: 0,
+                    modified_unix_secs: 1_700_000_000,
+                    created_unix_secs: 1_700_000_000,
+                    extension: String::new(),
+                },
+                Vec::new(),
+            ),
+            FileEntry::from_raw(
+                FsEntryRaw {
+                    name: "readme.md".to_string(),
+                    path: PathBuf::from(r"C:\Users\Deon\readme.md"),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                    is_symlink: false,
+                    size_bytes: 1200,
+                    modified_unix_secs: 1_700_000_100,
+                    created_unix_secs: 1_700_000_100,
+                    extension: "md".to_string(),
+                },
+                Vec::new(),
+            ),
+        ];
+        model.active_tab_mut().set_entries(
+            entries,
+            SortColumn::Name,
+            SortOrder::Asc,
+            true,
+            Some(104 * 1024 * 1024 * 1024),
+        );
+        FinderController::new(model, 1280.0, 800.0, 1.0)
+    }
+
+    #[test]
+    fn keyboard_nav_quick_look_and_rename_work() {
+        let mut ctrl = sample_controller();
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Down,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.model.active_tab().selection.primary_index(), Some(0));
+
+        // Space triggers Quick Look load effect
+        let eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Space,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.quick_look.is_some());
+        assert!(eff.iter().any(|e| matches!(e, FinderEffect::LoadQuickLook(_))));
+
+        // Escape closes Quick Look
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Escape,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.quick_look.is_none());
+
+        // Move to readme.md and test F2 inline rename
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Down,
+            mods: Modifiers::default(),
+        });
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::F2,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.rename.is_some());
+        ctrl.handle_input(UiInput::CharInput('n'));
+        ctrl.handle_input(UiInput::CharInput('e'));
+        ctrl.handle_input(UiInput::CharInput('w'));
+        let eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Enter,
+            mods: Modifiers::default(),
+        });
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::RenamePath { new_name, .. } if new_name == "new.md"
+        )));
+    }
+
+    #[test]
+    fn drag_and_drop_emits_move_effect_onto_folder() {
+        let mut ctrl = sample_controller();
+        let row1 = ctrl.layout.list_rows[1].pill_rect;
+        let row0 = ctrl.layout.list_rows[0].pill_rect;
+
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: row1.center_x(),
+            y: row1.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        let _ = ctrl.handle_input(UiInput::PointerMove {
+            x: row0.center_x(),
+            y: row0.center_y(),
+            mods: Modifiers::default(),
+        });
+        let eff = ctrl.handle_input(UiInput::PointerUp {
+            x: row0.center_x(),
+            y: row0.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::MoveItems { sources, dst_dir }
+            if sources == &[PathBuf::from(r"C:\Users\Deon\readme.md")]
+                && dst_dir == &PathBuf::from(r"C:\Users\Deon\Documents")
+        )));
+    }
+
+    #[test]
+    fn network_drive_shows_immediate_connecting_and_supports_cancel_and_retry() {
+        let mut ctrl = sample_controller();
+        ctrl.model.drives.push(shell_ports::DriveVolume {
+            root_path: PathBuf::from(r"P:\"),
+            label: String::new(),
+            display_name: "Network Drive (P:)".to_string(),
+            total_bytes: 0,
+            free_bytes: 0,
+            is_removable: false,
+            is_network: true,
+        });
+
+        let mut effects = Vec::new();
+        ctrl.navigate_to(FinderLocation::Directory(PathBuf::from(r"P:\")), &mut effects);
+        assert!(ctrl.model.active_tab().is_loading);
+        assert!(ctrl.model.active_tab().visible_len() == 0);
+        assert!(
+            ctrl.model
+                .active_tab()
+                .loading_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Connecting")
+        );
+        assert_eq!(
+            ctrl.model.drive_state_for_path(std::path::Path::new(r"P:\")),
+            Some(&DriveConnectionState::Connecting)
+        );
+        assert!(ctrl.is_animating());
+        assert!(ctrl.layout.status_action_btn.is_some());
+
+        // Simulate failure then click "Try Again"
+        ctrl.model.active_tab_mut().is_loading = false;
+        ctrl.model.active_tab_mut().load_error = Some("Network Drive (P:) is offline.".to_string());
+        ctrl.model.set_drive_state(
+            std::path::Path::new(r"P:\"),
+            DriveConnectionState::Failed("offline".to_string()),
+        );
+        ctrl.recompute_layout();
+        let retry_btn = ctrl.layout.status_action_btn.expect("retry button");
+        let retry_eff = ctrl.handle_input(UiInput::PointerDown {
+            x: retry_btn.center_x(),
+            y: retry_btn.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.active_tab().is_loading);
+        assert!(ctrl.model.active_tab().load_error.is_none());
+        assert!(retry_eff.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+    }
+}

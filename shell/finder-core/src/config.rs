@@ -1,0 +1,132 @@
+//! Persistent Finder preferences stored in `%APPDATA%\MakoShell\finder.json`.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use shell_core::{CoreError, ScreenRect};
+
+use crate::model::{SortColumn, SortOrder, ViewMode};
+use crate::theme::FinderThemeMode;
+
+/// Persistent user configuration for Mako Finder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinderConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub theme: FinderThemeMode,
+    #[serde(default)]
+    pub view_mode: ViewMode,
+    #[serde(default)]
+    pub sort_column: SortColumn,
+    #[serde(default)]
+    pub sort_order: SortOrder,
+    #[serde(default = "default_folders_first")]
+    pub folders_first: bool,
+    #[serde(default)]
+    pub show_hidden: bool,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default = "default_column_widths")]
+    pub list_column_widths: [f32; 4],
+    #[serde(default = "default_miller_width")]
+    pub miller_column_width: f32,
+    #[serde(default)]
+    pub window_rect: Option<ScreenRect>,
+}
+
+const fn default_version() -> u32 {
+    1
+}
+
+const fn default_folders_first() -> bool {
+    true
+}
+
+const fn default_sidebar_width() -> f32 {
+    214.0
+}
+
+const fn default_column_widths() -> [f32; 4] {
+    // [Name_weight_or_min, Size, Kind, Date Modified]
+    [420.0, 96.0, 148.0, 210.0]
+}
+
+const fn default_miller_width() -> f32 {
+    244.0
+}
+
+impl Default for FinderConfig {
+    fn default() -> Self {
+        Self {
+            version: default_version(),
+            theme: FinderThemeMode::Dark,
+            view_mode: ViewMode::List,
+            sort_column: SortColumn::Name,
+            sort_order: SortOrder::Asc,
+            folders_first: default_folders_first(),
+            show_hidden: false,
+            sidebar_width: default_sidebar_width(),
+            list_column_widths: default_column_widths(),
+            miller_column_width: default_miller_width(),
+            window_rect: None,
+        }
+    }
+}
+
+impl FinderConfig {
+    pub fn load_or_create(path: &Path) -> Self {
+        if path.exists()
+            && let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(mut cfg) = serde_json::from_str::<Self>(&raw)
+        {
+            cfg.clamp_geometry();
+            return cfg;
+        }
+        let cfg = Self::default();
+        let _ = cfg.save(path);
+        cfg
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), CoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| CoreError::ConfigIo {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json).map_err(|source| CoreError::ConfigIo {
+            path: path.display().to_string(),
+            source,
+        })
+    }
+
+    pub fn clamp_geometry(&mut self) {
+        self.sidebar_width = self.sidebar_width.clamp(168.0, 340.0);
+        self.miller_column_width = self.miller_column_width.clamp(180.0, 420.0);
+        self.list_column_widths[0] = self.list_column_widths[0].clamp(160.0, 1200.0);
+        self.list_column_widths[1] = self.list_column_widths[1].clamp(64.0, 240.0);
+        self.list_column_widths[2] = self.list_column_widths[2].clamp(84.0, 320.0);
+        self.list_column_widths[3] = self.list_column_widths[3].clamp(130.0, 360.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trips_and_clamps() {
+        let mut cfg = FinderConfig {
+            sidebar_width: 999.0,
+            ..FinderConfig::default()
+        };
+        cfg.clamp_geometry();
+        assert_eq!(cfg.sidebar_width, 340.0);
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: FinderConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, cfg);
+    }
+}

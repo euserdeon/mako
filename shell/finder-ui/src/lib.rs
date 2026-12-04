@@ -1,0 +1,20 @@
+#![forbid(unsafe_code)]
+//! Layout geometry, viewport virtualization, smooth spring scrolling, hit-testing,
+//! and interaction controller for Mako Finder.
+
+pub mod controller;
+pub mod hit_test;
+pub mod layout;
+pub mod scroll;
+
+pub use controller::{
+    ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers, MouseButton,
+    UiInput,
+};
+pub use hit_test::{FinderHitTarget, TrafficLightKind, hit_test};
+pub use layout::{
+    ColumnHeaderLayout, FinderLayout, IconCellLayout, ListRowLayout, MillerColumnLayout,
+    MillerInspectorLayout, QuickLookLayout, SidebarItemLayout, SidebarSectionLayout, TabItemLayout,
+    ToolbarLayout, TrafficLightsLayout, visible_index_range,
+};
+pub use scroll::SmoothScroller;

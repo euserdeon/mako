@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
-//! Hexagonal port traits bridging `shell-core` to OS adapters (`platform-windows`, `platform-linux`).
+//! Hexagonal port traits bridging `shell-core` and `finder-core` to OS adapters (`platform-windows`, `platform-linux`).
+
+pub mod finder;
+
+pub use finder::{
+    ClipboardFiles, DriveVolume, FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw,
+    KnownFolderKind, SystemFonts,
+};
 
 use shell_core::{IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo};
 use thiserror::Error;

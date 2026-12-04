@@ -1,0 +1,1078 @@
+//! High-performance Windows filesystem, clipboard, WIC image preview, Shell icon,
+//! and `ReadDirectoryChangesW` live watcher adapters for Mako Finder.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use shell_core::IconBitmap;
+use shell_ports::{
+    ClipboardFiles, DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw, KnownFolderKind,
+    PortError,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, GENERIC_READ, HANDLE, HGLOBAL, MAX_PATH, RPC_E_CHANGED_MODE,
+    WAIT_OBJECT_0,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW,
+    GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW, OPEN_EXISTING,
+    ReadDirectoryChangesW, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
+};
+use windows::Win32::System::IO::{CancelIoEx, OVERLAPPED};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::Shell::{
+    DROPFILES, DragQueryFileW, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOLDERID_Desktop,
+    FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+    FOLDERID_SkyDrive, FOLDERID_Videos, HDROP, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST,
+    SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList,
+    SHGetKnownFolderPath, SHIL_EXTRALARGE, SHIL_JUMBO, ShellExecuteExW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
+use windows::core::{PCWSTR, w};
+
+use crate::icons::{downscale_area_premul, hicon_to_bitmap, trim_jumbo_padding_if_needed};
+use crate::tracker::to_wide_null;
+
+const CF_HDROP_FORMAT: u32 = 15;
+const DROPEFFECT_COPY: u32 = 1;
+const DROPEFFECT_MOVE: u32 = 2;
+const DRIVE_REMOVABLE_TYPE: u32 = 2;
+const DRIVE_REMOTE_TYPE: u32 = 4;
+const DRIVE_CDROM_TYPE: u32 = 5;
+const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+
+/// Returns the host system's current local UTC offset in seconds (including DST if active).
+pub fn local_utc_offset_secs() -> i32 {
+    let mut tzi = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `GetTimeZoneInformation` writes into our stack-allocated `tzi`.
+    let state = unsafe { GetTimeZoneInformation(&mut tzi) };
+    // `Bias` is in minutes where UTC = local + bias, so local = UTC - bias.
+    let extra = match state {
+        1 => tzi.StandardBias,
+        2 => tzi.DaylightBias,
+        _ => 0,
+    };
+    -((tzi.Bias + extra) * 60)
+}
+
+#[inline]
+fn filetime_to_unix_secs(ft: FILETIME) -> i64 {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    if ticks == 0 {
+        return 0;
+    }
+    let secs = (ticks / 10_000_000) as i64;
+    secs.saturating_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
+}
+
+fn wide_slice_to_string(slice: &[u16]) -> String {
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..len])
+}
+
+/// High-performance Win32 implementation of `FilesystemPort`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Win32Filesystem;
+
+impl Win32Filesystem {
+    /// Lists a directory in a single kernel pass using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`.
+    fn list_dir_fast(dir: &Path, show_hidden: bool) -> Result<Vec<FsEntryRaw>, PortError> {
+        let mut pattern = dir.to_string_lossy().into_owned();
+        if !pattern.ends_with('\\') && !pattern.ends_with('/') {
+            pattern.push('\\');
+        }
+        pattern.push('*');
+        let wide_pattern = to_wide_null(&pattern);
+
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `wide_pattern` is NUL-terminated UTF-16; handle is closed before returning.
+        let handle = unsafe {
+            FindFirstFileExW(
+                PCWSTR(wide_pattern.as_ptr()),
+                FindExInfoBasic,
+                (&mut data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        let handle = match handle {
+            Ok(h) if !h.is_invalid() => h,
+            Ok(_) => return Ok(Vec::new()),
+            Err(e) => {
+                // ERROR_FILE_NOT_FOUND (2) or empty volume -> return empty list gracefully
+                if e.code().0 as u32 == 0x8007_0002 {
+                    return Ok(Vec::new());
+                }
+                return Err(PortError::OsError {
+                    op: "FindFirstFileExW",
+                    message: e.to_string(),
+                });
+            }
+        };
+
+        struct FindGuard(HANDLE);
+        impl Drop for FindGuard {
+            fn drop(&mut self) {
+                // SAFETY: Valid search handle created by `FindFirstFileExW`.
+                let _ = unsafe { FindClose(self.0) };
+            }
+        }
+        let _guard = FindGuard(handle);
+
+        let mut entries = Vec::with_capacity(64);
+        loop {
+            let name = wide_slice_to_string(&data.cFileName);
+            if name != "." && name != ".." {
+                let attrs = data.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 || name.starts_with('.');
+                let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+                let is_symlink = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+                if show_hidden || (!is_hidden && !is_system) {
+                    let size_bytes = if is_dir {
+                        0
+                    } else {
+                        ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+                    };
+                    let path = dir.join(&name);
+                    let extension = if is_dir {
+                        String::new()
+                    } else {
+                        path.extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                    };
+                    entries.push(FsEntryRaw {
+                        name,
+                        path,
+                        is_dir,
+                        is_hidden,
+                        is_system,
+                        is_symlink,
+                        size_bytes,
+                        modified_unix_secs: filetime_to_unix_secs(data.ftLastWriteTime),
+                        created_unix_secs: filetime_to_unix_secs(data.ftCreationTime),
+                        extension,
+                    });
+                }
+            }
+
+            // SAFETY: Advances the open search handle into `data`.
+            if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+                break;
+            }
+        }
+
+        Ok(entries)
+    }
+
+    fn known_folder_guid(kind: KnownFolderKind) -> Option<windows::core::GUID> {
+        match kind {
+            KnownFolderKind::Desktop => Some(FOLDERID_Desktop),
+            KnownFolderKind::Documents => Some(FOLDERID_Documents),
+            KnownFolderKind::Downloads => Some(FOLDERID_Downloads),
+            KnownFolderKind::Pictures => Some(FOLDERID_Pictures),
+            KnownFolderKind::Music => Some(FOLDERID_Music),
+            KnownFolderKind::Videos => Some(FOLDERID_Videos),
+            KnownFolderKind::Home => Some(FOLDERID_Profile),
+            KnownFolderKind::OneDrive => Some(FOLDERID_SkyDrive),
+            _ => None,
+        }
+    }
+
+    fn sh_file_op(
+        func: u32,
+        sources: &[PathBuf],
+        dst_dir: Option<&Path>,
+        flags: u16,
+    ) -> Result<(), PortError> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        // Double-NUL-terminated UTF-16 list of source paths.
+        let mut from_wide: Vec<u16> = Vec::new();
+        for p in sources {
+            from_wide.extend(p.to_string_lossy().encode_utf16());
+            from_wide.push(0);
+        }
+        from_wide.push(0);
+
+        let mut to_wide: Vec<u16> = Vec::new();
+        let p_to = if let Some(dst) = dst_dir {
+            to_wide.extend(dst.to_string_lossy().encode_utf16());
+            to_wide.push(0);
+            to_wide.push(0);
+            PCWSTR(to_wide.as_ptr())
+        } else {
+            PCWSTR::null()
+        };
+
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: func,
+            pFrom: PCWSTR(from_wide.as_ptr()),
+            pTo: p_to,
+            fFlags: flags,
+            ..Default::default()
+        };
+
+        // SAFETY: Both `from_wide` and `to_wide` stay alive and double-NUL-terminated across the call.
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(PortError::OsError {
+                op: "SHFileOperationW",
+                message: format!("code {rc}"),
+            })
+        }
+    }
+}
+
+impl FilesystemPort for Win32Filesystem {
+    fn list_dir(&self, dir: &Path, show_hidden: bool) -> Result<Vec<FsEntryRaw>, PortError> {
+        Self::list_dir_fast(dir, show_hidden)
+    }
+
+    fn list_drives(&self) -> Result<Vec<DriveVolume>, PortError> {
+        let mut buf = [0u16; 512];
+        // SAFETY: Queries NUL-separated logical drive roots into `buf`.
+        let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut drives = Vec::new();
+        let mut start = 0usize;
+        while start < len.min(buf.len()) {
+            let end = buf[start..len.min(buf.len())]
+                .iter()
+                .position(|&c| c == 0)
+                .map_or(len, |off| start + off);
+            if end == start {
+                break;
+            }
+            let root_slice = &buf[start..=end];
+            let root_str = String::from_utf16_lossy(&buf[start..end]);
+            start = end + 1;
+
+            // SAFETY: `root_slice` is NUL-terminated UTF-16.
+            let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_slice.as_ptr())) };
+            if drive_type <= 1 {
+                continue;
+            }
+
+            // Never call blocking `GetVolumeInformationW` / `GetDiskFreeSpaceExW` on network or
+            // optical drives: disconnected SMB shares can stall for 20+ seconds waiting on TCP timeout!
+            let is_network = drive_type == DRIVE_REMOTE_TYPE;
+            let is_optical = drive_type == DRIVE_CDROM_TYPE;
+
+            let mut label = String::new();
+            let mut free_avail: u64 = 0;
+            let mut total_bytes: u64 = 0;
+            let mut total_free: u64 = 0;
+
+            if !is_network && !is_optical {
+                let mut vol_name = [0u16; MAX_PATH as usize];
+                // SAFETY: Fast local-volume label query.
+                let vol_ok = unsafe {
+                    GetVolumeInformationW(
+                        PCWSTR(root_slice.as_ptr()),
+                        Some(&mut vol_name),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                .is_ok();
+                if vol_ok {
+                    label = wide_slice_to_string(&vol_name);
+                }
+                // SAFETY: Fast local-volume free space query.
+                let _ = unsafe {
+                    GetDiskFreeSpaceExW(
+                        PCWSTR(root_slice.as_ptr()),
+                        Some(&mut free_avail),
+                        Some(&mut total_bytes),
+                        Some(&mut total_free),
+                    )
+                };
+            }
+
+            let letter = root_str.trim_end_matches('\\');
+            let display_name = if !label.is_empty() {
+                format!("{label} ({letter})")
+            } else if drive_type == DRIVE_REMOVABLE_TYPE {
+                format!("Removable Disk ({letter})")
+            } else if is_network {
+                format!("Network Drive ({letter})")
+            } else if is_optical {
+                format!("Optical Drive ({letter})")
+            } else {
+                format!("Local Disk ({letter})")
+            };
+
+            drives.push(DriveVolume {
+                root_path: PathBuf::from(&root_str),
+                label,
+                display_name,
+                total_bytes,
+                free_bytes: free_avail,
+                is_removable: drive_type == DRIVE_REMOVABLE_TYPE,
+                is_network,
+            });
+        }
+
+        Ok(drives)
+    }
+
+    fn disk_free_bytes(&self, path: &Path) -> Option<u64> {
+        let wide = to_wide_null(&path.to_string_lossy());
+        let mut free_avail: u64 = 0;
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_avail),
+                None,
+                None,
+            )
+        }
+        .is_ok();
+        ok.then_some(free_avail)
+    }
+
+    fn known_folder_path(&self, kind: KnownFolderKind) -> Option<PathBuf> {
+        if kind == KnownFolderKind::OneDrive
+            && let Some(env_od) = std::env::var_os("OneDrive")
+        {
+            let p = PathBuf::from(env_od);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        let guid = Self::known_folder_guid(kind)?;
+        // SAFETY: `SHGetKnownFolderPath` allocates a COM task string freed via `CoTaskMemFree`.
+        let pwstr = unsafe { SHGetKnownFolderPath(&guid, KF_FLAG_DEFAULT, None) }.ok()?;
+        let path_str = unsafe { pwstr.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(pwstr.0.cast::<c_void>())) };
+        let path = PathBuf::from(path_str?);
+        path.exists().then_some(path)
+    }
+
+    fn list_recents(&self, limit: usize) -> Result<Vec<FsEntryRaw>, PortError> {
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return Ok(Vec::new());
+        };
+        let recent_dir = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Recent");
+        let mut entries = Self::list_dir_fast(&recent_dir, false).unwrap_or_default();
+        entries.sort_by_key(|b| std::cmp::Reverse(b.modified_unix_secs));
+        entries.truncate(limit);
+        for e in &mut entries {
+            if let Some(stripped) = e.name.strip_suffix(".lnk") {
+                e.name = stripped.to_string();
+            }
+        }
+        Ok(entries)
+    }
+
+    fn list_applications(&self) -> Result<Vec<FsEntryRaw>, PortError> {
+        let mut dirs = Vec::new();
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+        }
+        if let Some(ad) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+        }
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for root in dirs {
+            let top = Self::list_dir_fast(&root, false).unwrap_or_default();
+            for item in top {
+                if item.is_dir {
+                    for sub in Self::list_dir_fast(&item.path, false).unwrap_or_default() {
+                        if !sub.is_dir && matches!(sub.extension.as_str(), "lnk" | "exe") {
+                            let mut entry = sub;
+                            if let Some(stem) = entry.name.strip_suffix(".lnk") {
+                                entry.name = stem.to_string();
+                            }
+                            if seen.insert(entry.name.to_ascii_lowercase()) {
+                                out.push(entry);
+                            }
+                        }
+                    }
+                } else if matches!(item.extension.as_str(), "lnk" | "exe") {
+                    let mut entry = item;
+                    if let Some(stem) = entry.name.strip_suffix(".lnk") {
+                        entry.name = stem.to_string();
+                    }
+                    if seen.insert(entry.name.to_ascii_lowercase()) {
+                        out.push(entry);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn open_item(&self, path: &Path) -> Result<(), PortError> {
+        let wide_path = to_wide_null(&path.to_string_lossy());
+        // SAFETY: `ShellExecuteW` opens files/apps with their default OS handler.
+        let hinst = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide_path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (hinst.0 as isize) <= 32 {
+            return Err(PortError::LaunchFailed {
+                exec: path.display().to_string(),
+                message: format!("ShellExecuteW code {}", hinst.0 as isize),
+            });
+        }
+        Ok(())
+    }
+
+    fn open_in_terminal(&self, dir: &Path) -> Result<(), PortError> {
+        let wide_dir = to_wide_null(&dir.to_string_lossy());
+        let wt_args = to_wide_null(&format!("-d \"{}\"", dir.to_string_lossy()));
+        // Prefer Windows Terminal (`wt.exe`), falling back to `powershell.exe`.
+        // SAFETY: All wide buffers remain alive for the synchronous call.
+        let h = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("wt.exe"),
+                PCWSTR(wt_args.as_ptr()),
+                PCWSTR(wide_dir.as_ptr()),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (h.0 as isize) > 32 {
+            return Ok(());
+        }
+        let h2 = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("powershell.exe"),
+                PCWSTR::null(),
+                PCWSTR(wide_dir.as_ptr()),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (h2.0 as isize) <= 32 {
+            return Err(PortError::LaunchFailed {
+                exec: "powershell.exe".to_string(),
+                message: format!("ShellExecuteW code {}", h2.0 as isize),
+            });
+        }
+        Ok(())
+    }
+
+    fn reveal_in_os_explorer(&self, path: &Path) -> Result<(), PortError> {
+        let args = to_wide_null(&format!("/select,\"{}\"", path.to_string_lossy()));
+        // SAFETY: `args` stays alive across synchronous `ShellExecuteW`.
+        let _ = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("explorer.exe"),
+                PCWSTR(args.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        Ok(())
+    }
+
+    fn show_properties(&self, path: &Path) -> Result<(), PortError> {
+        let wide_path = to_wide_null(&path.to_string_lossy());
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            lpVerb: w!("properties"),
+            lpFile: PCWSTR(wide_path.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: `wide_path` stays alive for the duration of `ShellExecuteExW`.
+        unsafe { ShellExecuteExW(&mut info) }.map_err(|e| PortError::OsError {
+            op: "ShellExecuteExW(properties)",
+            message: e.to_string(),
+        })
+    }
+
+    fn create_folder(&self, parent: &Path, name: &str) -> Result<PathBuf, PortError> {
+        let base = if name.trim().is_empty() {
+            "Untitled Folder"
+        } else {
+            name.trim()
+        };
+        let mut candidate = parent.join(base);
+        let mut n = 2u32;
+        while candidate.exists() && n < 10_000 {
+            candidate = parent.join(format!("{base} {n}"));
+            n += 1;
+        }
+        std::fs::create_dir(&candidate).map_err(|e| PortError::OsError {
+            op: "create_dir",
+            message: e.to_string(),
+        })?;
+        Ok(candidate)
+    }
+
+    fn rename_item(&self, from: &Path, new_name: &str) -> Result<PathBuf, PortError> {
+        let parent = from.parent().ok_or(PortError::OsError {
+            op: "rename_item",
+            message: "item has no parent directory".to_string(),
+        })?;
+        let dst = parent.join(new_name);
+        std::fs::rename(from, &dst).map_err(|e| PortError::OsError {
+            op: "std::fs::rename",
+            message: e.to_string(),
+        })?;
+        Ok(dst)
+    }
+
+    fn copy_items(&self, sources: &[PathBuf], dst_dir: &Path) -> Result<(), PortError> {
+        let flags = (FOF_RENAMEONCOLLISION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_SILENT).0 as u16;
+        Self::sh_file_op(FO_COPY, sources, Some(dst_dir), flags)
+    }
+
+    fn move_items(&self, sources: &[PathBuf], dst_dir: &Path) -> Result<(), PortError> {
+        let flags = (FOF_RENAMEONCOLLISION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_SILENT).0 as u16;
+        Self::sh_file_op(FO_MOVE, sources, Some(dst_dir), flags)
+    }
+
+    fn trash_items(&self, paths: &[PathBuf]) -> Result<(), PortError> {
+        let flags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16;
+        Self::sh_file_op(FO_DELETE, paths, None, flags)
+    }
+
+    fn delete_permanent(&self, paths: &[PathBuf]) -> Result<(), PortError> {
+        let flags = (FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16;
+        Self::sh_file_op(FO_DELETE, paths, None, flags)
+    }
+
+    fn clipboard_set_files(&self, paths: &[PathBuf], is_cut: bool) -> Result<(), PortError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut wide_list: Vec<u16> = Vec::new();
+        for p in paths {
+            wide_list.extend(p.to_string_lossy().encode_utf16());
+            wide_list.push(0);
+        }
+        wide_list.push(0);
+
+        let header_size = std::mem::size_of::<DROPFILES>();
+        let total_bytes = header_size + wide_list.len() * 2;
+
+        // SAFETY: Standard Win32 clipboard sequence (`OpenClipboard` -> `SetClipboardData` -> `CloseClipboard`).
+        unsafe {
+            OpenClipboard(None).map_err(|e| PortError::OsError {
+                op: "OpenClipboard",
+                message: e.to_string(),
+            })?;
+            struct ClipGuard;
+            impl Drop for ClipGuard {
+                fn drop(&mut self) {
+                    let _ = unsafe { CloseClipboard() };
+                }
+            }
+            let _clip = ClipGuard;
+            let _ = EmptyClipboard();
+
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes).map_err(|e| PortError::OsError {
+                op: "GlobalAlloc(CF_HDROP)",
+                message: e.to_string(),
+            })?;
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if !ptr.is_null() {
+                let df = DROPFILES {
+                    pFiles: header_size as u32,
+                    fWide: true.into(),
+                    ..Default::default()
+                };
+                std::ptr::write(ptr.cast::<DROPFILES>(), df);
+                std::ptr::copy_nonoverlapping(
+                    wide_list.as_ptr().cast::<u8>(),
+                    ptr.add(header_size),
+                    wide_list.len() * 2,
+                );
+                let _ = GlobalUnlock(hmem);
+            }
+            let _ = SetClipboardData(CF_HDROP_FORMAT, Some(HANDLE(hmem.0)));
+
+            // Set "Preferred DropEffect" so Explorer/Mako know Copy vs Cut (Move).
+            let effect_fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if effect_fmt != 0
+                && let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE, 4)
+            {
+                let eptr = GlobalLock(heff).cast::<u32>();
+                if !eptr.is_null() {
+                    *eptr = if is_cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+                    let _ = GlobalUnlock(heff);
+                }
+                let _ = SetClipboardData(effect_fmt, Some(HANDLE(heff.0)));
+            }
+        }
+        Ok(())
+    }
+
+    fn clipboard_get_files(&self) -> Result<Option<ClipboardFiles>, PortError> {
+        // SAFETY: Read-only Win32 clipboard inspection guarded by `CloseClipboard`.
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return Ok(None);
+            }
+            struct ClipGuard;
+            impl Drop for ClipGuard {
+                fn drop(&mut self) {
+                    let _ = unsafe { CloseClipboard() };
+                }
+            }
+            let _clip = ClipGuard;
+
+            let Ok(hdata) = GetClipboardData(CF_HDROP_FORMAT) else {
+                return Ok(None);
+            };
+            if hdata.is_invalid() {
+                return Ok(None);
+            }
+            let hdrop = HDROP(hdata.0);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            if count == 0 {
+                return Ok(None);
+            }
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let needed = DragQueryFileW(hdrop, i, None) as usize;
+                if needed > 0 {
+                    let mut buf = vec![0u16; needed + 1];
+                    let written = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..written])));
+                }
+            }
+
+            let mut is_cut = false;
+            let effect_fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if effect_fmt != 0
+                && let Ok(heff) = GetClipboardData(effect_fmt)
+                && !heff.is_invalid()
+            {
+                let ptr = GlobalLock(HGLOBAL(heff.0)).cast::<u32>();
+                if !ptr.is_null() {
+                    let eff = *ptr;
+                    is_cut = (eff & DROPEFFECT_MOVE) != 0;
+                    let _ = GlobalUnlock(HGLOBAL(heff.0));
+                }
+            }
+
+            Ok((!paths.is_empty()).then_some(ClipboardFiles { paths, is_cut }))
+        }
+    }
+
+    fn load_image_preview(
+        &self,
+        path: &Path,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<IconBitmap, PortError> {
+        decode_wic_image_scaled(path, max_w.max(32), max_h.max(32))
+    }
+}
+
+/// Decodes PNG/JPG/BMP/WEBP/GIF/ICO via WIC directly into an aspect-fitted premultiplied BGRA `IconBitmap`.
+fn decode_wic_image_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBitmap, PortError> {
+    // SAFETY: Initializes COM apartment for WIC decoding on this worker thread.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = hr.is_ok();
+    if !should_uninit && hr != RPC_E_CHANGED_MODE {
+        return Err(PortError::OsError {
+            op: "CoInitializeEx",
+            message: hr.message(),
+        });
+    }
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Matches `CoInitializeEx` on the same thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = ComGuard(should_uninit);
+
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: All WIC interfaces are reference-counted COM pointers released on drop.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(
+                |e| PortError::OsError {
+                    op: "CoCreateInstance(WIC)",
+                    message: e.to_string(),
+                },
+            )?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .map_err(|e| PortError::OsError {
+                op: "CreateDecoderFromFilename",
+                message: e.to_string(),
+            })?;
+        let frame = decoder.GetFrame(0).map_err(|e| PortError::OsError {
+            op: "GetFrame(0)",
+            message: e.to_string(),
+        })?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame
+            .GetSize(&mut src_w, &mut src_h)
+            .map_err(|e| PortError::OsError {
+                op: "GetSize",
+                message: e.to_string(),
+            })?;
+        if src_w == 0 || src_h == 0 {
+            return Err(PortError::OsError {
+                op: "WIC",
+                message: "empty image dimensions".to_string(),
+            });
+        }
+
+        let scale = (max_w as f32 / src_w as f32)
+            .min(max_h as f32 / src_h as f32)
+            .min(1.0);
+        let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+        let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+
+        let scaler = factory
+            .CreateBitmapScaler()
+            .map_err(|e| PortError::OsError {
+                op: "CreateBitmapScaler",
+                message: e.to_string(),
+            })?;
+        scaler
+            .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
+            .map_err(|e| PortError::OsError {
+                op: "Scaler::Initialize",
+                message: e.to_string(),
+            })?;
+
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|e| PortError::OsError {
+                op: "CreateFormatConverter",
+                message: e.to_string(),
+            })?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| PortError::OsError {
+                op: "Converter::Initialize",
+                message: e.to_string(),
+            })?;
+
+        let stride = dst_w * 4;
+        let mut bytes = vec![0u8; (stride as usize) * (dst_h as usize)];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut bytes)
+            .map_err(|e| PortError::OsError {
+                op: "CopyPixels",
+                message: e.to_string(),
+            })?;
+
+        let mut pixels = Vec::with_capacity((dst_w as usize) * (dst_h as usize));
+        for chunk in bytes.chunks_exact(4) {
+            pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(IconBitmap::new(dst_w, dst_h, pixels))
+    }
+}
+
+/// Cached Shell file/extension icon provider for Finder rows and Icon View.
+#[derive(Default)]
+pub struct Win32FileIconProvider {
+    ext_cache: HashMap<String, Option<IconBitmap>>,
+    path_cache: HashMap<String, Option<IconBitmap>>,
+}
+
+impl Win32FileIconProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn extract_shell_icon(target: &str, use_file_attrs: bool, desired_size: u32) -> Option<IconBitmap> {
+        let wide = to_wide_null(target);
+        let mut shfi = SHFILEINFOW::default();
+        let mut flags = SHGFI_SYSICONINDEX;
+        if use_file_attrs {
+            flags |= SHGFI_USEFILEATTRIBUTES;
+        }
+        // SAFETY: Queries Shell system image list index for `target`.
+        let res = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut shfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        };
+        if res != 0 {
+            let lists = if desired_size >= 48 {
+                [SHIL_JUMBO, SHIL_EXTRALARGE]
+            } else {
+                [SHIL_EXTRALARGE, SHIL_JUMBO]
+            };
+            for shil in lists {
+                // SAFETY: Fetches Shell `IImageList` and extracts an owned `HICON`.
+                if let Ok(image_list) = unsafe { SHGetImageList::<IImageList>(shil as i32) }
+                    && let Ok(hicon) = unsafe { image_list.GetIcon(shfi.iIcon, ILD_TRANSPARENT.0) }
+                    && !hicon.is_invalid()
+                {
+                    struct Owned(HICON);
+                    impl Drop for Owned {
+                        fn drop(&mut self) {
+                            let _ = unsafe { DestroyIcon(self.0) };
+                        }
+                    }
+                    let _owned = Owned(hicon);
+                    if let Some(bmp) = hicon_to_bitmap(hicon) {
+                        let trimmed = trim_jumbo_padding_if_needed(bmp);
+                        return Some(downscale_area_premul(trimmed, desired_size.clamp(24, 96)));
+                    }
+                }
+            }
+        }
+
+        // Fallback to classic `SHGFI_ICON | SHGFI_LARGEICON`
+        let mut fb_flags = SHGFI_ICON | SHGFI_LARGEICON;
+        if use_file_attrs {
+            fb_flags |= SHGFI_USEFILEATTRIBUTES;
+        }
+        let mut shfi2 = SHFILEINFOW::default();
+        // SAFETY: Extracts fallback 32x32 icon destroyed via `DestroyIcon`.
+        let res2 = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut shfi2),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                fb_flags,
+            )
+        };
+        if res2 != 0 && !shfi2.hIcon.is_invalid() {
+            let bmp = hicon_to_bitmap(shfi2.hIcon);
+            let _ = unsafe { DestroyIcon(shfi2.hIcon) };
+            return bmp;
+        }
+        None
+    }
+}
+
+impl FileIconPort for Win32FileIconProvider {
+    fn get_extension_icon(&mut self, extension: &str, desired_size: u32) -> Option<IconBitmap> {
+        let key = extension.to_ascii_lowercase();
+        if let Some(cached) = self.ext_cache.get(&key) {
+            return cached.clone();
+        }
+        let dummy = if key.is_empty() {
+            "file".to_string()
+        } else {
+            format!("file.{key}")
+        };
+        let icon = Self::extract_shell_icon(&dummy, true, desired_size);
+        self.ext_cache.insert(key, icon.clone());
+        icon
+    }
+
+    fn get_path_icon(&mut self, path: &Path, desired_size: u32) -> Option<IconBitmap> {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        if let Some(cached) = self.path_cache.get(&key) {
+            return cached.clone();
+        }
+        if self.path_cache.len() > 512 {
+            self.path_cache.clear();
+        }
+        let icon = Self::extract_shell_icon(&path.to_string_lossy(), false, desired_size);
+        self.path_cache.insert(key, icon.clone());
+        icon
+    }
+}
+
+/// Shared Win32 manual-reset event handle closed automatically when the last owner drops.
+struct SharedEventHandle(HANDLE);
+
+// SAFETY: Win32 event handles are thread-safe kernel objects signaled via `SetEvent` and closed once.
+unsafe impl Send for SharedEventHandle {}
+unsafe impl Sync for SharedEventHandle {}
+
+impl Drop for SharedEventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Closed exactly once when both `Win32DirWatcher` and its worker thread have dropped it.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Non-blocking `ReadDirectoryChangesW` watcher that NEVER stalls the UI thread on drop.
+pub struct Win32DirWatcher {
+    stop_flag: Arc<AtomicBool>,
+    stop_event: Arc<SharedEventHandle>,
+}
+
+impl Win32DirWatcher {
+    /// Spawns a background watcher for `dir` invoking `on_change` (debounced at ~120ms) on edits.
+    pub fn start<F>(dir: PathBuf, mut on_change: F) -> Option<Self>
+    where
+        F: FnMut(PathBuf) + Send + 'static,
+    {
+        // SAFETY: Creates a manual-reset unnamed event handle to unblock `WaitForMultipleObjects`.
+        let raw_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        let stop_event = Arc::new(SharedEventHandle(raw_event));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let stop_ev_bg = Arc::clone(&stop_event);
+
+        std::thread::Builder::new()
+            .name("mako-dir-watcher".to_string())
+            .spawn(move || {
+                let stop_ev = stop_ev_bg.0;
+                let wide_dir = to_wide_null(&dir.to_string_lossy());
+                // SAFETY: Opens directory handle with overlapped flag for `ReadDirectoryChangesW`.
+                let dir_handle = match unsafe {
+                    CreateFileW(
+                        PCWSTR(wide_dir.as_ptr()),
+                        FILE_LIST_DIRECTORY.0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                        None,
+                    )
+                } {
+                    Ok(h) if !h.is_invalid() => h,
+                    _ => return,
+                };
+
+                let Ok(io_event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
+                    let _ = unsafe { CloseHandle(dir_handle) };
+                    return;
+                };
+
+                let mut buf = [0u8; 8192];
+                let notify_filter = FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE;
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let mut overlapped = OVERLAPPED {
+                        hEvent: io_event,
+                        ..Default::default()
+                    };
+                    // SAFETY: `buf` and `overlapped` stay valid until `WaitForMultipleObjects` or `CancelIoEx`.
+                    let started = unsafe {
+                        ReadDirectoryChangesW(
+                            dir_handle,
+                            buf.as_mut_ptr().cast::<c_void>(),
+                            buf.len() as u32,
+                            false,
+                            notify_filter,
+                            None,
+                            Some(&mut overlapped),
+                            None,
+                        )
+                    };
+                    if started.is_err() {
+                        break;
+                    }
+
+                    let handles = [stop_ev, io_event];
+                    // SAFETY: Waits cleanly for either stop signal or directory change (0% CPU while idle).
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, 0xFFFF_FFFF) };
+                    if wait == WAIT_OBJECT_0 || stop_bg.load(Ordering::Relaxed) {
+                        let _ = unsafe { CancelIoEx(dir_handle, Some(&overlapped)) };
+                        break;
+                    }
+                    // Debounce rapid bursts of file writes (e.g. builds/downloads).
+                    if last_emit.elapsed() >= Duration::from_millis(120) {
+                        last_emit = Instant::now();
+                        on_change(dir.clone());
+                    }
+                }
+
+                // SAFETY: Closes owned OS handles before thread exit.
+                unsafe {
+                    let _ = CloseHandle(io_event);
+                    let _ = CloseHandle(dir_handle);
+                }
+            })
+            .ok()?;
+
+        Some(Self {
+            stop_flag,
+            stop_event,
+        })
+    }
+}
+
+impl Drop for Win32DirWatcher {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        // SAFETY: Signals the watcher's manual-reset stop event asynchronously without joining on UI thread!
+        let _ = unsafe { SetEvent(self.stop_event.0) };
+    }
+}

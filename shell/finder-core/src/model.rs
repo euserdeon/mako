@@ -1,0 +1,417 @@
+//! Core Finder data types: entries, file kinds, locations, sidebar items, and view modes.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use shell_ports::{DriveVolume, FsEntryRaw, KnownFolderKind};
+
+use crate::tags::TagColor;
+
+/// Active view presentation mode in Finder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    Icons,
+    #[default]
+    List,
+    Columns,
+}
+
+/// Sortable columns in List View and ordering menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Size,
+    Kind,
+    Modified,
+}
+
+/// Sort direction for the active `SortColumn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl SortOrder {
+    #[inline]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+        }
+    }
+}
+
+/// Semantic file category used for Kind labels, fallback icons, and Quick Look routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Folder,
+    Drive,
+    Image,
+    Document,
+    Pdf,
+    Audio,
+    Video,
+    Code,
+    Archive,
+    Application,
+    Shortcut,
+    Text,
+    Unknown,
+}
+
+impl FileKind {
+    /// Classifies an entry by directory flag and lowercase extension.
+    pub fn from_extension(is_dir: bool, ext: &str) -> Self {
+        if is_dir {
+            return Self::Folder;
+        }
+        match ext {
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff" | "svg"
+            | "avif" | "heic" => Self::Image,
+            "pdf" => Self::Pdf,
+            "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "csv" | "ppt" | "pptx" => {
+                Self::Document
+            }
+            "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "wma" | "opus" => Self::Audio,
+            "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" => Self::Video,
+            "rs" | "toml" | "json" | "yaml" | "yml" | "ts" | "tsx" | "js" | "jsx" | "py" | "c"
+            | "h" | "cpp" | "hpp" | "cs" | "go" | "java" | "kt" | "swift" | "html" | "css"
+            | "scss" | "xml" | "sql" | "sh" | "ps1" | "bat" | "cmd" | "lua" | "zig" => Self::Code,
+            "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" => Self::Archive,
+            "exe" | "msi" | "appx" | "msix" | "com" => Self::Application,
+            "lnk" | "url" => Self::Shortcut,
+            "txt" | "md" | "markdown" | "log" | "ini" | "cfg" | "conf" | "env" | "gitignore"
+            | "lock" => Self::Text,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` if Quick Look can decode this entry as a raster image.
+    #[inline]
+    pub fn is_previewable_image(ext: &str) -> bool {
+        matches!(
+            ext,
+            "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" | "tif" | "tiff"
+        )
+    }
+
+    /// Returns `true` if Quick Look can display this entry as UTF-8 text/code.
+    #[inline]
+    pub fn is_previewable_text(self, ext: &str) -> bool {
+        matches!(self, Self::Code | Self::Text)
+            || matches!(ext, "svg" | "csv" | "dockerfile" | "makefile" | "license")
+    }
+
+    /// English macOS Finder "Kind" column label.
+    pub fn display_label(self, ext: &str) -> String {
+        match self {
+            Self::Folder => "Folder".to_string(),
+            Self::Drive => "Volume".to_string(),
+            Self::Pdf => "PDF Document".to_string(),
+            Self::Shortcut => "Alias".to_string(),
+            Self::Application => "Application".to_string(),
+            Self::Image => match ext {
+                "png" => "PNG Image".to_string(),
+                "jpg" | "jpeg" => "JPEG Image".to_string(),
+                "webp" => "WebP Image".to_string(),
+                "gif" => "GIF Image".to_string(),
+                "svg" => "SVG Image".to_string(),
+                "bmp" => "BMP Image".to_string(),
+                "ico" => "Icon Image".to_string(),
+                _ => "Image".to_string(),
+            },
+            Self::Audio => match ext {
+                "mp3" => "MP3 Audio".to_string(),
+                "wav" => "WAV Audio".to_string(),
+                "flac" => "FLAC Audio".to_string(),
+                _ => "Audio".to_string(),
+            },
+            Self::Video => match ext {
+                "mp4" => "MPEG-4 Movie".to_string(),
+                "mov" => "QuickTime Movie".to_string(),
+                "mkv" => "MKV Video".to_string(),
+                "webm" => "WebM Video".to_string(),
+                _ => "Video".to_string(),
+            },
+            Self::Code => match ext {
+                "rs" => "Rust Source".to_string(),
+                "toml" => "TOML Document".to_string(),
+                "json" => "JSON Document".to_string(),
+                "ts" | "tsx" => "TypeScript Source".to_string(),
+                "js" | "jsx" => "JavaScript Source".to_string(),
+                "py" => "Python Script".to_string(),
+                "c" | "h" => "C Source".to_string(),
+                "cpp" | "hpp" => "C++ Source".to_string(),
+                "html" => "HTML Document".to_string(),
+                "css" | "scss" => "Stylesheet".to_string(),
+                "ps1" => "PowerShell Script".to_string(),
+                "sh" => "Shell Script".to_string(),
+                _ => "Source Code".to_string(),
+            },
+            Self::Archive => match ext {
+                "zip" => "ZIP Archive".to_string(),
+                "7z" => "7-Zip Archive".to_string(),
+                "rar" => "RAR Archive".to_string(),
+                "tar" | "gz" | "xz" | "zst" => "Compressed Archive".to_string(),
+                "iso" => "Disk Image".to_string(),
+                _ => "Archive".to_string(),
+            },
+            Self::Document => match ext {
+                "doc" | "docx" => "Word Document".to_string(),
+                "xls" | "xlsx" => "Spreadsheet".to_string(),
+                "csv" => "CSV Document".to_string(),
+                "ppt" | "pptx" => "Presentation".to_string(),
+                _ => "Document".to_string(),
+            },
+            Self::Text => match ext {
+                "md" | "markdown" => "Markdown Document".to_string(),
+                "log" => "Log File".to_string(),
+                _ => "Plain Text".to_string(),
+            },
+            Self::Unknown => {
+                if ext.is_empty() {
+                    "Document".to_string()
+                } else {
+                    format!("{} File", ext.to_ascii_uppercase())
+                }
+            }
+        }
+    }
+}
+
+/// Optional embossed icon glyph drawn onto macOS blue folders for recognized system directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecialFolderGlyph {
+    Generic,
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+    OneDrive,
+    Applications,
+    Home,
+}
+
+impl SpecialFolderGlyph {
+    /// Recognizes standard Windows/macOS folder names for embossed macOS blue folder styling.
+    pub fn from_folder_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "desktop" => Self::Desktop,
+            "documents" => Self::Documents,
+            "downloads" => Self::Downloads,
+            "pictures" | "images" => Self::Pictures,
+            "music" => Self::Music,
+            "videos" | "movies" => Self::Videos,
+            "onedrive" => Self::OneDrive,
+            "applications" | "program files" | "program files (x86)" => Self::Applications,
+            _ => Self::Generic,
+        }
+    }
+}
+
+/// Normalized Finder entry displayed in List, Icon, or Miller Column views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+    pub is_symlink: bool,
+    pub size_bytes: u64,
+    pub modified_unix_secs: i64,
+    pub created_unix_secs: i64,
+    pub extension: String,
+    pub kind: FileKind,
+    pub kind_label: String,
+    pub folder_glyph: SpecialFolderGlyph,
+    pub tags: Vec<TagColor>,
+    /// Populated only for `ThisPc` virtual drive entries.
+    pub drive_total_bytes: Option<u64>,
+    pub drive_free_bytes: Option<u64>,
+}
+
+impl FileEntry {
+    pub fn from_raw(raw: FsEntryRaw, tags: Vec<TagColor>) -> Self {
+        let ext = raw.extension.to_ascii_lowercase();
+        let kind = FileKind::from_extension(raw.is_dir, &ext);
+        let kind_label = kind.display_label(&ext);
+        let folder_glyph = if raw.is_dir {
+            SpecialFolderGlyph::from_folder_name(&raw.name)
+        } else {
+            SpecialFolderGlyph::Generic
+        };
+        Self {
+            name: raw.name,
+            path: raw.path,
+            is_dir: raw.is_dir,
+            is_hidden: raw.is_hidden,
+            is_symlink: raw.is_symlink,
+            size_bytes: raw.size_bytes,
+            modified_unix_secs: raw.modified_unix_secs,
+            created_unix_secs: raw.created_unix_secs,
+            extension: ext,
+            kind,
+            kind_label,
+            folder_glyph,
+            tags,
+            drive_total_bytes: None,
+            drive_free_bytes: None,
+        }
+    }
+
+    pub fn from_drive(vol: &DriveVolume) -> Self {
+        Self {
+            name: vol.display_name.clone(),
+            path: vol.root_path.clone(),
+            is_dir: true,
+            is_hidden: false,
+            is_symlink: false,
+            size_bytes: vol.total_bytes,
+            modified_unix_secs: 0,
+            created_unix_secs: 0,
+            extension: String::new(),
+            kind: FileKind::Drive,
+            kind_label: if vol.is_removable {
+                "Removable Volume".to_string()
+            } else if vol.is_network {
+                "Network Volume".to_string()
+            } else {
+                "Local Volume".to_string()
+            },
+            folder_glyph: SpecialFolderGlyph::Generic,
+            tags: Vec::new(),
+            drive_total_bytes: Some(vol.total_bytes),
+            drive_free_bytes: Some(vol.free_bytes),
+        }
+    }
+
+    /// Cache key for OS icon lookups: per-path for `.exe`/`.ico`/`.lnk`, per-extension otherwise.
+    pub fn icon_cache_key(&self) -> String {
+        if self.is_dir {
+            format!("dir:{:?}", self.folder_glyph)
+        } else if matches!(self.extension.as_str(), "exe" | "ico" | "lnk") {
+            format!("path:{}", self.path.to_string_lossy().to_ascii_lowercase())
+        } else if !self.extension.is_empty() {
+            format!("ext:{}", self.extension)
+        } else {
+            "ext:_none".to_string()
+        }
+    }
+}
+
+/// Logical destination navigated to by a `FinderTab`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FinderLocation {
+    Directory(PathBuf),
+    Recents,
+    Applications,
+    ThisPc,
+    Tag(TagColor),
+    Search { root: PathBuf, query: String },
+}
+
+impl FinderLocation {
+    /// Human-readable toolbar/tab title for this location.
+    pub fn title(&self) -> String {
+        match self {
+            Self::Directory(path) => directory_display_title(path),
+            Self::Recents => "Recents".to_string(),
+            Self::Applications => "Applications".to_string(),
+            Self::ThisPc => "This PC".to_string(),
+            Self::Tag(color) => color.label().to_string(),
+            Self::Search { query, .. } => format!("Search: \"{query}\""),
+        }
+    }
+
+    /// Returns the underlying filesystem directory path if this location represents one.
+    pub fn as_dir_path(&self) -> Option<&Path> {
+        match self {
+            Self::Directory(p) => Some(p.as_path()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if mutations like Paste or New Folder can target this location directly.
+    pub fn is_writable_directory(&self) -> bool {
+        matches!(self, Self::Directory(_))
+    }
+}
+
+/// Derives a clean Finder title for a filesystem path (e.g. `C:\Users\Deon` -> `"Deon"`, `C:\` -> `"Local Disk (C:)"`).
+pub fn directory_display_title(path: &Path) -> String {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && !name.is_empty()
+    {
+        return name.to_string();
+    }
+    let s = path.to_string_lossy();
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        return format!("Drive ({trimmed})");
+    }
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Vector icon type shown next to each sidebar row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarIconKind {
+    Recents,
+    Applications,
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+    Home,
+    OneDrive,
+    ThisPc,
+    Drive,
+    TagDot(TagColor),
+}
+
+impl From<KnownFolderKind> for SidebarIconKind {
+    fn from(kind: KnownFolderKind) -> Self {
+        match kind {
+            KnownFolderKind::Recents => Self::Recents,
+            KnownFolderKind::Applications => Self::Applications,
+            KnownFolderKind::Desktop => Self::Desktop,
+            KnownFolderKind::Documents => Self::Documents,
+            KnownFolderKind::Downloads => Self::Downloads,
+            KnownFolderKind::Pictures => Self::Pictures,
+            KnownFolderKind::Music => Self::Music,
+            KnownFolderKind::Videos => Self::Videos,
+            KnownFolderKind::Home => Self::Home,
+            KnownFolderKind::OneDrive => Self::OneDrive,
+            KnownFolderKind::ThisPc => Self::ThisPc,
+        }
+    }
+}
+
+/// Sidebar entry belonging to Favorites, OneDrive, Locations, or Tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarItem {
+    pub id: String,
+    pub label: String,
+    pub icon: SidebarIconKind,
+    pub location: FinderLocation,
+}
+
+/// Collapsible/grouped section rendered in the floating sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarSection {
+    pub title: String,
+    pub items: Vec<SidebarItem>,
+}

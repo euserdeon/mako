@@ -1,0 +1,229 @@
+//! Precision hit-testing from window-local pointer coordinates to `FinderHitTarget`.
+
+use finder_core::SortColumn;
+
+use crate::layout::FinderLayout;
+
+/// macOS window control traffic lights in the top-left of the floating sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficLightKind {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+/// Interactive element located beneath a pointer coordinate `(x, y)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinderHitTarget {
+    None,
+    TrafficLight(TrafficLightKind),
+    SidebarResizeHandle,
+    SidebarItem { section_idx: usize, item_idx: usize },
+    SidebarBackground,
+    ToolbarBack,
+    ToolbarForward,
+    ToolbarViewIcons,
+    ToolbarViewList,
+    ToolbarViewColumns,
+    ToolbarActionShare,
+    ToolbarActionTag,
+    ToolbarActionMore,
+    ToolbarSearch,
+    ToolbarSearchClear,
+    ToolbarDragArea,
+    TabItem(usize),
+    TabClose(usize),
+    NewTabButton,
+    ListColumnHeader(SortColumn),
+    ListColumnDivider(usize),
+    ListRow(usize),
+    IconCell(usize),
+    MillerRow { col_idx: usize, entry_idx: usize },
+    MillerColumnBg(usize),
+    MillerColumnDivider(usize),
+    ScrollbarThumb,
+    ScrollbarTrack,
+    ContentEmpty,
+    QuickLookClose,
+    QuickLookOpen,
+    QuickLookBody,
+    QuickLookScrim,
+    StatusActionButton,
+}
+
+/// Hit-tests `(x, y)` against the computed `FinderLayout`.
+pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
+    // 1. Quick Look modal intercepts all pointer events while open.
+    if let Some(ql) = layout.quick_look {
+        if ql.close_btn.contains(x, y) {
+            return FinderHitTarget::QuickLookClose;
+        }
+        if ql.open_btn.contains(x, y) {
+            return FinderHitTarget::QuickLookOpen;
+        }
+        if ql.sheet_rect.contains(x, y) {
+            return FinderHitTarget::QuickLookBody;
+        }
+        return FinderHitTarget::QuickLookScrim;
+    }
+
+    // 2. Traffic lights
+    if layout.traffic_lights.close.contains(x, y) {
+        return FinderHitTarget::TrafficLight(TrafficLightKind::Close);
+    }
+    if layout.traffic_lights.minimize.contains(x, y) {
+        return FinderHitTarget::TrafficLight(TrafficLightKind::Minimize);
+    }
+    if layout.traffic_lights.maximize.contains(x, y) {
+        return FinderHitTarget::TrafficLight(TrafficLightKind::Maximize);
+    }
+
+    // 3. Sidebar resize divider
+    if layout.sidebar_resize_handle.contains(x, y) {
+        return FinderHitTarget::SidebarResizeHandle;
+    }
+
+    // 4. Floating Sidebar items
+    if layout.sidebar_rect.contains(x, y) {
+        if layout.sidebar_scroll_viewport.contains(x, y) {
+            for sec in &layout.sidebar_sections {
+                for item in &sec.items {
+                    if item.rect.contains(x, y) {
+                        return FinderHitTarget::SidebarItem {
+                            section_idx: item.section_idx,
+                            item_idx: item.item_idx,
+                        };
+                    }
+                }
+            }
+        }
+        return FinderHitTarget::SidebarBackground;
+    }
+
+    // 5. Top Liquid Glass Toolbar
+    let tb = &layout.toolbar;
+    if tb.rect.contains(x, y) {
+        if tb.back_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarBack;
+        }
+        if tb.forward_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarForward;
+        }
+        if tb.view_icons_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarViewIcons;
+        }
+        if tb.view_list_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarViewList;
+        }
+        if tb.view_columns_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarViewColumns;
+        }
+        if tb.action_share_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarActionShare;
+        }
+        if tb.action_tag_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarActionTag;
+        }
+        if tb.action_more_btn.contains(x, y) {
+            return FinderHitTarget::ToolbarActionMore;
+        }
+        if tb.search_pill.contains(x, y) {
+            if tb.search_pill.width > tb.search_pill.height + 12.0 && tb.search_clear_btn.contains(x, y) {
+                return FinderHitTarget::ToolbarSearchClear;
+            }
+            return FinderHitTarget::ToolbarSearch;
+        }
+        return FinderHitTarget::ToolbarDragArea;
+    }
+
+    // 6. Optional Tab Strip
+    if let Some(tb_rect) = layout.tab_bar_rect
+        && tb_rect.contains(x, y)
+    {
+        if let Some(plus) = layout.new_tab_btn
+            && plus.contains(x, y)
+        {
+            return FinderHitTarget::NewTabButton;
+        }
+        for tab in &layout.tabs {
+            if tab.close_btn.contains(x, y) {
+                return FinderHitTarget::TabClose(tab.tab_idx);
+            }
+            if tab.rect.contains(x, y) {
+                return FinderHitTarget::TabItem(tab.tab_idx);
+            }
+        }
+        return FinderHitTarget::ToolbarDragArea;
+    }
+
+    // 7. List View column headers & resize dividers
+    if layout.list_header_rect.height > 0.0 && layout.list_header_rect.contains(x, y) {
+        for (idx, col) in layout.list_columns.iter().enumerate() {
+            if let Some(div) = col.divider_rect
+                && div.contains(x, y)
+            {
+                return FinderHitTarget::ListColumnDivider(idx);
+            }
+        }
+        for col in &layout.list_columns {
+            if col.rect.contains(x, y) {
+                return FinderHitTarget::ListColumnHeader(col.column);
+            }
+        }
+    }
+
+    // 8. Scrollbar
+    if let Some(thumb) = layout.scrollbar_thumb {
+        let hit_thumb = shell_ui::RectF::new(thumb.x - 4.0, thumb.y, thumb.width + 8.0, thumb.height);
+        if hit_thumb.contains(x, y) {
+            return FinderHitTarget::ScrollbarThumb;
+        }
+        let hit_track = shell_ui::RectF::new(
+            layout.scrollbar_track.x - 4.0,
+            layout.scrollbar_track.y,
+            layout.scrollbar_track.width + 8.0,
+            layout.scrollbar_track.height,
+        );
+        if hit_track.contains(x, y) {
+            return FinderHitTarget::ScrollbarTrack;
+        }
+    }
+
+    // 9. Active Content Viewport
+    if layout.content_viewport.contains(x, y) {
+        if let Some(btn) = layout.status_action_btn
+            && btn.contains(x, y)
+        {
+            return FinderHitTarget::StatusActionButton;
+        }
+        for row in &layout.list_rows {
+            if row.rect.contains(x, y) {
+                return FinderHitTarget::ListRow(row.visible_idx);
+            }
+        }
+        for cell in &layout.icon_cells {
+            if cell.rect.contains(x, y) {
+                return FinderHitTarget::IconCell(cell.visible_idx);
+            }
+        }
+        for col in &layout.miller_columns {
+            if col.divider_rect.contains(x, y) {
+                return FinderHitTarget::MillerColumnDivider(col.col_idx);
+            }
+            if col.rect.contains(x, y) {
+                for row in &col.rows {
+                    if row.rect.contains(x, y) {
+                        return FinderHitTarget::MillerRow {
+                            col_idx: col.col_idx,
+                            entry_idx: row.visible_idx,
+                        };
+                    }
+                }
+                return FinderHitTarget::MillerColumnBg(col.col_idx);
+            }
+        }
+        return FinderHitTarget::ContentEmpty;
+    }
+
+    FinderHitTarget::None
+}
