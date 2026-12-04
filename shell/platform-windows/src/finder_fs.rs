@@ -950,15 +950,27 @@ impl FileIconPort for Win32FileIconProvider {
     }
 }
 
-/// Non-blocking `ReadDirectoryChangesW` watcher with instant cancellation on directory switch or drop.
-pub struct Win32DirWatcher {
-    stop_flag: Arc<AtomicBool>,
-    stop_event: HANDLE,
-    handle: Option<std::thread::JoinHandle<()>>,
+/// Shared Win32 manual-reset event handle closed automatically when the last owner drops.
+struct SharedEventHandle(HANDLE);
+
+// SAFETY: Win32 event handles are thread-safe kernel objects signaled via `SetEvent` and closed once.
+unsafe impl Send for SharedEventHandle {}
+unsafe impl Sync for SharedEventHandle {}
+
+impl Drop for SharedEventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Closed exactly once when both `Win32DirWatcher` and its worker thread have dropped it.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
 }
 
-// SAFETY: `stop_event` is an OS kernel event handle only signaled with `SetEvent` and closed in `Drop`.
-unsafe impl Send for Win32DirWatcher {}
+/// Non-blocking `ReadDirectoryChangesW` watcher that NEVER stalls the UI thread on drop.
+pub struct Win32DirWatcher {
+    stop_flag: Arc<AtomicBool>,
+    stop_event: Arc<SharedEventHandle>,
+}
 
 impl Win32DirWatcher {
     /// Spawns a background watcher for `dir` invoking `on_change` (debounced at ~120ms) on edits.
@@ -967,15 +979,16 @@ impl Win32DirWatcher {
         F: FnMut(PathBuf) + Send + 'static,
     {
         // SAFETY: Creates a manual-reset unnamed event handle to unblock `WaitForMultipleObjects`.
-        let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        let raw_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        let stop_event = Arc::new(SharedEventHandle(raw_event));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
-        let stop_ev_raw = stop_event.0 as usize;
+        let stop_ev_bg = Arc::clone(&stop_event);
 
-        let handle = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("mako-dir-watcher".to_string())
             .spawn(move || {
-                let stop_ev = HANDLE(stop_ev_raw as *mut c_void);
+                let stop_ev = stop_ev_bg.0;
                 let wide_dir = to_wide_null(&dir.to_string_lossy());
                 // SAFETY: Opens directory handle with overlapped flag for `ReadDirectoryChangesW`.
                 let dir_handle = match unsafe {
@@ -1052,7 +1065,6 @@ impl Win32DirWatcher {
         Some(Self {
             stop_flag,
             stop_event,
-            handle: Some(handle),
         })
     }
 }
@@ -1060,12 +1072,7 @@ impl Win32DirWatcher {
 impl Drop for Win32DirWatcher {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        // SAFETY: Signals the watcher's manual-reset stop event so it exits immediately.
-        let _ = unsafe { SetEvent(self.stop_event) };
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        // SAFETY: Closes `stop_event` only after the background thread has joined.
-        let _ = unsafe { CloseHandle(self.stop_event) };
+        // SAFETY: Signals the watcher's manual-reset stop event asynchronously without joining on UI thread!
+        let _ = unsafe { SetEvent(self.stop_event.0) };
     }
 }
