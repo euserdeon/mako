@@ -1,0 +1,732 @@
+//! Responsive pixel-accurate macOS Tahoe Finder layout and viewport virtualization.
+
+use finder_core::{FinderModel, SortColumn, ViewMode};
+use shell_ui::RectF;
+
+/// Returns `(start_inclusive, end_exclusive)` visible item indices for a virtualized uniform list.
+#[inline]
+pub fn visible_index_range(
+    total: usize,
+    scroll_offset: f32,
+    viewport_height: f32,
+    row_height: f32,
+    overscan: usize,
+) -> (usize, usize) {
+    if total == 0 || row_height <= 0.0 || viewport_height <= 0.0 {
+        return (0, 0);
+    }
+    let first = (scroll_offset.max(0.0) / row_height).floor() as usize;
+    let count = (viewport_height / row_height).ceil() as usize + 1;
+    let start = first.saturating_sub(overscan).min(total);
+    let end = (first + count + overscan).min(total);
+    (start, end)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrafficLightsLayout {
+    pub group_rect: RectF,
+    pub close: RectF,
+    pub minimize: RectF,
+    pub maximize: RectF,
+}
+
+#[derive(Debug, Clone)]
+pub struct SidebarItemLayout {
+    pub section_idx: usize,
+    pub item_idx: usize,
+    pub rect: RectF,
+}
+
+#[derive(Debug, Clone)]
+pub struct SidebarSectionLayout {
+    pub section_idx: usize,
+    pub title_rect: RectF,
+    pub items: Vec<SidebarItemLayout>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ToolbarLayout {
+    pub rect: RectF,
+    pub nav_pill: RectF,
+    pub back_btn: RectF,
+    pub forward_btn: RectF,
+    pub title_rect: RectF,
+    pub view_icons_btn: RectF,
+    pub view_list_btn: RectF,
+    pub view_columns_btn: RectF,
+    pub action_pill: RectF,
+    pub action_share_btn: RectF,
+    pub action_tag_btn: RectF,
+    pub action_more_btn: RectF,
+    pub search_pill: RectF,
+    pub search_clear_btn: RectF,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TabItemLayout {
+    pub tab_idx: usize,
+    pub rect: RectF,
+    pub close_btn: RectF,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnHeaderLayout {
+    pub column: SortColumn,
+    pub rect: RectF,
+    /// Draggable divider on the right edge of this column (`None` for the last column).
+    pub divider_rect: Option<RectF>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ListRowLayout {
+    pub visible_idx: usize,
+    pub rect: RectF,
+    pub pill_rect: RectF,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IconCellLayout {
+    pub visible_idx: usize,
+    pub rect: RectF,
+    pub icon_rect: RectF,
+    pub label_rect: RectF,
+}
+
+#[derive(Debug, Clone)]
+pub struct MillerColumnLayout {
+    pub col_idx: usize,
+    pub rect: RectF,
+    pub divider_rect: RectF,
+    pub rows: Vec<ListRowLayout>,
+    pub scrollbar_thumb: Option<RectF>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MillerInspectorLayout {
+    pub rect: RectF,
+    pub preview_rect: RectF,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct QuickLookLayout {
+    pub sheet_rect: RectF,
+    pub header_rect: RectF,
+    pub close_btn: RectF,
+    pub open_btn: RectF,
+    pub body_rect: RectF,
+}
+
+/// Complete frame layout computed from `FinderModel`, viewport size, DPI scale, and scroll offsets.
+#[derive(Debug, Clone)]
+pub struct FinderLayout {
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+
+    // Floating inset Liquid Glass sidebar
+    pub sidebar_rect: RectF,
+    pub sidebar_corner_radius: f32,
+    pub sidebar_resize_handle: RectF,
+    pub sidebar_scroll_viewport: RectF,
+    pub sidebar_content_height: f32,
+    pub traffic_lights: TrafficLightsLayout,
+    pub sidebar_sections: Vec<SidebarSectionLayout>,
+
+    // Top toolbar & optional tab bar
+    pub toolbar: ToolbarLayout,
+    pub tab_bar_rect: Option<RectF>,
+    pub tabs: Vec<TabItemLayout>,
+    pub new_tab_btn: Option<RectF>,
+
+    // Main content area
+    pub main_rect: RectF,
+    pub list_header_rect: RectF,
+    pub list_columns: [ColumnHeaderLayout; 4],
+    pub content_viewport: RectF,
+    pub status_bar_rect: RectF,
+
+    // Virtualized active view geometry
+    pub row_height: f32,
+    pub list_rows: Vec<ListRowLayout>,
+    pub icon_cells: Vec<IconCellLayout>,
+    pub icon_grid_cols: usize,
+    pub icon_cell_height: f32,
+    pub miller_columns: Vec<MillerColumnLayout>,
+    pub miller_inspector: Option<MillerInspectorLayout>,
+    pub content_total_height: f32,
+    pub content_total_width: f32,
+    pub scrollbar_track: RectF,
+    pub scrollbar_thumb: Option<RectF>,
+
+    // Quick Look floating modal
+    pub quick_look: Option<QuickLookLayout>,
+}
+
+impl FinderLayout {
+    pub fn compute(
+        model: &FinderModel,
+        width: f32,
+        height: f32,
+        dpi_scale: f32,
+        sidebar_scroll: f32,
+        content_scroll_y: f32,
+        miller_scroll_x: f32,
+    ) -> Self {
+        let s = dpi_scale.clamp(1.0, 2.5);
+        let w = width.max(480.0);
+        let h = height.max(320.0);
+
+        // 1. Floating inset Liquid Glass sidebar (macOS Tahoe geometry)
+        let inset = (9.0 * s).round();
+        let sidebar_w = (model.config.sidebar_width * s)
+            .clamp(164.0 * s, (w * 0.38).max(168.0 * s))
+            .round();
+        let sidebar_rect = RectF::new(inset, inset, sidebar_w, (h - inset * 2.0).max(120.0));
+        let sidebar_corner_radius = (14.0 * s).round();
+        let sidebar_resize_handle = RectF::new(
+            sidebar_rect.right() - 2.0 * s,
+            sidebar_rect.y,
+            8.0 * s,
+            sidebar_rect.height,
+        );
+
+        // Traffic lights nestled in the top-left of the floating sidebar
+        let tl_r = (6.0 * s).round();
+        let tl_d = tl_r * 2.0;
+        let tl_y = sidebar_rect.y + (16.0 * s).round();
+        let tl_x0 = sidebar_rect.x + (15.0 * s).round();
+        let tl_gap = (20.0 * s).round();
+        let close = RectF::new(tl_x0, tl_y, tl_d, tl_d);
+        let minimize = RectF::new(tl_x0 + tl_gap, tl_y, tl_d, tl_d);
+        let maximize = RectF::new(tl_x0 + tl_gap * 2.0, tl_y, tl_d, tl_d);
+        let traffic_lights = TrafficLightsLayout {
+            group_rect: RectF::new(tl_x0 - 4.0 * s, tl_y - 4.0 * s, tl_gap * 2.0 + tl_d + 8.0 * s, tl_d + 8.0 * s),
+            close,
+            minimize,
+            maximize,
+        };
+
+        // Sidebar scrollable sections
+        let sb_top = tl_y + tl_d + (14.0 * s).round();
+        let sidebar_scroll_viewport = RectF::new(
+            sidebar_rect.x,
+            sb_top,
+            sidebar_rect.width,
+            (sidebar_rect.bottom() - sb_top - 8.0 * s).max(40.0),
+        );
+        let mut cursor_y = sidebar_scroll_viewport.y - sidebar_scroll;
+        let mut sidebar_sections = Vec::with_capacity(model.sidebar_sections.len());
+        let item_h = (27.0 * s).round();
+        let header_h = (20.0 * s).round();
+        let section_gap = (10.0 * s).round();
+        let item_pad_x = (8.0 * s).round();
+
+        for (sec_idx, section) in model.sidebar_sections.iter().enumerate() {
+            if sec_idx > 0 {
+                cursor_y += section_gap;
+            }
+            let title_rect = RectF::new(
+                sidebar_rect.x + 14.0 * s,
+                cursor_y,
+                sidebar_rect.width - 24.0 * s,
+                header_h,
+            );
+            cursor_y += header_h + 2.0 * s;
+
+            let mut items = Vec::with_capacity(section.items.len());
+            for item_idx in 0..section.items.len() {
+                let rect = RectF::new(
+                    sidebar_rect.x + item_pad_x,
+                    cursor_y,
+                    (sidebar_rect.width - item_pad_x * 2.0).max(40.0),
+                    item_h,
+                );
+                items.push(SidebarItemLayout {
+                    section_idx: sec_idx,
+                    item_idx,
+                    rect,
+                });
+                cursor_y += item_h + (1.0 * s).round();
+            }
+            sidebar_sections.push(SidebarSectionLayout {
+                section_idx: sec_idx,
+                title_rect,
+                items,
+            });
+        }
+        let sidebar_content_height = (cursor_y + sidebar_scroll - sidebar_scroll_viewport.y).max(0.0);
+
+        // 2. Main right-side area & Top Liquid Glass Toolbar
+        let main_x = sidebar_rect.right() + (8.0 * s).round();
+        let main_w = (w - main_x).max(200.0);
+        let toolbar_h = (52.0 * s).round();
+        let toolbar_rect = RectF::new(main_x, 0.0, main_w, toolbar_h);
+
+        let pill_h = (30.0 * s).round();
+        let pill_y = ((toolbar_h - pill_h) * 0.5).round();
+        let nav_w = (62.0 * s).round();
+        let nav_pill = RectF::new(main_x + 10.0 * s, pill_y, nav_w, pill_h);
+        let back_btn = RectF::new(nav_pill.x, nav_pill.y, nav_w * 0.5, pill_h);
+        let forward_btn = RectF::new(nav_pill.x + nav_w * 0.5, nav_pill.y, nav_w * 0.5, pill_h);
+
+        // Right-aligned Liquid Glass controls (right-to-left placement)
+        let right_margin = (14.0 * s).round();
+        let btn_gap = (8.0 * s).round();
+        let active_tab = model.active_tab();
+        let search_w = if active_tab.search_active || !active_tab.search_query.is_empty() {
+            (204.0 * s).min((main_w * 0.34).max(110.0 * s)).round()
+        } else {
+            pill_h
+        };
+        let search_pill = RectF::new(w - right_margin - search_w, pill_y, search_w, pill_h);
+        let search_clear_btn = RectF::new(
+            search_pill.right() - (22.0 * s).round(),
+            search_pill.y + (5.0 * s).round(),
+            (18.0 * s).round(),
+            (20.0 * s).round(),
+        );
+
+        let action_btn_w = (30.0 * s).round();
+        let action_pill_w = action_btn_w * 3.0;
+        let action_pill = RectF::new(
+            search_pill.x - btn_gap - action_pill_w,
+            pill_y,
+            action_pill_w,
+            pill_h,
+        );
+        let action_share_btn = RectF::new(action_pill.x, pill_y, action_btn_w, pill_h);
+        let action_tag_btn = RectF::new(action_pill.x + action_btn_w, pill_y, action_btn_w, pill_h);
+        let action_more_btn =
+            RectF::new(action_pill.x + action_btn_w * 2.0, pill_y, action_btn_w, pill_h);
+
+        let view_btn_w = (32.0 * s).round();
+        let view_columns_btn = RectF::new(
+            action_pill.x - btn_gap - view_btn_w,
+            pill_y,
+            view_btn_w,
+            pill_h,
+        );
+        let view_list_btn = RectF::new(
+            view_columns_btn.x - (6.0 * s).round() - view_btn_w,
+            pill_y,
+            view_btn_w,
+            pill_h,
+        );
+        let view_icons_btn = RectF::new(
+            view_list_btn.x - (6.0 * s).round() - view_btn_w,
+            pill_y,
+            view_btn_w,
+            pill_h,
+        );
+
+        let title_x = nav_pill.right() + (14.0 * s).round();
+        let title_w = (view_icons_btn.x - title_x - 10.0 * s).max(40.0);
+        let title_rect = RectF::new(title_x, pill_y, title_w, pill_h);
+
+        let toolbar = ToolbarLayout {
+            rect: toolbar_rect,
+            nav_pill,
+            back_btn,
+            forward_btn,
+            title_rect,
+            view_icons_btn,
+            view_list_btn,
+            view_columns_btn,
+            action_pill,
+            action_share_btn,
+            action_tag_btn,
+            action_more_btn,
+            search_pill,
+            search_clear_btn,
+        };
+
+        // 3. Optional macOS Tab Strip (only shown when > 1 tab is open)
+        let mut content_top = toolbar_rect.bottom();
+        let mut tab_bar_rect = None;
+        let mut tabs_layout = Vec::new();
+        let mut new_tab_btn = None;
+        if model.tabs.len() > 1 {
+            let tb_h = (28.0 * s).round();
+            let tb_rect = RectF::new(main_x + 8.0 * s, content_top, main_w - 16.0 * s, tb_h);
+            let plus_w = (26.0 * s).round();
+            let avail_w = (tb_rect.width - plus_w - 4.0 * s).max(60.0);
+            let per_tab_w = (avail_w / model.tabs.len() as f32).max(64.0 * s);
+            for i in 0..model.tabs.len() {
+                let tx = tb_rect.x + (i as f32) * per_tab_w;
+                let r = RectF::new(tx + 2.0 * s, tb_rect.y + 2.0 * s, (per_tab_w - 4.0 * s).max(24.0), tb_h - 4.0 * s);
+                let close_sz = (14.0 * s).round();
+                let close_btn = RectF::new(
+                    r.x + 6.0 * s,
+                    r.center_y() - close_sz * 0.5,
+                    close_sz,
+                    close_sz,
+                );
+                tabs_layout.push(TabItemLayout {
+                    tab_idx: i,
+                    rect: r,
+                    close_btn,
+                });
+            }
+            new_tab_btn = Some(RectF::new(
+                tb_rect.right() - plus_w,
+                tb_rect.y + 2.0 * s,
+                plus_w,
+                tb_h - 4.0 * s,
+            ));
+            tab_bar_rect = Some(tb_rect);
+            content_top = tb_rect.bottom() + (2.0 * s).round();
+        }
+
+        // 4. Bottom Status Bar
+        let status_h = (24.0 * s).round();
+        let status_bar_rect = RectF::new(main_x, h - status_h, main_w, status_h);
+        let main_rect = RectF::new(main_x, content_top, main_w, (status_bar_rect.y - content_top).max(40.0));
+
+        // 5. List View Column Headers (Name flexes to fill remaining width cleanly)
+        let list_header_h = if model.config.view_mode == ViewMode::List {
+            (26.0 * s).round()
+        } else {
+            0.0
+        };
+        let list_header_rect = RectF::new(main_x, content_top, main_w, list_header_h);
+        let row_inset_x = (10.0 * s).round();
+        let inner_w = (main_w - row_inset_x * 2.0).max(200.0);
+
+        let col_size_w = (model.config.list_column_widths[1] * s).min(inner_w * 0.22);
+        let col_kind_w = (model.config.list_column_widths[2] * s).min(inner_w * 0.28);
+        let col_date_w = (model.config.list_column_widths[3] * s).min(inner_w * 0.34);
+        let col_name_w = (inner_w - col_size_w - col_kind_w - col_date_w).max(120.0 * s);
+
+        let cx0 = main_x + row_inset_x;
+        let cx1 = cx0 + col_name_w;
+        let cx2 = cx1 + col_size_w;
+        let cx3 = cx2 + col_kind_w;
+        let div_w = (8.0 * s).round();
+        let list_columns = [
+            ColumnHeaderLayout {
+                column: SortColumn::Name,
+                rect: RectF::new(cx0, list_header_rect.y, col_name_w, list_header_h),
+                divider_rect: Some(RectF::new(cx1 - div_w * 0.5, list_header_rect.y, div_w, list_header_h)),
+            },
+            ColumnHeaderLayout {
+                column: SortColumn::Size,
+                rect: RectF::new(cx1, list_header_rect.y, col_size_w, list_header_h),
+                divider_rect: Some(RectF::new(cx2 - div_w * 0.5, list_header_rect.y, div_w, list_header_h)),
+            },
+            ColumnHeaderLayout {
+                column: SortColumn::Kind,
+                rect: RectF::new(cx2, list_header_rect.y, col_kind_w, list_header_h),
+                divider_rect: Some(RectF::new(cx3 - div_w * 0.5, list_header_rect.y, div_w, list_header_h)),
+            },
+            ColumnHeaderLayout {
+                column: SortColumn::Modified,
+                rect: RectF::new(cx3, list_header_rect.y, (main_rect.right() - row_inset_x - cx3).max(60.0), list_header_h),
+                divider_rect: None,
+            },
+        ];
+
+        let content_viewport = RectF::new(
+            main_x,
+            list_header_rect.bottom(),
+            main_w,
+            (status_bar_rect.y - list_header_rect.bottom()).max(20.0),
+        );
+
+        // 6. Virtualized View Geometry
+        let row_height = (26.0 * s).round();
+        let mut list_rows = Vec::new();
+        let mut icon_cells = Vec::new();
+        let mut icon_grid_cols = 1usize;
+        let icon_cell_w = (108.0 * s).round();
+        let icon_cell_height = (112.0 * s).round();
+        let mut miller_columns = Vec::new();
+        let mut miller_inspector = None;
+        let mut content_total_height = 0.0_f32;
+        let mut content_total_width = content_viewport.width;
+
+        match model.config.view_mode {
+            ViewMode::List => {
+                let total = active_tab.visible_len();
+                content_total_height = (total as f32) * row_height + (12.0 * s).round();
+                let (start, end) = visible_index_range(
+                    total,
+                    content_scroll_y,
+                    content_viewport.height,
+                    row_height,
+                    2,
+                );
+                list_rows.reserve(end.saturating_sub(start));
+                for vis_idx in start..end {
+                    let y = content_viewport.y + (vis_idx as f32) * row_height - content_scroll_y + (2.0 * s).round();
+                    let rect = RectF::new(content_viewport.x, y, content_viewport.width, row_height);
+                    let pill_rect = RectF::new(
+                        content_viewport.x + row_inset_x,
+                        y + 1.0,
+                        (content_viewport.width - row_inset_x * 2.0 - 8.0 * s).max(80.0),
+                        (row_height - 2.0).max(16.0),
+                    );
+                    list_rows.push(ListRowLayout {
+                        visible_idx: vis_idx,
+                        rect,
+                        pill_rect,
+                    });
+                }
+            }
+            ViewMode::Icons => {
+                let total = active_tab.visible_len();
+                let pad_x = (16.0 * s).round();
+                let pad_y = (12.0 * s).round();
+                let avail_w = (content_viewport.width - pad_x * 2.0 - 8.0 * s).max(icon_cell_w);
+                icon_grid_cols = (avail_w / icon_cell_w).floor().max(1.0) as usize;
+                let total_rows = total.div_ceil(icon_grid_cols);
+                content_total_height = (total_rows as f32) * icon_cell_height + pad_y * 2.0;
+
+                let (row_start, row_end) = visible_index_range(
+                    total_rows,
+                    content_scroll_y,
+                    content_viewport.height,
+                    icon_cell_height,
+                    1,
+                );
+                let cell_spacing_x = avail_w / icon_grid_cols as f32;
+                let icon_sz = (56.0 * s).round();
+                for r in row_start..row_end {
+                    let cy = content_viewport.y + pad_y + (r as f32) * icon_cell_height - content_scroll_y;
+                    for c in 0..icon_grid_cols {
+                        let vis_idx = r * icon_grid_cols + c;
+                        if vis_idx >= total {
+                            break;
+                        }
+                        let cx = content_viewport.x + pad_x + (c as f32) * cell_spacing_x;
+                        let cell_rect = RectF::new(cx, cy, cell_spacing_x, icon_cell_height);
+                        let icon_rect = RectF::new(
+                            (cell_rect.center_x() - icon_sz * 0.5).round(),
+                            cy + (8.0 * s).round(),
+                            icon_sz,
+                            icon_sz,
+                        );
+                        let label_rect = RectF::new(
+                            cell_rect.x + 6.0 * s,
+                            icon_rect.bottom() + (6.0 * s).round(),
+                            (cell_rect.width - 12.0 * s).max(24.0),
+                            (34.0 * s).round(),
+                        );
+                        icon_cells.push(IconCellLayout {
+                            visible_idx: vis_idx,
+                            rect: cell_rect,
+                            icon_rect,
+                            label_rect,
+                        });
+                    }
+                }
+            }
+            ViewMode::Columns => {
+                let col_w = (model.config.miller_column_width * s).round();
+                let mut x = content_viewport.x - miller_scroll_x;
+                let col_row_h = (25.0 * s).round();
+                for (col_idx, col) in active_tab.miller_columns.iter().enumerate() {
+                    let col_rect = RectF::new(x, content_viewport.y, col_w, content_viewport.height);
+                    let divider_rect = RectF::new(col_rect.right() - 4.0 * s, content_viewport.y, 8.0 * s, content_viewport.height);
+                    let mut rows = Vec::new();
+                    if col_rect.right() >= content_viewport.x && col_rect.x <= content_viewport.right() {
+                        let (start, end) = visible_index_range(
+                            col.entries.len(),
+                            col.scroll_offset,
+                            col_rect.height,
+                            col_row_h,
+                            2,
+                        );
+                        for i in start..end {
+                            let ry = col_rect.y + 4.0 * s + (i as f32) * col_row_h - col.scroll_offset;
+                            let r = RectF::new(col_rect.x, ry, col_rect.width, col_row_h);
+                            let pill = RectF::new(col_rect.x + 6.0 * s, ry + 1.0, (col_rect.width - 12.0 * s).max(20.0), (col_row_h - 2.0).max(16.0));
+                            rows.push(ListRowLayout {
+                                visible_idx: i,
+                                rect: r,
+                                pill_rect: pill,
+                            });
+                        }
+                    }
+                    let col_total_h = (col.entries.len() as f32) * col_row_h + 10.0 * s;
+                    let thumb = compute_scrollbar_thumb(
+                        RectF::new(col_rect.right() - 7.0 * s, col_rect.y + 4.0 * s, 5.0 * s, (col_rect.height - 8.0 * s).max(10.0)),
+                        col_total_h,
+                        col_rect.height,
+                        col.scroll_offset,
+                        s,
+                    );
+                    miller_columns.push(MillerColumnLayout {
+                        col_idx,
+                        rect: col_rect,
+                        divider_rect,
+                        rows,
+                        scrollbar_thumb: thumb,
+                    });
+                    x += col_w;
+                }
+
+                // Right-most File Inspector / Preview column when a non-directory file is selected
+                let selected_is_file = active_tab
+                    .active_entry_for_view(ViewMode::Columns)
+                    .is_some_and(|e| !e.is_dir);
+                if selected_is_file {
+                    let insp_w = (270.0 * s).max(content_viewport.right() - x).min(360.0 * s);
+                    let insp_rect = RectF::new(x, content_viewport.y, insp_w, content_viewport.height);
+                    let prev_sz = (128.0 * s).min(insp_w - 40.0 * s).max(64.0 * s);
+                    let preview_rect = RectF::new(
+                        (insp_rect.center_x() - prev_sz * 0.5).round(),
+                        insp_rect.y + (28.0 * s).round(),
+                        prev_sz,
+                        prev_sz,
+                    );
+                    miller_inspector = Some(MillerInspectorLayout {
+                        rect: insp_rect,
+                        preview_rect,
+                    });
+                    x += insp_w;
+                }
+                content_total_width = (x + miller_scroll_x - content_viewport.x).max(content_viewport.width);
+            }
+        }
+
+        // Overlay vertical scrollbar for List / Icon views
+        let scrollbar_track = RectF::new(
+            content_viewport.right() - (9.0 * s).round(),
+            content_viewport.y + (4.0 * s).round(),
+            (6.0 * s).round(),
+            (content_viewport.height - 8.0 * s).max(12.0),
+        );
+        let scrollbar_thumb = if matches!(model.config.view_mode, ViewMode::List | ViewMode::Icons) {
+            compute_scrollbar_thumb(
+                scrollbar_track,
+                content_total_height,
+                content_viewport.height,
+                content_scroll_y,
+                s,
+            )
+        } else {
+            None
+        };
+
+        // 7. Quick Look Floating Glass Modal
+        let quick_look = model.quick_look.as_ref().map(|_| {
+            let sw = (w * 0.72).clamp(420.0 * s, 960.0 * s).min(w - 48.0 * s);
+            let sh = (h * 0.76).clamp(300.0 * s, 720.0 * s).min(h - 48.0 * s);
+            let sheet_rect = RectF::new(((w - sw) * 0.5).round(), ((h - sh) * 0.5).round(), sw.round(), sh.round());
+            let hdr_h = (40.0 * s).round();
+            let header_rect = RectF::new(sheet_rect.x, sheet_rect.y, sheet_rect.width, hdr_h);
+            let close_sz = (24.0 * s).round();
+            let close_btn = RectF::new(
+                sheet_rect.x + (12.0 * s).round(),
+                header_rect.center_y() - close_sz * 0.5,
+                close_sz,
+                close_sz,
+            );
+            let open_w = (108.0 * s).round();
+            let open_h = (24.0 * s).round();
+            let open_btn = RectF::new(
+                sheet_rect.right() - open_w - (12.0 * s).round(),
+                header_rect.center_y() - open_h * 0.5,
+                open_w,
+                open_h,
+            );
+            let body_rect = RectF::new(
+                sheet_rect.x + (14.0 * s).round(),
+                header_rect.bottom() + (10.0 * s).round(),
+                (sheet_rect.width - 28.0 * s).max(40.0),
+                (sheet_rect.height - hdr_h - 24.0 * s).max(40.0),
+            );
+            QuickLookLayout {
+                sheet_rect,
+                header_rect,
+                close_btn,
+                open_btn,
+                body_rect,
+            }
+        });
+
+        Self {
+            width: w,
+            height: h,
+            scale: s,
+            sidebar_rect,
+            sidebar_corner_radius,
+            sidebar_resize_handle,
+            sidebar_scroll_viewport,
+            sidebar_content_height,
+            traffic_lights,
+            sidebar_sections,
+            toolbar,
+            tab_bar_rect,
+            tabs: tabs_layout,
+            new_tab_btn,
+            main_rect,
+            list_header_rect,
+            list_columns,
+            content_viewport,
+            status_bar_rect,
+            row_height,
+            list_rows,
+            icon_cells,
+            icon_grid_cols,
+            icon_cell_height,
+            miller_columns,
+            miller_inspector,
+            content_total_height,
+            content_total_width,
+            scrollbar_track,
+            scrollbar_thumb,
+            quick_look,
+        }
+    }
+}
+
+fn compute_scrollbar_thumb(
+    track: RectF,
+    content_h: f32,
+    viewport_h: f32,
+    scroll_y: f32,
+    scale: f32,
+) -> Option<RectF> {
+    if content_h <= viewport_h + 1.0 || track.height <= 4.0 {
+        return None;
+    }
+    let ratio = (viewport_h / content_h).clamp(0.05, 1.0);
+    let thumb_h = (track.height * ratio).max(28.0 * scale).min(track.height);
+    let max_scroll = (content_h - viewport_h).max(1.0);
+    let progress = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track.y + progress * (track.height - thumb_h);
+    Some(RectF::new(track.x, thumb_y, track.width, thumb_h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use finder_core::{FinderConfig, FinderLocation, TagStore};
+    use std::path::PathBuf;
+
+    #[test]
+    fn visible_index_range_handles_huge_lists() {
+        let (s, e) = visible_index_range(100_000, 52_000.0, 650.0, 26.0, 2);
+        assert_eq!(s, 1998);
+        assert!(e - s <= 32);
+    }
+
+    #[test]
+    fn layout_invariants_hold_across_sizes_and_dpis() {
+        let model = FinderModel::new(
+            FinderConfig::default(),
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon")),
+            0,
+        );
+        for &(w, h, dpi) in &[(800.0, 520.0, 1.0), (1280.0, 800.0, 1.25), (1920.0, 1080.0, 1.5)] {
+            let l = FinderLayout::compute(&model, w, h, dpi, 0.0, 0.0, 0.0);
+            assert!(l.sidebar_rect.width >= 160.0);
+            assert!(l.content_viewport.width > 100.0);
+            assert!(l.content_viewport.height > 100.0);
+            assert!(l.toolbar.search_pill.right() <= w);
+            assert!(l.status_bar_rect.bottom() <= h + 0.5);
+        }
+    }
+}
