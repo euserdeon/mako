@@ -1,0 +1,14 @@
+[package]
+name = "finder-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fontdue.workspace = true
+finder-core.workspace = true
+finder-ui.workspace = true
+shell-core.workspace = true
+shell-ports.workspace = true
+shell-render.workspace = true
+shell-ui.workspace = true
+tidal-glass.workspace = true
