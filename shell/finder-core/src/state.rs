@@ -1,0 +1,875 @@
+//! Complete Finder domain state: multi-tabs, navigation history, selection,
+//! Miller columns, inline rename, Quick Look, Drag & Drop, and sidebar model.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use shell_core::IconBitmap;
+use shell_ports::DriveVolume;
+
+use crate::config::FinderConfig;
+use crate::model::{
+    FileEntry, FinderLocation, SidebarIconKind, SidebarItem, SidebarSection, SortColumn, SortOrder,
+    ViewMode,
+};
+use crate::sort::sort_entries;
+use crate::tags::{TagColor, TagStore};
+use crate::theme::FinderTheme;
+
+/// Multi-selection state supporting single-click, Ctrl-toggle, Shift-range, and Ctrl+A.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectionState {
+    selected: HashSet<usize>,
+    pub anchor: Option<usize>,
+    pub lead: Option<usize>,
+}
+
+impl SelectionState {
+    pub fn clear(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.lead = None;
+    }
+
+    pub fn is_selected(&self, idx: usize) -> bool {
+        self.selected.contains(&idx)
+    }
+
+    pub fn len(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+
+    pub fn select_only(&mut self, idx: usize) {
+        self.selected.clear();
+        self.selected.insert(idx);
+        self.anchor = Some(idx);
+        self.lead = Some(idx);
+    }
+
+    pub fn toggle(&mut self, idx: usize) {
+        if !self.selected.remove(&idx) {
+            self.selected.insert(idx);
+        }
+        self.anchor = Some(idx);
+        self.lead = Some(idx);
+    }
+
+    pub fn select_range_to(&mut self, idx: usize, max_len: usize) {
+        if max_len == 0 {
+            self.clear();
+            return;
+        }
+        let target = idx.min(max_len - 1);
+        let start = self.anchor.unwrap_or(target).min(max_len - 1);
+        let (lo, hi) = if start <= target {
+            (start, target)
+        } else {
+            (target, start)
+        };
+        self.selected.clear();
+        for i in lo..=hi {
+            self.selected.insert(i);
+        }
+        self.anchor = Some(start);
+        self.lead = Some(target);
+    }
+
+    pub fn select_all(&mut self, len: usize) {
+        self.selected.clear();
+        for i in 0..len {
+            self.selected.insert(i);
+        }
+        if len > 0 {
+            self.anchor = Some(0);
+            self.lead = Some(len - 1);
+        } else {
+            self.anchor = None;
+            self.lead = None;
+        }
+    }
+
+    pub fn set_indices(&mut self, indices: impl IntoIterator<Item = usize>) {
+        self.selected.clear();
+        let mut first = None;
+        let mut last = None;
+        for idx in indices {
+            if first.is_none() {
+                first = Some(idx);
+            }
+            last = Some(idx);
+            self.selected.insert(idx);
+        }
+        self.anchor = first;
+        self.lead = last;
+    }
+
+    pub fn sorted_indices(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self.selected.iter().copied().collect();
+        out.sort_unstable();
+        out
+    }
+
+    pub fn primary_index(&self) -> Option<usize> {
+        self.lead
+            .filter(|i| self.selected.contains(i))
+            .or_else(|| self.selected.iter().min().copied())
+    }
+}
+
+/// Single pane inside macOS Miller Column View.
+#[derive(Debug, Clone)]
+pub struct MillerColumn {
+    pub path: PathBuf,
+    pub entries: Vec<FileEntry>,
+    pub selected_index: Option<usize>,
+    pub scroll_offset: f32,
+    pub is_loading: bool,
+}
+
+impl MillerColumn {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            entries: Vec::new(),
+            selected_index: None,
+            scroll_offset: 0.0,
+            is_loading: true,
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&FileEntry> {
+        self.selected_index.and_then(|i| self.entries.get(i))
+    }
+}
+
+/// Active inline rename editor attached to a visible row/cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameState {
+    pub target_path: PathBuf,
+    pub entry_index: usize,
+    pub buffer: String,
+    /// Character index (not byte index) of the text caret.
+    pub cursor_char: usize,
+    /// Optional character selection range `[start, end)` (e.g. stem before extension).
+    pub selection_chars: Option<(usize, usize)>,
+}
+
+impl RenameState {
+    /// Creates an inline rename state with macOS-style stem selection (selecting everything
+    /// before the last `.ext` for files, or the full name for folders).
+    pub fn for_entry(entry_index: usize, entry: &FileEntry) -> Self {
+        let char_len = entry.name.chars().count();
+        let sel_end = if entry.is_dir {
+            char_len
+        } else if let Some(dot_byte) = entry.name.rfind('.')
+            && dot_byte > 0
+        {
+            entry.name[..dot_byte].chars().count()
+        } else {
+            char_len
+        };
+        Self {
+            target_path: entry.path.clone(),
+            entry_index,
+            buffer: entry.name.clone(),
+            cursor_char: sel_end,
+            selection_chars: (sel_end > 0).then_some((0, sel_end)),
+        }
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if let Some((a, b)) = self.selection_chars.take() {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let mut chars: Vec<char> = self.buffer.chars().collect();
+            let hi = hi.min(chars.len());
+            let lo = lo.min(hi);
+            chars.drain(lo..hi);
+            self.buffer = chars.into_iter().collect();
+            self.cursor_char = lo;
+            return true;
+        }
+        false
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        self.delete_selection();
+        let mut chars: Vec<char> = self.buffer.chars().collect();
+        let pos = self.cursor_char.min(chars.len());
+        chars.insert(pos, ch);
+        self.buffer = chars.into_iter().collect();
+        self.cursor_char = pos + 1;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.cursor_char > 0 {
+            let mut chars: Vec<char> = self.buffer.chars().collect();
+            let idx = (self.cursor_char - 1).min(chars.len().saturating_sub(1));
+            if idx < chars.len() {
+                chars.remove(idx);
+                self.buffer = chars.into_iter().collect();
+                self.cursor_char = idx;
+            }
+        }
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let mut chars: Vec<char> = self.buffer.chars().collect();
+        if self.cursor_char < chars.len() {
+            chars.remove(self.cursor_char);
+            self.buffer = chars.into_iter().collect();
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        self.selection_chars = None;
+        self.cursor_char = self.cursor_char.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        self.selection_chars = None;
+        let len = self.buffer.chars().count();
+        self.cursor_char = (self.cursor_char + 1).min(len);
+    }
+
+    pub fn move_home(&mut self) {
+        self.selection_chars = None;
+        self.cursor_char = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.selection_chars = None;
+        self.cursor_char = self.buffer.chars().count();
+    }
+
+    pub fn select_all(&mut self) {
+        let len = self.buffer.chars().count();
+        self.selection_chars = (len > 0).then_some((0, len));
+        self.cursor_char = len;
+    }
+}
+
+/// Decoded content displayed inside the floating Quick Look (`Space`) modal sheet.
+#[derive(Debug, Clone)]
+pub enum QuickLookContent {
+    Loading,
+    Image {
+        bitmap: IconBitmap,
+        natural_width: u32,
+        natural_height: u32,
+    },
+    Text {
+        lines: Vec<String>,
+        truncated: bool,
+    },
+    FolderSummary {
+        item_count: usize,
+    },
+    MetadataOnly,
+}
+
+/// Floating macOS Quick Look preview overlay state.
+#[derive(Debug, Clone)]
+pub struct QuickLookState {
+    pub entry: FileEntry,
+    pub content: QuickLookContent,
+    pub scroll_y: f32,
+}
+
+/// Target hovered during an internal Drag & Drop operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropTarget {
+    SidebarItem {
+        section_idx: usize,
+        item_idx: usize,
+        dir: PathBuf,
+    },
+    EntryFolder {
+        entry_idx: usize,
+        dir: PathBuf,
+    },
+    MillerFolder {
+        col_idx: usize,
+        entry_idx: usize,
+        dir: PathBuf,
+    },
+    MillerColumnBackground {
+        col_idx: usize,
+        dir: PathBuf,
+    },
+}
+
+impl DropTarget {
+    pub fn destination_dir(&self) -> &Path {
+        match self {
+            Self::SidebarItem { dir, .. }
+            | Self::EntryFolder { dir, .. }
+            | Self::MillerFolder { dir, .. }
+            | Self::MillerColumnBackground { dir, .. } => dir.as_path(),
+        }
+    }
+}
+
+/// In-flight internal Drag & Drop state (activated after moving > 5px from pointer down).
+#[derive(Debug, Clone)]
+pub struct DragState {
+    pub origin: (f32, f32),
+    pub cursor: (f32, f32),
+    pub active: bool,
+    pub paths: Vec<PathBuf>,
+    pub source_dir: Option<PathBuf>,
+    pub label: String,
+    pub copy_mode: bool,
+    pub drop_target: Option<DropTarget>,
+}
+
+/// Single Finder tab holding location, navigation stacks, entries, selection, and Miller columns.
+#[derive(Debug, Clone)]
+pub struct FinderTab {
+    pub id: u64,
+    pub location: FinderLocation,
+    pub back_stack: Vec<FinderLocation>,
+    pub forward_stack: Vec<FinderLocation>,
+    pub entries: Vec<FileEntry>,
+    /// Indices into `entries` matching the active quick filter (empty filter = all indices).
+    pub visible_indices: Vec<usize>,
+    pub selection: SelectionState,
+    pub search_query: String,
+    pub search_active: bool,
+    pub free_bytes: Option<u64>,
+    pub is_loading: bool,
+    pub status_notice: Option<String>,
+    /// Miller Column panes active in `ViewMode::Columns`.
+    pub miller_columns: Vec<MillerColumn>,
+    pub active_miller_col: usize,
+}
+
+impl FinderTab {
+    pub fn new(id: u64, location: FinderLocation) -> Self {
+        let mut tab = Self {
+            id,
+            location: location.clone(),
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            entries: Vec::new(),
+            visible_indices: Vec::new(),
+            selection: SelectionState::default(),
+            search_query: String::new(),
+            search_active: false,
+            free_bytes: None,
+            is_loading: true,
+            status_notice: None,
+            miller_columns: Vec::new(),
+            active_miller_col: 0,
+        };
+        if let FinderLocation::Directory(dir) = location {
+            tab.miller_columns.push(MillerColumn::new(dir));
+        }
+        tab
+    }
+
+    pub fn title(&self) -> String {
+        self.location.title()
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward_stack.is_empty()
+    }
+
+    /// Navigates to `next`, pushing the current location onto `back_stack` and clearing `forward_stack`.
+    pub fn navigate_to(&mut self, next: FinderLocation) -> bool {
+        if self.location == next {
+            return false;
+        }
+        let prev = std::mem::replace(&mut self.location, next.clone());
+        self.back_stack.push(prev);
+        if self.back_stack.len() > 128 {
+            self.back_stack.remove(0);
+        }
+        self.forward_stack.clear();
+        self.selection.clear();
+        self.status_notice = None;
+        self.is_loading = true;
+        self.reset_miller_for_location(&next);
+        true
+    }
+
+    pub fn go_back(&mut self) -> Option<FinderLocation> {
+        let prev = self.back_stack.pop()?;
+        let cur = std::mem::replace(&mut self.location, prev.clone());
+        self.forward_stack.push(cur);
+        self.selection.clear();
+        self.is_loading = true;
+        self.reset_miller_for_location(&prev);
+        Some(prev)
+    }
+
+    pub fn go_forward(&mut self) -> Option<FinderLocation> {
+        let next = self.forward_stack.pop()?;
+        let cur = std::mem::replace(&mut self.location, next.clone());
+        self.back_stack.push(cur);
+        self.selection.clear();
+        self.is_loading = true;
+        self.reset_miller_for_location(&next);
+        Some(next)
+    }
+
+    pub fn reset_miller_for_location(&mut self, loc: &FinderLocation) {
+        self.miller_columns.clear();
+        self.active_miller_col = 0;
+        if let FinderLocation::Directory(dir) = loc {
+            self.miller_columns.push(MillerColumn::new(dir.clone()));
+        }
+    }
+
+    pub fn set_entries(
+        &mut self,
+        mut entries: Vec<FileEntry>,
+        sort_col: SortColumn,
+        sort_order: SortOrder,
+        folders_first: bool,
+        free_bytes: Option<u64>,
+    ) {
+        sort_entries(&mut entries, sort_col, sort_order, folders_first);
+        self.entries = entries;
+        self.free_bytes = free_bytes;
+        self.is_loading = false;
+        self.rebuild_visible_indices();
+
+        // Sync first Miller column when anchored at the same directory.
+        if let FinderLocation::Directory(ref dir) = self.location {
+            if let Some(col0) = self.miller_columns.first_mut()
+                && col0.path == *dir
+            {
+                col0.entries = self.entries.clone();
+                col0.is_loading = false;
+            } else if self.miller_columns.is_empty() {
+                let mut col0 = MillerColumn::new(dir.clone());
+                col0.entries = self.entries.clone();
+                col0.is_loading = false;
+                self.miller_columns.push(col0);
+            }
+        }
+    }
+
+    pub fn resort(&mut self, sort_col: SortColumn, sort_order: SortOrder, folders_first: bool) {
+        let selected_paths: HashSet<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path.clone())
+            .collect();
+        sort_entries(&mut self.entries, sort_col, sort_order, folders_first);
+        self.rebuild_visible_indices();
+        self.selection.clear();
+        if !selected_paths.is_empty() {
+            let new_indices: Vec<usize> = self
+                .visible_indices
+                .iter()
+                .enumerate()
+                .filter_map(|(vis_i, &entry_i)| {
+                    selected_paths
+                        .contains(&self.entries[entry_i].path)
+                        .then_some(vis_i)
+                })
+                .collect();
+            self.selection.set_indices(new_indices);
+        }
+        for col in &mut self.miller_columns {
+            sort_entries(&mut col.entries, sort_col, sort_order, folders_first);
+        }
+    }
+
+    /// Recomputes `visible_indices` from the inline quick-filter query (case-insensitive substring).
+    pub fn rebuild_visible_indices(&mut self) {
+        self.visible_indices.clear();
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let filter_inline = !query.is_empty() && !matches!(self.location, FinderLocation::Search { .. });
+        if !filter_inline {
+            self.visible_indices.extend(0..self.entries.len());
+        } else {
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.name.to_ascii_lowercase().contains(&query) {
+                    self.visible_indices.push(idx);
+                }
+            }
+        }
+        let max_vis = self.visible_indices.len();
+        if self.selection.sorted_indices().iter().any(|&i| i >= max_vis) {
+            self.selection.clear();
+        }
+    }
+
+    #[inline]
+    pub fn visible_len(&self) -> usize {
+        self.visible_indices.len()
+    }
+
+    #[inline]
+    pub fn visible_entry(&self, vis_idx: usize) -> Option<&FileEntry> {
+        let &entry_idx = self.visible_indices.get(vis_idx)?;
+        self.entries.get(entry_idx)
+    }
+
+    pub fn selected_entries(&self) -> Vec<&FileEntry> {
+        self.selection
+            .sorted_indices()
+            .into_iter()
+            .filter_map(|vis_idx| self.visible_entry(vis_idx))
+            .collect()
+    }
+
+    pub fn primary_selected_entry(&self) -> Option<&FileEntry> {
+        self.selection
+            .primary_index()
+            .and_then(|vis_idx| self.visible_entry(vis_idx))
+    }
+
+    /// Selects `entry_idx` in Miller column `col_idx`, truncating deeper columns if needed.
+    /// Returns the path of a subfolder to load asynchronously into `col_idx + 1`, if any.
+    pub fn select_miller_entry(&mut self, col_idx: usize, entry_idx: usize) -> Option<PathBuf> {
+        if col_idx >= self.miller_columns.len() {
+            return None;
+        }
+        let entry = self.miller_columns[col_idx].entries.get(entry_idx)?.clone();
+        self.miller_columns[col_idx].selected_index = Some(entry_idx);
+        self.active_miller_col = col_idx;
+        self.miller_columns.truncate(col_idx + 1);
+
+        if entry.is_dir {
+            self.miller_columns.push(MillerColumn::new(entry.path.clone()));
+            Some(entry.path)
+        } else {
+            None
+        }
+    }
+
+    /// Active selected entry across either List/Icon View or Miller Column View.
+    pub fn active_entry_for_view(&self, view_mode: ViewMode) -> Option<&FileEntry> {
+        match view_mode {
+            ViewMode::Columns => self
+                .miller_columns
+                .get(self.active_miller_col)
+                .and_then(MillerColumn::selected_entry)
+                .or_else(|| {
+                    self.miller_columns
+                        .iter()
+                        .rev()
+                        .find_map(MillerColumn::selected_entry)
+                }),
+            ViewMode::Icons | ViewMode::List => self.primary_selected_entry(),
+        }
+    }
+}
+
+/// Top-level Finder application domain state.
+#[derive(Debug, Clone)]
+pub struct FinderModel {
+    pub config: FinderConfig,
+    pub theme: FinderTheme,
+    pub tabs: Vec<FinderTab>,
+    pub active_tab: usize,
+    pub next_tab_id: u64,
+    pub sidebar_sections: Vec<SidebarSection>,
+    pub drives: Vec<DriveVolume>,
+    pub tag_store: TagStore,
+    pub rename: Option<RenameState>,
+    pub quick_look: Option<QuickLookState>,
+    pub drag: Option<DragState>,
+    pub window_focused: bool,
+    pub utc_offset_secs: i32,
+}
+
+impl FinderModel {
+    pub fn new(
+        config: FinderConfig,
+        tag_store: TagStore,
+        initial_location: FinderLocation,
+        utc_offset_secs: i32,
+    ) -> Self {
+        let theme = FinderTheme::from_mode(config.theme);
+        let tab = FinderTab::new(1, initial_location);
+        Self {
+            config,
+            theme,
+            tabs: vec![tab],
+            active_tab: 0,
+            next_tab_id: 2,
+            sidebar_sections: Vec::new(),
+            drives: Vec::new(),
+            tag_store,
+            rename: None,
+            quick_look: None,
+            drag: None,
+            window_focused: true,
+            utc_offset_secs,
+        }
+    }
+
+    pub fn active_tab(&self) -> &FinderTab {
+        &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut FinderTab {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &mut self.tabs[idx]
+    }
+
+    pub fn open_new_tab(&mut self, location: FinderLocation) -> usize {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(FinderTab::new(id, location));
+        self.active_tab = self.tabs.len() - 1;
+        self.active_tab
+    }
+
+    pub fn close_tab(&mut self, idx: usize) -> bool {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return false;
+        }
+        self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        true
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode) {
+        self.config.view_mode = mode;
+        if mode == ViewMode::Columns {
+            let tab = self.active_tab_mut();
+            if tab.miller_columns.is_empty()
+                && let FinderLocation::Directory(ref dir) = tab.location
+            {
+                let mut col = MillerColumn::new(dir.clone());
+                col.entries = tab.entries.clone();
+                col.is_loading = tab.is_loading;
+                tab.miller_columns.push(col);
+            }
+        }
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.config.theme = self.config.theme.toggled();
+        self.theme = FinderTheme::from_mode(self.config.theme);
+    }
+
+    /// Rebuilds the macOS sidebar sections (`Favorites`, optional `OneDrive`, `Locations`, `Tags`).
+    pub fn rebuild_sidebar(
+        &mut self,
+        known_folders: &[(shell_ports::KnownFolderKind, String, PathBuf)],
+        drives: Vec<DriveVolume>,
+    ) {
+        use shell_ports::KnownFolderKind;
+        self.drives = drives;
+
+        let mut favorites = Vec::new();
+        favorites.push(SidebarItem {
+            id: "fav:recents".to_string(),
+            label: "Recents".to_string(),
+            icon: SidebarIconKind::Recents,
+            location: FinderLocation::Recents,
+        });
+        favorites.push(SidebarItem {
+            id: "fav:applications".to_string(),
+            label: "Applications".to_string(),
+            icon: SidebarIconKind::Applications,
+            location: FinderLocation::Applications,
+        });
+
+        let mut onedrive_items = Vec::new();
+        for (kind, label, path) in known_folders {
+            match kind {
+                KnownFolderKind::OneDrive => {
+                    onedrive_items.push(SidebarItem {
+                        id: "cloud:onedrive".to_string(),
+                        label: label.clone(),
+                        icon: SidebarIconKind::OneDrive,
+                        location: FinderLocation::Directory(path.clone()),
+                    });
+                }
+                KnownFolderKind::Desktop
+                | KnownFolderKind::Documents
+                | KnownFolderKind::Downloads
+                | KnownFolderKind::Pictures
+                | KnownFolderKind::Music
+                | KnownFolderKind::Videos
+                | KnownFolderKind::Home => {
+                    favorites.push(SidebarItem {
+                        id: format!("fav:{kind:?}"),
+                        label: label.clone(),
+                        icon: SidebarIconKind::from(*kind),
+                        location: FinderLocation::Directory(path.clone()),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let mut locations = Vec::new();
+        locations.push(SidebarItem {
+            id: "loc:thispc".to_string(),
+            label: "This PC".to_string(),
+            icon: SidebarIconKind::ThisPc,
+            location: FinderLocation::ThisPc,
+        });
+        for drv in &self.drives {
+            locations.push(SidebarItem {
+                id: format!("loc:{}", drv.root_path.to_string_lossy()),
+                label: drv.display_name.clone(),
+                icon: SidebarIconKind::Drive,
+                location: FinderLocation::Directory(drv.root_path.clone()),
+            });
+        }
+
+        let tags: Vec<SidebarItem> = TagColor::ALL
+            .iter()
+            .map(|&color| SidebarItem {
+                id: format!("tag:{color:?}"),
+                label: color.label().to_string(),
+                icon: SidebarIconKind::TagDot(color),
+                location: FinderLocation::Tag(color),
+            })
+            .collect();
+
+        let mut sections = vec![SidebarSection {
+            title: "Favorites".to_string(),
+            items: favorites,
+        }];
+        if !onedrive_items.is_empty() {
+            sections.push(SidebarSection {
+                title: "OneDrive".to_string(),
+                items: onedrive_items,
+            });
+        }
+        sections.push(SidebarSection {
+            title: "Locations".to_string(),
+            items: locations,
+        });
+        sections.push(SidebarSection {
+            title: "Tags".to_string(),
+            items: tags,
+        });
+        self.sidebar_sections = sections;
+    }
+
+    /// Applies updated tag colors from `self.tag_store` to all loaded entries across tabs.
+    pub fn refresh_entry_tags(&mut self) {
+        for tab in &mut self.tabs {
+            for entry in &mut tab.entries {
+                entry.tags = self.tag_store.tags_for(&entry.path);
+            }
+            for col in &mut tab.miller_columns {
+                for entry in &mut col.entries {
+                    entry.tags = self.tag_store.tags_for(&entry.path);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shell_ports::FsEntryRaw;
+
+    fn raw_dir(name: &str, path: &str) -> FileEntry {
+        FileEntry::from_raw(
+            FsEntryRaw {
+                name: name.to_string(),
+                path: PathBuf::from(path),
+                is_dir: true,
+                is_hidden: false,
+                is_system: false,
+                is_symlink: false,
+                size_bytes: 0,
+                modified_unix_secs: 1_700_000_000,
+                created_unix_secs: 1_700_000_000,
+                extension: String::new(),
+            },
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn navigation_history_and_selection_work() {
+        let mut tab = FinderTab::new(1, FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon")));
+        assert!(!tab.can_go_back());
+        assert!(tab.navigate_to(FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Docs"))));
+        assert!(tab.can_go_back());
+        assert!(!tab.can_go_forward());
+
+        let back = tab.go_back().expect("go back");
+        assert_eq!(back, FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon")));
+        assert!(tab.can_go_forward());
+
+        let fwd = tab.go_forward().expect("go forward");
+        assert_eq!(fwd, FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Docs")));
+
+        let mut sel = SelectionState::default();
+        sel.select_only(2);
+        sel.select_range_to(5, 10);
+        assert_eq!(sel.sorted_indices(), vec![2, 3, 4, 5]);
+        sel.toggle(3);
+        assert_eq!(sel.sorted_indices(), vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn rename_state_selects_stem_for_files_and_full_name_for_folders() {
+        let file = FileEntry::from_raw(
+            FsEntryRaw {
+                name: "report.final.pdf".to_string(),
+                path: PathBuf::from(r"C:\report.final.pdf"),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+                is_symlink: false,
+                size_bytes: 42,
+                modified_unix_secs: 0,
+                created_unix_secs: 0,
+                extension: "pdf".to_string(),
+            },
+            Vec::new(),
+        );
+        let mut r = RenameState::for_entry(0, &file);
+        assert_eq!(r.selection_chars, Some((0, 12))); // "report.final"
+        r.insert_char('X');
+        assert_eq!(r.buffer, "X.pdf");
+
+        let dir = raw_dir("Projects", r"C:\Projects");
+        let rd = RenameState::for_entry(0, &dir);
+        assert_eq!(rd.selection_chars, Some((0, 8)));
+    }
+
+    #[test]
+    fn miller_columns_advance_and_rewind() {
+        let mut tab = FinderTab::new(1, FinderLocation::Directory(PathBuf::from(r"C:\Root")));
+        tab.set_entries(
+            vec![raw_dir("SubA", r"C:\Root\SubA"), raw_dir("SubB", r"C:\Root\SubB")],
+            SortColumn::Name,
+            SortOrder::Asc,
+            true,
+            None,
+        );
+        let load = tab.select_miller_entry(0, 0);
+        assert_eq!(load, Some(PathBuf::from(r"C:\Root\SubA")));
+        assert_eq!(tab.miller_columns.len(), 2);
+
+        let load2 = tab.select_miller_entry(0, 1);
+        assert_eq!(load2, Some(PathBuf::from(r"C:\Root\SubB")));
+        assert_eq!(tab.miller_columns.len(), 2);
+        assert_eq!(tab.miller_columns[1].path, PathBuf::from(r"C:\Root\SubB"));
+    }
+}
