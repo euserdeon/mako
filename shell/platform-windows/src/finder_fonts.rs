@@ -40,14 +40,19 @@ impl FontSourcePort for Win32FontSource {
             &dir,
             &["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"],
         );
-        let mono = Self::read_first_available(
-            &dir,
-            &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf", "cour.ttf"],
-        );
+        // Defer monospace font loading until the user opens a Quick Look text preview.
         SystemFonts {
             regular,
             semibold,
-            mono,
+            mono: Vec::new(),
         }
+    }
+
+    fn load_mono_font(&self) -> Vec<u8> {
+        let dir = Self::fonts_dir();
+        Self::read_first_available(
+            &dir,
+            &["CascadiaMono.ttf", "consola.ttf", "lucon.ttf", "cour.ttf"],
+        )
     }
 }

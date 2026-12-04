@@ -65,6 +65,7 @@ const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const DRIVE_REMOVABLE_TYPE: u32 = 2;
 const DRIVE_REMOTE_TYPE: u32 = 4;
+const DRIVE_CDROM_TYPE: u32 = 5;
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 
 /// Returns the host system's current local UTC offset in seconds (including DST if active).
@@ -290,45 +291,53 @@ impl FilesystemPort for Win32Filesystem {
                 continue;
             }
 
-            let mut vol_name = [0u16; MAX_PATH as usize];
-            // SAFETY: Queries volume label if mounted; failures (e.g. empty optical drive) are ignored.
-            let vol_ok = unsafe {
-                GetVolumeInformationW(
-                    PCWSTR(root_slice.as_ptr()),
-                    Some(&mut vol_name),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .is_ok();
-            let label = if vol_ok {
-                wide_slice_to_string(&vol_name)
-            } else {
-                String::new()
-            };
+            // Never call blocking `GetVolumeInformationW` / `GetDiskFreeSpaceExW` on network or
+            // optical drives: disconnected SMB shares can stall for 20+ seconds waiting on TCP timeout!
+            let is_network = drive_type == DRIVE_REMOTE_TYPE;
+            let is_optical = drive_type == DRIVE_CDROM_TYPE;
 
+            let mut label = String::new();
             let mut free_avail: u64 = 0;
             let mut total_bytes: u64 = 0;
             let mut total_free: u64 = 0;
-            // SAFETY: Queries disk capacity/free space for `root_slice`.
-            let _ = unsafe {
-                GetDiskFreeSpaceExW(
-                    PCWSTR(root_slice.as_ptr()),
-                    Some(&mut free_avail),
-                    Some(&mut total_bytes),
-                    Some(&mut total_free),
-                )
-            };
+
+            if !is_network && !is_optical {
+                let mut vol_name = [0u16; MAX_PATH as usize];
+                // SAFETY: Fast local-volume label query.
+                let vol_ok = unsafe {
+                    GetVolumeInformationW(
+                        PCWSTR(root_slice.as_ptr()),
+                        Some(&mut vol_name),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                .is_ok();
+                if vol_ok {
+                    label = wide_slice_to_string(&vol_name);
+                }
+                // SAFETY: Fast local-volume free space query.
+                let _ = unsafe {
+                    GetDiskFreeSpaceExW(
+                        PCWSTR(root_slice.as_ptr()),
+                        Some(&mut free_avail),
+                        Some(&mut total_bytes),
+                        Some(&mut total_free),
+                    )
+                };
+            }
 
             let letter = root_str.trim_end_matches('\\');
             let display_name = if !label.is_empty() {
                 format!("{label} ({letter})")
             } else if drive_type == DRIVE_REMOVABLE_TYPE {
                 format!("Removable Disk ({letter})")
-            } else if drive_type == DRIVE_REMOTE_TYPE {
+            } else if is_network {
                 format!("Network Drive ({letter})")
+            } else if is_optical {
+                format!("Optical Drive ({letter})")
             } else {
                 format!("Local Disk ({letter})")
             };
@@ -340,7 +349,7 @@ impl FilesystemPort for Win32Filesystem {
                 total_bytes,
                 free_bytes: free_avail,
                 is_removable: drive_type == DRIVE_REMOVABLE_TYPE,
-                is_network: drive_type == DRIVE_REMOTE_TYPE,
+                is_network,
             });
         }
 

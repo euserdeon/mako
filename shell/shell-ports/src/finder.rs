@@ -185,5 +185,11 @@ pub trait FileIconPort: Send {
 
 /// Loads host OS UI font bytes for the platform-agnostic TrueType text renderer.
 pub trait FontSourcePort {
+    /// Loads Regular and Semibold UI fonts needed for initial window paint.
     fn load_ui_fonts(&self) -> SystemFonts;
+
+    /// Lazily loads the monospace font only when a Quick Look text preview is opened.
+    fn load_mono_font(&self) -> Vec<u8> {
+        Vec::new()
+    }
 }

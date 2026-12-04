@@ -87,6 +87,25 @@ impl TextEngine {
         self.regular.is_some()
     }
 
+    pub fn has_mono(&self) -> bool {
+        self.mono.is_some()
+    }
+
+    /// Installs the monospace TrueType face lazily on first Quick Look text preview.
+    pub fn set_mono_font(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.mono.is_some() {
+            return;
+        }
+        let settings = FontSettings {
+            collection_index: 0,
+            scale: 40.0,
+            ..FontSettings::default()
+        };
+        if let Ok(font) = Font::from_bytes(bytes, settings) {
+            self.mono = Some(font);
+        }
+    }
+
     fn font_for(&self, face: FontFace) -> Option<&Font> {
         match face {
             FontFace::Regular => self.regular.as_ref(),

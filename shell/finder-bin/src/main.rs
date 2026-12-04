@@ -93,6 +93,7 @@ mod windows_finder {
     }
 
     enum FsJob {
+        LoadSidebarDrives,
         LoadLocation {
             tab_id: u64,
             location: FinderLocation,
@@ -142,6 +143,7 @@ mod windows_finder {
     }
 
     enum WorkerMsg {
+        DrivesLoaded(Vec<shell_ports::DriveVolume>),
         LocationLoaded {
             tab_id: u64,
             location: FinderLocation,
@@ -184,6 +186,11 @@ mod windows_finder {
                 let fs = Win32Filesystem;
                 while let Ok(job) = rx.recv() {
                     match job {
+                        FsJob::LoadSidebarDrives => {
+                            let drives = fs.list_drives().unwrap_or_default();
+                            let _ = tx.send(WorkerMsg::DrivesLoaded(drives));
+                            wake.wake();
+                        }
                         FsJob::LoadLocation {
                             tab_id,
                             location,
@@ -476,6 +483,7 @@ mod windows_finder {
         search_gen: Arc<AtomicU64>,
         watcher: Option<Win32DirWatcher>,
         watched_dir: Option<PathBuf>,
+        known_folders: Vec<(KnownFolderKind, String, PathBuf)>,
         os_icons: HashMap<String, IconBitmap>,
         requested_icons: HashSet<String>,
         pending_select_and_rename: Option<PathBuf>,
@@ -859,6 +867,13 @@ mod windows_finder {
             let mut reload_effects = Vec::new();
             while let Ok(msg) = self.worker_rx.try_recv() {
                 match msg {
+                    WorkerMsg::DrivesLoaded(drives) => {
+                        self.controller
+                            .model
+                            .rebuild_sidebar(&self.known_folders, drives);
+                        self.controller.recompute_layout();
+                        self.controller.mark_dirty(DirtyRegion::SIDEBAR);
+                    }
                     WorkerMsg::LocationLoaded {
                         tab_id,
                         location,
@@ -951,6 +966,12 @@ mod windows_finder {
                         self.controller.mark_dirty(DirtyRegion::CONTENT);
                     }
                     WorkerMsg::QuickLookReady { path, content } => {
+                        if matches!(content, QuickLookContent::Text { .. })
+                            && !self.renderer.text.has_mono()
+                        {
+                            let mono = Win32FontSource.load_mono_font();
+                            self.renderer.text.set_mono_font(&mono);
+                        }
                         if let Some(ref mut ql) = self.controller.model.quick_look
                             && ql.entry.path == path
                         {
@@ -1237,11 +1258,8 @@ mod windows_finder {
                 known_folders.push((kind, label, path));
             }
         }
-        let drives = fs.list_drives().unwrap_or_default();
-
         let home_dir = fs
             .known_folder_path(KnownFolderKind::Home)
-            .or_else(|| drives.first().map(|d| d.root_path.clone()))
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
         let start_dir = cli.initial_path.unwrap_or(home_dir);
         let initial_location = FinderLocation::Directory(start_dir);
@@ -1264,7 +1282,8 @@ mod windows_finder {
             initial_location.clone(),
             local_utc_offset_secs(),
         );
-        model.rebuild_sidebar(&known_folders, drives);
+        // Populate Favorites/OneDrive/Tags immediately; drives stream in asynchronously via `fs-worker`.
+        model.rebuild_sidebar(&known_folders, Vec::new());
 
         let dark_mode = model.config.theme == FinderThemeMode::Dark;
         let mut window = FinderWindow::create(
@@ -1300,6 +1319,7 @@ mod windows_finder {
             show_hidden,
             tagged_paths: Vec::new(),
         });
+        let _ = fs_tx.send(FsJob::LoadSidebarDrives);
 
         let mut app = FinderApp {
             config_path,
@@ -1315,6 +1335,7 @@ mod windows_finder {
             search_gen,
             watcher: None,
             watched_dir: None,
+            known_folders,
             os_icons: HashMap::with_capacity(64),
             requested_icons: HashSet::with_capacity(64),
             pending_select_and_rename: None,
