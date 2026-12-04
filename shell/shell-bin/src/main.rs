@@ -27,7 +27,7 @@ mod windows_app {
         EmergencyHotkeyGuard, LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard,
         Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard,
         Win32WindowTracker, WinEventHookGuard, enable_per_monitor_v2, is_autostart_enabled,
-        primary_monitor_metrics, set_autostart_enabled,
+        primary_monitor_metrics, run_probe_dwm_visual, set_autostart_enabled,
     };
     use shell_core::{
         DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, MonitorMetrics,
@@ -38,6 +38,7 @@ mod windows_app {
     use shell_ui::{DOCK_SHADOW_PAD_BOTTOM, DockRenderScene, DockUiState, HitResult};
 
     struct CliOptions {
+        probe_dwm_visual: bool,
         reserve_appbar: bool,
         replace_taskbar_override: Option<bool>,
         theme_override: Option<DockThemeMode>,
@@ -48,6 +49,7 @@ mod windows_app {
     impl CliOptions {
         fn parse() -> Self {
             let mut opts = Self {
+                probe_dwm_visual: false,
                 reserve_appbar: false,
                 replace_taskbar_override: None,
                 theme_override: None,
@@ -57,11 +59,14 @@ mod windows_app {
             let mut args = std::env::args().skip(1);
             while let Some(arg) = args.next() {
                 match arg.as_str() {
+                    "--probe-dwm-visual" => opts.probe_dwm_visual = true,
                     "--reserve-appbar" => opts.reserve_appbar = true,
                     "--replace-taskbar" => opts.replace_taskbar_override = Some(true),
                     "--keep-taskbar" => opts.replace_taskbar_override = Some(false),
                     "--dark" => opts.theme_override = Some(DockThemeMode::Dark),
                     "--light" => opts.theme_override = Some(DockThemeMode::Light),
+                    "--dynamic-light" => opts.theme_override = Some(DockThemeMode::DynamicLight),
+                    "--dynamic-dark" => opts.theme_override = Some(DockThemeMode::DynamicDark),
                     "--config" => {
                         if let Some(p) = args.next() {
                             opts.config_path = Some(PathBuf::from(p));
@@ -195,6 +200,7 @@ mod windows_app {
         reserve_appbar: bool,
         replace_taskbar: bool,
         theme: DockTheme,
+        tint_override: Option<f32>,
         monitor: MonitorMetrics,
         window_rect: ScreenRect,
         model: DockModel,
@@ -371,13 +377,14 @@ mod windows_app {
         }
 
         fn save_config(&self) {
-            let cfg = self.model.to_config(
+            let mut cfg = self.model.to_config(
                 self.theme.mode,
                 self.theme.base_icon_size,
                 self.theme.max_magnification,
                 self.reserve_appbar,
                 self.replace_taskbar,
             );
+            cfg.tint_level = self.tint_override.map(|_| self.theme.tint_level);
             let _ = cfg.save(&self.config_path);
         }
 
@@ -625,13 +632,13 @@ mod windows_app {
                             let next_mode = match self.theme.mode {
                                 DockThemeMode::Light => DockThemeMode::Dark,
                                 DockThemeMode::Dark => DockThemeMode::Light,
+                                DockThemeMode::DynamicLight => DockThemeMode::DynamicDark,
+                                DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
                             };
-                            self.theme = DockTheme::from_mode(next_mode).with_overrides(
-                                self.theme.base_icon_size,
-                                self.theme.max_magnification,
-                            );
-                            self.menu_styler
-                                .set_dark_mode(self.theme.mode == DockThemeMode::Dark);
+                            self.theme = DockTheme::from_mode(next_mode)
+                                .with_overrides(self.theme.base_icon_size, self.theme.max_magnification)
+                                .with_tint_level(self.tint_override);
+                            self.menu_styler.set_dark_mode(self.theme.mode.is_dark());
                             self.save_config();
                             self.render_and_present(window);
                         }
@@ -673,6 +680,11 @@ mod windows_app {
         // 1. Per-Monitor v2 DPI awareness before any Win32 window or monitor queries.
         enable_per_monitor_v2();
 
+        let cli = CliOptions::parse();
+        if cli.probe_dwm_visual {
+            return run_probe_dwm_visual().map_err(anyhow::Error::msg);
+        }
+
         // 2. Single-instance mutex (clean exit if already running).
         let _single_instance = match SingleInstanceGuard::acquire() {
             Ok(guard) => guard,
@@ -680,14 +692,14 @@ mod windows_app {
             Err(e) => return Err(e).context("failed to acquire single-instance mutex"),
         };
 
-        let cli = CliOptions::parse();
         let config_path = cli.config_path.unwrap_or_else(default_config_path);
         let config = DockConfig::load_or_create(&config_path)
             .with_context(|| format!("failed to load dock config at {}", config_path.display()))?;
 
         let theme_mode = cli.theme_override.unwrap_or(config.theme);
         let theme = DockTheme::from_mode(theme_mode)
-            .with_overrides(config.icon_size, config.max_magnification);
+            .with_overrides(config.icon_size, config.max_magnification)
+            .with_tint_level(config.tint_level);
         let reserve_appbar = cli.reserve_appbar || config.reserve_appbar;
         let replace_taskbar = cli
             .replace_taskbar_override
@@ -759,7 +771,7 @@ mod windows_app {
             canvas_size,
         );
 
-        let menu_styler = Win32MenuStylerGuard::install(theme.mode == DockThemeMode::Dark);
+        let menu_styler = Win32MenuStylerGuard::install(theme.mode.is_dark());
 
         let pixel_count = (rect.width as usize) * (rect.height as usize);
         let mut app = DockApp {
@@ -768,6 +780,7 @@ mod windows_app {
             reserve_appbar,
             replace_taskbar,
             theme,
+            tint_override: config.tint_level,
             monitor,
             window_rect: rect,
             model,

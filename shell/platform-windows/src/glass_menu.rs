@@ -50,6 +50,7 @@ use windows::core::w;
 
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::dock_capture::CaptureSource;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::{MenuPalette, SELECTION_BLUE, SELECTION_OPACITY};
 
@@ -501,6 +502,7 @@ struct GlassMenuRuntime {
     morph_timing: MorphTiming,
     first_timed_frame: u32,
     morph_frames: u32,
+    first_live_opening_frame: Option<u32>,
     morph_us_sum: u64,
     morph_us_max: u64,
     hover_frames: u32,
@@ -642,6 +644,11 @@ impl GlassMenuRuntime {
         let frame_us = t_render.elapsed().as_micros() as u64;
         if was_morphing {
             self.morph_frames += 1;
+            if self.first_live_opening_frame.is_none()
+                && matches!(&self.presenter, MenuPresenter::Shader { shader, .. } if shader.live)
+            {
+                self.first_live_opening_frame = Some(self.morph_frames);
+            }
             self.morph_timing
                 .record(self.morph_frames, now, self.first_timed_frame);
             self.morph_us_sum += frame_us;
@@ -693,8 +700,10 @@ impl GlassMenuRuntime {
         };
         let is_dcomp = !matches!(self.presenter, MenuPresenter::Layered(_));
         let line = format!(
-            "[{ts}] menu_telemetry: dcomp={is_dcomp} host_backdrop={host_backdrop} hlsl={hlsl} live={live} backdrop_presents={backdrop_presents} prep={prep_ms:.2}ms first8_fps={first8_fps:.1} morph_fps={morph_fps:.1} morph_avg={morph_avg:.2}ms morph_max={morph_max:.2}ms morph_frames={} hover_frames={} hover_avg={hover_avg:.2}ms\n",
-            self.morph_frames, self.hover_frames
+            "[{ts}] menu_telemetry: dcomp={is_dcomp} host_backdrop={host_backdrop} hlsl={hlsl} live={live} backdrop_presents={backdrop_presents} prep={prep_ms:.2}ms first8_fps={first8_fps:.1} morph_fps={morph_fps:.1} morph_avg={morph_avg:.2}ms morph_max={morph_max:.2}ms morph_frames={} hover_frames={} hover_avg={hover_avg:.2}ms first_live_opening_frame={}\n",
+            self.morph_frames,
+            self.hover_frames,
+            self.first_live_opening_frame.unwrap_or(0)
         );
         let _ = std::fs::OpenOptions::new()
             .create(true)
@@ -1015,6 +1024,20 @@ pub fn show_glass_context_menu(
     entries: &[GlassMenuEntry],
     dcomp_ctx: Option<&DCompContext>,
 ) -> Option<u32> {
+    show_glass_context_menu_with_capture(
+        anchor, monitor_rect, theme, dpi_scale, entries, dcomp_ctx, None,
+    )
+}
+
+pub(crate) fn show_glass_context_menu_with_capture(
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    entries: &[GlassMenuEntry],
+    dcomp_ctx: Option<&DCompContext>,
+    capture_source: Option<&CaptureSource>,
+) -> Option<u32> {
     if entries.is_empty() {
         return None;
     }
@@ -1030,7 +1053,7 @@ pub fn show_glass_context_menu(
     let inset = inset_f as i32;
     let item_h = (MENU_ITEM_HEIGHT_DIPS * scale).round() as i32;
     let sep_h = (10.0 * scale).round() as i32;
-    let shadow_pad = (26.0 * scale).round() as i32;
+    let shadow_pad = (32.0 * scale).round() as i32;
 
     let mut max_label_w = 0i32;
     let mut any_checked = false;
@@ -1151,7 +1174,7 @@ pub fn show_glass_context_menu(
         // SAFETY: This top-level window belongs to Mako. Excluding it keeps desktop
         // duplication from feeding the popup's own glass back into its next frame.
         if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
-            && let Ok(shader) = MenuShader::new(ctx, hwnd, window_rect)
+            && let Ok(shader) = MenuShader::new(ctx, hwnd, window_rect, capture_source)
         {
             let waitable = shader.waitable_handle();
             let presenter = MenuPresenter::Shader {
@@ -1241,6 +1264,7 @@ pub fn show_glass_context_menu(
         morph_timing: MorphTiming::default(),
         first_timed_frame: if dcomp_waitable.is_some() { 2 } else { 1 },
         morph_frames: 0,
+        first_live_opening_frame: None,
         morph_us_sum: 0,
         morph_us_max: 0,
         hover_frames: 0,
@@ -1294,9 +1318,6 @@ pub fn show_glass_context_menu(
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
         let _ = SetCapture(hwnd);
-        if let MenuPresenter::Shader { shader, .. } = &(*rt_ptr).presenter {
-            shader.start_backdrop();
-        }
     }
 
     // DXGI signals queue space. The refresh deadline prevents spare slots from advancing

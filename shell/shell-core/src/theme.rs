@@ -2,17 +2,34 @@ use serde::{Deserialize, Serialize};
 
 /// Visual theme mode for the Dock glass capsule and chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum DockThemeMode {
     #[default]
     Light,
     Dark,
+    DynamicLight,
+    DynamicDark,
+}
+
+impl DockThemeMode {
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Dark | Self::DynamicDark)
+    }
+
+    pub const fn is_dynamic(self) -> bool {
+        matches!(self, Self::DynamicLight | Self::DynamicDark)
+    }
+
+    pub const fn default_tint_level(self) -> f32 {
+        if self.is_dark() { 0.055 } else { 0.12 }
+    }
 }
 
 /// Complete styling tokens for the Tidal Glass Dock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockTheme {
     pub mode: DockThemeMode,
+    pub tint_level: f32,
     pub base_icon_size: f32,
     pub max_magnification: f32,
     pub magnification_radius: f32,
@@ -39,15 +56,19 @@ pub struct DockTheme {
 
 impl DockTheme {
     pub fn from_mode(mode: DockThemeMode) -> Self {
-        match mode {
-            DockThemeMode::Light => Self::light(),
-            DockThemeMode::Dark => Self::dark(),
-        }
+        let mut theme = if mode.is_dark() {
+            Self::dark()
+        } else {
+            Self::light()
+        };
+        theme.mode = mode;
+        theme
     }
 
     pub fn light() -> Self {
         Self {
             mode: DockThemeMode::Light,
+            tint_level: DockThemeMode::Light.default_tint_level(),
             base_icon_size: 48.0,
             max_magnification: 1.75,
             magnification_radius: 168.0,
@@ -77,6 +98,7 @@ impl DockTheme {
     pub fn dark() -> Self {
         Self {
             mode: DockThemeMode::Dark,
+            tint_level: DockThemeMode::Dark.default_tint_level(),
             base_icon_size: 48.0,
             max_magnification: 1.75,
             magnification_radius: 168.0,
@@ -109,6 +131,31 @@ impl DockTheme {
         self
     }
 
+    pub fn with_tint_level(mut self, level: Option<f32>) -> Self {
+        if let Some(level) = level.filter(|level| level.is_finite()) {
+            self.tint_level = level.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    pub fn gpu_blur_dips(&self) -> f32 {
+        let nominal_blur = if self.mode.is_dark() { 0.78 } else { 1.20 };
+        self.tint_ramp(nominal_blur, 3.0)
+    }
+
+    pub fn flat_glass_opacity(&self) -> f32 {
+        self.tint_ramp(0.30, 1.0)
+    }
+
+    fn tint_ramp(&self, nominal: f32, max: f32) -> f32 {
+        let default = self.mode.default_tint_level();
+        if self.tint_level <= default {
+            nominal * (self.tint_level / default)
+        } else {
+            nominal + (max - nominal) * ((self.tint_level - default) / (1.0 - default))
+        }
+    }
+
     pub fn dock_glass_tint(&self) -> [f32; 4] {
         let [r, g, b, opacity] = self.tint_rgba;
         let gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -123,5 +170,45 @@ impl DockTheme {
 impl Default for DockTheme {
     fn default() -> Self {
         Self::light()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tint_ranges_from_clear_to_opaque_and_keeps_fixed_defaults() {
+        for (mode, level, blur) in [
+            (DockThemeMode::Light, 0.12, 1.20),
+            (DockThemeMode::Dark, 0.055, 0.78),
+            (DockThemeMode::DynamicLight, 0.12, 1.20),
+            (DockThemeMode::DynamicDark, 0.055, 0.78),
+        ] {
+            let theme = DockTheme::from_mode(mode);
+            assert_eq!(
+                (theme.mode, theme.tint_level, theme.gpu_blur_dips()),
+                (mode, level, blur)
+            );
+            assert_eq!(theme.flat_glass_opacity(), 0.30);
+            let clear = theme.clone().with_tint_level(Some(-1.0));
+            assert_eq!(
+                (
+                    clear.tint_level,
+                    clear.gpu_blur_dips(),
+                    clear.flat_glass_opacity()
+                ),
+                (0.0, 0.0, 0.0)
+            );
+            let opaque = theme.with_tint_level(Some(2.0));
+            assert_eq!(
+                (
+                    opaque.tint_level,
+                    opaque.gpu_blur_dips(),
+                    opaque.flat_glass_opacity()
+                ),
+                (1.0, 3.0, 1.0)
+            );
+        }
     }
 }

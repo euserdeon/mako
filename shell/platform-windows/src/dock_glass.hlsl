@@ -3,16 +3,19 @@
 cbuffer Glass : register(b0) {
     float4 pill;       // center.xy, half-size.xy in the Dock canvas
     float4 geometry;   // radius, smoothing, DPI scale, lens travel
-    float4 optics;     // refractive index, dispersion, blur spread, light frost strength
+    float4 optics;     // refractive index, dispersion, blur spread, tint level
     float4 lighting;   // direction.xy, specular strength, shadow opacity
     float4 tint;       // neutral RGB, mix
     float4 crop;       // top-left in the Dock canvas, captured width and height
     float4 sampling;   // inverse texture size.xy, quarter-turns, available
     float4 hover;      // pointer in pill-normalized xy, spring amount, spring speed
+    float4 cursor;     // excluded embedded cursor: left, top, right, bottom in canvas pixels
+    float4 appearance; // dark palette, luminance available, transition fraction, fallback opacity
 };
 
 Texture2D<float4> desktop : register(t0);
 Texture2D<float4> foreground : register(t1);
+Texture2D<float2> backdrop_luminance : register(t2);
 SamplerState bilinear : register(s0);
 
 float4 dock_vertex(uint vertex : SV_VertexID) : SV_Position {
@@ -87,6 +90,20 @@ float liquid_distance(float2 p, out float2 normal) {
 
 float2 desktop_uv(float2 p) {
     float2 q = clamp(p - crop.xy, 0.5, crop.zw - 0.5);
+    float2 cursor_min = cursor.xy - crop.xy;
+    float2 cursor_max = cursor.zw - crop.xy;
+    if (all(q >= cursor_min) && all(q < cursor_max)) {
+        // Some drivers bake the pointer into the desktop image. Redirect these taps to
+        // the nearest clean texel, keeping the bilinear footprint outside the pointer.
+        float4 neighbors = float4(cursor_min - 0.5, cursor_max + 0.5);
+        float4 inside_crop = step(0.5, neighbors) * step(neighbors, crop.zwzw - 0.5);
+        float4 distance = lerp(65536.0, abs(neighbors - q.xyxy), inside_crop);
+        if (min(distance.x, distance.z) <= min(distance.y, distance.w)) {
+            q.x = distance.x <= distance.z ? neighbors.x : neighbors.z;
+        } else {
+            q.y = distance.y <= distance.w ? neighbors.y : neighbors.w;
+        }
+    }
     if (sampling.z == 1.0) {
         q = float2(q.y, crop.z - q.x);
     } else if (sampling.z == 2.0) {
@@ -101,6 +118,24 @@ float3 sample_desktop(float2 p) {
     return desktop.SampleLevel(bilinear, desktop_uv(p), 0.0).rgb;
 }
 
+float2 dock_luminance() : SV_Target {
+    // Stratified samples of the real crop. Only one output pixel is drawn per new crop.
+    float sum = 0.0;
+    [unroll] for (int y = 0; y < 4; ++y) {
+        [unroll] for (int x = 0; x < 8; ++x) {
+            float2 uv = (float2(x, y) + 0.5) * float2(1.0 / 8.0, 1.0 / 4.0);
+            float3 rgb = sample_desktop(crop.xy + uv * crop.zw);
+            sum += dot(rgb * rgb, float3(0.2126, 0.7152, 0.0722));
+        }
+    }
+    float target = sqrt(sum / 32.0);
+    if (appearance.y <= 0.5) {
+        return float2(target, target);
+    }
+    float2 previous = backdrop_luminance.Load(int3(0, 0, 0));
+    return float2(lerp(previous.x, previous.y, appearance.z), target);
+}
+
 float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float4 top = foreground.Load(int3(int2(position.xy), 0));
     if (top.a >= 1.0) {
@@ -109,23 +144,40 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float2 normal;
     float d = liquid_distance(position.xy - pill.xy, normal);
     float coverage = saturate(0.5 - d);
-    float shadow = lighting.w * saturate(1.0 - max(0.0, d - normal.y * 3.0) / 13.0);
-    shadow *= shadow * (1.0 - coverage);
+    float dpi = geometry.z;
+    float shadow = saturate(1.0 - max(0.0, d / dpi - normal.y * 4.0) / 24.0);
+    shadow = 0.34 * lighting.w * shadow * shadow * shadow * (1.0 - coverage);
     float4 glass = float4(0.0, 0.0, 0.0, shadow);
     if (coverage > 0.0) {
-        float depth = max(-d, 0.0) / geometry.z;
-        const float bevel = 18.0;
+        float depth = max(-d, 0.0) / dpi;
+        const float bevel = 24.0;
         const float prism_width = 5.88;
         float edge = saturate(1.0 - depth / bevel);
-        bool light = optics.w > 0.0;
+        bool light = appearance.x <= 0.5;
+        bool adaptive = appearance.y > 0.5;
         float2 crop_pixel = position.xy - crop.xy;
         // After a resize, let uncovered pixels show the compositor backdrop until the new crop arrives.
-        bool has_desktop = sampling.w > 0.0 && (!light ||
+        bool has_desktop = sampling.w > 0.0 && (!(light || adaptive) ||
             (all(crop_pixel >= 0.5) && all(crop_pixel <= crop.zw - 0.5)));
         float3 base = tint.rgb;
-        float opacity = 0.30;
+        float opacity = appearance.w;
         if (has_desktop) {
             opacity = 1.0;
+            float level = optics.w;
+            float blur_spread = optics.z;
+            float ambient = 0.0;
+            float contrast = 1.0;
+            if (adaptive) {
+                float2 measured = backdrop_luminance.Load(int3(0, 0, 0));
+                ambient = lerp(measured.x, measured.y, appearance.z);
+                float brightness = smoothstep(0.16, 0.84, ambient);
+                float tint_bias = light ? lerp(0.80, -0.35, brightness) : lerp(-0.30, 2.0, brightness);
+                level = saturate(level + level * (1.0 - level) * tint_bias);
+                float blur_bias = light ? lerp(1.55, 0.55, brightness) : lerp(0.45, 1.65, brightness);
+                blur_spread *= 1.0 + min(level, 0.20) * blur_bias;
+                float compression = light ? lerp(0.36, 0.14, brightness) : lerp(0.22, 0.60, brightness);
+                contrast -= min(level, 0.55) * compression;
+            }
             // tan(thetaI - thetaT) from Snell's law, without trig in the pixel shader.
             float sin_i = min(edge * (1.18 - 0.18 * edge), 0.985);
             float sin_t = sin_i / optics.x;
@@ -134,7 +186,7 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
             float bend = (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
             float2 offset = -normal * bend * geometry.w;
             float2 center = position.xy + offset;
-            float2 blur = optics.z * float2(1.0, 0.55);
+            float2 blur = blur_spread * lerp(1.32, 0.83, edge) * float2(1.0, 0.62);
             float3 middle = sample_desktop(center);
             float3 soft = sample_desktop(center + blur) + sample_desktop(center - blur);
             // Keep the extra channel taps in the original narrow sampling band.
@@ -144,14 +196,18 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
                 middle.r = sample_desktop(center + split).r;
                 middle.b = sample_desktop(center - split).b;
             }
-            float sharpness = light ? 0.84 : lerp(0.58, 0.84, edge);
+            float sharpness = lerp(0.59, 0.86, edge);
             float3 refracted = middle * sharpness + soft * ((1.0 - sharpness) * 0.5);
             float luminance = dot(refracted, float3(0.2126, 0.7152, 0.0722));
-            refracted = saturate(lerp(luminance, refracted, light ? 1.205 : 1.17));
-            base = lerp(refracted, tint.rgb, tint.a);
+            refracted = saturate(lerp(luminance, refracted, 1.19));
+            if (adaptive) {
+                refracted = lerp(ambient, refracted, contrast);
+            }
+            float tint_strength = level * lerp(light ? 0.52 : 0.60, 1.0, level);
+            base = lerp(refracted, tint.rgb, light ? 0.42 * tint.a : tint_strength);
             if (light) {
                 // Apply the same linear-light screen approximation from center to rim.
-                base = sqrt(lerp(base * base, 1.0, optics.w));
+                base = sqrt(lerp(base * base, 1.0, tint_strength));
             }
         }
         float alignment = dot(normal, lighting.xy);
@@ -159,12 +215,8 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
         float corner = saturate(2.0 * abs(normal.x * normal.y));
         float directional = diagonal * diagonal;
         directional *= (0.49 + 0.51 * corner) * (alignment >= 0.0 ? 1.0 : 0.88);
-        float rim = saturate(1.0 - depth / 1.65);
-        float specular = lighting.z * rim * (0.17 + 0.95 * directional);
-        if (!light) {
-            float inner = 4.0 * edge * (1.0 - edge);
-            base *= 1.0 - 0.055 * inner;
-        }
+        float rim = saturate(1.0 - depth / 1.55);
+        float specular = lighting.z * rim * (0.22 + 1.15 * directional);
         base = lerp(base, 1.0, saturate(specular));
         glass.rgb = base * (coverage * opacity);
         glass.a += coverage * opacity;

@@ -23,7 +23,10 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter, IDXGIFactory1, IDXGIKeyedMutex, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HGDIOBJ};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, PostMessageW,
+};
 use windows::core::{Interface, Result, s};
 
 use crate::dcomp::DCompContext;
@@ -191,6 +194,105 @@ pub(crate) struct CaptureFrame {
     pub(crate) slot: usize,
     pub(crate) region: ScreenRect,
     pub(crate) rotation: u32,
+    pub(crate) cursor: ScreenRect,
+    pub(crate) serial: u64,
+}
+
+#[derive(Default)]
+struct DesktopCursor {
+    separate: bool,
+    shape: Option<(HCURSOR, ScreenRect)>,
+}
+
+impl DesktopCursor {
+    fn observe(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
+        if info.LastMouseUpdateTime != 0 {
+            self.separate = info.PointerPosition.Visible.as_bool();
+        }
+        if info.PointerShapeBufferSize != 0 {
+            self.shape = None;
+        }
+    }
+
+    fn embedded_bounds(&mut self, region: ScreenRect) -> ScreenRect {
+        if self.separate {
+            return ScreenRect::default();
+        }
+        let mut info = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The structure is writable and describes the system cursor in screen pixels.
+        if unsafe { GetCursorInfo(&mut info) }.is_err() || info.flags != CURSOR_SHOWING {
+            return ScreenRect::default();
+        }
+        let shape = match self.shape {
+            Some((handle, shape)) if handle == info.hCursor => shape,
+            _ => {
+                let shape = cursor_shape_bounds(info.hCursor);
+                self.shape = Some((info.hCursor, shape));
+                shape
+            }
+        };
+        let bounds = intersection(
+            region,
+            ScreenRect::new(
+                info.ptScreenPos.x + shape.x,
+                info.ptScreenPos.y + shape.y,
+                shape.width,
+                shape.height,
+            ),
+        );
+        if bounds.is_empty() {
+            ScreenRect::default()
+        } else {
+            bounds
+        }
+    }
+}
+
+fn cursor_shape_bounds(cursor: HCURSOR) -> ScreenRect {
+    let mut icon = ICONINFO::default();
+    // SAFETY: A cursor is a valid icon handle for GetIconInfo. The returned bitmaps are ours.
+    if unsafe { GetIconInfo(HICON(cursor.0), &mut icon) }.is_err() {
+        return ScreenRect::new(-48, -48, 96, 96);
+    }
+    let monochrome = icon.hbmColor.is_invalid();
+    let bitmap = if monochrome {
+        icon.hbmMask
+    } else {
+        icon.hbmColor
+    };
+    let mut size = BITMAP::default();
+    // SAFETY: Read only the bitmap descriptor, then release both owned bitmaps.
+    let bytes = unsafe {
+        let bytes = GetObjectW(
+            HGDIOBJ(bitmap.0),
+            size_of::<BITMAP>() as i32,
+            Some((&raw mut size).cast()),
+        );
+        for bitmap in [icon.hbmColor, icon.hbmMask] {
+            if !bitmap.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            }
+        }
+        bytes
+    };
+    if bytes == 0 {
+        return ScreenRect::new(-48, -48, 96, 96);
+    }
+    let height = if monochrome {
+        size.bmHeight / 2
+    } else {
+        size.bmHeight
+    };
+    // Include one texel on either side to keep bilinear sampling out of the cursor pixels.
+    ScreenRect::new(
+        -(icon.xHotspot as i32) - 1,
+        -(icon.yHotspot as i32) - 1,
+        size.bmWidth + 2,
+        height + 2,
+    )
 }
 
 /// Rejects compositor invalidations whose cropped RGB pixels are unchanged.
@@ -237,6 +339,12 @@ impl CropComparison {
             .as_ref()
             .is_none_or(|(old, _)| old.0 < size.0 || old.1 < size.1)
         {
+            // The Dock crop is wider and the popup crop is taller. Retain both capacities
+            // so alternating between them never reallocates the comparison target.
+            let size = self
+                .target
+                .as_ref()
+                .map_or(size, |(old, _)| (old.0.max(size.0), old.1.max(size.1)));
             let mut texture = None;
             let mut view = None;
             // SAFETY: The reusable one-channel target only backs the native occlusion test.
@@ -322,13 +430,50 @@ impl CropComparison {
     }
 }
 
-#[derive(Default)]
-struct State {
+#[derive(Clone, Copy)]
+struct CaptureRequest {
+    hwnd: isize,
+    generation: u64,
     requested: ScreenRect,
     capacity: (u32, u32),
+}
+
+struct CaptureClient {
+    request: CaptureRequest,
     frame: Option<CaptureFrame>,
     unread: bool,
+}
+
+impl CaptureClient {
+    fn new(hwnd: HWND, generation: u64) -> Self {
+        Self {
+            request: CaptureRequest {
+                hwnd: hwnd.0 as isize,
+                generation,
+                requested: ScreenRect::default(),
+                capacity: (0, 0),
+            },
+            frame: None,
+            unread: false,
+        }
+    }
+}
+
+struct State {
+    clients: [Option<CaptureClient>; 2],
+    next_generation: u64,
     stop: bool,
+}
+
+impl State {
+    fn requests(&self) -> [Option<CaptureRequest>; 2] {
+        self.clients.each_ref().map(|client| {
+            client
+                .as_ref()
+                .map(|client| client.request)
+                .filter(|r| !r.requested.is_empty())
+        })
+    }
 }
 
 struct Shared {
@@ -336,36 +481,77 @@ struct Shared {
     wake: Condvar,
 }
 
-pub(crate) struct DockCapture {
+struct CaptureWorker {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// A second crop can subscribe to the same output while the Dock remains live.
+#[derive(Clone)]
+pub(crate) struct CaptureSource(Arc<CaptureWorker>);
+
+impl CaptureSource {
+    pub(crate) fn subscribe(&self, hwnd: HWND) -> Option<DockCapture> {
+        let mut state = self.0.shared.state.lock().ok()?;
+        if state.stop || state.clients[1].is_some() {
+            return None;
+        }
+        let generation = state.next_generation;
+        state.next_generation = generation.wrapping_add(1);
+        state.clients[1] = Some(CaptureClient::new(hwnd, generation));
+        Some(DockCapture {
+            source: self.clone(),
+            slot: 1,
+            generation,
+        })
+    }
+}
+
+pub(crate) struct DockCapture {
+    source: CaptureSource,
+    slot: usize,
+    generation: u64,
 }
 
 impl DockCapture {
     pub(crate) fn start(hwnd: HWND, adapter: IDXGIAdapter) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                clients: [Some(CaptureClient::new(hwnd, 0)), None],
+                next_generation: 1,
+                stop: false,
+            }),
             wake: Condvar::new(),
         });
         let thread_state = Arc::clone(&shared);
-        let hwnd = hwnd.0 as isize;
         let worker = thread::Builder::new()
             .name("mako-dock-duplication".into())
             .stack_size(128 * 1024)
-            .spawn(move || capture_loop(hwnd, &adapter, &thread_state))?;
+            .spawn(move || capture_loop(&adapter, &thread_state))?;
         Ok(Self {
-            shared,
-            worker: Some(worker),
+            source: CaptureSource(Arc::new(CaptureWorker {
+                shared,
+                worker: Some(worker),
+            })),
+            slot: 0,
+            generation: 0,
         })
     }
 
+    pub(crate) fn source(&self) -> CaptureSource {
+        self.source.clone()
+    }
+
     pub(crate) fn request(&self, region: ScreenRect, capacity: (u32, u32)) {
-        if let Ok(mut state) = self.shared.state.lock()
-            && (state.requested != region || state.capacity != capacity)
+        let shared = &self.source.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && let Some(client) = &mut state.clients[self.slot]
+            && client.request.generation == self.generation
+            && (client.request.requested != region || client.request.capacity != capacity)
         {
-            state.requested = region;
-            state.capacity = capacity;
-            self.shared.wake.notify_one();
+            client.request.requested = region;
+            client.request.capacity = capacity;
+            shared.wake.notify_one();
         }
     }
 
@@ -374,21 +560,37 @@ impl DockCapture {
         only_new: bool,
         draw: impl FnOnce(Option<&CaptureFrame>) -> T,
     ) -> Option<T> {
-        let mut state = self.shared.state.lock().ok()?;
-        if only_new && !state.unread {
+        let mut state = self.source.0.shared.state.lock().ok()?;
+        let client = state.clients[self.slot]
+            .as_mut()
+            .filter(|client| client.request.generation == self.generation)?;
+        if only_new && !client.unread {
             return None;
         }
-        state.unread = false;
+        client.unread = false;
         // Keep the crop pixels and their screen coordinates from the same desktop frame.
-        Some(draw(state.frame.as_ref()))
+        Some(draw(client.frame.as_ref()))
     }
 }
 
 impl Drop for DockCapture {
     fn drop(&mut self) {
+        let shared = &self.source.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && state.clients[self.slot]
+                .as_ref()
+                .is_some_and(|c| c.request.generation == self.generation)
+        {
+            state.clients[self.slot] = None;
+            shared.wake.notify_one();
+        }
+    }
+}
+
+impl Drop for CaptureWorker {
+    fn drop(&mut self) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.stop = true;
-            state.frame = None;
             self.shared.wake.notify_one();
         }
         if let Some(worker) = self.worker.take() {
@@ -406,7 +608,114 @@ impl Drop for Acquired<'_> {
     }
 }
 
-fn capture_loop(hwnd: isize, adapter: &IDXGIAdapter, shared: &Shared) {
+#[derive(Clone, Copy)]
+struct CaptureRegion {
+    request: CaptureRequest,
+    screen: ScreenRect,
+    output: CaptureOutput,
+}
+
+impl CaptureRegion {
+    fn new(request: CaptureRequest, output: CaptureOutput) -> Option<Self> {
+        if !contains_center(output.bounds, request.requested) {
+            return None;
+        }
+        Some(Self {
+            request,
+            screen: intersection(output.bounds, request.requested),
+            output,
+        })
+    }
+}
+
+#[derive(Default)]
+struct CropLane {
+    crops: [Option<Arc<SharedCrop>>; 2],
+    active: usize,
+    copied: Option<(u64, ScreenRect, u32)>,
+    serial: u64,
+}
+
+impl CropLane {
+    fn needs_seed(&self, region: CaptureRegion) -> bool {
+        self.copied.is_none_or(|(generation, copied, rotation)| {
+            generation != region.request.generation
+                || rotation != region.output.rotation
+                || intersection(copied, region.screen) != region.screen
+        })
+    }
+
+    fn update(
+        &mut self,
+        (device, context): (&ID3D11Device, &ID3D11DeviceContext),
+        desktop: &ID3D11Texture2D,
+        region: CaptureRegion,
+        comparison: &mut CropComparison,
+        cursor: &mut DesktopCursor,
+    ) -> Result<Option<CaptureFrame>> {
+        let source = region.output.source_box(region.screen);
+        let size = (source.right - source.left, source.bottom - source.top);
+        let next = 1 - self.active;
+        if self.crops[next]
+            .as_ref()
+            .is_none_or(|c| c.size.0 < size.0 || c.size.1 < size.1)
+        {
+            let (w, h) = region.request.capacity;
+            let (w, h) = if region.output.rotation % 2 == 1 {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            self.crops[next] = Some(Arc::new(SharedCrop::new(
+                device,
+                (w.max(size.0), h.max(size.1)),
+            )?));
+        }
+        let crop = self.crops[next].as_ref().ok_or(E_FAIL)?;
+        let lock = CropLock::acquire(&crop.mutex)?.ok_or(E_FAIL)?;
+        // SAFETY: The source lies inside the acquired DXGI frame and the locked crop holds it.
+        unsafe {
+            context.CopySubresourceRegion(&crop.texture, 0, 0, 0, 0, desktop, 0, Some(&source));
+        }
+        let key = (
+            region.request.generation,
+            region.screen,
+            region.output.rotation,
+        );
+        let pixels_changed = if self.copied == Some(key)
+            && let Some(previous) = &self.crops[self.active]
+            && let Ok(Some(_read)) = CropLock::acquire(&previous.mutex)
+        {
+            comparison
+                .changed(device, context, previous, crop, size)
+                .ok()
+        } else {
+            None
+        };
+        let pixels_changed = pixels_changed.unwrap_or_else(|| {
+            // SAFETY: Submit the crop before releasing the acquired DXGI texture.
+            unsafe { context.Flush() };
+            true
+        });
+        drop(lock);
+        if !pixels_changed {
+            return Ok(None);
+        }
+        self.active = next;
+        self.copied = Some(key);
+        self.serial = self.serial.wrapping_add(1);
+        Ok(Some(CaptureFrame {
+            crop: Arc::clone(crop),
+            slot: next,
+            region: region.screen,
+            rotation: region.output.rotation,
+            cursor: cursor.embedded_bounds(region.screen),
+            serial: self.serial,
+        }))
+    }
+}
+
+fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
     let Some((device, context)) = DCompContext::create_hardware(Some(adapter)) else {
         return;
     };
@@ -414,56 +723,54 @@ fn capture_loop(hwnd: isize, adapter: &IDXGIAdapter, shared: &Shared) {
         return;
     };
     let mut session: Option<(IDXGIOutputDuplication, CaptureOutput)> = None;
-    let mut crops: [Option<Arc<SharedCrop>>; 2] = [None, None];
-    let mut active = 0;
-    let mut copied = ScreenRect::default();
-    let mut copied_rotation = 0;
-    let mut seeded = false;
-    let mut reseeded_for = ScreenRect::default();
+    let mut lanes = [CropLane::default(), CropLane::default()];
+    let mut reseeded = [None, None];
     let mut dirty = vec![RECT::default(); METADATA_CAPACITY];
     let mut moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); METADATA_CAPACITY];
+    let mut cursor = DesktopCursor::default();
 
     while let Ok(state) = shared.state.lock() {
-        let Ok(state) = shared
-            .wake
-            .wait_while(state, |s| s.requested.is_empty() && !s.stop)
-        else {
+        let Ok(state) = shared.wake.wait_while(state, |s| {
+            s.requests().iter().all(Option::is_none) && !s.stop
+        }) else {
             return;
         };
         if state.stop {
             return;
         }
-        let requested = state.requested;
+        let Some(primary) = state.requests().into_iter().flatten().next() else {
+            continue;
+        };
         drop(state);
 
         if session
             .as_ref()
-            .is_none_or(|(_, out)| !contains_center(out.bounds, requested))
+            .is_none_or(|(_, out)| !contains_center(out.bounds, primary.requested))
         {
-            session = output_for(adapter, requested).and_then(|(output, info)| {
-                // SAFETY: The output was enumerated from this device's adapter.
+            drop(session.take());
+            session = output_for(adapter, primary.requested).and_then(|(output, info)| {
+                // SAFETY: This adapter owns the device and the prior output has been released.
                 unsafe { output.DuplicateOutput(&device) }
                     .ok()
                     .map(|dup| (dup, info))
             });
-            seeded = false;
+            for lane in &mut lanes {
+                lane.copied = None;
+            }
+            cursor = DesktopCursor::default();
         }
         let Some((dup, output)) = &session else {
             retry_wait(shared);
             continue;
         };
-        let region = intersection(output.bounds, requested);
-        let needs_seed = !seeded || intersection(copied, region) != region;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
-        // SAFETY: This thread exclusively owns the duplication session.
+        // SAFETY: This worker exclusively owns the output duplication session.
         match unsafe { dup.AcquireNextFrame(ACQUIRE_TIMEOUT_MS, &mut info, &mut resource) } {
             Ok(()) => {}
             Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // A resize can expose texels outside the cached crop on a static desktop.
-                // A fresh duplication session supplies an initial image in that case.
-                if needs_seed && reseeded_for != region {
-                    reseeded_for = region;
+                // A new crop needs an initial image even if its part of the desktop is still.
+                if needs_reseed(shared, *output, &lanes, &mut reseeded) {
                     session = None;
                 }
                 continue;
@@ -477,112 +784,114 @@ fn capture_loop(hwnd: isize, adapter: &IDXGIAdapter, shared: &Shared) {
             }
         }
         let acquired = Acquired(dup);
+        cursor.observe(&info);
+        if info.LastPresentTime == 0 {
+            if needs_reseed(shared, *output, &lanes, &mut reseeded) {
+                drop(acquired);
+                session = None;
+            }
+            continue;
+        }
         let Ok(state) = shared.state.lock() else {
             return;
         };
         if state.stop {
             return;
         }
-        let (requested, capacity) = (state.requested, state.capacity);
+        let requests = state.requests();
         drop(state);
-        if !contains_center(output.bounds, requested) {
-            continue;
-        }
-        // Layout may have changed while AcquireNextFrame was blocked.
-        let region = intersection(output.bounds, requested);
-        let source = output.source_box(region);
-        let needs_seed = !seeded || intersection(copied, region) != region;
-        if !needs_seed && !changed(dup, &info, source, &mut dirty, &mut moves) {
-            continue;
-        }
-        let Some(desktop) = resource.and_then(|resource| resource.cast::<ID3D11Texture2D>().ok())
-        else {
+        let Some(desktop) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) else {
             continue;
         };
-        let size = (source.right - source.left, source.bottom - source.top);
-        let next = 1 - active;
-        if crops[next]
-            .as_ref()
-            .is_none_or(|crop| crop.size.0 < size.0 || crop.size.1 < size.1)
-        {
-            let (w, h) = capacity;
-            let (w, h) = if output.rotation % 2 == 1 {
-                (h, w)
-            } else {
-                (w, h)
-            };
-            let Ok(texture) = SharedCrop::new(&device, (w.max(size.0), h.max(size.1))) else {
+
+        let mut lost_damage = false;
+        for (slot, request) in requests.into_iter().enumerate() {
+            let Some(region) = request.and_then(|r| CaptureRegion::new(r, *output)) else {
                 continue;
             };
-            crops[next] = Some(Arc::new(texture));
+            let lane = &mut lanes[slot];
+            if !lane.needs_seed(region)
+                && !changed(
+                    dup,
+                    &info,
+                    output.source_box(region.screen),
+                    &mut dirty,
+                    &mut moves,
+                )
+            {
+                continue;
+            }
+            match lane.update(
+                (&device, &context),
+                &desktop,
+                region,
+                &mut comparison,
+                &mut cursor,
+            ) {
+                Ok(Some(frame)) => {
+                    reseeded[slot] = None;
+                    publish_crop(shared, slot, region.request, frame);
+                }
+                Ok(None) => {}
+                Err(_) => lost_damage = true,
+            }
         }
-        let Some(crop) = &crops[next] else { continue };
-        let Ok(Some(lock)) = CropLock::acquire(&crop.mutex) else {
-            // The pending desktop damage has already been consumed by DXGI. A fresh
-            // duplication seeds the crop again even if this was the last desktop frame.
+        if lost_damage {
+            // A failed crop consumed this frame's damage. Reacquire an initial image.
             drop(acquired);
             session = None;
             retry_wait(shared);
-            continue;
-        };
-        // SAFETY: The region is clipped to the acquired DXGI surface and the shared
-        // destination has room for it. All duplication and copy commands are on this device.
-        unsafe {
-            context.CopySubresourceRegion(&crop.texture, 0, 0, 0, 0, &desktop, 0, Some(&source));
         }
-        let comparison_result = if seeded
-            && region == copied
-            && output.rotation == copied_rotation
-            && let Some(previous) = &crops[active]
-            && let Ok(Some(_read)) = CropLock::acquire(&previous.mutex)
+    }
+}
+
+fn needs_reseed(
+    shared: &Shared,
+    output: CaptureOutput,
+    lanes: &[CropLane; 2],
+    reseeded: &mut [Option<(u64, ScreenRect)>; 2],
+) -> bool {
+    let Ok(state) = shared.state.lock() else {
+        return false;
+    };
+    let mut restart = false;
+    for (slot, request) in state.requests().into_iter().enumerate() {
+        if let Some(region) = request.and_then(|r| CaptureRegion::new(r, output)) {
+            let key = Some((region.request.generation, region.screen));
+            if reseeded[slot] != key && lanes[slot].needs_seed(region) {
+                reseeded[slot] = key;
+                restart = true;
+            }
+        }
+    }
+    restart
+}
+
+fn publish_crop(shared: &Shared, slot: usize, request: CaptureRequest, frame: CaptureFrame) {
+    let Ok(mut state) = shared.state.lock() else {
+        return;
+    };
+    let Some(client) = &mut state.clients[slot] else {
+        return;
+    };
+    if client.request.generation != request.generation {
+        return;
+    }
+    client.frame = Some(frame);
+    if !client.unread {
+        client.unread = true;
+        // SAFETY: The client's capture handle unregisters before its HWND is destroyed.
+        if unsafe {
+            PostMessageW(
+                Some(HWND(request.hwnd as *mut c_void)),
+                WM_APP_LIVE_FRAME,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .is_err()
         {
-            comparison
-                .changed(&device, &context, previous, crop, size)
-                .ok()
-        } else {
-            None
-        };
-        let pixels_changed = comparison_result.unwrap_or_else(|| {
-            // SAFETY: Submit the crop before releasing the acquired DXGI texture.
-            unsafe { context.Flush() };
-            true
-        });
-        drop(lock);
-        if !pixels_changed {
-            continue;
-        }
-        active = next;
-        copied = region;
-        copied_rotation = output.rotation;
-        seeded = true;
-        reseeded_for = ScreenRect::default();
-        let Ok(mut state) = shared.state.lock() else {
-            return;
-        };
-        if state.stop {
-            return;
-        }
-        state.frame = Some(CaptureFrame {
-            crop: Arc::clone(crop),
-            slot: active,
-            region,
-            rotation: output.rotation,
-        });
-        if !state.unread {
-            state.unread = true;
-            // SAFETY: The Dock destroys its HWND after stopping and joining this worker.
-            if unsafe {
-                PostMessageW(
-                    Some(HWND(hwnd as *mut c_void)),
-                    WM_APP_LIVE_FRAME,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            }
-            .is_err()
-            {
-                return;
-            }
+            state.clients[slot] = None;
         }
     }
 }
@@ -603,8 +912,7 @@ fn changed(
     moves: &mut [DXGI_OUTDUPL_MOVE_RECT],
 ) -> bool {
     if info.TotalMetadataBufferSize == 0 {
-        // A pointer-only frame has neither desktop time nor accumulated desktop frames.
-        return info.LastPresentTime != 0 || info.AccumulatedFrames != 0;
+        return unlisted_desktop_damage(info);
     }
     let mut bytes = 0;
     // SAFETY: Each buffer is preallocated and its length is passed in bytes.
@@ -623,10 +931,14 @@ fn changed(
     };
     // If the preallocated metadata buffer is exceeded, conservatively refresh the crop.
     dirty_result.is_err()
-        || (bytes == 0 && !had_moves && info.LastPresentTime != 0)
+        || (bytes == 0 && !had_moves && unlisted_desktop_damage(info))
         || dirty
             .get(..bytes as usize / size_of::<RECT>())
             .is_none_or(|entries| entries.iter().copied().any(|rect| overlaps(region, rect)))
+}
+
+fn unlisted_desktop_damage(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+    info.LastPresentTime != 0 && info.LastMouseUpdateTime == 0
 }
 
 fn overlaps(region: D3D11_BOX, rect: RECT) -> bool {
@@ -651,6 +963,20 @@ fn move_touches_crop(region: D3D11_BOX, movement: &DXGI_OUTDUPL_MOVE_RECT) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_updates_without_dirty_regions_do_not_count_as_desktop_damage() {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO {
+            LastMouseUpdateTime: 1,
+            PointerShapeBufferSize: 64,
+            ..Default::default()
+        };
+        assert!(!unlisted_desktop_damage(&info));
+        info.LastPresentTime = 2;
+        assert!(!unlisted_desktop_damage(&info));
+        info.LastMouseUpdateTime = 0;
+        assert!(unlisted_desktop_damage(&info));
+    }
     use windows::Win32::Foundation::POINT;
 
     #[test]

@@ -42,7 +42,8 @@ use windows::core::w;
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_glass::GpuDockGlass;
-use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu};
+use crate::dock_capture::CaptureSource;
+use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu_with_capture};
 use crate::hotkey::EMERGENCY_HOTKEY_ID;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::tracker::WM_APP_WINDOWS_DIRTY;
@@ -100,6 +101,7 @@ struct PendingContextMenu {
     dpi_scale: f32,
     state: ContextMenuState,
     dcomp_ctx: Option<Rc<DCompContext>>,
+    capture_source: Option<CaptureSource>,
 }
 
 /// Callback interface implemented by `shell-bin` to drive the Win32 Dock window safely.
@@ -871,6 +873,7 @@ impl LayeredDockWindow {
             dpi_scale,
             state,
             dcomp_ctx: self.dcomp_ctx.clone(),
+            capture_source: self.gpu_glass.as_deref().and_then(GpuDockGlass::capture_source),
         });
         true
     }
@@ -930,6 +933,7 @@ impl PendingContextMenu {
             dpi_scale,
             state,
             dcomp_ctx,
+            capture_source,
         } = self;
         const CMD_PIN: u32 = 1001;
         const CMD_UNPIN: u32 = 1002;
@@ -1000,13 +1004,14 @@ impl PendingContextMenu {
             destructive: true,
         });
 
-        let cmd = show_glass_context_menu(
+        let cmd = show_glass_context_menu_with_capture(
             anchor,
             monitor_rect,
             &theme,
             dpi_scale,
             &entries,
             dcomp_ctx.as_deref(),
+            capture_source.as_ref(),
         )?;
         match cmd {
             CMD_PIN => Some(ContextMenuAction::PinItem),

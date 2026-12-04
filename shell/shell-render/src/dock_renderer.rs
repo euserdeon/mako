@@ -95,11 +95,12 @@ impl TidalGlassDockRenderer {
     /// Keeps a translucent neutral shelf on systems that cannot create the shader.
     pub fn apply_flat_glass(theme: &DockTheme, mask: &[u32], overlay: &mut [u32]) {
         let color = match theme.mode {
-            DockThemeMode::Light => ColorRgb::WHITE,
-            DockThemeMode::Dark => ColorRgb::BLACK,
+            DockThemeMode::Light | DockThemeMode::DynamicLight => ColorRgb::WHITE,
+            DockThemeMode::Dark | DockThemeMode::DynamicDark => ColorRgb::BLACK,
         };
+        let opacity = theme.flat_glass_opacity() / 255.0;
         for (&coverage, pixel) in mask.iter().zip(overlay) {
-            let glass = pack_premul_argb(color, (coverage >> 24) as f32 * (0.30 / 255.0));
+            let glass = pack_premul_argb(color, (coverage >> 24) as f32 * opacity);
             *pixel = blend_premul_over(glass, *pixel);
         }
     }
@@ -527,8 +528,8 @@ fn draw_pill_hairline_rim(
     let y1 = (pill_rect.bottom() + pad).ceil().min(h as f32) as usize;
 
     let (inner_top_a, inner_bot_a, outer_dark_a) = match mode {
-        DockThemeMode::Light => (0.42_f32, 0.16_f32, 0.15_f32),
-        DockThemeMode::Dark => (0.28_f32, 0.10_f32, 0.28_f32),
+        DockThemeMode::Light | DockThemeMode::DynamicLight => (0.42_f32, 0.16_f32, 0.15_f32),
+        DockThemeMode::Dark | DockThemeMode::DynamicDark => (0.28_f32, 0.10_f32, 0.28_f32),
     };
 
     for y in y0..y1 {

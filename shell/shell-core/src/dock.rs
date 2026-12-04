@@ -27,6 +27,8 @@ pub struct DockConfig {
     pub pinned: Vec<PinnedApp>,
     #[serde(default)]
     pub theme: DockThemeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint_level: Option<f32>,
     #[serde(default = "default_icon_size")]
     pub icon_size: f32,
     #[serde(default = "default_max_magnification")]
@@ -91,6 +93,7 @@ impl DockConfig {
                 },
             ],
             theme: DockThemeMode::Light,
+            tint_level: None,
             icon_size: default_icon_size(),
             max_magnification: default_max_magnification(),
             reserve_appbar: false,
@@ -261,9 +264,7 @@ impl DockModel {
             let exec = if !pin.exec.is_empty() {
                 pin.exec.clone()
             } else {
-                wins.first()
-                    .map(|w| w.exe_path.clone())
-                    .unwrap_or_default()
+                wins.first().map(|w| w.exe_path.clone()).unwrap_or_default()
             };
 
             next_items.push(DockItem {
@@ -390,6 +391,7 @@ impl DockModel {
             version: default_config_version(),
             pinned: self.pinned.clone(),
             theme,
+            tint_level: None,
             icon_size,
             max_magnification,
             reserve_appbar,
@@ -401,6 +403,20 @@ impl DockModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_round_trips_dynamic_modes_and_leaves_legacy_tint_unset() {
+        let existing = DockConfig::from_json_str(r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(existing.tint_level, None);
+        let dynamic =
+            DockConfig::from_json_str(r#"{"theme":"dynamic_dark","tint_level":0.4}"#).unwrap();
+        assert_eq!(dynamic.theme, DockThemeMode::DynamicDark);
+        assert_eq!(dynamic.tint_level, Some(0.4));
+        assert_eq!(
+            DockConfig::from_json_str(&dynamic.to_json_pretty().unwrap()).unwrap(),
+            dynamic
+        );
+    }
 
     fn mk_win(id: u64, app_id: &str, exe: &str, focused: bool) -> WindowInfo {
         WindowInfo {

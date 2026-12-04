@@ -3,52 +3,50 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
 
-use shell_core::{DockTheme, DockThemeMode, ScreenRect};
+use shell_core::{DockTheme, ScreenRect};
 use tidal_glass::math::{Spring1D, Spring2D, SpringParams, Vec2};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-    D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_SAMPLER_DESC,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
-    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+    D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex;
 use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CaptureFrame, CropLock, DockCapture, SharedCrop, intersection};
+use crate::dock_capture::{
+    CaptureFrame, CaptureSource, CropLock, DockCapture, SharedCrop, intersection,
+};
 
 const MAX_CAPTURE_MARGIN: u32 = 24;
 const CAPTURE_PADDING_DIPS: f32 = 7.189;
+const MAX_ADAPTIVE_BLUR_FACTOR: f32 = 1.35;
+const ADAPTATION_SECONDS: f32 = 0.14;
 const HLSL: &str = include_str!("dock_glass.hlsl");
 
 fn dock_capture_rect(
     canvas: ScreenRect,
-    [x, y, w, h]: [f32; 4],
+    [_, y, _, h]: [f32; 4],
     scale: f32,
     blur: f32,
-    mode: DockThemeMode,
 ) -> ScreenRect {
     let margin = (CAPTURE_PADDING_DIPS * scale + blur + 2.0).ceil() as i32;
-    // Include the liquid bulge above the pill. The light Dock also reserves its full
-    // width so the GPU can refract the expanding pill using an already captured frame.
+    // Include the liquid bulge and reserve the full hover width before the pill expands.
     let pull = (16.0 * scale).ceil() as i32;
-    let (left, right) = match mode {
-        DockThemeMode::Light => (-margin, canvas.width + margin),
-        DockThemeMode::Dark => (
-            x.floor() as i32 - margin - pull,
-            (x + w).ceil() as i32 + margin + pull,
-        ),
-    };
     let top = y.floor() as i32 - margin - pull;
     ScreenRect::new(
-        canvas.x + left,
+        canvas.x - margin,
         canvas.y + top,
-        right - left,
+        canvas.width + margin * 2,
         (y + h).ceil() as i32 + margin - top,
     )
 }
@@ -64,6 +62,8 @@ struct Constants {
     crop: [f32; 4],
     sampling: [f32; 4],
     hover: [f32; 4],
+    cursor: [f32; 4],
+    appearance: [f32; 4],
 }
 
 struct HoverMotion {
@@ -140,6 +140,15 @@ pub(crate) struct Texture {
 
 impl Texture {
     pub(crate) fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+        Self::with_format(device, size, DXGI_FORMAT_B8G8R8A8_UNORM, 0)
+    }
+
+    fn with_format(
+        device: &ID3D11Device,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+        extra_bind: i32,
+    ) -> Result<Self> {
         let mut texture = None;
         let mut view = None;
         // SAFETY: Both resources are created on the Dock's GPU. No CPU mapping is permitted.
@@ -150,13 +159,13 @@ impl Texture {
                     Height: size.1,
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Format: format,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
                     },
                     Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | extra_bind) as u32,
                     ..Default::default()
                 },
                 None,
@@ -295,6 +304,108 @@ impl RenderCrop {
     }
 }
 
+struct LuminanceTarget {
+    texture: ID3D11ShaderResourceView,
+    target: ID3D11RenderTargetView,
+}
+
+impl LuminanceTarget {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let texture = Texture::with_format(
+            device,
+            (1, 1),
+            DXGI_FORMAT_R16G16_FLOAT,
+            D3D11_BIND_RENDER_TARGET.0,
+        )?;
+        let mut target = None;
+        // SAFETY: The texture was created with render-target and shader-resource access.
+        unsafe { device.CreateRenderTargetView(&texture.texture, None, Some(&mut target))? };
+        Ok(Self {
+            texture: texture.view,
+            target: target.ok_or(E_FAIL)?,
+        })
+    }
+}
+
+/// Each texel stores a transition's starting and target luminance on the GPU.
+struct LuminanceMeter {
+    shader: ID3D11PixelShader,
+    targets: [LuminanceTarget; 2],
+    current: usize,
+    serial: Option<u64>,
+    started: Option<Instant>,
+}
+
+impl LuminanceMeter {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let bytecode = compile(s!("dock_luminance"), s!("ps_4_0"))?;
+        let mut shader = None;
+        // SAFETY: The compiled shader bytecode remains alive through creation.
+        unsafe { device.CreatePixelShader(blob_bytes(&bytecode), None, Some(&mut shader))? };
+        Ok(Self {
+            shader: shader.ok_or(E_FAIL)?,
+            targets: [LuminanceTarget::new(device)?, LuminanceTarget::new(device)?],
+            current: 0,
+            serial: None,
+            started: None,
+        })
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        let Some(started) = self.started else {
+            return 1.0;
+        };
+        let t = ((now - started).as_secs_f32() / ADAPTATION_SECONDS).min(1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn update(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        program: &Program,
+        (frame, crop): (&CaptureFrame, &RenderCrop),
+        mut constants: Constants,
+        now: Instant,
+    ) -> bool {
+        if self.serial == Some(frame.serial) {
+            return false;
+        }
+        let next = 1 - self.current;
+        let previous = self
+            .serial
+            .map(|_| self.targets[self.current].texture.clone());
+        constants.appearance[1] = u8::from(previous.is_some()).into();
+        constants.appearance[2] = self.progress(now);
+        // SAFETY: The Dock holds the desktop crop's keyed lock. The previous luminance
+        // texture is distinct from this pass's one-pixel render target.
+        unsafe {
+            context.UpdateSubresource(
+                &program.constants,
+                0,
+                None,
+                (&raw const constants).cast(),
+                0,
+                0,
+            );
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: 1.0,
+                Height: 1.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            context.OMSetRenderTargets(Some(&[Some(self.targets[next].target.clone())]), None);
+            context.PSSetShader(&self.shader, None);
+            context.PSSetShaderResources(0, Some(&[Some(crop.view.clone()), None, previous]));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None, None, None]));
+        }
+        self.started = self.serial.map(|_| now);
+        self.serial = Some(frame.serial);
+        self.current = next;
+        true
+    }
+}
+
 pub(crate) struct GpuDockGlass {
     // The worker must stop before the window and its device are released.
     capture: Option<DockCapture>,
@@ -310,6 +421,8 @@ pub(crate) struct GpuDockGlass {
     uploaded: Option<Constants>,
     hover: HoverMotion,
     retry_present: bool,
+    luminance: Option<Result<LuminanceMeter>>,
+    adapting: bool,
 }
 
 impl GpuDockGlass {
@@ -350,6 +463,8 @@ impl GpuDockGlass {
             uploaded: None,
             hover: HoverMotion::new(),
             retry_present: false,
+            luminance: None,
+            adapting: false,
         };
         glass.create_target()?;
         Ok(glass)
@@ -390,14 +505,31 @@ impl GpuDockGlass {
         }
         self.canvas = canvas;
         let scale = (h / 60.0).clamp(0.75, 2.5);
-        let (tint, frost, blur_dips) = match theme.mode {
-            DockThemeMode::Light => ([0.97, 0.97, 0.97, 0.045], 0.12, 1.20),
-            DockThemeMode::Dark => ([0.055, 0.055, 0.055, 0.055], 0.0, 0.78),
+        let level = theme.tint_level;
+        let dark = theme.mode.is_dark();
+        let tint = if dark {
+            [0.055, 0.055, 0.055, 0.0]
+        } else {
+            [
+                0.97,
+                0.97,
+                0.97,
+                0.045 * (level / theme.mode.default_tint_level()).min(1.0),
+            ]
         };
-        let blur = blur_dips * scale;
+        let adaptive = theme.mode.is_dynamic() && level > 0.0 && self.capture.is_some();
+        if adaptive && self.luminance.is_none() {
+            self.luminance = Some(LuminanceMeter::new(&self.device));
+        }
+        let blur = theme.gpu_blur_dips() * scale;
         if let Some(capture) = &self.capture {
+            let max_blur = if adaptive {
+                blur * MAX_ADAPTIVE_BLUR_FACTOR
+            } else {
+                blur
+            };
             capture.request(
-                dock_capture_rect(canvas, [x, y, w, h], scale, blur, theme.mode),
+                dock_capture_rect(canvas, [x, y, w, h], scale, max_blur),
                 (
                     size.0 + MAX_CAPTURE_MARGIN * 2,
                     size.1 + MAX_CAPTURE_MARGIN * 2,
@@ -408,7 +540,7 @@ impl GpuDockGlass {
         self.constants.pill = [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5];
         self.constants.hover = self.hover.uniform(self.constants.pill);
         self.constants.geometry = [radius, 1.0, scale, 30.0 * scale];
-        self.constants.optics = [1.52, 0.18, blur, frost];
+        self.constants.optics = [1.52, 0.18, blur, level];
         self.constants.lighting = [
             -0.60,
             -0.80,
@@ -416,6 +548,12 @@ impl GpuDockGlass {
             theme.pill_shadow_opacity,
         ];
         self.constants.tint = tint;
+        self.constants.appearance = [
+            u8::from(dark).into(),
+            u8::from(adaptive).into(),
+            1.0,
+            theme.flat_glass_opacity(),
+        ];
         // SAFETY: Uploads the existing premultiplied icons and labels. Desktop pixels
         // never participate in this CPU upload.
         unsafe {
@@ -435,6 +573,10 @@ impl GpuDockGlass {
         self.present_latest(true)
     }
 
+    pub(crate) fn capture_source(&self) -> Option<CaptureSource> {
+        self.capture.as_ref().map(DockCapture::source)
+    }
+
     pub(crate) fn point_at(&mut self, x: f32, y: f32, pressed: bool) {
         self.hover.point_at(Vec2::new(x, y), pressed);
     }
@@ -444,7 +586,7 @@ impl GpuDockGlass {
     }
 
     pub(crate) fn needs_animation(&self) -> bool {
-        self.retry_present || self.hover.is_moving()
+        self.retry_present || self.adapting || self.hover.is_moving()
     }
 
     pub(crate) fn advance_interaction(&mut self) -> bool {
@@ -456,7 +598,7 @@ impl GpuDockGlass {
                 return true;
             }
         }
-        self.retry_present
+        self.retry_present || self.adapting
     }
 
     pub(crate) fn present_interaction(&mut self) -> Result<()> {
@@ -484,7 +626,9 @@ impl GpuDockGlass {
     }
 
     fn draw(&mut self, frame: Option<&CaptureFrame>) -> Result<bool> {
-        let frame = frame.filter(|frame| !intersection(self.canvas, frame.region).is_empty());
+        let frame = frame.filter(|frame| {
+            !intersection(self.canvas, frame.region).is_empty() && frame.cursor != frame.region
+        });
         let desktop = if let Some(frame) = frame {
             let slot = &mut self.crops[frame.slot];
             if slot
@@ -519,12 +663,44 @@ impl GpuDockGlass {
                 frame.rotation as f32,
                 1.0,
             ];
+            if !frame.cursor.is_empty() {
+                constants.cursor = [
+                    (frame.cursor.x - self.canvas.x) as f32,
+                    (frame.cursor.y - self.canvas.y) as f32,
+                    (frame.cursor.right() - self.canvas.x) as f32,
+                    (frame.cursor.bottom() - self.canvas.y) as f32,
+                ];
+            }
             Some(lock)
         } else {
             None
         };
-        // SAFETY: The Dock's UI thread is the sole owner of the immediate context. The
-        // RTV, SRVs and constant buffer all come from its device and outlive this draw.
+        // SAFETY: The Dock owns this immediate context and all bound resources.
+        unsafe {
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.program.vertex, None);
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+        }
+        let mut measured = None;
+        self.adapting = false;
+        if constants.appearance[1] > 0.0
+            && let (Some(desktop), Some(Ok(meter))) = (desktop, self.luminance.as_mut())
+        {
+            let now = Instant::now();
+            if meter.update(&self.context, &self.program, desktop, constants, now) {
+                self.uploaded = None;
+            }
+            constants.appearance[2] = meter.progress(now);
+            self.adapting = constants.appearance[2] < 1.0;
+            measured = Some(meter.targets[meter.current].texture.clone());
+        } else {
+            constants.appearance[1] = 0.0;
+        }
+        // SAFETY: The capture lock still covers all reads from the borrowed crop.
         unsafe {
             if self.uploaded != Some(constants) {
                 self.context.UpdateSubresource(
@@ -545,23 +721,18 @@ impl GpuDockGlass {
             }]));
             self.context
                 .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.program.vertex, None);
             self.context.PSSetShader(&self.program.pixel, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
             self.context.PSSetShaderResources(
                 0,
                 Some(&[
                     desktop.map(|(_, crop)| crop.view.clone()),
                     Some(self.overlay.view.clone()),
+                    measured,
                 ]),
             );
             self.context.Draw(3, 0);
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            self.context
+                .PSSetShaderResources(0, Some(&[None, None, None]));
         }
         Ok(true)
     }
@@ -573,18 +744,15 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn light_crop_covers_the_full_hover_width_before_the_pill_expands() {
+    fn crop_covers_the_full_hover_width_before_the_pill_expands() {
         let canvas = ScreenRect::new(-800, 300, 580, 180);
         let resting = [125.0, 88.0, 330.0, 66.0];
         let expanded = [10.0, 88.0, 560.0, 66.0];
         let scale = 1.1;
         let blur = 1.20 * scale;
-        let region = dock_capture_rect(canvas, resting, scale, blur, DockThemeMode::Light);
+        let region = dock_capture_rect(canvas, resting, scale, blur);
 
-        assert_eq!(
-            region,
-            dock_capture_rect(canvas, expanded, scale, blur, DockThemeMode::Light)
-        );
+        assert_eq!(region, dock_capture_rect(canvas, expanded, scale, blur));
         assert!(region.x < canvas.x && region.right() > canvas.right());
         assert!(region.y < canvas.y + 88 && region.bottom() > canvas.y + 154);
     }

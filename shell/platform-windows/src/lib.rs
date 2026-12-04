@@ -25,6 +25,8 @@ pub mod live_backdrop;
 #[cfg(windows)]
 pub mod menu_styler;
 #[cfg(windows)]
+pub mod probe_dwm_visual;
+#[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
 pub mod taskbar;
@@ -47,6 +49,8 @@ pub use icons::Win32IconProvider;
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
 pub use menu_styler::Win32MenuStylerGuard;
+#[cfg(windows)]
+pub use probe_dwm_visual::run_probe_dwm_visual;
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]

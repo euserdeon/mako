@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{Error, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CaptureFrame, CropLock, DockCapture};
+use crate::dock_capture::{CaptureFrame, CaptureSource, CropLock, DockCapture};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source};
 use crate::menu_styler::{SELECTION_BLUE, SELECTION_OPACITY};
 
@@ -51,7 +51,7 @@ impl MenuMaterial {
                 scale,
                 body.corner_radius,
                 smoothing,
-                u8::from(mode == DockThemeMode::Dark).into(),
+                u8::from(mode.is_dark()).into(),
             ],
             hover,
             lighting: [-0.707_106_77, -0.707_106_77, highlight[0], highlight[1]],
@@ -118,7 +118,12 @@ pub(super) struct MenuShader {
 }
 
 impl MenuShader {
-    pub(super) fn new(ctx: &DCompContext, hwnd: HWND, rect: ScreenRect) -> Result<Self> {
+    pub(super) fn new(
+        ctx: &DCompContext,
+        hwnd: HWND,
+        rect: ScreenRect,
+        capture_source: Option<&CaptureSource>,
+    ) -> Result<Self> {
         let size = (rect.width as u32, rect.height as u32);
         let device = ctx.device();
         let (vs, ps) = menu_shaders()?;
@@ -131,10 +136,16 @@ impl MenuShader {
         // SAFETY: All resources use the same presentation device and premultiplied format.
         unsafe { device.CreateRenderTargetView(&surface.backbuffer()?, None, Some(&mut target))? };
         let target = target.ok_or(E_FAIL)?;
-        // SAFETY: Start duplication on the adapter that owns the presentation surfaces.
-        let adapter = unsafe { ctx.dxgi_device()?.GetAdapter()? };
-        let capture = DockCapture::start(hwnd, adapter)
-            .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+        let capture = if let Some(source) = capture_source {
+            source.subscribe(hwnd).ok_or(E_FAIL)?
+        } else {
+            // SAFETY: A standalone menu uses the adapter that owns its presentation surface.
+            let adapter = unsafe { ctx.dxgi_device()?.GetAdapter()? };
+            DockCapture::start(hwnd, adapter)
+                .map_err(|error| Error::new(E_FAIL, error.to_string()))?
+        };
+        // Start while the capture-excluded popup is still hidden so the first morph can use it.
+        capture.request(rect, size);
         Ok(Self {
             capture: Some(capture),
             device: device.clone(),
@@ -152,13 +163,6 @@ impl MenuShader {
             backdrop_presents: 0,
             live: false,
         })
-    }
-
-    pub(super) fn start_backdrop(&self) {
-        if let Some(capture) = &self.capture {
-            // The transparent canvas padding also supplies the lens taps at the rounded corners.
-            capture.request(self.rect, (self.rect.width as u32, self.rect.height as u32));
-        }
     }
 
     pub(super) fn waitable_handle(&self) -> Option<HANDLE> {
@@ -334,6 +338,570 @@ impl MenuShader {
             );
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&[None, None]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::menu_styler::MenuPalette;
+    use tidal_glass::math::Vec2;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
+        ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    struct HeadlessMenuGpu {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        program: Program,
+    }
+
+    impl HeadlessMenuGpu {
+        fn new() -> Result<Self> {
+            let mut device = None;
+            let mut context = None;
+            // SAFETY: Headless D3D11 device creation without any HWND or swap chain.
+            let created = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            };
+            if created.is_err() {
+                unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_WARP,
+                        Default::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    )?;
+                }
+            }
+            let device = device.ok_or(E_FAIL)?;
+            let context = context.ok_or(E_FAIL)?;
+            let (vs, ps) = menu_shaders()?;
+            let program =
+                Program::from_shaders(&device, vs, ps, size_of::<MenuMaterial>() as u32)?;
+            Ok(Self {
+                device,
+                context,
+                program,
+            })
+        }
+
+        fn render(
+            &self,
+            size: (u32, u32),
+            backdrop_bgra: &[u32],
+            foreground_bgra: &[u32],
+            mut material: MenuMaterial,
+        ) -> Result<Vec<u32>> {
+            let (w, h) = size;
+            material.crop = [0.0, 0.0, w as f32, h as f32];
+            material.sampling = [1.0 / w as f32, 1.0 / h as f32, 0.0, 1.0];
+
+            let make_srv_tex = |pixels: &[u32]| -> Result<windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView> {
+                let mut tex = None;
+                let mut srv = None;
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: pixels.as_ptr().cast(),
+                    SysMemPitch: w * 4,
+                    SysMemSlicePitch: 0,
+                };
+                // SAFETY: `pixels` holds `w * h` BGRA u32 pixels for this synchronous call.
+                unsafe {
+                    self.device.CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: w,
+                            Height: h,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            ..Default::default()
+                        },
+                        Some(&init),
+                        Some(&mut tex),
+                    )?;
+                    let tex = tex.ok_or(E_FAIL)?;
+                    self.device
+                        .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+                    srv.ok_or_else(|| E_FAIL.into())
+                }
+            };
+
+            let desktop_srv = make_srv_tex(backdrop_bgra)?;
+            let fg_srv = make_srv_tex(foreground_bgra)?;
+
+            let mut rt_tex: Option<ID3D11Texture2D> = None;
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            let mut staging: Option<ID3D11Texture2D> = None;
+            let mut out = vec![0u32; (w * h) as usize];
+            // SAFETY: Offscreen render target + test-only staging readback (never used at runtime).
+            unsafe {
+                self.device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut rt_tex),
+                )?;
+                let rt_tex = rt_tex.ok_or(E_FAIL)?;
+                self.device
+                    .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))?;
+                let rtv = rtv.ok_or(E_FAIL)?;
+
+                self.device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut staging),
+                )?;
+                let staging = staging.ok_or(E_FAIL)?;
+
+                self.context.UpdateSubresource(
+                    &self.program.constants,
+                    0,
+                    None,
+                    (&raw const material).cast(),
+                    0,
+                    0,
+                );
+                self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: w as f32,
+                    Height: h as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                self.context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.VSSetShader(&self.program.vertex, None);
+                self.context.PSSetShader(&self.program.pixel, None);
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
+                self.context.PSSetShaderResources(
+                    0,
+                    Some(&[Some(desktop_srv), Some(fg_srv)]),
+                );
+                self.context.Draw(3, 0);
+                self.context.PSSetShaderResources(0, Some(&[None, None]));
+                self.context.OMSetRenderTargets(None, None);
+
+                self.context.CopyResource(&staging, &rt_tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                for y in 0..h as usize {
+                    let src_row = std::slice::from_raw_parts(
+                        mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize).cast::<u32>(),
+                        w as usize,
+                    );
+                    out[y * w as usize..(y + 1) * w as usize].copy_from_slice(src_row);
+                }
+                self.context.Unmap(&staging, 0);
+            }
+            Ok(out)
+        }
+    }
+
+    fn unpack(px: u32) -> (u8, u8, u8, u8) {
+        (
+            ((px >> 16) & 0xFF) as u8,
+            ((px >> 8) & 0xFF) as u8,
+            (px & 0xFF) as u8,
+            ((px >> 24) & 0xFF) as u8,
+        )
+    }
+
+    fn relative_luma(r: u8, g: u8, b: u8) -> f32 {
+        let lin = |c: u8| {
+            let v = c as f32 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast_ratio(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> f32 {
+        let a = relative_luma(bg.0, bg.1, bg.2);
+        let b = relative_luma(fg.0, fg.1, fg.2);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    fn write_bmp(path: &std::path::Path, w: u32, h: u32, bgra: &[u32]) {
+        let row_bytes = w * 3;
+        let pad = (4 - (row_bytes % 4)) % 4;
+        let stride = row_bytes + pad;
+        let img_size = stride * h;
+        let file_size = 54 + img_size;
+        let mut buf = Vec::with_capacity(file_size as usize);
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&file_size.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&54u32.to_le_bytes());
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&(w as i32).to_le_bytes());
+        buf.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&24u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&img_size.to_le_bytes());
+        buf.extend_from_slice(&2835u32.to_le_bytes());
+        buf.extend_from_slice(&2835u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let (r, g, b, _) = unpack(bgra[y * w as usize + x]);
+                buf.push(b);
+                buf.push(g);
+                buf.push(r);
+            }
+            buf.resize(buf.len() + pad as usize, 0);
+        }
+        let _ = std::fs::write(path, buf);
+    }
+
+    #[test]
+    fn offscreen_light_menu_shader_avoids_flat_gray_and_renders_glass_optics() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let (w, h) = (264u32, 224u32);
+        let pad = 32.0f32;
+        let cap_w = w as f32 - pad * 2.0;
+        let cap_h = h as f32 - pad * 2.0;
+        let body = GlassShape::rounded(
+            Vec2::new(w as f32 * 0.5, h as f32 * 0.5),
+            Vec2::new(cap_w * 0.5, cap_h * 0.5),
+            20.0,
+            4.0,
+        );
+        let light = MenuPalette::for_theme(DockThemeMode::Light);
+        let dark = MenuPalette::for_theme(DockThemeMode::Dark);
+        let empty_fg = vec![0u32; (w * h) as usize];
+
+        let light_mat = MenuMaterial::new(
+            body,
+            None,
+            [w as f32 * 0.5, pad + 6.0 + 14.0, cap_w * 0.5 - 6.0, 14.0],
+            [14.0, 0.0],
+            1.0,
+            DockThemeMode::Light,
+            light.tint,
+        );
+
+        // 1. Uniform dark-gray sweep (#00, #20, #40, #60, #FF): no flat #7C-#82 card,
+        //    strong monotonic translucency slope, and >= 4.5 WCAG contrast for #0A0C10 text.
+        let mut centers = Vec::new();
+        for shade in [0x00u8, 0x20, 0x40, 0x60, 0xFF] {
+            let bg = 0xFF00_0000
+                | ((shade as u32) << 16)
+                | ((shade as u32) << 8)
+                | (shade as u32);
+            let pixels = gpu
+                .render((w, h), &vec![bg; (w * h) as usize], &empty_fg, light_mat)
+                .expect("offscreen render");
+            let (r, g, b, a) = unpack(pixels[(h as usize / 2) * w as usize + (w as usize / 2)]);
+            assert_eq!(a, 255);
+            let cr = contrast_ratio((r, g, b), (0x0A, 0x0C, 0x10));
+            assert!(
+                cr >= 4.5,
+                "light menu over #{shade:02X}{shade:02X}{shade:02X} landed at #{r:02X}{g:02X}{b:02X} (CR={cr:.2} < 4.5)"
+            );
+            centers.push((shade, (r, g, b)));
+
+            // Verify specular rim light peaks cleanly on the outer edge and opposite corners,
+            // and never creates a dark inner pillow on uniform backdrops.
+            if shade == 0x40 {
+                let unpremul_r = |px: u32| -> u8 {
+                    let (pr, _, _, pa) = unpack(px);
+                    if pa == 0 {
+                        0
+                    } else {
+                        ((pr as u32 * 255) / pa as u32).min(255) as u8
+                    }
+                };
+                let top_rim = (0..4usize)
+                    .map(|k| unpremul_r(pixels[(pad as usize + k) * w as usize + (w as usize / 2)]))
+                    .max()
+                    .unwrap();
+                let top_left_corner = (0..8usize)
+                    .map(|k| unpremul_r(pixels[(pad as usize + k) * w as usize + (pad as usize + k)]))
+                    .max()
+                    .unwrap();
+                let bottom_right_corner = (0..8usize)
+                    .map(|k| {
+                        let y = h as usize - 1 - pad as usize - k;
+                        let x = w as usize - 1 - pad as usize - k;
+                        unpremul_r(pixels[y * w as usize + x])
+                    })
+                    .max()
+                    .unwrap();
+                let inner_bevel =
+                    unpack(pixels[(pad as usize + 12) * w as usize + (w as usize / 2)]);
+                let upper_left =
+                    unpack(pixels[(pad as usize + 34) * w as usize + (pad as usize + 38)]);
+                let lower_right = unpack(
+                    pixels[(h as usize - pad as usize - 34) * w as usize
+                        + (w as usize - pad as usize - 38)],
+                );
+                let corner_caustic =
+                    unpack(pixels[(pad as usize + 7) * w as usize + (pad as usize + 7)]);
+                assert!(
+                    upper_left.0 >= lower_right.0 + 10,
+                    "curved studio sheen should brighten upper-left ({}) over lower-right ({})",
+                    upper_left.0,
+                    lower_right.0
+                );
+                assert!(
+                    b > r && b - r <= 18,
+                    "light glass should carry a subtle optical ice-crystal tint (got #{r:02X}{g:02X}{b:02X})"
+                );
+                assert!(
+                    corner_caustic.0 > upper_left.0 + 10,
+                    "inner corner caustic ({}) should glow brightly above upper-left interior ({})",
+                    corner_caustic.0,
+                    upper_left.0
+                );
+                assert!(
+                    top_rim > r + 20,
+                    "outer rim ({top_rim}) should gleam brighter than interior ({r})"
+                );
+                assert!(
+                    top_left_corner > top_rim + 20 && top_left_corner >= 245,
+                    "top-left corner ({top_left_corner}) should peak crisply above straight rim ({top_rim})"
+                );
+                assert!(
+                    bottom_right_corner > top_rim + 15 && bottom_right_corner >= 240,
+                    "bottom-right opposite corner ({bottom_right_corner}) should also peak crisply above straight rim ({top_rim})"
+                );
+                assert!(
+                    inner_bevel.0 >= r,
+                    "bevel ({}) must never darken below interior ({r}) (no dark inner pillow)",
+                    inner_bevel.0
+                );
+
+                // Verify wide diffuse shadow below the capsule and exact 0 alpha at window border.
+                let under_shadow =
+                    unpack(pixels[(h as usize - pad as usize + 4) * w as usize + (w as usize / 2)]);
+                let far_shadow =
+                    unpack(pixels[(h as usize - pad as usize + 14) * w as usize + (w as usize / 2)]);
+                let border_px = unpack(pixels[(h as usize - 1) * w as usize + (w as usize / 2)]);
+                assert!(
+                    under_shadow.3 >= 50,
+                    "shadow under menu should be clearly visible (alpha={})",
+                    under_shadow.3
+                );
+                assert!(
+                    far_shadow.3 > 8 && far_shadow.3 < under_shadow.3,
+                    "shadow should feather softly outward (near={}, far={})",
+                    under_shadow.3,
+                    far_shadow.3
+                );
+                assert_eq!(border_px.3, 0, "shadow must reach exact 0 before window edge");
+            }
+        }
+        let c20 = centers[1].1;
+        let c40 = centers[2].1;
+        let c60 = centers[3].1;
+        assert!(
+            c20.0 >= 0x90,
+            "#202020 must lift cleanly above muddy #7C-#82 cement gray (got #{:02X}{:02X}{:02X})",
+            c20.0,
+            c20.1,
+            c20.2
+        );
+        assert!(
+            c60.0 >= c20.0 + 25 && c40.0 > c20.0 + 10,
+            "translucency must stay responsive across #20->#40->#60 (got #20->{:02X}, #40->{:02X}, #60->{:02X})",
+            c20.0,
+            c40.0,
+            c60.0
+        );
+
+        // 2. Vibrancy preservation over rich dark blue #1A4A8A.
+        let blue_bg = vec![0xFF_1A4A8A; (w * h) as usize];
+        let blue_px = gpu
+            .render((w, h), &blue_bg, &empty_fg, light_mat)
+            .expect("blue render");
+        let (br, _, bb, _) = unpack(blue_px[(h as usize / 2) * w as usize + (w as usize / 2)]);
+        assert!(
+            bb > br + 55,
+            "rich blue backdrop should keep vivid tint through light glass (got #{br:02X}..{bb:02X})"
+        );
+
+        // 3. Refraction lens + RGB chromatic dispersion along high-contrast edge crossing the lip.
+        let mut split_bg = vec![0xFF_181818; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                // Sharp dark-to-bright boundary where the inward-refracted lip taps straddle the edge.
+                if x >= pad as usize + 26 {
+                    split_bg[y * w as usize + x] = 0xFF_F5F5F5;
+                }
+            }
+        }
+        let split_px = gpu
+            .render((w, h), &split_bg, &empty_fg, light_mat)
+            .expect("dispersion render");
+        let mut max_rb_split = 0u8;
+        let mid_y = h as usize / 2;
+        for dx in 1..8usize {
+            let (pr, _, pb, _) = unpack(split_px[mid_y * w as usize + pad as usize + dx]);
+            max_rb_split = max_rb_split.max(pr.abs_diff(pb));
+        }
+        assert!(
+            max_rb_split >= 6,
+            "outer squircle lip should exhibit visible subtle RGB dispersion (max |R-B|={max_rb_split})"
+        );
+
+        // 4. Concentric vibrant macOS blue hover highlight + white glyph inversion.
+        let hover_mat = MenuMaterial::new(
+            body,
+            None,
+            [w as f32 * 0.5, pad + 6.0 + 14.0, cap_w * 0.5 - 6.0, 14.0],
+            [14.0, 1.0],
+            1.0,
+            DockThemeMode::Light,
+            light.tint,
+        );
+        let mut fg = vec![0u32; (w * h) as usize];
+        let glyph_y = pad as usize + 20;
+        let glyph_x = w as usize / 2;
+        fg[glyph_y * w as usize + glyph_x] = 0xFF_0A0C10;
+        let hover_px = gpu
+            .render((w, h), &vec![0xFF_303030; (w * h) as usize], &fg, hover_mat)
+            .expect("hover render");
+        let (hr, hg, hb, _) = unpack(hover_px[glyph_y * w as usize + glyph_x + 12]);
+        assert!(
+            hb > 190 && hb > hr + 140 && hg > 90,
+            "hovered row should show vibrant macOS blue (got #{hr:02X}{hg:02X}{hb:02X})"
+        );
+        let (tr, tg, tb, _) = unpack(hover_px[glyph_y * w as usize + glyph_x]);
+        assert!(
+            tr > 245 && tg > 245 && tb > 245,
+            "hovered glyph should invert cleanly to crisp white (got #{tr:02X}{tg:02X}{tb:02X})"
+        );
+
+        // 5. Dark mode keeps white text readable over pure white backdrop.
+        let dark_mat = MenuMaterial::new(
+            body,
+            None,
+            [0.0; 4],
+            [14.0, 0.0],
+            1.0,
+            DockThemeMode::Dark,
+            dark.tint,
+        );
+        let dark_px = gpu
+            .render(
+                (w, h),
+                &vec![0xFF_FFFFFF; (w * h) as usize],
+                &empty_fg,
+                dark_mat,
+            )
+            .expect("dark render");
+        let (dr, dg, db, _) = unpack(dark_px[(h as usize / 2) * w as usize + (w as usize / 2)]);
+        assert!(
+            contrast_ratio((dr, dg, db), (255, 255, 255)) >= 4.5,
+            "dark menu over white should keep white text readable (got #{dr:02X}{dg:02X}{db:02X})"
+        );
+
+        if let Ok(dir) = std::env::var("MAKO_DUMP_MENU_PREVIEW") {
+            let out_dir = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(out_dir);
+            let color_bg: Vec<u32> = (0..h as usize)
+                .flat_map(|y| {
+                    (0..w as usize).map(move |x| {
+                        let fx = x as f32 / w as f32;
+                        let fy = y as f32 / h as f32;
+                        let r = (24.0 + 165.0 * fx * (1.0 - 0.4 * fy)) as u32;
+                        let g = (48.0 + 120.0 * fy) as u32;
+                        let b = (110.0 + 125.0 * (1.0 - fx)) as u32;
+                        let stripe = ((x as i32 - y as i32).abs() < 8) || (y % 44 < 4);
+                        if stripe {
+                            0xFF_EAEFF6
+                        } else {
+                            0xFF00_0000 | (r << 16) | (g << 8) | b
+                        }
+                    })
+                })
+                .collect();
+            let scenes = [
+                vec![0xFF_202020; (w * h) as usize],
+                vec![0xFF_404040; (w * h) as usize],
+                vec![0xFF_606060; (w * h) as usize],
+                split_bg,
+                color_bg,
+            ];
+            let strip_w = w * scenes.len() as u32;
+            let mut strip = vec![0xFF_000000u32; (strip_w * h) as usize];
+            for (idx, bg) in scenes.iter().enumerate() {
+                let rendered = gpu.render((w, h), bg, &empty_fg, hover_mat).expect("preview");
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let (br, bgc, bb, _) = unpack(bg[y * w as usize + x]);
+                        let (fr, fg_c, fb, fa) = unpack(rendered[y * w as usize + x]);
+                        let inv = 255 - fa as u32;
+                        let cr = (fr as u32 + (br as u32 * inv + 127) / 255).min(255);
+                        let cg = (fg_c as u32 + (bgc as u32 * inv + 127) / 255).min(255);
+                        let cb = (fb as u32 + (bb as u32 * inv + 127) / 255).min(255);
+                        strip[y * strip_w as usize + idx * w as usize + x] =
+                            0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                    }
+                }
+            }
+            write_bmp(&out_dir.join("menu_preview.bmp"), strip_w, h, &strip);
         }
     }
 }

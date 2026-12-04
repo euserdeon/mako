@@ -32,18 +32,18 @@ pub(crate) struct MenuPalette {
 impl MenuPalette {
     pub(crate) fn for_theme(mode: DockThemeMode) -> Self {
         match mode {
-            DockThemeMode::Light => Self {
+            DockThemeMode::Light | DockThemeMode::DynamicLight => Self {
                 text: ColorRgb::from_xrgb(0x0A0C10),
                 destructive_icon: ColorRgb::from_xrgb(0x691714),
-                tint: [0.96, 0.96, 0.96, 0.065],
+                tint: [0.96, 0.985, 1.0, 0.08],
                 tone_curve: BackdropToneCurve {
-                    amplitude: 0.38,
-                    exponent: 2.2,
-                    offset: 0.62,
+                    amplitude: 0.48,
+                    exponent: 0.85,
+                    offset: 0.52,
                 },
-                fallback_opacity: 0.66,
+                fallback_opacity: 0.58,
             },
-            DockThemeMode::Dark => Self {
+            DockThemeMode::Dark | DockThemeMode::DynamicDark => Self {
                 text: ColorRgb::WHITE,
                 destructive_icon: ColorRgb::from_xrgb(0xFFCDC6),
                 tint: [0.045, 0.048, 0.052, 0.07],
@@ -160,7 +160,7 @@ unsafe extern "system" fn menu_popup_event_proc(
     let corner_pref = DWMWCP_ROUND;
     let dark_val: i32 = if is_dark { 1 } else { 0 };
     // Crisp glass-matched hairline border (`COLORREF` = `0x00BBGGRR`).
-    let border_color: u32 = if is_dark { 0x00_56504A } else { 0x00_EFEBE6 };
+    let border_color: u32 = if is_dark { 0x00_56504A } else { 0x00_FCF8F4 };
 
     // SAFETY: Standard documented DWM attributes applied safely to verified popup HWNDs.
     unsafe {

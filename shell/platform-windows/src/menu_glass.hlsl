@@ -75,8 +75,9 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float2 hover_normal;
         float hd = rounded_distance(p - hover.xy, hover.zw, lighting.z, false, hover_normal);
         highlight = lighting.w * saturate(0.5 - hd);
-        if (highlight >= 0.98) {
-            top.rgb = top.aaa;
+        if (highlight > 0.001) {
+            float white_mix = smoothstep(0.35, 0.90, highlight);
+            top.rgb = lerp(top.rgb, top.aaa, white_mix);
         }
     }
     if (top.a >= 1.0) {
@@ -84,63 +85,145 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     }
 
     float dpi = geometry.x;
+    bool dark = geometry.w > 0.5;
     float2 normal;
     float d = menu_distance(p, normal);
     float coverage = saturate(0.5 - d);
-    float shadow = saturate(1.0 - max(0.0, d - normal.y * 2.0 * dpi) / (21.0 * dpi));
-    float4 glass = float4(0.0, 0.0, 0.0, 0.13 * shadow * shadow * shadow * (1.0 - coverage));
+    float d_dip = d / dpi;
+    // Wide, soft outer elevation shadow + subtle contact shadow so the menu visibly floats
+    // over dark backdrops while feathering cleanly to 0 before the 32-dip window border.
+    float wide_sh = saturate(1.0 - max(0.0, d_dip - normal.y * 4.5) / 27.0);
+    float tight_sh = saturate(1.0 - max(0.0, d_dip - normal.y * 2.0) / 10.5);
+    float shadow_alpha = ((dark ? 0.24 : 0.26) * wide_sh * wide_sh * wide_sh
+        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh) * (1.0 - coverage);
+    float4 glass = float4(0.0, 0.0, 0.0, shadow_alpha);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
-        const float bevel = 20.0;
-        const float prism_width = 3.3;
+        const float bevel = 28.0;
+        const float prism_width = 6.4;
         float edge = saturate(1.0 - depth / bevel);
+        float edge2 = edge * edge;
 
         float3 color = tint.rgb;
-        float opacity = lerp(0.66, 0.67, geometry.w);
+        float opacity = dark ? 0.67 : 0.58;
         if (sampling.w > 0.0) {
             opacity = 1.0;
-            bool dark = geometry.w > 0.5;
             // Snell's law, reduced to the tangent of the difference between the two rays.
-            float sin_i = min(edge * (1.18 - 0.18 * edge), 0.985);
-            float sin_t = sin_i / 1.52;
+            float sin_i = min(edge * (1.20 - 0.20 * edge), 0.985);
+            float sin_t = sin_i / 1.54;
             float cos_i = sqrt(1.0 - sin_i * sin_i);
             float cos_t = sqrt(1.0 - sin_t * sin_t);
             float bend = (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
-            float2 offset = -normal * bend * (32.0 * dpi);
+            float2 offset = -normal * bend * (38.0 * dpi);
             float2 center = p + offset;
-            float blur = (dark ? lerp(2.15, 0.70, edge) : 2.75) * dpi;
+
+            // 9-tap Gaussian-weighted frosted blur in the readable interior, tightening sharply on
+            // the curved squircle meniscus so lens refraction and dispersion stay crisp and wet.
+            float blur = lerp(dark ? 2.8 : 3.2, 0.50, edge2) * dpi;
+            float2 d_in = float2(0.48, 0.48) * blur;
             float3 middle = sample_desktop(center);
-            float3 soft = sample_desktop(center + float2(blur, 0.72 * blur))
-                + sample_desktop(center - float2(blur, 0.72 * blur));
-            // Dispersion is confined to the outer curved lip.
+            float3 ring_in = sample_desktop(center + float2( d_in.x,  d_in.y))
+                + sample_desktop(center + float2(-d_in.x,  d_in.y))
+                + sample_desktop(center + float2( d_in.x, -d_in.y))
+                + sample_desktop(center + float2(-d_in.x, -d_in.y));
+            float3 ring_out = sample_desktop(center + float2( blur,  0.0))
+                + sample_desktop(center + float2(-blur,  0.0))
+                + sample_desktop(center + float2( 0.0,  blur))
+                + sample_desktop(center + float2( 0.0, -blur));
+
+            // Subtle RGB chromatic dispersion confined to the outer curved squircle lip.
             if (depth < prism_width) {
                 float u = depth / prism_width;
-                float2 split = offset * (0.20 * (1.0 - u * u));
+                float2 split = offset * (0.28 * (1.0 - u * u));
                 middle.r = sample_desktop(center + split).r;
                 middle.b = sample_desktop(center - split).b;
+                float2 split_soft = split * 0.65;
+                ring_in.r = sample_desktop(center + split_soft + float2( d_in.x,  d_in.y)).r
+                    + sample_desktop(center + split_soft + float2(-d_in.x,  d_in.y)).r
+                    + sample_desktop(center + split_soft + float2( d_in.x, -d_in.y)).r
+                    + sample_desktop(center + split_soft + float2(-d_in.x, -d_in.y)).r;
+                ring_in.b = sample_desktop(center - split_soft + float2( d_in.x,  d_in.y)).b
+                    + sample_desktop(center - split_soft + float2(-d_in.x,  d_in.y)).b
+                    + sample_desktop(center - split_soft + float2( d_in.x, -d_in.y)).b
+                    + sample_desktop(center - split_soft + float2(-d_in.x, -d_in.y)).b;
             }
-            float sharpness = dark ? lerp(0.56, 0.85, edge) : 0.85;
-            float3 through = middle * sharpness + soft * ((1.0 - sharpness) * 0.5);
+
+            float w_center = lerp(0.20, 0.68, edge2);
+            float w_rem = 1.0 - w_center;
+            float3 through = middle * w_center
+                + ring_in * (w_rem * 0.145)
+                + ring_out * (w_rem * 0.105);
             float3 weights = float3(0.2126, 0.7152, 0.0722);
-            through = saturate(lerp(dot(through, weights), through, dark ? 1.16 : 1.20));
-            float3 linear_rgb = lerp(to_linear(through), to_linear(tint.rgb), tint.a * 0.65);
             if (dark) {
-                // Compress incoming highlights evenly over the glass so every white label
-                // keeps contrast while the wallpaper retains its hue and deep shadows.
-                linear_rgb /= 1.0 + 5.15 * dot(linear_rgb, weights);
+                through = saturate(lerp(dot(through, weights), through, 1.20));
+                float3 linear_rgb = lerp(to_linear(through), to_linear(tint.rgb), tint.a * 0.24);
+                float luma = dot(linear_rgb, weights);
+                // Keep deep colors and limit bright backgrounds behind the white labels.
+                float highlights = max(0.0, luma - 0.060);
+                float compressed = luma - highlights + 0.11 * highlights / (0.11 + highlights);
+                linear_rgb *= compressed / max(luma, 0.0001);
+                color = to_srgb(saturate(linear_rgb));
             } else {
-                linear_rgb = lerp(linear_rgb, 1.0, 0.36);
+                // Boost vibrancy and apply a clean optical transmission lift so dark/mid
+                // backdrops stay responsive and translucent instead of flattening into gray.
+                float luma_srgb = dot(through, weights);
+                float3 vivid = saturate(lerp(luma_srgb, through, 1.34));
+                float3 lifted = lerp(vivid, sqrt(max(vivid, 0.0)), 0.44);
+
+                // Microscopic optical crystal-ice white (avoids flat neutral cement gray on
+                // uniform #202020-#606060 backdrops while preserving high dark-text contrast).
+                float3 ice_frost = tint.rgb * float3(0.988, 0.996, 1.0);
+                float frost = lerp(0.465, 0.36, edge2 * edge);
+                color = lerp(lifted, ice_frost, frost);
+
+                // Curved studio softbox reflection sweeping organically across the upper-left
+                // convex surface so even solid #202020 reads as polished, wet curved glass.
+                float2 u_cap = (p - body.xy) / max(body.zw, 1.0);
+                float diag_tl = u_cap.x * 0.56 + u_cap.y * 0.83;
+                float curved_arc = diag_tl + 0.28 * (u_cap.x * u_cap.x - 0.35)
+                    + 0.14 * (u_cap.y * u_cap.y);
+                float studio_sweep = smoothstep(0.65, -1.15, curved_arc);
+                studio_sweep *= studio_sweep;
+                float crescent = smoothstep(0.60, 0.0, abs(curved_arc + 0.56));
+                crescent = crescent * crescent * smoothstep(0.40, -0.68, u_cap.y);
+                float counter_bounce = 0.045 * smoothstep(0.10, 1.25, diag_tl) * edge;
+
+                // Grazing Fresnel bevel luminosity (strictly bright — zero dark inner pillow)
+                // with a subtle cool ice-crystal tint along the thick curved glass edge.
+                float fresnel_bevel = 0.14 * edge2
+                    * (0.50 + 0.50 * saturate(-normal.y * 0.65 - normal.x * 0.35 + 0.35));
+                float3 studio_tint = float3(0.975, 0.992, 1.0);
+                float3 ice_edge_tint = float3(0.91, 0.968, 1.0);
+                float studio_light = 0.055 + 0.145 * studio_sweep + 0.105 * crescent + counter_bounce;
+                color = lerp(color, studio_tint, saturate(studio_light));
+                color = lerp(color, ice_edge_tint, saturate(fresnel_bevel));
             }
-            color = to_srgb(saturate(linear_rgb));
         }
 
+        // Two-layer thick-glass edge optics (iOS 26 crystal depth, zero dark inner pillow):
+        // Layer 1: razor-sharp outer specular wire peaking at opposite diagonal corners.
+        // Layer 2: soft internal caustic band refracted inside the bevel, focused on opposite corners.
         float across = dot(normal, lighting.xy);
         float diagonal = abs(across);
+        float diag2 = diagonal * diagonal;
+        float diag4 = diag2 * diag2;
         float corner = saturate(2.0 * abs(normal.x * normal.y));
-        float rim = saturate(1.0 - depth / 1.65);
-        float shine = 0.13 + diagonal * diagonal * diagonal * diagonal
-            * (0.35 + 0.38 * corner) * (across >= 0.0 ? 1.0 : 0.88);
-        color = lerp(color, 1.0, shine * rim);
+        float opp_balance = across >= 0.0 ? 1.0 : 0.90;
+
+        float rim_t = saturate(1.0 - depth / (dark ? 1.50 : 1.55));
+        float rim_wire = pow(rim_t, 0.78);
+        float corner_peak = diag4 * (0.50 + 0.50 * corner) * opp_balance;
+        float outer_gloss = (dark ? 1.0 : 1.32) * ((dark ? 0.26 : 0.42) + corner_peak) * rim_wire;
+
+        float caustic_t = saturate(1.0 - abs(depth - 5.6) / 4.4);
+        float caustic_bell = caustic_t * caustic_t * (3.0 - 2.0 * caustic_t);
+        float caustic_focus = (0.16 + 0.84 * diag2) * (0.34 + 0.66 * corner) * opp_balance;
+        float inner_caustic = (dark ? 0.16 : 0.30) * caustic_bell * caustic_focus;
+
+        float3 caustic_tint = dark ? float3(0.94, 0.97, 1.0) : float3(0.93, 0.978, 1.0);
+        float3 rim_tint = dark ? float3(1.0, 1.0, 1.0) : float3(0.985, 0.996, 1.0);
+        color = lerp(color, caustic_tint, saturate(inner_caustic));
+        color = lerp(color, rim_tint, saturate(outer_gloss));
         glass.rgb = color * (coverage * opacity);
         glass.a += coverage * opacity;
         float accent = highlight * selection.a * coverage;

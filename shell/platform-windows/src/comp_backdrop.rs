@@ -202,8 +202,8 @@ impl Material {
             )?)
         } else {
             let gray = match self.mode {
-                DockThemeMode::Light => 241,
-                DockThemeMode::Dark => 34,
+                DockThemeMode::Light | DockThemeMode::DynamicLight => 241,
+                DockThemeMode::Dark | DockThemeMode::DynamicDark => 34,
             };
             target.SetSource(&compositor.CreateColorBrushWithColor(Color {
                 A: 255,
