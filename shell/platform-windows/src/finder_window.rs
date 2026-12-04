@@ -1,0 +1,1093 @@
+//! Native high-performance borderless Win32 window for Mako Finder.
+//!
+//! Uses `WS_OVERLAPPEDWINDOW` with `WM_NCCALCSIZE -> 0` + Windows 11 `DWMWCP_ROUND` rounded corners,
+//! native DWM shadows, Aero Snap / Snap Layouts, reusable 32-bit `DIBSection` with dirty-rect `BitBlt`,
+//! `WM_DROPFILES` external drag-in, and native Win32 context menus.
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+
+use shell_core::ScreenRect;
+use shell_ports::PortError;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
+    SelectObject, ValidateRect,
+};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IDC_SIZEWE, IsZoomed, KillTimer,
+    LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
+    NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
+    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+use crate::tracker::to_wide_null;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_APP_FINDER_WAKE: u32 = 0x8000 + 24;
+const ANIM_TIMER_ID: usize = 1;
+const SMOKE_TIMER_ID: usize = 2;
+
+/// Native modifier flags passed with Finder window input events.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WinModifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// Desired mouse cursor shape set on `WM_SETCURSOR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WinCursor {
+    #[default]
+    Arrow,
+    ResizeEw,
+    Text,
+}
+
+/// High-level events dispatched by `FinderWindow`.
+#[derive(Debug, Clone)]
+pub enum FinderWindowEvent {
+    MouseMove { x: f32, y: f32, mods: WinModifiers },
+    MouseLeave,
+    MouseDown { x: f32, y: f32, button: u8, mods: WinModifiers },
+    MouseUp { x: f32, y: f32, button: u8, mods: WinModifiers },
+    DoubleClick { x: f32, y: f32, mods: WinModifiers },
+    Wheel { x: f32, y: f32, delta_x: f32, delta_y: f32, mods: WinModifiers },
+    KeyDown { vk: u16, mods: WinModifiers },
+    Char(char),
+    Resized { width: u32, height: u32, dpi_scale: f32 },
+    FocusChanged(bool),
+    ExternalDrop(Vec<PathBuf>),
+    WorkerWake,
+    AnimationTick,
+    SmokeTimeout,
+    PaintRequested,
+    CloseRequested,
+}
+
+/// Menu actions returned by `FinderWindow::show_context_menu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinderMenuAction {
+    Open,
+    QuickLook,
+    NewFolder,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Trash,
+    DeletePermanent,
+    OpenInTerminal,
+    RevealInExplorer,
+    Properties,
+    ToggleTheme,
+    ToggleHidden,
+    ToggleFoldersFirst,
+    NewTab,
+    ToggleTag(u8),
+}
+
+/// Configuration for building the native Win32 Finder popup menu.
+#[derive(Debug, Clone)]
+pub struct FinderMenuSpec {
+    pub is_item_menu: bool,
+    pub is_single_item: bool,
+    pub is_toolbar_tags_only: bool,
+    pub is_toolbar_more_only: bool,
+    pub can_paste: bool,
+    pub can_create_folder: bool,
+    pub show_hidden: bool,
+    pub folders_first: bool,
+    pub dark_mode: bool,
+    /// Bitmask for the 7 macOS tag colors (bit 0 = Red .. bit 6 = Gray).
+    pub active_tags_mask: u8,
+}
+
+/// Callback handler implemented by `finder-bin` to drive `FinderWindow` without `unsafe`.
+pub trait FinderWindowHandler {
+    fn is_drag_area(&self, local_x: f32, local_y: f32) -> bool;
+    fn cursor_shape(&self) -> WinCursor;
+    fn on_event(&mut self, window: &mut FinderWindow, event: FinderWindowEvent);
+}
+
+/// Thread-safe handle allowing background worker threads to wake the Win32 `GetMessageW` loop.
+#[derive(Debug, Clone, Copy)]
+pub struct FinderWakeHandle(isize);
+
+impl FinderWakeHandle {
+    pub fn wake(self) {
+        if self.0 != 0 {
+            let hwnd = HWND(self.0 as *mut c_void);
+            // SAFETY: `PostMessageW` is thread-safe and delivers `WM_APP_FINDER_WAKE` asynchronously.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_FINDER_WAKE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+struct WindowDib {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    width: u32,
+    height: u32,
+}
+
+impl WindowDib {
+    fn new(width: u32, height: u32) -> Result<Self, PortError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        // SAFETY: Creates a screen-compatible memory DC.
+        let mem_dc = unsafe { CreateCompatibleDC(None) };
+        if mem_dc.is_invalid() {
+            return Err(PortError::OsError {
+                op: "CreateCompatibleDC",
+                message: "returned null HDC".to_string(),
+            });
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw_bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Allocates a reusable 32-bit top-down BGRA DIB section.
+        let bitmap =
+            unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0) }
+                .map_err(|e| {
+                    let _ = unsafe { DeleteDC(mem_dc) };
+                    PortError::OsError {
+                        op: "CreateDIBSection",
+                        message: e.to_string(),
+                    }
+                })?;
+        if raw_bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(mem_dc);
+            }
+            return Err(PortError::OsError {
+                op: "CreateDIBSection",
+                message: "null pixel pointer".to_string(),
+            });
+        }
+        // SAFETY: Selects our DIB into `mem_dc`; restored on Drop.
+        let old_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
+        Ok(Self {
+            mem_dc,
+            bitmap,
+            old_obj,
+            bits: raw_bits.cast::<u32>(),
+            width: w,
+            height: h,
+        })
+    }
+
+    fn copy_rect(&mut self, src: &[u32], src_w: usize, rect: ScreenRect) {
+        let x0 = rect.x.max(0) as usize;
+        let y0 = rect.y.max(0) as usize;
+        let x1 = (rect.right().min(self.width as i32)).max(0) as usize;
+        let y1 = (rect.bottom().min(self.height as i32)).max(0) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let dw = self.width as usize;
+        // SAFETY: `self.bits` covers `self.width * self.height` valid `u32` elements.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, dw * (self.height as usize)) };
+        let span = x1 - x0;
+        for y in y0..y1 {
+            let s_off = y * src_w + x0;
+            let d_off = y * dw + x0;
+            if s_off + span <= src.len() && d_off + span <= dst.len() {
+                dst[d_off..d_off + span].copy_from_slice(&src[s_off..s_off + span]);
+            }
+        }
+    }
+}
+
+impl Drop for WindowDib {
+    fn drop(&mut self) {
+        // SAFETY: Releases GDI bitmap and DC cleanly.
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            }
+        }
+    }
+}
+
+/// Native borderless Win32 Finder window with DWM rounded corners and dirty-rect `BitBlt`.
+pub struct FinderWindow {
+    hwnd: HWND,
+    dib: Option<WindowDib>,
+    anim_timer_active: bool,
+    tracking_leave: bool,
+}
+
+impl FinderWindow {
+    pub fn create(rect: ScreenRect, title: &str, dark_mode: bool) -> Result<Self, PortError> {
+        // SAFETY: Fetches module instance handle.
+        let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| PortError::OsError {
+            op: "GetModuleHandleW",
+            message: e.to_string(),
+        })?;
+
+        let class_name = w!("MakoFinderWindow");
+        // SAFETY: Loads standard arrow cursor.
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(finder_wnd_proc),
+            hInstance: hmodule.into(),
+            hCursor: cursor,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        // SAFETY: Registers the Finder window class once.
+        let _ = unsafe { RegisterClassExW(&wc) };
+
+        let wide_title = to_wide_null(title);
+        // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class_name,
+                PCWSTR(wide_title.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                rect.x,
+                rect.y,
+                rect.width.max(640),
+                rect.height.max(420),
+                None,
+                None,
+                Some(hmodule.into()),
+                None,
+            )
+        }
+        .map_err(|e| PortError::OsError {
+            op: "CreateWindowExW",
+            message: e.to_string(),
+        })?;
+
+        // Enable Windows 11 rounded corners + immersive dark/light shadow framing.
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        // SAFETY: Optional DWM attributes; safely ignored on older Windows 10 builds.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+                std::mem::size_of_val(&corner_pref) as u32,
+            )
+        };
+        let win = Self {
+            hwnd,
+            dib: None,
+            anim_timer_active: false,
+            tracking_leave: false,
+        };
+        win.set_dark_mode(dark_mode);
+        // Accept external file drops (`WM_DROPFILES`).
+        // SAFETY: Registers HWND for Explorer drag-and-drop.
+        unsafe { DragAcceptFiles(hwnd, true) };
+        // Force Win32 to recompute non-client area via `WM_NCCALCSIZE` (removes native titlebar).
+        // SAFETY: Standard Win32 frame refresh call.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        // SAFETY: Displays and activates the Finder window.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        Ok(win)
+    }
+
+    pub fn wake_handle(&self) -> FinderWakeHandle {
+        FinderWakeHandle(self.hwnd.0 as isize)
+    }
+
+    pub fn client_size_and_dpi(&self) -> (u32, u32, f32) {
+        let mut rc = RECT::default();
+        // SAFETY: Queries current client dimensions.
+        let _ = unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+        // SAFETY: Queries per-window DPI.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        (w, h, scale)
+    }
+
+    pub fn window_rect(&self) -> ScreenRect {
+        let mut rc = RECT::default();
+        // SAFETY: Queries outer window screen rect for config persistence.
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
+        ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    pub fn set_title(&self, title: &str) {
+        let wide = to_wide_null(title);
+        // SAFETY: Updates window caption shown in Alt+Tab / Dock.
+        let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) };
+    }
+
+    pub fn set_dark_mode(&self, dark: bool) {
+        let flag = BOOL::from(dark);
+        // SAFETY: Sets DWM immersive dark mode attribute for crisp window shadow & menus.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&flag as *const BOOL).cast::<c_void>(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        };
+    }
+
+    pub fn minimize(&self) {
+        // SAFETY: Standard Win32 minimize.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+    }
+
+    pub fn toggle_maximize(&self) {
+        // SAFETY: Toggles between maximized and restored window states.
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    pub fn request_close(&self) {
+        // SAFETY: Posts quit message to end the blocking `GetMessageW` loop cleanly.
+        unsafe { PostQuitMessage(0) };
+    }
+
+    pub fn set_animating(&mut self, active: bool) {
+        if active == self.anim_timer_active {
+            return;
+        }
+        if active {
+            // SAFETY: 8ms timer (~120 FPS) active strictly during scroll springs / fades.
+            unsafe {
+                let _ = timeBeginPeriod(1);
+                let _ = SetTimer(Some(self.hwnd), ANIM_TIMER_ID, 8, None);
+            }
+            self.anim_timer_active = true;
+        } else {
+            // SAFETY: Stops animation timer so idle CPU returns to 0.0%.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER_ID);
+                let _ = timeEndPeriod(1);
+            }
+            self.anim_timer_active = false;
+        }
+    }
+
+    pub fn start_smoke_timer(&self, ms: u32) {
+        // SAFETY: One-shot smoke test exit timer.
+        let _ = unsafe { SetTimer(Some(self.hwnd), SMOKE_TIMER_ID, ms.max(50), None) };
+    }
+
+    /// Presents `dirty_rects` from `pixels` (`width x height` top-down BGRA) via partial `BitBlt`.
+    pub fn present_rects(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u32],
+        dirty_rects: &[ScreenRect],
+    ) -> Result<(), PortError> {
+        if width == 0 || height == 0 || dirty_rects.is_empty() {
+            return Ok(());
+        }
+        let needs_alloc = match self.dib {
+            Some(ref d) => d.width != width || d.height != height,
+            None => true,
+        };
+        if needs_alloc {
+            self.dib = Some(WindowDib::new(width, height)?);
+        }
+        let dib = self.dib.as_mut().expect("DIB allocated");
+
+        // SAFETY: Acquires window client DC for immediate `BitBlt`, released right after.
+        let hdc = unsafe { GetDC(Some(self.hwnd)) };
+        if hdc.is_invalid() {
+            return Err(PortError::OsError {
+                op: "GetDC",
+                message: "null HDC".to_string(),
+            });
+        }
+        for &r in dirty_rects {
+            if r.is_empty() {
+                continue;
+            }
+            dib.copy_rect(pixels, width as usize, r);
+            // SAFETY: Blits only the dirty rectangle from our offscreen DIBSection.
+            let _ = unsafe {
+                BitBlt(
+                    hdc,
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    Some(dib.mem_dc),
+                    r.x,
+                    r.y,
+                    SRCCOPY,
+                )
+            };
+        }
+        // SAFETY: Releases DC acquired from `GetDC`.
+        let _ = unsafe { ReleaseDC(Some(self.hwnd), hdc) };
+        Ok(())
+    }
+
+    /// Displays a native Win32 context menu at client coordinates `(local_x, local_y)`.
+    pub fn show_context_menu(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        spec: &FinderMenuSpec,
+    ) -> Option<FinderMenuAction> {
+        let mut pt = POINT {
+            x: local_x.round() as i32,
+            y: local_y.round() as i32,
+        };
+        // SAFETY: Converts window-local coordinates to screen coordinates for `TrackPopupMenu`.
+        let mut rc = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
+        pt.x += rc.left;
+        pt.y += rc.top;
+
+        // SAFETY: Builds native HMENU destroyed unconditionally before returning.
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            struct MenuGuard(windows::Win32::UI::WindowsAndMessaging::HMENU);
+            impl Drop for MenuGuard {
+                fn drop(&mut self) {
+                    let _ = unsafe { DestroyMenu(self.0) };
+                }
+            }
+            let _guard = MenuGuard(menu);
+
+            const ID_OPEN: usize = 101;
+            const ID_QUICKLOOK: usize = 102;
+            const ID_NEW_FOLDER: usize = 103;
+            const ID_CUT: usize = 104;
+            const ID_COPY: usize = 105;
+            const ID_PASTE: usize = 106;
+            const ID_RENAME: usize = 107;
+            const ID_TRASH: usize = 108;
+            const ID_DELETE_PERM: usize = 109;
+            const ID_TERMINAL: usize = 110;
+            const ID_EXPLORER: usize = 111;
+            const ID_PROPS: usize = 112;
+            const ID_THEME: usize = 113;
+            const ID_HIDDEN: usize = 114;
+            const ID_FOLDERS_FIRST: usize = 115;
+            const ID_NEW_TAB: usize = 116;
+            const ID_TAG_BASE: usize = 200;
+
+            let tag_names = [
+                w!("Red"),
+                w!("Orange"),
+                w!("Yellow"),
+                w!("Green"),
+                w!("Blue"),
+                w!("Purple"),
+                w!("Gray"),
+            ];
+
+            if spec.is_toolbar_tags_only {
+                for (i, &label) in tag_names.iter().enumerate() {
+                    let flag = if (spec.active_tags_mask & (1 << i)) != 0 {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING | MF_UNCHECKED
+                    };
+                    let _ = AppendMenuW(menu, flag, ID_TAG_BASE + i, label);
+                }
+            } else if spec.is_toolbar_more_only {
+                let _ = AppendMenuW(menu, MF_STRING, ID_NEW_TAB, w!("New Tab\tCtrl+T"));
+                if spec.can_create_folder {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_NEW_FOLDER, w!("New Folder\tCtrl+Shift+N"));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | if spec.folders_first { MF_CHECKED } else { MF_UNCHECKED },
+                    ID_FOLDERS_FIRST,
+                    w!("Keep Folders on Top"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | if spec.show_hidden { MF_CHECKED } else { MF_UNCHECKED },
+                    ID_HIDDEN,
+                    w!("Show Hidden Files\tCtrl+H"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_THEME,
+                    if spec.dark_mode {
+                        w!("Switch to Light Mode\tCtrl+D")
+                    } else {
+                        w!("Switch to Dark Mode\tCtrl+D")
+                    },
+                );
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, ID_TERMINAL, w!("Open in Terminal"));
+                let _ = AppendMenuW(menu, MF_STRING, ID_EXPLORER, w!("Reveal in Windows Explorer"));
+            } else if spec.is_item_menu {
+                let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open"));
+                if spec.is_single_item {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_QUICKLOOK, w!("Quick Look\tSpace"));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, ID_CUT, w!("Cut\tCtrl+X"));
+                let _ = AppendMenuW(menu, MF_STRING, ID_COPY, w!("Copy\tCtrl+C"));
+                if spec.can_paste {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_PASTE, w!("Paste\tCtrl+V"));
+                }
+                if spec.is_single_item {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_RENAME, w!("Rename\tF2"));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                if let Ok(sub) = CreatePopupMenu() {
+                    for (i, &label) in tag_names.iter().enumerate() {
+                        let flag = if (spec.active_tags_mask & (1 << i)) != 0 {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING | MF_UNCHECKED
+                        };
+                        let _ = AppendMenuW(sub, flag, ID_TAG_BASE + i, label);
+                    }
+                    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Tags"));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, ID_TERMINAL, w!("Open in Terminal"));
+                let _ = AppendMenuW(menu, MF_STRING, ID_EXPLORER, w!("Reveal in Windows Explorer"));
+                if spec.is_single_item {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_PROPS, w!("Get Info / Properties"));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, ID_TRASH, w!("Move to Recycle Bin\tDel"));
+                let _ = AppendMenuW(menu, MF_STRING, ID_DELETE_PERM, w!("Delete Permanently\tShift+Del"));
+            } else {
+                if spec.can_create_folder {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_NEW_FOLDER, w!("New Folder\tCtrl+Shift+N"));
+                }
+                if spec.can_paste {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_PASTE, w!("Paste\tCtrl+V"));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, ID_TERMINAL, w!("Open in Terminal"));
+                let _ = AppendMenuW(menu, MF_STRING, ID_EXPLORER, w!("Reveal in Windows Explorer"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | if spec.show_hidden { MF_CHECKED } else { MF_UNCHECKED },
+                    ID_HIDDEN,
+                    w!("Show Hidden Files"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_THEME,
+                    if spec.dark_mode {
+                        w!("Switch to Light Mode")
+                    } else {
+                        w!("Switch to Dark Mode")
+                    },
+                );
+            }
+
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            );
+            match cmd.0 as usize {
+                ID_OPEN => Some(FinderMenuAction::Open),
+                ID_QUICKLOOK => Some(FinderMenuAction::QuickLook),
+                ID_NEW_FOLDER => Some(FinderMenuAction::NewFolder),
+                ID_CUT => Some(FinderMenuAction::Cut),
+                ID_COPY => Some(FinderMenuAction::Copy),
+                ID_PASTE => Some(FinderMenuAction::Paste),
+                ID_RENAME => Some(FinderMenuAction::Rename),
+                ID_TRASH => Some(FinderMenuAction::Trash),
+                ID_DELETE_PERM => Some(FinderMenuAction::DeletePermanent),
+                ID_TERMINAL => Some(FinderMenuAction::OpenInTerminal),
+                ID_EXPLORER => Some(FinderMenuAction::RevealInExplorer),
+                ID_PROPS => Some(FinderMenuAction::Properties),
+                ID_THEME => Some(FinderMenuAction::ToggleTheme),
+                ID_HIDDEN => Some(FinderMenuAction::ToggleHidden),
+                ID_FOLDERS_FIRST => Some(FinderMenuAction::ToggleFoldersFirst),
+                ID_NEW_TAB => Some(FinderMenuAction::NewTab),
+                id if (ID_TAG_BASE..ID_TAG_BASE + 7).contains(&id) => {
+                    Some(FinderMenuAction::ToggleTag((id - ID_TAG_BASE) as u8))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// Runs the blocking event-driven Win32 message loop (`0%` CPU while idle).
+    pub fn run_event_loop<H: FinderWindowHandler>(&mut self, handler: &mut H) {
+        let mut ctx = LoopContext {
+            window: self,
+            handler,
+        };
+        let ptr = (&mut ctx as *mut LoopContext<'_>) as isize;
+        let hwnd = ctx.window.hwnd;
+
+        // SAFETY: Stores stack-pinned `LoopContext` in `GWLP_USERDATA` for the duration of this loop.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+
+        let mut msg = MSG::default();
+        // SAFETY: Blocking event-driven Win32 loop.
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // SAFETY: Clears `GWLP_USERDATA` before `ctx` leaves the stack.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+    }
+}
+
+impl Drop for FinderWindow {
+    fn drop(&mut self) {
+        self.set_animating(false);
+        if !self.hwnd.is_invalid() {
+            // SAFETY: Destroys our owned Win32 window.
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+}
+
+#[repr(C)]
+struct LoopContext<'a> {
+    window: &'a mut FinderWindow,
+    handler: &'a mut dyn FinderWindowHandler,
+}
+
+fn current_modifiers() -> WinModifiers {
+    // SAFETY: `GetKeyState` is a pure read-only Win32 keyboard query.
+    unsafe {
+        WinModifiers {
+            ctrl: (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+            shift: (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
+            alt: (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+        }
+    }
+}
+
+#[inline]
+fn signed_lo_word(v: isize) -> i32 {
+    (v as i16) as i32
+}
+
+#[inline]
+fn signed_hi_word(v: isize) -> i32 {
+    ((v >> 16) as i16) as i32
+}
+
+/// Maps Win32 virtual key codes to a compact cross-module constant representation.
+pub mod vk {
+    use super::*;
+    pub const UP: u16 = VK_UP.0;
+    pub const DOWN: u16 = VK_DOWN.0;
+    pub const LEFT: u16 = VK_LEFT.0;
+    pub const RIGHT: u16 = VK_RIGHT.0;
+    pub const HOME: u16 = VK_HOME.0;
+    pub const END: u16 = VK_END.0;
+    pub const PAGE_UP: u16 = VK_PRIOR.0;
+    pub const PAGE_DOWN: u16 = VK_NEXT.0;
+    pub const ENTER: u16 = VK_RETURN.0;
+    pub const ESCAPE: u16 = VK_ESCAPE.0;
+    pub const BACKSPACE: u16 = VK_BACK.0;
+    pub const DELETE: u16 = VK_DELETE.0;
+    pub const SPACE: u16 = VK_SPACE.0;
+    pub const TAB: u16 = VK_TAB.0;
+    pub const F2: u16 = VK_F2.0;
+    pub const F5: u16 = VK_F5.0;
+}
+
+unsafe extern "system" fn finder_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Remove standard non-client titlebar while keeping DWM shadow, rounded corners & Aero Snap!
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        if unsafe { IsZoomed(hwnd).as_bool() } && lparam.0 != 0 {
+            // Inset maximized client rect by invisible sizing border so edges never clip off-screen.
+            let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+            let pad = unsafe { GetSystemMetrics(SM_CXPADDEDBORDER) };
+            let bx = unsafe { GetSystemMetrics(SM_CXFRAME) } + pad;
+            let by = unsafe { GetSystemMetrics(SM_CYFRAME) } + pad;
+            params.rgrc[0].left += bx;
+            params.rgrc[0].top += by;
+            params.rgrc[0].right -= bx;
+            params.rgrc[0].bottom -= by;
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
+        // SAFETY: `lparam` points to Win32 `MINMAXINFO`.
+        let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+        mmi.ptMinTrackSize.x = 680;
+        mmi.ptMinTrackSize.y = 420;
+        return LRESULT(0);
+    }
+
+    // SAFETY: Retrieves our `LoopContext` pointer stored during `run_event_loop`.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let ctx = unsafe { &mut *(raw as *mut LoopContext<'_>) };
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => {
+            let sx = signed_lo_word(lparam.0);
+            let sy = signed_hi_word(lparam.0);
+            let mut rc = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut rc) };
+            let lx = (sx - rc.left) as f32;
+            let ly = (sy - rc.top) as f32;
+            let w = (rc.right - rc.left) as f32;
+            let h = (rc.bottom - rc.top) as f32;
+
+            // Only allow 8-edge resize borders when not maximized.
+            let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+            if !maximized {
+                let b = 6.0_f32;
+                let on_l = lx < b;
+                let on_r = lx >= w - b;
+                let on_t = ly < b;
+                let on_b = ly >= h - b;
+                if on_t && on_l {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if on_t && on_r {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if on_b && on_l {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if on_b && on_r {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if on_l {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if on_r {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if on_t {
+                    return LRESULT(HTTOP as isize);
+                }
+                if on_b {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+            }
+
+            if ctx.handler.is_drag_area(lx, ly) {
+                return LRESULT(HTCAPTION as isize);
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let idc = match ctx.handler.cursor_shape() {
+                    WinCursor::Arrow => IDC_ARROW,
+                    WinCursor::ResizeEw => IDC_SIZEWE,
+                    WinCursor::Text => IDC_IBEAM,
+                };
+                if let Ok(cur) = unsafe { LoadCursorW(None, idc) } {
+                    unsafe { SetCursor(Some(cur)) };
+                }
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_PAINT => {
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            ctx.handler
+                .on_event(ctx.window, FinderWindowEvent::PaintRequested);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let (w, h, dpi) = ctx.window.client_size_and_dpi();
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::Resized {
+                    width: w,
+                    height: h,
+                    dpi_scale: dpi,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let (w, h, dpi) = ctx.window.client_size_and_dpi();
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::Resized {
+                    width: w,
+                    height: h,
+                    dpi_scale: dpi,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) != 0;
+            ctx.handler
+                .on_event(ctx.window, FinderWindowEvent::FocusChanged(active));
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !ctx.window.tracking_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                    ctx.window.tracking_leave = true;
+                }
+            }
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::MouseMove {
+                    x,
+                    y,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            ctx.window.tracking_leave = false;
+            ctx.handler
+                .on_event(ctx.window, FinderWindowEvent::MouseLeave);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let button = match msg {
+                WM_LBUTTONDOWN => 0,
+                WM_RBUTTONDOWN => 1,
+                _ => 2,
+            };
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::MouseDown {
+                    x,
+                    y,
+                    button,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::MouseUp {
+                    x,
+                    y,
+                    button: 0,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::DoubleClick {
+                    x,
+                    y,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_XBUTTONDOWN => {
+            let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let button = if xbtn == 1 { 3 } else { 4 };
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::MouseDown {
+                    x,
+                    y,
+                    button,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(1)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let mut rc = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut rc) };
+            let lx = (pt.x - rc.left) as f32;
+            let ly = (pt.y - rc.top) as f32;
+            let (dx, dy) = if msg == WM_MOUSEWHEEL {
+                (0.0, delta)
+            } else {
+                (delta, 0.0)
+            };
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::Wheel {
+                    x: lx,
+                    y: ly,
+                    delta_x: dx,
+                    delta_y: dy,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            ctx.handler.on_event(
+                ctx.window,
+                FinderWindowEvent::KeyDown {
+                    vk: (wparam.0 & 0xFFFF) as u16,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                ctx.handler
+                    .on_event(ctx.window, FinderWindowEvent::Char(ch));
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+                if len > 0 {
+                    let mut buf = vec![0u16; len + 1];
+                    let written = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..written])));
+                }
+            }
+            unsafe { DragFinish(hdrop) };
+            if !paths.is_empty() {
+                ctx.handler
+                    .on_event(ctx.window, FinderWindowEvent::ExternalDrop(paths));
+            }
+            LRESULT(0)
+        }
+        WM_APP_FINDER_WAKE => {
+            ctx.handler
+                .on_event(ctx.window, FinderWindowEvent::WorkerWake);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == ANIM_TIMER_ID {
+                ctx.handler
+                    .on_event(ctx.window, FinderWindowEvent::AnimationTick);
+            } else if wparam.0 == SMOKE_TIMER_ID {
+                let _ = unsafe { KillTimer(Some(hwnd), SMOKE_TIMER_ID) };
+                ctx.handler
+                    .on_event(ctx.window, FinderWindowEvent::SmokeTimeout);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = unsafe { GetWindowPlacement(hwnd, &mut Default::default()) };
+            ctx.handler
+                .on_event(ctx.window, FinderWindowEvent::CloseRequested);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
