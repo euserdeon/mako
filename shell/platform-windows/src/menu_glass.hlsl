@@ -70,18 +70,14 @@ float3 to_srgb(float3 rgb) {
 float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     float2 p = position.xy;
     float4 top = foreground.Load(int3(int2(p), 0));
+    if (top.a >= 1.0) {
+        return top;
+    }
     float highlight = 0.0;
     if (lighting.w > 0.001 && all(abs(p - hover.xy) < hover.zw + 0.5)) {
         float2 hover_normal;
         float hd = rounded_distance(p - hover.xy, hover.zw, lighting.z, false, hover_normal);
         highlight = lighting.w * saturate(0.5 - hd);
-        if (highlight > 0.001) {
-            float white_mix = smoothstep(0.35, 0.90, highlight);
-            top.rgb = lerp(top.rgb, top.aaa, white_mix);
-        }
-    }
-    if (top.a >= 1.0) {
-        return top;
     }
 
     float dpi = geometry.x;

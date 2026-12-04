@@ -417,6 +417,26 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Smoothly blends an entire row's foreground color by its vertical overlap with the gliding
+/// selection pill, avoiding harsh per-pixel half-black/half-white glyph slicing mid-transition.
+#[inline]
+fn row_hover_blend(
+    row_top: f32,
+    row_height: f32,
+    hover_y: f32,
+    hover_half_h: f32,
+    hover_amount: f32,
+) -> f32 {
+    if hover_amount <= 0.001 || row_height <= 0.0 {
+        return 0.0;
+    }
+    let overlap = ((row_top + row_height).min(hover_y + hover_half_h)
+        - row_top.max(hover_y - hover_half_h))
+    .max(0.0)
+        / row_height;
+    smoothstep(0.12, 0.88, overlap) * hover_amount.clamp(0.0, 1.0)
+}
+
 const MENU_BLUR_DIPS: f32 = 0.85;
 
 enum MenuPresenter {
@@ -534,6 +554,18 @@ impl GlassMenuRuntime {
         None
     }
 
+    fn is_over_separator(&self, lx: i32, ly: i32) -> bool {
+        let pad_x = self.inset.round() as i32;
+        let left = self.capsule_x.round() as i32 + pad_x;
+        let right = (self.capsule_x + self.capsule_w).round() as i32 - pad_x;
+        if lx < left || lx >= right {
+            return false;
+        }
+        self.rows.iter().any(|row| {
+            matches!(row.entry, GlassMenuEntry::Separator) && ly >= row.y && ly < row.y + row.height
+        })
+    }
+
     fn is_inside_capsule(&self, lx: i32, ly: i32) -> bool {
         let fx = lx as f32;
         let fy = ly as f32;
@@ -552,7 +584,7 @@ impl GlassMenuRuntime {
                     self.hover_y = Spring1D::new(middle);
                 }
                 self.hover_y.set_target(middle);
-                self.hover_alpha = Spring1D::new(1.0);
+                self.hover_alpha.set_target(1.0);
             } else {
                 self.hover_alpha.set_target(0.0);
             }
@@ -632,8 +664,8 @@ impl GlassMenuRuntime {
         }
 
         const HOVER: SpringParams = SpringParams {
-            stiffness: 780.0,
-            damping: 48.0,
+            stiffness: 880.0,
+            damping: 58.0,
         };
         self.hover_alpha.step(dt, HOVER);
         self.hover_y.step(dt, HOVER);
@@ -867,14 +899,20 @@ impl GlassMenuRuntime {
                     destructive,
                     ..
                 } => {
-                    let selected = !has_shader
-                        && hover_amount >= 0.98
-                        && (middle - hover_y).abs() <= hover_half_h - 4.0 * self.scale;
-                    let fg_col = if selected {
-                        ColorRgb::WHITE
+                    let white_t = row_hover_blend(
+                        live_y_f,
+                        row.height as f32,
+                        hover_y,
+                        hover_half_h,
+                        hover_amount,
+                    );
+                    let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
+                    let icon_base = if *destructive {
+                        self.palette.destructive_icon
                     } else {
                         self.palette.text
                     };
+                    let icon_col = icon_base.lerp(ColorRgb::WHITE, white_t);
 
                     let live_icon_cx = cx + (icon_x_final - cx) * x_spread;
                     let live_check_cx = cx + (check_x_final - cx) * x_spread;
@@ -892,11 +930,7 @@ impl GlassMenuRuntime {
                             imask,
                             ix,
                             iy,
-                            if *destructive && !selected {
-                                self.palette.destructive_icon
-                            } else {
-                                fg_col
-                            },
+                            icon_col,
                             row_alpha,
                             clip_to_glass,
                         );
@@ -1516,7 +1550,11 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let hit = rt.hit_row(lx, ly);
-            rt.set_hovered_row(hit);
+            // Keep the hover highlight steady while crossing a thin separator inside the menu
+            // so the pill never flashes off/on between adjacent item groups.
+            if hit.is_some() || !rt.is_over_separator(lx, ly) {
+                rt.set_hovered_row(hit);
+            }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -1943,5 +1981,17 @@ mod tests {
             assert_eq!(outer_r - inset, inner_r);
             assert_eq!(inner_r * 2.0, (MENU_ITEM_HEIGHT_DIPS * scale).round());
         }
+    }
+
+    #[test]
+    fn row_hover_blend_crossfades_smoothly_without_step_jumps() {
+        let row_top = 40.0;
+        let row_h = 28.0;
+        let half_h = 14.0;
+        assert_eq!(row_hover_blend(row_top, row_h, 10.0, half_h, 1.0), 0.0);
+        assert_eq!(row_hover_blend(row_top, row_h, 54.0, half_h, 1.0), 1.0);
+        let mid = row_hover_blend(row_top, row_h, 40.0, half_h, 1.0);
+        assert!((mid - 0.5).abs() < 0.05, "expected smooth 50% midpoint, got {mid}");
+        assert!(row_hover_blend(row_top, row_h, 54.0, half_h, 0.5) < 0.55);
     }
 }

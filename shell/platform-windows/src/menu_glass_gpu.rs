@@ -818,7 +818,8 @@ mod tests {
         let mut fg = vec![0u32; (w * h) as usize];
         let glyph_y = pad as usize + 20;
         let glyph_x = w as usize / 2;
-        fg[glyph_y * w as usize + glyph_x] = 0xFF_0A0C10;
+        // Foreground text color is smoothly crossfaded per-row by `glass_menu::row_hover_blend`.
+        fg[glyph_y * w as usize + glyph_x] = 0xFF_FFFFFF;
         let hover_px = gpu
             .render((w, h), &vec![0xFF_303030; (w * h) as usize], &fg, hover_mat)
             .expect("hover render");
@@ -830,7 +831,7 @@ mod tests {
         let (tr, tg, tb, _) = unpack(hover_px[glyph_y * w as usize + glyph_x]);
         assert!(
             tr > 245 && tg > 245 && tb > 245,
-            "hovered glyph should invert cleanly to crisp white (got #{tr:02X}{tg:02X}{tb:02X})"
+            "hovered glyph should composite cleanly in crisp white (got #{tr:02X}{tg:02X}{tb:02X})"
         );
 
         // 5. Dark mode keeps white text readable over pure white backdrop.
