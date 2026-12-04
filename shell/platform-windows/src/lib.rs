@@ -5,13 +5,25 @@
 #[cfg(windows)]
 pub mod appbar;
 #[cfg(windows)]
+mod comp_backdrop;
+#[cfg(windows)]
+pub mod dcomp;
+#[cfg(windows)]
+mod dock_capture;
+#[cfg(windows)]
+mod dock_glass;
+#[cfg(windows)]
 pub mod dpi;
+#[cfg(windows)]
+pub mod glass_menu;
 #[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
 pub mod icons;
 #[cfg(windows)]
 pub mod live_backdrop;
+#[cfg(windows)]
+pub mod menu_styler;
 #[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
@@ -26,13 +38,15 @@ pub mod window;
 #[cfg(windows)]
 pub use appbar::Win32AppBarHost;
 #[cfg(windows)]
-pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics};
+pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_working_set};
 #[cfg(windows)]
 pub use hotkey::{EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard};
 #[cfg(windows)]
 pub use icons::Win32IconProvider;
 #[cfg(windows)]
-pub use live_backdrop::{DxgiLiveBackdrop, LiveCaptureStatus};
+pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
+#[cfg(windows)]
+pub use menu_styler::Win32MenuStylerGuard;
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]

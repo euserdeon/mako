@@ -23,17 +23,17 @@ mod windows_app {
 
     use anyhow::Context;
     use platform_windows::{
-        ContextMenuAction, ContextMenuState, DockWindowEvent, DockWindowHandler, DxgiLiveBackdrop,
-        EmergencyHotkeyGuard, LayeredDockWindow, LiveCaptureStatus, SingleInstanceGuard,
-        TaskbarReplacementGuard, Win32AppBarHost, Win32IconProvider, Win32WallpaperBackdrop,
+        ContextMenuAction, ContextMenuState, DockWindowEvent, DockWindowHandler,
+        EmergencyHotkeyGuard, LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard,
+        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard,
         Win32WindowTracker, WinEventHookGuard, enable_per_monitor_v2, is_autostart_enabled,
         primary_monitor_metrics, set_autostart_enabled,
     };
     use shell_core::{
-        DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, IconBitmap, MonitorMetrics,
+        DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, MonitorMetrics,
         ScreenRect,
     };
-    use shell_ports::{AppBarHost, AppLauncher, BackdropProvider, PortError, WindowTracker};
+    use shell_ports::{AppBarHost, AppLauncher, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{DOCK_SHADOW_PAD_BOTTOM, DockRenderScene, DockUiState, HitResult};
 
@@ -135,6 +135,7 @@ mod windows_app {
 
             let handle = std::thread::Builder::new()
                 .name("mako-sentinel".to_string())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     let log_path = sentinel_log_path();
                     let mut warned_stall = false;
@@ -199,23 +200,20 @@ mod windows_app {
         model: DockModel,
         ui: DockUiState,
         scene: DockRenderScene,
-        renderer: TidalGlassDockRenderer,
         tracker: Win32WindowTracker,
         icons: Win32IconProvider,
         icon_keys: Vec<String>,
-        wallpaper_backdrop: Win32WallpaperBackdrop,
-        live_backdrop: DxgiLiveBackdrop,
-        has_live_frame: bool,
-        backdrop_version: u64,
+        menu_app_id: Option<String>,
         is_hovering: bool,
         is_animating: bool,
         appbar: Win32AppBarHost,
         taskbar: TaskbarReplacementGuard,
+        menu_styler: Win32MenuStylerGuard,
         sentinel: SentinelGuard,
         last_tick: Instant,
         started_at: Instant,
         smoke_test_ms: Option<u64>,
-        backdrop_buf: Vec<u32>,
+        hit_mask: Vec<u32>,
         frame_buf: Vec<u32>,
     }
 
@@ -248,82 +246,23 @@ mod windows_app {
                 &self.theme,
                 self.monitor.screen_rect.width.max(220) as u32,
             );
-            let next_rect = Self::compute_window_rect(
+            self.window_rect = Self::compute_window_rect(
                 self.monitor,
                 cw,
                 ch,
                 &self.theme,
                 self.replace_taskbar,
             );
-            let rect_changed = next_rect != self.window_rect;
-            self.window_rect = next_rect;
             let pixels = (self.window_rect.width as usize) * (self.window_rect.height as usize);
-            if self.backdrop_buf.len() != pixels {
-                self.backdrop_buf.resize(pixels, 0);
-                self.has_live_frame = false;
-            }
-            if self.frame_buf.len() != pixels {
-                self.frame_buf.resize(pixels, 0);
-            }
-            if rect_changed || !self.has_live_frame {
-                self.refresh_backdrop_force();
-            }
-        }
-
-        /// Populates `backdrop_buf` with live screen pixels (DXGI) or wallpaper fallback.
-        fn refresh_backdrop_force(&mut self) {
-            match self
-                .live_backdrop
-                .capture_rect(self.window_rect, &mut self.backdrop_buf, true)
-            {
-                LiveCaptureStatus::Updated => {
-                    self.has_live_frame = true;
-                    self.backdrop_version = self.backdrop_version.wrapping_add(1);
-                }
-                LiveCaptureStatus::Unchanged if self.has_live_frame => {}
-                _ => {
-                    self.wallpaper_backdrop
-                        .sample_rect(self.window_rect, &mut self.backdrop_buf);
-                    self.has_live_frame = false;
-                    self.backdrop_version = self.backdrop_version.wrapping_add(1);
-                }
-            }
-        }
-
-        /// Non-blocking poll of live desktop pixels behind the Dock. Returns `true` if updated.
-        fn poll_live_backdrop(&mut self) -> bool {
-            // Never capture while the cursor is physically over the Dock: Windows DWM bakes the
-            // software pointer over `WDA_EXCLUDEFROMCAPTURE` windows (ghost cursor refraction) AND
-            // synchronous `D3D11::Map` readbacks would stall 120 FPS hover animation!
-            if self.is_hovering {
-                return false;
-            }
-            match self
-                .live_backdrop
-                .capture_rect(self.window_rect, &mut self.backdrop_buf, false)
-            {
-                LiveCaptureStatus::Updated => {
-                    self.has_live_frame = true;
-                    self.backdrop_version = self.backdrop_version.wrapping_add(1);
-                    true
-                }
-                LiveCaptureStatus::Unchanged => false,
-                LiveCaptureStatus::Unavailable => {
-                    if !self.has_live_frame {
-                        self.wallpaper_backdrop
-                            .sample_rect(self.window_rect, &mut self.backdrop_buf);
-                        self.backdrop_version = self.backdrop_version.wrapping_add(1);
-                    }
-                    false
-                }
-            }
+            self.hit_mask.resize(pixels, 0);
+            self.frame_buf.resize(pixels, 0);
         }
 
         fn ensure_all_icons(&mut self) {
             self.icon_keys.clear();
-            let desired_icon_px = (self.theme.base_icon_size * self.monitor.dpi_scale * 2.0)
+            let desired_icon_px = (self.theme.base_icon_size * self.monitor.dpi_scale * 1.75)
                 .round()
-                .clamp(96.0, 256.0) as u32;
+                .clamp(64.0, 128.0) as u32;
             for item in self.model.items() {
                 let key = self.icons.ensure_icon(
                     &item.app_id,
@@ -333,6 +272,7 @@ mod windows_app {
                 );
                 self.icon_keys.push(key);
             }
+            self.icons.retain_keys(&self.icon_keys);
         }
 
         fn sync_windows(&mut self) -> bool {
@@ -360,7 +300,8 @@ mod windows_app {
         fn render_and_present(&mut self, window: &mut LayeredDockWindow) {
             let cw = self.window_rect.width as u32;
             let ch = self.window_rect.height as u32;
-            self.scene = self.ui.build_scene(
+            self.ui.update_scene(
+                &mut self.scene,
                 self.model.items(),
                 self.model.pinned_count(),
                 self.model.has_separator(),
@@ -372,25 +313,53 @@ mod windows_app {
                 self.ensure_all_icons();
             }
 
-            // Zero-clone borrow of cached Retina icons!
-            let fallback = IconBitmap::new(1, 1, vec![0]);
-            let icon_refs: Vec<&IconBitmap> = self
-                .icon_keys
-                .iter()
-                .map(|k| self.icons.get_cached(k).unwrap_or(&fallback))
-                .collect();
-
-            self.renderer.render_dock_cached(
+            TidalGlassDockRenderer::render_gpu_layers(
                 &self.scene,
                 &self.theme,
-                &icon_refs,
-                &self.backdrop_buf,
-                self.backdrop_version,
+                self.icon_keys.iter().map(|key| self.icons.get_cached(key)),
+                &mut self.hit_mask,
                 &mut self.frame_buf,
             );
-            if let Err(err) = window.present(self.window_rect, &self.frame_buf) {
+            let pill = self.scene.pill_rect;
+            let result = if window.has_gpu_glass() {
+                window.present_gpu_scene(
+                    self.window_rect,
+                    [pill.x, pill.y, pill.width, pill.height],
+                    self.scene.pill_corner_radius,
+                    &self.theme,
+                    &self.hit_mask,
+                    &self.frame_buf,
+                )
+            } else {
+                TidalGlassDockRenderer::apply_flat_glass(
+                    &self.theme,
+                    &self.hit_mask,
+                    &mut self.frame_buf,
+                );
+                window.present_flat_scene(self.window_rect, &self.hit_mask, &self.frame_buf)
+            };
+            if let Err(err) = result {
                 diag_log(&format!("present failed: {err}"));
             }
+            // Keep the zero-draw DirectComposition input target strictly over the Dock pill
+            // (expanding upward only while hovering so headroom stays 100% click-through!).
+            let extra_top = if self.is_hovering {
+                (self.theme.base_icon_size * (self.theme.max_magnification - 1.0) + 18.0).ceil()
+                    as i32
+            } else {
+                4
+            };
+            let hit_x = self.window_rect.x + self.scene.pill_rect.x.floor() as i32 - 6;
+            let hit_y = (self.window_rect.y + self.scene.pill_rect.y.floor() as i32 - extra_top)
+                .max(self.window_rect.y);
+            let hit_w = self.scene.pill_rect.width.ceil() as i32 + 12;
+            let hit_bottom = self.window_rect.y + self.scene.pill_rect.bottom().ceil() as i32 + 8;
+            window.set_interactive_rect(ScreenRect::new(
+                hit_x,
+                hit_y,
+                hit_w.max(16),
+                (hit_bottom - hit_y).max(16),
+            ));
         }
 
         fn wake_animation(&mut self, window: &mut LayeredDockWindow) {
@@ -439,8 +408,9 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::MouseMove(lx, ly) => {
-                    // Coalesce high-frequency mouse moves (125–1000 Hz) into the 7ms AnimationTick
-                    // instead of choking the message queue with synchronous renders on every 1px nudge!
+                    // Coalesce high-frequency mouse moves (125–1000 Hz) into DwmFlush VSync ticks
+                    // instead of choking the message queue, EXCEPT render Frame #1 immediately on
+                    // idle wake so the very first hover frame has 0 ms startup latency!
                     self.is_hovering = true;
                     self.ui.set_hover(Some((lx, ly)));
                     self.ui.update_targets(
@@ -454,7 +424,22 @@ mod windows_app {
                         ),
                     );
                     if self.ui.is_animating() {
+                        let just_woke = !self.is_animating;
                         self.wake_animation(window);
+                        if just_woke {
+                            self.ui.step(
+                                1.0 / 120.0,
+                                self.model.items(),
+                                self.model.pinned_count(),
+                                self.model.has_separator(),
+                                &self.theme,
+                                (
+                                    self.window_rect.width as u32,
+                                    self.window_rect.height as u32,
+                                ),
+                            );
+                            self.render_and_present(window);
+                        }
                     }
                 }
                 DockWindowEvent::MouseLeave => {
@@ -496,14 +481,9 @@ mod windows_app {
                         window.set_animating(false);
                     }
                 }
-                DockWindowEvent::LiveBackdropTick => {
-                    if self.is_animating || self.is_hovering {
-                        return;
-                    }
-                    // When idle and pointer is outside the Dock, this takes ~5us and skips render
-                    // if nothing behind the Dock changed.
-                    if self.poll_live_backdrop() {
-                        self.render_and_present(window);
+                DockWindowEvent::LiveFrameReady => {
+                    if !self.is_animating && let Err(error) = window.present_gpu_backdrop() {
+                        diag_log(&error.to_string());
                     }
                 }
                 DockWindowEvent::LeftClick(lx, ly) => {
@@ -531,7 +511,7 @@ mod windows_app {
                     local_x,
                     local_y,
                     screen_x,
-                    screen_y,
+                    screen_y: _,
                 } => {
                     let hit_idx = match DockUiState::hit_test(&self.scene, local_x, local_y) {
                         HitResult::Item(idx) => Some(idx),
@@ -541,79 +521,123 @@ mod windows_app {
                         .and_then(|i| self.model.items().get(i))
                         .map(|it| (it.pinned, it.is_running()));
 
+                    // Anchor strictly at a FIXED constant height above the Dock pill's resting top
+                    // (never jumping higher when an icon is zoomed!), and smoothly relax Dock hover
+                    // just like macOS so magnified icons settle cleanly out of the way.
+                    let anchor_x = if let Some(idx) = hit_idx
+                        && let Some(slot) = self.scene.icons.get(idx)
+                    {
+                        self.window_rect.x + slot.rect.center_x().round() as i32
+                    } else {
+                        screen_x
+                    };
+                    let anchor_top_y = self.window_rect.y + self.scene.pill_rect.y.floor() as i32;
+
+                    self.is_hovering = false;
+                    self.ui.set_hover(None);
+                    self.ui.dismiss_tooltip_immediately();
+                    if self.scene.tooltip.is_some() {
+                        self.render_and_present(window);
+                    }
+                    self.ui.update_targets(
+                        self.model.items(),
+                        self.model.pinned_count(),
+                        self.model.has_separator(),
+                        &self.theme,
+                        (
+                            self.window_rect.width as u32,
+                            self.window_rect.height as u32,
+                        ),
+                    );
+                    if self.ui.is_animating() {
+                        self.wake_animation(window);
+                    }
+
                     let menu_state = ContextMenuState {
                         item_state,
                         replace_taskbar: self.replace_taskbar,
                         autostart_enabled: is_autostart_enabled(),
                     };
 
-                    let menu_result = window.show_context_menu(screen_x, screen_y, menu_state);
-                    // Suppress DXGI capture while Windows finishes its ~150ms white menu fade-out.
-                    self.live_backdrop.suppress_for(Duration::from_millis(260));
-
-                    if let Some(action) = menu_result {
-                        match action {
-                            ContextMenuAction::PinItem => {
-                                if let Some(idx) = hit_idx
-                                    && self.model.pin_item(idx)
-                                {
-                                    self.save_config();
-                                    self.ensure_all_icons();
-                                    self.refresh_geometry_and_buffers();
-                                    self.render_and_present(window);
-                                }
-                            }
-                            ContextMenuAction::UnpinItem => {
-                                if let Some(idx) = hit_idx
-                                    && self.model.unpin_item(idx)
-                                {
-                                    self.save_config();
-                                    self.ensure_all_icons();
-                                    self.refresh_geometry_and_buffers();
-                                    self.render_and_present(window);
-                                }
-                            }
-                            ContextMenuAction::CloseWindow => {
-                                if let Some(idx) = hit_idx
-                                    && let Some(win_id) =
-                                        self.model.items().get(idx).and_then(|i| i.primary_window())
-                                {
-                                    let _ = self.tracker.close_window(win_id);
-                                }
-                            }
-                            ContextMenuAction::ToggleReplaceTaskbar => {
-                                self.replace_taskbar = !self.replace_taskbar;
-                                if self.replace_taskbar {
-                                    self.taskbar.activate(self.monitor);
-                                } else {
-                                    self.taskbar.restore();
-                                }
-                                self.monitor = primary_monitor_metrics();
+                    if window.queue_context_menu(
+                        anchor_x,
+                        anchor_top_y,
+                        self.monitor.screen_rect,
+                        &self.theme,
+                        self.monitor.dpi_scale,
+                        menu_state,
+                    ) {
+                        self.menu_app_id = hit_idx
+                            .and_then(|i| self.model.items().get(i))
+                            .map(|item| item.app_id.clone());
+                    }
+                }
+                DockWindowEvent::ContextMenuSelected(action) => {
+                    let hit_idx = self.menu_app_id.take().and_then(|id| {
+                        self.model.items().iter().position(|item| item.app_id == id)
+                    });
+                    match action {
+                        ContextMenuAction::PinItem => {
+                            if let Some(idx) = hit_idx
+                                && self.model.pin_item(idx)
+                            {
                                 self.save_config();
-                                self.has_live_frame = false;
+                                self.ensure_all_icons();
                                 self.refresh_geometry_and_buffers();
                                 self.render_and_present(window);
                             }
-                            ContextMenuAction::ToggleAutostart => {
-                                let next = !is_autostart_enabled();
-                                let _ = set_autostart_enabled(next);
-                            }
-                            ContextMenuAction::ToggleTheme => {
-                                let next_mode = match self.theme.mode {
-                                    DockThemeMode::Light => DockThemeMode::Dark,
-                                    DockThemeMode::Dark => DockThemeMode::Light,
-                                };
-                                self.theme = DockTheme::from_mode(next_mode).with_overrides(
-                                    self.theme.base_icon_size,
-                                    self.theme.max_magnification,
-                                );
+                        }
+                        ContextMenuAction::UnpinItem => {
+                            if let Some(idx) = hit_idx
+                                && self.model.unpin_item(idx)
+                            {
                                 self.save_config();
+                                self.ensure_all_icons();
+                                self.refresh_geometry_and_buffers();
                                 self.render_and_present(window);
                             }
-                            ContextMenuAction::ExitShell => {
-                                self.taskbar.restore();
-                                window.request_quit();
+                        }
+                        ContextMenuAction::CloseWindow => {
+                            if let Some(idx) = hit_idx
+                                && let Some(win_id) =
+                                    self.model.items().get(idx).and_then(|i| i.primary_window())
+                            {
+                                let _ = self.tracker.close_window(win_id);
                             }
+                        }
+                        ContextMenuAction::ToggleReplaceTaskbar => {
+                            self.replace_taskbar = !self.replace_taskbar;
+                            if self.replace_taskbar {
+                                self.taskbar.activate(self.monitor);
+                            } else {
+                                self.taskbar.restore();
+                            }
+                            self.monitor = primary_monitor_metrics();
+                            self.save_config();
+                            self.refresh_geometry_and_buffers();
+                            self.render_and_present(window);
+                        }
+                        ContextMenuAction::ToggleAutostart => {
+                            let next = !is_autostart_enabled();
+                            let _ = set_autostart_enabled(next);
+                        }
+                        ContextMenuAction::ToggleTheme => {
+                            let next_mode = match self.theme.mode {
+                                DockThemeMode::Light => DockThemeMode::Dark,
+                                DockThemeMode::Dark => DockThemeMode::Light,
+                            };
+                            self.theme = DockTheme::from_mode(next_mode).with_overrides(
+                                self.theme.base_icon_size,
+                                self.theme.max_magnification,
+                            );
+                            self.menu_styler
+                                .set_dark_mode(self.theme.mode == DockThemeMode::Dark);
+                            self.save_config();
+                            self.render_and_present(window);
+                        }
+                        ContextMenuAction::ExitShell => {
+                            self.taskbar.restore();
+                            window.request_quit();
                         }
                     }
                 }
@@ -632,9 +656,6 @@ mod windows_app {
                         || (next_mon.dpi_scale - self.monitor.dpi_scale).abs() > 1e-3;
                     self.monitor = next_mon;
                     if screen_changed {
-                        let _ = self.wallpaper_backdrop.refresh(self.monitor);
-                        self.live_backdrop.reset_for_monitor(self.monitor);
-                        self.has_live_frame = false;
                         self.apply_appbar_if_enabled();
                         self.refresh_geometry_and_buffers();
                         self.render_and_present(window);
@@ -696,9 +717,12 @@ mod windows_app {
         );
         let initial_rect = DockApp::compute_window_rect(monitor, cw, ch, &theme, replace_taskbar);
 
-        // 3. Create raw layered Win32 Dock window (with WDA_EXCLUDEFROMCAPTURE).
+        // 3. Create the shader presenter and the separate native input window.
         let mut window =
             LayeredDockWindow::create(initial_rect).context("failed to create Dock window")?;
+        if let Some(error) = window.gpu_glass_error() {
+            diag_log(&format!("Dock glass fallback: {error}"));
+        }
 
         // 4. Register emergency exit hotkey (`Ctrl+Alt+Shift+F11`) and live window hooks.
         let _hotkey = EmergencyHotkeyGuard::register(window.hwnd()).ok();
@@ -712,15 +736,10 @@ mod windows_app {
             monitor = primary_monitor_metrics();
         }
 
-        // 6. Initialize both Level 2 live DXGI Desktop Duplication AND Level 1 WIC wallpaper fallback.
-        let mut wallpaper_backdrop = Win32WallpaperBackdrop::new();
-        let _ = wallpaper_backdrop.refresh(monitor);
-        let mut live_backdrop = DxgiLiveBackdrop::new();
-        live_backdrop.reset_for_monitor(monitor);
+        let rect = DockApp::compute_window_rect(monitor, cw, ch, &theme, replace_taskbar);
 
         // 7. Settle initial UI springs so the very first frame is crisp and idle.
         let mut ui = DockUiState::new();
-        let rect = DockApp::compute_window_rect(monitor, cw, ch, &theme, replace_taskbar);
         let canvas_size = (rect.width as u32, rect.height as u32);
         for _ in 0..90 {
             ui.step(
@@ -740,6 +759,8 @@ mod windows_app {
             canvas_size,
         );
 
+        let menu_styler = Win32MenuStylerGuard::install(theme.mode == DockThemeMode::Dark);
+
         let pixel_count = (rect.width as usize) * (rect.height as usize);
         let mut app = DockApp {
             shell_pid,
@@ -752,38 +773,36 @@ mod windows_app {
             model,
             ui,
             scene: initial_scene,
-            renderer: TidalGlassDockRenderer::new(),
             tracker,
             icons: Win32IconProvider::new(),
-            icon_keys: Vec::with_capacity(24),
-            wallpaper_backdrop,
-            live_backdrop,
-            has_live_frame: false,
-            backdrop_version: 0,
+            icon_keys: Vec::with_capacity(16),
+            menu_app_id: None,
             is_hovering: false,
             is_animating: false,
             appbar,
             taskbar,
+            menu_styler,
             sentinel: SentinelGuard::spawn(),
             last_tick: Instant::now(),
             started_at: Instant::now(),
             smoke_test_ms: cli.smoke_test_ms,
-            backdrop_buf: vec![0u32; pixel_count],
+            hit_mask: vec![0u32; pixel_count],
             frame_buf: vec![0u32; pixel_count],
         };
 
         app.ensure_all_icons();
-        app.refresh_backdrop_force();
 
-        // 8. Present initial Dock frame and enter blocking event-driven Win32 loop.
+        // 8. Present initial Dock frame (keep hot render pages resident — no working-set eviction
+        //    so the very first hover & right-click are 100% page-fault free!) and enter event loop.
         app.render_and_present(&mut window);
         let opaque_px = app.frame_buf.iter().filter(|&&p| (p >> 24) > 0).count();
         diag_log(&format!(
-            "started: monitor={:?} dock_rect={:?} items={} live_dxgi={} visible_px={}/{}",
+            "started: monitor={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} foreground_px={}/{}",
             app.monitor.screen_rect,
             app.window_rect,
             app.model.items().len(),
-            app.live_backdrop.is_active(),
+            window.is_dcomp_active(),
+            window.has_gpu_glass(),
             opaque_px,
             app.frame_buf.len()
         ));

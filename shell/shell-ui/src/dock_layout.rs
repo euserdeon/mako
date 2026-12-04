@@ -89,7 +89,7 @@ pub struct HoverBlobLayout {
 }
 
 /// Complete frame description passed from `shell-ui` to `shell-render`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DockRenderScene {
     pub canvas_width: u32,
     pub canvas_height: u32,
@@ -214,6 +214,10 @@ impl DockUiState {
     /// Updates hover cursor in canvas-local coordinates. Pass `None` when the pointer leaves.
     pub fn set_hover(&mut self, pos: Option<(f32, f32)>) {
         self.hover_pos = pos;
+    }
+
+    pub fn dismiss_tooltip_immediately(&mut self) {
+        self.tooltip_alpha = Spring1D::new(0.0);
     }
 
     /// Triggers a macOS-style spring launch/focus bounce on item `index`.
@@ -390,6 +394,21 @@ impl DockUiState {
         theme: &DockTheme,
         canvas_size: (u32, u32),
     ) -> DockRenderScene {
+        let mut scene = DockRenderScene::default();
+        self.update_scene(&mut scene, items, pinned_count, has_separator, theme, canvas_size);
+        scene
+    }
+
+    /// Updates an existing scene while retaining its icon layout storage.
+    pub fn update_scene(
+        &self,
+        scene: &mut DockRenderScene,
+        items: &[DockItem],
+        pinned_count: usize,
+        has_separator: bool,
+        theme: &DockTheme,
+        canvas_size: (u32, u32),
+    ) {
         let (canvas_width, canvas_height) = canvas_size;
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 5.0;
         let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32;
@@ -422,7 +441,8 @@ impl DockUiState {
         let dot_y = pill_bottom - 5.2;
 
         let mut cur_x = (canvas_width as f32 - live_content_w) * 0.5;
-        let mut icons = Vec::with_capacity(items.len());
+        scene.icons.clear();
+        scene.icons.reserve(items.len());
         let mut separator = None;
 
         for (i, item) in items.iter().enumerate() {
@@ -439,7 +459,7 @@ impl DockUiState {
             let icon_y = baseline_y - size - st.lift_y.value + bounce_up;
             let rect = RectF::new(cur_x, icon_y, size, size);
 
-            icons.push(IconSlotLayout {
+            scene.icons.push(IconSlotLayout {
                 item_index: i,
                 rect,
                 scale: st.scale.value,
@@ -451,17 +471,14 @@ impl DockUiState {
             cur_x += size + theme.icon_gap;
         }
 
-        DockRenderScene {
-            canvas_width,
-            canvas_height,
-            pill_rect,
-            pill_corner_radius,
-            hover_blob: None,
-            separator,
-            icons,
-            tooltip: None,
-            hovered_index: self.hovered_index,
-        }
+        scene.canvas_width = canvas_width;
+        scene.canvas_height = canvas_height;
+        scene.pill_rect = pill_rect;
+        scene.pill_corner_radius = pill_corner_radius;
+        scene.hover_blob = None;
+        scene.separator = separator;
+        scene.tooltip = None;
+        scene.hovered_index = self.hovered_index;
     }
 
     /// Hit-tests canvas-local point `(x, y)` against the current `DockRenderScene`.

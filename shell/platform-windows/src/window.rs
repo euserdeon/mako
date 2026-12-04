@@ -1,41 +1,55 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
-use shell_core::ScreenRect;
+use shell_core::{DockTheme, ScreenRect};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HDC, HGDIOBJ, ReleaseDC, ScreenToClient, SelectObject, ValidateRect,
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
 };
-use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, ClientToScreen,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, ExtCreateRegion,
+    GetDC, HBITMAP, HDC, HGDIOBJ, OffsetRgn, RDH_RECTANGLES, RGNDATA, RGNDATAHEADER, ReleaseDC,
+    ScreenToClient, SelectObject, SetWindowRgn, ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassExW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetTimer,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
+use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::dock_glass::GpuDockGlass;
+use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu};
 use crate::hotkey::EMERGENCY_HOTKEY_ID;
+use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::tracker::WM_APP_WINDOWS_DIRTY;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const ANIM_TIMER_ID: usize = 1;
+const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
 const HEARTBEAT_TIMER_ID: usize = 2;
-const LIVE_BACKDROP_TIMER_ID: usize = 3;
 
 /// High-level events dispatched by the Win32 layered Dock window.
 #[derive(Debug, Clone, Copy)]
@@ -49,8 +63,9 @@ pub enum DockWindowEvent {
         screen_x: i32,
         screen_y: i32,
     },
+    ContextMenuSelected(ContextMenuAction),
     AnimationTick,
-    LiveBackdropTick,
+    LiveFrameReady,
     HeartbeatTick,
     WindowsDirty,
     DisplayOrWallpaperChanged,
@@ -76,6 +91,15 @@ pub struct ContextMenuState {
     pub item_state: Option<(bool, bool)>,
     pub replace_taskbar: bool,
     pub autostart_enabled: bool,
+}
+
+struct PendingContextMenu {
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    theme: DockTheme,
+    dpi_scale: f32,
+    state: ContextMenuState,
+    dcomp_ctx: Option<Rc<DCompContext>>,
 }
 
 /// Callback interface implemented by `shell-bin` to drive the Win32 Dock window safely.
@@ -184,12 +208,229 @@ impl Drop for LayeredDib {
     }
 }
 
-/// Raw Win32 per-pixel-alpha layered window for the Tidal Glass Dock (ADR D2: zero `winit`).
+struct VsyncPacerState {
+    /// `(animating, stop)` guarded by condvar for 0.00% idle CPU when springs are settled.
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+    pending: AtomicBool,
+}
+
+/// Hardware DWM VSync pacer (`DwmFlush`) delivering exact monitor refresh rate (60/120/144/240 Hz)
+/// for hover/magnification springs instead of Win32 `SetTimer` (which Windows clamps to 10 ms!).
+struct DwmVsyncPacer {
+    shared: Arc<VsyncPacerState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl DwmVsyncPacer {
+    fn new(hwnd: HWND) -> Self {
+        let shared = Arc::new(VsyncPacerState {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+            pending: AtomicBool::new(false),
+        });
+        let bg = Arc::clone(&shared);
+        let hwnd_raw = hwnd.0 as isize;
+        let worker = std::thread::Builder::new()
+            .name("mako-dwm-vsync".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                // SAFETY: Slightly elevate VSync wakeup priority; thread is parked at 0% CPU when idle.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+                loop {
+                    {
+                        let Ok(mut guard) = bg.state.lock() else {
+                            break;
+                        };
+                        while !guard.0 && !guard.1 {
+                            guard = match bg.cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.1 {
+                            break;
+                        }
+                    }
+
+                    // SAFETY: Blocks until the exact next DWM hardware VSync (120.00 Hz on 120 Hz display!).
+                    if unsafe { DwmFlush() }.is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+
+                    let still_active = bg.state.lock().is_ok_and(|g| g.0 && !g.1);
+                    if !still_active {
+                        continue;
+                    }
+
+                    if bg
+                        .pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let h = HWND(hwnd_raw as *mut c_void);
+                        // SAFETY: Posts coalesced VSync animation tick to our own Dock window.
+                        let _ =
+                            unsafe { PostMessageW(Some(h), WM_APP_ANIM_VSYNC, WPARAM(0), LPARAM(0)) };
+                    }
+                }
+            })
+            .ok();
+        Self { shared, worker }
+    }
+
+    fn set_active(&self, active: bool) {
+        if let Ok(mut g) = self.shared.state.lock()
+            && g.0 != active
+        {
+            g.0 = active;
+            if active {
+                self.shared.pending.store(false, Ordering::Release);
+                self.shared.cv.notify_one();
+            }
+        }
+    }
+
+    fn clear_pending(&self) {
+        self.shared.pending.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for DwmVsyncPacer {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.shared.state.lock() {
+            g.0 = false;
+            g.1 = true;
+            self.shared.cv.notify_one();
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+const REGION_HEADER_WORDS: usize = size_of::<RGNDATAHEADER>() / size_of::<i32>();
+
+/// The native input region tracks the rendered pill and icon silhouettes.
+struct DockHitRegion {
+    pending: Vec<i32>,
+    installed: Vec<i32>,
+    offset: (i32, i32),
+}
+
+impl DockHitRegion {
+    fn new(height: i32) -> Self {
+        let capacity = REGION_HEADER_WORDS + 64 * height.max(1) as usize;
+        Self {
+            pending: Vec::with_capacity(capacity),
+            installed: Vec::with_capacity(capacity),
+            offset: (0, 0),
+        }
+    }
+
+    fn prepare(&mut self, canvas: ScreenRect, glass_mask: &[u32], foreground: &[u32]) {
+        self.pending.clear();
+        let (w, h) = (canvas.width.max(0) as usize, canvas.height.max(0) as usize);
+        let Some(total) = w.checked_mul(h).filter(|&n| n > 0 && n <= foreground.len()) else {
+            return;
+        };
+        let Some(mask) = glass_mask.get(..total) else {
+            return;
+        };
+        self.pending.resize(REGION_HEADER_WORDS, 0);
+        let (mut left, mut top, mut right, mut bottom) = (canvas.width, canvas.height, 0, 0);
+        for (y, (glass, overlay)) in mask
+            .chunks_exact(w)
+            .zip(foreground[..total].chunks_exact(w))
+            .enumerate()
+        {
+            // Outside the mask, only substantial icon coverage accepts clicks. Shadows pass through.
+            let inside = |x: usize| glass[x] >> 24 >= 128 || overlay[x] >> 24 >= 192;
+            let mut x = 0;
+            while x < w {
+                if !inside(x) {
+                    x += 1;
+                    continue;
+                }
+                let start = x as i32;
+                x += 1;
+                while x < w && inside(x) {
+                    x += 1;
+                }
+                let (end, row) = (x as i32, y as i32);
+                self.pending.extend_from_slice(&[start, row, end, row + 1]);
+                left = left.min(start);
+                top = top.min(row);
+                right = right.max(end);
+                bottom = row + 1;
+            }
+        }
+        let rect_words = self.pending.len() - REGION_HEADER_WORDS;
+        if rect_words == 0 {
+            self.pending.clear();
+            return;
+        }
+        self.pending[..REGION_HEADER_WORDS].copy_from_slice(&[
+            size_of::<RGNDATAHEADER>() as i32,
+            RDH_RECTANGLES as i32,
+            (rect_words / 4) as i32,
+            (rect_words * size_of::<i32>()) as i32,
+            left,
+            top,
+            right,
+            bottom,
+        ]);
+    }
+
+    fn install(&mut self, input: HWND, offset: (i32, i32)) -> bool {
+        if self.pending == self.installed && self.offset == offset {
+            return true;
+        }
+        // SAFETY: The aligned buffer contains a RGNDATAHEADER followed by sorted RECTs.
+        let region = unsafe {
+            ExtCreateRegion(
+                None,
+                size_of_val(self.pending.as_slice()) as u32,
+                self.pending.as_ptr().cast::<RGNDATA>(),
+            )
+        };
+        if region.is_invalid() {
+            return false;
+        }
+        // SAFETY: The caller owns the region until a successful SetWindowRgn transfers it.
+        if unsafe {
+            OffsetRgn(region, offset.0, offset.1).0 == 0
+                || SetWindowRgn(input, Some(region), false) == 0
+        } {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(region.0));
+            }
+            return false;
+        }
+        self.installed.clone_from(&self.pending);
+        self.offset = offset;
+        true
+    }
+}
+
+/// The visual window is disabled for input. A separate, invisible HWND accepts hits inside its region.
 pub struct LayeredDockWindow {
     hwnd: HWND,
+    input_hwnd: HWND,
+    hit_region: DockHitRegion,
+    dcomp_ctx: Option<Rc<DCompContext>>,
+    dcomp_surface: Option<DCompWindowSurface>,
+    gpu_glass: Option<Box<GpuDockGlass>>,
+    gpu_glass_error: Option<String>,
+    last_visual_rect: ScreenRect,
+    last_input_rect: ScreenRect,
     dib: Option<LayeredDib>,
-    anim_timer_active: bool,
+    vsync_pacer: DwmVsyncPacer,
     tracking_mouse_leave: bool,
+    pending_context_menu: Option<PendingContextMenu>,
+    context_menu_open: bool,
 }
 
 impl LayeredDockWindow {
@@ -219,45 +460,140 @@ impl LayeredDockWindow {
             RegisterClassExW(&wc);
         }
 
-        let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        // SAFETY: Creates a borderless transparent top-most popup window.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                class_name,
-                w!("Mako Shell Dock"),
-                WS_POPUP,
-                initial_rect.x,
-                initial_rect.y,
-                initial_rect.width.max(1),
-                initial_rect.height.max(1),
-                None,
-                None,
-                Some(hmodule.into()),
-                None,
-            )
-        }
-        .map_err(|e| PortError::OsError {
-            op: "CreateWindowExW",
-            message: e.to_string(),
-        })?;
+        let base_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let create_window = |style, title, window_style| {
+            // SAFETY: Creates an owned top-level window on the Dock UI thread.
+            unsafe {
+                CreateWindowExW(
+                    base_style | style,
+                    class_name,
+                    title,
+                    window_style,
+                    initial_rect.x,
+                    initial_rect.y,
+                    initial_rect.width.max(1),
+                    initial_rect.height.max(1),
+                    None,
+                    None,
+                    Some(hmodule.into()),
+                    None,
+                )
+            }
+            .map_err(|e| PortError::OsError {
+                op: "CreateWindowExW",
+                message: e.to_string(),
+            })
+        };
 
-        // SAFETY: Exclude our Dock from DXGI screen capture so real-time refraction behind the
-        // Dock never captures the Dock itself (Windows 10 2004+ / Windows 11).
+        let dcomp_ctx = DCompContext::for_dock(initial_rect).map(Rc::new);
+        let mut gpu_glass = None;
+        let mut gpu_glass_error = None;
+        let mut dcomp_surface = None;
+        let mut visual = None;
+        if let Some(ctx) = &dcomp_ctx {
+            let hwnd = create_window(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                w!("Mako Shell Dock"),
+                WS_POPUP | WS_DISABLED,
+            )?;
+            // SAFETY: Initializes the layered canvas before showing it. Pairing WS_EX_LAYERED
+            // and WS_EX_TRANSPARENT lets Windows route clicks through this top-level window.
+            match unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) } {
+                Ok(()) => {
+                    // SAFETY: This top-level visual HWND belongs to this process. If DWM
+                    // cannot exclude it, the shader keeps a translucent material with no capture.
+                    let affinity = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+                    if let Err(error) = &affinity {
+                        gpu_glass_error = Some(format!("Dock capture exclusion: {error}"));
+                    }
+                    match GpuDockGlass::new(ctx, hwnd, initial_rect, affinity.is_ok()) {
+                        Ok(glass) => gpu_glass = Some(Box::new(glass)),
+                        Err(error) => {
+                            gpu_glass_error = Some(error.to_string());
+                            dcomp_surface = ctx.create_surface(
+                                hwnd,
+                                initial_rect.width.max(1) as u32,
+                                initial_rect.height.max(1) as u32,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Err(error) => gpu_glass_error = Some(error.to_string()),
+            }
+            if gpu_glass.is_some() || dcomp_surface.is_some() {
+                visual = Some(hwnd);
+            } else {
+                // SAFETY: This window has no presenter attached.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        } else {
+            gpu_glass_error = Some("D3D11 is unavailable".to_owned());
+        }
+
+        let hwnd = match visual {
+            Some(hwnd) => hwnd,
+            None => create_window(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                w!("Mako Shell Dock"),
+                WS_POPUP | WS_DISABLED,
+            )?,
+        };
+        let input_hwnd = match create_window(
+            WS_EX_NOREDIRECTIONBITMAP,
+            w!("Mako Shell Dock Input"),
+            WS_POPUP,
+        ) {
+            Ok(input) => input,
+            Err(error) => {
+                drop(gpu_glass);
+                drop(dcomp_surface);
+                // SAFETY: Presenters have been dropped and the window has no event-loop context.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(error);
+            }
+        };
+
+        // SAFETY: Both top-level HWNDs are owned by this UI thread.
         unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let disable_transitions: i32 = 1;
+            for window in [hwnd, input_hwnd] {
+                let _ = DwmSetWindowAttribute(
+                    window,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&disable_transitions as *const i32).cast::<c_void>(),
+                    size_of::<i32>() as u32,
+                );
+            }
+        }
+
+        unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             // Low-frequency 100ms watchdog heartbeat timer (detects UI freezes >= 250ms).
             let _ = SetTimer(Some(hwnd), HEARTBEAT_TIMER_ID, 100, None);
-            // Live DXGI backdrop poll (~30 Hz when idle; ~5us no-op when desktop behind Dock is static).
-            let _ = SetTimer(Some(hwnd), LIVE_BACKDROP_TIMER_ID, 33, None);
         }
+
+        let vsync_pacer = DwmVsyncPacer::new(hwnd);
 
         Ok(Self {
             hwnd,
+            input_hwnd,
+            hit_region: DockHitRegion::new(initial_rect.height),
+            dcomp_ctx,
+            dcomp_surface,
+            gpu_glass,
+            gpu_glass_error,
+            last_visual_rect: initial_rect,
+            last_input_rect: ScreenRect::new(0, 0, 0, 0),
             dib: None,
-            anim_timer_active: false,
+            vsync_pacer,
             tracking_mouse_leave: false,
+            pending_context_menu: None,
+            context_menu_open: false,
         })
     }
 
@@ -265,10 +601,139 @@ impl LayeredDockWindow {
         self.hwnd
     }
 
-    /// Commits a premultiplied `0xAARRGGBB` pixel buffer to DWM via `UpdateLayeredWindow`.
-    pub fn present(&mut self, rect: ScreenRect, premul_bgra: &[u32]) -> Result<(), PortError> {
+    /// Returns `true` when the Dock is presenting via native GPU DirectComposition Flip-Model.
+    pub fn is_dcomp_active(&self) -> bool {
+        self.dcomp_surface.is_some() || self.gpu_glass.is_some()
+    }
+
+    pub fn has_gpu_glass(&self) -> bool {
+        self.gpu_glass.is_some()
+    }
+
+    pub fn gpu_glass_error(&self) -> Option<&str> {
+        self.gpu_glass_error.as_deref()
+    }
+
+    pub fn present_gpu_scene(
+        &mut self,
+        rect: ScreenRect,
+        pill: [f32; 4],
+        radius: f32,
+        theme: &DockTheme,
+        mask: &[u32],
+        overlay: &[u32],
+    ) -> Result<(), PortError> {
+        self.position_visual(rect);
+        let glass = self
+            .gpu_glass
+            .as_mut()
+            .ok_or(PortError::Unsupported("D3D11 Dock glass"))?;
+        self.hit_region.prepare(rect, mask, overlay);
+        glass
+            .present_scene(rect, pill, radius, theme, overlay)
+            .map_err(|error| PortError::OsError {
+                op: "D3D11 Dock scene",
+                message: error.to_string(),
+            })?;
+        Ok(())
+    }
+
+    pub fn present_gpu_backdrop(&mut self) -> Result<(), PortError> {
+        if let Some(glass) = &mut self.gpu_glass {
+            glass.present_backdrop().map_err(|error| PortError::OsError {
+                op: "D3D11 Dock backdrop",
+                message: error.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn position_visual(&mut self, rect: ScreenRect) {
+        if rect != self.last_visual_rect {
+            self.last_visual_rect = rect;
+            // SAFETY: Updates visual canvas geometry without stealing focus.
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    rect.x,
+                    rect.y,
+                    rect.width.max(1),
+                    rect.height.max(1),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+
+    /// Positions the input HWND and installs the shape of the last rendered frame.
+    pub fn set_interactive_rect(&mut self, rect: ScreenRect) {
+        let canvas = self.last_visual_rect;
+        if !rect.is_empty()
+            && let Some(&[left, top, right, bottom]) = self.hit_region.pending.get(4..8)
+        {
+            let x = rect.x.min(canvas.x + left);
+            let y = rect.y.min(canvas.y + top);
+            let bounds = ScreenRect::new(
+                x,
+                y,
+                rect.right().max(canvas.x + right) - x,
+                rect.bottom().max(canvas.y + bottom) - y,
+            );
+            let offset = (canvas.x - x, canvas.y - y);
+            if self.hit_region.install(self.input_hwnd, offset)
+                && (bounds == self.last_input_rect
+                    || unsafe {
+                        SetWindowPos(
+                            self.input_hwnd,
+                            None,
+                            x,
+                            y,
+                            bounds.width,
+                            bounds.height,
+                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                        )
+                    }
+                    .is_ok())
+            {
+                self.last_input_rect = bounds;
+                return;
+            }
+        }
+        // SAFETY: Hide the input HWND if no correct region can be installed.
+        if !self.last_input_rect.is_empty() {
+            unsafe {
+                let _ = ShowWindow(self.input_hwnd, SW_HIDE);
+            }
+            self.last_input_rect = ScreenRect::default();
+        }
+    }
+
+    /// Commits a premultiplied `0xAARRGGBB` pixel buffer to DWM via native GPU DirectComposition
+    /// Flip-Model (or falls back to `UpdateLayeredWindow` if DComp is unavailable).
+    pub fn present_flat_scene(
+        &mut self,
+        rect: ScreenRect,
+        mask: &[u32],
+        premul_bgra: &[u32],
+    ) -> Result<(), PortError> {
         let w = rect.width.max(1) as u32;
         let h = rect.height.max(1) as u32;
+
+        if self.dcomp_surface.is_some() {
+            self.position_visual(rect);
+        }
+        if let Some(ref mut surface) = self.dcomp_surface {
+            if surface.present_premul_bgra(premul_bgra, w, h, 0) {
+                self.hit_region.prepare(rect, mask, premul_bgra);
+                return Ok(());
+            }
+            return Err(PortError::OsError {
+                op: "DCompPresent",
+                message: "DirectComposition swapchain present failed".to_string(),
+            });
+        }
+
         let first_present = self.dib.is_none();
         let needs_alloc = self
             .dib
@@ -327,6 +792,8 @@ impl LayeredDockWindow {
             op: "UpdateLayeredWindow",
             message: e.to_string(),
         })?;
+        self.last_visual_rect = rect;
+        self.hit_region.prepare(rect, mask, premul_bgra);
 
         if first_present {
             // SAFETY: Ensures DWM composites the layered Dock window on top without stealing focus.
@@ -345,24 +812,10 @@ impl LayeredDockWindow {
         Ok(())
     }
 
-    /// Starts a crisp high-resolution animation timer only while springs are moving.
+    /// Wakes/parks the `DwmFlush()` hardware VSync pacer so springs run at exact monitor Hz (120/144 Hz)
+    /// while animating and sleep at 0.00% CPU when settled.
     pub fn set_animating(&mut self, animating: bool) {
-        if animating && !self.anim_timer_active {
-            // SAFETY: Requests 1ms timer precision strictly during active hover/bounce animation
-            // (~120–144 FPS cadence on high-refresh displays, 0% CPU when settled).
-            unsafe {
-                let _ = timeBeginPeriod(1);
-                let _ = SetTimer(Some(self.hwnd), ANIM_TIMER_ID, 7, None);
-            }
-            self.anim_timer_active = true;
-        } else if !animating && self.anim_timer_active {
-            // SAFETY: Stops the animation timer and restores OS default timer resolution (~0% idle CPU).
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER_ID);
-                let _ = timeEndPeriod(1);
-            }
-            self.anim_timer_active = false;
-        }
+        self.vsync_pacer.set_active(animating);
     }
 
     /// Requests a clean exit of the Win32 message loop.
@@ -373,13 +826,87 @@ impl LayeredDockWindow {
         }
     }
 
-    /// Displays a native Win32 context menu at `(screen_x, screen_y)` for a Dock item or background.
-    pub fn show_context_menu(
-        &self,
-        screen_x: i32,
-        screen_y: i32,
+    /// Displays a 120 Hz liquid-animated Tidal Glass context menu floating cleanly above
+    /// `(anchor_x, anchor_top_y)` without ever overlapping the Dock or its icons.
+    pub fn queue_context_menu(
+        &mut self,
+        anchor_x: i32,
+        anchor_top_y: i32,
+        monitor_rect: ScreenRect,
+        theme: &DockTheme,
+        dpi_scale: f32,
         state: ContextMenuState,
-    ) -> Option<ContextMenuAction> {
+    ) -> bool {
+        if self.context_menu_open {
+            return false;
+        }
+        self.pending_context_menu = Some(PendingContextMenu {
+            anchor: (anchor_x, anchor_top_y),
+            monitor_rect,
+            theme: theme.clone(),
+            dpi_scale,
+            state,
+            dcomp_ctx: self.dcomp_ctx.clone(),
+        });
+        true
+    }
+
+    /// Runs the blocking event-driven Win32 message loop until `PostQuitMessage`.
+    pub fn run_event_loop(mut self, handler: &mut dyn DockWindowHandler) {
+        let hwnd = self.hwnd;
+        let input_hwnd = self.input_hwnd;
+        let ctx = RefCell::new(WndProcContext {
+            window: &mut self,
+            handler,
+        });
+        let ctx_ptr = (&raw const ctx) as isize;
+
+        // SAFETY: `ctx` stays on this UI thread and is detached before the loop returns.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr);
+            SetWindowLongPtrW(input_hwnd, GWLP_USERDATA, ctx_ptr);
+        }
+
+        let mut msg = MSG::default();
+        // SAFETY: Standard blocking message pump on the window's owner thread.
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let pending = ctx.borrow_mut().window.pending_context_menu.take();
+            if let Some(menu) = pending {
+                ctx.borrow_mut().window.context_menu_open = true;
+                // The popup pumps messages from this thread. Run it with no handler or window
+                // borrow held so Dock animation/input can still process queued messages.
+                let action = menu.show();
+                let mut context = ctx.borrow_mut();
+                let WndProcContext { window, handler } = &mut *context;
+                window.context_menu_open = false;
+                if let Some(action) = action {
+                    handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
+                }
+            }
+        }
+
+        // SAFETY: The HWNDs remain alive while userdata is cleared.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            SetWindowLongPtrW(input_hwnd, GWLP_USERDATA, 0);
+        }
+    }
+}
+
+impl PendingContextMenu {
+    fn show(self) -> Option<ContextMenuAction> {
+        let Self {
+            anchor,
+            monitor_rect,
+            theme,
+            dpi_scale,
+            state,
+            dcomp_ctx,
+        } = self;
         const CMD_PIN: u32 = 1001;
         const CMD_UNPIN: u32 = 1002;
         const CMD_CLOSE: u32 = 1003;
@@ -388,135 +915,123 @@ impl LayeredDockWindow {
         const CMD_AUTOSTART: u32 = 1006;
         const CMD_EXIT: u32 = 1007;
 
-        // SAFETY: Creates a temporary popup menu, always destroyed before returning.
-        let hmenu = unsafe { CreatePopupMenu() }.ok()?;
-
-        // SAFETY: All strings are static NUL-terminated UTF-16 literals via `w!`.
-        unsafe {
-            if let Some((is_pinned, is_running)) = state.item_state {
-                if is_pinned {
-                    let _ = AppendMenuW(hmenu, MF_STRING, CMD_UNPIN as usize, w!("Remove from Dock"));
-                } else {
-                    let _ = AppendMenuW(hmenu, MF_STRING, CMD_PIN as usize, w!("Pin to Dock"));
-                }
-                if is_running {
-                    let _ = AppendMenuW(hmenu, MF_STRING, CMD_CLOSE as usize, w!("Close Window"));
-                }
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let mut entries = Vec::with_capacity(10);
+        if let Some((is_pinned, is_running)) = state.item_state {
+            if is_pinned {
+                entries.push(GlassMenuEntry::Item {
+                    id: CMD_UNPIN,
+                    label: "Remove from Dock".to_string(),
+                    icon: GlassMenuIcon::Unpin,
+                    checked: false,
+                    destructive: false,
+                });
+            } else {
+                entries.push(GlassMenuEntry::Item {
+                    id: CMD_PIN,
+                    label: "Pin to Dock".to_string(),
+                    icon: GlassMenuIcon::Pin,
+                    checked: false,
+                    destructive: false,
+                });
             }
-            let taskbar_flags = MF_STRING
-                | if state.replace_taskbar {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            let _ = AppendMenuW(
-                hmenu,
-                taskbar_flags,
-                CMD_REPLACE_TASKBAR as usize,
-                w!("Replace Windows Taskbar"),
-            );
-            let autostart_flags = MF_STRING
-                | if state.autostart_enabled {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            let _ = AppendMenuW(
-                hmenu,
-                autostart_flags,
-                CMD_AUTOSTART as usize,
-                w!("Start with Windows"),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                CMD_THEME as usize,
-                w!("Switch Theme (Light / Dark)"),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                CMD_EXIT as usize,
-                w!("Quit & Restore Taskbar (Ctrl+Alt+Shift+F11)"),
-            );
-
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                hmenu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                screen_x,
-                screen_y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(hmenu);
-
-            match cmd.0 as u32 {
-                CMD_PIN => Some(ContextMenuAction::PinItem),
-                CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
-                CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
-                CMD_THEME => Some(ContextMenuAction::ToggleTheme),
-                CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
-                CMD_AUTOSTART => Some(ContextMenuAction::ToggleAutostart),
-                CMD_EXIT => Some(ContextMenuAction::ExitShell),
-                _ => None,
+            if is_running {
+                entries.push(GlassMenuEntry::Item {
+                    id: CMD_CLOSE,
+                    label: "Close Window".to_string(),
+                    icon: GlassMenuIcon::Close,
+                    checked: false,
+                    destructive: true,
+                });
             }
+            entries.push(GlassMenuEntry::Separator);
+        }
+
+        entries.push(GlassMenuEntry::Item {
+            id: CMD_REPLACE_TASKBAR,
+            label: "Replace Taskbar".to_string(),
+            icon: GlassMenuIcon::Taskbar,
+            checked: state.replace_taskbar,
+            destructive: false,
+        });
+        entries.push(GlassMenuEntry::Item {
+            id: CMD_AUTOSTART,
+            label: "Start at Login".to_string(),
+            icon: GlassMenuIcon::Autostart,
+            checked: state.autostart_enabled,
+            destructive: false,
+        });
+        entries.push(GlassMenuEntry::Item {
+            id: CMD_THEME,
+            label: "Appearance".to_string(),
+            icon: GlassMenuIcon::Appearance,
+            checked: false,
+            destructive: false,
+        });
+        entries.push(GlassMenuEntry::Separator);
+        entries.push(GlassMenuEntry::Item {
+            id: CMD_EXIT,
+            label: "Quit Mako".to_string(),
+            icon: GlassMenuIcon::Quit,
+            checked: false,
+            destructive: true,
+        });
+
+        let cmd = show_glass_context_menu(
+            anchor,
+            monitor_rect,
+            &theme,
+            dpi_scale,
+            &entries,
+            dcomp_ctx.as_deref(),
+        )?;
+        match cmd {
+            CMD_PIN => Some(ContextMenuAction::PinItem),
+            CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
+            CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
+            CMD_THEME => Some(ContextMenuAction::ToggleTheme),
+            CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
+            CMD_AUTOSTART => Some(ContextMenuAction::ToggleAutostart),
+            CMD_EXIT => Some(ContextMenuAction::ExitShell),
+            _ => None,
         }
     }
 
-    /// Runs the blocking event-driven Win32 message loop until `PostQuitMessage`.
-    pub fn run_event_loop(mut self, handler: &mut dyn DockWindowHandler) {
-        let mut ctx = WndProcContext {
-            window: &mut self,
-            handler,
-        };
-        let ctx_ptr = (&mut ctx as *mut WndProcContext<'_>) as isize;
-        let hwnd = ctx.window.hwnd;
-
-        // SAFETY: `ctx` lives on the stack for the entire duration of `GetMessageW` loop and is cleared before returning.
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr);
-        }
-
-        let mut msg = MSG::default();
-        // SAFETY: Standard Win32 blocking message pump (0% CPU when idle).
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-            // SAFETY: Dispatches retrieved message to `dock_wnd_proc`.
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-
-        // SAFETY: Clears `GWLP_USERDATA` before `ctx` drops off the stack.
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        }
-    }
 }
 
 impl Drop for LayeredDockWindow {
     fn drop(&mut self) {
-        if self.anim_timer_active {
-            // SAFETY: Restores timer resolution if dropped mid-animation.
-            unsafe {
-                let _ = timeEndPeriod(1);
-            }
-            self.anim_timer_active = false;
+        self.vsync_pacer.set_active(false);
+        // Drop DirectComposition surface cleanly BEFORE destroying the HWND.
+        self.gpu_glass = None;
+        self.dcomp_surface = None;
+        // SAFETY: The input window belongs to this UI thread and its context is detached.
+        unsafe {
+            let _ = DestroyWindow(self.input_hwnd);
         }
         if !self.hwnd.is_invalid() {
             // SAFETY: Stops timers and destroys the owned Win32 window.
             unsafe {
-                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER_ID);
                 let _ = KillTimer(Some(self.hwnd), HEARTBEAT_TIMER_ID);
-                let _ = KillTimer(Some(self.hwnd), LIVE_BACKDROP_TIMER_ID);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
     }
+}
+
+/// Converts a client-space coordinate `(x, y)` on `src_hwnd` (either the visual HWND or the
+/// interactive input HWND) into visual-canvas-local `(lx, ly)` plus screen `(sx, sy)`.
+#[inline]
+fn to_visual_and_screen_coords(src_hwnd: HWND, visual_hwnd: HWND, cx: i32, cy: i32) -> (f32, f32, i32, i32) {
+    let mut screen_pt = POINT { x: cx, y: cy };
+    // SAFETY: Maps `src_hwnd` client coords to screen space.
+    let _ = unsafe { ClientToScreen(src_hwnd, &mut screen_pt) };
+    if src_hwnd == visual_hwnd {
+        return (cx as f32, cy as f32, screen_pt.x, screen_pt.y);
+    }
+    let mut vis_pt = screen_pt;
+    // SAFETY: Maps screen coords into visual Dock canvas local space.
+    let _ = unsafe { ScreenToClient(visual_hwnd, &mut vis_pt) };
+    (vis_pt.x as f32, vis_pt.y as f32, screen_pt.x, screen_pt.y)
 }
 
 struct WndProcContext<'a> {
@@ -537,25 +1052,38 @@ unsafe extern "system" fn dock_wnd_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
-    // SAFETY: `raw` points to a live `WndProcContext` of the exact same concrete type on this UI thread.
-    let ctx = unsafe { &mut *(raw as *mut WndProcContext<'_>) };
+    // SAFETY: Both Dock HWNDs refer to the same live, thread-local RefCell.
+    let cell = unsafe { &*(raw as *const RefCell<WndProcContext<'_>>) };
+    let Ok(mut context) = cell.try_borrow_mut() else {
+        // SetWindowPos and other synchronous Win32 calls may reenter the window procedure.
+        if matches!(msg, WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED) {
+            // SAFETY: The app only needs the notification. Pointer-valued message data is transient.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    let ctx = &mut *context;
 
     match msg {
         WM_ERASEBKGND => {
-            // Never let GDI erase a layered `UpdateLayeredWindow` surface (prevents white flashes).
+            // Never let GDI erase a DirectComposition / layered surface (prevents white flashes).
             return LRESULT(1);
         }
         WM_PAINT => {
-            // SAFETY: Marks layered window client area valid without GDI repainting over alpha DIB.
+            // SAFETY: Marks client area valid without GDI repainting over GPU/layered alpha surface.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
             return LRESULT(0);
         }
         WM_NCHITTEST => {
+            if hwnd != ctx.window.input_hwnd {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut pt = POINT { x: sx, y: sy };
             // SAFETY: Converts screen point to window-local coordinates.
-            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let _ = unsafe { ScreenToClient(ctx.window.hwnd, &mut pt) };
             if ctx.handler.hit_test_interactive(pt.x as f32, pt.y as f32) {
                 return LRESULT(HTCLIENT as isize);
             }
@@ -574,8 +1102,9 @@ unsafe extern "system" fn dock_wnd_proc(
                     ctx.window.tracking_mouse_leave = true;
                 }
             }
-            let lx = (lparam.0 & 0xFFFF) as i16 as f32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::MouseMove(lx, ly));
             return LRESULT(0);
@@ -587,40 +1116,44 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let lx = (lparam.0 & 0xFFFF) as i16 as f32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::LeftClick(lx, ly));
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
-            let lx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut pt = POINT { x: lx, y: ly };
-            // SAFETY: Converts client point to screen point for `TrackPopupMenu`.
-            let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt) };
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (lx, ly, sx, sy) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
             ctx.handler.on_event(
                 ctx.window,
                 DockWindowEvent::RightClick {
-                    local_x: lx as f32,
-                    local_y: ly as f32,
-                    screen_x: pt.x,
-                    screen_y: pt.y,
+                    local_x: lx,
+                    local_y: ly,
+                    screen_x: sx,
+                    screen_y: sy,
                 },
             );
             return LRESULT(0);
         }
         WM_TIMER => {
-            if wparam.0 == ANIM_TIMER_ID {
-                ctx.handler
-                    .on_event(ctx.window, DockWindowEvent::AnimationTick);
-            } else if wparam.0 == LIVE_BACKDROP_TIMER_ID {
-                ctx.handler
-                    .on_event(ctx.window, DockWindowEvent::LiveBackdropTick);
-            } else if wparam.0 == HEARTBEAT_TIMER_ID {
+            if wparam.0 == HEARTBEAT_TIMER_ID {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::HeartbeatTick);
             }
+            return LRESULT(0);
+        }
+        WM_APP_ANIM_VSYNC => {
+            ctx.window.vsync_pacer.clear_pending();
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::AnimationTick);
+            return LRESULT(0);
+        }
+        WM_APP_LIVE_FRAME => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::LiveFrameReady);
             return LRESULT(0);
         }
         WM_APP_WINDOWS_DIRTY => {

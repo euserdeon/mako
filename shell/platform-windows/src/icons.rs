@@ -71,6 +71,17 @@ impl Win32IconProvider {
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.cache.shrink_to_fit();
+    }
+
+    /// Evicts cached icons for closed unpinned apps so RAM never grows unbounded over long uptime.
+    pub fn retain_keys(&mut self, active_keys: &[String]) {
+        let before = self.cache.len();
+        self.cache
+            .retain(|k, _| active_keys.iter().any(|ak| ak == k));
+        if self.cache.len() + 4 < before {
+            self.cache.shrink_to_fit();
+        }
     }
 
     /// Ensures the icon for `app_id` is cached and returns its normalized key (zero per-frame clone!).
@@ -84,9 +95,9 @@ impl Win32IconProvider {
         let key = app_id.to_ascii_lowercase();
         if !self.cache.contains_key(&key) {
             let raw = self.extract_best_icon(app_id, exec_path, window, desired_size);
-            // Pre-filter large 256px icons down to a razor-sharp 96x96 Retina mip once at cache
-            // time so per-frame Dock blitting stays 6x faster (120+ FPS) with zero aliasing.
-            let mip = downscale_area_premul(raw, 96);
+            // Pre-filter large 256px icons down to an exact 84x84 Retina mip once at cache
+            // time (matches max 1.75x magnification 1:1 while keeping RAM tiny and blit 6x faster).
+            let mip = downscale_area_premul(raw, 84);
             self.cache.insert(key.clone(), mip);
         }
         key

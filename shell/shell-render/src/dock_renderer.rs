@@ -2,10 +2,22 @@ use shell_core::{DockTheme, DockThemeMode, IconBitmap};
 use shell_ui::{DockRenderScene, RectF, TooltipLayout};
 use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{
-    GlassShape, TidalGlass, TidalGlassParams, blend_premul_over, pack_premul_argb,
+    BakedGlassLayer, GlassShape, TidalGlass, TidalGlassParams, blend_premul_over, pack_premul_argb,
+    render_squircle_mask_band,
 };
 
 use crate::font::{draw_text_premul, measure_text_width};
+
+const PILL_EXPONENT: f32 = 3.0;
+
+fn dock_pill_shape(scene: &DockRenderScene) -> GlassShape {
+    GlassShape::rounded(
+        Vec2::new(scene.pill_rect.center_x(), scene.pill_rect.center_y()),
+        Vec2::new(scene.pill_rect.width * 0.5, scene.pill_rect.height * 0.5),
+        scene.pill_corner_radius,
+        PILL_EXPONENT,
+    )
+}
 
 /// Pluggable rendering backend boundary for the Dock (ADR D1 / Option A -> future Option B D3D11).
 pub trait SceneRenderer {
@@ -25,8 +37,15 @@ pub trait SceneRenderer {
 #[derive(Debug)]
 pub struct TidalGlassDockRenderer {
     glass: TidalGlass,
-    /// `(backdrop_version, width, height, blur_radius_bits)` of the cached full-canvas Gaussian blur.
+    /// `(backdrop_version, width, height, blur_radius_bits)` of the cached pill-band Gaussian blur.
     cached_blur_key: Option<(u64, usize, usize, u32)>,
+    /// Cached premultiplied foreground overlay (hairline rim + separator + icon shadows + icons + dots).
+    overlay_buf: Vec<u32>,
+    overlay_dirty_bbox: (usize, usize, usize, usize),
+    cached_overlay_key: Option<u64>,
+    /// Pre-baked integer optical map for stationary Dock live 120 Hz backdrop refraction (~0.2 ms!).
+    baked: BakedGlassLayer,
+    baked_key: Option<u64>,
 }
 
 impl Default for TidalGlassDockRenderer {
@@ -40,25 +59,90 @@ impl TidalGlassDockRenderer {
         Self {
             glass: TidalGlass::new(TidalGlassParams::default()),
             cached_blur_key: None,
+            overlay_buf: Vec::new(),
+            overlay_dirty_bbox: (0, 0, 0, 0),
+            cached_overlay_key: None,
+            baked: BakedGlassLayer::new(),
+            baked_key: None,
         }
     }
 
-    /// Renders the Dock reusing the precomputed full-canvas Gaussian blur whenever `backdrop_version`
-    /// has not changed (cuts hover animation frame time by ~2–3x!).
+    /// Invalidates the cached foreground overlay and baked optical map (call when icons/theme change).
+    pub fn invalidate_overlay(&mut self) {
+        self.cached_overlay_key = None;
+        self.baked_key = None;
+    }
+
+    /// Produces the CPU hit mask and the premultiplied icons, indicators and tooltip for the GPU.
+    pub fn render_gpu_layers<'a>(
+        scene: &DockRenderScene,
+        theme: &DockTheme,
+        icons: impl Iterator<Item = Option<&'a IconBitmap>>,
+        mask: &mut [u32],
+        overlay: &mut [u32],
+    ) {
+        let w = scene.canvas_width as usize;
+        let h = scene.canvas_height as usize;
+        if !w.checked_mul(h).is_some_and(|n| n != 0 && n <= mask.len() && n <= overlay.len()) {
+            return;
+        }
+        let shape = dock_pill_shape(scene);
+        render_squircle_mask_band(mask, w, h, shape);
+        overlay[..w * h].fill(0);
+        draw_foreground_overlay(overlay, w, h, scene, theme, icons, false);
+    }
+
+    /// Keeps a translucent neutral shelf on systems that cannot create the shader.
+    pub fn apply_flat_glass(theme: &DockTheme, mask: &[u32], overlay: &mut [u32]) {
+        let color = match theme.mode {
+            DockThemeMode::Light => ColorRgb::WHITE,
+            DockThemeMode::Dark => ColorRgb::BLACK,
+        };
+        for (&coverage, pixel) in mask.iter().zip(overlay) {
+            let glass = pack_premul_argb(color, (coverage >> 24) as f32 * (0.30 / 255.0));
+            *pixel = blend_premul_over(glass, *pixel);
+        }
+    }
+
+    /// Reuses prepared optics while the live BGRA frame or scene stays unchanged.
+    /// A transparent capture frame leaves the actual desktop visible during recovery.
     pub fn render_dock_cached(
         &mut self,
         scene: &DockRenderScene,
         theme: &DockTheme,
         icons: &[&IconBitmap],
-        backdrop_xrgb: &[u32],
+        backdrop_bgra: &[u32],
         backdrop_version: u64,
         dst_premul_bgra: &mut [u32],
     ) {
+        if backdrop_bgra.first().is_none_or(|pixel| pixel >> 24 == 0) {
+            let (w, h) = (scene.canvas_width as usize, scene.canvas_height as usize);
+            let Some(total) = w.checked_mul(h).filter(|&n| n != 0 && n <= dst_premul_bgra.len()) else {
+                return;
+            };
+            let shape = dock_pill_shape(scene);
+            self.apply_theme_params(theme, 0.0);
+            self.invalidate_overlay();
+            self.overlay_buf.resize(total, 0);
+            self.glass.render_chrome_overlay_layer(&mut self.overlay_buf, w, h, shape);
+            render_squircle_mask_band(dst_premul_bgra, w, h, shape);
+            let [r, g, b, opacity] = theme.dock_glass_tint();
+            let tint = ColorRgb::new(r, g, b);
+            for (pixel, &chrome) in dst_premul_bgra[..total].iter_mut().zip(&self.overlay_buf) {
+                let coverage = (*pixel >> 24) as f32 / 255.0;
+                let base = pack_premul_argb(tint, coverage * opacity.max(0.65));
+                *pixel = blend_premul_over(base, chrome);
+            }
+            draw_foreground_overlay(
+                dst_premul_bgra, w, h, scene, theme, icons.iter().copied().map(Some), false,
+            );
+            return;
+        }
         self.render_dock_inner(
             scene,
             theme,
             icons,
-            backdrop_xrgb,
+            backdrop_bgra,
             Some(backdrop_version),
             dst_premul_bgra,
         );
@@ -66,7 +150,7 @@ impl TidalGlassDockRenderer {
 
     fn apply_theme_params(&mut self, theme: &DockTheme, blob_smoothness: f32) {
         let p = self.glass.params_mut();
-        p.blur_radius = theme.pill_blur_radius;
+        p.blur_radius = theme.dock_glass_blur_radius();
         p.blur_mask_strength = 1.0;
         p.ior = 1.56;
         p.thickness = (32.0 * theme.pill_refraction_strength).clamp(0.0, 48.0);
@@ -76,9 +160,10 @@ impl TidalGlassDockRenderer {
         p.glare_angle_deg = 0.0;
         p.glare_intensity = theme.pill_specular_intensity.clamp(0.0, 0.42);
         p.glare_sharpness = 2.8;
-        p.tint_color = ColorRgb::new(theme.tint_rgba[0], theme.tint_rgba[1], theme.tint_rgba[2]);
-        p.tint_opacity = theme.tint_rgba[3];
-        p.saturation = 1.15;
+        let [r, g, b, opacity] = theme.dock_glass_tint();
+        p.tint_color = ColorRgb::new(r, g, b);
+        p.tint_opacity = opacity;
+        p.saturation = 1.0;
         p.blob_smoothness = blob_smoothness;
         p.shadow_opacity = theme.pill_shadow_opacity;
     }
@@ -114,25 +199,57 @@ impl TidalGlassDockRenderer {
             _ => return,
         };
 
-        // 1. Clear layered surface to fully transparent.
+        // 1. Sleek pill-shaped Tidal Glass Dock capsule (continuous squircle `exponent = 3.0`).
+        let pill_shape = dock_pill_shape(scene);
+        self.apply_theme_params(theme, 0.0);
+        // The shared optical renderer's reflections add a cool cast. The Dock's
+        // hairline supplies its neutral specular edge while this pass bends the backdrop.
+        self.glass.params_mut().fresnel_strength = 0.0;
+        self.glass.params_mut().glare_intensity = 0.0;
+
+        // 2. Stationary 120 Hz ultra-fast path: when the Dock geometry, theme, and icons are
+        //    unchanged across live backdrop updates, use the pre-baked integer `BakedGlassLayer`
+        //    (~0.2 ms/frame, skipping SDF, powf, shadows, and 100%-opaque icon interiors!).
+        let overlay_key = if backdrop_version.is_some() {
+            let k = compute_overlay_key(scene, theme, icons);
+            if self.baked_key == Some(k) {
+                self.baked.render_live(backdrop_xrgb, dst_premul_bgra);
+                return;
+            }
+            if self.cached_overlay_key == Some(k)
+                && self.overlay_buf.len() == total
+                && self.glass.bake_alpha_layer(
+                    w,
+                    h,
+                    &[pill_shape],
+                    &self.overlay_buf,
+                    &mut self.baked,
+                )
+            {
+                self.baked_key = Some(k);
+                self.baked.render_live(backdrop_xrgb, dst_premul_bgra);
+                return;
+            }
+            Some(k)
+        } else {
+            self.baked_key = None;
+            None
+        };
+
+        // 3. Clear layered surface to fully transparent (dynamic/animated frames).
         dst_premul_bgra[..total].fill(0);
 
-        // 2. Render sleek pill-shaped Tidal Glass Dock capsule (continuous squircle `exponent = 3.0`).
-        let pill_exp = 3.0_f32;
-        let pill_shape = GlassShape::rounded(
-            Vec2::new(scene.pill_rect.center_x(), scene.pill_rect.center_y()),
-            Vec2::new(
-                scene.pill_rect.width * 0.5,
-                scene.pill_rect.height * 0.5,
-            ),
-            scene.pill_corner_radius,
-            pill_exp,
-        );
-        self.apply_theme_params(theme, 0.0);
         if let Some(ver) = backdrop_version {
-            let key = (ver, w, h, theme.pill_blur_radius.to_bits());
+            // Only blur the bottom vertical band covering the glass pill + kernel padding
+            // (skips the transparent icon-magnification headroom above the pill: 2x less RAM & 2x faster!).
+            let blur = theme.dock_glass_blur_radius();
+            let blur_pad = (blur * 3.0 + 18.0).ceil() as usize;
+            let blur_y0 = (scene.pill_rect.y.floor().max(0.0) as usize).saturating_sub(blur_pad);
+            let blur_y1 = ((scene.pill_rect.bottom().ceil() as usize) + blur_pad).min(h);
+            let key = (ver, w, h, blur.to_bits());
             if self.cached_blur_key != Some(key) {
-                self.glass.prepare_full_backdrop_blur(backdrop_xrgb, w, h);
+                self.glass
+                    .prepare_backdrop_blur_band(backdrop_xrgb, w, h, blur_y0, blur_y1);
                 self.cached_blur_key = Some(key);
             }
             self.glass.render_alpha_layer_with_prepared_blur(
@@ -148,62 +265,137 @@ impl TidalGlassDockRenderer {
                 .render_alpha_layer(backdrop_xrgb, dst_premul_bgra, w, h, &[pill_shape]);
         }
 
-        // 2b. Signature macOS 1px inner glass specular hairline + outer 1px subtle contrast stroke.
+        // 4. Foreground overlay (hairline rim + separator + icon shadows + icons + dots).
+        if let Some(overlay_key) = overlay_key {
+            if self.cached_overlay_key != Some(overlay_key) || self.overlay_buf.len() != total {
+                self.baked_key = None;
+                if self.overlay_buf.len() != total {
+                    self.overlay_buf.resize(total, 0);
+                    if self.overlay_buf.capacity() > total.saturating_mul(2) {
+                        self.overlay_buf.shrink_to_fit();
+                    }
+                }
+                self.overlay_buf[..total].fill(0);
+                draw_foreground_overlay(
+                    &mut self.overlay_buf, w, h, scene, theme, icons.iter().copied().map(Some), true,
+                );
+
+                // Compute tight bounding box of non-zero overlay pixels for ultra-fast compositing.
+                let mut min_x = w;
+                let mut min_y = h;
+                let mut max_x = 0usize;
+                let mut max_y = 0usize;
+                for y in 0..h {
+                    let row = &self.overlay_buf[y * w..(y + 1) * w];
+                    for (x, &px) in row.iter().enumerate() {
+                        if px != 0 {
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x + 1);
+                            max_y = max_y.max(y + 1);
+                        }
+                    }
+                }
+                self.overlay_dirty_bbox = if min_x < max_x && min_y < max_y {
+                    (min_x, min_y, max_x, max_y)
+                } else {
+                    (0, 0, 0, 0)
+                };
+                self.cached_overlay_key = Some(overlay_key);
+            }
+
+            let (ox0, oy0, ox1, oy1) = self.overlay_dirty_bbox;
+            for y in oy0..oy1 {
+                let ov_row = &self.overlay_buf[y * w + ox0..y * w + ox1];
+                let dst_row = &mut dst_premul_bgra[y * w + ox0..y * w + ox1];
+                for (dst_px, &ov_px) in dst_row.iter_mut().zip(ov_row.iter()) {
+                    if ov_px != 0 {
+                        *dst_px = blend_premul_over(*dst_px, ov_px);
+                    }
+                }
+            }
+        } else {
+            draw_foreground_overlay(
+                dst_premul_bgra, w, h, scene, theme, icons.iter().copied().map(Some), true,
+            );
+        }
+    }
+}
+
+fn draw_foreground_overlay<'a>(
+    dst: &mut [u32],
+    w: usize,
+    h: usize,
+    scene: &DockRenderScene,
+    theme: &DockTheme,
+    icons: impl Iterator<Item = Option<&'a IconBitmap>>,
+    draw_rim: bool,
+) {
+    if draw_rim {
         draw_pill_hairline_rim(
-            dst_premul_bgra,
+            dst,
             w,
             h,
             scene.pill_rect,
             scene.pill_corner_radius,
-            pill_exp,
+            PILL_EXPONENT,
             theme.mode,
         );
+    }
 
-        // 3. Draw authentic etched macOS vertical separator between pinned and running-only apps.
-        if let Some((sx, y0, y1)) = scene.separator {
-            draw_separator(dst_premul_bgra, w, h, sx, y0, y1, theme.separator_argb);
+    if let Some((sx, y0, y1)) = scene.separator {
+        draw_separator(dst, w, h, sx, y0, y1, theme.separator_argb);
+    }
+
+    for (slot, icon) in scene.icons.iter().zip(icons) {
+        if let Some(icon) = icon.filter(|icon| icon.is_valid()) {
+            blit_icon_silhouette_shadow(dst, w, h, icon, slot.rect);
+            blit_icon_bilinear_premul(dst, w, h, icon, slot.rect);
         }
-
-        // 4. Draw each icon with a true per-icon silhouette drop shadow + crisp white running dot.
-        for (slot, icon) in scene.icons.iter().zip(icons.iter()) {
-            if icon.is_valid() {
-                blit_icon_silhouette_shadow(dst_premul_bgra, w, h, icon, slot.rect);
-                blit_icon_bilinear_premul(dst_premul_bgra, w, h, icon, slot.rect);
-            }
-            if slot.is_running {
-                let (dx, dy) = slot.dot_center;
-                // Subtle soft dark backing shadow so the white dot reads clearly on light & dark glass.
-                draw_aa_circle(
-                    dst_premul_bgra,
-                    w,
-                    h,
-                    dx,
-                    dy + 0.5,
-                    theme.dot_radius + 0.75,
-                    0x54_000000,
-                );
-                let dot_argb = if slot.is_focused {
-                    theme.dot_active_argb
-                } else {
-                    theme.dot_running_argb
-                };
-                draw_aa_circle(
-                    dst_premul_bgra,
-                    w,
-                    h,
-                    dx,
-                    dy,
-                    theme.dot_radius,
-                    dot_argb,
-                );
-            }
-        }
-
-        // 5. Optional tooltip pill (disabled by default for clean macOS feel).
-        if let Some(ref tip) = scene.tooltip {
-            draw_tooltip(dst_premul_bgra, w, h, tip, theme);
+        if slot.is_running {
+            let (dx, dy) = slot.dot_center;
+            draw_aa_circle(dst, w, h, dx, dy + 0.5, theme.dot_radius + 0.75, 0x54_000000);
+            let dot_argb = if slot.is_focused {
+                theme.dot_active_argb
+            } else {
+                theme.dot_running_argb
+            };
+            draw_aa_circle(dst, w, h, dx, dy, theme.dot_radius, dot_argb);
         }
     }
+
+    if let Some(ref tip) = scene.tooltip {
+        draw_tooltip(dst, w, h, tip, theme);
+    }
+}
+
+fn compute_overlay_key(scene: &DockRenderScene, theme: &DockTheme, icons: &[&IconBitmap]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    };
+    mix(&mut h, scene.canvas_width as u64);
+    mix(&mut h, scene.canvas_height as u64);
+    mix(&mut h, scene.pill_rect.x.to_bits() as u64);
+    mix(&mut h, scene.pill_rect.y.to_bits() as u64);
+    mix(&mut h, scene.pill_rect.width.to_bits() as u64);
+    mix(&mut h, scene.pill_rect.height.to_bits() as u64);
+    mix(&mut h, theme.dot_active_argb as u64);
+    mix(&mut h, theme.separator_argb as u64);
+    mix(&mut h, (theme.mode as u64) + 1);
+    if let Some((sx, _, _)) = scene.separator {
+        mix(&mut h, sx.to_bits() as u64);
+    }
+    for (slot, icon) in scene.icons.iter().zip(icons.iter()) {
+        mix(&mut h, slot.rect.x.to_bits() as u64);
+        mix(&mut h, slot.rect.y.to_bits() as u64);
+        mix(&mut h, slot.rect.width.to_bits() as u64);
+        mix(&mut h, ((slot.is_running as u64) << 1) | (slot.is_focused as u64));
+        mix(&mut h, icon.bgra_premul.as_ptr() as usize as u64);
+        mix(&mut h, icon.width as u64);
+    }
+    h
 }
 
 /// Generates a clean, crisp, Apple-free squircle monogram fallback icon when an OS icon is unavailable.

@@ -58,7 +58,7 @@ impl DockTheme {
             separator_width: 14.0,
             dot_radius: 1.9,
             tint_rgba: [0.96, 0.98, 1.0, 0.16],
-            pill_blur_radius: 3.2,
+            pill_blur_radius: 2.2,
             pill_bevel_width: 24.0,
             pill_refraction_strength: 1.10,
             pill_dispersion: 0.0,
@@ -87,7 +87,7 @@ impl DockTheme {
             separator_width: 14.0,
             dot_radius: 1.9,
             tint_rgba: [0.09, 0.11, 0.15, 0.30],
-            pill_blur_radius: 3.4,
+            pill_blur_radius: 2.2,
             pill_bevel_width: 24.0,
             pill_refraction_strength: 1.10,
             pill_dispersion: 0.0,
@@ -107,6 +107,16 @@ impl DockTheme {
         self.base_icon_size = icon_size.clamp(32.0, 72.0);
         self.max_magnification = max_magnification.clamp(1.0, 2.25);
         self
+    }
+
+    pub fn dock_glass_tint(&self) -> [f32; 4] {
+        let [r, g, b, opacity] = self.tint_rgba;
+        let gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        [gray, gray, gray, opacity]
+    }
+
+    pub fn dock_glass_blur_radius(&self) -> f32 {
+        (self.pill_blur_radius + 1.5).min(5.0)
     }
 }
 

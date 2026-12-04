@@ -62,6 +62,8 @@ Flags:
 
 Right-clicking the Dock opens a native menu to pin/unpin apps, close windows, switch themes, toggle taskbar replacement, or toggle `Start with Windows` (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
 
+On supported Windows 11 systems, the Dock uses the live desktop backdrop from DWM and appears in display captures by default. It follows the Windows transparency setting. Systems without this compositor path use the desktop capture fallback.
+
 ### Recovery & Safety
 
 - Press `Ctrl+Alt+Shift+F11` at any time to quit and immediately restore the Windows taskbar and work area.
