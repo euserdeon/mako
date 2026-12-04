@@ -1,0 +1,189 @@
+//! Platform-agnostic port traits and transfer models for Mako Finder.
+
+use std::path::{Path, PathBuf};
+
+use shell_core::IconBitmap;
+
+use crate::PortError;
+
+/// Raw filesystem entry metadata returned by a platform `FilesystemPort`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsEntryRaw {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+    pub is_system: bool,
+    pub is_symlink: bool,
+    pub size_bytes: u64,
+    /// Last modification timestamp in Unix seconds (UTC).
+    pub modified_unix_secs: i64,
+    /// Creation timestamp in Unix seconds (UTC).
+    pub created_unix_secs: i64,
+    /// Lowercase extension without leading dot (e.g. `"png"`, `"rs"`).
+    pub extension: String,
+}
+
+/// Well-known user and system directories shown in the Finder sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KnownFolderKind {
+    Recents,
+    Applications,
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+    Home,
+    OneDrive,
+    ThisPc,
+}
+
+/// Mounted storage volume / logical drive displayed under Locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveVolume {
+    pub root_path: PathBuf,
+    pub label: String,
+    /// Friendly display name such as `"Local Disk (C:)"` or `"Development (D:)"`.
+    pub display_name: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub is_removable: bool,
+    pub is_network: bool,
+}
+
+/// File list read from or written to the OS clipboard (`CF_HDROP` on Windows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardFiles {
+    pub paths: Vec<PathBuf>,
+    pub is_cut: bool,
+}
+
+/// Raw TrueType/OpenType font bytes loaded from the host OS for crisp UI typography.
+#[derive(Debug, Clone, Default)]
+pub struct SystemFonts {
+    pub regular: Vec<u8>,
+    pub semibold: Vec<u8>,
+    pub mono: Vec<u8>,
+}
+
+/// OS abstraction for high-performance directory listing, file operations, clipboard, and previews.
+pub trait FilesystemPort: Send + Sync {
+    /// Lists all entries inside `dir`. When `show_hidden` is `false`, hidden/system files are omitted.
+    fn list_dir(&self, dir: &Path, show_hidden: bool) -> Result<Vec<FsEntryRaw>, PortError>;
+
+    /// Enumerates mounted drives / volumes with capacity and free space metadata.
+    fn list_drives(&self) -> Result<Vec<DriveVolume>, PortError>;
+
+    /// Returns available disk space in bytes for the volume containing `path`.
+    fn disk_free_bytes(&self, path: &Path) -> Option<u64>;
+
+    /// Resolves a well-known user folder path if it exists on the host OS.
+    fn known_folder_path(&self, kind: KnownFolderKind) -> Option<PathBuf>;
+
+    /// Returns recently accessed files (e.g. Windows Recent items), up to `limit`.
+    fn list_recents(&self, limit: usize) -> Result<Vec<FsEntryRaw>, PortError>;
+
+    /// Returns installed applications / shortcuts shown under the Applications sidebar item.
+    fn list_applications(&self) -> Result<Vec<FsEntryRaw>, PortError>;
+
+    /// Opens a file or launches an executable using the OS default handler.
+    fn open_item(&self, path: &Path) -> Result<(), PortError>;
+
+    /// Opens a terminal window rooted at `dir`.
+    fn open_in_terminal(&self, dir: &Path) -> Result<(), PortError>;
+
+    /// Reveals `path` inside the native OS file manager (e.g. Windows Explorer `/select`).
+    fn reveal_in_os_explorer(&self, path: &Path) -> Result<(), PortError>;
+
+    /// Opens the native OS properties / info dialog for `path`.
+    fn show_properties(&self, path: &Path) -> Result<(), PortError>;
+
+    /// Creates a new subdirectory under `parent` and returns its resulting path.
+    fn create_folder(&self, parent: &Path, name: &str) -> Result<PathBuf, PortError>;
+
+    /// Renames `from` to `new_name` within the same parent directory and returns the new path.
+    fn rename_item(&self, from: &Path, new_name: &str) -> Result<PathBuf, PortError>;
+
+    /// Copies `sources` into `dst_dir` (auto-renaming on collision).
+    fn copy_items(&self, sources: &[PathBuf], dst_dir: &Path) -> Result<(), PortError>;
+
+    /// Moves `sources` into `dst_dir`.
+    fn move_items(&self, sources: &[PathBuf], dst_dir: &Path) -> Result<(), PortError>;
+
+    /// Sends `paths` to the OS Recycle Bin / Trash.
+    fn trash_items(&self, paths: &[PathBuf]) -> Result<(), PortError>;
+
+    /// Permanently deletes `paths` without sending them to the Recycle Bin.
+    fn delete_permanent(&self, paths: &[PathBuf]) -> Result<(), PortError>;
+
+    /// Places file paths onto the OS clipboard for copy or cut (`is_cut`).
+    fn clipboard_set_files(&self, paths: &[PathBuf], is_cut: bool) -> Result<(), PortError>;
+
+    /// Reads file paths from the OS clipboard if present.
+    fn clipboard_get_files(&self) -> Result<Option<ClipboardFiles>, PortError>;
+
+    /// Decodes an image file into a premultiplied BGRA bitmap scaled to fit within `(max_w, max_h)`.
+    fn load_image_preview(
+        &self,
+        path: &Path,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<IconBitmap, PortError>;
+
+    /// Reads a UTF-8 (or lossy UTF-8) text preview bounded by `max_bytes` and `max_lines`.
+    fn load_text_preview(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+        max_lines: usize,
+    ) -> Result<(Vec<String>, bool), PortError> {
+        use std::io::Read;
+        let file = std::fs::File::open(path).map_err(|e| PortError::OsError {
+            op: "File::open",
+            message: e.to_string(),
+        })?;
+        let mut buf = Vec::with_capacity(max_bytes.min(65_536));
+        let mut handle = file.take((max_bytes as u64) + 1);
+        handle
+            .read_to_end(&mut buf)
+            .map_err(|e| PortError::OsError {
+                op: "File::read",
+                message: e.to_string(),
+            })?;
+        let truncated_bytes = buf.len() > max_bytes;
+        if truncated_bytes {
+            buf.truncate(max_bytes);
+        }
+        // Reject obvious binary files containing NUL bytes in the sampled header.
+        if buf.iter().take(4096).any(|&b| b == 0) {
+            return Err(PortError::Unsupported("binary file"));
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines = Vec::with_capacity(max_lines.min(256));
+        let mut truncated_lines = false;
+        for line in text.lines() {
+            if lines.len() >= max_lines {
+                truncated_lines = true;
+                break;
+            }
+            lines.push(line.replace('\t', "    "));
+        }
+        Ok((lines, truncated_bytes || truncated_lines))
+    }
+}
+
+/// Resolves cached native OS file and extension icons for Finder rows and grids.
+pub trait FileIconPort: Send {
+    /// Extracts an OS icon associated with `extension` (e.g. `"pdf"`, `"rs"`).
+    fn get_extension_icon(&mut self, extension: &str, desired_size: u32) -> Option<IconBitmap>;
+
+    /// Extracts an OS icon directly from `path` (useful for `.exe`, `.ico`, `.lnk`).
+    fn get_path_icon(&mut self, path: &Path, desired_size: u32) -> Option<IconBitmap>;
+}
+
+/// Loads host OS UI font bytes for the platform-agnostic TrueType text renderer.
+pub trait FontSourcePort {
+    fn load_ui_fonts(&self) -> SystemFonts;
+}
