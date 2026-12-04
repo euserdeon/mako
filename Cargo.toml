@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tidal-glass",
+    "shell/shell-core",
+    "shell/shell-ports",
+    "shell/shell-ui",
+    "shell/shell-render",
+    "shell/platform-windows",
+    "shell/platform-linux",
+    "shell/shell-bin",
+    "tools/shell-recovery",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+thiserror = "2.0"
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tidal-glass = { path = "crates/tidal-glass", default-features = false }
+shell-core = { path = "shell/shell-core" }
+shell-ports = { path = "shell/shell-ports" }
+shell-ui = { path = "shell/shell-ui" }
+shell-render = { path = "shell/shell-render" }
+platform-windows = { path = "shell/platform-windows" }
+platform-linux = { path = "shell/platform-linux" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

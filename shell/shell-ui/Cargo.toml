@@ -1,0 +1,8 @@
+[package]
+name = "shell-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shell-core.workspace = true
+tidal-glass.workspace = true

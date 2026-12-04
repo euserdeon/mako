@@ -1,0 +1,19 @@
+#![forbid(unsafe_code)]
+//! Pure platform-agnostic domain logic for the Mako shell.
+//!
+//! Zero OS, zero windowing, and zero GPU dependencies (enforced by CI tree gate).
+
+pub mod dock;
+pub mod error;
+pub mod policy;
+pub mod theme;
+pub mod window;
+
+pub use dock::{DockCommand, DockConfig, DockItem, DockModel, PinnedApp};
+pub use error::CoreError;
+pub use policy::should_show_in_dock;
+pub use theme::{DockTheme, DockThemeMode};
+pub use window::{
+    IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo, display_name_from_exe,
+    normalize_app_id,
+};

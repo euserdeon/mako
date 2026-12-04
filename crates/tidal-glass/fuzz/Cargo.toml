@@ -1,0 +1,22 @@
+[package]
+name = "tidal-glass-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+
+[dependencies.tidal-glass]
+path = ".."
+
+[[bin]]
+name = "fuzz_tidal_glass"
+path = "fuzz_targets/fuzz_tidal_glass.rs"
+test = false
+doc = false
+bench = false

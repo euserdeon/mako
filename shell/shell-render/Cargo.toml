@@ -1,0 +1,9 @@
+[package]
+name = "shell-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shell-core.workspace = true
+shell-ui.workspace = true
+tidal-glass.workspace = true

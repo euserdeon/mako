@@ -1,0 +1,47 @@
+//! Windows Win32 platform adapter for Mako Shell.
+//!
+//! All `unsafe` OS interop is isolated within this crate behind RAII guards and `shell-ports` traits.
+
+#[cfg(windows)]
+pub mod appbar;
+#[cfg(windows)]
+pub mod dpi;
+#[cfg(windows)]
+pub mod hotkey;
+#[cfg(windows)]
+pub mod icons;
+#[cfg(windows)]
+pub mod live_backdrop;
+#[cfg(windows)]
+pub mod single_instance;
+#[cfg(windows)]
+pub mod taskbar;
+#[cfg(windows)]
+pub mod tracker;
+#[cfg(windows)]
+pub mod wallpaper;
+#[cfg(windows)]
+pub mod window;
+
+#[cfg(windows)]
+pub use appbar::Win32AppBarHost;
+#[cfg(windows)]
+pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics};
+#[cfg(windows)]
+pub use hotkey::{EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard};
+#[cfg(windows)]
+pub use icons::Win32IconProvider;
+#[cfg(windows)]
+pub use live_backdrop::{DxgiLiveBackdrop, LiveCaptureStatus};
+#[cfg(windows)]
+pub use single_instance::SingleInstanceGuard;
+#[cfg(windows)]
+pub use taskbar::{TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled};
+#[cfg(windows)]
+pub use tracker::{Win32WindowTracker, WinEventHookGuard};
+#[cfg(windows)]
+pub use wallpaper::Win32WallpaperBackdrop;
+#[cfg(windows)]
+pub use window::{
+    ContextMenuAction, ContextMenuState, DockWindowEvent, DockWindowHandler, LayeredDockWindow,
+};

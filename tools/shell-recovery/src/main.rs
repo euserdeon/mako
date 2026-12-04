@@ -1,0 +1,227 @@
+//! Standalone emergency recovery utility & crash-safe watchdog for Mako Shell (ADR D7).
+//!
+//! Zero dependencies on any shell crate:
+//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s) & work area,
+//!   and relaunches `explorer.exe` if not running.
+//! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-workarea l,t,r,b]`): sleeps at
+//!   0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores the
+//!   Windows taskbar & work area the moment `mako-shell.exe` exits — even on a forced crash or
+//!   Task Manager termination.
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("shell-recovery is only supported on Windows.");
+}
+
+#[cfg(windows)]
+fn main() {
+    use std::ffi::c_void;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+        WaitForSingleObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SPI_SETWORKAREA, SPIF_SENDCHANGE,
+        SW_SHOW, ShowWindow, SystemParametersInfoW, WM_CLOSE,
+    };
+    use windows::core::{PCWSTR, w};
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Owned Win32 handle returned by snapshot or `OpenProcess`.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    fn show_all_taskbars() {
+        // SAFETY: Shows primary Windows taskbar window if hidden.
+        if let Ok(hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+            && !hwnd.is_invalid()
+        {
+            // SAFETY: Restores taskbar visibility.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        }
+
+        let mut prev = HWND::default();
+        for _ in 0..16 {
+            // SAFETY: Enumerates all secondary monitor taskbars.
+            let Ok(next) = (unsafe {
+                FindWindowExW(None, Some(prev), w!("Shell_SecondaryTrayWnd"), PCWSTR::null())
+            }) else {
+                break;
+            };
+            if next.is_invalid() {
+                break;
+            }
+            // SAFETY: Shows secondary taskbar window.
+            let _ = unsafe { ShowWindow(next, SW_SHOW) };
+            prev = next;
+        }
+    }
+
+    fn restore_work_area(explicit_rect: Option<RECT>) {
+        let mut rc = match explicit_rect {
+            Some(r) => r,
+            None => {
+                // Derive normal primary work area from `Shell_TrayWnd` rect if explicit rect wasn't passed.
+                let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
+                    return;
+                };
+                if tray.is_invalid() {
+                    return;
+                }
+                let mut tray_rc = RECT::default();
+                // SAFETY: Valid `RECT` pointer.
+                if unsafe { GetWindowRect(tray, &mut tray_rc) }.is_err() {
+                    return;
+                }
+                let tray_w = tray_rc.right - tray_rc.left;
+                let tray_h = tray_rc.bottom - tray_rc.top;
+                if tray_w <= 0 || tray_h <= 0 || tray_rc.top <= 0 {
+                    return;
+                }
+                RECT {
+                    left: tray_rc.left,
+                    top: 0,
+                    right: tray_rc.right,
+                    bottom: tray_rc.top,
+                }
+            }
+        };
+
+        // SAFETY: `rc` is a valid `RECT` matching `SPI_SETWORKAREA`.
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some((&mut rc as *mut RECT).cast::<c_void>()),
+                SPIF_SENDCHANGE,
+            )
+        };
+    }
+
+    fn parse_rect(s: &str) -> Option<RECT> {
+        let parts: Vec<i32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if parts.len() == 4 {
+            Some(RECT {
+                left: parts[0],
+                top: parts[1],
+                right: parts[2],
+                bottom: parts[3],
+            })
+        } else {
+            None
+        }
+    }
+
+    let mut watch_pid: Option<u32> = None;
+    let mut workarea_rect: Option<RECT> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--watch-pid" => {
+                watch_pid = args.next().and_then(|v| v.parse::<u32>().ok());
+            }
+            "--restore-workarea" => {
+                workarea_rect = args.next().and_then(|v| parse_rect(&v));
+            }
+            _ => {}
+        }
+    }
+
+    // Kernel-wait crash failsafe mode (0% CPU until `mako-shell.exe` terminates).
+    if let Some(pid) = watch_pid {
+        // SAFETY: Read-only synchronization handle to wait on process exit.
+        if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            let proc_h = OwnedHandle(proc_h);
+            // SAFETY: Blocks in kernel until watched process exits.
+            unsafe {
+                WaitForSingleObject(proc_h.0, INFINITE);
+            }
+        }
+        show_all_taskbars();
+        restore_work_area(workarea_rect);
+        return;
+    }
+
+    fn find_pids_by_name(target_lower: &str) -> Vec<u32> {
+        // SAFETY: Takes a read-only process list snapshot.
+        let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            return Vec::new();
+        };
+        let snap = OwnedHandle(snap);
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut pids = Vec::new();
+        // SAFETY: `entry.dwSize` matches `PROCESSENTRY32W`.
+        if unsafe { Process32FirstW(snap.0, &mut entry) }.is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                if name == target_lower {
+                    pids.push(entry.th32ProcessID);
+                }
+                // SAFETY: Iterates next process in the valid snapshot.
+                if unsafe { Process32NextW(snap.0, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        pids
+    }
+
+    // 1. Ask `MakoShellDockWindow` to close gracefully first.
+    // SAFETY: Read-only window lookup and async `WM_CLOSE` post.
+    if let Ok(dock_hwnd) = unsafe { FindWindowW(w!("MakoShellDockWindow"), PCWSTR::null()) }
+        && !dock_hwnd.is_invalid()
+    {
+        // SAFETY: Posts standard `WM_CLOSE` to our shell window.
+        let _ = unsafe { PostMessageW(Some(dock_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // 2. Terminate any remaining `mako-shell.exe` processes.
+    let remaining = find_pids_by_name("mako-shell.exe");
+    for pid in &remaining {
+        // SAFETY: Terminates hung `mako-shell.exe` instance during emergency recovery.
+        if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
+            let proc_h = OwnedHandle(proc_h);
+            // SAFETY: Valid process handle with `PROCESS_TERMINATE` right.
+            let _ = unsafe { TerminateProcess(proc_h.0, 0) };
+        }
+    }
+
+    // 3. Ensure all Windows taskbar windows & desktop work area are restored.
+    show_all_taskbars();
+    restore_work_area(workarea_rect);
+
+    // 4. Relaunch `explorer.exe` if it is not currently running.
+    let explorer_pids = find_pids_by_name("explorer.exe");
+    if explorer_pids.is_empty() {
+        let _ = Command::new(r"C:\Windows\explorer.exe").spawn();
+        println!("Mako Shell recovery: relaunched explorer.exe.");
+    }
+
+    println!(
+        "Mako Shell recovery complete (terminated {} leftover mako-shell process(es), taskbar & work area restored).",
+        remaining.len()
+    );
+}

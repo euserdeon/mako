@@ -1,0 +1,507 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::policy::should_show_in_dock;
+use crate::theme::DockThemeMode;
+use crate::window::{WindowId, WindowInfo, display_name_from_exe, normalize_app_id};
+
+/// A user-pinned application entry persisted in `dock.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedApp {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// Persistent Dock configuration stored in `%APPDATA%\MakoShell\dock.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DockConfig {
+    #[serde(default = "default_config_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub pinned: Vec<PinnedApp>,
+    #[serde(default)]
+    pub theme: DockThemeMode,
+    #[serde(default = "default_icon_size")]
+    pub icon_size: f32,
+    #[serde(default = "default_max_magnification")]
+    pub max_magnification: f32,
+    #[serde(default)]
+    pub reserve_appbar: bool,
+    #[serde(default = "default_replace_taskbar")]
+    pub replace_taskbar: bool,
+}
+
+const fn default_config_version() -> u32 {
+    3
+}
+
+const fn default_icon_size() -> f32 {
+    48.0
+}
+
+const fn default_max_magnification() -> f32 {
+    1.75
+}
+
+const fn default_replace_taskbar() -> bool {
+    true
+}
+
+impl DockConfig {
+    /// Default set of universally available Windows applications for first launch.
+    pub fn default_windows_pins() -> Self {
+        Self {
+            version: default_config_version(),
+            pinned: vec![
+                PinnedApp {
+                    id: "explorer".to_string(),
+                    name: "Explorer".to_string(),
+                    exec: r"C:\Windows\explorer.exe".to_string(),
+                    args: Vec::new(),
+                },
+                PinnedApp {
+                    id: "msedge".to_string(),
+                    name: "Microsoft Edge".to_string(),
+                    exec: "msedge.exe".to_string(),
+                    args: Vec::new(),
+                },
+                PinnedApp {
+                    id: "notepad".to_string(),
+                    name: "Notepad".to_string(),
+                    exec: r"C:\Windows\System32\notepad.exe".to_string(),
+                    args: Vec::new(),
+                },
+                PinnedApp {
+                    id: "powershell".to_string(),
+                    name: "PowerShell".to_string(),
+                    exec: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+                    args: Vec::new(),
+                },
+                PinnedApp {
+                    id: "calc".to_string(),
+                    name: "Calculator".to_string(),
+                    exec: r"C:\Windows\System32\calc.exe".to_string(),
+                    args: Vec::new(),
+                },
+            ],
+            theme: DockThemeMode::Light,
+            icon_size: default_icon_size(),
+            max_magnification: default_max_magnification(),
+            reserve_appbar: false,
+            replace_taskbar: default_replace_taskbar(),
+        }
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, CoreError> {
+        Ok(serde_json::from_str(raw)?)
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, CoreError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// Loads `dock.json` from `path`, or writes and returns `default_windows_pins()` if missing.
+    pub fn load_or_create(path: &Path) -> Result<Self, CoreError> {
+        if path.exists() {
+            let text = std::fs::read_to_string(path).map_err(|source| CoreError::ConfigIo {
+                path: path.display().to_string(),
+                source,
+            })?;
+            let mut cfg = Self::from_json_str(&text)?;
+            if cfg.version < 3 {
+                if cfg.version < 2 && (cfg.max_magnification - 1.45).abs() < 0.02 {
+                    cfg.max_magnification = default_max_magnification();
+                }
+                cfg.replace_taskbar = true;
+                cfg.version = default_config_version();
+                let _ = cfg.save(path);
+            }
+            Ok(cfg)
+        } else {
+            let cfg = Self::default_windows_pins();
+            cfg.save(path)?;
+            Ok(cfg)
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), CoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| CoreError::ConfigIo {
+                path: parent.display().to_string(),
+                source,
+            })?;
+        }
+        let json = self.to_json_pretty()?;
+        std::fs::write(path, json).map_err(|source| CoreError::ConfigIo {
+            path: path.display().to_string(),
+            source,
+        })
+    }
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self::default_windows_pins()
+    }
+}
+
+/// Live merged representation of a single icon slot in the Dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockItem {
+    pub app_id: String,
+    pub display_name: String,
+    pub exec: String,
+    pub args: Vec<String>,
+    pub pinned: bool,
+    pub windows: Vec<WindowId>,
+    pub active_window: Option<WindowId>,
+    pub is_focused: bool,
+}
+
+impl DockItem {
+    pub fn is_running(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    pub fn primary_window(&self) -> Option<WindowId> {
+        self.active_window.or_else(|| self.windows.first().copied())
+    }
+}
+
+/// High-level command emitted by user interaction on the Dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockCommand {
+    LaunchApp { exec: String, args: Vec<String> },
+    FocusOrToggleWindow(WindowId),
+    CloseWindow(WindowId),
+    PinChanged,
+    ExitShell,
+}
+
+/// Pure-Rust Dock state machine merging pinned apps and live OS windows.
+#[derive(Debug, Clone, Default)]
+pub struct DockModel {
+    pinned: Vec<PinnedApp>,
+    items: Vec<DockItem>,
+    /// Preserves discovery order for unpinned running apps across syncs.
+    unpinned_order: Vec<String>,
+}
+
+impl DockModel {
+    pub fn from_config(config: &DockConfig) -> Self {
+        let mut model = Self {
+            pinned: config.pinned.clone(),
+            items: Vec::new(),
+            unpinned_order: Vec::new(),
+        };
+        model.rebuild_items(&[], 0);
+        model
+    }
+
+    pub fn items(&self) -> &[DockItem] {
+        &self.items
+    }
+
+    pub fn pinned(&self) -> &[PinnedApp] {
+        &self.pinned
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.pinned.len()
+    }
+
+    /// Returns `true` if there is at least one pinned app AND at least one unpinned running app.
+    pub fn has_separator(&self) -> bool {
+        let pinned_n = self.pinned.len();
+        pinned_n > 0 && self.items.len() > pinned_n
+    }
+
+    /// Reconciles live top-level windows against pinned entries.
+    ///
+    /// Returns `true` if the visible dock item list or running/focus state changed.
+    pub fn sync_windows(&mut self, windows: &[WindowInfo], shell_pid: u32) -> bool {
+        let prev = self.items.clone();
+        self.rebuild_items(windows, shell_pid);
+        self.items != prev
+    }
+
+    fn rebuild_items(&mut self, windows: &[WindowInfo], shell_pid: u32) {
+        let mut grouped: HashMap<String, Vec<&WindowInfo>> = HashMap::new();
+        for win in windows {
+            if !should_show_in_dock(win, shell_pid) {
+                continue;
+            }
+            let key = if !win.app_id.trim().is_empty() {
+                win.app_id.to_ascii_lowercase()
+            } else {
+                normalize_app_id(&win.exe_path, &win.title)
+            };
+            grouped.entry(key).or_default().push(win);
+        }
+
+        let mut next_items = Vec::with_capacity(self.pinned.len() + grouped.len());
+
+        // 1. Pinned apps in their configured order.
+        for pin in &self.pinned {
+            let key = pin.id.to_ascii_lowercase();
+            let wins = grouped.remove(&key).unwrap_or_default();
+            let active_window = wins
+                .iter()
+                .find(|w| w.is_focused)
+                .or_else(|| wins.first())
+                .map(|w| w.id);
+            let is_focused = wins.iter().any(|w| w.is_focused);
+            let window_ids = wins.iter().map(|w| w.id).collect();
+            let exec = if !pin.exec.is_empty() {
+                pin.exec.clone()
+            } else {
+                wins.first()
+                    .map(|w| w.exe_path.clone())
+                    .unwrap_or_default()
+            };
+
+            next_items.push(DockItem {
+                app_id: key,
+                display_name: pin.name.clone(),
+                exec,
+                args: pin.args.clone(),
+                pinned: true,
+                windows: window_ids,
+                active_window,
+                is_focused,
+            });
+        }
+
+        // 2. Retain stable order for already-known unpinned apps, append newly discovered ones.
+        self.unpinned_order.retain(|id| grouped.contains_key(id));
+        let mut new_keys: Vec<String> = grouped
+            .keys()
+            .filter(|k| !self.unpinned_order.contains(*k))
+            .cloned()
+            .collect();
+        new_keys.sort();
+        self.unpinned_order.extend(new_keys);
+
+        for key in &self.unpinned_order {
+            if let Some(wins) = grouped.remove(key) {
+                let first = wins[0];
+                let active_window = wins
+                    .iter()
+                    .find(|w| w.is_focused)
+                    .map(|w| w.id)
+                    .or(Some(first.id));
+                let is_focused = wins.iter().any(|w| w.is_focused);
+                let window_ids = wins.iter().map(|w| w.id).collect();
+
+                next_items.push(DockItem {
+                    app_id: key.clone(),
+                    display_name: display_name_from_exe(&first.exe_path, &first.title),
+                    exec: first.exe_path.clone(),
+                    args: Vec::new(),
+                    pinned: false,
+                    windows: window_ids,
+                    active_window,
+                    is_focused,
+                });
+            }
+        }
+
+        self.items = next_items;
+    }
+
+    /// Computes the left-click action for the item at `index`.
+    pub fn click_action(&self, index: usize) -> Option<DockCommand> {
+        let item = self.items.get(index)?;
+        if let Some(win_id) = item.primary_window() {
+            Some(DockCommand::FocusOrToggleWindow(win_id))
+        } else if !item.exec.is_empty() {
+            Some(DockCommand::LaunchApp {
+                exec: item.exec.clone(),
+                args: item.args.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Pins an unpinned running item so it persists in `dock.json`.
+    pub fn pin_item(&mut self, index: usize) -> bool {
+        let Some(item) = self.items.get(index).cloned() else {
+            return false;
+        };
+        if item.pinned {
+            return false;
+        }
+        self.pinned.push(PinnedApp {
+            id: item.app_id.clone(),
+            name: item.display_name.clone(),
+            exec: item.exec.clone(),
+            args: item.args.clone(),
+        });
+        self.unpinned_order.retain(|id| id != &item.app_id);
+        if let Some(slot) = self.items.get_mut(index) {
+            slot.pinned = true;
+        }
+        // Keep pinned items grouped before unpinned items immediately.
+        self.items.sort_by_key(|it| !it.pinned);
+        true
+    }
+
+    /// Unpins a pinned item. If it has no running windows, it is immediately removed from the dock.
+    pub fn unpin_item(&mut self, index: usize) -> bool {
+        let Some(item) = self.items.get(index).cloned() else {
+            return false;
+        };
+        if !item.pinned {
+            return false;
+        }
+        self.pinned
+            .retain(|p| !p.id.eq_ignore_ascii_case(&item.app_id));
+        if item.is_running() {
+            if let Some(slot) = self.items.get_mut(index) {
+                slot.pinned = false;
+            }
+            if !self.unpinned_order.contains(&item.app_id) {
+                self.unpinned_order.push(item.app_id);
+            }
+            self.items.sort_by_key(|it| !it.pinned);
+        } else {
+            self.items.remove(index);
+        }
+        true
+    }
+
+    /// Builds an updated `DockConfig` preserving current pins.
+    pub fn to_config(
+        &self,
+        theme: DockThemeMode,
+        icon_size: f32,
+        max_magnification: f32,
+        reserve_appbar: bool,
+        replace_taskbar: bool,
+    ) -> DockConfig {
+        DockConfig {
+            version: default_config_version(),
+            pinned: self.pinned.clone(),
+            theme,
+            icon_size,
+            max_magnification,
+            reserve_appbar,
+            replace_taskbar,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_win(id: u64, app_id: &str, exe: &str, focused: bool) -> WindowInfo {
+        WindowInfo {
+            id: WindowId(id),
+            title: format!("{app_id} window {id}"),
+            exe_path: exe.to_string(),
+            app_id: app_id.to_string(),
+            class_name: "AppClass".to_string(),
+            pid: 1000 + id as u32,
+            is_visible: true,
+            is_minimized: false,
+            is_focused: focused,
+            is_tool_window: false,
+            is_app_window: false,
+            is_cloaked: false,
+            has_owner: false,
+            is_no_activate: false,
+            is_bare_popup: false,
+        }
+    }
+
+    #[test]
+    fn dock_groups_windows_and_separates_pinned_from_running() {
+        let cfg = DockConfig {
+            pinned: vec![PinnedApp {
+                id: "notepad".to_string(),
+                name: "Notepad".to_string(),
+                exec: r"C:\Windows\System32\notepad.exe".to_string(),
+                args: vec![],
+            }],
+            ..DockConfig::default_windows_pins()
+        };
+        let mut model = DockModel::from_config(&cfg);
+        assert_eq!(model.items().len(), 1);
+        assert!(!model.has_separator());
+        assert_eq!(
+            model.click_action(0),
+            Some(DockCommand::LaunchApp {
+                exec: r"C:\Windows\System32\notepad.exe".to_string(),
+                args: vec![],
+            })
+        );
+
+        let wins = vec![
+            mk_win(10, "notepad", r"C:\Windows\System32\notepad.exe", false),
+            mk_win(11, "notepad", r"C:\Windows\System32\notepad.exe", true),
+            mk_win(20, "code", r"C:\Program Files\VS Code\Code.exe", false),
+        ];
+        assert!(model.sync_windows(&wins, 9999));
+        // Second identical sync reports no change (avoids unnecessary redraws).
+        assert!(!model.sync_windows(&wins, 9999));
+
+        assert_eq!(model.items().len(), 2);
+        assert!(model.has_separator());
+        assert!(model.items()[0].pinned);
+        assert_eq!(model.items()[0].windows.len(), 2);
+        assert_eq!(model.items()[0].active_window, Some(WindowId(11)));
+        assert_eq!(
+            model.click_action(0),
+            Some(DockCommand::FocusOrToggleWindow(WindowId(11)))
+        );
+        assert!(!model.items()[1].pinned);
+        assert_eq!(model.items()[1].display_name, "VS Code");
+    }
+
+    #[test]
+    fn pin_and_unpin_update_items_and_config() {
+        let cfg = DockConfig {
+            pinned: vec![],
+            ..DockConfig::default_windows_pins()
+        };
+        let mut model = DockModel::from_config(&cfg);
+        let wins = vec![mk_win(
+            42,
+            "code",
+            r"C:\Program Files\VS Code\Code.exe",
+            true,
+        )];
+        model.sync_windows(&wins, 1);
+        assert_eq!(model.items().len(), 1);
+        assert!(!model.items()[0].pinned);
+
+        assert!(model.pin_item(0));
+        assert!(model.items()[0].pinned);
+        assert_eq!(model.pinned().len(), 1);
+
+        // Close window -> pinned item stays.
+        model.sync_windows(&[], 1);
+        assert_eq!(model.items().len(), 1);
+        assert!(!model.items()[0].is_running());
+
+        // Unpin closed app -> removed immediately.
+        assert!(model.unpin_item(0));
+        assert!(model.items().is_empty());
+    }
+
+    #[test]
+    fn config_roundtrip_json() {
+        let cfg = DockConfig::default_windows_pins();
+        let json = cfg.to_json_pretty().expect("serialize");
+        let parsed = DockConfig::from_json_str(&json).expect("deserialize");
+        assert_eq!(cfg, parsed);
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "shell-bin"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mako-shell"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+shell-core.workspace = true
+shell-ports.workspace = true
+shell-ui.workspace = true
+shell-render.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+platform-windows.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+platform-linux.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "shell-ports"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shell-core.workspace = true
+thiserror.workspace = true

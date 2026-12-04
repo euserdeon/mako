@@ -1,0 +1,25 @@
+[package]
+name = "tidal-glass"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-lightweight native Rust Liquid Glass component (Tidal Glass) for a macOS-inspired Windows shell."
+
+[features]
+default = ["demo-app"]
+demo-app = ["dep:winit", "dep:softbuffer"]
+
+[[bin]]
+name = "tidal-glass"
+path = "src/main.rs"
+required-features = ["demo-app"]
+
+[dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"], optional = true }
+softbuffer = { version = "0.4.8", default-features = false, optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false }
+
+[[bench]]
+name = "tidal_glass_bench"
+harness = false

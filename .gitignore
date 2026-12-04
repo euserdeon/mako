@@ -1,0 +1,22 @@
+# Build outputs
+/target/
+/dist/
+**/target/
+*.exe
+*.pdb
+*.dll
+*.lib
+
+# Local media & personal scratch docs
+*.mp4
+*.mkv
+*.mov
+*.png
+*.jpg
+docs/implementation-plan.txt
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
