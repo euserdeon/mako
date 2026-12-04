@@ -77,7 +77,7 @@ impl TidalGlassDockRenderer {
     pub fn render_gpu_layers<'a>(
         scene: &DockRenderScene,
         theme: &DockTheme,
-        icons: impl Iterator<Item = Option<&'a IconBitmap>>,
+        icons: impl Iterator<Item = Option<&'a IconBitmap>> + Clone,
         mask: &mut [u32],
         overlay: &mut [u32],
     ) {
@@ -328,7 +328,7 @@ fn draw_foreground_overlay<'a>(
     h: usize,
     scene: &DockRenderScene,
     theme: &DockTheme,
-    icons: impl Iterator<Item = Option<&'a IconBitmap>>,
+    icons: impl Iterator<Item = Option<&'a IconBitmap>> + Clone,
     draw_rim: bool,
 ) {
     if draw_rim {
@@ -347,9 +347,14 @@ fn draw_foreground_overlay<'a>(
         draw_separator(dst, w, h, sx, y0, y1, theme.separator_argb);
     }
 
-    for (slot, icon) in scene.icons.iter().zip(icons) {
+    // All shadows sit under all icons, including when magnified neighbors overlap.
+    for (slot, icon) in scene.icons.iter().zip(icons.clone()) {
         if let Some(icon) = icon.filter(|icon| icon.is_valid()) {
             blit_icon_silhouette_shadow(dst, w, h, icon, slot.rect);
+        }
+    }
+    for (slot, icon) in scene.icons.iter().zip(icons) {
+        if let Some(icon) = icon.filter(|icon| icon.is_valid()) {
             blit_icon_bilinear_premul(dst, w, h, icon, slot.rect);
         }
         if slot.is_running {

@@ -1,8 +1,10 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Arc;
+use std::time::Instant;
 
 use shell_core::{DockTheme, DockThemeMode, ScreenRect};
+use tidal_glass::math::{Spring1D, Spring2D, SpringParams, Vec2};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
@@ -21,6 +23,7 @@ use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{CaptureFrame, CropLock, DockCapture, SharedCrop, intersection};
 
 const MAX_CAPTURE_MARGIN: u32 = 24;
+const CAPTURE_PADDING_DIPS: f32 = 7.189;
 const HLSL: &str = include_str!("dock_glass.hlsl");
 
 #[repr(C, align(16))]
@@ -33,16 +36,83 @@ struct Constants {
     tint: [f32; 4],
     crop: [f32; 4],
     sampling: [f32; 4],
+    hover: [f32; 4],
 }
 
-struct Texture {
-    texture: ID3D11Texture2D,
-    view: ID3D11ShaderResourceView,
+struct HoverMotion {
+    point: Spring2D,
+    amount: Spring1D,
+    last_tick: Option<Instant>,
+}
+
+impl HoverMotion {
+    const SPRING: SpringParams = SpringParams {
+        stiffness: 370.0,
+        damping: 32.0,
+    };
+
+    fn new() -> Self {
+        Self {
+            point: Spring2D::new(Vec2::ZERO),
+            amount: Spring1D::new(0.0),
+            last_tick: None,
+        }
+    }
+
+    fn point_at(&mut self, point: Vec2, pressed: bool) {
+        if self.amount.target == 0.0 && self.amount.is_settled() {
+            self.point = Spring2D::new(point);
+        } else {
+            self.point.set_target(point);
+        }
+        self.amount.set_target(1.0);
+        if pressed {
+            self.amount.velocity += 2.0;
+        }
+    }
+
+    fn is_moving(&self) -> bool {
+        !self.amount.is_settled()
+            || (self.amount.target > 0.0
+                && (!self.point.x.is_settled() || !self.point.y.is_settled()))
+    }
+
+    fn step(&mut self, now: Instant) {
+        let dt = self.last_tick.replace(now).map_or(1.0 / 120.0, |last| {
+            (now - last).as_secs_f32().clamp(0.001, 0.032)
+        });
+        self.point.step(dt, Self::SPRING);
+        self.amount.step(dt, Self::SPRING);
+        if !self.is_moving() {
+            self.last_tick = None;
+        }
+    }
+
+    fn uniform(&self, pill: [f32; 4]) -> [f32; 4] {
+        let amount = self.amount.value.clamp(0.0, 1.0);
+        if amount <= 0.001 {
+            return [0.0; 4];
+        }
+        let [center_x, center_y, half_w, half_h] = pill;
+        let point = self.point.value();
+        let velocity = self.point.x.velocity.hypot(self.point.y.velocity);
+        [
+            (0.5 + (point.x - center_x) / (2.0 * half_w.max(1.0))).clamp(0.0, 1.0),
+            (0.5 + (point.y - center_y) / (2.0 * half_h.max(1.0))).clamp(0.0, 1.0),
+            amount,
+            (velocity / 950.0 + self.amount.velocity.abs() * 0.06).min(1.0),
+        ]
+    }
+}
+
+pub(crate) struct Texture {
+    pub(crate) texture: ID3D11Texture2D,
+    pub(crate) view: ID3D11ShaderResourceView,
     size: (u32, u32),
 }
 
 impl Texture {
-    fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
         let mut texture = None;
         let mut view = None;
         // SAFETY: Both resources are created on the Dock's GPU. No CPU mapping is permitted.
@@ -76,22 +146,31 @@ impl Texture {
     }
 }
 
-struct Program {
-    vertex: ID3D11VertexShader,
-    pixel: ID3D11PixelShader,
-    sampler: ID3D11SamplerState,
-    constants: ID3D11Buffer,
+pub(crate) struct Program {
+    pub(crate) vertex: ID3D11VertexShader,
+    pub(crate) pixel: ID3D11PixelShader,
+    pub(crate) sampler: ID3D11SamplerState,
+    pub(crate) constants: ID3D11Buffer,
 }
 
 impl Program {
     fn new(device: &ID3D11Device) -> Result<Self> {
         let vs = compile(s!("dock_vertex"), s!("vs_4_0"))?;
         let ps = compile(s!("dock_pixel"), s!("ps_4_0"))?;
+        Self::from_shaders(device, &vs, &ps, size_of::<Constants>() as u32)
+    }
+
+    pub(crate) fn from_shaders(
+        device: &ID3D11Device,
+        vs: &ID3DBlob,
+        ps: &ID3DBlob,
+        constant_bytes: u32,
+    ) -> Result<Self> {
         let (mut vertex, mut pixel, mut sampler, mut constants) = (None, None, None, None);
         // SAFETY: The compiled blobs remain alive through shader creation.
         unsafe {
-            device.CreateVertexShader(blob_bytes(&vs), None, Some(&mut vertex))?;
-            device.CreatePixelShader(blob_bytes(&ps), None, Some(&mut pixel))?;
+            device.CreateVertexShader(blob_bytes(vs), None, Some(&mut vertex))?;
+            device.CreatePixelShader(blob_bytes(ps), None, Some(&mut pixel))?;
             device.CreateSamplerState(
                 &D3D11_SAMPLER_DESC {
                     Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
@@ -107,7 +186,7 @@ impl Program {
             )?;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: size_of::<Constants>() as u32,
+                    ByteWidth: constant_bytes,
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                     ..Default::default()
@@ -131,13 +210,22 @@ pub(crate) fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
 }
 
 pub(crate) fn compile(entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob> {
+    compile_source(HLSL, s!("dock_glass.hlsl"), entry, profile)
+}
+
+pub(crate) fn compile_source(
+    source: &str,
+    name: PCSTR,
+    entry: PCSTR,
+    profile: PCSTR,
+) -> Result<ID3DBlob> {
     let (mut program, mut diagnostics) = (None, None);
     // SAFETY: The compiler receives a static HLSL source, valid C strings and owned out-pointers.
     let result = unsafe {
         D3DCompile(
-            HLSL.as_ptr().cast(),
-            HLSL.len(),
-            s!("dock_glass.hlsl"),
+            source.as_ptr().cast(),
+            source.len(),
+            name,
             None,
             None,
             entry,
@@ -160,14 +248,14 @@ pub(crate) fn compile(entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob> {
     program.ok_or_else(|| E_FAIL.into())
 }
 
-struct RenderCrop {
-    shared: Arc<SharedCrop>,
-    view: ID3D11ShaderResourceView,
-    mutex: IDXGIKeyedMutex,
+pub(crate) struct RenderCrop {
+    pub(crate) shared: Arc<SharedCrop>,
+    pub(crate) view: ID3D11ShaderResourceView,
+    pub(crate) mutex: IDXGIKeyedMutex,
 }
 
 impl RenderCrop {
-    fn open(device: &ID3D11Device, shared: &Arc<SharedCrop>) -> Result<Self> {
+    pub(crate) fn open(device: &ID3D11Device, shared: &Arc<SharedCrop>) -> Result<Self> {
         let texture = shared.open(device)?;
         let mut view = None;
         // SAFETY: The crop was opened on the presenting device with shader access.
@@ -193,6 +281,8 @@ pub(crate) struct GpuDockGlass {
     canvas: ScreenRect,
     constants: Constants,
     uploaded: Option<Constants>,
+    hover: HoverMotion,
+    retry_present: bool,
 }
 
 impl GpuDockGlass {
@@ -231,6 +321,8 @@ impl GpuDockGlass {
             canvas,
             constants: Constants::default(),
             uploaded: None,
+            hover: HoverMotion::new(),
+            retry_present: false,
         };
         glass.create_target()?;
         Ok(glass)
@@ -271,14 +363,17 @@ impl GpuDockGlass {
         }
         self.canvas = canvas;
         let scale = (h / 60.0).clamp(0.75, 2.5);
-        let (thickness, gap, blur) = (6.0 * scale, 5.2 * scale, 0.78 * scale);
-        let margin = ((gap + thickness * 0.45) * 0.91 + blur + 2.0).ceil() as i32;
-        let glass_left = x.floor() as i32 - margin;
-        let glass_top = y.floor() as i32 - margin;
+        let blur = 0.78 * scale;
+        // Rays bend inward. Keep the same capture padding for blur and the hover bulge.
+        let margin = (CAPTURE_PADDING_DIPS * scale + blur + 2.0).ceil() as i32;
+        // Reserve enough backdrop for the full hover bulge, including at the curved ends.
+        let pull = (16.0 * scale).ceil() as i32;
+        let glass_left = x.floor() as i32 - margin - pull;
+        let glass_top = y.floor() as i32 - margin - pull;
         let region = ScreenRect::new(
             canvas.x + glass_left,
             canvas.y + glass_top,
-            (x + w).ceil() as i32 + margin - glass_left,
+            (x + w).ceil() as i32 + margin + pull - glass_left,
             (y + h).ceil() as i32 + margin - glass_top,
         );
         if let Some(capture) = &self.capture {
@@ -292,16 +387,17 @@ impl GpuDockGlass {
         }
 
         let tint = match theme.mode {
-            DockThemeMode::Light => [0.97, 0.97, 0.97, 0.14],
-            DockThemeMode::Dark => [0.10, 0.10, 0.10, 0.17],
+            DockThemeMode::Light => [0.97, 0.97, 0.97, 0.045],
+            DockThemeMode::Dark => [0.055, 0.055, 0.055, 0.055],
         };
         self.constants.pill = [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5];
-        self.constants.geometry = [radius, 1.0, thickness, gap];
-        self.constants.optics = [1.50, 0.06, blur, 0.13];
+        self.constants.hover = self.hover.uniform(self.constants.pill);
+        self.constants.geometry = [radius, 1.0, scale, 30.0 * scale];
+        self.constants.optics = [1.52, 0.18, blur, 0.055];
         self.constants.lighting = [
             -0.60,
             -0.80,
-            theme.pill_specular_intensity * 1.4,
+            theme.pill_specular_intensity * 2.75,
             theme.pill_shadow_opacity,
         ];
         self.constants.tint = tint;
@@ -324,18 +420,50 @@ impl GpuDockGlass {
         self.present_latest(true)
     }
 
+    pub(crate) fn point_at(&mut self, x: f32, y: f32, pressed: bool) {
+        self.hover.point_at(Vec2::new(x, y), pressed);
+    }
+
+    pub(crate) fn release_pointer(&mut self) {
+        self.hover.amount.set_target(0.0);
+    }
+
+    pub(crate) fn needs_animation(&self) -> bool {
+        self.retry_present || self.hover.is_moving()
+    }
+
+    pub(crate) fn advance_interaction(&mut self) -> bool {
+        if self.hover.is_moving() {
+            self.hover.step(Instant::now());
+            let next = self.hover.uniform(self.constants.pill);
+            if next != self.constants.hover {
+                self.constants.hover = next;
+                return true;
+            }
+        }
+        self.retry_present
+    }
+
+    pub(crate) fn present_interaction(&mut self) -> Result<()> {
+        self.present_latest(false)
+    }
+
     fn present_latest(&mut self, only_new_capture: bool) -> Result<()> {
         let capture = self.capture.take();
         let drawn = match &capture {
-            Some(capture) => capture
-                .with_frame(only_new_capture, |frame| self.draw(frame))
-                .unwrap_or(Ok(false)),
-            None if !only_new_capture => self.draw(None),
-            None => Ok(false),
+            Some(capture) => capture.with_frame(only_new_capture, |frame| self.draw(frame)),
+            None if !only_new_capture => Some(self.draw(None)),
+            None => None,
         };
         self.capture = capture;
-        if drawn? {
-            self.surface.present_gpu()?;
+        if let Some(drawn) = drawn {
+            self.retry_present = false;
+            if drawn? {
+                self.surface.present_gpu()?;
+            } else {
+                // The capture notification was consumed, but its pixels have yet to be shown.
+                self.retry_present = true;
+            }
         }
         Ok(())
     }
@@ -360,7 +488,7 @@ impl GpuDockGlass {
         let (width, height) = self.overlay.size;
         let mut constants = self.constants;
         let _lock = if let Some((frame, crop)) = desktop {
-            let Some(lock) = CropLock::acquire(&crop.mutex) else {
+            let Some(lock) = CropLock::acquire(&crop.mutex)? else {
                 return Ok(false);
             };
             let region = frame.region;
@@ -421,5 +549,42 @@ impl GpuDockGlass {
             self.context.PSSetShaderResources(0, Some(&[None, None]));
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn hover_tracks_pointer_motion_and_releases_to_idle() {
+        let mut hover = HoverMotion::new();
+        let mut now = Instant::now();
+        let pill = [200.0, 88.0, 150.0, 30.0];
+        hover.point_at(Vec2::new(110.0, 74.0), false);
+        for _ in 0..100 {
+            now += Duration::from_millis(8);
+            hover.step(now);
+        }
+        let [x, y, amount, speed] = hover.uniform(pill);
+        assert!((x - 0.2).abs() < 1e-6 && (y - (0.5 - 14.0 / 60.0)).abs() < 1e-6);
+        assert_eq!((amount, speed), (1.0, 0.0));
+        assert!(!hover.is_moving());
+
+        hover.point_at(Vec2::new(290.0, 74.0), false);
+        now += Duration::from_millis(8);
+        hover.step(now);
+        let [x, _, _, speed] = hover.uniform(pill);
+        assert!((0.2..0.8).contains(&x));
+        assert!(speed > 0.0);
+
+        hover.amount.set_target(0.0);
+        for _ in 0..100 {
+            now += Duration::from_millis(8);
+            hover.step(now);
+        }
+        assert_eq!(hover.uniform(pill), [0.0; 4]);
+        assert!(!hover.is_moving());
     }
 }

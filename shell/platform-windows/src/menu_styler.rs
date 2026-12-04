@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use shell_core::DockThemeMode;
+use tidal_glass::math::ColorRgb;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -12,6 +14,49 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_MENUPOPUPSTART, GetClassNameW, IsWindowVisible,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
+
+use crate::comp_backdrop::BackdropToneCurve;
+
+pub(crate) const SELECTION_BLUE: u32 = 0x006ADE;
+pub(crate) const SELECTION_OPACITY: f32 = 0.94;
+
+/// Theme colors for Mako's own popup, shared across its presentation paths.
+pub(crate) struct MenuPalette {
+    pub(crate) text: ColorRgb,
+    pub(crate) destructive_icon: ColorRgb,
+    pub(crate) tint: [f32; 4],
+    pub(crate) tone_curve: BackdropToneCurve,
+    pub(crate) fallback_opacity: f32,
+}
+
+impl MenuPalette {
+    pub(crate) fn for_theme(mode: DockThemeMode) -> Self {
+        match mode {
+            DockThemeMode::Light => Self {
+                text: ColorRgb::from_xrgb(0x0A0C10),
+                destructive_icon: ColorRgb::from_xrgb(0x691714),
+                tint: [0.96, 0.96, 0.96, 0.065],
+                tone_curve: BackdropToneCurve {
+                    amplitude: 0.54,
+                    exponent: 2.2,
+                    offset: 0.46,
+                },
+                fallback_opacity: 0.56,
+            },
+            DockThemeMode::Dark => Self {
+                text: ColorRgb::WHITE,
+                destructive_icon: ColorRgb::from_xrgb(0xFFCDC6),
+                tint: [0.045, 0.048, 0.052, 0.07],
+                tone_curve: BackdropToneCurve {
+                    amplitude: 0.44,
+                    exponent: 0.80,
+                    offset: 0.0,
+                },
+                fallback_opacity: 0.67,
+            },
+        }
+    }
+}
 
 static STYLER_DARK_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -29,6 +74,7 @@ pub struct Win32MenuStylerGuard {
 impl Win32MenuStylerGuard {
     pub fn install(dark_mode: bool) -> Self {
         STYLER_DARK_MODE.store(dark_mode, Ordering::Relaxed);
+        crate::glass_menu::prewarm_shader();
         // SAFETY: Out-of-context WinEvent hooks (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`),
         // cleanly unhooked in `Drop`. Never injects into any foreign process.
         let menu_hook = unsafe {
@@ -79,11 +125,7 @@ impl Drop for Win32MenuStylerGuard {
 }
 
 fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
-    slice.len() == ascii.len()
-        && slice
-            .iter()
-            .zip(ascii.bytes())
-            .all(|(&w, b)| w == b as u16)
+    slice.len() == ascii.len() && slice.iter().zip(ascii.bytes()).all(|(&w, b)| w == b as u16)
 }
 
 unsafe extern "system" fn menu_popup_event_proc(

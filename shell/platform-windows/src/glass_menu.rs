@@ -8,11 +8,11 @@ use tidal_glass::math::{
     ColorRgb, Spring1D, SpringParams, Vec2, sdf_rounded_squircle_with_grad, smin_poly_with_grad,
 };
 use tidal_glass::tidal_glass::{
-    GlassShape, TidalGlass, TidalGlassParams, blend_premul_over, pack_premul_argb,
-    render_squircle_mask_band,
+    GlassShape, blend_premul_over, pack_premul_argb, render_squircle_mask_band,
 };
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+    COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_FAILED,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
@@ -38,17 +38,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_QUIT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
-use crate::comp_backdrop::{BackdropToneCurve, HostBackdrop};
+use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::live_backdrop::WM_APP_LIVE_FRAME;
+use crate::menu_styler::{MenuPalette, SELECTION_BLUE, SELECTION_OPACITY};
+
+#[path = "menu_glass_gpu.rs"]
+mod gpu;
+use gpu::{MenuMaterial, MenuShader};
+
+pub(crate) fn prewarm_shader() {
+    gpu::prewarm();
+}
 
 /// Minimal monochrome SF-Symbol-style vector icon for menu rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,11 +139,7 @@ impl HighResTimer {
             )
         }
         .ok()?;
-        if h.is_invalid() {
-            None
-        } else {
-            Some(Self(h))
-        }
+        if h.is_invalid() { None } else { Some(Self(h)) }
     }
 
     fn arm(&self, dur: Duration) -> Option<HANDLE> {
@@ -205,9 +212,9 @@ impl DibSurface {
         };
         let mut raw_bits: *mut c_void = std::ptr::null_mut();
         // SAFETY: Allocates a top-down 32-bit BGRA DIB section owned until `Drop`.
-        let Ok(bitmap) =
-            (unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0) })
-        else {
+        let Ok(bitmap) = (unsafe {
+            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
+        }) else {
             let _ = unsafe { DeleteDC(mem_dc) };
             return None;
         };
@@ -409,59 +416,11 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 const MENU_BLUR_DIPS: f32 = 0.85;
 
-struct MenuPalette {
-    text: ColorRgb,
-    destructive_icon: ColorRgb,
-    tint: [f32; 4],
-    tone_curve: BackdropToneCurve,
-    fallback_opacity: f32,
-}
-
-impl MenuPalette {
-    fn for_theme(theme: &DockTheme) -> Self {
-        let [r, g, b, _] = theme.tint_rgba;
-        match theme.mode {
-            DockThemeMode::Light => Self {
-                text: ColorRgb::from_xrgb(0x0A0C10),
-                destructive_icon: ColorRgb::from_xrgb(0x691714),
-                tint: [r, g, b, 0.10],
-                // Lift shadows while preserving more of the contrast in brighter detail.
-                tone_curve: BackdropToneCurve {
-                    amplitude: 0.54,
-                    exponent: 2.2,
-                    offset: 0.46,
-                },
-                fallback_opacity: 0.54,
-            },
-            DockThemeMode::Dark => Self {
-                text: ColorRgb::WHITE,
-                destructive_icon: ColorRgb::from_xrgb(0xFFCDC6),
-                tint: [r, g, b, 0.12],
-                // Limit highlights while retaining separation between dark tones.
-                tone_curve: BackdropToneCurve {
-                    amplitude: 0.46,
-                    exponent: 0.65,
-                    offset: 0.0,
-                },
-                fallback_opacity: 0.66,
-            },
-        }
-    }
-}
-
-fn menu_chrome(theme: &DockTheme, scale: f32) -> TidalGlass {
-    TidalGlass::new(TidalGlassParams {
-        ior: 1.56,
-        bevel_width: 10.0 * scale,
-        fresnel_strength: theme.pill_specular_intensity * 0.30,
-        glare_angle_deg: 0.0,
-        glare_intensity: theme.pill_specular_intensity * 0.80,
-        shadow_opacity: theme.pill_shadow_opacity,
-        ..TidalGlassParams::default()
-    })
-}
-
 enum MenuPresenter {
+    Shader {
+        shader: Box<MenuShader>,
+        pixels: Vec<u32>,
+    },
     Live {
         backdrop: Box<HostBackdrop>,
         pixels: Vec<u32>,
@@ -493,7 +452,9 @@ impl MorphTiming {
 
     fn rate(&self, end: Option<Instant>, intervals: u32) -> f64 {
         match (self.start, end) {
-            (Some(start), Some(end)) if end > start => intervals as f64 / (end - start).as_secs_f64(),
+            (Some(start), Some(end)) if end > start => {
+                intervals as f64 / (end - start).as_secs_f64()
+            }
             _ => 0.0,
         }
     }
@@ -522,9 +483,12 @@ struct GlassMenuRuntime {
     check_mask: RenderedLabel,
     hovered_row: Option<usize>,
     pressed_row: Option<usize>,
+    hover_y: Spring1D,
+    hover_alpha: Spring1D,
+    backdrop_pending: bool,
     glass_mask: Vec<u32>,
     palette: MenuPalette,
-    glass: TidalGlass,
+    mode: DockThemeMode,
     /// Real liquid open morph springs: organic teardrop pull + surface-tension jelly wobble!
     morph_w: Spring1D,
     morph_h: Spring1D,
@@ -578,6 +542,16 @@ impl GlassMenuRuntime {
     fn set_hovered_row(&mut self, next: Option<usize>) {
         if self.hovered_row != next {
             self.hovered_row = next;
+            if let Some(row) = next.map(|index| &self.rows[index]) {
+                let middle = row.y as f32 + row.height as f32 * 0.5;
+                if self.hover_alpha.value < 0.015 {
+                    self.hover_y = Spring1D::new(middle);
+                }
+                self.hover_y.set_target(middle);
+                self.hover_alpha = Spring1D::new(1.0);
+            } else {
+                self.hover_alpha.set_target(0.0);
+            }
             self.animating = true;
         }
     }
@@ -616,7 +590,10 @@ impl GlassMenuRuntime {
         let now = Instant::now();
         // A triple-buffered swap chain initially has a spare slot. Its first two wakes can
         // be close together, but each submitted frame still represents one display interval.
-        let dt = frame_period.unwrap_or(now - self.last_tick).as_secs_f32().clamp(0.002, 0.025);
+        let dt = frame_period
+            .unwrap_or(now - self.last_tick)
+            .as_secs_f32()
+            .clamp(0.002, 0.025);
         self.last_tick = now;
 
         // Silky, viscous Liquid Glass springs (`zeta ~= 0.86` -> fluid teardrop morph & settle
@@ -650,12 +627,22 @@ impl GlassMenuRuntime {
             }
         }
 
+        const HOVER: SpringParams = SpringParams {
+            stiffness: 780.0,
+            damping: 48.0,
+        };
+        self.hover_alpha.step(dt, HOVER);
+        self.hover_y.step(dt, HOVER);
+        moving |= !self.hover_alpha.is_settled()
+            || (self.hover_alpha.value > 0.01 && !self.hover_y.is_settled());
+
         let t_render = Instant::now();
-        self.render_and_present();
+        moving |= self.render_and_present();
         let frame_us = t_render.elapsed().as_micros() as u64;
         if was_morphing {
             self.morph_frames += 1;
-            self.morph_timing.record(self.morph_frames, now, self.first_timed_frame);
+            self.morph_timing
+                .record(self.morph_frames, now, self.first_timed_frame);
             self.morph_us_sum += frame_us;
             self.morph_us_max = self.morph_us_max.max(frame_us);
         } else {
@@ -671,7 +658,9 @@ impl GlassMenuRuntime {
         if self.morph_frames < 4 && self.hover_frames < 4 {
             return;
         }
-        let morph_fps = self.morph_timing.fps(self.morph_frames, self.first_timed_frame);
+        let morph_fps = self
+            .morph_timing
+            .fps(self.morph_frames, self.first_timed_frame);
         let first8_fps = self.morph_timing.first8_fps();
         let prep_ms = self.open_prep_us as f64 / 1000.0;
         let morph_avg = if self.morph_frames > 0 {
@@ -697,9 +686,13 @@ impl GlassMenuRuntime {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let host_backdrop = matches!(self.presenter, MenuPresenter::Live { .. });
+        let (hlsl, live, backdrop_presents) = match &self.presenter {
+            MenuPresenter::Shader { shader, .. } => (true, shader.live, shader.backdrop_presents),
+            _ => (false, host_backdrop, 0),
+        };
         let is_dcomp = !matches!(self.presenter, MenuPresenter::Layered(_));
         let line = format!(
-            "[{ts}] menu_telemetry: dcomp={is_dcomp} host_backdrop={host_backdrop} prep={prep_ms:.2}ms first8_fps={first8_fps:.1} morph_fps={morph_fps:.1} morph_avg={morph_avg:.2}ms morph_max={morph_max:.2}ms morph_frames={} hover_frames={} hover_avg={hover_avg:.2}ms\n",
+            "[{ts}] menu_telemetry: dcomp={is_dcomp} host_backdrop={host_backdrop} hlsl={hlsl} live={live} backdrop_presents={backdrop_presents} prep={prep_ms:.2}ms first8_fps={first8_fps:.1} morph_fps={morph_fps:.1} morph_avg={morph_avg:.2}ms morph_max={morph_max:.2}ms morph_frames={} hover_frames={} hover_avg={hover_avg:.2}ms\n",
             self.morph_frames, self.hover_frames
         );
         let _ = std::fs::OpenOptions::new()
@@ -709,29 +702,35 @@ impl GlassMenuRuntime {
             .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
     }
 
-    /// Renders the opening morph or the settled glass with a flat selection highlight.
-    fn render_and_present(&mut self) {
+    /// Updates the optical silhouette, selection and premultiplied foreground.
+    fn render_and_present(&mut self) -> bool {
+        self.backdrop_pending = false;
         let w = self.window_rect.width as usize;
         let h = self.window_rect.height as usize;
-
         let base_bottom = self.capsule_y + self.capsule_h;
         let cx = self.capsule_x + self.capsule_w * 0.5;
-        let fallback_tint = (!matches!(self.presenter, MenuPresenter::Live { .. })).then(|| {
+        let has_shader = matches!(self.presenter, MenuPresenter::Shader { .. });
+        let fallback_tint = (!matches!(
+            self.presenter,
+            MenuPresenter::Shader { .. } | MenuPresenter::Live { .. }
+        ))
+        .then(|| {
             let [r, g, b, _] = self.palette.tint;
             [r, g, b, self.palette.fallback_opacity]
         });
         let dst = match &mut self.presenter {
-            MenuPresenter::Live { pixels, .. } | MenuPresenter::DComp { pixels, .. } => {
-                pixels.as_mut_slice()
-            }
+            MenuPresenter::Shader { pixels, .. }
+            | MenuPresenter::Live { pixels, .. }
+            | MenuPresenter::DComp { pixels, .. } => pixels.as_mut_slice(),
             MenuPresenter::Layered(dib) => dib.pixels_mut(),
         };
 
-        let (progress, cur_w, cur_h) = if !self.morph_settled {
+        let (progress, cur_w, cur_h, radius) = if self.morph_settled {
+            (1.0, self.capsule_w, self.capsule_h, self.corner_radius)
+        } else {
             let start_h = 30.0 * self.scale;
             let progress = ((self.morph_h.value - start_h) / (self.capsule_h - start_h).max(1.0))
                 .clamp(0.0, 1.0);
-            // Subtle liquid surface-tension coupling (viscous glass, not rubbery Jell-O).
             let w_overshoot = self.morph_w.value - self.capsule_w;
             let cur_w = self
                 .morph_w
@@ -739,75 +738,45 @@ impl GlassMenuRuntime {
                 .clamp(30.0 * self.scale, self.capsule_w * 1.04);
             let cur_h = (self.morph_h.value - w_overshoot * 0.14)
                 .clamp(24.0 * self.scale, self.capsule_h * 1.04);
-
-            let cy = base_bottom - cur_h * 0.5;
             let max_r = cur_w.min(cur_h) * 0.495;
-            let cur_r = (self.corner_radius + (1.0 - progress) * 32.0 * self.scale).min(max_r);
-
-            self.glass.params_mut().glare_angle_deg = (-36.0 * (1.0 - progress)).rem_euclid(360.0);
-
-            let main_drop = GlassShape::rounded(
-                Vec2::new(cx, cy),
-                Vec2::new(cur_w * 0.5, cur_h * 0.5),
-                cur_r,
-                4.0,
-            );
-
-            let neck = (progress < 0.70).then(|| {
-                let neck_t = (1.0 - progress / 0.70).clamp(0.0, 1.0);
-                let smoothness = 40.0 * self.scale * neck_t * neck_t.sqrt();
-                let stem_w = (24.0 * neck_t + 6.0) * self.scale;
-                let stem_h = (12.0 * neck_t + 3.0) * self.scale;
-                let stem_cy = base_bottom + 11.0 * self.scale * neck_t;
-                let stem_drop = GlassShape::rounded(
-                    Vec2::new(cx, stem_cy),
-                    Vec2::new(stem_w, stem_h),
-                    stem_h,
-                    2.0,
-                );
-                (stem_drop, smoothness)
-            });
-            draw_menu_glass(
-                &self.glass,
-                &mut self.glass_mask,
-                dst,
-                (w, h),
-                main_drop,
-                neck,
-                fallback_tint,
-            );
-
-            (progress, cur_w, cur_h)
-        } else {
-            if self.base_glass.is_empty() {
-                self.glass.params_mut().glare_angle_deg = 0.0;
-                let final_shape = GlassShape::rounded(
-                    Vec2::new(
-                        self.capsule_x + self.capsule_w * 0.5,
-                        self.capsule_y + self.capsule_h * 0.5,
-                    ),
-                    Vec2::new(self.capsule_w * 0.5, self.capsule_h * 0.5),
-                    self.corner_radius,
-                    4.0,
-                );
-                draw_menu_glass(
-                    &self.glass,
-                    &mut self.glass_mask,
-                    dst,
-                    (w, h),
-                    final_shape,
-                    None,
-                    fallback_tint,
-                );
-                self.base_glass.extend_from_slice(dst);
-            } else {
-                dst.copy_from_slice(&self.base_glass);
-            }
-            (1.0, self.capsule_w, self.capsule_h)
+            let radius = (self.corner_radius + (1.0 - progress) * 32.0 * self.scale).min(max_r);
+            (progress, cur_w, cur_h, radius)
         };
+        let main_drop = GlassShape::rounded(
+            Vec2::new(cx, base_bottom - cur_h * 0.5),
+            Vec2::new(cur_w * 0.5, cur_h * 0.5),
+            radius,
+            4.0,
+        );
+        let neck = (progress < 0.70).then(|| {
+            let neck_t = (1.0 - progress / 0.70).clamp(0.0, 1.0);
+            let smoothness = 40.0 * self.scale * neck_t * neck_t.sqrt();
+            let stem_w = (24.0 * neck_t + 6.0) * self.scale;
+            let stem_h = (12.0 * neck_t + 3.0) * self.scale;
+            let stem_cy = base_bottom + 11.0 * self.scale * neck_t;
+            let shape = GlassShape::rounded(
+                Vec2::new(cx, stem_cy),
+                Vec2::new(stem_w, stem_h),
+                stem_h,
+                2.0,
+            );
+            (shape, smoothness)
+        });
+        if !self.morph_settled || (!has_shader && self.base_glass.is_empty()) {
+            draw_liquid_mask(&mut self.glass_mask, (w, h), main_drop, neck);
+        }
+        if has_shader {
+            dst.fill(0);
+        } else if self.morph_settled && !self.base_glass.is_empty() {
+            dst.copy_from_slice(&self.base_glass);
+        } else {
+            draw_fallback_glass(&self.glass_mask, dst, (w, h), fallback_tint);
+            if self.morph_settled {
+                self.base_glass.extend_from_slice(dst);
+            }
+        }
 
         let pill_w = (cur_w - self.inset * 2.0).max(8.0);
-        let pill_x = cx - pill_w * 0.5;
         let icon_x_final = self.capsule_x + self.inset + 15.0 * self.scale;
         let text_x_final = self.capsule_x + self.inset + 29.0 * self.scale;
         let check_x_final = self.capsule_x + self.capsule_w - self.inset - 13.0 * self.scale;
@@ -821,23 +790,45 @@ impl GlassMenuRuntime {
             0.74 + 0.26 * scale_w
         };
 
-        for (index, row) in self.rows.iter().enumerate() {
-            // Normalized distance from bottom of capsule (0.0 = bottom row near Dock, 1.0 = top row).
-            let row_mid = row.y as f32 + row.height as f32 * 0.5;
-            let dist_from_bottom = (base_bottom - row_mid).max(0.0);
-            let from_bottom_t = (dist_from_bottom / self.capsule_h.max(1.0)).clamp(0.0, 1.0);
+        let row_position = |middle: f32| {
+            if self.morph_settled {
+                return (1.0, middle);
+            }
+            let distance = (base_bottom - middle).max(0.0);
+            let fraction = (distance / self.capsule_h.max(1.0)).clamp(0.0, 1.0);
+            let delay = fraction * 0.18;
+            let alpha = smoothstep(0.14 + delay, 0.64 + delay, progress);
+            let mapped = base_bottom - distance * (0.24 + 0.76 * scale_h);
+            (
+                alpha,
+                mapped + (1.0 - alpha) * (10.0 + 8.0 * fraction) * self.scale,
+            )
+        };
+        let (hover_reveal, hover_y) = row_position(self.hover_y.value);
+        let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal;
+        let hover_half_h = 12.5 * self.scale;
+        let hover_radius = self.pill_radius.min(hover_half_h);
+        let hover_shape = [cx, hover_y, pill_w * 0.5, hover_half_h];
+        if !has_shader && hover_amount > 0.001 {
+            draw_selection(
+                dst,
+                (w, h),
+                [
+                    cx - pill_w * 0.5,
+                    hover_y - hover_half_h,
+                    pill_w,
+                    hover_half_h * 2.0,
+                ],
+                hover_radius,
+                hover_amount,
+                clip_to_glass,
+            );
+        }
 
-            let (row_alpha, live_y_f) = if self.morph_settled {
-                (1.0_f32, row.y as f32)
-            } else {
-                let delay = from_bottom_t * 0.18;
-                let ra = smoothstep(0.14 + delay, 0.64 + delay, progress);
-                // Map row Y proportionally inside the stretching liquid droplet + subtle upward ripple lag!
-                let flow_scale = 0.24 + 0.76 * scale_h;
-                let mapped_mid = base_bottom - dist_from_bottom * flow_scale;
-                let ripple_lag = (1.0 - ra) * (10.0 + 8.0 * from_bottom_t) * self.scale;
-                (ra, mapped_mid - row.height as f32 * 0.5 + ripple_lag)
-            };
+        for row in &self.rows {
+            let half_h = row.height as f32 * 0.5;
+            let (row_alpha, middle) = row_position(row.y as f32 + half_h);
+            let live_y_f = middle - half_h;
             if row_alpha <= 0.02 {
                 continue;
             }
@@ -847,7 +838,8 @@ impl GlassMenuRuntime {
                 GlassMenuEntry::Separator => {
                     let sy = live_y + row.height / 2;
                     if sy >= 0 && (sy as usize) < h {
-                        let half_sep = (self.capsule_w * 0.5 - 12.0 * self.scale).max(4.0) * x_spread;
+                        let half_sep =
+                            (self.capsule_w * 0.5 - 12.0 * self.scale).max(4.0) * x_spread;
                         let sx0 = (cx - half_sep).round().max(0.0) as usize;
                         let sx1 = ((cx + half_sep).round() as usize).min(w);
                         let px = pack_premul_argb(self.palette.text, 0.16 * row_alpha);
@@ -864,17 +856,10 @@ impl GlassMenuRuntime {
                     destructive,
                     ..
                 } => {
-                    let highlighted = self.hovered_row == Some(index);
-                    let fg_col = if highlighted {
-                        let fill = if *destructive { 0xB82B27 } else { 0x0A62CE };
-                        draw_flat_highlight(
-                            dst,
-                            (w, h),
-                            [pill_x, live_y_f, pill_w, row.height as f32],
-                            self.pill_radius,
-                            ColorRgb::from_xrgb(fill),
-                            clip_to_glass,
-                        );
+                    let selected = !has_shader
+                        && hover_amount >= 0.98
+                        && (middle - hover_y).abs() <= hover_half_h - 4.0 * self.scale;
+                    let fg_col = if selected {
                         ColorRgb::WHITE
                     } else {
                         self.palette.text
@@ -884,7 +869,8 @@ impl GlassMenuRuntime {
                     let live_check_cx = cx + (check_x_final - cx) * x_spread;
 
                     if let Some(ref imask) = row.icon_mask {
-                        let ix = (live_icon_cx - imask.width as f32 * 0.5).round().max(0.0) as usize;
+                        let ix =
+                            (live_icon_cx - imask.width as f32 * 0.5).round().max(0.0) as usize;
                         let iy = (live_y_f + (row.height as f32 - imask.height as f32) * 0.5)
                             .round()
                             .max(0.0) as usize;
@@ -895,7 +881,7 @@ impl GlassMenuRuntime {
                             imask,
                             ix,
                             iy,
-                            if *destructive && !highlighted {
+                            if *destructive && !selected {
                                 self.palette.destructive_icon
                             } else {
                                 fg_col
@@ -945,6 +931,18 @@ impl GlassMenuRuntime {
         }
 
         match &mut self.presenter {
+            MenuPresenter::Shader { shader, pixels } => {
+                let material = MenuMaterial::new(
+                    main_drop,
+                    neck,
+                    hover_shape,
+                    [hover_radius, hover_amount],
+                    self.scale,
+                    self.mode,
+                    self.palette.tint,
+                );
+                return matches!(shader.present(pixels, material), Ok(false));
+            }
             MenuPresenter::Live { backdrop, pixels } => {
                 let _ = backdrop.present(self.window_rect, &self.glass_mask, pixels);
             }
@@ -993,6 +991,16 @@ impl GlassMenuRuntime {
                     }
                 }
             }
+        }
+        false
+    }
+
+    fn refresh_backdrop(&mut self) {
+        if std::mem::take(&mut self.backdrop_pending)
+            && let MenuPresenter::Shader { shader, .. } = &mut self.presenter
+        {
+            // Draw outside the window procedure. If the crop is busy, reuse the animation wake.
+            self.animating = matches!(shader.present_backdrop(), Ok(false));
         }
     }
 }
@@ -1099,7 +1107,7 @@ pub fn show_glass_context_menu(
     let capsule_x = shadow_pad as f32;
     let capsule_y = shadow_pad as f32;
 
-    let palette = MenuPalette::for_theme(theme);
+    let palette = MenuPalette::for_theme(theme.mode);
     let frame_pixels = win_w as usize * win_h as usize;
     let hmodule = unsafe { GetModuleHandleW(None) }.ok()?;
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
@@ -1139,6 +1147,19 @@ pub fn show_glass_context_menu(
 
     let composed = dcomp_ctx.and_then(|ctx| {
         let hwnd = create_popup(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)?;
+        // SAFETY: This top-level window belongs to Mako. Excluding it keeps desktop
+        // duplication from feeding the popup's own glass back into its next frame.
+        if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+            && let Ok(shader) = MenuShader::new(ctx, hwnd, window_rect)
+        {
+            let waitable = shader.waitable_handle();
+            let presenter = MenuPresenter::Shader {
+                shader: Box::new(shader),
+                pixels: vec![0; frame_pixels],
+            };
+            return Some((hwnd, presenter, waitable));
+        }
+        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
         if let Ok(backdrop) = ctx.dxgi_device().and_then(|dxgi| {
             HostBackdrop::new_menu(
                 hwnd,
@@ -1204,9 +1225,12 @@ pub fn show_glass_context_menu(
         check_mask,
         hovered_row: None,
         pressed_row: None,
+        hover_y: Spring1D::new(0.0),
+        hover_alpha: Spring1D::new(0.0),
+        backdrop_pending: false,
         glass_mask: vec![0; frame_pixels],
         palette,
-        glass: menu_chrome(theme, scale),
+        mode: theme.mode,
         morph_w,
         morph_h,
         morph_elapsed: 0.0,
@@ -1232,7 +1256,9 @@ pub fn show_glass_context_menu(
         && unsafe { WaitForSingleObject(wh, 100) } != WAIT_OBJECT_0
     {
         drop(runtime);
-        unsafe { let _ = DestroyWindow(hwnd); }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
         return None;
     }
     // Present Frame #0 (initial liquid droplet emerging above the Dock) before ShowWindow.
@@ -1267,6 +1293,9 @@ pub fn show_glass_context_menu(
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
         let _ = SetCapture(hwnd);
+        if let MenuPresenter::Shader { shader, .. } = &(*rt_ptr).presenter {
+            shader.start_backdrop();
+        }
     }
 
     // DXGI signals queue space. The refresh deadline prevents spare slots from advancing
@@ -1326,7 +1355,9 @@ pub fn show_glass_context_menu(
             let wait_for_slot = dcomp_waitable.filter(|_| !frame_slot);
             let wait_handle = wait_for_slot.or_else(|| {
                 if now < next_frame_at {
-                    hr_timer.as_ref().and_then(|timer| timer.arm(next_frame_at - now))
+                    hr_timer
+                        .as_ref()
+                        .and_then(|timer| timer.arm(next_frame_at - now))
                 } else {
                     None
                 }
@@ -1378,8 +1409,12 @@ pub fn show_glass_context_menu(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            // If input just woke springs from idle, fire Frame #1 immediately on next iteration!
-            if unsafe { (*rt_ptr).animating } {
+            // Start motion immediately, or repaint the live crop with the cached foreground.
+            let runtime = unsafe { &mut *rt_ptr };
+            if !runtime.animating && !done_flag.load(Ordering::Acquire) {
+                runtime.refresh_backdrop();
+            }
+            if runtime.animating {
                 next_frame_at = Instant::now();
             }
         }
@@ -1390,6 +1425,7 @@ pub fn show_glass_context_menu(
     unsafe {
         let _ = ReleaseCapture();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = ShowWindow(hwnd, SW_HIDE);
         let reclaimed = Box::from_raw(rt_ptr);
         reclaimed.log_telemetry();
         let selected = reclaimed.selected_id;
@@ -1422,6 +1458,10 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             if let MenuPresenter::Live { backdrop, .. } = &mut rt.presenter {
                 let _ = backdrop.refresh_transparency();
             }
+            return LRESULT(0);
+        }
+        WM_APP_LIVE_FRAME => {
+            rt.backdrop_pending = true;
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -1497,101 +1537,99 @@ unsafe extern "system" fn glass_menu_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn draw_menu_glass(
-    glass: &TidalGlass,
+fn draw_liquid_mask(
     mask: &mut [u32],
-    dst: &mut [u32],
     (w, h): (usize, usize),
     body: GlassShape,
     neck: Option<(GlassShape, f32)>,
-    fallback_tint: Option<[f32; 4]>,
 ) {
     render_squircle_mask_band(mask, w, h, body);
-    glass.render_chrome_overlay_layer(dst, w, h, body);
-
-    if let Some((stem, smoothness)) = neck {
-        let pad = smoothness + 8.0;
-        let x0 = (stem.center.x - stem.half_size.x - pad).floor() as usize;
-        let x1 = ((stem.center.x + stem.half_size.x + pad).ceil() as usize).min(w);
-        let y0 = (stem.center.y - stem.half_size.y - pad).floor() as usize;
-        let y1 = ((stem.center.y + stem.half_size.y + pad).ceil() as usize).min(h);
-
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let point = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                let sdf = |shape: GlassShape| {
-                    sdf_rounded_squircle_with_grad(
-                        Vec2::new(point.x - shape.center.x, point.y - shape.center.y),
-                        shape.half_size,
-                        shape.corner_radius,
-                        shape.exponent,
-                    )
-                };
-                let (body_d, body_normal) = sdf(body);
-                let (stem_d, stem_normal) = sdf(stem);
-                let (distance, normal) =
-                    smin_poly_with_grad(body_d, body_normal, stem_d, stem_normal, smoothness);
-                let index = y * w + x;
-                let coverage = (0.5 - distance).clamp(0.0, 1.0);
-                if coverage > 0.0 && body_d - distance > 0.25 {
-                    // Follow the merged silhouette so the old rim does not cross the neck.
-                    let rim = (1.0 - (-distance / 3.0).clamp(0.0, 1.0))
-                        * (0.04 + 0.08 * (-normal.y).max(0.0));
-                    mask[index] = pack_premul_argb(ColorRgb::WHITE, coverage);
-                    dst[index] = pack_premul_argb(ColorRgb::WHITE, rim * coverage);
-                }
-            }
-        }
-    }
-
-    if let Some([r, g, b, opacity]) = fallback_tint {
-        let tint = ColorRgb::new(r, g, b);
-        for (&coverage, pixel) in mask.iter().zip(dst) {
-            let alpha = (coverage >> 24) as f32 / 255.0;
-            *pixel = blend_premul_over(pack_premul_argb(tint, alpha * opacity), *pixel);
+    let Some((stem, smoothness)) = neck else {
+        return;
+    };
+    let pad = smoothness + 2.0;
+    let x0 = (stem.center.x - stem.half_size.x - pad).floor() as usize;
+    let x1 = ((stem.center.x + stem.half_size.x + pad).ceil() as usize).min(w);
+    let y0 = (stem.center.y - stem.half_size.y - pad).floor() as usize;
+    let y1 = ((stem.center.y + stem.half_size.y + pad).ceil() as usize).min(h);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let point = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+            let sdf = |shape: GlassShape| {
+                sdf_rounded_squircle_with_grad(
+                    Vec2::new(point.x - shape.center.x, point.y - shape.center.y),
+                    shape.half_size,
+                    shape.corner_radius,
+                    shape.exponent,
+                )
+            };
+            let (body_d, body_normal) = sdf(body);
+            let (stem_d, stem_normal) = sdf(stem);
+            let (d, _) = smin_poly_with_grad(body_d, body_normal, stem_d, stem_normal, smoothness);
+            mask[y * w + x] = pack_premul_argb(ColorRgb::WHITE, (0.5 - d).clamp(0.0, 1.0));
         }
     }
 }
 
-fn draw_flat_highlight(
+fn draw_fallback_glass(
+    mask: &[u32],
+    dst: &mut [u32],
+    (w, h): (usize, usize),
+    tint: Option<[f32; 4]>,
+) {
+    let [r, g, b, opacity] = tint.unwrap_or([0.0; 4]);
+    let tint = ColorRgb::new(r, g, b);
+    dst.fill(0);
+    // The popup always has transparent padding around its silhouette.
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let i = y * w + x;
+            let coverage = (mask[i] >> 24) as f32 / 255.0;
+            if coverage == 0.0 {
+                continue;
+            }
+            let neighbors = mask[i - w]
+                .min(mask[i + w])
+                .min(mask[i - 1])
+                .min(mask[i + 1]);
+            let edge = (coverage - (neighbors >> 24) as f32 / 255.0).max(0.0);
+            let base = pack_premul_argb(tint, coverage * opacity);
+            dst[i] = blend_premul_over(base, pack_premul_argb(ColorRgb::WHITE, edge * 0.34));
+        }
+    }
+}
+
+fn draw_selection(
     dst: &mut [u32],
     (w, h): (usize, usize),
     [x, y, rect_w, rect_h]: [f32; 4],
     radius: f32,
-    color: ColorRgb,
+    strength: f32,
     clip_to_glass: Option<&[u32]>,
 ) {
     let half = Vec2::new(rect_w * 0.5, rect_h * 0.5);
     let cx = x + half.x;
     let cy = y + half.y;
-    let r = radius.min(half.x.min(half.y));
-    let x0 = (x - 1.0).floor().max(0.0) as usize;
+    let radius = radius.min(half.x.min(half.y));
+    let x0 = (x - 1.0).floor() as usize;
     let x1 = (x + rect_w + 1.0).ceil().min(w as f32) as usize;
-    let y0 = (y - 1.0).floor().max(0.0) as usize;
+    let y0 = (y - 1.0).floor() as usize;
     let y1 = (y + rect_h + 1.0).ceil().min(h as f32) as usize;
-    let solid = 0xFF00_0000 | color.to_xrgb();
-
+    let blue = ColorRgb::from_xrgb(SELECTION_BLUE);
     for py in y0..y1 {
-        let fy = py as f32 + 0.5;
         let row = &mut dst[py * w..(py + 1) * w];
-
         for (px, dst_px) in row.iter_mut().enumerate().take(x1).skip(x0) {
             if clip_to_glass.is_some_and(|mask| mask[py * w + px] >> 24 < 190) {
                 continue;
             }
-            let fx = px as f32 + 0.5;
-            let (d, _) =
-                sdf_rounded_squircle_with_grad(Vec2::new(fx - cx, fy - cy), half, r, 4.0);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov >= 1.0 {
-                *dst_px = solid;
-            } else if cov > 0.0 {
-                *dst_px = blend_premul_over(*dst_px, pack_premul_argb(color, cov));
-            }
+            let point = Vec2::new(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+            let (d, _) = sdf_rounded_squircle_with_grad(point, half, radius, 2.0);
+            let coverage = (0.5 - d).clamp(0.0, 1.0);
+            let alpha = SELECTION_OPACITY * strength * coverage;
+            *dst_px = blend_premul_over(*dst_px, pack_premul_argb(blue, alpha));
         }
     }
 }
-
 #[inline]
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let abx = bx - ax;
@@ -1620,7 +1658,8 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                 GlassMenuIcon::None => continue,
                 GlassMenuIcon::Pin => {
                     let head = dist_to_segment(lx, ly, -r * 0.10, -r * 0.80, r * 0.80, r * 0.10);
-                    let shoulder = dist_to_segment(lx, ly, -r * 0.55, -r * 0.05, r * 0.05, r * 0.55);
+                    let shoulder =
+                        dist_to_segment(lx, ly, -r * 0.55, -r * 0.05, r * 0.05, r * 0.55);
                     let side1 = dist_to_segment(lx, ly, 0.0, -r * 0.65, -r * 0.40, -r * 0.12);
                     let side2 = dist_to_segment(lx, ly, r * 0.65, 0.0, r * 0.12, r * 0.40);
                     let needle = dist_to_segment(lx, ly, -r * 0.25, r * 0.25, -r * 0.82, r * 0.82);
@@ -1654,12 +1693,12 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                 }
                 GlassMenuIcon::Autostart => {
                     let ring = ((lx * lx + ly * ly).sqrt() - r * 0.86).abs() - stroke;
-                    let shaft = dist_to_segment(lx, ly, -r * 0.34, r * 0.34, r * 0.34, -r * 0.34)
-                        - stroke;
-                    let tip_h = dist_to_segment(lx, ly, -r * 0.08, -r * 0.36, r * 0.36, -r * 0.36)
-                        - stroke;
-                    let tip_v = dist_to_segment(lx, ly, r * 0.36, -r * 0.36, r * 0.36, r * 0.08)
-                        - stroke;
+                    let shaft =
+                        dist_to_segment(lx, ly, -r * 0.34, r * 0.34, r * 0.34, -r * 0.34) - stroke;
+                    let tip_h =
+                        dist_to_segment(lx, ly, -r * 0.08, -r * 0.36, r * 0.36, -r * 0.36) - stroke;
+                    let tip_v =
+                        dist_to_segment(lx, ly, r * 0.36, -r * 0.36, r * 0.36, r * 0.08) - stroke;
                     ring.min(shaft).min(tip_h).min(tip_v)
                 }
                 GlassMenuIcon::Appearance => {
@@ -1778,39 +1817,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hovered_row_has_one_solid_color_over_mixed_backdrops() {
+    fn selection_blends_blue_and_respects_the_morph_mask() {
         let (w, h) = (72, 38);
-        for color in [0x0A62CE, 0xB82B27] {
-            let mut frame = vec![0xFF_102030; w * h];
-            frame[19 * w..].fill(0xFF_FFFFFF);
-            draw_flat_highlight(
-                &mut frame,
-                (w, h),
-                [4.0, 5.0, 64.0, 28.0],
-                9.0,
-                ColorRgb::from_xrgb(color),
-                None,
-            );
-            assert_eq!(frame[9 * w + 36], 0xFF00_0000 | color);
-            assert_eq!(frame[29 * w + 36], 0xFF00_0000 | color);
-            assert_eq!(frame[5 * w + 4], 0xFF_102030);
-            assert_eq!(frame[34 * w + 36], 0xFF_FFFFFF);
-
-            let mut coverage = vec![u32::MAX; w * h];
-            coverage[9 * w + 36] = 0x60_606060;
-            frame[9 * w + 36] = 0;
-            draw_flat_highlight(
-                &mut frame,
-                (w, h),
-                [4.0, 5.0, 64.0, 28.0],
-                9.0,
-                ColorRgb::from_xrgb(color),
-                Some(&coverage),
-            );
-            assert_eq!(frame[9 * w + 36], 0);
-        }
+        let mut frame = vec![0xFF_102030; w * h];
+        frame[19 * w..].fill(0xFF_8090A0);
+        let body = [4.0, 5.0, 64.0, 28.0];
+        draw_selection(&mut frame, (w, h), body, 9.0, 1.0, None);
+        let blue = pack_premul_argb(ColorRgb::from_xrgb(SELECTION_BLUE), SELECTION_OPACITY);
+        assert_eq!(frame[9 * w + 36], blend_premul_over(0xFF_102030, blue));
+        assert_eq!(frame[29 * w + 36], blend_premul_over(0xFF_8090A0, blue));
+        assert_eq!(frame[5 * w + 4], 0xFF_102030);
+        let mut coverage = vec![u32::MAX; w * h];
+        coverage[9 * w + 36] = 0;
+        frame[9 * w + 36] = 0;
+        draw_selection(&mut frame, (w, h), body, 9.0, 1.0, Some(&coverage));
+        assert_eq!(frame[9 * w + 36], 0);
     }
-
     #[test]
     fn first_eight_frames_exclude_the_queue_priming_wake() {
         let begin = Instant::now();
@@ -1843,8 +1865,11 @@ mod tests {
             let (a, b) = (luminance(a), luminance(b));
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
+        let selection = pack_premul_argb(ColorRgb::from_xrgb(SELECTION_BLUE), SELECTION_OPACITY);
+        let over_white = ColorRgb::from_xrgb(blend_premul_over(u32::MAX, selection));
+        assert!(contrast(ColorRgb::WHITE, over_white) >= 4.5);
         for theme in [DockTheme::light(), DockTheme::dark()] {
-            let palette = MenuPalette::for_theme(&theme);
+            let palette = MenuPalette::for_theme(theme.mode);
             let [r, g, b, opacity] = palette.tint;
             let curve = palette.tone_curve;
             for level in [0.0_f32, 1.0] {

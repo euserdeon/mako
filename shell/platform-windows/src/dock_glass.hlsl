@@ -1,13 +1,14 @@
 // Dock glass. Pixel positions and optical parameters are in physical pixels.
-// The squared meniscus slope follows the optical model in Liquid Glass Studio.
+// A steep meniscus drives refraction near the lip of the pill.
 cbuffer Glass : register(b0) {
     float4 pill;       // center.xy, half-size.xy in the Dock canvas
-    float4 geometry;   // radius, smoothing, thickness, backdrop gap
+    float4 geometry;   // radius, smoothing, DPI scale, lens travel
     float4 optics;     // refractive index, dispersion, blur spread, dark edge
     float4 lighting;   // direction.xy, specular strength, shadow opacity
     float4 tint;       // neutral RGB, mix
     float4 crop;       // top-left in the Dock canvas, captured width and height
     float4 sampling;   // inverse texture size.xy, quarter-turns, available
+    float4 hover;      // pointer in pill-normalized xy, spring amount, spring speed
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -47,6 +48,43 @@ float pill_distance(float2 p, out float2 normal) {
     return (corner_length - radius) / gradient;
 }
 
+float liquid_distance(float2 p, out float2 normal) {
+    float base = pill_distance(p, normal);
+    if (hover.z <= 0.001) {
+        return base;
+    }
+
+    float scale = geometry.z;
+    float radius = (12.0 + 4.0 * hover.w) * scale * hover.z;
+    float smoothing = (7.0 + 4.0 * hover.w) * scale * hover.z;
+    float hover_x = (hover.x * 2.0 - 1.0) * pill.z;
+    if (abs(p.x - hover_x) > radius * 2.0 + smoothing + 14.0
+        || abs(p.y + pill.w) > radius * 1.6 + smoothing + 14.0) {
+        return base;
+    }
+
+    // Anchor to the curved top edge so the Dock's bottom remains on its shelf.
+    float2 probe = float2(hover_x, -pill.w);
+    float2 outward;
+    float edge = pill_distance(probe, outward);
+    float2 center = probe - outward * (edge + radius * lerp(0.53, 0.78, hover.y));
+    float2 tangent = float2(-outward.y, outward.x);
+    float2 local = p - center;
+    float2 stretch = float2(1.10 + 0.42 * hover.w, 1.0 - 0.12 * hover.w);
+    float2 q = float2(dot(local, tangent), dot(local, outward)) / stretch;
+    float q_len = length(q);
+    float2 gradient = q / max(q_len, 0.001) / stretch;
+    float grad_len = max(length(gradient), 0.58);
+    float drop_distance = (q_len - radius) / grad_len;
+    float2 drop_normal = (gradient.x * tangent + gradient.y * outward) / grad_len;
+
+    // Polynomial smooth minimum. Blend its gradients as well as its distances.
+    float blend = saturate(0.5 + 0.5 * (drop_distance - base) / smoothing);
+    float2 blended = lerp(drop_normal, normal, blend);
+    normal = blended * rsqrt(max(dot(blended, blended), 0.0001));
+    return lerp(drop_distance, base, blend) - smoothing * blend * (1.0 - blend);
+}
+
 float2 desktop_uv(float2 p) {
     float2 q = clamp(p - crop.xy, 0.5, crop.zw - 0.5);
     if (sampling.z == 1.0) {
@@ -69,48 +107,56 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
         return top;
     }
     float2 normal;
-    float d = pill_distance(position.xy - pill.xy, normal);
+    float d = liquid_distance(position.xy - pill.xy, normal);
     float coverage = saturate(0.5 - d);
     float shadow = lighting.w * saturate(1.0 - max(0.0, d - normal.y * 3.0) / 13.0);
     shadow *= shadow * (1.0 - coverage);
     float4 glass = float4(0.0, 0.0, 0.0, shadow);
     if (coverage > 0.0) {
-        float depth = max(-d, 0.0);
-        float edge = saturate(1.0 - depth / geometry.z);
+        float depth = max(-d, 0.0) / geometry.z;
+        float edge = saturate(1.0 - depth / 18.0);
         float3 base = tint.rgb;
         float opacity = 0.30;
         if (sampling.w > 0.0) {
             opacity = 1.0;
             // tan(thetaI - thetaT) from Snell's law, without trig in the pixel shader.
-            float sin_i = min(edge * edge, 0.985);
+            float sin_i = min(edge * (1.18 - 0.18 * edge), 0.985);
             float sin_t = sin_i / optics.x;
             float cos_i = sqrt(1.0 - sin_i * sin_i);
             float cos_t = sqrt(1.0 - sin_t * sin_t);
             float bend = (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
-            float2 offset = -normal * bend * (geometry.w + geometry.z * 0.45);
+            float2 offset = -normal * bend * geometry.w;
             float2 center = position.xy + offset;
             float2 blur = optics.z * float2(1.0, 0.55);
             float3 middle = sample_desktop(center);
             float3 soft = sample_desktop(center + blur) + sample_desktop(center - blur);
-            if (edge > 0.02) {
-                float2 split = offset * optics.y;
+            // Keep the extra channel taps in the original narrow sampling band.
+            float prism_width = 5.88;
+            if (depth < prism_width) {
+                float u = depth / prism_width;
+                float2 split = offset * (optics.y * (1.0 - u * u));
                 middle.r = sample_desktop(center + split).r;
                 middle.b = sample_desktop(center - split).b;
             }
-            base = lerp(middle * 0.56 + soft * 0.22, tint.rgb, tint.a);
+            float sharpness = lerp(0.58, 0.84, edge);
+            float3 refracted = middle * sharpness + soft * ((1.0 - sharpness) * 0.5);
+            float luminance = dot(refracted, float3(0.2126, 0.7152, 0.0722));
+            refracted = saturate(lerp(luminance, refracted, 1.17));
+            base = lerp(refracted, tint.rgb, tint.a);
         }
         float alignment = dot(normal, lighting.xy);
-        float facing = max(alignment, 0.0);
-        float opposite = max(-alignment, 0.0);
-        float directional = facing * facing + 0.23 * opposite * opposite;
-        float rim = saturate(1.0 - depth / 2.4);
-        float sheen = edge * edge * (0.26 + 0.74 * directional);
-        float specular = lighting.z * (rim * (0.18 + 0.82 * directional) + sheen * 0.28);
-        float inner = saturate(1.0 - abs(depth - geometry.z * 0.58) / (geometry.z * 0.42));
-        base *= 1.0 - optics.w * inner * (0.35 + 0.65 * (1.0 - facing));
+        float diagonal = alignment * alignment;
+        float corner = saturate(2.0 * abs(normal.x * normal.y));
+        float directional = diagonal * diagonal;
+        directional *= (0.49 + 0.51 * corner) * (alignment >= 0.0 ? 1.0 : 0.88);
+        float rim = saturate(1.0 - depth / 1.65);
+        float specular = lighting.z * rim * (0.17 + 0.95 * directional);
+        float inner = 4.0 * edge * (1.0 - edge);
+        base *= 1.0 - optics.w * inner;
         base = lerp(base, 1.0, saturate(specular));
         glass.rgb = base * (coverage * opacity);
         glass.a += coverage * opacity;
     }
+    // Compose the premultiplied foreground over the finished optical material.
     return top + glass * (1.0 - top.a);
 }

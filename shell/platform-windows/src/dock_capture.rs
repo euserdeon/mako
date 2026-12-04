@@ -19,9 +19,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
-    IDXGIAdapter, IDXGIFactory1, IDXGIKeyedMutex, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter, IDXGIFactory1, IDXGIKeyedMutex, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{Interface, Result, s};
@@ -164,11 +164,18 @@ impl SharedCrop {
 pub(crate) struct CropLock<'a>(&'a IDXGIKeyedMutex);
 
 impl<'a> CropLock<'a> {
-    pub(crate) fn acquire(mutex: &'a IDXGIKeyedMutex) -> Option<Self> {
+    pub(crate) fn acquire(mutex: &'a IDXGIKeyedMutex) -> Result<Option<Self>> {
         // SAFETY: The live resource uses key 0 on both devices. Check the raw HRESULT
         // because WAIT_TIMEOUT is also a nonnegative value on this API.
         let status = unsafe { (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, 8) };
-        (status.0 == 0).then(|| Self(mutex))
+        match status.0 {
+            0 => Ok(Some(Self(mutex))),
+            0x102 => Ok(None), // WAIT_TIMEOUT
+            _ => {
+                status.ok()?;
+                Err(E_FAIL.into())
+            }
+        }
     }
 }
 
@@ -461,47 +468,44 @@ fn capture_loop(hwnd: isize, adapter: &IDXGIAdapter, shared: &Shared) {
                 }
                 continue;
             }
-            Err(_) => {
+            Err(error) => {
                 session = None;
-                retry_wait(shared);
+                if error.code() != DXGI_ERROR_ACCESS_LOST {
+                    retry_wait(shared);
+                }
                 continue;
             }
         }
-        let _acquired = Acquired(dup);
-        if !needs_seed
-            && (info.LastPresentTime == 0
-                || !changed(
-                    dup,
-                    info.TotalMetadataBufferSize,
-                    output.source_box(region),
-                    &mut dirty,
-                    &mut moves,
-                ))
-        {
+        let acquired = Acquired(dup);
+        let Ok(state) = shared.state.lock() else {
+            return;
+        };
+        if state.stop {
+            return;
+        }
+        let (requested, capacity) = (state.requested, state.capacity);
+        drop(state);
+        if !contains_center(output.bounds, requested) {
+            continue;
+        }
+        // Layout may have changed while AcquireNextFrame was blocked.
+        let region = intersection(output.bounds, requested);
+        let source = output.source_box(region);
+        let needs_seed = !seeded || intersection(copied, region) != region;
+        if !needs_seed && !changed(dup, &info, source, &mut dirty, &mut moves) {
             continue;
         }
         let Some(desktop) = resource.and_then(|resource| resource.cast::<ID3D11Texture2D>().ok())
         else {
             continue;
         };
-        let Ok(mut state) = shared.state.lock() else {
-            return;
-        };
-        if state.stop {
-            return;
-        }
-        if !contains_center(output.bounds, state.requested) {
-            continue;
-        }
-        let region = intersection(output.bounds, state.requested);
-        let source = output.source_box(region);
         let size = (source.right - source.left, source.bottom - source.top);
         let next = 1 - active;
         if crops[next]
             .as_ref()
             .is_none_or(|crop| crop.size.0 < size.0 || crop.size.1 < size.1)
         {
-            let (w, h) = state.capacity;
+            let (w, h) = capacity;
             let (w, h) = if output.rotation % 2 == 1 {
                 (h, w)
             } else {
@@ -513,7 +517,12 @@ fn capture_loop(hwnd: isize, adapter: &IDXGIAdapter, shared: &Shared) {
             crops[next] = Some(Arc::new(texture));
         }
         let Some(crop) = &crops[next] else { continue };
-        let Some(lock) = CropLock::acquire(&crop.mutex) else {
+        let Ok(Some(lock)) = CropLock::acquire(&crop.mutex) else {
+            // The pending desktop damage has already been consumed by DXGI. A fresh
+            // duplication seeds the crop again even if this was the last desktop frame.
+            drop(acquired);
+            session = None;
+            retry_wait(shared);
             continue;
         };
         // SAFETY: The region is clipped to the acquired DXGI surface and the shared
@@ -525,7 +534,7 @@ fn capture_loop(hwnd: isize, adapter: &IDXGIAdapter, shared: &Shared) {
             && region == copied
             && output.rotation == copied_rotation
             && let Some(previous) = &crops[active]
-            && let Some(_read) = CropLock::acquire(&previous.mutex)
+            && let Ok(Some(_read)) = CropLock::acquire(&previous.mutex)
         {
             comparison
                 .changed(&device, &context, previous, crop, size)
@@ -546,6 +555,13 @@ fn capture_loop(hwnd: isize, adapter: &IDXGIAdapter, shared: &Shared) {
         copied = region;
         copied_rotation = output.rotation;
         seeded = true;
+        reseeded_for = ScreenRect::default();
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
+        if state.stop {
+            return;
+        }
         state.frame = Some(CaptureFrame {
             crop: Arc::clone(crop),
             slot: active,
@@ -575,26 +591,21 @@ fn retry_wait(shared: &Shared) {
     if let Ok(state) = shared.state.lock() {
         let _ = shared
             .wake
-            .wait_timeout_while(state, Duration::from_secs(1), |s| !s.stop);
+            .wait_timeout_while(state, Duration::from_millis(250), |s| !s.stop);
     }
 }
 
 fn changed(
     dup: &IDXGIOutputDuplication,
-    metadata_bytes: u32,
+    info: &DXGI_OUTDUPL_FRAME_INFO,
     region: D3D11_BOX,
     dirty: &mut [RECT],
     moves: &mut [DXGI_OUTDUPL_MOVE_RECT],
 ) -> bool {
-    if metadata_bytes == 0 {
-        return false;
+    if info.TotalMetadataBufferSize == 0 {
+        // A pointer-only frame has neither desktop time nor accumulated desktop frames.
+        return info.LastPresentTime != 0 || info.AccumulatedFrames != 0;
     }
-    let overlaps = |r: RECT| {
-        r.left < region.right as i32
-            && r.right > region.left as i32
-            && r.top < region.bottom as i32
-            && r.bottom > region.top as i32
-    };
     let mut bytes = 0;
     // SAFETY: Each buffer is preallocated and its length is passed in bytes.
     let move_result =
@@ -602,22 +613,74 @@ fn changed(
     let Some(moves) = moves.get(..bytes as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()) else {
         return true;
     };
-    if move_result.is_err() || moves.iter().any(|m| overlaps(m.DestinationRect)) {
+    if move_result.is_err() || moves.iter().any(|m| move_touches_crop(region, m)) {
         return true;
     }
+    let had_moves = !moves.is_empty();
+    bytes = 0;
     let dirty_result = unsafe {
         dup.GetFrameDirtyRects(size_of_val(dirty) as u32, dirty.as_mut_ptr(), &mut bytes)
     };
     // If the preallocated metadata buffer is exceeded, conservatively refresh the crop.
     dirty_result.is_err()
+        || (bytes == 0 && !had_moves && info.LastPresentTime != 0)
         || dirty
             .get(..bytes as usize / size_of::<RECT>())
-            .is_none_or(|entries| entries.iter().copied().any(overlaps))
+            .is_none_or(|entries| entries.iter().copied().any(|rect| overlaps(region, rect)))
+}
+
+fn overlaps(region: D3D11_BOX, rect: RECT) -> bool {
+    rect.left < region.right as i32
+        && rect.right > region.left as i32
+        && rect.top < region.bottom as i32
+        && rect.bottom > region.top as i32
+}
+
+fn move_touches_crop(region: D3D11_BOX, movement: &DXGI_OUTDUPL_MOVE_RECT) -> bool {
+    let destination = movement.DestinationRect;
+    let point = movement.SourcePoint;
+    let source = RECT {
+        left: point.x,
+        top: point.y,
+        right: point.x + (destination.right - destination.left),
+        bottom: point.y + (destination.bottom - destination.top),
+    };
+    overlaps(region, destination) || overlaps(region, source)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::POINT;
+
+    #[test]
+    fn moving_out_of_the_crop_is_relevant_even_when_the_destination_is_elsewhere() {
+        let crop = D3D11_BOX {
+            left: 260,
+            top: 620,
+            right: 700,
+            bottom: 700,
+            front: 0,
+            back: 1,
+        };
+        let destination = RECT {
+            left: 300,
+            top: 400,
+            right: 500,
+            bottom: 480,
+        };
+        let movement = DXGI_OUTDUPL_MOVE_RECT {
+            SourcePoint: POINT { x: 300, y: 630 },
+            DestinationRect: destination,
+        };
+        assert!(!overlaps(crop, destination));
+        assert!(move_touches_crop(crop, &movement));
+        let elsewhere = DXGI_OUTDUPL_MOVE_RECT {
+            SourcePoint: POINT { x: 310, y: 280 },
+            ..movement
+        };
+        assert!(!move_touches_crop(crop, &elsewhere));
+    }
 
     #[test]
     fn crop_coordinates_are_clipped_and_rotated_in_the_duplication_texture() {

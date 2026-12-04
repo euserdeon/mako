@@ -428,6 +428,7 @@ pub struct LayeredDockWindow {
     last_input_rect: ScreenRect,
     dib: Option<LayeredDib>,
     vsync_pacer: DwmVsyncPacer,
+    scene_animating: bool,
     tracking_mouse_leave: bool,
     pending_context_menu: Option<PendingContextMenu>,
     context_menu_open: bool,
@@ -591,6 +592,7 @@ impl LayeredDockWindow {
             last_input_rect: ScreenRect::new(0, 0, 0, 0),
             dib: None,
             vsync_pacer,
+            scene_animating: false,
             tracking_mouse_leave: false,
             pending_context_menu: None,
             context_menu_open: false,
@@ -629,23 +631,23 @@ impl LayeredDockWindow {
             .as_mut()
             .ok_or(PortError::Unsupported("D3D11 Dock glass"))?;
         self.hit_region.prepare(rect, mask, overlay);
-        glass
+        let result = glass
             .present_scene(rect, pill, radius, theme, overlay)
             .map_err(|error| PortError::OsError {
                 op: "D3D11 Dock scene",
                 message: error.to_string(),
-            })?;
-        Ok(())
+            });
+        self.refresh_pacer();
+        result
     }
 
     pub fn present_gpu_backdrop(&mut self) -> Result<(), PortError> {
-        if let Some(glass) = &mut self.gpu_glass {
-            glass.present_backdrop().map_err(|error| PortError::OsError {
-                op: "D3D11 Dock backdrop",
-                message: error.to_string(),
-            })?;
-        }
-        Ok(())
+        let result = self.gpu_glass.as_mut().map_or(Ok(()), |glass| glass.present_backdrop());
+        self.refresh_pacer();
+        result.map_err(|error| PortError::OsError {
+            op: "D3D11 Dock backdrop",
+            message: error.to_string(),
+        })
     }
 
     fn position_visual(&mut self, rect: ScreenRect) {
@@ -815,7 +817,29 @@ impl LayeredDockWindow {
     /// Wakes/parks the `DwmFlush()` hardware VSync pacer so springs run at exact monitor Hz (120/144 Hz)
     /// while animating and sleep at 0.00% CPU when settled.
     pub fn set_animating(&mut self, animating: bool) {
-        self.vsync_pacer.set_active(animating);
+        self.scene_animating = animating;
+        self.refresh_pacer();
+    }
+
+    fn refresh_pacer(&self) {
+        self.vsync_pacer.set_active(
+            self.scene_animating
+                || self.gpu_glass.as_ref().is_some_and(|glass| glass.needs_animation()),
+        );
+    }
+
+    fn move_glass_pointer(&mut self, x: f32, y: f32, pressed: bool) {
+        if let Some(glass) = &mut self.gpu_glass {
+            glass.point_at(x, y, pressed);
+            self.refresh_pacer();
+        }
+    }
+
+    fn release_glass_pointer(&mut self) {
+        if let Some(glass) = &mut self.gpu_glass {
+            glass.release_pointer();
+            self.refresh_pacer();
+        }
     }
 
     /// Requests a clean exit of the Win32 message loop.
@@ -1056,6 +1080,11 @@ unsafe extern "system" fn dock_wnd_proc(
     let cell = unsafe { &*(raw as *const RefCell<WndProcContext<'_>>) };
     let Ok(mut context) = cell.try_borrow_mut() else {
         // SetWindowPos and other synchronous Win32 calls may reenter the window procedure.
+        if matches!(msg, WM_APP_LIVE_FRAME | WM_APP_ANIM_VSYNC) {
+            // The producer coalesces this message until the UI consumes it.
+            let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
         if matches!(msg, WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED) {
             // SAFETY: The app only needs the notification. Pointer-valued message data is transient.
             let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
@@ -1105,12 +1134,14 @@ unsafe extern "system" fn dock_wnd_proc(
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
+            ctx.window.move_glass_pointer(lx, ly, false);
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::MouseMove(lx, ly));
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
             ctx.window.tracking_mouse_leave = false;
+            ctx.window.release_glass_pointer();
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::MouseLeave);
             return LRESULT(0);
@@ -1119,6 +1150,7 @@ unsafe extern "system" fn dock_wnd_proc(
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
+            ctx.window.move_glass_pointer(lx, ly, true);
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::LeftClick(lx, ly));
             return LRESULT(0);
@@ -1127,6 +1159,7 @@ unsafe extern "system" fn dock_wnd_proc(
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, sx, sy) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
+            ctx.window.release_glass_pointer();
             ctx.handler.on_event(
                 ctx.window,
                 DockWindowEvent::RightClick {
@@ -1147,8 +1180,13 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_APP_ANIM_VSYNC => {
             ctx.window.vsync_pacer.clear_pending();
-            ctx.handler
-                .on_event(ctx.window, DockWindowEvent::AnimationTick);
+            let glass_moved = ctx.window.gpu_glass.as_mut().is_some_and(|glass| glass.advance_interaction());
+            if ctx.window.scene_animating {
+                ctx.handler.on_event(ctx.window, DockWindowEvent::AnimationTick);
+            } else if glass_moved && let Some(glass) = &mut ctx.window.gpu_glass {
+                let _ = glass.present_interaction();
+            }
+            ctx.window.refresh_pacer();
             return LRESULT(0);
         }
         WM_APP_LIVE_FRAME => {
