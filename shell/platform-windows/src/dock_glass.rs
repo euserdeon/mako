@@ -6,6 +6,9 @@ use std::time::Instant;
 use shell_core::{DockTheme, ScreenRect};
 use tidal_glass::math::{Spring1D, Spring2D, SpringParams, Vec2};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
@@ -24,8 +27,9 @@ use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
-    CaptureFrame, CaptureSource, CropLock, DockCapture, SharedCrop, intersection,
+    CaptureBackend, CaptureFrame, CaptureSource, CropLock, DockCapture, SharedCrop, intersection,
 };
+use crate::probe_dwm_visual::{capture_log, set_excluded_from_live_preview};
 
 const MAX_CAPTURE_MARGIN: u32 = 24;
 const CAPTURE_PADDING_DIPS: f32 = 7.189;
@@ -429,8 +433,8 @@ impl GpuDockGlass {
     pub(crate) fn new(
         ctx: &DCompContext,
         hwnd: HWND,
+        input_hwnd: HWND,
         canvas: ScreenRect,
-        excluded: bool,
     ) -> Result<Self> {
         let device = ctx.device();
         let size = (canvas.width.max(1) as u32, canvas.height.max(1) as u32);
@@ -439,15 +443,51 @@ impl GpuDockGlass {
         let surface = ctx
             .create_surface(hwnd, size.0, size.1, false)
             .ok_or(E_FAIL)?;
-        let capture = if excluded {
-            // SAFETY: The capture device uses the same adapter as the presentation device.
-            let adapter = unsafe { ctx.dxgi_device()?.GetAdapter()? };
-            Some(
-                DockCapture::start(hwnd, adapter)
-                    .map_err(|error| Error::new(E_FAIL, error.to_string()))?,
-            )
-        } else {
-            None
+        // SAFETY: The capture device uses the same adapter as the presentation device.
+        let adapter = unsafe { ctx.dxgi_device()?.GetAdapter()? };
+        let capture = match DockCapture::start_preferred(hwnd, &[input_hwnd], adapter) {
+            Ok(cap) if cap.backend() == CaptureBackend::DwmVisual => {
+                // Keep the Dock in WDA_NONE so external capture tools (OBS, Lightshot,
+                // PrintScreen, Snipping Tool) see it natively, while DWM excludes it from
+                // its own shared backdrop visual via phwndsExclude + WCA_EXCLUDED_FROM_LIVEPREVIEW.
+                // SAFETY: Both HWNDs belong to this process.
+                let (mut aff, mut input_aff) = (u32::MAX, u32::MAX);
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                    let _ = SetWindowDisplayAffinity(input_hwnd, WDA_NONE);
+                    let _ = GetWindowDisplayAffinity(hwnd, &mut aff);
+                    let _ = GetWindowDisplayAffinity(input_hwnd, &mut input_aff);
+                }
+                let wca_ok = set_excluded_from_live_preview(hwnd, true);
+                let _ = set_excluded_from_live_preview(input_hwnd, true);
+                capture_log(&format!(
+                    "dock_init: backend=DWM_SHARED_VISUAL dock_hwnd={:?} affinity={aff} input_affinity={input_aff} wca_live_exclude={wca_ok}",
+                    hwnd.0
+                ));
+                Some(cap)
+            }
+            Ok(cap) => {
+                // Automatic DXGI Desktop Duplication fallback requires WDA_EXCLUDEFROMCAPTURE
+                // to prevent a feedback loop.
+                // SAFETY: `hwnd` belongs to this process.
+                let set_ok = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok();
+                let mut aff = u32::MAX;
+                unsafe {
+                    let _ = GetWindowDisplayAffinity(hwnd, &mut aff);
+                }
+                capture_log(&format!(
+                    "dock_init: backend=DXGI_FALLBACK dock_hwnd={:?} affinity={aff} exclude_ok={set_ok}",
+                    hwnd.0
+                ));
+                set_ok.then_some(cap)
+            }
+            Err(err) => {
+                capture_log(&format!(
+                    "dock_init: backend=NONE reason=capture_start_failed({err}) dock_hwnd={:?}",
+                    hwnd.0
+                ));
+                None
+            }
         };
         let mut glass = Self {
             capture,

@@ -36,7 +36,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG,
+    GWLP_USERDATA, GetMessageW, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
+    IDC_ARROW, LoadCursorW, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage,
     QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
@@ -1171,9 +1172,34 @@ pub(crate) fn show_glass_context_menu_with_capture(
 
     let composed = dcomp_ctx.and_then(|ctx| {
         let hwnd = create_popup(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)?;
-        // SAFETY: This top-level window belongs to Mako. Excluding it keeps desktop
-        // duplication from feeding the popup's own glass back into its next frame.
-        if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+        // When the Dock is using DWM Shared Visual + WGC capture, keep the Context Menu in
+        // WDA_NONE (visible to Lightshot, PrintScreen, Snipping Tool and OBS) and exclude it
+        // cleanly via WCA_EXCLUDED_FROM_LIVEPREVIEW + phwndsExclude. Only fall back to
+        // WDA_EXCLUDEFROMCAPTURE when using the DXGI Desktop Duplication fallback path.
+        let uses_dwm = capture_source.is_some_and(CaptureSource::uses_dwm_visual);
+        let excluded = if uses_dwm {
+            // SAFETY: This top-level popup belongs to Mako.
+            let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+            crate::probe_dwm_visual::set_excluded_from_live_preview(hwnd, true)
+        } else {
+            // SAFETY: DXGI fallback excludes the popup from desktop duplication.
+            unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+        };
+        let mut menu_aff = u32::MAX;
+        // SAFETY: Queries actual display affinity applied to our own menu HWND.
+        unsafe {
+            let _ = GetWindowDisplayAffinity(hwnd, &mut menu_aff);
+        }
+        crate::probe_dwm_visual::capture_log(&format!(
+            "menu_init: backend={} menu_hwnd={:?} affinity={menu_aff} excluded_ok={excluded}",
+            if uses_dwm {
+                "DWM_SHARED_VISUAL"
+            } else {
+                "DXGI_FALLBACK"
+            },
+            hwnd.0
+        ));
+        if excluded
             && let Ok(shader) = MenuShader::new(ctx, hwnd, window_rect, capture_source)
         {
             let waitable = shader.waitable_handle();

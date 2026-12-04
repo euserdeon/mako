@@ -30,9 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetTimer,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
     WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -488,40 +487,47 @@ impl LayeredDockWindow {
             })
         };
 
+        let input_hwnd = create_window(
+            WS_EX_NOREDIRECTIONBITMAP,
+            w!("Mako Shell Dock Input"),
+            WS_POPUP,
+        )?;
+
         let dcomp_ctx = DCompContext::for_dock(initial_rect).map(Rc::new);
         let mut gpu_glass = None;
         let mut gpu_glass_error = None;
         let mut dcomp_surface = None;
         let mut visual = None;
         if let Some(ctx) = &dcomp_ctx {
-            let hwnd = create_window(
+            let hwnd = match create_window(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 w!("Mako Shell Dock"),
                 WS_POPUP | WS_DISABLED,
-            )?;
+            ) {
+                Ok(hwnd) => hwnd,
+                Err(error) => {
+                    // SAFETY: Clean up `input_hwnd` if visual window creation fails.
+                    unsafe {
+                        let _ = DestroyWindow(input_hwnd);
+                    }
+                    return Err(error);
+                }
+            };
             // SAFETY: Initializes the layered canvas before showing it. Pairing WS_EX_LAYERED
             // and WS_EX_TRANSPARENT lets Windows route clicks through this top-level window.
             match unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) } {
-                Ok(()) => {
-                    // SAFETY: This top-level visual HWND belongs to this process. If DWM
-                    // cannot exclude it, the shader keeps a translucent material with no capture.
-                    let affinity = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
-                    if let Err(error) = &affinity {
-                        gpu_glass_error = Some(format!("Dock capture exclusion: {error}"));
+                Ok(()) => match GpuDockGlass::new(ctx, hwnd, input_hwnd, initial_rect) {
+                    Ok(glass) => gpu_glass = Some(Box::new(glass)),
+                    Err(error) => {
+                        gpu_glass_error = Some(error.to_string());
+                        dcomp_surface = ctx.create_surface(
+                            hwnd,
+                            initial_rect.width.max(1) as u32,
+                            initial_rect.height.max(1) as u32,
+                            false,
+                        );
                     }
-                    match GpuDockGlass::new(ctx, hwnd, initial_rect, affinity.is_ok()) {
-                        Ok(glass) => gpu_glass = Some(Box::new(glass)),
-                        Err(error) => {
-                            gpu_glass_error = Some(error.to_string());
-                            dcomp_surface = ctx.create_surface(
-                                hwnd,
-                                initial_rect.width.max(1) as u32,
-                                initial_rect.height.max(1) as u32,
-                                false,
-                            );
-                        }
-                    }
-                }
+                },
                 Err(error) => gpu_glass_error = Some(error.to_string()),
             }
             if gpu_glass.is_some() || dcomp_surface.is_some() {
@@ -538,27 +544,20 @@ impl LayeredDockWindow {
 
         let hwnd = match visual {
             Some(hwnd) => hwnd,
-            None => create_window(
+            None => match create_window(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 w!("Mako Shell Dock"),
                 WS_POPUP | WS_DISABLED,
-            )?,
-        };
-        let input_hwnd = match create_window(
-            WS_EX_NOREDIRECTIONBITMAP,
-            w!("Mako Shell Dock Input"),
-            WS_POPUP,
-        ) {
-            Ok(input) => input,
-            Err(error) => {
-                drop(gpu_glass);
-                drop(dcomp_surface);
-                // SAFETY: Presenters have been dropped and the window has no event-loop context.
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+            ) {
+                Ok(hwnd) => hwnd,
+                Err(error) => {
+                    // SAFETY: Clean up `input_hwnd` if fallback visual window creation fails.
+                    unsafe {
+                        let _ = DestroyWindow(input_hwnd);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
+            },
         };
 
         // SAFETY: Both top-level HWNDs are owned by this UI thread.

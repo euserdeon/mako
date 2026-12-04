@@ -1,6 +1,9 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
@@ -30,6 +33,9 @@ use windows::Win32::Graphics::Gdi::{
     UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -69,7 +75,9 @@ type CreateInteropCompositorFn = unsafe extern "system" fn(
     instance: *mut *mut c_void,
 ) -> HRESULT;
 
-fn create_interop_compositor(dxgi: &IDXGIDevice) -> Result<(Compositor, IDCompositionDevice2), String> {
+pub(crate) fn create_interop_compositor(
+    dxgi: &IDXGIDevice,
+) -> Result<(Compositor, IDCompositionDevice2), String> {
     let class_id = HSTRING::from("Windows.UI.Composition.Compositor");
     // SAFETY: Queries WinRT activation factory for `Windows.UI.Composition.Compositor`.
     let factory: IInspectable = unsafe { RoGetActivationFactory(&class_id) }
@@ -130,14 +138,14 @@ struct WindowCompositionAttribData {
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
-type DwmpCreateSharedMultiWindowVisualFn = unsafe extern "system" fn(
+pub(crate) type DwmpCreateSharedMultiWindowVisualFn = unsafe extern "system" fn(
     hwnd_destination: HWND,
     p_dcomp_device: *mut c_void,
     pp_visual: *mut *mut c_void,
     ph_thumbnail_id: *mut isize,
 ) -> HRESULT;
 
-type DwmpUpdateSharedMultiWindowVisualFn = unsafe extern "system" fn(
+pub(crate) type DwmpUpdateSharedMultiWindowVisualFn = unsafe extern "system" fn(
     h_thumbnail_id: isize,
     phwnds_include: *const HWND,
     chwnds_include: u32,
@@ -147,6 +155,243 @@ type DwmpUpdateSharedMultiWindowVisualFn = unsafe extern "system" fn(
     p_destination_size: *mut SIZE,
     dw_flags: u32,
 ) -> HRESULT;
+
+#[derive(Clone, Copy)]
+pub(crate) struct DwmPrivateApi {
+    pub(crate) create_shared_visual: DwmpCreateSharedMultiWindowVisualFn,
+    pub(crate) update_shared_visual: DwmpUpdateSharedMultiWindowVisualFn,
+    set_window_composition_attribute: SetWindowCompositionAttributeFn,
+}
+
+impl DwmPrivateApi {
+    pub(crate) fn load() -> Result<Self, String> {
+        static API: OnceLock<Result<DwmPrivateApi, String>> = OnceLock::new();
+        API.get_or_init(|| {
+            // SAFETY: Dynamic lookup of `dwmapi.dll` ordinals 163/164 and `user32.dll`
+            // `SetWindowCompositionAttribute`. Module handles remain loaded for process lifetime.
+            unsafe {
+                let dwm = LoadLibraryW(w!("dwmapi.dll"))
+                    .map_err(|e| format!("LoadLibrary dwmapi.dll: {e}"))?;
+                let p163 = GetProcAddress(dwm, PCSTR(163usize as *const u8)).ok_or_else(|| {
+                    "ordinal 163 DwmpCreateSharedMultiWindowVisual missing".to_string()
+                })?;
+                let p164 = GetProcAddress(dwm, PCSTR(164usize as *const u8)).ok_or_else(|| {
+                    "ordinal 164 DwmpUpdateSharedMultiWindowVisual missing".to_string()
+                })?;
+                let user32 = LoadLibraryW(w!("user32.dll"))
+                    .map_err(|e| format!("LoadLibrary user32.dll: {e}"))?;
+                let p_wca = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))
+                    .ok_or_else(|| "SetWindowCompositionAttribute missing".to_string())?;
+                Ok(Self {
+                    create_shared_visual: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        DwmpCreateSharedMultiWindowVisualFn,
+                    >(p163),
+                    update_shared_visual: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        DwmpUpdateSharedMultiWindowVisualFn,
+                    >(p164),
+                    set_window_composition_attribute: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        SetWindowCompositionAttributeFn,
+                    >(p_wca),
+                })
+            }
+        })
+        .clone()
+    }
+
+    pub(crate) fn set_excluded_from_live_preview(&self, hwnd: HWND, exclude: bool) -> bool {
+        let mut flag = i32::from(exclude);
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_EXCLUDED_FROM_LIVEPREVIEW,
+            pv_data: (&raw mut flag).cast(),
+            cb_data: std::mem::size_of::<i32>(),
+        };
+        // SAFETY: `hwnd` is a valid top-level window and `data` points to `flag` on the stack.
+        unsafe { (self.set_window_composition_attribute)(hwnd, &mut data).as_bool() }
+    }
+}
+
+pub(crate) fn set_excluded_from_live_preview(hwnd: HWND, exclude: bool) -> bool {
+    DwmPrivateApi::load().is_ok_and(|api| api.set_excluded_from_live_preview(hwnd, exclude))
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PROBE_CHILD_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Returns `<CurrentBuildNumber>.<UBR>` from the Windows registry so any OS cumulative update
+/// invalidates the cached probe verdict automatically.
+pub(crate) fn current_windows_build_key() -> String {
+    let subkey = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let mut build_buf = [0u16; 32];
+    let mut build_bytes = std::mem::size_of_val(&build_buf) as u32;
+    // SAFETY: Queries standard read-only HKLM OS version strings.
+    let build = if unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(build_buf.as_mut_ptr().cast()),
+            Some(&mut build_bytes),
+        )
+    }
+    .is_ok()
+    {
+        let words = (build_bytes as usize / 2).min(build_buf.len());
+        let trimmed = build_buf[..words]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(words);
+        String::from_utf16_lossy(&build_buf[..trimmed])
+    } else {
+        "unknown".to_string()
+    };
+
+    let mut ubr = 0u32;
+    let mut ubr_bytes = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Queries standard read-only HKLM UBR DWORD.
+    let ubr_ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            w!("UBR"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut ubr).cast()),
+            Some(&mut ubr_bytes),
+        )
+    }
+    .is_ok();
+    if ubr_ok {
+        format!("{build}.{ubr}")
+    } else {
+        format!("{build}.0")
+    }
+}
+
+fn probe_cache_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("MakoShell").join("dwm-visual-probe.cache"))
+}
+
+const PROBE_CACHE_VERSION: &str = "2";
+
+/// Appends a lightweight diagnostic line to `%APPDATA%\MakoShell\capture.log`.
+pub(crate) fn capture_log(msg: &str) {
+    let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return;
+    };
+    let dir = base.join("MakoShell");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let line = format!("[{ts}] {msg}\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("capture.log"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+}
+
+fn read_probe_cache(path: &Path, expected_build: &str) -> Option<bool> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut version = None;
+    let mut build = None;
+    let mut passed = None;
+    for line in raw.lines() {
+        if let Some(v) = line.strip_prefix("version=") {
+            version = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("build=") {
+            build = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("passed=") {
+            passed = match v.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    (version == Some(PROBE_CACHE_VERSION) && build == Some(expected_build)).then_some(passed?)
+}
+
+fn write_probe_cache(path: &Path, build: &str, passed: bool) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = format!("version={PROBE_CACHE_VERSION}\nbuild={build}\npassed={passed}\n");
+    let _ = std::fs::write(path, body);
+}
+
+fn run_isolated_probe_child() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let is_mako_shell = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("mako-shell"));
+    if !is_mako_shell {
+        return false;
+    }
+    let Ok(mut child) = Command::new(exe)
+        .arg("--probe-dwm-visual")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + PROBE_CHILD_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Returns whether the DWM Shared Visual + WGC capture backend is validated on the current
+/// Windows build/revision. Caches per `CurrentBuildNumber.UBR` and spawns an isolated
+/// `--probe-dwm-visual` child process on first launch or after any Windows Update.
+pub(crate) fn dwm_visual_capture_supported() -> (bool, String) {
+    static SUPPORTED: OnceLock<(bool, String)> = OnceLock::new();
+    SUPPORTED
+        .get_or_init(|| {
+            let build = current_windows_build_key();
+            let cache = probe_cache_path();
+            if let Some(path) = cache.as_deref()
+                && let Some(cached) = read_probe_cache(path, &build)
+            {
+                return (
+                    cached,
+                    format!("cached(build={build}, version={PROBE_CACHE_VERSION}, passed={cached})"),
+                );
+            }
+            let passed = run_isolated_probe_child();
+            if let Some(path) = cache.as_deref() {
+                write_probe_cache(path, &build, passed);
+            }
+            (
+                passed,
+                format!("probed(build={build}, version={PROBE_CACHE_VERSION}, passed={passed})"),
+            )
+        })
+        .clone()
+}
 
 struct RoGuard;
 impl RoGuard {
@@ -498,7 +743,7 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
         RegisterClassExW(&wc);
 
         let bg = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             bg_class,
             w!("MakoProbeBackdrop"),
             WS_POPUP,
@@ -864,11 +1109,17 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
     let _ = session.SetIsCursorCaptureEnabled(false);
 
     let frame_count = Arc::new(AtomicU32::new(0));
-    let inspections: Arc<Mutex<Vec<FrameInspection>>> = Arc::new(Mutex::new(Vec::new()));
+    // Phase-gated inspection: 1 = capture excluded baseline frame, 2 = capture unexcluded control frame, 0 = idle.
+    // Avoids missing the negative-control frame on live desktops where >3 frames arrive during the idle window.
+    let inspect_phase = Arc::new(AtomicU8::new(1));
+    let excluded_insp: Arc<Mutex<Option<FrameInspection>>> = Arc::new(Mutex::new(None));
+    let control_insp: Arc<Mutex<Option<FrameInspection>>> = Arc::new(Mutex::new(None));
     let dev_cb = d3d_dev.clone();
     let ctx_cb = d3d_ctx.clone();
     let count_cb = Arc::clone(&frame_count);
-    let insp_cb = Arc::clone(&inspections);
+    let phase_cb = Arc::clone(&inspect_phase);
+    let excl_cb = Arc::clone(&excluded_insp);
+    let ctrl_cb = Arc::clone(&control_insp);
 
     let token = frame_pool
         .FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
@@ -876,15 +1127,28 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
                 if let Some(pool) = pool.as_ref()
                     && let Ok(frame) = pool.TryGetNextFrame()
                 {
-                    let n = count_cb.fetch_add(1, Ordering::AcqRel) + 1;
-                    if n <= 3
+                    count_cb.fetch_add(1, Ordering::AcqRel);
+                    let phase = phase_cb.load(Ordering::Acquire);
+                    if (phase == 1 || phase == 2)
                         && let Ok(surface) = frame.Surface()
                         && let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>()
                         && let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
                         && let Ok(stat) = inspect_texture(&dev_cb, &ctx_cb, &tex)
-                        && let Ok(mut guard) = insp_cb.lock()
                     {
-                        guard.push(stat);
+                        if phase == 1 {
+                            if let Ok(mut guard) = excl_cb.lock() {
+                                *guard = Some(stat);
+                            }
+                            phase_cb.store(0, Ordering::Release);
+                        } else if phase == 2 {
+                            let saw_magenta = stat.sentinel_magenta_in_roi > 0;
+                            if let Ok(mut guard) = ctrl_cb.lock() {
+                                *guard = Some(stat);
+                            }
+                            if saw_magenta {
+                                phase_cb.store(0, Ordering::Release);
+                            }
+                        }
                     }
                     let _ = frame.Close();
                 }
@@ -897,55 +1161,23 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
         .StartCapture()
         .map_err(|e| format!("Step 3 (StartCapture): {e}"))?;
 
-    // Wait up to 1.5s for initial frame(s) to arrive.
+    // Wait up to 1.5s for the initial excluded frame to be captured and inspected.
     pump_for(Duration::from_millis(1500), || {
-        frame_count.load(Ordering::Acquire) >= 1
+        inspect_phase.load(Ordering::Acquire) == 0
     });
-    // If the first frame was empty with phwndsInclude=NULL, retry ordinal 164 with explicit
-    // phwndsInclude = all visible top-level windows (excluding sentinel & host) to rule out
-    // empty-include-list semantics on this Windows build.
-    let first_empty = inspections
-        .lock()
-        .ok()
-        .and_then(|g| g.last().map(|s| s.non_zero_rgb == 0))
-        .unwrap_or(true);
-    if first_empty && !visible_hwnds.is_empty() {
-        let prev_n = frame_count.load(Ordering::Acquire);
-        let hr_inc = unsafe {
-            update_visual_fn(
-                raw_thumb,
-                visible_hwnds.as_ptr(),
-                visible_hwnds.len() as u32,
-                excluded.as_ptr(),
-                excluded.len() as u32,
-                &raw mut rc_source,
-                &raw mut dst_size,
-                1,
-            )
-        };
-        let _ = unsafe { dcomp_dev2.Commit() };
-        log(format!(
-            "Step 3 info: retry ordinal 164 with explicit phwndsInclude({}) -> hr=0x{:08X}",
-            visible_hwnds.len(),
-            hr_inc.0 as u32
-        ));
-        pump_for(Duration::from_millis(800), || {
-            frame_count.load(Ordering::Acquire) > prev_n
-        });
-    }
     let initial_frames = frame_count.load(Ordering::Acquire);
     if initial_frames == 0 {
         let _ = frame_pool.RemoveFrameArrived(token);
         let _ = session.Close();
         let _ = frame_pool.Close();
-        return Err("Step 3 (WGC StartCapture succeeded, but 0 frames arrived within 2000ms)".into());
+        return Err("Step 3 (WGC StartCapture succeeded, but 0 frames arrived within 1500ms)".into());
     }
 
-    // Measure static-scene idle frame rate over 1000ms after the first frame(s).
-    pump_for(Duration::from_millis(200), || false);
+    // Measure idle frame rate over 500ms after initial frame(s) settle.
+    pump_for(Duration::from_millis(150), || false);
     let before_idle = frame_count.load(Ordering::Acquire);
     let t_idle = Instant::now();
-    pump_for(Duration::from_millis(1000), || false);
+    pump_for(Duration::from_millis(500), || false);
     let idle_ms = t_idle.elapsed().as_millis().max(1);
     let after_idle = frame_count.load(Ordering::Acquire);
     let idle_frames = after_idle.saturating_sub(before_idle);
@@ -960,7 +1192,6 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
         cb_data: std::mem::size_of::<i32>(),
     };
     let host_only = [host_hwnd.0];
-    let prev_frames = frame_count.load(Ordering::Acquire);
     // SAFETY: Re-enables sentinel in live preview and updates ordinal 164 excluding only host_hwnd.
     unsafe {
         let _ = set_wca_fn(sentinel_hwnd.0, &mut data_off);
@@ -976,8 +1207,9 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
         );
         let _ = dcomp_dev2.Commit();
     }
-    pump_for(Duration::from_millis(800), || {
-        frame_count.load(Ordering::Acquire) > prev_frames
+    inspect_phase.store(2, Ordering::Release);
+    pump_for(Duration::from_millis(1000), || {
+        inspect_phase.load(Ordering::Acquire) == 0
     });
 
     let _ = frame_pool.RemoveFrameArrived(token);
@@ -985,14 +1217,12 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
     let _ = frame_pool.Close();
     drop(desktop_target);
 
-    let captured = inspections
+    let excluded_frame = excluded_insp
         .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let Some(excluded_frame) = captured.first() else {
-        return Err("Step 3 (frames arrived but ID3D11Texture2D inspection returned no data)".into());
-    };
-    let control_frame = (captured.len() >= 2).then(|| &captured[captured.len() - 1]);
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "Step 3 (frames arrived but excluded ID3D11Texture2D inspection returned no data)".to_string())?;
+    let control_frame = control_insp.lock().ok().and_then(|g| g.clone());
 
     let non_zero_pct = if excluded_frame.total_pixels > 0 {
         excluded_frame.non_zero_rgb as f64 * 100.0 / excluded_frame.total_pixels as f64
@@ -1006,7 +1236,9 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
     };
     let has_real_desktop = excluded_frame.non_zero_rgb > 256 && excluded_frame.mean_luma > 1.0;
     let excluded_ok = excluded_frame.sentinel_magenta_in_roi == 0;
-    let control_saw_sentinel = control_frame.is_some_and(|f| f.sentinel_magenta_in_roi > 0);
+    let control_saw_sentinel = control_frame
+        .as_ref()
+        .is_some_and(|f| f.sentinel_magenta_in_roi > 0);
 
     log(format!(
         "Step 3b STATS (excluded): frames_before_ctrl={after_idle} tex={}x{} non_zero_rgb={non_zero_pct:.1}% non_zero_alpha={alpha_pct:.1}% mean_luma={:.1} roi_mean_rgb=({:.0},{:.0},{:.0}) sentinel_magenta_leaked={}/{} idle_frames_in_1s={idle_frames} ({idle_fps:.1} fps)",
@@ -1055,4 +1287,23 @@ fn run_probe_inner(log: &mut impl FnMut(String)) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_cache_matches_current_build_and_invalidates_on_os_update() {
+        let key = current_windows_build_key();
+        assert!(key.contains('.'), "expected build.ubr format, got {key}");
+        let mut path = std::env::temp_dir();
+        path.push(format!("mako-probe-cache-{}.tmp", std::process::id()));
+        write_probe_cache(&path, &key, true);
+        assert_eq!(read_probe_cache(&path, &key), Some(true));
+        assert_eq!(read_probe_cache(&path, "99999.1"), None);
+        write_probe_cache(&path, &key, false);
+        assert_eq!(read_probe_cache(&path, &key), Some(false));
+        let _ = std::fs::remove_file(&path);
+    }
 }

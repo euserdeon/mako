@@ -13,6 +13,8 @@ mod dock_capture;
 #[cfg(windows)]
 mod dock_glass;
 #[cfg(windows)]
+mod dwm_capture;
+#[cfg(windows)]
 pub mod dpi;
 #[cfg(windows)]
 pub mod glass_menu;

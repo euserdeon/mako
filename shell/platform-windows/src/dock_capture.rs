@@ -31,7 +31,15 @@ use windows::core::{Interface, Result, s};
 
 use crate::dcomp::DCompContext;
 use crate::dock_glass::{blob_bytes, compile};
+use crate::dwm_capture::{StartupLatch, WakeEvent, dwm_capture_loop};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
+use crate::probe_dwm_visual::{capture_log, dwm_visual_capture_supported};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureBackend {
+    DwmVisual,
+    DxgiDuplication,
+}
 
 const ACQUIRE_TIMEOUT_MS: u32 = 125;
 const METADATA_CAPACITY: usize = 8192;
@@ -74,7 +82,10 @@ pub(crate) fn intersection(a: ScreenRect, b: ScreenRect) -> ScreenRect {
     )
 }
 
-fn output_for(adapter: &IDXGIAdapter, target: ScreenRect) -> Option<(IDXGIOutput1, CaptureOutput)> {
+pub(crate) fn output_for(
+    adapter: &IDXGIAdapter,
+    target: ScreenRect,
+) -> Option<(IDXGIOutput1, CaptureOutput)> {
     // SAFETY: Enumerates outputs on this adapter and copies their descriptors.
     for output in (0..).map_while(|index| unsafe { adapter.EnumOutputs(index) }.ok()) {
         let Ok(desc) = (unsafe { output.GetDesc() }) else {
@@ -199,7 +210,7 @@ pub(crate) struct CaptureFrame {
 }
 
 #[derive(Default)]
-struct DesktopCursor {
+pub(crate) struct DesktopCursor {
     separate: bool,
     shape: Option<(HCURSOR, ScreenRect)>,
 }
@@ -297,7 +308,7 @@ fn cursor_shape_bounds(cursor: HCURSOR) -> ScreenRect {
 
 /// Rejects compositor invalidations whose cropped RGB pixels are unchanged.
 /// The CPU receives the occlusion predicate status. Pixel data stays on the GPU.
-struct CropComparison {
+pub(crate) struct CropComparison {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     query: ID3D11Predicate,
@@ -305,7 +316,7 @@ struct CropComparison {
 }
 
 impl CropComparison {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
         let vs = compile(s!("dock_vertex"), s!("vs_4_0"))?;
         let ps = compile(s!("capture_changed"), s!("ps_4_0"))?;
         let (mut vertex, mut pixel, mut query) = (None, None, None);
@@ -431,11 +442,11 @@ impl CropComparison {
 }
 
 #[derive(Clone, Copy)]
-struct CaptureRequest {
-    hwnd: isize,
-    generation: u64,
-    requested: ScreenRect,
-    capacity: (u32, u32),
+pub(crate) struct CaptureRequest {
+    pub(crate) hwnd: isize,
+    pub(crate) generation: u64,
+    pub(crate) requested: ScreenRect,
+    pub(crate) capacity: (u32, u32),
 }
 
 struct CaptureClient {
@@ -459,14 +470,14 @@ impl CaptureClient {
     }
 }
 
-struct State {
+pub(crate) struct State {
     clients: [Option<CaptureClient>; 2],
     next_generation: u64,
-    stop: bool,
+    pub(crate) stop: bool,
 }
 
 impl State {
-    fn requests(&self) -> [Option<CaptureRequest>; 2] {
+    pub(crate) fn requests(&self) -> [Option<CaptureRequest>; 2] {
         self.clients.each_ref().map(|client| {
             client
                 .as_ref()
@@ -474,15 +485,32 @@ impl State {
                 .filter(|r| !r.requested.is_empty())
         })
     }
+
+    pub(crate) fn client_hwnds(&self) -> [Option<isize>; 2] {
+        self.clients
+            .each_ref()
+            .map(|client| client.as_ref().map(|c| c.request.hwnd))
+    }
 }
 
-struct Shared {
-    state: Mutex<State>,
+pub(crate) struct Shared {
+    pub(crate) state: Mutex<State>,
     wake: Condvar,
+    wake_event: Option<Arc<WakeEvent>>,
+}
+
+impl Shared {
+    fn notify(&self) {
+        self.wake.notify_one();
+        if let Some(event) = &self.wake_event {
+            event.signal();
+        }
+    }
 }
 
 struct CaptureWorker {
     shared: Arc<Shared>,
+    backend: CaptureBackend,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -491,6 +519,10 @@ struct CaptureWorker {
 pub(crate) struct CaptureSource(Arc<CaptureWorker>);
 
 impl CaptureSource {
+    pub(crate) fn uses_dwm_visual(&self) -> bool {
+        self.0.backend == CaptureBackend::DwmVisual
+    }
+
     pub(crate) fn subscribe(&self, hwnd: HWND) -> Option<DockCapture> {
         let mut state = self.0.shared.state.lock().ok()?;
         if state.stop || state.clients[1].is_some() {
@@ -499,6 +531,8 @@ impl CaptureSource {
         let generation = state.next_generation;
         state.next_generation = generation.wrapping_add(1);
         state.clients[1] = Some(CaptureClient::new(hwnd, generation));
+        drop(state);
+        self.0.shared.notify();
         Some(DockCapture {
             source: self.clone(),
             slot: 1,
@@ -514,6 +548,86 @@ pub(crate) struct DockCapture {
 }
 
 impl DockCapture {
+    /// Starts the preferred DWM Shared Visual + WGC capture backend when validated for this
+    /// Windows build, automatically falling back to DXGI Desktop Duplication if unavailable.
+    pub(crate) fn start_preferred(
+        hwnd: HWND,
+        extra_excluded: &[HWND],
+        adapter: IDXGIAdapter,
+    ) -> std::io::Result<Self> {
+        let (supported, probe_detail) = dwm_visual_capture_supported();
+        if supported {
+            match Self::start_dwm_visual(hwnd, extra_excluded, adapter.clone()) {
+                Ok(capture) => {
+                    capture_log(&format!(
+                        "capture_select: backend=DWM_SHARED_VISUAL reason={probe_detail}"
+                    ));
+                    return Ok(capture);
+                }
+                Err(err) => {
+                    capture_log(&format!(
+                        "capture_select: backend=DXGI_FALLBACK reason=dwm_start_failed({err}) probe={probe_detail}"
+                    ));
+                }
+            }
+        } else {
+            capture_log(&format!(
+                "capture_select: backend=DXGI_FALLBACK reason={probe_detail}"
+            ));
+        }
+        Self::start(hwnd, adapter)
+    }
+
+    pub(crate) fn start_dwm_visual(
+        hwnd: HWND,
+        extra_excluded: &[HWND],
+        adapter: IDXGIAdapter,
+    ) -> std::io::Result<Self> {
+        let wake_event = Arc::new(
+            WakeEvent::new().map_err(|e| std::io::Error::other(format!("WakeEvent: {e}")))?,
+        );
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                clients: [Some(CaptureClient::new(hwnd, 0)), None],
+                next_generation: 1,
+                stop: false,
+            }),
+            wake: Condvar::new(),
+            wake_event: Some(Arc::clone(&wake_event)),
+        });
+        let startup = Arc::new(StartupLatch::new());
+        let extra: Vec<isize> = extra_excluded.iter().map(|h| h.0 as isize).collect();
+        let thread_state = Arc::clone(&shared);
+        let thread_wake = Arc::clone(&wake_event);
+        let thread_startup = Arc::clone(&startup);
+        let worker = thread::Builder::new()
+            .name("mako-dock-dwm-wgc".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                dwm_capture_loop(
+                    &adapter,
+                    &thread_state,
+                    &thread_wake,
+                    &extra,
+                    &thread_startup,
+                )
+            })?;
+        let handle = Self {
+            source: CaptureSource(Arc::new(CaptureWorker {
+                shared,
+                backend: CaptureBackend::DwmVisual,
+                worker: Some(worker),
+            })),
+            slot: 0,
+            generation: 0,
+        };
+        if let Err(err) = startup.wait() {
+            drop(handle);
+            return Err(std::io::Error::other(err));
+        }
+        Ok(handle)
+    }
+
     pub(crate) fn start(hwnd: HWND, adapter: IDXGIAdapter) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -522,6 +636,7 @@ impl DockCapture {
                 stop: false,
             }),
             wake: Condvar::new(),
+            wake_event: None,
         });
         let thread_state = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -531,11 +646,16 @@ impl DockCapture {
         Ok(Self {
             source: CaptureSource(Arc::new(CaptureWorker {
                 shared,
+                backend: CaptureBackend::DxgiDuplication,
                 worker: Some(worker),
             })),
             slot: 0,
             generation: 0,
         })
+    }
+
+    pub(crate) fn backend(&self) -> CaptureBackend {
+        self.source.0.backend
     }
 
     pub(crate) fn source(&self) -> CaptureSource {
@@ -551,7 +671,7 @@ impl DockCapture {
         {
             client.request.requested = region;
             client.request.capacity = capacity;
-            shared.wake.notify_one();
+            shared.notify();
         }
     }
 
@@ -582,7 +702,7 @@ impl Drop for DockCapture {
                 .is_some_and(|c| c.request.generation == self.generation)
         {
             state.clients[self.slot] = None;
-            shared.wake.notify_one();
+            shared.notify();
         }
     }
 }
@@ -591,7 +711,7 @@ impl Drop for CaptureWorker {
     fn drop(&mut self) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.stop = true;
-            self.shared.wake.notify_one();
+            self.shared.notify();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -609,14 +729,14 @@ impl Drop for Acquired<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct CaptureRegion {
-    request: CaptureRequest,
-    screen: ScreenRect,
-    output: CaptureOutput,
+pub(crate) struct CaptureRegion {
+    pub(crate) request: CaptureRequest,
+    pub(crate) screen: ScreenRect,
+    pub(crate) output: CaptureOutput,
 }
 
 impl CaptureRegion {
-    fn new(request: CaptureRequest, output: CaptureOutput) -> Option<Self> {
+    pub(crate) fn new(request: CaptureRequest, output: CaptureOutput) -> Option<Self> {
         if !contains_center(output.bounds, request.requested) {
             return None;
         }
@@ -629,7 +749,7 @@ impl CaptureRegion {
 }
 
 #[derive(Default)]
-struct CropLane {
+pub(crate) struct CropLane {
     crops: [Option<Arc<SharedCrop>>; 2],
     active: usize,
     copied: Option<(u64, ScreenRect, u32)>,
@@ -637,7 +757,11 @@ struct CropLane {
 }
 
 impl CropLane {
-    fn needs_seed(&self, region: CaptureRegion) -> bool {
+    pub(crate) fn clear_copied(&mut self) {
+        self.copied = None;
+    }
+
+    pub(crate) fn needs_seed(&self, region: CaptureRegion) -> bool {
         self.copied.is_none_or(|(generation, copied, rotation)| {
             generation != region.request.generation
                 || rotation != region.output.rotation
@@ -645,13 +769,13 @@ impl CropLane {
         })
     }
 
-    fn update(
+    pub(crate) fn update(
         &mut self,
         (device, context): (&ID3D11Device, &ID3D11DeviceContext),
         desktop: &ID3D11Texture2D,
         region: CaptureRegion,
         comparison: &mut CropComparison,
-        cursor: &mut DesktopCursor,
+        cursor: Option<&mut DesktopCursor>,
     ) -> Result<Option<CaptureFrame>> {
         let source = region.output.source_box(region.screen);
         let size = (source.right - source.left, source.bottom - source.top);
@@ -709,7 +833,7 @@ impl CropLane {
             slot: next,
             region: region.screen,
             rotation: region.output.rotation,
-            cursor: cursor.embedded_bounds(region.screen),
+            cursor: cursor.map_or_else(ScreenRect::default, |c| c.embedded_bounds(region.screen)),
             serial: self.serial,
         }))
     }
@@ -826,7 +950,7 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
                 &desktop,
                 region,
                 &mut comparison,
-                &mut cursor,
+                Some(&mut cursor),
             ) {
                 Ok(Some(frame)) => {
                     reseeded[slot] = None;
@@ -867,7 +991,12 @@ fn needs_reseed(
     restart
 }
 
-fn publish_crop(shared: &Shared, slot: usize, request: CaptureRequest, frame: CaptureFrame) {
+pub(crate) fn publish_crop(
+    shared: &Shared,
+    slot: usize,
+    request: CaptureRequest,
+    frame: CaptureFrame,
+) {
     let Ok(mut state) = shared.state.lock() else {
         return;
     };
