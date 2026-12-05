@@ -26,6 +26,10 @@ pub(super) struct View {
     pub lights_hovered: bool,
     pub hovered: Option<Control>,
     pub keyboard_focus: Option<Control>,
+    /// The slider being dragged and how far its knob has turned to liquid (0..=1).
+    pub slider_morph: Option<(GlassParameter, f32)>,
+    /// How bright the wallpaper behind the sidebar is (0..=1), once known.
+    pub backdrop_luma: Option<f32>,
 }
 
 pub(super) struct Scene {
@@ -61,6 +65,10 @@ struct Palette {
     blue: u32,
     blue_row: u32,
     search: u32,
+    search_top: u32,
+    search_rim: u32,
+    search_rim_low: u32,
+    search_shadow: u32,
     primary: u32,
     secondary: u32,
 }
@@ -122,13 +130,17 @@ impl Scene {
         // The Tahoe sidebar is the window's own translucent material from edge to edge:
         // Finder's HostBackdrop (blurred desktop) under a light veil with a soft sheen.
         if backdrop {
+            // Like Apple's material, the veil thickens where the wallpaper fights the text:
+            // over bright wallpaper in dark mode, over dark wallpaper in light mode.
+            let dark = view.appearance.interface.dark(view.os_dark);
+            let panel = adaptive_veil(palette.panel, dark, view.backdrop_luma);
             canvas.clear_rect(column);
             let (top, bottom) = (canvas.clip.y0.max(0), canvas.clip.y1);
             let height = column.height.max(1.0);
             for y in top..bottom {
                 let t = (y as f32 + 0.5) / height;
                 let sheen = (1.0 - t).powi(2) * palette.panel_sheen;
-                let veil = blend_straight(palette.panel, 0xFF_FFFFFF, sheen);
+                let veil = blend_straight(panel, 0xFF_FFFFFF, sheen);
                 canvas.fill_rect(RectF::new(column.x, y as f32, column.width, 1.0), veil);
             }
         } else {
@@ -164,8 +176,17 @@ impl Scene {
 
     fn draw_search(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, palette: &Palette, s: f32) {
         let search = layout.search;
-        let radius = (search.height * 0.5).round();
-        canvas.fill_rounded_rect(search, radius, palette.search);
+        // A Liquid Glass capsule: lifted off the sidebar material by a soft shadow, lit from
+        // above and edged with a specular rim, so it reads over any wallpaper.
+        let radius = search.height * 0.5;
+        canvas.draw_rounded_shadow(search, radius, 4.0 * s, 1.0 * s, palette.search_shadow);
+        fill_rounded_gradient(canvas, search, radius, palette.search_top, palette.search);
+        canvas.stroke_rounded_rect_specular(
+            search,
+            radius,
+            palette.search_rim,
+            palette.search_rim_low,
+        );
         let icon_size = (13.0 * s).round() as u32;
         let icon_x = if layout.compact {
             search.center_x()
@@ -403,7 +424,7 @@ impl Scene {
             .intersect(content.clip)
             .is_empty()
         {
-            self.draw_hero(&mut content, layout.hero, view, s);
+            self.draw_hero(&mut content, layout.hero, view, palette, s);
         }
         for choice in &layout.modes {
             if RenderClip::from_rect_f(choice_hit(choice))
@@ -580,8 +601,15 @@ impl Scene {
         );
     }
 
-    fn draw_hero(&mut self, canvas: &mut Canvas<'_>, rect: RectF, view: &View, s: f32) {
-        let radius = (8.0 * s).round();
+    fn draw_hero(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let radius = (12.0 * s).round();
         canvas.fill_rounded_rect(rect, radius, 0xFF_38464B);
         canvas.blit_bitmap(&self.lake, rect, 1.0);
 
@@ -677,6 +705,7 @@ impl Scene {
                 ink,
             );
         }
+        round_corners(canvas, rect, radius, straight_to_premul(palette.card));
         canvas.stroke_rounded_rect_specular(rect, radius, 0x44_FFFFFF, 0x38_000000);
     }
 
@@ -710,7 +739,6 @@ impl Scene {
         // A miniature desktop: the wallpaper with a menu bar and a Dock in this glass style.
         canvas.fill_rounded_rect(tile, radius, 0xFF_38464B);
         canvas.blit_bitmap(&self.lake, tile, 1.0);
-        round_corners(canvas, tile, radius, straight_to_premul(palette.card));
         let bar = RectF::new(tile.x, tile.y, tile.width, (6.0 * s).round());
         let dock_w = (tile.width * 0.62).round();
         let dock = RectF::new(
@@ -775,6 +803,8 @@ impl Scene {
             GlassMode::DynamicDark => paint(canvas, true, true),
         }
         let _ = dark;
+        // Mask last, so the photo, menu bar and Dock all share the thumbnail's corners.
+        round_corners(canvas, tile, radius, straight_to_premul(palette.card));
         canvas.stroke_rounded_rect_specular(tile, radius, 0x22_FFFFFF, 0x22_000000);
         self.text.draw_text_centered(
             canvas,
@@ -998,34 +1028,72 @@ impl Scene {
             (12.0 * s).round(),
             palette.primary,
         );
+        // Tahoe slider: a thin capsule track with faint ticks and a white capsule knob that,
+        // while dragged, swells into a Liquid Glass lens over the track and springs back.
+        let morph = match view.slider_morph {
+            Some((parameter, t)) if parameter == row.parameter => t.clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let ease = morph * morph * (3.0 - 2.0 * morph);
+        let rail_h = (4.0 * s).round().max(2.0);
         let rail = RectF::new(
             track.x,
-            (row.rect.center_y() - track.height * 0.5).round(),
+            (row.rect.center_y() - rail_h * 0.5).round(),
             track.width,
-            track.height,
+            rail_h,
         );
+        let ticks = 9;
+        for i in 0..ticks {
+            let x = rail.x + rail.width * i as f32 / (ticks - 1) as f32;
+            canvas.fill_circle(
+                x,
+                rail.bottom() + 5.0 * s,
+                (0.9 * s).max(0.8),
+                with_alpha(palette.secondary, 0.45),
+            );
+        }
         canvas.fill_rounded_rect(rail, rail.height * 0.5, palette.track);
-        let thumb_x = rail.x + rail.width * fraction;
+        let knob_w = (24.0 + 14.0 * ease) * s;
+        let knob_h = (16.0 + 10.0 * ease) * s;
+        let center_x = rail.x + rail.width * fraction;
         canvas.fill_rounded_rect(
-            RectF::new(rail.x, rail.y, (thumb_x - rail.x).max(0.0), rail.height),
+            RectF::new(rail.x, rail.y, (center_x - rail.x).max(0.0), rail.height),
             rail.height * 0.5,
             palette.blue,
         );
+        let knob = RectF::new(
+            center_x - knob_w * 0.5,
+            rail.center_y() - knob_h * 0.5,
+            knob_w,
+            knob_h,
+        );
+        let radius = knob_h * 0.5;
         if view.focused && view.keyboard_focus == Some(Control::Slider(row.parameter)) {
-            canvas.fill_circle(
-                thumb_x,
-                rail.center_y(),
-                (7.8 * s).round(),
-                with_alpha(palette.blue, 0.55),
+            canvas.fill_rounded_rect(
+                inset_rect(knob, -3.0 * s),
+                radius + 3.0 * s,
+                with_alpha(palette.blue, 0.5),
             );
         }
-        canvas.fill_circle(
-            thumb_x,
-            rail.center_y(),
-            (7.0 * s).round(),
-            with_alpha(0xFF_0000, 0.16),
+        canvas.draw_rounded_shadow(
+            knob,
+            radius,
+            (3.0 + 3.0 * ease) * s,
+            (1.0 + ease) * s,
+            // Lighter while liquid: the lens samples what lies under it, shadow included.
+            with_alpha(0xFF_000000, 0.28 * (1.0 - ease) + 0.05),
         );
-        canvas.fill_circle(thumb_x, rail.center_y(), (5.8 * s).round(), palette.knob);
+        if ease > 0.0 {
+            glass_capsule(canvas, knob, s, view.appearance.glass, palette.glass_tint);
+        }
+        // The solid knob fades into the glass as it swells.
+        canvas.fill_rounded_rect(knob, radius, with_alpha(palette.knob, 1.0 - ease));
+        canvas.stroke_rounded_rect_specular(
+            knob,
+            radius,
+            with_alpha(0xFF_FFFFFF, 0.55 + 0.35 * ease),
+            with_alpha(0xFF_000000, 0.14 * (1.0 - ease) + 0.05),
+        );
         let value = row.parameter.value(view.appearance.glass, mode);
         let text = match row.parameter {
             GlassParameter::Bevel => format!("{value:.0}"),
@@ -1111,7 +1179,11 @@ impl Palette {
                 knob: 0xFF_F2F2F2,
                 blue: 0xFF_0A84FF,
                 blue_row: 0xFF_0058D0,
-                search: 0xD0_2A2A2C,
+                search: 0xD8_2C2C30,
+                search_top: 0xD8_45454A,
+                search_rim: 0x5C_FFFFFF,
+                search_rim_low: 0x1A_FFFFFF,
+                search_shadow: 0x4D_000000,
                 primary: finder.text_primary,
                 secondary: finder.text_secondary,
             }
@@ -1140,7 +1212,11 @@ impl Palette {
                 knob: 0xFF_FFFFFF,
                 blue: 0xFF_007AFF,
                 blue_row: 0xFF_0064E1,
-                search: 0x99_FFFFFF,
+                search: 0xE6_F2F2F5,
+                search_top: 0xF5_FFFFFF,
+                search_rim: 0xFF_FFFFFF,
+                search_rim_low: 0x1F_000000,
+                search_shadow: 0x26_000000,
                 primary: finder.text_primary,
                 secondary: finder.text_secondary,
             }
@@ -1391,6 +1467,22 @@ fn rounded_rect_sdf(px: f32, py: f32, rect: RectF, radius: f32) -> (f32, f32, f3
     (distance, nx.copysign(dx), ny.copysign(dy))
 }
 
+/// Raises the veil's opacity as the wallpaper's luminance works against the theme.
+fn adaptive_veil(panel: u32, dark: bool, luma: Option<f32>) -> u32 {
+    let Some(luma) = luma else {
+        return panel;
+    };
+    let base = (panel >> 24) as f32 / 255.0;
+    let (strength, ceiling) = if dark {
+        (((luma - 0.25) / 0.6).clamp(0.0, 1.0), 0.82)
+    } else {
+        (((0.55 - luma) / 0.45).clamp(0.0, 1.0), 0.88)
+    };
+    let eased = strength * strength * (3.0 - 2.0 * strength);
+    let alpha = base + (ceiling - base).max(0.0) * eased;
+    ((alpha * 255.0).round() as u32) << 24 | (panel & 0x00FF_FFFF)
+}
+
 /// Mixes two straight-alpha colours channel by channel.
 fn blend_straight(from: u32, to: u32, t: f32) -> u32 {
     let mut out = 0;
@@ -1592,6 +1684,37 @@ fn box_blur(planes: &mut [[f32; 4]], w: usize, h: usize, r: usize, horizontal: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_veil_thickens_only_where_the_wallpaper_fights_the_theme() {
+        let alpha =
+            |panel: u32, dark: bool, luma: Option<f32>| adaptive_veil(panel, dark, luma) >> 24;
+        let dark_panel = 0x30_3A3A3E;
+        assert_eq!(alpha(dark_panel, true, None), 0x30);
+        assert_eq!(
+            alpha(dark_panel, true, Some(0.1)),
+            0x30,
+            "dark wallpaper: stay clear"
+        );
+        assert_eq!(
+            alpha(dark_panel, true, Some(1.0)),
+            (0.82f32 * 255.0).round() as u32
+        );
+        let light_panel = 0x8C_F4F4F6;
+        assert_eq!(
+            alpha(light_panel, false, Some(0.9)),
+            0x8C,
+            "bright wallpaper: stay clear"
+        );
+        assert_eq!(
+            alpha(light_panel, false, Some(0.0)),
+            (0.88f32 * 255.0).round() as u32
+        );
+        assert_eq!(
+            adaptive_veil(dark_panel, true, Some(1.0)) & 0xFF_FFFF,
+            0x3A3A3E
+        );
+    }
     use crate::finder_fonts::Win32FontSource;
     use shell_ports::FontSourcePort;
 
