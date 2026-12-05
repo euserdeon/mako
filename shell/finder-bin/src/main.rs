@@ -811,6 +811,10 @@ mod windows_finder {
                     FinderEffect::ShowProperties(path) => {
                         let _ = self.fs.show_properties(&path);
                     }
+                    FinderEffect::StartExternalDrag { paths, copy_mode } => {
+                        self.render_if_dirty(window);
+                        let _ = window.start_external_drag(&paths, copy_mode);
+                    }
                     FinderEffect::MinimizeWindow => window.minimize(),
                     FinderEffect::ToggleMaximizeWindow => window.toggle_maximize(),
                     FinderEffect::CloseWindow => {

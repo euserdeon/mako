@@ -23,10 +23,10 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_SUBTRACT, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -49,6 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, w};
 
+use crate::ole_drag::{OleInitGuard, start_ole_file_drag};
 use crate::tracker::to_wide_null;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -264,6 +265,7 @@ pub struct FinderWindow {
     dib: Option<WindowDib>,
     anim_timer_active: bool,
     tracking_leave: bool,
+    _ole: Option<OleInitGuard>,
 }
 
 impl FinderWindow {
@@ -323,11 +325,13 @@ impl FinderWindow {
                 std::mem::size_of_val(&corner_pref) as u32,
             )
         };
+        let ole = OleInitGuard::init();
         let win = Self {
             hwnd,
             dib: None,
             anim_timer_active: false,
             tracking_leave: false,
+            _ole: ole,
         };
         win.set_dark_mode(dark_mode);
         // Accept external file drops (`WM_DROPFILES`).
@@ -424,6 +428,13 @@ impl FinderWindow {
     pub fn request_close(&self) {
         // SAFETY: Posts quit message to end the blocking `GetMessageW` loop cleanly.
         unsafe { PostQuitMessage(0) };
+    }
+
+    /// Releases mouse capture and starts a Win32 OLE drag-out session for `paths`.
+    pub fn start_external_drag(&self, paths: &[PathBuf], copy_mode: bool) -> Result<u32, PortError> {
+        // SAFETY: Release any active mouse capture before handing control to `DoDragDrop`.
+        let _ = unsafe { ReleaseCapture() };
+        start_ole_file_drag(paths, copy_mode)
     }
 
     pub fn set_animating(&mut self, active: bool) {
@@ -959,7 +970,12 @@ unsafe extern "system" fn finder_wnd_proc(
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let button = match msg {
-                WM_LBUTTONDOWN => 0,
+                WM_LBUTTONDOWN => {
+                    // SAFETY: Capture mouse while left button is held so drag gestures detect
+                    // exiting the window bounding box reliably.
+                    unsafe { SetCapture(hwnd) };
+                    0
+                }
                 WM_RBUTTONDOWN => 1,
                 _ => 2,
             };
@@ -977,6 +993,8 @@ unsafe extern "system" fn finder_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            // SAFETY: Releases capture acquired in `WM_LBUTTONDOWN`.
+            let _ = unsafe { ReleaseCapture() };
             let x = signed_lo_word(lparam.0) as f32;
             let y = signed_hi_word(lparam.0) as f32;
             ctx.handler.on_event(

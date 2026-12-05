@@ -35,6 +35,8 @@ pub mod live_backdrop;
 #[cfg(windows)]
 pub mod menu_styler;
 #[cfg(windows)]
+pub mod ole_drag;
+#[cfg(windows)]
 pub mod probe_dwm_visual;
 #[cfg(windows)]
 pub mod single_instance;

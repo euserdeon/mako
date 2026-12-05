@@ -206,6 +206,10 @@ pub enum FinderEffect {
     OpenInTerminal(PathBuf),
     RevealInExplorer(PathBuf),
     ShowProperties(PathBuf),
+    StartExternalDrag {
+        paths: Vec<PathBuf>,
+        copy_mode: bool,
+    },
     MinimizeWindow,
     ToggleMaximizeWindow,
     CloseWindow,
@@ -420,7 +424,7 @@ impl FinderController {
                 }
             }
             UiInput::PointerMove { x, y, mods } => {
-                self.handle_pointer_move(x, y, mods);
+                self.handle_pointer_move(x, y, mods, &mut effects);
             }
             UiInput::PointerDown { x, y, button, mods } => {
                 self.handle_pointer_down(x, y, button, mods, &mut effects);
@@ -450,7 +454,13 @@ impl FinderController {
         effects
     }
 
-    fn handle_pointer_move(&mut self, x: f32, y: f32, mods: Modifiers) {
+    fn handle_pointer_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+        effects: &mut Vec<FinderEffect>,
+    ) {
         // 1. Active divider / scrollbar resize drag
         if let Some(drag) = self.resize_drag {
             let eff_scale = self.effective_scale();
@@ -522,7 +532,7 @@ impl FinderController {
             return;
         }
 
-        // 3. Internal Drag & Drop of files/folders
+        // 3. Internal Drag & Drop of files/folders (transitions to external OLE drag on exit)
         if let Some(mut drag) = self.model.drag.take() {
             drag.cursor = (x, y);
             drag.copy_mode = mods.ctrl;
@@ -532,6 +542,17 @@ impl FinderController {
                 drag.active = true;
             }
             if drag.active {
+                let outside_window =
+                    x < 0.0 || y < 0.0 || x > self.viewport_width || y > self.viewport_height;
+                if outside_window {
+                    // Cancel internal ghost & drop target, handing off to OS OLE drag-out.
+                    self.mark_dirty(DirtyRegion::FULL);
+                    effects.push(FinderEffect::StartExternalDrag {
+                        paths: drag.paths,
+                        copy_mode: drag.copy_mode,
+                    });
+                    return;
+                }
                 drag.drop_target = self.resolve_drop_target(x, y, &drag.paths);
                 self.mark_dirty(DirtyRegion::FULL);
             }
@@ -2193,5 +2214,41 @@ mod tests {
             });
         }
         assert!((ctrl.model.config.user_zoom_scale - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dragging_outside_window_cancels_internal_drag_and_emits_external_drag() {
+        let mut ctrl = sample_controller();
+        let row1 = ctrl.layout.list_rows[1].pill_rect;
+
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: row1.center_x(),
+            y: row1.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        // Activate drag inside window
+        let _ = ctrl.handle_input(UiInput::PointerMove {
+            x: row1.center_x() + 12.0,
+            y: row1.center_y(),
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.drag.as_ref().is_some_and(|d| d.active));
+
+        // Drag outside left window edge while holding Ctrl (copy mode)
+        let eff = ctrl.handle_input(UiInput::PointerMove {
+            x: -10.0,
+            y: row1.center_y(),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(ctrl.model.drag.is_none());
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::StartExternalDrag { paths, copy_mode: true }
+            if paths == &[PathBuf::from(r"C:\Users\Deon\readme.md")]
+        )));
     }
 }
