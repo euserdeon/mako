@@ -42,11 +42,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE,
-    WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
+use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dpi::primary_monitor_metrics;
 use crate::glass_menu::{
@@ -262,10 +264,14 @@ impl Drop for WindowDib {
     }
 }
 
-/// Native borderless Win32 Finder window with DWM rounded corners and dirty-rect `BitBlt`.
+/// Native borderless Win32 Finder window with DWM rounded corners, live DirectComposition
+/// Tidal Glass `HostBackdrop` (sidebar/toolbar blur), and automatic dirty-rect `BitBlt` fallback.
 pub struct FinderWindow {
     hwnd: HWND,
     dib: Option<WindowDib>,
+    host_backdrop: Option<HostBackdrop>,
+    backdrop_mask: Vec<u32>,
+    backdrop_mask_ready: bool,
     dcomp_ctx: Option<DCompContext>,
     anim_timer_active: bool,
     tracking_leave: bool,
@@ -274,6 +280,8 @@ pub struct FinderWindow {
 
 impl FinderWindow {
     pub fn create(rect: ScreenRect, title: &str, dark_mode: bool) -> Result<Self, PortError> {
+        let ole = OleInitGuard::init();
+
         // SAFETY: Fetches module instance handle.
         let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| PortError::OsError {
             op: "GetModuleHandleW",
@@ -296,27 +304,57 @@ impl FinderWindow {
         let _ = unsafe { RegisterClassExW(&wc) };
 
         let wide_title = to_wide_null(title);
-        // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
-        let hwnd = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                class_name,
-                PCWSTR(wide_title.as_ptr()),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                rect.x,
-                rect.y,
-                rect.width.max(640),
-                rect.height.max(420),
-                None,
-                None,
-                Some(hmodule.into()),
-                None,
-            )
-        }
-        .map_err(|e| PortError::OsError {
-            op: "CreateWindowExW",
-            message: e.to_string(),
-        })?;
+        let create_hwnd = |ex_style| {
+            // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
+            unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    class_name,
+                    PCWSTR(wide_title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    rect.x,
+                    rect.y,
+                    rect.width.max(640),
+                    rect.height.max(420),
+                    None,
+                    None,
+                    Some(hmodule.into()),
+                    None,
+                )
+            }
+            .map_err(|e| PortError::OsError {
+                op: "CreateWindowExW",
+                message: e.to_string(),
+            })
+        };
+
+        // Prefer real DirectComposition Tidal Glass (`WS_EX_NOREDIRECTIONBITMAP` + `HostBackdrop`);
+        // gracefully fall back to a classic GDI `BitBlt` window if unavailable.
+        let dcomp_ctx = DCompContext::new();
+        let (hwnd, host_backdrop) = if let Some(ref ctx) = dcomp_ctx
+            && let Ok(dxgi) = ctx.dxgi_device()
+            && let Ok(glass_hwnd) = create_hwnd(WS_EX_NOREDIRECTIONBITMAP)
+        {
+            let mut client_rc = RECT::default();
+            let _ = unsafe { GetClientRect(glass_hwnd, &mut client_rc) };
+            let cw = (client_rc.right - client_rc.left).max(1);
+            let ch = (client_rc.bottom - client_rc.top).max(1);
+            match HostBackdrop::new_finder(
+                glass_hwnd,
+                ScreenRect::new(0, 0, cw, ch),
+                &dxgi,
+                dark_mode,
+            ) {
+                Ok(backdrop) => (glass_hwnd, Some(backdrop)),
+                Err(_) => {
+                    // SAFETY: Tears down unused `WS_EX_NOREDIRECTIONBITMAP` HWND before GDI fallback.
+                    let _ = unsafe { DestroyWindow(glass_hwnd) };
+                    (create_hwnd(Default::default())?, None)
+                }
+            }
+        } else {
+            (create_hwnd(Default::default())?, None)
+        };
 
         // Enable Windows 11 rounded corners + immersive dark/light shadow framing.
         let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
@@ -329,11 +367,13 @@ impl FinderWindow {
                 std::mem::size_of_val(&corner_pref) as u32,
             )
         };
-        let ole = OleInitGuard::init();
-        let win = Self {
+        let mut win = Self {
             hwnd,
             dib: None,
-            dcomp_ctx: None,
+            host_backdrop,
+            backdrop_mask: Vec::new(),
+            backdrop_mask_ready: false,
+            dcomp_ctx,
             anim_timer_active: false,
             tracking_leave: false,
             _ole: ole,
@@ -389,7 +429,11 @@ impl FinderWindow {
         let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) };
     }
 
-    pub fn set_dark_mode(&self, dark: bool) {
+    pub fn has_glass_backdrop(&self) -> bool {
+        self.host_backdrop.is_some()
+    }
+
+    pub fn set_dark_mode(&mut self, dark: bool) {
         let flag = BOOL::from(dark);
         // SAFETY: Sets DWM immersive dark mode attribute for crisp window shadow & menus.
         let _ = unsafe {
@@ -400,6 +444,9 @@ impl FinderWindow {
                 std::mem::size_of::<BOOL>() as u32,
             )
         };
+        if let Some(ref mut hb) = self.host_backdrop {
+            let _ = hb.set_finder_theme(dark);
+        }
     }
 
     pub fn minimize(&self) {
@@ -468,7 +515,8 @@ impl FinderWindow {
         let _ = unsafe { SetTimer(Some(self.hwnd), SMOKE_TIMER_ID, ms.max(50), None) };
     }
 
-    /// Presents `dirty_rects` from `pixels` (`width x height` top-down BGRA) via partial `BitBlt`.
+    /// Presents `dirty_rects` from `pixels` (`width x height` top-down premultiplied BGRA) via
+    /// live DirectComposition `HostBackdrop` when active, or partial GDI `BitBlt` otherwise.
     pub fn present_rects(
         &mut self,
         width: u32,
@@ -478,6 +526,20 @@ impl FinderWindow {
     ) -> Result<(), PortError> {
         if width == 0 || height == 0 || dirty_rects.is_empty() {
             return Ok(());
+        }
+        if let Some(ref mut hb) = self.host_backdrop {
+            let rect = ScreenRect::new(0, 0, width as i32, height as i32);
+            return hb
+                .present_overlay_solid_mask(
+                    rect,
+                    pixels,
+                    &mut self.backdrop_mask,
+                    &mut self.backdrop_mask_ready,
+                )
+                .map_err(|e| PortError::OsError {
+                    op: "HostBackdrop::present",
+                    message: e.to_string(),
+                });
         }
         let needs_alloc = match self.dib {
             Some(ref d) => d.width != width || d.height != height,
@@ -868,6 +930,9 @@ impl FinderWindow {
 impl Drop for FinderWindow {
     fn drop(&mut self) {
         self.set_animating(false);
+        // Drop DirectComposition / WinRT backdrop targets BEFORE destroying the HWND.
+        self.host_backdrop = None;
+        self.dcomp_ctx = None;
         if !self.hwnd.is_invalid() {
             // SAFETY: Destroys our owned Win32 window.
             let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -1058,6 +1123,12 @@ unsafe extern "system" fn finder_wnd_proc(
                     dpi_scale: dpi,
                 },
             );
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(ref mut hb) = ctx.window.host_backdrop {
+                let _ = hb.refresh_transparency();
+            }
             LRESULT(0)
         }
         WM_ACTIVATE => {

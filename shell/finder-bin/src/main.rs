@@ -1528,6 +1528,7 @@ mod windows_finder {
                 controller: &self.controller,
                 os_icons: self.os_icons.as_map(),
                 now_local,
+                glass_backdrop: window.has_glass_backdrop(),
             };
             let t_render = perf::is_enabled().then(Instant::now);
             let rects = self
