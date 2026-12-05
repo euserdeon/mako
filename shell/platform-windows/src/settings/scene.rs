@@ -67,6 +67,8 @@ struct Palette {
     button_rim: u32,
     button_shadow: u32,
     card: u32,
+    card_rim: u32,
+    card_rim_low: u32,
     control: u32,
     control_hover: u32,
     separator: u32,
@@ -379,7 +381,11 @@ impl Scene {
             {
                 continue;
             }
-            content.fill_rounded_rect(*rect, (12.0 * s).round(), palette.card);
+            let radius = (12.0 * s).round();
+            content.fill_rounded_rect(*rect, radius, palette.card);
+            // A hairline that catches the light along the top: the grouped box sits on the
+            // window instead of being a flat patch of grey.
+            content.stroke_rounded_rect_specular(*rect, radius, palette.card_rim, palette.card_rim_low);
         }
         content.fill_rect(layout.appearance_divider, palette.separator);
 
@@ -1084,6 +1090,10 @@ impl Scene {
             knob_h,
         );
         let radius = knob_h.min(knob_w) * 0.5;
+        let liquid = morph.clamp(0.0, 1.0);
+        // What the glass refracts is the track as it is *before* the knob's own shadow and
+        // focus ring land under it; sampling those made a dark, unbent pill float inside.
+        let lens_source = (liquid > 0.0).then(|| LensSource::capture(canvas, knob));
         if view.focused && view.keyboard_focus == Some(Control::Slider(row.parameter)) {
             canvas.fill_rounded_rect(
                 inset_rect(knob, -3.0 * s),
@@ -1091,17 +1101,16 @@ impl Scene {
                 with_alpha(palette.blue, 0.5),
             );
         }
-        let liquid = morph.clamp(0.0, 1.0);
         canvas.draw_rounded_shadow(
             knob,
             radius,
-            (3.0 + 4.0 * liquid) * s,
-            (1.0 + 1.5 * liquid) * s,
-            with_alpha(0xFF_000000, 0.26 * (1.0 - liquid) + 0.10 * liquid),
+            (3.0 + 3.0 * liquid) * s,
+            (1.0 - 0.5 * liquid) * s,
+            with_alpha(0xFF_000000, 0.26 * (1.0 - liquid) + 0.035 * liquid),
         );
-        if liquid > 0.0 {
+        if let Some(source) = lens_source {
             let dark = view.appearance.interface.dark(view.os_dark);
-            liquid_lens(canvas, knob, s, view.appearance.glass, dark);
+            liquid_lens(canvas, knob, source, s, view.appearance.glass, dark);
         }
         // The white knob dissolves into the lens, fastest at the start of the press.
         let solid = (1.0 - liquid).powf(1.6);
@@ -1174,7 +1183,7 @@ impl Palette {
         // Neutral macOS greys and system blues (no blue cast in the surfaces).
         if dark {
             Self {
-                background: 0xFF_1E1E1E,
+                background: 0xFF_1C1C1E,
                 sidebar: 0xFF_2A2A2C,
                 sidebar_edge: 0x48_000000,
                 // Tahoe's dark sidebar is a dark smoked glass: the wallpaper's hue shows
@@ -1185,17 +1194,20 @@ impl Palette {
                 panel_rim: 0x30_FFFFFF,
                 panel_rim_low: 0x14_FFFFFF,
                 glass_tint: 0x1A_FFFFFF,
-                track_fill: 0xFF_333333,
-                segment: 0xFF_5C5C60,
+                track_fill: 0xFF_323236,
+                segment: 0xFF_636366,
                 segment_hover: 0x14_FFFFFF,
                 segment_divider: 0x26_FFFFFF,
                 button_rim: 0x26_FFFFFF,
                 button_shadow: 0x40_000000,
-                card: 0xFF_282828,
-                control: 0xFF_414141,
-                control_hover: 0xFF_4C4C4C,
-                separator: 0xFF_343434,
-                track: 0xFF_484848,
+                // Apple's dark grouped box: a lifted grey with a lit top rim.
+                card: 0xFF_2A2A2C,
+                card_rim: 0x24_FFFFFF,
+                card_rim_low: 0x0A_FFFFFF,
+                control: 0xFF_414145,
+                control_hover: 0xFF_4C4C50,
+                separator: 0xFF_3A3A3C,
+                track: 0xFF_4A4A4E,
                 knob: 0xFF_F2F2F2,
                 blue: 0xFF_0A84FF,
                 blue_row: 0xFF_0058D0,
@@ -1224,6 +1236,8 @@ impl Palette {
                 button_rim: 0x14_000000,
                 button_shadow: 0x26_000000,
                 card: 0xFF_F2F2F2,
+                card_rim: 0x0A_000000,
+                card_rim_low: 0x0F_000000,
                 control: 0xFF_FFFFFF,
                 control_hover: 0xFF_F2F2F2,
                 separator: 0xFF_E3E3E3,
@@ -1678,24 +1692,61 @@ fn glass_capsule(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassProfi
 /// The slider's liquid knob: a clear lens over the window's own pixels. The centre magnifies
 /// what lies beneath, the rim bends the surroundings in with a slight RGB split, light rakes
 /// the upper left edge, and a soft inner shadow along the bottom gives it thickness.
-fn liquid_lens(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassProfile, dark: bool) {
-    let radius = rect.height.min(rect.width) * 0.5;
-    let margin = (rect.height * 0.6).ceil() as i32 + 2;
-    let bounds = canvas.clip.intersect(RenderClip::from_rect_f(rect));
-    if bounds.is_empty() || radius < 1.0 {
-        return;
-    }
-    let sx0 = (bounds.x0 - margin).max(canvas.clip.x0).max(0);
-    let sy0 = (bounds.y0 - margin).max(canvas.clip.y0).max(0);
-    let sx1 = (bounds.x1 + margin).min(canvas.clip.x1).min(canvas.width as i32);
-    let sy1 = (bounds.y1 + margin).min(canvas.clip.y1).min(canvas.height as i32);
-    let (sw, sh) = ((sx1 - sx0) as usize, (sy1 - sy0) as usize);
-    let mut planes = vec![[0f32; 4]; sw * sh];
-    for y in 0..sh {
-        for x in 0..sw {
-            let px = canvas.pixels[(sy0 as usize + y) * canvas.width + sx0 as usize + x];
-            planes[y * sw + x] = [24u32, 16, 8, 0].map(|shift| ((px >> shift) & 0xFF) as f32);
+/// The pixels a liquid lens refracts, copied (with a margin for the rim's pull) before
+/// anything belonging to the knob itself is painted.
+struct LensSource {
+    sx0: i32,
+    sy0: i32,
+    sw: usize,
+    sh: usize,
+    planes: Vec<[f32; 4]>,
+}
+
+impl LensSource {
+    fn capture(canvas: &Canvas<'_>, rect: RectF) -> Self {
+        let margin = (rect.height * 0.6).ceil() as i32 + 2;
+        let bounds = canvas.clip.intersect(RenderClip::from_rect_f(rect));
+        let sx0 = (bounds.x0 - margin).max(canvas.clip.x0).max(0);
+        let sy0 = (bounds.y0 - margin).max(canvas.clip.y0).max(0);
+        let sx1 = (bounds.x1 + margin).min(canvas.clip.x1).min(canvas.width as i32);
+        let sy1 = (bounds.y1 + margin).min(canvas.clip.y1).min(canvas.height as i32);
+        let (sw, sh) = ((sx1 - sx0).max(0) as usize, (sy1 - sy0).max(0) as usize);
+        let mut planes = vec![[0f32; 4]; sw * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                let px = canvas.pixels[(sy0 as usize + y) * canvas.width + sx0 as usize + x];
+                planes[y * sw + x] = [24u32, 16, 8, 0].map(|shift| ((px >> shift) & 0xFF) as f32);
+            }
         }
+        Self {
+            sx0,
+            sy0,
+            sw,
+            sh,
+            planes,
+        }
+    }
+}
+
+fn liquid_lens(
+    canvas: &mut Canvas<'_>,
+    rect: RectF,
+    source: LensSource,
+    s: f32,
+    glass: GlassProfile,
+    dark: bool,
+) {
+    let radius = rect.height.min(rect.width) * 0.5;
+    let bounds = canvas.clip.intersect(RenderClip::from_rect_f(rect));
+    let LensSource {
+        sx0,
+        sy0,
+        sw,
+        sh,
+        mut planes,
+    } = source;
+    if bounds.is_empty() || radius < 1.0 || sw == 0 || sh == 0 {
+        return;
     }
     // Clear glass: no frost at the default blur, a touch only when the user raises it.
     let frost = ((glass.blur_radius.unwrap_or(1.2).clamp(0.0, 3.0) - 1.5).max(0.0) * 0.5 * s)
@@ -1761,9 +1812,9 @@ fn liquid_lens(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassProfile
             let behind = (-(nx * lx + ny * ly)).max(0.0);
             let spec = (facing.powi(4) * edge.powi(9) * 0.42 + behind.powi(3) * edge.powi(10) * 0.14)
                 * rim;
-            let shade = ny.max(0.0) * edge.powi(2) * depth.sqrt() * 0.22;
+            // No inner shadow: clear glass doesn't darken its lower edge, it only bends light.
             for channel in &mut c[1..] {
-                *channel = (*channel * (1.0 - shade) + 255.0 * spec).min(255.0);
+                *channel = (*channel + 255.0 * spec).min(255.0);
             }
             c[0] = c[0].max(255.0 * spec.min(1.0));
             let alpha = c[0];
@@ -1967,7 +2018,7 @@ mod tests {
                 assert_eq!(
                     pixel(label.x + 3.0, layout.interface[0].tile.bottom() - 2.0),
                     if interface == InterfaceTheme::Dark {
-                        0xFF_282828
+                        0xFF_2A2A2C
                     } else {
                         0xFF_F2F2F2
                     },
