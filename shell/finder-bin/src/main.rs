@@ -32,10 +32,10 @@ mod windows_finder {
         FinderTheme, FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
         unix_secs_to_local_datetime,
     };
-    use finder_render::{FinderRenderContext, FinderRenderer};
+    use finder_render::{FinderRenderContext, FinderRenderer, IconLruCache};
     use finder_ui::{
         ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers,
-        MouseButton, UiInput, controller::CursorShape,
+        MouseButton, UiInput, controller::CursorShape, visible_index_range,
     };
     use platform_windows::{
         FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow,
@@ -581,8 +581,9 @@ mod windows_finder {
         watcher: Option<Win32DirWatcher>,
         watched_dir: Option<PathBuf>,
         known_folders: Vec<(KnownFolderKind, String, PathBuf)>,
-        os_icons: HashMap<String, IconBitmap>,
+        os_icons: IconLruCache,
         requested_icons: HashSet<String>,
+        last_icon_viewport: Option<(u64, u8, usize, usize)>,
         pending_select_and_rename: Option<PathBuf>,
         frame_buf: Vec<u32>,
         width: usize,
@@ -641,38 +642,112 @@ mod windows_finder {
             }
         }
 
-        fn queue_visible_icons(&mut self) {
-            let t0 = perf::is_enabled().then(Instant::now);
-            let tab = self.controller.model.active_tab();
-            let icon_size = if self.controller.model.config.view_mode == finder_core::ViewMode::Icons {
+        fn enqueue_icon_for_entry(&mut self, entry: &FileEntry, icon_size: u32) {
+            if entry.is_dir {
+                return;
+            }
+            let key = entry.icon_cache_key();
+            if self.os_icons.contains_and_touch(&key) || !self.requested_icons.insert(key.clone()) {
+                return;
+            }
+            if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
+                let _ = self.icon_tx.send(IconJob::Path {
+                    key,
+                    path: entry.path.clone(),
+                    size: icon_size,
+                });
+            } else {
+                let _ = self.icon_tx.send(IconJob::Extension {
+                    key,
+                    ext: entry.extension.clone(),
+                    size: icon_size,
+                });
+            }
+        }
+
+        fn queue_visible_icons(&mut self, force: bool) {
+            let view_mode = self.controller.model.config.view_mode;
+            let tab_id = self.controller.model.active_tab().id;
+            let total = self.controller.model.active_tab().visible_len();
+            let mode_tag = match view_mode {
+                finder_core::ViewMode::Icons => 0u8,
+                finder_core::ViewMode::List => 1u8,
+                finder_core::ViewMode::Columns => 2u8,
+            };
+            let icon_size = if view_mode == finder_core::ViewMode::Icons {
                 64
             } else {
                 32
             };
-            for entry in tab.entries.iter().take(256) {
-                if entry.is_dir {
-                    continue;
+
+            let (start, end) = match view_mode {
+                finder_core::ViewMode::List => visible_index_range(
+                    total,
+                    self.controller.content_scroll.offset(),
+                    self.controller.layout.content_viewport.height,
+                    self.controller.layout.row_height,
+                    8,
+                ),
+                finder_core::ViewMode::Icons => {
+                    let cols = self.controller.layout.icon_grid_cols.max(1);
+                    let total_rows = total.div_ceil(cols);
+                    let (r0, r1) = visible_index_range(
+                        total_rows,
+                        self.controller.content_scroll.offset(),
+                        self.controller.layout.content_viewport.height,
+                        self.controller.layout.icon_cell_height,
+                        2,
+                    );
+                    ((r0 * cols).min(total), (r1 * cols).min(total))
                 }
-                let key = entry.icon_cache_key();
-                if self.os_icons.contains_key(&key) || !self.requested_icons.insert(key.clone()) {
-                    continue;
+                finder_core::ViewMode::Columns => {
+                    let col_count = self.controller.layout.miller_columns.len();
+                    (0, col_count)
                 }
-                if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
-                    let _ = self.icon_tx.send(IconJob::Path {
-                        key,
-                        path: entry.path.clone(),
-                        size: icon_size,
-                    });
-                } else {
-                    let _ = self.icon_tx.send(IconJob::Extension {
-                        key,
-                        ext: entry.extension.clone(),
-                        size: icon_size,
-                    });
+            };
+
+            let viewport_sig = (tab_id, mode_tag, start, end);
+            if !force && self.last_icon_viewport == Some(viewport_sig) {
+                return;
+            }
+            self.last_icon_viewport = Some(viewport_sig);
+
+            let t0 = perf::is_enabled().then(Instant::now);
+            match view_mode {
+                finder_core::ViewMode::List | finder_core::ViewMode::Icons => {
+                    // Collect lightweight references by visible index so LRU mutation stays borrow-clean.
+                    let entries: Vec<FileEntry> = {
+                        let tab = self.controller.model.active_tab();
+                        (start..end)
+                            .filter_map(|vis_idx| tab.visible_entry(vis_idx).cloned())
+                            .collect()
+                    };
+                    for entry in &entries {
+                        self.enqueue_icon_for_entry(entry, icon_size);
+                    }
+                }
+                finder_core::ViewMode::Columns => {
+                    let entries: Vec<FileEntry> = {
+                        let tab = self.controller.model.active_tab();
+                        let mut out = Vec::new();
+                        for col_layout in &self.controller.layout.miller_columns {
+                            if let Some(col) = tab.miller_columns.get(col_layout.col_idx) {
+                                for row in &col_layout.rows {
+                                    if let Some(e) = col.entries.get(row.visible_idx) {
+                                        out.push(e.clone());
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    };
+                    for entry in &entries {
+                        self.enqueue_icon_for_entry(entry, icon_size);
+                    }
                 }
             }
-            if let Some(start) = t0 {
-                perf::record("queue_icons", start.elapsed());
+            if let Some(start_t) = t0 {
+                perf::record("queue_icons", start_t.elapsed());
             }
         }
 
@@ -1089,7 +1164,7 @@ mod windows_finder {
                         self.controller.mark_dirty(DirtyRegion::FULL);
                         self.sync_watcher();
                         self.ensure_animation_timer(window);
-                        self.queue_visible_icons();
+                        self.queue_visible_icons(true);
                     }
                     WorkerMsg::MillerColumnLoaded {
                         tab_id,
@@ -1117,6 +1192,7 @@ mod windows_finder {
                         }
                         self.controller.recompute_layout();
                         self.controller.mark_dirty(DirtyRegion::CONTENT);
+                        self.queue_visible_icons(true);
                     }
                     WorkerMsg::MutationDone {
                         renamed,
@@ -1138,7 +1214,9 @@ mod windows_finder {
                         }
                     }
                     WorkerMsg::IconReady { key, bitmap } => {
-                        self.os_icons.insert(key, bitmap);
+                        if let Some(evicted) = self.os_icons.insert(key, bitmap) {
+                            self.requested_icons.remove(&evicted);
+                        }
                         self.controller.mark_dirty(DirtyRegion::CONTENT);
                     }
                     WorkerMsg::QuickLookReady { path, content } => {
@@ -1225,7 +1303,7 @@ mod windows_finder {
             let now_local = now_local_datetime(self.controller.model.utc_offset_secs);
             let ctx = FinderRenderContext {
                 controller: &self.controller,
-                os_icons: &self.os_icons,
+                os_icons: self.os_icons.as_map(),
                 now_local,
             };
             let t_render = perf::is_enabled().then(Instant::now);
@@ -1271,6 +1349,7 @@ mod windows_finder {
                     let dt = (now - self.last_tick).as_secs_f32().clamp(0.004, 0.05);
                     self.last_tick = now;
                     let still = self.controller.step_animations(dt);
+                    self.queue_visible_icons(false);
                     self.render_if_dirty(window);
                     if !still {
                         self.animating = false;
@@ -1306,6 +1385,7 @@ mod windows_finder {
                         dpi_scale,
                     });
                     self.dispatch_effects(window, effects);
+                    self.queue_visible_icons(false);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::FocusChanged(focused) => {
@@ -1386,6 +1466,7 @@ mod windows_finder {
                     });
                     self.dispatch_effects(window, effects);
                     self.ensure_animation_timer(window);
+                    self.queue_visible_icons(false);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::KeyDown { vk, mods } => {
@@ -1396,6 +1477,7 @@ mod windows_finder {
                         });
                         self.dispatch_effects(window, effects);
                         self.ensure_animation_timer(window);
+                        self.queue_visible_icons(false);
                         self.render_if_dirty(window);
                     }
                 }
@@ -1585,8 +1667,9 @@ mod windows_finder {
             watcher: None,
             watched_dir: None,
             known_folders,
-            os_icons: HashMap::with_capacity(64),
+            os_icons: IconLruCache::new(512),
             requested_icons: HashSet::with_capacity(64),
+            last_icon_viewport: None,
             pending_select_and_rename: None,
             frame_buf: vec![0u32; (cw as usize) * (ch as usize)],
             width: cw as usize,
