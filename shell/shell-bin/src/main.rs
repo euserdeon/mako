@@ -26,11 +26,11 @@ mod windows_app {
     use platform_windows::{
         AsyncWindowTracker, ContextMenuAction, ContextMenuState, DockIpcServer, DockLaunchTrace,
         DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay,
-        LayeredDockWindow, SettingsWindow, SingleInstanceGuard, TaskbarReplacementGuard,
-        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
-        WinEventHookGuard, enable_per_monitor_v2, is_active_window, is_autostart_enabled,
-        primary_monitor_metrics, run_probe_dwm_visual, set_autostart_enabled, spawn_launch_app,
-        spawn_open_or_launch_finder, windows_apps_use_dark_theme,
+        LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard, Win32AppBarHost,
+        Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
+        enable_per_monitor_v2, is_active_window, is_autostart_enabled, primary_monitor_metrics,
+        run_probe_dwm_visual, set_autostart_enabled, spawn_launch_app, spawn_notify_settings,
+        spawn_open_or_launch_finder, spawn_open_settings, windows_apps_use_dark_theme,
     };
     use shell_core::{
         Appearance, DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, GlassMode,
@@ -299,7 +299,6 @@ mod windows_app {
         theme: DockTheme,
         appearance: Appearance,
         os_dark: bool,
-        settings: SettingsWindow,
         settings_save_after: Option<Instant>,
         monitor: MonitorMetrics,
         window_rect: ScreenRect,
@@ -423,10 +422,6 @@ mod windows_app {
         }
 
         fn shutdown_before_exit(&mut self, window: &LayeredDockWindow) {
-            if let Some(appearance) = self.settings.stop_and_take_preview() {
-                self.appearance = appearance;
-                self.settings_save_after = Some(Instant::now());
-            }
             if self.settings_save_after.is_some() {
                 self.save_config();
             }
@@ -699,9 +694,6 @@ mod windows_app {
 
             match event {
                 DockWindowEvent::HeartbeatTick => {
-                    if let Some(appearance) = self.settings.take_preview() {
-                        self.apply_appearance(appearance, window);
-                    }
                     if self
                         .settings_save_after
                         .is_some_and(|at| Instant::now() >= at)
@@ -1014,27 +1006,18 @@ mod windows_app {
                             let _ = set_autostart_enabled(next);
                         }
                         ContextMenuAction::ToggleTheme => {
-                            let os_dark = self.os_dark;
-                            let appearance = self.settings.update(|appearance| {
-                                let next = match appearance.glass_mode(os_dark) {
-                                    DockThemeMode::Light => DockThemeMode::Dark,
-                                    DockThemeMode::Dark => DockThemeMode::Light,
-                                    DockThemeMode::DynamicLight => DockThemeMode::DynamicDark,
-                                    DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
-                                };
-                                appearance.glass.style = GlassMode::fixed(next);
-                            });
+                            let mut appearance = self.appearance;
+                            let next = match appearance.glass_mode(self.os_dark) {
+                                DockThemeMode::Light => DockThemeMode::Dark,
+                                DockThemeMode::Dark => DockThemeMode::Light,
+                                DockThemeMode::DynamicLight => DockThemeMode::DynamicDark,
+                                DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
+                            };
+                            appearance.glass.style = GlassMode::fixed(next);
                             self.apply_appearance(appearance, window);
+                            spawn_notify_settings(appearance);
                         }
-                        ContextMenuAction::OpenSettings => {
-                            if let Err(err) = self.settings.show(
-                                self.monitor,
-                                window.ipc_wake_handle(),
-                                window.has_gpu_glass(),
-                            ) {
-                                diag_log(&format!("starting Settings failed: {err}"));
-                            }
-                        }
+                        ContextMenuAction::OpenSettings => spawn_open_settings(),
                         ContextMenuAction::ExitShell => {
                             self.shutdown_before_exit(window);
                         }
@@ -1060,11 +1043,18 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::IpcWake => {
-                    if let Some(appearance) = self.settings.take_preview() {
+                    // Only the newest live edit from Settings matters; Finder's other messages
+                    // never touch the Dock's Liquid Glass theme.
+                    let mut preview = None;
+                    while let Ok(message) = self.ipc_rx.try_recv() {
+                        if let FinderMessage::AppearancePreview { appearance } = message {
+                            preview = Some(appearance);
+                        }
+                    }
+                    if let Some(mut appearance) = preview {
+                        appearance.glass = appearance.glass.sanitize();
                         self.apply_appearance(appearance, window);
                     }
-                    // Drain Finder IPC messages without letting Finder mutate the Dock's Liquid Glass theme.
-                    while self.ipc_rx.try_recv().is_ok() {}
                 }
                 DockWindowEvent::DisplayOrWallpaperChanged => {
                     window.refresh_live_capture();
@@ -1223,7 +1213,6 @@ mod windows_app {
             theme,
             appearance,
             os_dark,
-            settings: SettingsWindow::new(appearance),
             settings_save_after: None,
             monitor,
             window_rect: rect,

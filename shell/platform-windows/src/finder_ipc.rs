@@ -1,4 +1,5 @@
-//! Windows named-pipe IPC server (`\\.\pipe\mako-finder-<user>`) for the primary Finder instance.
+//! Windows named-pipe IPC servers: Finder (`\\.\pipe\mako-finder-<user>`), Dock
+//! (`\\.\pipe\mako-dock-<user>`) and Settings (`\\.\pipe\mako-settings-<user>`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +7,8 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use shell_ipc::{
-    DockMessage, FinderMessage, decode_line, default_dock_pipe_name, default_pipe_name, encode_line,
+    DockMessage, FinderMessage, SettingsMessage, decode_line, default_dock_pipe_name,
+    default_pipe_name, default_settings_pipe_name, encode_line,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, WAIT_OBJECT_0,
@@ -19,9 +21,7 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
-};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::core::PCWSTR;
 
 use crate::finder_window::FinderWakeHandle;
@@ -38,26 +38,19 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Background named-pipe server listening on `\\.\pipe\mako-finder-<user>`.
-///
-/// Responds to `DockMessage::Ping` with `FinderMessage::Pong` immediately and forwards
-/// all other `DockMessage` commands to the Finder UI thread via `mpsc::Sender` + `FinderWakeHandle`.
-pub struct FinderIpcServer {
+/// One listener thread on a named pipe: accepts a connection, reads one JSON line,
+/// hands it to `on_line` (which may write a reply), disconnects, repeats.
+struct PipeServer {
     stop_flag: Arc<AtomicBool>,
     stop_event_raw: isize,
     thread: Option<JoinHandle<()>>,
 }
 
-impl FinderIpcServer {
-    pub fn start(tx: Sender<DockMessage>, wake: FinderWakeHandle) -> Option<Self> {
-        Self::start_on_pipe(default_pipe_name(), tx, wake)
-    }
-
-    pub fn start_on_pipe(
-        pipe_name: String,
-        tx: Sender<DockMessage>,
-        wake: FinderWakeHandle,
-    ) -> Option<Self> {
+impl PipeServer {
+    fn start<F>(thread_name: &str, pipe_name: String, mut on_line: F) -> Option<Self>
+    where
+        F: FnMut(&str, HANDLE) + Send + 'static,
+    {
         // SAFETY: Creates a manual-reset event used to wake and shut down the pipe listener cleanly.
         let stop_event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
         let stop_event_raw = stop_event.0 as isize;
@@ -65,7 +58,7 @@ impl FinderIpcServer {
         let stop_flag_bg = Arc::clone(&stop_flag);
 
         let thread = std::thread::Builder::new()
-            .name("mako-finder-ipc".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
                 let stop_h = HANDLE(stop_event_raw as *mut std::ffi::c_void);
                 let _stop_guard = OwnedHandle(stop_h);
@@ -91,6 +84,7 @@ impl FinderIpcServer {
                     }
                     let pipe_guard = OwnedHandle(pipe);
 
+                    // SAFETY: Creates the manual-reset event for this connection's overlapped I/O.
                     let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
                         continue;
                     };
@@ -114,11 +108,18 @@ impl FinderIpcServer {
                                     unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
                                 if wait == WAIT_OBJECT_0 {
                                     let mut transferred = 0u32;
+                                    // SAFETY: The connect completed on this pipe and overlapped.
                                     unsafe {
-                                        GetOverlappedResult(pipe, &overlapped, &mut transferred, false)
-                                            .is_ok()
+                                        GetOverlappedResult(
+                                            pipe,
+                                            &overlapped,
+                                            &mut transferred,
+                                            false,
+                                        )
+                                        .is_ok()
                                     }
                                 } else {
+                                    // SAFETY: Cancels the pending connect before the handles drop.
                                     unsafe {
                                         let _ = CancelIoEx(pipe, Some(&overlapped));
                                     }
@@ -137,20 +138,8 @@ impl FinderIpcServer {
                         continue;
                     }
 
-                    if let Some(line) = read_pipe_line(pipe)
-                        && let Ok(msg) = decode_line::<DockMessage>(&line)
-                    {
-                        match msg {
-                            DockMessage::Ping => {
-                                if let Ok(reply) = encode_line(&FinderMessage::Pong) {
-                                    write_pipe_bytes(pipe, reply.as_bytes());
-                                }
-                            }
-                            other => {
-                                let _ = tx.send(other);
-                                wake.wake();
-                            }
-                        }
+                    if let Some(line) = read_pipe_line(pipe) {
+                        on_line(&line, pipe);
                     }
 
                     // SAFETY: Disconnects client cleanly before closing this pipe instance handle.
@@ -171,7 +160,7 @@ impl FinderIpcServer {
     }
 }
 
-impl Drop for FinderIpcServer {
+impl Drop for PipeServer {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         if self.stop_event_raw != 0 {
@@ -185,11 +174,49 @@ impl Drop for FinderIpcServer {
     }
 }
 
-/// Background named-pipe server listening on `\\.\pipe\mako-dock-<user>` for Finder -> Dock messages.
+/// Background named-pipe server listening on `\\.\pipe\mako-finder-<user>`.
+///
+/// Responds to `DockMessage::Ping` with `FinderMessage::Pong` immediately and forwards
+/// all other `DockMessage` commands to the Finder UI thread via `mpsc::Sender` + `FinderWakeHandle`.
+pub struct FinderIpcServer {
+    _server: PipeServer,
+}
+
+impl FinderIpcServer {
+    pub fn start(tx: Sender<DockMessage>, wake: FinderWakeHandle) -> Option<Self> {
+        Self::start_on_pipe(default_pipe_name(), tx, wake)
+    }
+
+    pub fn start_on_pipe(
+        pipe_name: String,
+        tx: Sender<DockMessage>,
+        wake: FinderWakeHandle,
+    ) -> Option<Self> {
+        let server =
+            PipeServer::start(
+                "mako-finder-ipc",
+                pipe_name,
+                move |line, pipe| match decode_line::<DockMessage>(line) {
+                    Ok(DockMessage::Ping) => {
+                        if let Ok(reply) = encode_line(&FinderMessage::Pong) {
+                            write_pipe_bytes(pipe, reply.as_bytes());
+                        }
+                    }
+                    Ok(other) => {
+                        let _ = tx.send(other);
+                        wake.wake();
+                    }
+                    Err(_) => {}
+                },
+            )?;
+        Some(Self { _server: server })
+    }
+}
+
+/// Background named-pipe server listening on `\\.\pipe\mako-dock-<user>` for messages
+/// to the Dock (from Finder and Settings).
 pub struct DockIpcServer {
-    stop_flag: Arc<AtomicBool>,
-    stop_event_raw: isize,
-    thread: Option<JoinHandle<()>>,
+    _server: PipeServer,
 }
 
 impl DockIpcServer {
@@ -202,118 +229,39 @@ impl DockIpcServer {
         tx: Sender<FinderMessage>,
         wake: DockWakeHandle,
     ) -> Option<Self> {
-        // SAFETY: Creates a manual-reset event used to wake and shut down the pipe listener cleanly.
-        let stop_event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
-        let stop_event_raw = stop_event.0 as isize;
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_flag_bg = Arc::clone(&stop_flag);
-
-        let thread = std::thread::Builder::new()
-            .name("mako-dock-ipc".to_string())
-            .spawn(move || {
-                let stop_h = HANDLE(stop_event_raw as *mut std::ffi::c_void);
-                let _stop_guard = OwnedHandle(stop_h);
-                let wide_pipe = to_wide_null(&pipe_name);
-
-                while !stop_flag_bg.load(Ordering::Acquire) {
-                    // SAFETY: `wide_pipe` is NUL-terminated UTF-16.
-                    let pipe = unsafe {
-                        CreateNamedPipeW(
-                            PCWSTR(wide_pipe.as_ptr()),
-                            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                            PIPE_UNLIMITED_INSTANCES,
-                            4096,
-                            4096,
-                            0,
-                            None,
-                        )
-                    };
-                    if pipe.is_invalid() {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                        continue;
-                    }
-                    let pipe_guard = OwnedHandle(pipe);
-
-                    let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
-                        continue;
-                    };
-                    let _io_guard = OwnedHandle(io_event);
-                    let mut overlapped = OVERLAPPED {
-                        hEvent: io_event,
-                        ..Default::default()
-                    };
-
-                    let connected = match unsafe { ConnectNamedPipe(pipe, Some(&mut overlapped)) } {
-                        Ok(()) => true,
-                        Err(_) => {
-                            let err = unsafe { GetLastError() };
-                            if err == ERROR_PIPE_CONNECTED {
-                                true
-                            } else if err == ERROR_IO_PENDING {
-                                let handles = [io_event, stop_h];
-                                let wait =
-                                    unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                                if wait == WAIT_OBJECT_0 {
-                                    let mut transferred = 0u32;
-                                    unsafe {
-                                        GetOverlappedResult(pipe, &overlapped, &mut transferred, false)
-                                            .is_ok()
-                                    }
-                                } else {
-                                    unsafe {
-                                        let _ = CancelIoEx(pipe, Some(&overlapped));
-                                    }
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        }
-                    };
-
-                    if stop_flag_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !connected {
-                        continue;
-                    }
-
-                    if let Some(line) = read_pipe_line(pipe)
-                        && let Ok(msg) = decode_line::<FinderMessage>(&line)
-                    {
-                        let _ = tx.send(msg);
-                        wake.wake();
-                    }
-
-                    unsafe {
-                        let _ = FlushFileBuffers(pipe);
-                        let _ = DisconnectNamedPipe(pipe);
-                    }
-                    drop(pipe_guard);
-                }
-            })
-            .ok()?;
-
-        Some(Self {
-            stop_flag,
-            stop_event_raw,
-            thread: Some(thread),
-        })
+        let server = PipeServer::start("mako-dock-ipc", pipe_name, move |line, _| {
+            if let Ok(msg) = decode_line::<FinderMessage>(line) {
+                let _ = tx.send(msg);
+                wake.wake();
+            }
+        })?;
+        Some(Self { _server: server })
     }
 }
 
-impl Drop for DockIpcServer {
-    fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if self.stop_event_raw != 0 {
-            let stop_h = HANDLE(self.stop_event_raw as *mut std::ffi::c_void);
-            // SAFETY: Signals shutdown event owned by the listener thread before joining.
-            let _ = unsafe { SetEvent(stop_h) };
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+/// Background named-pipe server listening on `\\.\pipe\mako-settings-<user>` for the
+/// Settings app (single-instance focus requests and appearance changes from the Dock).
+pub struct SettingsIpcServer {
+    _server: PipeServer,
+}
+
+impl SettingsIpcServer {
+    pub fn start(tx: Sender<SettingsMessage>, wake: FinderWakeHandle) -> Option<Self> {
+        Self::start_on_pipe(default_settings_pipe_name(), tx, wake)
+    }
+
+    pub fn start_on_pipe(
+        pipe_name: String,
+        tx: Sender<SettingsMessage>,
+        wake: FinderWakeHandle,
+    ) -> Option<Self> {
+        let server = PipeServer::start("mako-settings-ipc", pipe_name, move |line, _| {
+            if let Ok(msg) = decode_line::<SettingsMessage>(line) {
+                let _ = tx.send(msg);
+                wake.wake();
+            }
+        })?;
+        Some(Self { _server: server })
     }
 }
 
@@ -332,13 +280,22 @@ fn read_pipe_line(pipe: HANDLE) -> Option<String> {
         };
         let mut read = 0u32;
         // SAFETY: Reads from valid overlapped pipe handle into stack buffer `chunk`.
-        let ok = unsafe { ReadFile(pipe, Some(&mut chunk), Some(&mut read), Some(&mut overlapped)) };
+        let ok = unsafe {
+            ReadFile(
+                pipe,
+                Some(&mut chunk),
+                Some(&mut read),
+                Some(&mut overlapped),
+            )
+        };
         let n = match ok {
             Ok(()) => read as usize,
             Err(_) => {
                 if unsafe { GetLastError() } == ERROR_IO_PENDING {
                     let mut transferred = 0u32;
-                    if unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, true) }.is_ok() {
+                    if unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, true) }
+                        .is_ok()
+                    {
                         transferred as usize
                     } else {
                         break;

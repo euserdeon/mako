@@ -1348,6 +1348,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "settings-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "platform-windows",
+ "shell-ipc",
+ "shell-ports",
+]
+
+[[package]]
 name = "shell-bin"
 version = "0.1.0"
 dependencies = [
