@@ -150,19 +150,21 @@ impl Layout {
         );
         let lights = TrafficLightsLayout::in_sidebar(sidebar, scale);
         let pad = 14.0 * scale;
+        // Tahoe: a full-width capsule tucked right under the traffic lights.
+        let search_pad = 10.0 * scale;
         let search = snap(RectF::new(
             if compact {
-                sidebar.center_x() - 15.0 * scale
+                sidebar.center_x() - 16.0 * scale
             } else {
-                sidebar.x + pad
+                sidebar.x + search_pad
             },
-            lights.close.bottom() + (if h >= 620.0 { 28.0 } else { 16.0 }) * scale,
+            lights.close.bottom() + 14.0 * scale,
             if compact {
-                30.0 * scale
+                32.0 * scale
             } else {
-                sidebar.width - pad * 2.0
+                sidebar.width - search_pad * 2.0
             },
-            29.0 * scale,
+            32.0 * scale,
         ));
         let avatar_size = 40.0 * scale;
         let avatar = snap(RectF::new(
@@ -172,7 +174,7 @@ impl Layout {
                 } else {
                     pad
                 },
-            search.bottom() + 14.0 * scale,
+            search.bottom() + 16.0 * scale,
             avatar_size,
             avatar_size,
         ));
