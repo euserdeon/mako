@@ -81,3 +81,7 @@ cargo run --release -p tidal-glass --features demo-app
 ## Performance
 
 See [PERFORMANCE.md](PERFORMANCE.md) for Criterion microbenchmarks, single-core SSE2 stress tests, and runtime memory/CPU measurements.
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
