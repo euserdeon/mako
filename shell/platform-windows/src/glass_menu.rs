@@ -76,6 +76,9 @@ pub struct GlassBackdropContext<'a> {
     pub dcomp_ctx: Option<&'a DCompContext>,
     pub capture_source: Option<&'a CaptureSource>,
     pub host_backdrop: Option<&'a HostBackdrop>,
+    /// Draws the signature liquid teardrop bridge (`smin_poly` neck) during the open morph.
+    /// Enable for liquid chrome surfaces (Dock, Top Bar); keep `false` for standard menus (Finder).
+    pub liquid_droplet: bool,
 }
 
 struct RenderedLabel {
@@ -487,6 +490,8 @@ struct GlassMenuRuntime {
     capsule_y: f32,
     capsule_w: f32,
     capsule_h: f32,
+    resolved_placement: AnchorPlacement,
+    liquid_droplet: bool,
     corner_radius: f32,
     inset: f32,
     pill_radius: f32,
@@ -738,7 +743,9 @@ impl GlassMenuRuntime {
         self.backdrop_pending = false;
         let w = self.window_rect.width as usize;
         let h = self.window_rect.height as usize;
+        let base_top = self.capsule_y;
         let base_bottom = self.capsule_y + self.capsule_h;
+        let anchor_from_bottom = self.resolved_placement == AnchorPlacement::Above;
         let cx = self.capsule_x + self.capsule_w * 0.5;
         let has_shader = matches!(self.presenter, MenuPresenter::Shader { .. });
         let fallback_tint = (!matches!(
@@ -773,18 +780,27 @@ impl GlassMenuRuntime {
             let radius = (self.corner_radius + (1.0 - progress) * 32.0 * self.scale).min(max_r);
             (progress, cur_w, cur_h, radius)
         };
+        let drop_cy = if anchor_from_bottom {
+            base_bottom - cur_h * 0.5
+        } else {
+            base_top + cur_h * 0.5
+        };
         let main_drop = GlassShape::rounded(
-            Vec2::new(cx, base_bottom - cur_h * 0.5),
+            Vec2::new(cx, drop_cy),
             Vec2::new(cur_w * 0.5, cur_h * 0.5),
             radius,
             4.0,
         );
-        let neck = (progress < 0.70).then(|| {
+        let neck = (self.liquid_droplet && progress < 0.70).then(|| {
             let neck_t = (1.0 - progress / 0.70).clamp(0.0, 1.0);
             let smoothness = 40.0 * self.scale * neck_t * neck_t.sqrt();
             let stem_w = (24.0 * neck_t + 6.0) * self.scale;
             let stem_h = (12.0 * neck_t + 3.0) * self.scale;
-            let stem_cy = base_bottom + 11.0 * self.scale * neck_t;
+            let stem_cy = if anchor_from_bottom {
+                base_bottom + 11.0 * self.scale * neck_t
+            } else {
+                base_top - 11.0 * self.scale * neck_t
+            };
             let shape = GlassShape::rounded(
                 Vec2::new(cx, stem_cy),
                 Vec2::new(stem_w, stem_h),
@@ -825,15 +841,27 @@ impl GlassMenuRuntime {
             if self.morph_settled {
                 return (1.0, middle);
             }
-            let distance = (base_bottom - middle).max(0.0);
-            let fraction = (distance / self.capsule_h.max(1.0)).clamp(0.0, 1.0);
-            let delay = fraction * 0.18;
-            let alpha = smoothstep(0.14 + delay, 0.64 + delay, progress);
-            let mapped = base_bottom - distance * (0.24 + 0.76 * scale_h);
-            (
-                alpha,
-                mapped + (1.0 - alpha) * (10.0 + 8.0 * fraction) * self.scale,
-            )
+            if anchor_from_bottom {
+                let distance = (base_bottom - middle).max(0.0);
+                let fraction = (distance / self.capsule_h.max(1.0)).clamp(0.0, 1.0);
+                let delay = fraction * 0.18;
+                let alpha = smoothstep(0.14 + delay, 0.64 + delay, progress);
+                let mapped = base_bottom - distance * (0.24 + 0.76 * scale_h);
+                (
+                    alpha,
+                    mapped + (1.0 - alpha) * (10.0 + 8.0 * fraction) * self.scale,
+                )
+            } else {
+                let distance = (middle - base_top).max(0.0);
+                let fraction = (distance / self.capsule_h.max(1.0)).clamp(0.0, 1.0);
+                let delay = fraction * 0.18;
+                let alpha = smoothstep(0.14 + delay, 0.64 + delay, progress);
+                let mapped = base_top + distance * (0.24 + 0.76 * scale_h);
+                (
+                    alpha,
+                    mapped - (1.0 - alpha) * (10.0 + 8.0 * fraction) * self.scale,
+                )
+            }
         };
         let (hover_reveal, hover_y) = row_position(self.hover_y.value);
         let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal;
@@ -1145,6 +1173,7 @@ pub fn show_glass_context_menu(
             dcomp_ctx,
             capture_source: None,
             host_backdrop: None,
+            liquid_droplet: true,
         },
     )
 }
@@ -1169,6 +1198,7 @@ pub(crate) fn show_glass_context_menu_with_capture(
             dcomp_ctx,
             capture_source,
             host_backdrop: None,
+            liquid_droplet: true,
         },
     )
 }
@@ -1308,7 +1338,7 @@ pub fn show_glass_menu(
         AnchorPlacement::Above | AnchorPlacement::Below => (14.0 * scale).round() as i32,
         AnchorPlacement::Left | AnchorPlacement::Right => (6.0 * scale).round() as i32,
     };
-    let (cap_x, cap_y, _resolved_placement) = compute_menu_origin(
+    let (cap_x, cap_y, resolved_placement) = compute_menu_origin(
         anchor,
         (capsule_w, capsule_h),
         monitor_rect,
@@ -1455,6 +1485,8 @@ pub fn show_glass_menu(
         capsule_y,
         capsule_w: capsule_w as f32,
         capsule_h: capsule_h as f32,
+        resolved_placement,
+        liquid_droplet: backdrop.liquid_droplet,
         corner_radius,
         inset: inset_f,
         pill_radius,

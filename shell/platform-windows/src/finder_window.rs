@@ -803,6 +803,7 @@ impl FinderWindow {
             dcomp_ctx: self.dcomp_ctx.as_ref(),
             capture_source: None,
             host_backdrop: None,
+            liquid_droplet: false,
         };
 
         let cmd = show_glass_menu(
