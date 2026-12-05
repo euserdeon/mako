@@ -719,19 +719,30 @@ mod windows_app {
                                 .map(PathBuf::from)
                                 .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
                                 .unwrap_or_else(|| PathBuf::from(r"C:\"));
+                            let ipc_mode = if self.theme.mode.is_dark() {
+                                IpcThemeMode::Dark
+                            } else {
+                                IpcThemeMode::Light
+                            };
                             if shell_ipc::send_dock_message(
                                 &shell_ipc::default_pipe_name(),
                                 &shell_ipc::DockMessage::OpenAt { path: initial_dir },
                             )
                             .is_ok()
                             {
+                                let _ = shell_ipc::send_dock_message(
+                                    &shell_ipc::default_pipe_name(),
+                                    &shell_ipc::DockMessage::ThemeChanged { mode: ipc_mode },
+                                );
                                 return;
                             }
                         }
                         if let Some(cmd) = self.model.click_action(idx) {
                             match cmd {
-                                DockCommand::LaunchApp { exec, args } => {
-                                    let resolved = if exec.eq_ignore_ascii_case("mako-finder.exe")
+                                DockCommand::LaunchApp { exec, mut args } => {
+                                    let is_finder_exec =
+                                        exec.eq_ignore_ascii_case("mako-finder.exe");
+                                    let resolved = if is_finder_exec
                                         && let Ok(cur) = std::env::current_exe()
                                         && let Some(dir) = cur.parent()
                                         && dir.join("mako-finder.exe").exists()
@@ -740,6 +751,15 @@ mod windows_app {
                                     } else {
                                         exec
                                     };
+                                    if is_finder_exec
+                                        && !args.iter().any(|a| a == "--dark" || a == "--light")
+                                    {
+                                        args.push(if self.theme.mode.is_dark() {
+                                            "--dark".to_string()
+                                        } else {
+                                            "--light".to_string()
+                                        });
+                                    }
                                     let _ = self.tracker.launch(&resolved, &args);
                                 }
                                 DockCommand::FocusOrToggleWindow(win_id) => {

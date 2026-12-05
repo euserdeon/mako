@@ -170,6 +170,10 @@ impl MenuShader {
         self.surface.waitable_handle()
     }
 
+    pub(super) fn capture_source(&self) -> Option<CaptureSource> {
+        self.capture.as_ref().map(DockCapture::source)
+    }
+
     pub(super) fn present(
         &mut self,
         pixels: Option<&[u32]>,

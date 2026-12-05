@@ -46,7 +46,7 @@ mod windows_finder {
         Win32FileIconProvider, Win32Filesystem, Win32FontSource, WinCursor, WinModifiers,
         enable_per_monitor_v2, finder_vk, local_utc_offset_secs, primary_monitor_metrics,
     };
-    use shell_core::{IconBitmap, ScreenRect};
+    use shell_core::{DockConfig, DockThemeMode, IconBitmap, ScreenRect};
     use shell_ipc::{
         DockMessage, FinderMessage, IpcThemeMode, default_dock_pipe_name, default_pipe_name,
         send_dock_message, send_finder_message,
@@ -107,6 +107,37 @@ mod windows_finder {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("MakoShell")
+    }
+
+    fn load_global_dock_theme(base_dir: &Path) -> Option<FinderThemeMode> {
+        let dock_path = base_dir.join("dock.json");
+        let raw = std::fs::read_to_string(&dock_path).ok()?;
+        let dock_cfg = DockConfig::from_json_str(&raw).ok()?;
+        Some(if dock_cfg.theme.is_dark() {
+            FinderThemeMode::Dark
+        } else {
+            FinderThemeMode::Light
+        })
+    }
+
+    fn sync_global_dock_theme_file(base_dir: &Path, want_dark: bool) {
+        let dock_path = base_dir.join("dock.json");
+        let Ok(raw) = std::fs::read_to_string(&dock_path) else {
+            return;
+        };
+        let Ok(mut dock_cfg) = DockConfig::from_json_str(&raw) else {
+            return;
+        };
+        let next_mode = match (dock_cfg.theme.is_dynamic(), want_dark) {
+            (true, true) => DockThemeMode::DynamicDark,
+            (true, false) => DockThemeMode::DynamicLight,
+            (false, true) => DockThemeMode::Dark,
+            (false, false) => DockThemeMode::Light,
+        };
+        if dock_cfg.theme != next_mode {
+            dock_cfg.theme = next_mode;
+            let _ = dock_cfg.save(&dock_path);
+        }
     }
 
     fn now_local_datetime(utc_offset_secs: i32) -> LocalDateTime {
@@ -797,17 +828,27 @@ mod windows_finder {
         }
 
         fn broadcast_theme_changed(&self) {
-            let mode = match self.controller.model.config.theme {
-                FinderThemeMode::Dark => IpcThemeMode::Dark,
-                FinderThemeMode::Light => IpcThemeMode::Light,
+            let want_dark = self.controller.model.config.theme == FinderThemeMode::Dark;
+            let mode = if want_dark {
+                IpcThemeMode::Dark
+            } else {
+                IpcThemeMode::Light
             };
+            let base_dir = self
+                .config_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(appdata_dir);
             let _ = std::thread::Builder::new()
                 .name("mako-finder-ipc-tx".to_string())
                 .spawn(move || {
-                    let _ = send_finder_message(
+                    let sent = send_finder_message(
                         &default_dock_pipe_name(),
                         &FinderMessage::ThemeChanged { mode },
                     );
+                    if sent.is_err() {
+                        sync_global_dock_theme_file(&base_dir, want_dark);
+                    }
                 });
         }
 
@@ -1827,6 +1868,9 @@ mod windows_finder {
                         mods: to_mods(mods),
                     });
                     self.dispatch_effects(window, effects);
+                    // Advance one immediate 120 Hz step so scroll begins moving on the very same
+                    // frame with zero latency, then keep the VSync pacer running until settled.
+                    let _ = self.controller.step_animations(1.0 / 120.0);
                     self.ensure_animation_timer(window);
                     self.queue_visible_icons(false);
                     self.render_if_dirty(window);
@@ -1906,6 +1950,11 @@ mod windows_finder {
         let mut config = FinderConfig::load_or_create(&config_path);
         if let Some(theme) = cli.theme_override {
             config.theme = theme;
+        } else if let Some(global_theme) = load_global_dock_theme(&base_dir)
+            && config.theme != global_theme
+        {
+            config.theme = global_theme;
+            let _ = config.save(&config_path);
         }
         let tag_store = TagStore::load_or_default(&tags_path);
         let fs = Win32Filesystem;
@@ -2062,6 +2111,7 @@ mod windows_finder {
             animating: false,
         };
         app.sync_watcher();
+        app.ensure_animation_timer(&mut window);
         app.render_if_dirty(&mut window);
         window.run_event_loop(&mut app);
         app.flush_layout_perf();

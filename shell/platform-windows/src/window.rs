@@ -289,7 +289,9 @@ impl DwmVsyncPacer {
                     {
                         let h = HWND(hwnd_raw as *mut c_void);
                         // SAFETY: Posts coalesced VSync animation tick to our own window.
-                        let _ = unsafe { PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0)) };
+                        if unsafe { PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0)) }.is_err() {
+                            bg.pending.store(false, Ordering::Release);
+                        }
                     }
                 }
             })

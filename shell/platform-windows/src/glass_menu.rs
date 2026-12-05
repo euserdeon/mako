@@ -30,20 +30,20 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetMessageW, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
-    IDC_ARROW, LoadCursorW, MSG,
-    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    IDC_ARROW, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -535,6 +535,7 @@ struct GlassMenuRuntime {
     capsule_w: f32,
     capsule_h: f32,
     liquid_droplet: bool,
+    is_child_submenu: bool,
     any_right_glyph: bool,
     corner_radius: f32,
     inset: f32,
@@ -570,6 +571,7 @@ struct GlassMenuRuntime {
     close_start_bottom: f32,
     close_start_radius: f32,
     overlay_is_empty: bool,
+    overlay_dirty: bool,
     last_tick: Instant,
     frame_period_us: u32,
     /// Real FPS / frame-pacing telemetry (`p50/p95/p99/dropped`) recorded separately for open & close.
@@ -588,46 +590,151 @@ struct GlassMenuRuntime {
     base_glass: Vec<u32>,
     presenter: MenuPresenter,
     selected_id: Option<u32>,
-    selected_submenu: Option<(Vec<GlassMenuEntry>, (i32, i32))>,
+    /// Cascading hover-to-open submenu state (parent retains capture & focus).
+    active_submenu: Option<Box<GlassMenuRuntime>>,
+    submenu_waitable: Option<HANDLE>,
+    submenu_owner_row: Option<usize>,
+    submenu_kb_focus: bool,
+    pending_submenu_open: Option<(usize, Instant)>,
+    pending_submenu_close_at: Option<Instant>,
     done: Arc<AtomicBool>,
 }
 
+const SUBMENU_HOVER_OPEN_DELAY: Duration = Duration::from_millis(110);
+const SUBMENU_GRACE_CLOSE_DELAY: Duration = Duration::from_millis(145);
+
 impl GlassMenuRuntime {
+    fn capsule_screen_rect(&self) -> ScreenRect {
+        ScreenRect::new(
+            self.window_rect.x + self.capsule_x.round() as i32,
+            self.window_rect.y + self.capsule_y.round() as i32,
+            self.capsule_w.round() as i32,
+            self.capsule_h.round() as i32,
+        )
+    }
+
+    fn shader_capture_source(&self) -> Option<CaptureSource> {
+        match &self.presenter {
+            MenuPresenter::Shader { shader, .. } => shader.capture_source(),
+            _ => None,
+        }
+    }
+
+    fn is_in_submenu_bridge(&self, sx: i32, sy: i32) -> bool {
+        let Some(ref child) = self.active_submenu else {
+            return false;
+        };
+        if child.closing {
+            return false;
+        }
+        let p_cap = self.capsule_screen_rect();
+        let c_cap = child.capsule_screen_rect();
+        let (gap_x0, gap_x1) = if c_cap.x >= p_cap.right() {
+            (p_cap.right() - 2, c_cap.x + 2)
+        } else if p_cap.x >= c_cap.right() {
+            (c_cap.right() - 2, p_cap.x + 2)
+        } else {
+            return false;
+        };
+        let top = p_cap.y.min(c_cap.y);
+        let bottom = p_cap.bottom().max(c_cap.bottom());
+        sx >= gap_x0 && sx <= gap_x1 && sy >= top && sy <= bottom
+    }
+
+    fn begin_close_child(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.close_elapsed = 0.0;
+        self.close_start_w = self.capsule_w;
+        self.close_start_h = self.capsule_h;
+        self.close_start_cx = self.capsule_x + self.capsule_w * 0.5;
+        self.close_start_bottom = self.capsule_y + self.capsule_h;
+        self.close_start_radius = self.corner_radius;
+        self.last_tick = Instant::now();
+        self.animating = true;
+        self.hover_alpha.set_target(0.0);
+    }
+
     fn begin_close(&mut self) {
+        if let Some(child) = self.active_submenu.as_mut() {
+            child.begin_close_child();
+        }
+        self.pending_submenu_open = None;
+        self.pending_submenu_close_at = None;
         if self.closing {
             return;
         }
         let base_bottom = self.capsule_y + self.capsule_h;
         let final_cx = self.capsule_x + self.capsule_w * 0.5;
-        let snapshot = compute_liquid_morph_frame(LiquidMorphInput {
-            settled: self.morph_settled,
-            elapsed: self.morph_elapsed,
-            lift: self.morph_lift.value,
-            morph_w: self.morph_w.value,
-            morph_h: self.morph_h.value,
-            final_cx,
-            base_bottom,
-            capsule_w: self.capsule_w,
-            capsule_h: self.capsule_h,
-            corner_radius: self.corner_radius,
-            dock_origin_x: self.dock_origin_x,
-            dock_lip_y: self.dock_lip_y,
-            scale: self.scale,
-        });
+        if self.liquid_droplet {
+            let snapshot = compute_liquid_morph_frame(LiquidMorphInput {
+                settled: self.morph_settled,
+                elapsed: self.morph_elapsed,
+                lift: self.morph_lift.value,
+                morph_w: self.morph_w.value,
+                morph_h: self.morph_h.value,
+                final_cx,
+                base_bottom,
+                capsule_w: self.capsule_w,
+                capsule_h: self.capsule_h,
+                corner_radius: self.corner_radius,
+                dock_origin_x: self.dock_origin_x,
+                dock_lip_y: self.dock_lip_y,
+                scale: self.scale,
+            });
+            self.close_start_w = snapshot.body.half_size.x * 2.0;
+            self.close_start_h = snapshot.body.half_size.y * 2.0;
+            self.close_start_cx = snapshot.body.center.x;
+            self.close_start_bottom = snapshot.body.center.y + snapshot.body.half_size.y;
+            self.close_start_radius = snapshot.body.corner_radius;
+        } else {
+            self.close_start_w = self.capsule_w;
+            self.close_start_h = self.capsule_h;
+            self.close_start_cx = final_cx;
+            self.close_start_bottom = base_bottom;
+            self.close_start_radius = self.corner_radius;
+        }
         self.closing = true;
         self.close_elapsed = 0.0;
-        self.close_start_w = snapshot.body.half_size.x * 2.0;
-        self.close_start_h = snapshot.body.half_size.y * 2.0;
-        self.close_start_cx = snapshot.body.center.x;
-        self.close_start_bottom = snapshot.body.center.y + snapshot.body.half_size.y;
-        self.close_start_radius = snapshot.body.corner_radius;
         self.last_tick = Instant::now();
         self.animating = true;
         self.hover_alpha.set_target(0.0);
-        // SAFETY: Release mouse capture immediately so outside clicks interact with other windows
-        // without waiting for the brief 110 ms fade-out to complete.
-        unsafe {
-            let _ = ReleaseCapture();
+        if !self.is_child_submenu {
+            // SAFETY: Release mouse capture immediately so outside clicks interact with other windows
+            // without waiting for the brief fade-out to complete.
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    fn destroy_child_submenu_now(&mut self) {
+        if let Some(child) = self.active_submenu.take() {
+            let child_hwnd = child.hwnd;
+            // SAFETY: Hide & drop child DComp/shader resources BEFORE destroying its HWND so
+            // shared CaptureSource slot 1 is cleanly released.
+            unsafe {
+                let _ = ShowWindow(child_hwnd, SW_HIDE);
+            }
+            drop(child);
+            unsafe {
+                let _ = DestroyWindow(child_hwnd);
+            }
+        }
+        self.submenu_waitable = None;
+        self.submenu_owner_row = None;
+        self.submenu_kb_focus = false;
+        self.pending_submenu_close_at = None;
+    }
+
+    fn next_submenu_timer_deadline(&self) -> Option<Instant> {
+        match (self.pending_submenu_open, self.pending_submenu_close_at) {
+            (Some((_, a)), Some(b)) => Some(a.min(b)),
+            (Some((_, a)), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 
@@ -680,6 +787,7 @@ impl GlassMenuRuntime {
             } else {
                 self.hover_alpha.set_target(0.0);
             }
+            self.overlay_dirty = true;
             self.animating = true;
         }
     }
@@ -740,34 +848,48 @@ impl GlassMenuRuntime {
 
         let is_closing = self.closing;
         let was_opening = !is_closing && !self.morph_settled;
+        let close_duration = if self.liquid_droplet {
+            CLOSE_MORPH_DURATION
+        } else {
+            CLOSE_FADE_DURATION
+        };
         let mut moving = false;
         if is_closing {
             self.close_elapsed += dt;
-            if self.close_elapsed >= CLOSE_MORPH_DURATION {
-                self.close_elapsed = CLOSE_MORPH_DURATION;
+            if self.close_elapsed >= close_duration {
+                self.close_elapsed = close_duration;
                 self.done.store(true, Ordering::Release);
             } else {
                 moving = true;
             }
         } else if !self.morph_settled {
             self.morph_elapsed += dt;
-            self.morph_lift.step(dt, MORPH_LIFT_PARAMS);
-            self.morph_h.step(dt, MORPH_H_PARAMS);
-            self.morph_w.step(dt, MORPH_W_PARAMS);
-
-            let lift_done = (1.0 - self.morph_lift.value).abs() < 0.004
-                && self.morph_lift.velocity.abs() < 0.05;
-            let w_done = (self.capsule_w - self.morph_w.value).abs() < 0.28
-                && self.morph_w.velocity.abs() < 2.2;
-            let h_done = (self.capsule_h - self.morph_h.value).abs() < 0.28
-                && self.morph_h.velocity.abs() < 2.2;
-            if self.morph_elapsed >= 0.20 && lift_done && w_done && h_done {
-                self.morph_lift = Spring1D::new(1.0);
-                self.morph_w = Spring1D::new(self.capsule_w);
-                self.morph_h = Spring1D::new(self.capsule_h);
-                self.morph_settled = true;
+            if !self.liquid_droplet {
+                if self.morph_elapsed >= OPEN_FADE_DURATION {
+                    self.morph_elapsed = OPEN_FADE_DURATION;
+                    self.morph_settled = true;
+                } else {
+                    moving = true;
+                }
             } else {
-                moving = true;
+                self.morph_lift.step(dt, MORPH_LIFT_PARAMS);
+                self.morph_h.step(dt, MORPH_H_PARAMS);
+                self.morph_w.step(dt, MORPH_W_PARAMS);
+
+                let lift_done = (1.0 - self.morph_lift.value).abs() < 0.004
+                    && self.morph_lift.velocity.abs() < 0.05;
+                let w_done = (self.capsule_w - self.morph_w.value).abs() < 0.28
+                    && self.morph_w.velocity.abs() < 2.2;
+                let h_done = (self.capsule_h - self.morph_h.value).abs() < 0.28
+                    && self.morph_h.velocity.abs() < 2.2;
+                if self.morph_elapsed >= 0.20 && lift_done && w_done && h_done {
+                    self.morph_lift = Spring1D::new(1.0);
+                    self.morph_w = Spring1D::new(self.capsule_w);
+                    self.morph_h = Spring1D::new(self.capsule_h);
+                    self.morph_settled = true;
+                } else {
+                    moving = true;
+                }
             }
         }
 
@@ -776,10 +898,19 @@ impl GlassMenuRuntime {
             damping: 58.0,
         };
         if !is_closing {
+            let prev_ha = self.hover_alpha.value;
+            let prev_hy = self.hover_y.value;
             self.hover_alpha.step(dt, HOVER);
             self.hover_y.step(dt, HOVER);
-            moving |= !self.hover_alpha.is_settled()
+            let hover_moving = !self.hover_alpha.is_settled()
                 || (self.hover_alpha.value > 0.01 && !self.hover_y.is_settled());
+            if hover_moving
+                || (self.hover_alpha.value - prev_ha).abs() > 1e-4
+                || (self.hover_y.value - prev_hy).abs() > 1e-2
+            {
+                self.overlay_dirty = true;
+            }
+            moving |= hover_moving;
         }
 
         let t_render = Instant::now();
@@ -879,7 +1010,28 @@ impl GlassMenuRuntime {
             [r, g, b, self.palette.fallback_opacity]
         });
 
-        let morph = if self.closing {
+        let morph = if !self.liquid_droplet {
+            let cy = self.capsule_y + self.capsule_h * 0.5;
+            let alpha = if self.closing {
+                let u = (self.close_elapsed / CLOSE_FADE_DURATION).clamp(0.0, 1.0);
+                let inv = 1.0 - u;
+                inv * inv * inv
+            } else if self.morph_settled {
+                1.0
+            } else {
+                let u = (self.morph_elapsed / OPEN_FADE_DURATION).clamp(0.0, 1.0);
+                // Smooth S-curve fade-in so the menu glides gently from 0 -> 100% over 220 ms.
+                u * u * (3.0 - 2.0 * u)
+            };
+            compute_fade_morph_frame(
+                cx,
+                cy,
+                self.capsule_w,
+                self.capsule_h,
+                self.corner_radius,
+                alpha,
+            )
+        } else if self.closing {
             compute_close_morph_frame(CloseMorphInput {
                 close_t: (self.close_elapsed / CLOSE_MORPH_DURATION).clamp(0.0, 1.0),
                 start_w: self.close_start_w,
@@ -907,28 +1059,28 @@ impl GlassMenuRuntime {
             })
         };
         let main_drop = morph.body;
-        let (meniscus, morph_fx, bead) = if self.liquid_droplet {
-            (morph.meniscus, morph.morph_fx, morph.bead)
-        } else {
-            ([0.0; 4], [morph.morph_fx[0], morph.morph_fx[1], 0.0, 0.0], [0.0; 4])
-        };
+        let (meniscus, morph_fx, bead) = (morph.meniscus, morph.morph_fx, morph.bead);
+        let fade_alpha = morph_fx[0].clamp(0.0, 1.0);
         let cur_cx = main_drop.center.x;
         let cur_w = main_drop.half_size.x * 2.0;
         let cur_h = main_drop.half_size.y * 2.0;
         let cur_bottom = main_drop.center.y + main_drop.half_size.y;
         let bloom = morph.bloom;
 
-        // GPU fast path for closing: the foreground overlay is already on the GPU and
-        // `menu_glass.hlsl` fades `top *= coverage * open_alpha` in lockstep — zero CPU pixel
-        // work and zero 258 KB `UpdateSubresource` uploads!
-        if has_shader && self.closing {
+        // GPU fast path for closing OR steady-geometry fade-in when foreground is already uploaded:
+        // `menu_glass.hlsl` fades `top *= coverage * open_alpha` in lockstep — zero CPU pixel work
+        // and zero 258 KB `UpdateSubresource` uploads!
+        let gpu_fade_only = has_shader
+            && (self.closing
+                || (!self.liquid_droplet && !self.overlay_is_empty && !self.overlay_dirty));
+        if gpu_fade_only {
             let hover_shape = [
                 cur_cx,
                 self.hover_y.value,
                 (cur_w - self.inset * 2.0).max(8.0) * 0.5,
                 self.pill_radius,
             ];
-            let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * morph_fx[0];
+            let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * fade_alpha;
             if let MenuPresenter::Shader { shader, .. } = &mut self.presenter {
                 let material = MenuMaterial::new(
                     main_drop,
@@ -954,8 +1106,15 @@ impl GlassMenuRuntime {
 
         // On the GPU shader path, `menu_glass.hlsl` clips `top *= coverage` using exact subpixel
         // AA SDF — skip the 64k-pixel CPU `render_squircle_mask_band` completely!
-        if !has_shader && (!self.morph_settled || self.base_glass.is_empty()) {
+        if !has_shader && (!self.morph_settled || self.base_glass.is_empty() || self.closing) {
             render_squircle_mask_band(&mut self.glass_mask, w, h, main_drop);
+            if !self.liquid_droplet && fade_alpha < 0.999 {
+                let scale_a = (fade_alpha * 256.0 + 0.5) as u32;
+                for px in &mut self.glass_mask {
+                    let a = ((*px >> 24) * scale_a) >> 8;
+                    *px = (a << 24) | (a << 16) | (a << 8) | a;
+                }
+            }
         }
 
         let pill_w = (cur_w - self.inset * 2.0).max(8.0);
@@ -963,16 +1122,22 @@ impl GlassMenuRuntime {
         let text_x_final = self.capsule_x + self.inset + 29.0 * self.scale;
         let check_x_final = self.capsule_x + self.capsule_w - self.inset - 13.0 * self.scale;
 
-        let clip_to_glass = (!has_shader && !self.morph_settled).then_some(self.glass_mask.as_slice());
+        let clip_to_glass = (!has_shader && self.liquid_droplet && !self.morph_settled)
+            .then_some(self.glass_mask.as_slice());
         let scale_h = (cur_h / self.capsule_h.max(1.0)).clamp(0.10, 1.15);
         let scale_w = (cur_w / self.capsule_w.max(1.0)).clamp(0.15, 1.15);
-        let x_spread = if self.morph_settled {
+        let x_spread = if self.morph_settled || !self.liquid_droplet {
             1.0
         } else {
             0.70 + 0.30 * scale_w
         };
 
         let row_position = |middle: f32| {
+            if !self.liquid_droplet {
+                // Standard Finder / submenu pure fade: keep rows rock-steady at final coordinates.
+                let alpha = if has_shader { 1.0 } else { fade_alpha };
+                return (alpha, middle);
+            }
             if self.morph_settled {
                 return (1.0, middle);
             }
@@ -994,6 +1159,7 @@ impl GlassMenuRuntime {
         let hover_shape = [cur_cx, hover_y, pill_w * 0.5, hover_half_h];
 
         let any_row_visible = self.morph_settled
+            || !self.liquid_droplet
             || self
                 .rows
                 .iter()
@@ -1004,18 +1170,21 @@ impl GlassMenuRuntime {
             if any_row_visible {
                 dst.fill(0);
                 self.overlay_is_empty = false;
+                self.overlay_dirty = false;
             } else if !self.overlay_is_empty {
                 dst.fill(0);
                 self.overlay_is_empty = true;
+                self.overlay_dirty = false;
             } else {
                 // Overlay texture on GPU is already 100% transparent — skip 258 KB memset + upload!
                 upload_overlay = false;
             }
-        } else if self.morph_settled && !self.base_glass.is_empty() {
+        } else if self.morph_settled && !self.closing && !self.base_glass.is_empty() {
             dst.copy_from_slice(&self.base_glass);
         } else {
-            draw_fallback_glass(&self.glass_mask, dst, (w, h), fallback_tint);
-            if self.morph_settled {
+            let scaled_tint = fallback_tint.map(|[r, g, b, op]| [r, g, b, op * fade_alpha]);
+            draw_fallback_glass(&self.glass_mask, dst, (w, h), scaled_tint);
+            if self.morph_settled && !self.closing && self.base_glass.is_empty() {
                 self.base_glass.extend_from_slice(dst);
             }
         }
@@ -1361,26 +1530,65 @@ pub(crate) fn show_glass_context_menu_with_capture(
     )
 }
 
-/// Shows a shared Tidal Glass popup menu positioned with `AnchorPlacement` (automatic edge flip)
-/// and host-agnostic `GlassBackdropContext` (supports Dock, Finder, and external windows).
-pub fn show_glass_menu(
-    anchor: (i32, i32),
+enum MenuPlacementMode {
+    Anchor {
+        anchor: (i32, i32),
+        placement: AnchorPlacement,
+    },
+    Submenu {
+        parent_capsule: ScreenRect,
+        row_screen_y: i32,
+    },
+}
+
+/// Computes top-left screen coordinates `(x, y)` for a cascading submenu beside `parent_capsule`,
+/// vertically aligned so row 0 lines up with `row_screen_y`, flipping to the left side of the
+/// parent menu when near the monitor's right edge without overlapping the parent.
+fn compute_submenu_origin(
+    parent_capsule: ScreenRect,
+    row_screen_y: i32,
+    sub_size: (i32, i32),
     monitor_rect: ScreenRect,
-    placement: AnchorPlacement,
+    inset: i32,
+    margin: i32,
+    gap: i32,
+) -> (i32, i32) {
+    let (w, h) = sub_size;
+    let min_x = monitor_rect.x + margin;
+    let max_x = (monitor_rect.right() - w - margin).max(min_x);
+    let min_y = monitor_rect.y + margin;
+    let max_y = (monitor_rect.bottom() - h - margin).max(min_y);
+
+    let right_x = parent_capsule.right() + gap;
+    let left_x = parent_capsule.x - w - gap;
+    let x = if right_x + w <= monitor_rect.right() - margin {
+        right_x
+    } else if left_x >= min_x {
+        left_x
+    } else {
+        right_x.clamp(min_x, max_x)
+    };
+    let y = (row_screen_y - inset).clamp(min_y, max_y);
+    (x, y)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_menu_runtime(
+    placement_mode: MenuPlacementMode,
+    monitor_rect: ScreenRect,
     theme: &DockTheme,
     dpi_scale: f32,
     entries: &[GlassMenuEntry],
-    backdrop: GlassBackdropContext<'_>,
-) -> Option<u32> {
+    dcomp_ctx: Option<&DCompContext>,
+    capture_source: Option<&CaptureSource>,
+    liquid_droplet: bool,
+    is_child_submenu: bool,
+    frame_period_us: u32,
+    done_flag: Arc<AtomicBool>,
+) -> Option<(Box<GlassMenuRuntime>, Option<HANDLE>)> {
     if entries.is_empty() {
         return None;
     }
-    let dcomp_ctx = backdrop.dcomp_ctx;
-    let capture_source = backdrop.capture_source;
-    let _host_backdrop = backdrop.host_backdrop;
-
-    let t_open_start = Instant::now();
-    let _prio_guard = ThreadPriorityGuard::boost_above_normal();
     let scale = dpi_scale.clamp(1.0, 2.5);
     let font_px = (14.0 * scale).round() as i32;
     let shortcut_font_px = (12.0 * scale).round() as i32;
@@ -1484,38 +1692,62 @@ pub fn show_glass_menu(
         } else {
             (16.0 * scale).round() as i32
         };
-    let min_capsule_w = (188.0 * scale).round() as i32;
+    let min_capsule_w = if is_child_submenu {
+        (144.0 * scale).round() as i32
+    } else {
+        (188.0 * scale).round() as i32
+    };
     let capsule_w = (left_col + max_label_w + shortcut_gap + right_col).max(min_capsule_w);
     let capsule_h = (cur_y - shadow_pad) + inset;
     let win_w = capsule_w + shadow_pad * 2;
     let win_h = capsule_h + shadow_pad * 2;
 
-    // Position using shared `AnchorPlacement` with automatic monitor-edge flip.
     let margin = (8.0 * scale).round() as i32;
-    let gap = match placement {
-        AnchorPlacement::Above | AnchorPlacement::Below if backdrop.liquid_droplet => {
-            (14.0 * scale).round() as i32
+    let (cap_x, cap_y, anchor_x, dock_gap) = match placement_mode {
+        MenuPlacementMode::Anchor { anchor, placement } => {
+            let gap = match placement {
+                AnchorPlacement::Above | AnchorPlacement::Below if liquid_droplet => {
+                    (14.0 * scale).round() as i32
+                }
+                AnchorPlacement::Above | AnchorPlacement::Below => (4.0 * scale).round() as i32,
+                AnchorPlacement::Left | AnchorPlacement::Right => (4.0 * scale).round() as i32,
+                AnchorPlacement::Cursor => (2.0 * scale).round() as i32,
+            };
+            let (cx, cy, _) = compute_menu_origin(
+                anchor,
+                (capsule_w, capsule_h),
+                monitor_rect,
+                placement,
+                margin,
+                gap,
+            );
+            (cx, cy, anchor.0, gap)
         }
-        AnchorPlacement::Above | AnchorPlacement::Below => (4.0 * scale).round() as i32,
-        AnchorPlacement::Left | AnchorPlacement::Right => (6.0 * scale).round() as i32,
-        AnchorPlacement::Cursor => (2.0 * scale).round() as i32,
+        MenuPlacementMode::Submenu {
+            parent_capsule,
+            row_screen_y,
+        } => {
+            let gap = (4.0 * scale).round() as i32;
+            let (cx, cy) = compute_submenu_origin(
+                parent_capsule,
+                row_screen_y,
+                (capsule_w, capsule_h),
+                monitor_rect,
+                inset,
+                margin,
+                gap,
+            );
+            (cx, cy, cx + capsule_w / 2, gap)
+        }
     };
-    let (cap_x, cap_y, _resolved_placement) = compute_menu_origin(
-        anchor,
-        (capsule_w, capsule_h),
-        monitor_rect,
-        placement,
-        margin,
-        gap,
-    );
     let window_rect = ScreenRect::new(cap_x - shadow_pad, cap_y - shadow_pad, win_w, win_h);
     let capsule_x = shadow_pad as f32;
     let capsule_y = shadow_pad as f32;
-    let dock_origin_x = ((anchor.0 - window_rect.x) as f32).clamp(
+    let dock_origin_x = ((anchor_x - window_rect.x) as f32).clamp(
         capsule_x + 28.0 * scale,
         capsule_x + capsule_w as f32 - 28.0 * scale,
     );
-    let dock_lip_y = capsule_y + capsule_h as f32 + gap as f32;
+    let dock_lip_y = capsule_y + capsule_h as f32 + dock_gap as f32;
 
     let palette = MenuPalette::for_theme(theme.mode);
     let frame_pixels = win_w as usize * win_h as usize;
@@ -1535,10 +1767,15 @@ pub fn show_glass_menu(
         RegisterClassExW(&wc);
     }
 
+    let extra_noactivate = if is_child_submenu {
+        WS_EX_NOACTIVATE
+    } else {
+        Default::default()
+    };
     let create_popup = |ex_style| -> Option<HWND> {
         unsafe {
             CreateWindowExW(
-                ex_style,
+                ex_style | extra_noactivate,
                 class_name,
                 w!("Mako Context Menu"),
                 WS_POPUP,
@@ -1557,10 +1794,6 @@ pub fn show_glass_menu(
 
     let composed = dcomp_ctx.and_then(|ctx| {
         let hwnd = create_popup(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)?;
-        // When the Dock is using DWM Shared Visual + WGC capture, keep the Context Menu in
-        // WDA_NONE (visible to Lightshot, PrintScreen, Snipping Tool and OBS) and exclude it
-        // cleanly via WCA_EXCLUDED_FROM_LIVEPREVIEW + phwndsExclude. Only fall back to
-        // WDA_EXCLUDEFROMCAPTURE when using the DXGI Desktop Duplication fallback path.
         let uses_dwm = capture_source.is_some_and(CaptureSource::uses_dwm_visual);
         let excluded = if uses_dwm {
             // SAFETY: This top-level popup belongs to Mako.
@@ -1576,7 +1809,7 @@ pub fn show_glass_menu(
             let _ = GetWindowDisplayAffinity(hwnd, &mut menu_aff);
         }
         crate::probe_dwm_visual::capture_log(&format!(
-            "menu_init: backend={} menu_hwnd={:?} affinity={menu_aff} excluded_ok={excluded}",
+            "menu_init: backend={} child={is_child_submenu} menu_hwnd={:?} affinity={menu_aff} excluded_ok={excluded}",
             if uses_dwm {
                 "DWM_SHARED_VISUAL"
             } else {
@@ -1602,7 +1835,11 @@ pub fn show_glass_menu(
                 &dxgi,
                 theme.mode,
                 palette.tint,
-                MENU_BLUR_DIPS * scale,
+                if liquid_droplet {
+                    MENU_BLUR_DIPS * scale
+                } else {
+                    4.5
+                },
                 palette.tone_curve,
             )
         }) {
@@ -1638,20 +1875,25 @@ pub fn show_glass_menu(
         (hwnd, MenuPresenter::Layered(dib), None)
     };
 
-    let frame_period = primary_refresh_period();
-    let frame_period_us = frame_period.as_micros().max(1000) as u32;
+    let (morph_lift, morph_w, morph_h) = if liquid_droplet {
+        let mut lift = Spring1D::new(0.0);
+        lift.velocity = 3.0;
+        lift.set_target(1.0);
+        let mut mw = Spring1D::new(38.0 * scale);
+        mw.velocity = 220.0 * scale;
+        mw.set_target(capsule_w as f32);
+        let mut mh = Spring1D::new(34.0 * scale);
+        mh.velocity = 380.0 * scale;
+        mh.set_target(capsule_h as f32);
+        (lift, mw, mh)
+    } else {
+        (
+            Spring1D::new(1.0),
+            Spring1D::new(capsule_w as f32),
+            Spring1D::new(capsule_h as f32),
+        )
+    };
 
-    let mut morph_lift = Spring1D::new(0.0);
-    morph_lift.velocity = 3.0;
-    morph_lift.set_target(1.0);
-    let mut morph_w = Spring1D::new(38.0 * scale);
-    morph_w.velocity = 220.0 * scale;
-    morph_w.set_target(capsule_w as f32);
-    let mut morph_h = Spring1D::new(34.0 * scale);
-    morph_h.velocity = 380.0 * scale;
-    morph_h.set_target(capsule_h as f32);
-
-    let done_flag = Arc::new(AtomicBool::new(false));
     let mut runtime = Box::new(GlassMenuRuntime {
         hwnd,
         window_rect,
@@ -1659,7 +1901,8 @@ pub fn show_glass_menu(
         capsule_y,
         capsule_w: capsule_w as f32,
         capsule_h: capsule_h as f32,
-        liquid_droplet: backdrop.liquid_droplet,
+        liquid_droplet,
+        is_child_submenu,
         any_right_glyph,
         corner_radius,
         inset: inset_f,
@@ -1696,6 +1939,7 @@ pub fn show_glass_menu(
         close_start_bottom: capsule_y + capsule_h as f32,
         close_start_radius: corner_radius,
         overlay_is_empty: true,
+        overlay_dirty: true,
         last_tick: Instant::now(),
         frame_period_us,
         open_prep_us: 0,
@@ -1713,8 +1957,13 @@ pub fn show_glass_menu(
         base_glass: Vec::new(),
         presenter,
         selected_id: None,
-        selected_submenu: None,
-        done: Arc::clone(&done_flag),
+        active_submenu: None,
+        submenu_waitable: None,
+        submenu_owner_row: None,
+        submenu_kb_focus: false,
+        pending_submenu_open: None,
+        pending_submenu_close_at: None,
+        done: done_flag,
     });
 
     // DXGI requires one successful wait per present, including the initial hidden frame.
@@ -1730,9 +1979,7 @@ pub fn show_glass_menu(
     // Present Frame #0 hidden with sync_interval = 0 so ShowWindow displays live glass immediately.
     runtime.render_and_present(false);
 
-    let rt_ptr = Box::into_raw(runtime);
-    // SAFETY: `rt_ptr` stays exclusively owned by this UI thread until reclaimed via `Box::from_raw`
-    // below (`glass_menu_wnd_proc` only borrows it synchronously inside `DispatchMessageW`).
+    // SAFETY: Disables DWM open/close window animations on our popup HWND.
     unsafe {
         let disable_transitions: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -1741,6 +1988,55 @@ pub fn show_glass_menu(
             (&disable_transitions as *const i32).cast::<c_void>(),
             std::mem::size_of::<i32>() as u32,
         );
+    }
+
+    Some((runtime, dcomp_waitable))
+}
+
+/// Shows a shared Tidal Glass popup menu positioned with `AnchorPlacement` (automatic edge flip),
+/// host-agnostic `GlassBackdropContext` (supports Dock, Finder, and external windows), and
+/// macOS-style hover-to-open cascading submenus.
+pub fn show_glass_menu(
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    placement: AnchorPlacement,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    entries: &[GlassMenuEntry],
+    backdrop: GlassBackdropContext<'_>,
+) -> Option<u32> {
+    if entries.is_empty() {
+        return None;
+    }
+    let dcomp_ctx = backdrop.dcomp_ctx;
+    let capture_source = backdrop.capture_source;
+    let _host_backdrop = backdrop.host_backdrop;
+
+    let t_open_start = Instant::now();
+    let _prio_guard = ThreadPriorityGuard::boost_above_normal();
+    let frame_period = primary_refresh_period();
+    let frame_period_us = frame_period.as_micros().max(1000) as u32;
+    let done_flag = Arc::new(AtomicBool::new(false));
+
+    let (runtime, dcomp_waitable) = build_menu_runtime(
+        MenuPlacementMode::Anchor { anchor, placement },
+        monitor_rect,
+        theme,
+        dpi_scale,
+        entries,
+        dcomp_ctx,
+        capture_source,
+        backdrop.liquid_droplet,
+        false,
+        frame_period_us,
+        Arc::clone(&done_flag),
+    )?;
+    let hwnd = runtime.hwnd;
+
+    let rt_ptr = Box::into_raw(runtime);
+    // SAFETY: `rt_ptr` stays exclusively owned by this UI thread until reclaimed via `Box::from_raw`
+    // below (`glass_menu_wnd_proc` only borrows it synchronously inside `DispatchMessageW`).
+    unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, rt_ptr as isize);
     }
 
@@ -1761,10 +2057,9 @@ pub fn show_glass_menu(
         let _ = SetCapture(hwnd);
     }
 
-    // True hardware-VSync pacing: on a `SetMaximumFrameLatency(1)` DirectComposition swapchain
-    // using `Present(1, 0)`, `dcomp_waitable` wakes 1:1 on the exact monitor hardware VSync
-    // with zero timer drift or phase beat! `HighResTimer` is only used on non-waitable fallbacks.
-    let hr_timer = dcomp_waitable.is_none().then(HighResTimer::new).flatten();
+    // High-resolution waitable timer used for non-waitable fallbacks AND hover-open / grace-close
+    // submenu timers (0.00% CPU while idle, sub-millisecond accuracy when armed).
+    let hr_timer = HighResTimer::new();
     let mut last_present_at = Instant::now();
     let mut next_frame_at = if dcomp_waitable.is_some() {
         let now = Instant::now();
@@ -1788,11 +2083,107 @@ pub fn show_glass_menu(
         now + frame_period
     };
 
+    let sync_submenu_lifecycle = |rt: &mut GlassMenuRuntime| {
+        let now = Instant::now();
+        if let Some(ref child) = rt.active_submenu
+            && child.done.load(Ordering::Acquire)
+        {
+            rt.destroy_child_submenu_now();
+        }
+        if !rt.closing
+            && let Some(close_at) = rt.pending_submenu_close_at
+            && now >= close_at
+        {
+            rt.pending_submenu_close_at = None;
+            if let Some(child) = rt.active_submenu.as_mut() {
+                child.begin_close_child();
+            }
+        }
+        if !rt.closing
+            && let Some((row_idx, open_at)) = rt.pending_submenu_open
+            && now >= open_at
+        {
+            rt.pending_submenu_open = None;
+            if rt.submenu_owner_row == Some(row_idx)
+                && rt.active_submenu.as_ref().is_some_and(|c| !c.closing)
+            {
+                return;
+            }
+            let sub_items = match rt.rows.get(row_idx).map(|r| &r.entry) {
+                Some(GlassMenuEntry::Submenu { items, .. }) if !items.is_empty() => items.clone(),
+                _ => return,
+            };
+            let row_screen_y = rt.window_rect.y + rt.rows[row_idx].y;
+            let parent_capsule = rt.capsule_screen_rect();
+            rt.destroy_child_submenu_now();
+
+            let shared_capture = rt.shader_capture_source();
+            let child_done = Arc::new(AtomicBool::new(false));
+            if let Some((mut child, child_wh)) = build_menu_runtime(
+                MenuPlacementMode::Submenu {
+                    parent_capsule,
+                    row_screen_y,
+                },
+                monitor_rect,
+                theme,
+                dpi_scale,
+                &sub_items,
+                dcomp_ctx,
+                shared_capture.as_ref(),
+                false,
+                true,
+                frame_period_us,
+                child_done,
+            ) {
+                let child_hwnd = child.hwnd;
+                if rt.submenu_kb_focus {
+                    child.move_selection(1);
+                }
+                // SAFETY: Shows cascading submenu without stealing focus or capture from parent!
+                unsafe {
+                    let _ = ShowWindow(child_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        child_hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                child.last_tick = Instant::now();
+                rt.active_submenu = Some(child);
+                rt.submenu_waitable = child_wh;
+                rt.submenu_owner_row = Some(row_idx);
+            }
+        }
+    };
+
     let mut msg = MSG::default();
     let mut frame_slot = false;
+    let mut child_frame_slot = false;
+    let mut last_child_hwnd = HWND::default();
     while !done_flag.load(Ordering::Acquire) {
         // SAFETY: Single UI thread; no re-entrant `DispatchMessageW` active on this line.
-        let is_animating = unsafe { (*rt_ptr).animating };
+        let (parent_anim, child_anim, submenu_deadline) = unsafe {
+            let rt = &mut *rt_ptr;
+            sync_submenu_lifecycle(rt);
+            let cur_child_hwnd = rt
+                .active_submenu
+                .as_ref()
+                .map_or(HWND::default(), |c| c.hwnd);
+            if cur_child_hwnd != last_child_hwnd {
+                last_child_hwnd = cur_child_hwnd;
+                child_frame_slot = false;
+            }
+            (
+                rt.animating,
+                rt.active_submenu.as_ref().is_some_and(|c| c.animating),
+                rt.next_submenu_timer_deadline(),
+            )
+        };
+        let is_animating = parent_anim || child_anim;
         if is_animating {
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
@@ -1801,6 +2192,21 @@ pub fn show_glass_menu(
                     }
                     done_flag.store(true, Ordering::Release);
                     break;
+                }
+                let handled_child = unsafe {
+                    let rt = &mut *rt_ptr;
+                    if let Some(child) = rt.active_submenu.as_mut()
+                        && msg.hwnd == child.hwnd
+                        && msg.message == WM_APP_LIVE_FRAME
+                    {
+                        child.backdrop_pending = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if handled_child {
+                    continue;
                 }
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -1813,8 +2219,23 @@ pub fn show_glass_menu(
             if done_flag.load(Ordering::Acquire) {
                 break;
             }
+            unsafe {
+                sync_submenu_lifecycle(&mut *rt_ptr);
+            }
 
-            if let Some(wh) = dcomp_waitable {
+            let (parent_anim, child_anim, child_wh) = unsafe {
+                let rt = &*rt_ptr;
+                (
+                    rt.animating,
+                    rt.active_submenu.as_ref().is_some_and(|c| c.animating),
+                    rt.submenu_waitable,
+                )
+            };
+            if !parent_anim && !child_anim {
+                continue;
+            }
+
+            if parent_anim && let Some(wh) = dcomp_waitable {
                 if !frame_slot {
                     let handles = [wh];
                     // SAFETY: `wh` stays valid for the lifetime of the swapchain.
@@ -1834,7 +2255,6 @@ pub fn show_glass_menu(
                     }
                     continue;
                 }
-                // Guard against occluded/virtual-display immediate returns (< half refresh period).
                 let now = Instant::now();
                 let min_interval = frame_period / 2;
                 if now.saturating_duration_since(last_present_at) < min_interval {
@@ -1845,7 +2265,53 @@ pub fn show_glass_menu(
                 last_present_at = now;
                 // SAFETY: Single UI thread; exclusive access outside `DispatchMessageW`.
                 unsafe {
-                    let _ = (*rt_ptr).step_and_present(None, true);
+                    let rt = &mut *rt_ptr;
+                    let _ = rt.step_and_present(None, true);
+                    if let Some(child) = rt.active_submenu.as_mut()
+                        && child.animating
+                    {
+                        if !child_frame_slot {
+                            child_frame_slot = rt
+                                .submenu_waitable
+                                .is_none_or(|cwh| WaitForSingleObject(cwh, 0) == WAIT_OBJECT_0);
+                        }
+                        if child_frame_slot {
+                            child_frame_slot = false;
+                            let _ = child.step_and_present(None, false);
+                        }
+                    }
+                }
+            } else if child_anim && !parent_anim && let Some(cwh) = child_wh {
+                if !child_frame_slot {
+                    let handles = [cwh];
+                    let wait = unsafe {
+                        MsgWaitForMultipleObjectsEx(
+                            Some(&handles),
+                            INFINITE,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        )
+                    };
+                    if wait == WAIT_FAILED {
+                        break;
+                    }
+                    if wait == WAIT_OBJECT_0 {
+                        child_frame_slot = true;
+                    }
+                    continue;
+                }
+                let now = Instant::now();
+                let min_interval = frame_period / 2;
+                if now.saturating_duration_since(last_present_at) < min_interval {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                child_frame_slot = false;
+                last_present_at = now;
+                unsafe {
+                    if let Some(child) = (*rt_ptr).active_submenu.as_mut() {
+                        let _ = child.step_and_present(None, true);
+                    }
                 }
             } else {
                 let now = Instant::now();
@@ -1872,12 +2338,93 @@ pub fn show_glass_menu(
                     continue;
                 }
                 last_present_at = now;
-                if unsafe { (*rt_ptr).step_and_present(None, false) } {
+                let any_more = unsafe {
+                    let rt = &mut *rt_ptr;
+                    let mut more = false;
+                    if rt.animating {
+                        more |= rt.step_and_present(None, false);
+                    }
+                    if let Some(child) = rt.active_submenu.as_mut()
+                        && child.animating
+                    {
+                        if !child_frame_slot {
+                            child_frame_slot = rt
+                                .submenu_waitable
+                                .is_none_or(|cwh| WaitForSingleObject(cwh, 0) == WAIT_OBJECT_0);
+                        }
+                        if child_frame_slot {
+                            child_frame_slot = false;
+                            more |= child.step_and_present(None, false);
+                        } else {
+                            more = true;
+                        }
+                    }
+                    more
+                };
+                if any_more {
                     next_frame_at += frame_period;
                     let after = Instant::now();
                     if next_frame_at <= after {
                         next_frame_at = after + frame_period;
                     }
+                }
+            }
+        } else if let Some(deadline) = submenu_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                unsafe {
+                    sync_submenu_lifecycle(&mut *rt_ptr);
+                }
+                next_frame_at = Instant::now();
+                continue;
+            }
+            if let Some(handle) = hr_timer
+                .as_ref()
+                .and_then(|timer| timer.arm(deadline - now))
+            {
+                let handles = [handle];
+                let wait = unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&handles),
+                        INFINITE,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                };
+                if wait == WAIT_FAILED {
+                    break;
+                }
+                if wait == WAIT_OBJECT_0 {
+                    unsafe {
+                        sync_submenu_lifecycle(&mut *rt_ptr);
+                    }
+                    next_frame_at = Instant::now();
+                    continue;
+                }
+            }
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    unsafe {
+                        PostQuitMessage(msg.wParam.0 as i32);
+                    }
+                    done_flag.store(true, Ordering::Release);
+                    break;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if done_flag.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            unsafe {
+                let runtime = &mut *rt_ptr;
+                sync_submenu_lifecycle(runtime);
+                if runtime.animating
+                    || runtime.active_submenu.as_ref().is_some_and(|c| c.animating)
+                {
+                    next_frame_at = Instant::now();
                 }
             }
         } else {
@@ -1890,52 +2437,56 @@ pub fn show_glass_menu(
                 }
                 break;
             }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            let handled_child = unsafe {
+                let rt = &mut *rt_ptr;
+                if let Some(child) = rt.active_submenu.as_mut()
+                    && msg.hwnd == child.hwnd
+                    && msg.message == WM_APP_LIVE_FRAME
+                {
+                    child.backdrop_pending = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !handled_child {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
-            // Start motion immediately, or repaint the live crop with the cached foreground.
+            // Start motion immediately, sync submenus, or repaint live crops with cached foreground.
             let runtime = unsafe { &mut *rt_ptr };
+            sync_submenu_lifecycle(runtime);
             if !runtime.animating && !done_flag.load(Ordering::Acquire) {
                 runtime.refresh_backdrop();
             }
-            if runtime.animating {
+            if let Some(child) = runtime.active_submenu.as_mut()
+                && !child.animating
+                && !done_flag.load(Ordering::Acquire)
+            {
+                child.refresh_backdrop();
+            }
+            if runtime.animating || runtime.active_submenu.as_ref().is_some_and(|c| c.animating) {
                 next_frame_at = Instant::now();
             }
         }
     }
 
-    // SAFETY: Releases capture, detaches `GWLP_USERDATA`, drops DirectComposition/DIB resources
-    // cleanly BEFORE destroying the popup HWND so DWM never sees a dangling target.
-    let (selected, submenu_request) = unsafe {
+    // SAFETY: Releases capture, detaches `GWLP_USERDATA`, tears down any open child submenu first,
+    // and drops DirectComposition/DIB resources cleanly BEFORE destroying the popup HWND.
+    unsafe {
         let _ = ReleaseCapture();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = ShowWindow(hwnd, SW_HIDE);
-        let reclaimed = Box::from_raw(rt_ptr);
+        let mut reclaimed = Box::from_raw(rt_ptr);
+        reclaimed.destroy_child_submenu_now();
         reclaimed.log_telemetry();
         let selected = reclaimed.selected_id;
-        let submenu_request = reclaimed.selected_submenu.clone();
         drop(reclaimed);
         let _ = DestroyWindow(hwnd);
-        (selected, submenu_request)
-    };
-    if selected.is_some() {
-        return selected;
+        selected
     }
-    if let Some((sub_items, sub_anchor)) = submenu_request
-        && !sub_items.is_empty()
-    {
-        return show_glass_menu(
-            sub_anchor,
-            monitor_rect,
-            AnchorPlacement::Right,
-            theme,
-            dpi_scale,
-            &sub_items,
-            backdrop,
-        );
-    }
-    None
 }
 
 unsafe extern "system" fn glass_menu_wnd_proc(
@@ -1973,11 +2524,64 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             }
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let sx = rt.window_rect.x + lx;
+            let sy = rt.window_rect.y + ly;
+
+            // 1. Route hover into an open cascading submenu first while keeping parent owner lit.
+            if let Some(child) = rt.active_submenu.as_mut()
+                && !child.closing
+            {
+                let clx = sx - child.window_rect.x;
+                let cly = sy - child.window_rect.y;
+                if child.is_inside_capsule(clx, cly) {
+                    let chit = child.hit_row(clx, cly);
+                    if chit.is_some() || !child.is_over_separator(clx, cly) {
+                        child.set_hovered_row(chit);
+                    }
+                    rt.pending_submenu_close_at = None;
+                    rt.pending_submenu_open = None;
+                    rt.submenu_kb_focus = false;
+                    if let Some(owner) = rt.submenu_owner_row {
+                        rt.set_hovered_row(Some(owner));
+                    }
+                    return LRESULT(0);
+                }
+                child.set_hovered_row(None);
+            }
+
+            // 2. Keep submenu open while cursor crosses the narrow gap between parent and child.
+            if rt.is_in_submenu_bridge(sx, sy) {
+                rt.pending_submenu_close_at = None;
+                return LRESULT(0);
+            }
+
             let hit = rt.hit_row(lx, ly);
-            // Keep the hover highlight steady while crossing a thin separator inside the menu
-            // so the pill never flashes off/on between adjacent item groups.
             if hit.is_some() || !rt.is_over_separator(lx, ly) {
                 rt.set_hovered_row(hit);
+                let has_open_child = rt.active_submenu.as_ref().is_some_and(|c| !c.closing);
+                let is_submenu_row = hit.is_some_and(|idx| {
+                    matches!(
+                        &rt.rows[idx].entry,
+                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty()
+                    )
+                });
+                if let Some(idx) = hit
+                    && is_submenu_row
+                {
+                    if has_open_child && rt.submenu_owner_row == Some(idx) {
+                        rt.pending_submenu_close_at = None;
+                        rt.pending_submenu_open = None;
+                    } else if !matches!(rt.pending_submenu_open, Some((pending_idx, _)) if pending_idx == idx)
+                    {
+                        rt.pending_submenu_open = Some((idx, Instant::now() + SUBMENU_HOVER_OPEN_DELAY));
+                    }
+                } else {
+                    rt.pending_submenu_open = None;
+                    if has_open_child && rt.pending_submenu_close_at.is_none() {
+                        rt.pending_submenu_close_at =
+                            Some(Instant::now() + SUBMENU_GRACE_CLOSE_DELAY);
+                    }
+                }
             }
             return LRESULT(0);
         }
@@ -1988,11 +2592,36 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             }
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let sx = rt.window_rect.x + lx;
+            let sy = rt.window_rect.y + ly;
+
+            if let Some(child) = rt.active_submenu.as_mut()
+                && !child.closing
+            {
+                let clx = sx - child.window_rect.x;
+                let cly = sy - child.window_rect.y;
+                if child.is_inside_capsule(clx, cly) {
+                    rt.saw_lbutton_down = true;
+                    child.saw_lbutton_down = true;
+                    child.pressed_row = child.hit_row(clx, cly);
+                    return LRESULT(0);
+                }
+            }
+
             if !rt.is_inside_capsule(lx, ly) {
                 rt.begin_close();
             } else {
                 rt.saw_lbutton_down = true;
                 rt.pressed_row = rt.hit_row(lx, ly);
+                if let Some(idx) = rt.pressed_row
+                    && matches!(
+                        &rt.rows[idx].entry,
+                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty()
+                    )
+                {
+                    rt.pending_submenu_close_at = None;
+                    rt.pending_submenu_open = Some((idx, Instant::now()));
+                }
             }
             return LRESULT(0);
         }
@@ -2002,6 +2631,37 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             }
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let sx = rt.window_rect.x + lx;
+            let sy = rt.window_rect.y + ly;
+
+            if let Some(child) = rt.active_submenu.as_mut()
+                && !child.closing
+            {
+                let clx = sx - child.window_rect.x;
+                let cly = sy - child.window_rect.y;
+                if child.is_inside_capsule(clx, cly) {
+                    if let Some(chit) = child.hit_row(clx, cly)
+                        && should_activate_on_lbutton_up(
+                            child.saw_lbutton_down,
+                            child.pressed_row,
+                            child.hovered_row,
+                            chit,
+                        )
+                        && let GlassMenuEntry::Item { id, .. } = &child.rows[chit].entry
+                    {
+                        rt.selected_id = Some(*id);
+                        child.pressed_row = None;
+                        rt.pressed_row = None;
+                        rt.begin_close();
+                        return LRESULT(0);
+                    }
+                    child.pressed_row = None;
+                    rt.pressed_row = None;
+                    return LRESULT(0);
+                }
+                child.pressed_row = None;
+            }
+
             if let Some(hit) = rt.hit_row(lx, ly) {
                 if should_activate_on_lbutton_up(
                     rt.saw_lbutton_down,
@@ -2012,21 +2672,17 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     match &rt.rows[hit].entry {
                         GlassMenuEntry::Item { id, .. } => {
                             rt.selected_id = Some(*id);
+                            rt.begin_close();
                         }
                         GlassMenuEntry::Submenu { items, .. } if !items.is_empty() => {
-                            let sub_x =
-                                rt.window_rect.x + (rt.capsule_x + rt.capsule_w).round() as i32;
-                            let sub_y = rt.window_rect.y + rt.rows[hit].y;
-                            rt.selected_submenu = Some((items.clone(), (sub_x, sub_y)));
+                            rt.pending_submenu_close_at = None;
+                            rt.pending_submenu_open = Some((hit, Instant::now()));
                         }
                         _ => {}
                     }
-                    rt.begin_close();
                 }
-            } else if should_dismiss_on_lbutton_up(
-                rt.saw_lbutton_down,
-                rt.is_inside_capsule(lx, ly),
-            ) {
+            } else if should_dismiss_on_lbutton_up(rt.saw_lbutton_down, rt.is_inside_capsule(lx, ly))
+            {
                 rt.begin_close();
             }
             rt.pressed_row = None;
@@ -2039,7 +2695,12 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             }
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            if !rt.is_inside_capsule(lx, ly) {
+            let sx = rt.window_rect.x + lx;
+            let sy = rt.window_rect.y + ly;
+            let inside_child = rt.active_submenu.as_ref().is_some_and(|c| {
+                !c.closing && c.is_inside_capsule(sx - c.window_rect.x, sy - c.window_rect.y)
+            });
+            if !rt.is_inside_capsule(lx, ly) && !inside_child {
                 rt.begin_close();
             }
             return LRESULT(0);
@@ -2054,28 +2715,104 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                 return LRESULT(0);
             }
             let vk = wparam.0 as u16;
+            let child_open = rt.active_submenu.as_ref().is_some_and(|c| !c.closing);
             if vk == VK_ESCAPE.0 {
-                rt.begin_close();
+                if child_open && rt.submenu_kb_focus {
+                    if let Some(child) = rt.active_submenu.as_mut() {
+                        child.begin_close_child();
+                    }
+                    rt.submenu_kb_focus = false;
+                } else {
+                    rt.begin_close();
+                }
+            } else if vk == VK_LEFT.0 {
+                if child_open {
+                    if let Some(child) = rt.active_submenu.as_mut() {
+                        child.begin_close_child();
+                    }
+                    rt.submenu_kb_focus = false;
+                    rt.pending_submenu_open = None;
+                }
+            } else if vk == VK_RIGHT.0 {
+                if let Some(idx) = rt.hovered_row
+                    && matches!(
+                        &rt.rows[idx].entry,
+                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty()
+                    )
+                {
+                    rt.submenu_kb_focus = true;
+                    rt.pending_submenu_close_at = None;
+                    if child_open && rt.submenu_owner_row == Some(idx) {
+                        if let Some(child) = rt.active_submenu.as_mut()
+                            && child.hovered_row.is_none()
+                        {
+                            child.move_selection(1);
+                        }
+                    } else {
+                        rt.pending_submenu_open = Some((idx, Instant::now()));
+                    }
+                }
             } else if vk == VK_DOWN.0 {
-                rt.move_selection(1);
+                if rt.submenu_kb_focus
+                    && let Some(child) = rt.active_submenu.as_mut()
+                    && !child.closing
+                {
+                    child.move_selection(1);
+                } else {
+                    rt.move_selection(1);
+                    if child_open && rt.hovered_row != rt.submenu_owner_row {
+                        if let Some(child) = rt.active_submenu.as_mut() {
+                            child.begin_close_child();
+                        }
+                        rt.submenu_kb_focus = false;
+                    }
+                }
             } else if vk == VK_UP.0 {
-                rt.move_selection(-1);
-            } else if vk == VK_RETURN.0
-                && let Some(idx) = rt.hovered_row
-            {
-                match &rt.rows[idx].entry {
-                    GlassMenuEntry::Item { id, .. } => {
+                if rt.submenu_kb_focus
+                    && let Some(child) = rt.active_submenu.as_mut()
+                    && !child.closing
+                {
+                    child.move_selection(-1);
+                } else {
+                    rt.move_selection(-1);
+                    if child_open && rt.hovered_row != rt.submenu_owner_row {
+                        if let Some(child) = rt.active_submenu.as_mut() {
+                            child.begin_close_child();
+                        }
+                        rt.submenu_kb_focus = false;
+                    }
+                }
+            } else if vk == VK_RETURN.0 {
+                if rt.submenu_kb_focus
+                    && let Some(child) = rt.active_submenu.as_ref()
+                    && !child.closing
+                    && let Some(cidx) = child.hovered_row
+                {
+                    if let GlassMenuEntry::Item { id, .. } = &child.rows[cidx].entry {
                         rt.selected_id = Some(*id);
                         rt.begin_close();
                     }
-                    GlassMenuEntry::Submenu { items, .. } if !items.is_empty() => {
-                        let sub_x =
-                            rt.window_rect.x + (rt.capsule_x + rt.capsule_w).round() as i32;
-                        let sub_y = rt.window_rect.y + rt.rows[idx].y;
-                        rt.selected_submenu = Some((items.clone(), (sub_x, sub_y)));
-                        rt.begin_close();
+                } else if let Some(idx) = rt.hovered_row {
+                    match &rt.rows[idx].entry {
+                        GlassMenuEntry::Item { id, .. } => {
+                            rt.selected_id = Some(*id);
+                            rt.begin_close();
+                        }
+                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty() => {
+                            rt.submenu_kb_focus = true;
+                            rt.pending_submenu_close_at = None;
+                            if child_open && rt.submenu_owner_row == Some(idx) {
+                                if let Some(child) = rt.active_submenu.as_mut()
+                                    && child.hovered_row.is_none()
+                                {
+                                    child.move_selection(1);
+                                }
+                            } else {
+                                rt.pending_submenu_open = Some((idx, Instant::now()));
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             return LRESULT(0);
@@ -2117,7 +2854,32 @@ const fn should_activate_on_lbutton_up(
     }
 }
 
+const OPEN_FADE_DURATION: f32 = 0.220;
 const CLOSE_MORPH_DURATION: f32 = 0.110;
+const CLOSE_FADE_DURATION: f32 = 0.120;
+
+/// Pure fade frame at exact final capsule geometry (used for Finder context menus and submenus).
+pub(super) fn compute_fade_morph_frame(
+    final_cx: f32,
+    final_cy: f32,
+    capsule_w: f32,
+    capsule_h: f32,
+    corner_radius: f32,
+    alpha: f32,
+) -> LiquidMorphFrame {
+    LiquidMorphFrame {
+        body: GlassShape::rounded(
+            Vec2::new(final_cx, final_cy),
+            Vec2::new(capsule_w * 0.5, capsule_h * 0.5),
+            corner_radius,
+            4.0,
+        ),
+        meniscus: [0.0; 4],
+        morph_fx: [alpha.clamp(0.001, 1.0), 1.0, 0.0, 1.0],
+        bead: [0.0; 4],
+        bloom: 1.0,
+    }
+}
 
 pub(super) struct LiquidMorphInput {
     pub(super) settled: bool,
@@ -2795,5 +3557,36 @@ mod tests {
         assert!(should_dismiss_on_lbutton_up(true, false));
         assert!(should_activate_on_lbutton_up(true, Some(1), Some(1), 1));
         assert!(!should_activate_on_lbutton_up(true, Some(1), Some(2), 2));
+    }
+
+    #[test]
+    fn fade_morph_keeps_final_geometry_and_standard_menu_flag() {
+        let frame = compute_fade_morph_frame(140.0, 180.0, 220.0, 260.0, 20.0, 0.45);
+        assert_eq!(frame.body.center, Vec2::new(140.0, 180.0));
+        assert_eq!(frame.body.half_size, Vec2::new(110.0, 130.0));
+        assert_eq!(frame.body.corner_radius, 20.0);
+        assert_eq!(frame.meniscus, [0.0; 4]);
+        assert_eq!(frame.bead, [0.0; 4]);
+        assert!((frame.morph_fx[0] - 0.45).abs() < 1e-6);
+        assert_eq!(frame.morph_fx[1], 1.0);
+        assert_eq!(frame.morph_fx[2], 0.0);
+        assert_eq!(frame.morph_fx[3], 1.0);
+    }
+
+    #[test]
+    fn submenu_origin_aligns_with_row_and_flips_cleanly_to_left_without_overlap() {
+        let monitor = ScreenRect::new(0, 0, 1920, 1080);
+        let parent = ScreenRect::new(400, 300, 220, 300);
+        let (x, y) = compute_submenu_origin(parent, 420, (160, 210), monitor, 6, 8, 4);
+        assert_eq!(x, parent.right() + 4);
+        assert_eq!(y, 414);
+
+        // Near right edge -> flips cleanly to the LEFT of `parent`, never overlapping `parent`.
+        let parent_right_edge = ScreenRect::new(1650, 300, 220, 300);
+        let (lx, ly) =
+            compute_submenu_origin(parent_right_edge, 420, (160, 210), monitor, 6, 8, 4);
+        assert_eq!(lx, parent_right_edge.x - 160 - 4);
+        assert!(lx + 160 <= parent_right_edge.x);
+        assert_eq!(ly, 414);
     }
 }

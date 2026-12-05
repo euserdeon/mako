@@ -8,7 +8,7 @@ cbuffer MenuGlass : register(b0) {
     float4 selection;  // sRGB blue, opacity
     float4 crop;       // desktop crop origin relative to popup, width and height
     float4 sampling;   // reciprocal texture size, rotation, has desktop
-    float4 morph_fx;   // open_alpha (0..1), mat_t (0..1), meniscus_active (0..1), unused
+    float4 morph_fx;   // open_alpha (0..1), mat_t (0..1), meniscus_active (0..1), standard_menu (0..1)
     float4 bead;       // unified liquid pearl inside/detaching from neck: center.xy, radius, unused
 };
 
@@ -141,6 +141,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     float open_alpha = morph_fx.x > 0.0 ? saturate(morph_fx.x) : 1.0;
     float mat_t = morph_fx.x > 0.0 ? saturate(morph_fx.y) : 1.0;
     float meniscus_active = morph_fx.x > 0.0 ? saturate(morph_fx.z) : 0.0;
+    float standard_menu = morph_fx.x > 0.0 ? saturate(morph_fx.w) : 0.0;
     float dock_lip_y = stem.y;
     float2 normal;
     float d = menu_distance(p, normal);
@@ -171,8 +172,9 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float edge = saturate(1.0 - depth / bevel);
         float edge2 = edge * edge;
 
-        float3 color = tint.rgb;
-        float opacity = dark ? 0.67 : 0.58;
+        float3 fallback_card = dark ? float3(0.135, 0.140, 0.158) : float3(0.968, 0.974, 0.988);
+        float3 color = lerp(tint.rgb, fallback_card, standard_menu);
+        float opacity = lerp(dark ? 0.67 : 0.58, dark ? 0.88 : 0.92, standard_menu);
         if (sampling.w > 0.0) {
             opacity = 1.0;
             // Snell's law, reduced to the tangent of the difference between the two rays.
@@ -190,7 +192,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
 
             // 9-tap Gaussian-weighted frosted blur in the readable interior, tightening smoothly
             // toward the Dock's crystal clarity as the droplet emerges or re-absorbs.
-            float blur = lerp(dark ? 2.8 : 3.2, 0.50, edge2) * dpi * lerp(0.45, 1.0, frost_mix);
+            float base_blur = lerp(dark ? 2.8 : 3.2, dark ? 3.8 : 4.2, standard_menu);
+            float blur = lerp(base_blur, 0.50, edge2) * dpi * lerp(0.45, 1.0, frost_mix);
             float2 d_in = float2(0.48, 0.48) * blur;
             float3 middle = sample_desktop(center);
             float3 ring_in = sample_desktop(center + float2( d_in.x,  d_in.y))
@@ -239,6 +242,12 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 float comp_luma = lerp(luma, compressed, frost_mix);
                 linear_rgb *= comp_luma / max(luma, 0.0001);
                 color = to_srgb(saturate(linear_rgb));
+                if (standard_menu > 0.001) {
+                    // Subtle dark frosted lift so Liquid Glass context menus stay legible over
+                    // bright/high-contrast app content while keeping the Dock's dark glass look.
+                    float3 dark_card = float3(0.115, 0.120, 0.138);
+                    color = lerp(color, dark_card, 0.34 * standard_menu * frost_mix);
+                }
             } else {
                 // Boost vibrancy and apply a clean optical transmission lift so dark/mid
                 // backdrops stay responsive and translucent instead of flattening into gray.
@@ -247,9 +256,12 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 float3 lifted = lerp(vivid, sqrt(max(vivid, 0.0)), lerp(0.20, 0.44, frost_mix));
 
                 // One continuous frost gradient from crystal-clear Dock glass (`0.12`) up into
-                // the luminous ice-crystal menu card (`0.465`) — zero visible split between parts!
+                // the luminous ice-crystal menu card — richer frosted white on standard Finder
+                // menus so Light Mode never looks washed-out or raw transparent over white lists.
                 float3 ice_frost = tint.rgb * float3(0.988, 0.996, 1.0);
-                float frost = lerp(0.12, lerp(0.465, 0.36, edge2 * edge), frost_mix);
+                float dock_frost = lerp(0.465, 0.36, edge2 * edge);
+                float finder_frost = lerp(0.62, 0.50, edge2 * edge);
+                float frost = lerp(0.12, lerp(dock_frost, finder_frost, standard_menu), frost_mix);
                 color = lerp(lifted, ice_frost, frost);
 
                 // Curved studio softbox reflection computed smoothly over the unified liquid mass
@@ -301,6 +313,12 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float3 rim_tint = dark ? float3(1.0, 1.0, 1.0) : float3(0.985, 0.996, 1.0);
         color = lerp(color, caustic_tint, saturate(inner_caustic));
         color = lerp(color, rim_tint, saturate(outer_gloss));
+        if (standard_menu > 0.001 && !dark) {
+            // Subtle macOS Light Mode outer hairline so white frosted menus separate cleanly
+            // from Finder's pure white content pane.
+            float hairline = saturate(1.0 - depth / 1.15) * standard_menu;
+            color = lerp(color, float3(0.76, 0.78, 0.83), hairline * 0.42);
+        }
         glass.rgb = color * (coverage * opacity);
         glass.a += coverage * opacity;
         float accent = highlight * selection.a * coverage;

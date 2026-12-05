@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP,
     HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
-    SelectObject, ValidateRect,
+    ScreenToClient, SelectObject, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -1098,10 +1098,11 @@ unsafe extern "system" fn finder_wnd_proc(
     }
     let cell = unsafe { &*(raw as *const RefCell<LoopContext<'_>>) };
     let Ok(mut context) = cell.try_borrow_mut() else {
-        // Synchronous Win32 notifications (e.g. from `ShowWindow` / `SetWindowPos`) can re-enter
-        // `finder_wnd_proc`; defer wake messages and fall back cleanly for everything else.
-        if msg == WM_APP_FINDER_WAKE {
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_FINDER_WAKE, WPARAM(0), LPARAM(0)) };
+        // Synchronous Win32 notifications (e.g. from `ShowWindow` / `SetWindowPos` / WinRT
+        // `BeginDraw`) can re-enter `finder_wnd_proc`; defer wake & VSync messages so the
+        // coalesced `DwmVsyncPacer` pending flag is NEVER stranded at `true`!
+        if matches!(msg, WM_APP_FINDER_WAKE | WM_APP_FINDER_VSYNC) {
+            let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1324,10 +1325,9 @@ unsafe extern "system" fn finder_wnd_proc(
             mods.shift |= (fw_keys & 0x0004) != 0;
             let mut pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut pt) };
-            let mut rc = RECT::default();
-            let _ = unsafe { GetWindowRect(hwnd, &mut rc) };
-            let lx = (pt.x - rc.left) as f32;
-            let ly = (pt.y - rc.top) as f32;
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let lx = pt.x as f32;
+            let ly = pt.y as f32;
             let (dx, dy) = if msg == WM_MOUSEWHEEL {
                 (0.0, delta)
             } else {
