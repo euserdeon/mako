@@ -1498,7 +1498,7 @@ impl FinderRenderer {
             canvas.blit_bitmap(os_bmp, rect, 1.0);
             return;
         }
-        let fallback = self.icons.file_fallback_icon(entry.kind, size);
+        let fallback = self.icons.file_icon(entry.kind, &entry.extension, size);
         canvas.blit_bitmap(fallback, rect, 1.0);
     }
 }

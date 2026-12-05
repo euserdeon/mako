@@ -31,11 +31,64 @@ pub enum ToolbarIconKind {
     TrafficMaximize,
 }
 
+/// Visual category for procedural macOS-style file icons inside `MacIconAtlas`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileIconVariant {
+    Drive,
+    Pdf,
+    Image,
+    Audio,
+    Video,
+    Archive,
+    Code,
+    TextDoc,
+    Spreadsheet,
+    Application,
+    Generic,
+}
+
+impl FileIconVariant {
+    /// Classifies a file entry by its `FileKind` and lowercase extension.
+    pub fn from_kind_and_ext(kind: FileKind, ext: &str) -> Self {
+        match ext.to_ascii_lowercase().as_str() {
+            "pdf" => return Self::Pdf,
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif" | "heic" => {
+                return Self::Image;
+            }
+            "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "opus" => return Self::Audio,
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => return Self::Video,
+            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" => {
+                return Self::Archive;
+            }
+            "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "html" | "css" | "scss" | "json"
+            | "toml" | "yaml" | "yml" | "c" | "h" | "cpp" | "hpp" | "go" | "java" | "sh"
+            | "ps1" => return Self::Code,
+            "xls" | "xlsx" | "csv" | "ods" => return Self::Spreadsheet,
+            "txt" | "md" | "markdown" | "doc" | "docx" | "rtf" | "odt" | "log" => {
+                return Self::TextDoc;
+            }
+            _ => {}
+        }
+        match kind {
+            FileKind::Drive => Self::Drive,
+            FileKind::Pdf => Self::Pdf,
+            FileKind::Image => Self::Image,
+            FileKind::Audio => Self::Audio,
+            FileKind::Video => Self::Video,
+            FileKind::Archive => Self::Archive,
+            FileKind::Code => Self::Code,
+            FileKind::Document | FileKind::Text => Self::TextDoc,
+            FileKind::Application => Self::Application,
+            _ => Self::Generic,
+        }
+    }
+}
+
 /// Pre-rasterized icon & alpha-mask atlas rebuilt only when DPI scale changes.
 pub struct MacIconAtlas {
     cached_scale_q: u16,
     folders: HashMap<(SpecialFolderGlyph, u32), IconBitmap>,
-    file_fallbacks: HashMap<(FileKind, u32), IconBitmap>,
+    file_fallbacks: HashMap<(FileIconVariant, u32), IconBitmap>,
     sidebar_masks: HashMap<(SidebarIconKind, u32), Vec<u8>>,
     toolbar_masks: HashMap<(ToolbarIconKind, u32), Vec<u8>>,
 }
@@ -81,10 +134,15 @@ impl MacIconAtlas {
     }
 
     pub fn file_fallback_icon(&mut self, kind: FileKind, size: u32) -> &IconBitmap {
+        self.file_icon(kind, "", size)
+    }
+
+    pub fn file_icon(&mut self, kind: FileKind, ext: &str, size: u32) -> &IconBitmap {
+        let variant = FileIconVariant::from_kind_and_ext(kind, ext);
         let sz = size.clamp(14, 128);
         self.file_fallbacks
-            .entry((kind, sz))
-            .or_insert_with(|| render_document_icon(kind, sz))
+            .entry((variant, sz))
+            .or_insert_with(|| render_file_type_icon(variant, sz))
     }
 
     pub fn sidebar_mask(&mut self, kind: SidebarIconKind, size: u32) -> &[u8] {
@@ -270,13 +328,13 @@ fn sdf_folder_emboss(glyph: SpecialFolderGlyph, x: f32, y: f32) -> f32 {
     }
 }
 
-/// Renders a crisp macOS-style folded-corner document icon tinted by `FileKind`.
-fn render_document_icon(kind: FileKind, size: u32) -> IconBitmap {
+/// Renders a crisp macOS-style procedural SDF icon tailored to each common `FileIconVariant`.
+fn render_file_type_icon(variant: FileIconVariant, size: u32) -> IconBitmap {
     let s = size as usize;
     let sf = size as f32;
     let mut px = vec![0u32; s * s];
 
-    if kind == FileKind::Drive {
+    if variant == FileIconVariant::Drive {
         // Sleek silver/metallic macOS volume icon
         let top = ColorRgb::new(0.84, 0.86, 0.90);
         let bot = ColorRgb::new(0.56, 0.59, 0.65);
@@ -289,7 +347,8 @@ fn render_document_icon(kind: FileKind, size: u32) -> IconBitmap {
                 let d = sdf_box(fx - sf * 0.5, fy - sf * 0.54, sf * 0.40, sf * 0.30, sf * 0.10);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 1e-3 {
-                    let led = ((fx - sf * 0.74).powi(2) + (fy - sf * 0.68).powi(2)).sqrt() - sf * 0.05;
+                    let led =
+                        ((fx - sf * 0.74).powi(2) + (fy - sf * 0.68).powi(2)).sqrt() - sf * 0.05;
                     let c = if led < 0.0 {
                         ColorRgb::new(0.20, 0.82, 0.42)
                     } else {
@@ -302,29 +361,170 @@ fn render_document_icon(kind: FileKind, size: u32) -> IconBitmap {
         return IconBitmap::new(size, size, px);
     }
 
-    let accent = match kind {
-        FileKind::Image => ColorRgb::new(0.24, 0.76, 0.96),
-        FileKind::Pdf => ColorRgb::new(0.94, 0.28, 0.26),
-        FileKind::Code => ColorRgb::new(0.54, 0.44, 0.96),
-        FileKind::Audio => ColorRgb::new(0.96, 0.34, 0.58),
-        FileKind::Video => ColorRgb::new(0.96, 0.58, 0.18),
-        FileKind::Archive => ColorRgb::new(0.88, 0.68, 0.24),
-        FileKind::Application => ColorRgb::new(0.22, 0.56, 0.96),
-        FileKind::Document => ColorRgb::new(0.24, 0.58, 0.94),
-        _ => ColorRgb::new(0.62, 0.65, 0.72),
+    if variant == FileIconVariant::Image {
+        // macOS photo frame with sky gradient, mountain peaks, and sun
+        let frame_w = sf * 0.42;
+        let frame_h = sf * 0.36;
+        let frame_r = (sf * 0.08).max(1.5);
+        let border = (sf * 0.06).max(1.2);
+        let sky_top = ColorRgb::new(0.26, 0.68, 0.98);
+        let sky_bot = ColorRgb::new(0.62, 0.88, 1.0);
+        let mtn_far = ColorRgb::new(0.18, 0.44, 0.68);
+        let mtn_near = ColorRgb::new(0.12, 0.32, 0.52);
+        let sun_col = ColorRgb::new(1.0, 0.88, 0.34);
+        let mat_col = ColorRgb::new(0.95, 0.96, 0.98);
+        for y in 0..s {
+            let fy = y as f32 + 0.5;
+            let ly = fy - sf * 0.5;
+            for x in 0..s {
+                let fx = x as f32 + 0.5;
+                let lx = fx - sf * 0.5;
+                let d_outer = sdf_box(lx, ly, frame_w, frame_h, frame_r);
+                let cov = (0.5 - d_outer).clamp(0.0, 1.0);
+                if cov <= 1e-3 {
+                    continue;
+                }
+                let d_inner = sdf_box(
+                    lx,
+                    ly + border * 0.15,
+                    (frame_w - border).max(1.0),
+                    (frame_h - border).max(1.0),
+                    (frame_r * 0.45).max(0.8),
+                );
+                let mut col = mat_col;
+                if d_inner < 0.0 {
+                    let nx = lx / (frame_w - border).max(1.0);
+                    let ny = (ly + border * 0.15) / (frame_h - border).max(1.0);
+                    let t = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
+                    col = sky_top.lerp(sky_bot, t);
+                    // Sun circle top-right
+                    let d_sun = ((nx - 0.42).powi(2) + (ny + 0.36).powi(2)).sqrt() - 0.22;
+                    if d_sun < 0.0 {
+                        col = sun_col;
+                    }
+                    // Far mountain peak right-of-center
+                    let far_y = 0.05 + (nx - 0.24).abs() * 0.95;
+                    if ny > far_y {
+                        col = mtn_far;
+                    }
+                    // Near mountain peak left-of-center
+                    let near_y = -0.10 + (nx + 0.22).abs() * 1.15;
+                    if ny > near_y {
+                        col = mtn_near;
+                    }
+                }
+                px[y * s + x] = pack_premul_argb(col, cov);
+            }
+        }
+        return IconBitmap::new(size, size, px);
+    }
+
+    if variant == FileIconVariant::Video {
+        // Dark cinema filmstrip frame with sprocket holes & warm play button
+        let w = sf * 0.42;
+        let h = sf * 0.35;
+        let r = (sf * 0.08).max(1.5);
+        let bg_top = ColorRgb::new(0.20, 0.22, 0.28);
+        let bg_bot = ColorRgb::new(0.11, 0.12, 0.17);
+        let sprocket = ColorRgb::new(0.76, 0.80, 0.86);
+        let play_col = ColorRgb::new(0.98, 0.60, 0.18);
+        for y in 0..s {
+            let fy = y as f32 + 0.5;
+            let ly = fy - sf * 0.5;
+            let vt = ((ly + h) / (2.0 * h)).clamp(0.0, 1.0);
+            let bg = bg_top.lerp(bg_bot, vt);
+            for x in 0..s {
+                let fx = x as f32 + 0.5;
+                let lx = fx - sf * 0.5;
+                let d = sdf_box(lx, ly, w, h, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 1e-3 {
+                    continue;
+                }
+                let nx = lx / w.max(1.0);
+                let ny = ly / h.max(1.0);
+                let mut col = bg;
+                // Left & right filmstrip sprocket holes
+                if nx.abs() > 0.72 && nx.abs() < 0.88 {
+                    let slot = ((ny * 2.5 + 2.5).fract() - 0.5).abs();
+                    if slot < 0.24 && ny.abs() < 0.82 {
+                        col = sprocket;
+                    }
+                } else {
+                    // Centered play triangle
+                    let px_n = nx * 1.15;
+                    let py_n = ny * 0.95;
+                    if (-0.26..=0.36).contains(&px_n) && py_n.abs() <= (0.36 - px_n) * 0.72 {
+                        col = play_col;
+                    }
+                }
+                px[y * s + x] = pack_premul_argb(col, cov);
+            }
+        }
+        return IconBitmap::new(size, size, px);
+    }
+
+    // Folded-corner macOS document sheet base for PDF, Audio, Archive, Code, TextDoc, Spreadsheet, Application, Generic
+    let (paper_top, paper_bot, fold_col, accent) = match variant {
+        FileIconVariant::Pdf => (
+            ColorRgb::new(0.98, 0.97, 0.97),
+            ColorRgb::new(0.89, 0.86, 0.87),
+            ColorRgb::new(0.76, 0.73, 0.75),
+            ColorRgb::new(0.91, 0.24, 0.22),
+        ),
+        FileIconVariant::Audio => (
+            ColorRgb::new(0.98, 0.96, 0.98),
+            ColorRgb::new(0.88, 0.84, 0.89),
+            ColorRgb::new(0.76, 0.72, 0.78),
+            ColorRgb::new(0.94, 0.28, 0.56),
+        ),
+        FileIconVariant::Archive => (
+            ColorRgb::new(0.96, 0.92, 0.83),
+            ColorRgb::new(0.84, 0.75, 0.59),
+            ColorRgb::new(0.72, 0.62, 0.45),
+            ColorRgb::new(0.46, 0.38, 0.26),
+        ),
+        FileIconVariant::Code => (
+            ColorRgb::new(0.16, 0.18, 0.24),
+            ColorRgb::new(0.11, 0.13, 0.18),
+            ColorRgb::new(0.28, 0.31, 0.40),
+            ColorRgb::new(0.56, 0.48, 0.98),
+        ),
+        FileIconVariant::TextDoc => (
+            ColorRgb::new(0.97, 0.98, 1.0),
+            ColorRgb::new(0.86, 0.88, 0.92),
+            ColorRgb::new(0.73, 0.76, 0.82),
+            ColorRgb::new(0.22, 0.54, 0.94),
+        ),
+        FileIconVariant::Spreadsheet => (
+            ColorRgb::new(0.96, 0.99, 0.97),
+            ColorRgb::new(0.85, 0.91, 0.87),
+            ColorRgb::new(0.71, 0.80, 0.74),
+            ColorRgb::new(0.15, 0.68, 0.38),
+        ),
+        FileIconVariant::Application => (
+            ColorRgb::new(0.96, 0.97, 0.99),
+            ColorRgb::new(0.84, 0.86, 0.90),
+            ColorRgb::new(0.72, 0.75, 0.81),
+            ColorRgb::new(0.22, 0.56, 0.96),
+        ),
+        _ => (
+            ColorRgb::new(0.96, 0.97, 0.99),
+            ColorRgb::new(0.84, 0.86, 0.90),
+            ColorRgb::new(0.72, 0.75, 0.81),
+            ColorRgb::new(0.62, 0.65, 0.72),
+        ),
     };
 
-    let paper_top = ColorRgb::new(0.96, 0.97, 0.99);
-    let paper_bot = ColorRgb::new(0.84, 0.86, 0.90);
-    let fold_col = ColorRgb::new(0.72, 0.75, 0.81);
-    let half_w = sf * 0.33;
-    let half_h = sf * 0.42;
+    let half_w = sf * 0.34;
+    let half_h = sf * 0.43;
     let r = (sf * 0.07).max(1.2);
     let fold = sf * 0.20;
+    let stroke = (sf * 0.055).clamp(0.9, 2.2) / half_w.max(1.0);
 
     for y in 0..s {
         let fy = y as f32 + 0.5;
-        let vt = ((fy - sf * 0.08) / (sf * 0.84)).clamp(0.0, 1.0);
+        let vt = ((fy - sf * 0.07) / (sf * 0.86)).clamp(0.0, 1.0);
         let paper = paper_top.lerp(paper_bot, vt);
         for x in 0..s {
             let fx = x as f32 + 0.5;
@@ -334,15 +534,142 @@ fn render_document_icon(kind: FileKind, size: u32) -> IconBitmap {
             let diag = (lx + (-ly) - (half_w + half_h - fold)) * std::f32::consts::FRAC_1_SQRT_2;
             let d = sdf_box(lx, ly, half_w, half_h, r).max(diag);
             let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 1e-3 {
-                let mut col = paper;
-                if lx > half_w - fold && ly < -half_h + fold {
-                    col = fold_col;
-                } else if ly > half_h * 0.30 && ly < half_h * 0.72 && lx.abs() < half_w * 0.76 {
-                    col = accent;
-                }
-                px[y * s + x] = pack_premul_argb(col, cov);
+            if cov <= 1e-3 {
+                continue;
             }
+            let mut col = paper;
+            if lx > half_w - fold && ly < -half_h + fold {
+                col = fold_col;
+            } else {
+                let nx = lx / half_w.max(1.0);
+                let ny = ly / half_h.max(1.0);
+                match variant {
+                    FileIconVariant::Pdf => {
+                        // Bold crimson PDF ribbon near bottom + stylized paper crease/emblem above
+                        if ny > 0.34 && ny < 0.78 && nx.abs() < 0.84 {
+                            col = accent;
+                            // Subtle white horizontal bar motif inside ribbon
+                            if ny > 0.50 && ny < 0.62 && nx.abs() < 0.54 {
+                                col = ColorRgb::WHITE;
+                            }
+                        } else if ny > -0.45 && ny < 0.22 {
+                            let d_loop = sdf_segment(nx, ny, -0.34, 0.14, 0.0, -0.38)
+                                .min(sdf_segment(nx, ny, 0.0, -0.38, 0.34, 0.14))
+                                .min(sdf_segment(nx, ny, -0.34, 0.14, 0.34, 0.14))
+                                - stroke * 1.15;
+                            let em_cov = (0.5 - d_loop * half_w).clamp(0.0, 1.0);
+                            if em_cov > 1e-3 {
+                                col = col.lerp(accent, em_cov);
+                            }
+                        }
+                    }
+                    FileIconVariant::Audio => {
+                        // Magenta circular badge + white beamed eighth-note glyph
+                        let d_badge = (nx * nx + (ny - 0.08).powi(2)).sqrt() - 0.58;
+                        let badge_cov = (0.5 - d_badge * half_w).clamp(0.0, 1.0);
+                        if badge_cov > 1e-3 {
+                            col = col.lerp(accent, badge_cov);
+                            let n1 = ((nx + 0.18).powi(2) + (ny - 0.30).powi(2)).sqrt() - 0.13;
+                            let n2 = ((nx - 0.18).powi(2) + (ny - 0.22).powi(2)).sqrt() - 0.13;
+                            let s1 = sdf_segment(nx, ny, -0.07, 0.28, -0.07, -0.18) - stroke * 0.9;
+                            let s2 = sdf_segment(nx, ny, 0.29, 0.20, 0.29, -0.26) - stroke * 0.9;
+                            let bar = sdf_segment(nx, ny, -0.07, -0.18, 0.29, -0.26) - stroke * 1.15;
+                            let d_note = n1.min(n2).min(s1).min(s2).min(bar);
+                            let note_cov = (0.5 - d_note * half_w).clamp(0.0, 1.0);
+                            if note_cov > 1e-3 {
+                                col = col.lerp(ColorRgb::WHITE, note_cov * badge_cov);
+                            }
+                        }
+                    }
+                    FileIconVariant::Archive => {
+                        // Central metallic zipper track + pull tab
+                        if nx.abs() < 0.18 && ny > -0.78 && ny < 0.68 {
+                            let tooth_row = ((ny * 7.0 + 7.0).floor() as i32) & 1;
+                            let on_tooth = if tooth_row == 0 { nx < 0.02 } else { nx > -0.02 };
+                            if on_tooth && ((ny * 7.0 + 7.0).fract()) < 0.62 {
+                                col = accent;
+                            }
+                        }
+                        let d_pull = sdf_box(nx, ny - 0.48, 0.22, 0.20, 0.08);
+                        let pull_cov = (0.5 - d_pull * half_w).clamp(0.0, 1.0);
+                        if pull_cov > 1e-3 {
+                            col = col.lerp(ColorRgb::new(0.66, 0.68, 0.72), pull_cov);
+                        }
+                    }
+                    FileIconVariant::Code => {
+                        // Crisp `< / >` code glyph + subtle accent bar
+                        let lt = sdf_segment(nx, ny, -0.22, -0.20, -0.52, 0.04)
+                            .min(sdf_segment(nx, ny, -0.52, 0.04, -0.22, 0.28))
+                            - stroke * 1.05;
+                        let gt = sdf_segment(nx, ny, 0.22, -0.20, 0.52, 0.04)
+                            .min(sdf_segment(nx, ny, 0.52, 0.04, 0.22, 0.28))
+                            - stroke * 1.05;
+                        let slash = sdf_segment(nx, ny, 0.08, -0.26, -0.08, 0.34) - stroke * 0.95;
+                        let g_cov = (0.5 - lt.min(gt).min(slash) * half_w).clamp(0.0, 1.0);
+                        if g_cov > 1e-3 {
+                            let tint = if slash < lt.min(gt) {
+                                ColorRgb::new(0.36, 0.86, 0.98)
+                            } else {
+                                accent
+                            };
+                            col = col.lerp(tint, g_cov);
+                        } else if ny > 0.54 && ny < 0.68 && nx.abs() < 0.56 {
+                            col = accent.lerp(ColorRgb::WHITE, 0.25);
+                        }
+                    }
+                    FileIconVariant::TextDoc => {
+                        // Clean blue header rule + ruled document lines
+                        let line_col = ColorRgb::new(0.56, 0.60, 0.68);
+                        if ny > -0.52 && ny < -0.36 && nx > -0.62 && nx < 0.24 {
+                            col = accent;
+                        } else {
+                            for &(ly_line, x_end) in &[
+                                (-0.14_f32, 0.62_f32),
+                                (0.08, 0.62),
+                                (0.30, 0.52),
+                                (0.52, 0.30),
+                            ] {
+                                if (ny - ly_line).abs() < 0.055 && nx > -0.62 && nx < x_end {
+                                    col = line_col;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    FileIconVariant::Spreadsheet => {
+                        // Emerald green header row + crisp 3x3 spreadsheet cell grid
+                        let grid_l = -0.66;
+                        let grid_r = 0.66;
+                        let grid_t = -0.32;
+                        let grid_b = 0.64;
+                        if nx >= grid_l && nx <= grid_r && ny >= grid_t && ny <= grid_b {
+                            if ny < grid_t + 0.22 {
+                                col = accent;
+                            } else {
+                                let border_w = 0.045;
+                                let on_h = (ny - grid_t).abs() < border_w
+                                    || (ny - (grid_t + 0.22)).abs() < border_w
+                                    || (ny - (grid_t + 0.56)).abs() < border_w
+                                    || (ny - grid_b).abs() < border_w;
+                                let on_v = (nx - grid_l).abs() < border_w
+                                    || (nx + 0.22).abs() < border_w
+                                    || (nx - 0.22).abs() < border_w
+                                    || (nx - grid_r).abs() < border_w;
+                                if on_h || on_v {
+                                    col = accent.lerp(ColorRgb::new(0.42, 0.56, 0.46), 0.35);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Preserve existing fallback bar for unknown/application files
+                        if ly > half_h * 0.30 && ly < half_h * 0.72 && lx.abs() < half_w * 0.76 {
+                            col = accent;
+                        }
+                    }
+                }
+            }
+            px[y * s + x] = pack_premul_argb(col, cov);
         }
     }
 
@@ -649,4 +976,49 @@ fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let dx = pax - bax * h;
     let dy = pay - bay * h;
     (dx * dx + dy * dy).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procedural_file_icons_render_distinct_bitmaps_for_common_extensions() {
+        let mut atlas = MacIconAtlas::new();
+        let exts = [
+            (FileKind::Pdf, "pdf", FileIconVariant::Pdf),
+            (FileKind::Image, "png", FileIconVariant::Image),
+            (FileKind::Audio, "mp3", FileIconVariant::Audio),
+            (FileKind::Video, "mp4", FileIconVariant::Video),
+            (FileKind::Archive, "zip", FileIconVariant::Archive),
+            (FileKind::Code, "rs", FileIconVariant::Code),
+            (FileKind::Text, "md", FileIconVariant::TextDoc),
+            (FileKind::Document, "xlsx", FileIconVariant::Spreadsheet),
+            (FileKind::Unknown, "bin", FileIconVariant::Generic),
+        ];
+
+        let mut samples = Vec::new();
+        for (kind, ext, expected) in exts {
+            assert_eq!(FileIconVariant::from_kind_and_ext(kind, ext), expected);
+            let bmp16 = atlas.file_icon(kind, ext, 16);
+            assert_eq!((bmp16.width, bmp16.height), (16, 16));
+            assert!(bmp16.bgra_premul.iter().any(|&p| (p >> 24) > 0));
+
+            let bmp48 = atlas.file_icon(kind, ext, 48);
+            assert_eq!((bmp48.width, bmp48.height), (48, 48));
+            assert!(bmp48.bgra_premul.iter().any(|&p| (p >> 24) > 0));
+            samples.push((ext, bmp48.bgra_premul.clone()));
+        }
+
+        // Verify each category renders a visually distinct icon
+        for i in 0..samples.len() {
+            for j in (i + 1)..samples.len() {
+                assert_ne!(
+                    samples[i].1, samples[j].1,
+                    "icons for {} and {} should be distinct",
+                    samples[i].0, samples[j].0
+                );
+            }
+        }
+    }
 }
