@@ -172,6 +172,11 @@ pub struct HostBackdrop {
     _apartment: RoInitGuard,
     size: SizeInt32,
     material: Material,
+    /// Rounded clip on the root (backdrop and content together) for macOS-sized corners.
+    corner: Option<(
+        windows::UI::Composition::CompositionRoundedRectangleGeometry,
+        f32,
+    )>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -200,7 +205,12 @@ impl Material {
     ) -> Result<()> {
         if self.transparent {
             target.SetSource(&create_glass_brush(
-                compositor, host, self.tint, self.blur, self.saturation, self.tone_curve,
+                compositor,
+                host,
+                self.tint,
+                self.blur,
+                self.saturation,
+                self.tone_curve,
             )?)
         } else {
             let gray = match self.mode {
@@ -380,6 +390,7 @@ impl HostBackdrop {
             _apartment: apartment,
             size,
             material,
+            corner: None,
         };
         backdrop.set_visual_size(size)?;
         // Check the real upload path while the window is still hidden so an unsupported
@@ -393,6 +404,39 @@ impl HostBackdrop {
         let visual_size = Vector2::new(size.Width as f32, size.Height as f32);
         self.backdrop_visual.SetSize(visual_size)?;
         self.overlay_visual.SetSize(visual_size)?;
+        if let Some((geometry, _)) = &self.corner {
+            geometry.SetSize(visual_size)?;
+        }
+        Ok(())
+    }
+
+    /// Clips the whole window (backdrop and content) to a rounded rectangle of `radius`
+    /// physical pixels, or removes the clip at 0. The compositor antialiases the edge.
+    pub(crate) fn set_corner_radius(&mut self, radius: f32) -> Result<()> {
+        let radius = radius.max(0.0);
+        if self.corner.as_ref().map_or(0.0, |(_, r)| *r) == radius {
+            return Ok(());
+        }
+        if radius == 0.0 {
+            self.root.SetClip(None)?;
+            self.corner = None;
+            return Ok(());
+        }
+        let geometry = match self.corner.take() {
+            Some((geometry, _)) => geometry,
+            None => {
+                let geometry = self.compositor.CreateRoundedRectangleGeometry()?;
+                geometry.SetSize(Vector2::new(
+                    self.size.Width as f32,
+                    self.size.Height as f32,
+                ))?;
+                let clip = self.compositor.CreateGeometricClipWithGeometry(&geometry)?;
+                self.root.SetClip(&clip)?;
+                geometry
+            }
+        };
+        geometry.SetCornerRadius(Vector2::new(radius, radius))?;
+        self.corner = Some((geometry, radius));
         Ok(())
     }
 
@@ -488,10 +532,18 @@ impl HostBackdrop {
             let right = r.right().clamp(left, size.Width);
             let bottom = r.bottom().clamp(top, size.Height);
             if left < right && top < bottom {
-                let rect = RECT { left, top, right, bottom };
+                let rect = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
                 let offset = top as usize * size.Width as usize + left as usize;
                 self.overlay_surface.upload_region(
-                    SizeInt32 { Width: right - left, Height: bottom - top },
+                    SizeInt32 {
+                        Width: right - left,
+                        Height: bottom - top,
+                    },
                     &overlay[offset..],
                     size.Width as u32,
                     Some(&rect),
@@ -560,7 +612,13 @@ impl DrawingSurface {
         self.upload_region(size, pixels, size.Width as u32, None)
     }
 
-    fn upload_region(&self, size: SizeInt32, pixels: &[u32], stride: u32, rect: Option<&RECT>) -> Result<()> {
+    fn upload_region(
+        &self,
+        size: SizeInt32,
+        pixels: &[u32],
+        stride: u32,
+        rect: Option<&RECT>,
+    ) -> Result<()> {
         let mut offset = POINT::default();
         let rect = rect.map(std::ptr::from_ref);
         // SAFETY: BeginDraw returns a texture for this update, valid until the matching EndDraw.
@@ -691,10 +749,7 @@ fn create_glass_brush(
         vec![EffectProperty::UInt(
             D2D1_COMPOSITE_MODE_SOURCE_OVER.0 as u32,
         )],
-        vec![
-            EffectSource::Effect(backdrop),
-            EffectSource::Effect(flood),
-        ],
+        vec![EffectSource::Effect(backdrop), EffectSource::Effect(flood)],
     )
     .into_interface::<IGraphicsEffect>();
     let brush = compositor.CreateEffectFactory(&composite)?.CreateBrush()?;

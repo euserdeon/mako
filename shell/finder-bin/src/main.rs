@@ -1730,6 +1730,8 @@ mod windows_finder {
                     self.dispatch_effects(window, effects);
                     self.render_if_dirty(window);
                 }
+                // Finder draws no wallpaper-dependent material.
+                FinderWindowEvent::MoveFinished | FinderWindowEvent::WallpaperChanged => {}
                 FinderWindowEvent::SystemThemeChanged(dark) => {
                     let next = if dark {
                         FinderThemeMode::Dark

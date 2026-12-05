@@ -17,15 +17,17 @@ use shell_core::{Appearance, DockConfig, GlassProfile, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
-use shell_ports::{FontSourcePort, PortError};
+use shell_ports::{BackdropProvider, FontSourcePort, PortError};
 
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;
+use crate::finder_window::FinderWakeHandle;
 use crate::finder_window::{
     FinderWindow, FinderWindowEvent, FinderWindowHandler, WinCursor, vk,
     windows_apps_use_dark_theme,
 };
 use crate::primary_monitor_metrics;
+use crate::wallpaper::Win32WallpaperBackdrop;
 
 use self::layout::{Control, Layout, WindowButton};
 use self::scene::{Scene, View};
@@ -158,6 +160,45 @@ fn save_appearance(config_path: &Path, appearance: Appearance) {
     }
 }
 
+/// The decoded desktop wallpaper, loaded off the UI thread, so the sidebar material can
+/// follow how bright the wallpaper is behind it (the host backdrop itself is opaque to us).
+#[derive(Clone, Default)]
+struct WallpaperProbe(Arc<Mutex<Option<Win32WallpaperBackdrop>>>);
+
+impl WallpaperProbe {
+    fn load(&self, wake: FinderWakeHandle) {
+        let slot = self.0.clone();
+        let _ = thread::Builder::new()
+            .name("mako-settings-wallpaper".into())
+            .spawn(move || {
+                let mut backdrop = Win32WallpaperBackdrop::new();
+                if backdrop.refresh(primary_monitor_metrics()).is_ok() {
+                    *slot.lock().unwrap() = Some(backdrop);
+                    wake.wake();
+                }
+            });
+    }
+
+    /// Mean relative luminance (0..=1) of the wallpaper under `rect` (physical screen pixels).
+    fn luminance(&self, rect: ScreenRect) -> Option<f32> {
+        let guard = self.0.lock().ok()?;
+        let backdrop = guard.as_ref()?;
+        if rect.width <= 0 || rect.height <= 0 {
+            return None;
+        }
+        let mut pixels = vec![0u32; (rect.width * rect.height) as usize];
+        backdrop.sample_rect(rect, &mut pixels);
+        let step = (pixels.len() / 4096).max(1);
+        let (mut sum, mut count) = (0.0f32, 0u32);
+        for px in pixels.iter().step_by(step) {
+            let channel = |shift: u32| ((px >> shift) & 0xFF) as f32 / 255.0;
+            sum += 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
+            count += 1;
+        }
+        (count > 0).then(|| sum / count as f32)
+    }
+}
+
 /// Runs the Settings app on the calling thread until its window closes.
 pub fn run_settings_app() -> Result<(), PortError> {
     let config_path = default_dock_config_path();
@@ -200,7 +241,10 @@ pub fn run_settings_app() -> Result<(), PortError> {
         pressed_window_button: None,
         host_dark: appearance.interface.dark(os_dark),
         closing: false,
+        morph: 0.0,
+        wallpaper: WallpaperProbe::default(),
     };
+    app.wallpaper.load(window.wake_handle());
     loop {
         let server = SettingsIpcServer::start(tx.clone(), window.wake_handle());
         window.focus_and_restore();
@@ -259,6 +303,9 @@ struct SettingsApp {
     pressed_window_button: Option<WindowButton>,
     host_dark: bool,
     closing: bool,
+    /// Liquid morph of the dragged slider's knob: 0 at rest, 1 fully liquid.
+    morph: f32,
+    wallpaper: WallpaperProbe,
 }
 
 impl SettingsApp {
@@ -281,7 +328,24 @@ impl SettingsApp {
         }
     }
 
+    /// Re-reads how bright the wallpaper is behind the sidebar.
+    fn sample_wallpaper(&mut self, window: &FinderWindow) {
+        let frame = window.window_rect();
+        let column = ScreenRect::new(
+            frame.x,
+            frame.y,
+            (self.layout.pane.x as i32).min(frame.width),
+            frame.height,
+        );
+        let luma = self.wallpaper.luminance(column);
+        if luma.is_some() && luma != self.view.backdrop_luma {
+            self.view.backdrop_luma = luma;
+            self.damage = Damage::Full;
+        }
+    }
+
     fn handle_inbox(&mut self, window: &FinderWindow) {
+        self.sample_wallpaper(window);
         while let Ok(message) = self.inbox.try_recv() {
             match message {
                 SettingsMessage::Focus => {
@@ -328,10 +392,41 @@ impl SettingsApp {
         self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
     }
 
+    fn morph_target(&self) -> f32 {
+        if matches!(self.drag, Some(Control::Slider(_))) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Springs the knob toward liquid while dragging and back to solid after release.
+    fn step_morph(&mut self) {
+        let target = self.morph_target();
+        if self.morph != target {
+            let next = self.morph + (target - self.morph) * 0.28;
+            self.morph = if (next - target).abs() < 0.02 {
+                target
+            } else {
+                next
+            };
+            self.damage.mark(Damage::Pane);
+        }
+        if let Some(Control::Slider(parameter)) = self.drag {
+            self.view.slider_morph = Some((parameter, self.morph));
+        } else if self.morph == 0.0 {
+            self.view.slider_morph = None;
+        } else if let Some((parameter, _)) = self.view.slider_morph {
+            self.view.slider_morph = Some((parameter, self.morph));
+        }
+    }
+
     fn needs_frame(&self, minimized: bool) -> bool {
-        !self.closing
-            && !minimized
-            && self.present_failures < PRESENT_ATTEMPTS
+        !self.closing && !minimized && (self.morph != self.morph_target() || self.needs_paint())
+    }
+
+    fn needs_paint(&self) -> bool {
+        self.present_failures < PRESENT_ATTEMPTS
             && self
                 .damage
                 .needs_frame(self.layout.scroll, self.scroll_goal)
@@ -384,6 +479,7 @@ impl SettingsApp {
         if self.closing || window.is_minimized() {
             return;
         }
+        self.step_morph();
         if self.scroll_goal != self.layout.scroll {
             let delta = self.scroll_goal - self.layout.scroll;
             let next = if delta.abs() < 0.8 {
@@ -570,6 +666,8 @@ impl FinderWindowHandler for SettingsApp {
                 self.view.os_dark = dark;
                 self.damage = Damage::Full;
             }
+            FinderWindowEvent::MoveFinished => self.sample_wallpaper(window),
+            FinderWindowEvent::WallpaperChanged => self.wallpaper.load(window.wake_handle()),
             FinderWindowEvent::FocusChanged(focused) => {
                 if !focused {
                     window.release_pointer();
@@ -616,15 +714,36 @@ mod tests {
         };
         std::fs::create_dir_all(&dir).unwrap();
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
-        for (name, interface, scale, scroll) in [
-            ("dark", shell_core::InterfaceTheme::Dark, 1.0f32, 0.0f32),
-            ("light", shell_core::InterfaceTheme::Light, 1.0, 0.0),
-            ("dark-2x", shell_core::InterfaceTheme::Dark, 2.0, 0.0),
+        for (name, interface, scale, scroll, sliding) in [
+            (
+                "dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0f32,
+                0.0f32,
+                false,
+            ),
+            ("light", shell_core::InterfaceTheme::Light, 1.0, 0.0, false),
+            ("dark-2x", shell_core::InterfaceTheme::Dark, 2.0, 0.0, false),
             (
                 "dark-scrolled",
                 shell_core::InterfaceTheme::Dark,
                 1.0,
                 400.0,
+                false,
+            ),
+            (
+                "dark-sliding-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                400.0,
+                true,
+            ),
+            (
+                "light-sliding-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                400.0,
+                true,
             ),
         ] {
             let (w, h) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
@@ -638,6 +757,7 @@ mod tests {
                 appearance,
                 dock_has_optics: true,
                 focused: true,
+                slider_morph: sliding.then_some((layout.sliders[1].parameter, 1.0)),
                 ..View::default()
             };
             let mut frame = vec![0u32; (w * h) as usize];

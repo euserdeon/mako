@@ -99,6 +99,10 @@ pub enum FinderWindowEvent {
     Resized { width: u32, height: u32, dpi_scale: f32 },
     FocusChanged(bool),
     SystemThemeChanged(bool),
+    /// The user finished moving or resizing the window.
+    MoveFinished,
+    /// The desktop wallpaper changed.
+    WallpaperChanged,
     ExternalDrop(Vec<PathBuf>),
     WorkerWake,
     AnimationTick,
@@ -311,6 +315,11 @@ fn app_icon(module: windows::Win32::Foundation::HMODULE, metric: SYSTEM_METRICS_
     .unwrap_or_default()
 }
 
+/// macOS Tahoe window corner radius, in DIPs.
+const SETTINGS_CORNER_RADIUS: f32 = 26.0;
+/// `DWMWA_COLOR_NONE`: no window border.
+const DWMWA_COLOR_NONE_VALUE: u32 = 0xFFFF_FFFE;
+
 pub struct FinderWindow {
     hwnd: HWND,
     settings: bool,
@@ -443,6 +452,20 @@ impl FinderWindow {
                 std::mem::size_of_val(&corner_pref) as u32,
             )
         };
+        if settings && host_backdrop.is_some() {
+            // Our own rounded clip shapes the window; drop the 1px DWM outline that would
+            // trace the smaller system corner around it.
+            let none = DWMWA_COLOR_NONE_VALUE;
+            // SAFETY: Optional DWM attribute on this thread's window (Windows 11+).
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    windows::Win32::Graphics::Dwm::DWMWA_BORDER_COLOR,
+                    (&none as *const u32).cast::<c_void>(),
+                    std::mem::size_of_val(&none) as u32,
+                )
+            };
+        }
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_FINDER_VSYNC);
         let mut win = Self {
             hwnd,
@@ -533,6 +556,19 @@ impl FinderWindow {
         };
         if let Some(ref mut hb) = self.host_backdrop {
             let _ = hb.set_window_theme(dark, self.settings);
+        }
+    }
+
+    /// macOS-sized window corners for Settings: a rounded composition clip instead of
+    /// Windows' small DWM rounding, square while maximized.
+    fn update_settings_corners(&mut self) {
+        // SAFETY: Queries this thread's own window.
+        let maximized = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(self.hwnd) }
+            .as_bool();
+        let dpi = self.client_size_and_dpi().2;
+        let radius = if maximized { 0.0 } else { (SETTINGS_CORNER_RADIUS * dpi).round() };
+        if let Some(ref mut hb) = self.host_backdrop {
+            let _ = hb.set_corner_radius(radius);
         }
     }
 
@@ -636,6 +672,9 @@ impl FinderWindow {
     ) -> Result<(), PortError> {
         if width == 0 || height == 0 || dirty_rects.is_empty() {
             return Ok(());
+        }
+        if self.settings {
+            self.update_settings_corners();
         }
         if let Some(ref mut hb) = self.host_backdrop {
             let rect = ScreenRect::new(0, 0, width as i32, height as i32);
@@ -1354,6 +1393,12 @@ unsafe extern "system" fn finder_wnd_proc(
             if let Some(ref mut hb) = ctx.window.host_backdrop {
                 let _ = hb.refresh_transparency();
             }
+            if wparam.0
+                == windows::Win32::UI::WindowsAndMessaging::SPI_SETDESKWALLPAPER.0 as usize
+            {
+                ctx.handler
+                    .on_event(ctx.window, FinderWindowEvent::WallpaperChanged);
+            }
             if is_immersive_color_or_null(lparam) {
                 let dark = windows_apps_use_dark_theme();
                 if dark != ctx.window.last_system_dark_mode {
@@ -1362,6 +1407,10 @@ unsafe extern "system" fn finder_wnd_proc(
                         .on_event(ctx.window, FinderWindowEvent::SystemThemeChanged(dark));
                 }
             }
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => {
+            ctx.handler.on_event(ctx.window, FinderWindowEvent::MoveFinished);
             LRESULT(0)
         }
         WM_ACTIVATE => {
