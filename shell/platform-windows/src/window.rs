@@ -49,7 +49,22 @@ use crate::tracker::WM_APP_WINDOWS_DIRTY;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
+pub const WM_APP_DOCK_IPC: u32 = 0x8000 + 32;
 const HEARTBEAT_TIMER_ID: usize = 2;
+
+/// Thread-safe handle allowing background IPC threads to wake the Dock UI loop.
+#[derive(Debug, Clone, Copy)]
+pub struct DockWakeHandle(isize);
+
+impl DockWakeHandle {
+    pub fn wake(self) {
+        if self.0 != 0 {
+            let hwnd = HWND(self.0 as *mut std::ffi::c_void);
+            // SAFETY: `PostMessageW` is thread-safe and delivers `WM_APP_DOCK_IPC` asynchronously.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_DOCK_IPC, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
 
 /// High-level events dispatched by the Win32 layered Dock window.
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +83,7 @@ pub enum DockWindowEvent {
     LiveFrameReady,
     HeartbeatTick,
     WindowsDirty,
+    IpcWake,
     DisplayOrWallpaperChanged,
     EmergencyExitHotkey,
     CloseRequested,
@@ -602,6 +618,10 @@ impl LayeredDockWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn ipc_wake_handle(&self) -> DockWakeHandle {
+        DockWakeHandle(self.hwnd.0 as isize)
     }
 
     /// Returns `true` when the Dock is presenting via native GPU DirectComposition Flip-Model.
@@ -1208,6 +1228,10 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_APP_WINDOWS_DIRTY => {
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::WindowsDirty);
+            return LRESULT(0);
+        }
+        WM_APP_DOCK_IPC => {
+            ctx.handler.on_event(ctx.window, DockWindowEvent::IpcWake);
             return LRESULT(0);
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {

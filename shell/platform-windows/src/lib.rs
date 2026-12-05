@@ -64,7 +64,7 @@ pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
 pub use finder_fs::{Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
 #[cfg(windows)]
-pub use finder_ipc::FinderIpcServer;
+pub use finder_ipc::{DockIpcServer, FinderIpcServer};
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
@@ -95,5 +95,6 @@ pub use tracker::{Win32WindowTracker, WinEventHookGuard};
 pub use wallpaper::Win32WallpaperBackdrop;
 #[cfg(windows)]
 pub use window::{
-    ContextMenuAction, ContextMenuState, DockWindowEvent, DockWindowHandler, LayeredDockWindow,
+    ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,
+    LayeredDockWindow,
 };

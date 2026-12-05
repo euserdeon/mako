@@ -52,11 +52,13 @@ pub enum FinderMessage {
         focused: bool,
         rect: ScreenRect,
     },
+    ThemeChanged {
+        mode: IpcThemeMode,
+    },
     Pong,
 }
 
-/// Builds the per-user Windows named pipe path `\\.\pipe\mako-finder-<user>`.
-pub fn pipe_name_for_user(username: &str) -> String {
+fn sanitize_username(username: &str) -> String {
     let sanitized: String = username
         .chars()
         .map(|c| {
@@ -67,12 +69,23 @@ pub fn pipe_name_for_user(username: &str) -> String {
             }
         })
         .collect();
-    let suffix = if sanitized.is_empty() {
-        "default"
+    if sanitized.is_empty() {
+        "default".to_string()
     } else {
-        sanitized.as_str()
-    };
+        sanitized
+    }
+}
+
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-finder-<user>`.
+pub fn pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
     format!(r"\\.\pipe\mako-finder-{suffix}")
+}
+
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-dock-<user>`.
+pub fn dock_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-dock-{suffix}")
 }
 
 /// Returns `\\.\pipe\mako-finder-<current_user>` using `USERNAME` / `USER` env vars.
@@ -81,6 +94,14 @@ pub fn default_pipe_name() -> String {
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "default".to_string());
     pipe_name_for_user(&user)
+}
+
+/// Returns `\\.\pipe\mako-dock-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_dock_pipe_name() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string());
+    dock_pipe_name_for_user(&user)
 }
 
 /// Encodes a message as a single newline-terminated JSON line.
@@ -135,6 +156,26 @@ pub fn send_dock_message(
     Ok(None)
 }
 
+/// Sends a single `FinderMessage` to a listening Dock named pipe (`\\.\pipe\mako-dock-<user>`).
+pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), IpcError> {
+    let payload = encode_line(msg)?;
+    let mut stream = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_path)
+        .map_err(|source| IpcError::Io {
+            pipe: pipe_path.to_string(),
+            source,
+        })?;
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|source| IpcError::Io {
+            pipe: pipe_path.to_string(),
+            source,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +211,12 @@ mod tests {
                 focused: true,
                 rect: ScreenRect::new(120, 80, 1140, 700),
             },
+            FinderMessage::ThemeChanged {
+                mode: IpcThemeMode::Dark,
+            },
+            FinderMessage::ThemeChanged {
+                mode: IpcThemeMode::Light,
+            },
             FinderMessage::Pong,
         ];
         for msg in cases {
@@ -186,6 +233,11 @@ mod tests {
             pipe_name_for_user("Daniel Silva"),
             r"\\.\pipe\mako-finder-daniel_silva"
         );
+        assert_eq!(
+            dock_pipe_name_for_user("Daniel Silva"),
+            r"\\.\pipe\mako-dock-daniel_silva"
+        );
         assert_eq!(pipe_name_for_user(""), r"\\.\pipe\mako-finder-default");
+        assert_eq!(dock_pipe_name_for_user(""), r"\\.\pipe\mako-dock-default");
     }
 }

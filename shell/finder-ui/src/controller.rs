@@ -214,6 +214,7 @@ pub enum FinderEffect {
     ToggleMaximizeWindow,
     CloseWindow,
     SaveConfig,
+    NotifyThemeChanged,
     SaveTags,
 }
 
@@ -1385,6 +1386,7 @@ impl FinderController {
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     self.model.toggle_theme();
                     effects.push(FinderEffect::SaveConfig);
+                    effects.push(FinderEffect::NotifyThemeChanged);
                     self.mark_dirty(DirtyRegion::FULL);
                     return;
                 }

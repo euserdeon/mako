@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
-use shell_ipc::{DockMessage, FinderMessage, decode_line, default_pipe_name, encode_line};
+use shell_ipc::{
+    DockMessage, FinderMessage, decode_line, default_dock_pipe_name, default_pipe_name, encode_line,
+};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, WAIT_OBJECT_0,
 };
@@ -24,6 +26,7 @@ use windows::core::PCWSTR;
 
 use crate::finder_window::FinderWakeHandle;
 use crate::tracker::to_wide_null;
+use crate::window::DockWakeHandle;
 
 struct OwnedHandle(HANDLE);
 impl Drop for OwnedHandle {
@@ -169,6 +172,138 @@ impl FinderIpcServer {
 }
 
 impl Drop for FinderIpcServer {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if self.stop_event_raw != 0 {
+            let stop_h = HANDLE(self.stop_event_raw as *mut std::ffi::c_void);
+            // SAFETY: Signals shutdown event owned by the listener thread before joining.
+            let _ = unsafe { SetEvent(stop_h) };
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Background named-pipe server listening on `\\.\pipe\mako-dock-<user>` for Finder -> Dock messages.
+pub struct DockIpcServer {
+    stop_flag: Arc<AtomicBool>,
+    stop_event_raw: isize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DockIpcServer {
+    pub fn start(tx: Sender<FinderMessage>, wake: DockWakeHandle) -> Option<Self> {
+        Self::start_on_pipe(default_dock_pipe_name(), tx, wake)
+    }
+
+    pub fn start_on_pipe(
+        pipe_name: String,
+        tx: Sender<FinderMessage>,
+        wake: DockWakeHandle,
+    ) -> Option<Self> {
+        // SAFETY: Creates a manual-reset event used to wake and shut down the pipe listener cleanly.
+        let stop_event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let stop_event_raw = stop_event.0 as isize;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag_bg = Arc::clone(&stop_flag);
+
+        let thread = std::thread::Builder::new()
+            .name("mako-dock-ipc".to_string())
+            .spawn(move || {
+                let stop_h = HANDLE(stop_event_raw as *mut std::ffi::c_void);
+                let _stop_guard = OwnedHandle(stop_h);
+                let wide_pipe = to_wide_null(&pipe_name);
+
+                while !stop_flag_bg.load(Ordering::Acquire) {
+                    // SAFETY: `wide_pipe` is NUL-terminated UTF-16.
+                    let pipe = unsafe {
+                        CreateNamedPipeW(
+                            PCWSTR(wide_pipe.as_ptr()),
+                            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                            PIPE_UNLIMITED_INSTANCES,
+                            4096,
+                            4096,
+                            0,
+                            None,
+                        )
+                    };
+                    if pipe.is_invalid() {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        continue;
+                    }
+                    let pipe_guard = OwnedHandle(pipe);
+
+                    let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+                        continue;
+                    };
+                    let _io_guard = OwnedHandle(io_event);
+                    let mut overlapped = OVERLAPPED {
+                        hEvent: io_event,
+                        ..Default::default()
+                    };
+
+                    let connected = match unsafe { ConnectNamedPipe(pipe, Some(&mut overlapped)) } {
+                        Ok(()) => true,
+                        Err(_) => {
+                            let err = unsafe { GetLastError() };
+                            if err == ERROR_PIPE_CONNECTED {
+                                true
+                            } else if err == ERROR_IO_PENDING {
+                                let handles = [io_event, stop_h];
+                                let wait =
+                                    unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                                if wait == WAIT_OBJECT_0 {
+                                    let mut transferred = 0u32;
+                                    unsafe {
+                                        GetOverlappedResult(pipe, &overlapped, &mut transferred, false)
+                                            .is_ok()
+                                    }
+                                } else {
+                                    unsafe {
+                                        let _ = CancelIoEx(pipe, Some(&overlapped));
+                                    }
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    };
+
+                    if stop_flag_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !connected {
+                        continue;
+                    }
+
+                    if let Some(line) = read_pipe_line(pipe)
+                        && let Ok(msg) = decode_line::<FinderMessage>(&line)
+                    {
+                        let _ = tx.send(msg);
+                        wake.wake();
+                    }
+
+                    unsafe {
+                        let _ = FlushFileBuffers(pipe);
+                        let _ = DisconnectNamedPipe(pipe);
+                    }
+                    drop(pipe_guard);
+                }
+            })
+            .ok()?;
+
+        Some(Self {
+            stop_flag,
+            stop_event_raw,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DockIpcServer {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         if self.stop_event_raw != 0 {

@@ -44,7 +44,10 @@ mod windows_finder {
         enable_per_monitor_v2, finder_vk, local_utc_offset_secs, primary_monitor_metrics,
     };
     use shell_core::{IconBitmap, ScreenRect};
-    use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
+    use shell_ipc::{
+        DockMessage, FinderMessage, IpcThemeMode, default_dock_pipe_name, default_pipe_name,
+        send_dock_message, send_finder_message,
+    };
     use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind, PortError};
 
     use crate::perf;
@@ -699,6 +702,21 @@ mod windows_finder {
             let _ = self.controller.model.tag_store.save(&self.tags_path);
         }
 
+        fn broadcast_theme_changed(&self) {
+            let mode = match self.controller.model.config.theme {
+                FinderThemeMode::Dark => IpcThemeMode::Dark,
+                FinderThemeMode::Light => IpcThemeMode::Light,
+            };
+            let _ = std::thread::Builder::new()
+                .name("mako-finder-ipc-tx".to_string())
+                .spawn(move || {
+                    let _ = send_finder_message(
+                        &default_dock_pipe_name(),
+                        &FinderMessage::ThemeChanged { mode },
+                    );
+                });
+        }
+
         fn next_generation_for_tab(&mut self, tab_id: u64) -> u64 {
             self.next_load_gen = self.next_load_gen.wrapping_add(1).max(1);
             self.tab_load_gen.insert(tab_id, self.next_load_gen);
@@ -998,6 +1016,9 @@ mod windows_finder {
                         window.set_dark_mode(self.controller.model.config.theme == FinderThemeMode::Dark);
                         self.save_config(window);
                     }
+                    FinderEffect::NotifyThemeChanged => {
+                        self.broadcast_theme_changed();
+                    }
                     FinderEffect::SaveTags => {
                         self.save_tags();
                     }
@@ -1143,6 +1164,7 @@ mod windows_finder {
                     self.controller.model.toggle_theme();
                     self.controller.mark_dirty(DirtyRegion::FULL);
                     effects.push(FinderEffect::SaveConfig);
+                    effects.push(FinderEffect::NotifyThemeChanged);
                 }
                 FinderMenuAction::ToggleHidden => {
                     self.controller.model.config.show_hidden = !self.controller.model.config.show_hidden;

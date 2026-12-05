@@ -19,20 +19,22 @@ mod windows_app {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
     use platform_windows::{
-        ContextMenuAction, ContextMenuState, DockWindowEvent, DockWindowHandler,
+        ContextMenuAction, ContextMenuState, DockIpcServer, DockWindowEvent, DockWindowHandler,
         EmergencyHotkeyGuard, LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard,
-        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard,
-        Win32WindowTracker, WinEventHookGuard, enable_per_monitor_v2, is_autostart_enabled,
-        primary_monitor_metrics, run_probe_dwm_visual, set_autostart_enabled,
+        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
+        WinEventHookGuard, enable_per_monitor_v2, is_autostart_enabled, primary_monitor_metrics,
+        run_probe_dwm_visual, set_autostart_enabled,
     };
     use shell_core::{
         DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, MonitorMetrics,
         ScreenRect,
     };
+    use shell_ipc::{DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message};
     use shell_ports::{AppBarHost, AppLauncher, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{DOCK_SHADOW_PAD_BOTTOM, DockRenderScene, DockUiState, HitResult};
@@ -215,6 +217,7 @@ mod windows_app {
         appbar: Win32AppBarHost,
         taskbar: TaskbarReplacementGuard,
         menu_styler: Win32MenuStylerGuard,
+        ipc_rx: Receiver<FinderMessage>,
         sentinel: SentinelGuard,
         last_tick: Instant,
         started_at: Instant,
@@ -386,6 +389,36 @@ mod windows_app {
             );
             cfg.tint_level = self.tint_override.map(|_| self.theme.tint_level);
             let _ = cfg.save(&self.config_path);
+        }
+
+        fn apply_theme_mode(
+            &mut self,
+            next_mode: DockThemeMode,
+            window: &mut LayeredDockWindow,
+            broadcast_to_finder: bool,
+        ) {
+            self.theme = DockTheme::from_mode(next_mode)
+                .with_overrides(self.theme.base_icon_size, self.theme.max_magnification)
+                .with_tint_level(self.tint_override);
+            self.menu_styler.set_dark_mode(self.theme.mode.is_dark());
+            self.save_config();
+            self.render_and_present(window);
+
+            if broadcast_to_finder {
+                let ipc_mode = if self.theme.mode.is_dark() {
+                    IpcThemeMode::Dark
+                } else {
+                    IpcThemeMode::Light
+                };
+                let _ = std::thread::Builder::new()
+                    .name("mako-dock-ipc-tx".to_string())
+                    .spawn(move || {
+                        let _ = send_dock_message(
+                            &default_pipe_name(),
+                            &DockMessage::ThemeChanged { mode: ipc_mode },
+                        );
+                    });
+            }
         }
 
         fn apply_appbar_if_enabled(&mut self) {
@@ -666,12 +699,7 @@ mod windows_app {
                                 DockThemeMode::DynamicLight => DockThemeMode::DynamicDark,
                                 DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
                             };
-                            self.theme = DockTheme::from_mode(next_mode)
-                                .with_overrides(self.theme.base_icon_size, self.theme.max_magnification)
-                                .with_tint_level(self.tint_override);
-                            self.menu_styler.set_dark_mode(self.theme.mode.is_dark());
-                            self.save_config();
-                            self.render_and_present(window);
+                            self.apply_theme_mode(next_mode, window, true);
                         }
                         ContextMenuAction::ExitShell => {
                             self.taskbar.restore();
@@ -686,6 +714,23 @@ mod windows_app {
                             self.wake_animation(window);
                         }
                         self.render_and_present(window);
+                    }
+                }
+                DockWindowEvent::IpcWake => {
+                    while let Ok(msg) = self.ipc_rx.try_recv() {
+                        if let FinderMessage::ThemeChanged { mode } = msg {
+                            let want_dark = matches!(mode, IpcThemeMode::Dark);
+                            let next_mode = match (self.theme.mode.is_dynamic(), want_dark) {
+                                (true, true) => DockThemeMode::DynamicDark,
+                                (true, false) => DockThemeMode::DynamicLight,
+                                (false, true) => DockThemeMode::Dark,
+                                (false, false) => DockThemeMode::Light,
+                            };
+                            if self.theme.mode != next_mode {
+                                // Apply without re-broadcasting to avoid Dock <-> Finder IPC loops.
+                                self.apply_theme_mode(next_mode, window, false);
+                            }
+                        }
                     }
                 }
                 DockWindowEvent::DisplayOrWallpaperChanged => {
@@ -803,6 +848,8 @@ mod windows_app {
         );
 
         let menu_styler = Win32MenuStylerGuard::install(theme.mode.is_dark());
+        let (ipc_tx, ipc_rx) = mpsc::channel();
+        let _ipc_server = DockIpcServer::start(ipc_tx, window.ipc_wake_handle());
 
         let pixel_count = (rect.width as usize) * (rect.height as usize);
         let mut app = DockApp {
@@ -826,6 +873,7 @@ mod windows_app {
             appbar,
             taskbar,
             menu_styler,
+            ipc_rx,
             sentinel: SentinelGuard::spawn(),
             last_tick: Instant::now(),
             started_at: Instant::now(),
