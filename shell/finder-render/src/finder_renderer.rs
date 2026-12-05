@@ -1529,7 +1529,14 @@ impl FinderRenderer {
             canvas.blit_bitmap(bmp, rect, 1.0);
             return;
         }
-        // Prefer crisp macOS-style SDF icons for common media/doc/code/archive types;
+        // 1. Live framed thumbnail preview for images & PDFs once ready in LRU cache.
+        if let Some(thumb_key) = entry.thumbnail_cache_key()
+            && let Some(thumb_bmp) = os_icons.get(&thumb_key)
+        {
+            canvas.blit_bitmap(thumb_bmp, rect, 1.0);
+            return;
+        }
+        // 2. Crisp macOS Tahoe procedural SDF icons for common media/doc/code/archive types;
         // defer to OS Shell icons for applications (`.exe`/`.ico`/`.lnk`) and unknown extensions.
         let variant = FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension);
         if variant.is_macos_styled() {
