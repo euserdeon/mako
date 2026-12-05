@@ -27,17 +27,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKPATTERN,
+    GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
+    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKPATTERN,
     SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_DISABLED,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -132,6 +133,13 @@ pub trait DockWindowHandler {
     /// same identity constitutes a click.
     fn click_target(&self, _local_x: f32, _local_y: f32) -> Option<u64> {
         None
+    }
+    /// Whether a left press at this point should activate the Dock's input window. Windows only
+    /// lets the foreground process hand the foreground on, so a press that will launch or focus
+    /// an app makes the Dock foreground first; a press on the already active app (which then
+    /// minimizes it) or on empty space must not.
+    fn activates_on_press(&self, _local_x: f32, _local_y: f32) -> bool {
+        false
     }
     fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent);
 }
@@ -537,6 +545,31 @@ impl DockHitRegion {
     }
 }
 
+/// The app that was in the foreground before an icon press activated the Dock's input window.
+///
+/// Used only to give the foreground straight back when the gesture produced nothing (cancelled
+/// press, missing target, failed launch). It acts only while the Dock input still owns the
+/// foreground, so it can never take focus away from an app the user or a launch activated.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FocusReturn {
+    input: isize,
+    previous: isize,
+}
+
+impl FocusReturn {
+    pub fn restore(self) {
+        if self.previous == 0 {
+            return;
+        }
+        // SAFETY: Read-only foreground query; `SetForegroundWindow` on a stale HWND just fails.
+        unsafe {
+            if GetForegroundWindow().0 as isize == self.input {
+                let _ = SetForegroundWindow(HWND(self.previous as *mut c_void));
+            }
+        }
+    }
+}
+
 /// Result of a left-button release over the Dock's input window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClickOutcome {
@@ -580,6 +613,7 @@ pub struct LayeredDockWindow {
     context_menu_open: bool,
     press_target: Option<u64>,
     mouse_down: bool,
+    focus_return: FocusReturn,
 }
 
 impl LayeredDockWindow {
@@ -609,11 +643,12 @@ impl LayeredDockWindow {
             RegisterClassExW(&wc);
         }
 
-        // Neither the visual nor the input window ever activates: the Dock must not take the
-        // foreground from the user's app. Clicks still count as this process's last input,
-        // which is what lets the launch/focus workers hand the foreground to the target app.
+        // The visual window never activates. The invisible input window activates only on a
+        // press that will launch or focus an app (see `activates_on_press`): Windows lets only
+        // the foreground process pass the foreground on, and without it the clicked app opens
+        // behind the active window or just flashes its taskbar button.
         let visual_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let input_style = visual_style;
+        let input_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         let create_window = |base: WINDOW_EX_STYLE, style, title, window_style| {
             // SAFETY: Creates an owned top-level window on the Dock UI thread.
             unsafe {
@@ -755,6 +790,7 @@ impl LayeredDockWindow {
             context_menu_open: false,
             press_target: None,
             mouse_down: false,
+            focus_return: FocusReturn::default(),
         })
     }
 
@@ -765,6 +801,12 @@ impl LayeredDockWindow {
     /// Invisible, never-activating HWND that receives clicks over the Dock's hit region.
     pub fn input_hwnd(&self) -> HWND {
         self.input_hwnd
+    }
+
+    /// Hands the foreground back to the pre-press app if this click activated the Dock and then
+    /// resolved to nothing.
+    pub fn focus_return(&self) -> FocusReturn {
+        self.focus_return
     }
 
     pub fn ipc_wake_handle(&self) -> DockWakeHandle {
@@ -1496,7 +1538,28 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => {
-            // The Dock never takes the foreground away from the user's app.
+            if hwnd == ctx.window.input_hwnd && (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN {
+                let mut pt = POINT::default();
+                // SAFETY: Reads the cursor and maps it into the input window's client area.
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                }
+                let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, pt.x, pt.y);
+                if ctx.handler.activates_on_press(lx, ly) {
+                    // SAFETY: Read-only query of the app that owns the foreground before the press.
+                    let previous = unsafe { GetForegroundWindow() };
+                    ctx.window.focus_return = FocusReturn {
+                        input: ctx.window.input_hwnd.0 as isize,
+                        previous: if previous == ctx.window.input_hwnd {
+                            ctx.window.focus_return.previous
+                        } else {
+                            previous.0 as isize
+                        },
+                    };
+                    return LRESULT(MA_ACTIVATE as isize);
+                }
+            }
             return LRESULT(MA_NOACTIVATE as isize);
         }
         WM_NCHITTEST => {
@@ -1570,6 +1633,9 @@ unsafe extern "system" fn dock_wnd_proc(
             if dock_click_outcome(press_target, release_target, synthetic) == ClickOutcome::Emit {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::LeftClick(lx, ly));
+            } else if press_target.is_some() {
+                // Cancelled press (released off the icon): give the foreground straight back.
+                ctx.window.focus_return.restore();
             }
             return LRESULT(0);
         }

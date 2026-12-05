@@ -28,9 +28,9 @@ mod windows_app {
         DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay,
         LayeredDockWindow, SettingsWindow, SingleInstanceGuard, TaskbarReplacementGuard,
         Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
-        WinEventHookGuard, enable_per_monitor_v2, is_autostart_enabled, primary_monitor_metrics,
-        run_probe_dwm_visual, set_autostart_enabled, spawn_launch_app, spawn_open_or_launch_finder,
-        windows_apps_use_dark_theme,
+        WinEventHookGuard, enable_per_monitor_v2, is_active_window, is_autostart_enabled,
+        primary_monitor_metrics, run_probe_dwm_visual, set_autostart_enabled, spawn_launch_app,
+        spawn_open_or_launch_finder, windows_apps_use_dark_theme,
     };
     use shell_core::{
         Appearance, DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, GlassMode,
@@ -332,6 +332,11 @@ mod windows_app {
     }
 
     impl DockApp {
+        fn is_finder(item: &shell_core::DockItem) -> bool {
+            item.app_id.eq_ignore_ascii_case("mako-finder")
+                || item.exec.eq_ignore_ascii_case("mako-finder.exe")
+        }
+
         fn compute_window_rect(
             monitor: MonitorMetrics,
             canvas_w: u32,
@@ -666,6 +671,20 @@ mod windows_app {
             )
         }
 
+        fn activates_on_press(&self, local_x: f32, local_y: f32) -> bool {
+            let HitResult::Item(idx) = DockUiState::hit_test(&self.scene, local_x, local_y) else {
+                return false;
+            };
+            let Some(item) = self.model.items().get(idx) else {
+                return false;
+            };
+            // A click on the app that is already active minimizes it: the Dock must not take
+            // the foreground first. Every other icon launches or focuses an app.
+            !item
+                .primary_window()
+                .is_some_and(|window| !Self::is_finder(item) && is_active_window(window))
+        }
+
         fn click_target(&self, local_x: f32, local_y: f32) -> Option<u64> {
             match DockUiState::hit_test(&self.scene, local_x, local_y) {
                 HitResult::Item(idx) => {
@@ -798,14 +817,15 @@ mod windows_app {
                     if let HitResult::Item(idx) = hit {
                         let Some(item) = self.model.items().get(idx) else {
                             trace.record(format_args!("no command: icon slot no longer exists"));
+                            window.focus_return().restore();
                             return;
                         };
                         trace.record(format_args!(
                             "item={:?} target={:?}",
                             item.app_id, item.exec
                         ));
-                        let is_finder = item.app_id.eq_ignore_ascii_case("mako-finder")
-                            || item.exec.eq_ignore_ascii_case("mako-finder.exe");
+                        let is_finder = Self::is_finder(item);
+                        let focus_return = window.focus_return();
                         let finder_window = item.primary_window();
                         self.ui.trigger_bounce(idx);
                         self.wake_animation(window);
@@ -851,13 +871,14 @@ mod windows_app {
                                 args,
                                 trace,
                                 finder_window,
+                                focus_return,
                             );
                             return;
                         }
                         if let Some(cmd) = self.model.click_action(idx) {
                             match cmd {
                                 DockCommand::LaunchApp { exec, args } => {
-                                    spawn_launch_app(exec, args, trace);
+                                    spawn_launch_app(exec, args, trace, focus_return);
                                 }
                                 DockCommand::FocusOrToggleWindow(win_id) => {
                                     self.tracker.focus_from_dock(win_id, trace);
@@ -872,6 +893,7 @@ mod windows_app {
                             trace.record(format_args!(
                                 "no command: item has no HWND or launch target"
                             ));
+                            focus_return.restore();
                         }
                     } else {
                         trace.record(format_args!("no command: click did not hit an app icon"));

@@ -103,13 +103,13 @@ pub use taskbar::{
 };
 #[cfg(windows)]
 pub use tracker::{
-    AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, spawn_launch_app,
-    spawn_open_or_launch_finder,
+    AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window,
+    spawn_launch_app, spawn_open_or_launch_finder,
 };
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;
 #[cfg(windows)]
 pub use window::{
     ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,
-    LayeredDockWindow,
+    FocusReturn, LayeredDockWindow,
 };

@@ -40,6 +40,7 @@ use crate::DockLaunchTrace;
 use crate::dock_capture::CaptureSource;
 use crate::dwm_capture::WakeEvent;
 use crate::taskbar::TaskbarEnforceHandle;
+use crate::window::FocusReturn;
 
 /// Custom window message posted to the Dock HWND whenever `AsyncWindowTracker` publishes a fresh snapshot.
 pub const WM_APP_WINDOWS_READY: u32 = 0x8000 + 10;
@@ -153,8 +154,9 @@ impl Drop for OwnedHandle {
 
 /// Lets whichever process ends up owning the launched or focused window take the foreground.
 ///
-/// The Dock never activates, but a click on it is this process's last input event, which is the
-/// documented condition for passing foreground rights on. Granting them to any process covers
+/// A press on a launching icon activates the Dock's input window (see `activates_on_press`), so
+/// this process owns the foreground, the documented condition for passing it on. Granting it to
+/// any process covers
 /// targets the Shell reaches indirectly: single-instance apps that forward the request to an
 /// already running copy, packaged apps started by the activation broker, and Finder over its
 /// pipe. Windows revokes the grant at the user's next input, and nothing ever takes the
@@ -165,7 +167,12 @@ fn grant_foreground_for_click() {
 }
 
 /// Launches a Dock item through the Shell on a detached STA worker so it cannot stall the Dock.
-pub fn spawn_launch_app(exec: String, args: Vec<String>, trace: DockLaunchTrace) {
+pub fn spawn_launch_app(
+    exec: String,
+    args: Vec<String>,
+    trace: DockLaunchTrace,
+    focus_return: FocusReturn,
+) {
     grant_foreground_for_click();
     let worker = std::thread::Builder::new()
         .name("mako-dock-launch".into())
@@ -175,10 +182,13 @@ pub fn spawn_launch_app(exec: String, args: Vec<String>, trace: DockLaunchTrace)
                 "CoInitializeEx HRESULT=0x{:08X}",
                 com.status.0
             ));
-            let _ = launch_through_shell(&exec, &args, Some(trace));
+            if launch_through_shell(&exec, &args, Some(trace)).is_err() {
+                focus_return.restore();
+            }
         });
     if let Err(err) = worker {
         trace.record(format_args!("launch worker spawn failed: {err}"));
+        focus_return.restore();
     }
 }
 
@@ -191,6 +201,7 @@ pub fn spawn_open_or_launch_finder(
     args: Vec<String>,
     trace: DockLaunchTrace,
     existing_window: Option<WindowId>,
+    focus_return: FocusReturn,
 ) {
     grant_foreground_for_click();
     let worker = std::thread::Builder::new()
@@ -212,10 +223,13 @@ pub fn spawn_open_or_launch_finder(
                 "CoInitializeEx HRESULT=0x{:08X}",
                 com.status.0
             ));
-            let _ = launch_through_shell(&resolved_exec, &args, Some(trace));
+            if launch_through_shell(&resolved_exec, &args, Some(trace)).is_err() {
+                focus_return.restore();
+            }
         });
     if let Err(err) = worker {
         trace.record(format_args!("Finder worker spawn failed: {err}"));
+        focus_return.restore();
     }
 }
 
@@ -287,9 +301,9 @@ impl AppLauncher for Win32WindowTracker {
     }
 }
 
-/// True when `id` is the foreground window and not minimized. The Dock never activates, so the
-/// foreground at click time is still the user's app.
-fn is_active_window(id: WindowId) -> bool {
+/// True when `id` is the foreground window and not minimized. A press on that app's icon does
+/// not activate the Dock, so at click time the foreground is still the app itself.
+pub fn is_active_window(id: WindowId) -> bool {
     let hwnd = HWND(id.0 as *mut c_void);
     // SAFETY: Read-only window state queries.
     unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() }
