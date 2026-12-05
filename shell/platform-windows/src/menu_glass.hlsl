@@ -1,13 +1,15 @@
 cbuffer MenuGlass : register(b0) {
-    float4 body;       // center.xy, half-size.xy
-    float4 stem;       // center.xy, half-size.xy
-    float4 geometry;   // DPI scale, body radius, stem smoothing, dark theme
+    float4 body;       // center.xy, half-size.xy of the morphing menu body
+    float4 stem;       // dock_origin_x, dock_lip_y, k_dock (capillary meniscus radius), k_neck (body-pearl merge radius)
+    float4 geometry;   // DPI scale, body radius, unused, dark theme
     float4 hover;      // center.xy, half-size.xy
     float4 lighting;   // key light.xy, hover radius, hover amount
     float4 tint;       // sRGB, tint strength
     float4 selection;  // sRGB blue, opacity
     float4 crop;       // desktop crop origin relative to popup, width and height
     float4 sampling;   // reciprocal texture size, rotation, has desktop
+    float4 morph_fx;   // open_alpha (0..1), mat_t (0..1), meniscus_active (0..1), unused
+    float4 bead;       // unified liquid pearl inside/detaching from neck: center.xy, radius, unused
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -21,28 +23,85 @@ float rounded_distance(float2 p, float2 half_size, float radius, bool squircle, 
         normal = sign_p * (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
         return max(q.x, q.y) - radius;
     }
+    float dist2 = length(q);
+    float2 norm2 = q / dist2 * sign_p;
+    float d2 = dist2 - radius;
     if (!squircle) {
-        float distance = length(q);
-        normal = q / distance * sign_p;
-        return distance - radius;
+        normal = norm2;
+        return d2;
+    }
+    // Automatically morph from a true spherical water drop (exponent 2) when radius fills the
+    // half-size into a crisp exponent-4 squircle as the droplet blooms into the menu card.
+    float round_ratio = radius / max(min(half_size.x, half_size.y), 1.0);
+    float sq_mix = 1.0 - smoothstep(0.58, 0.92, round_ratio);
+    if (sq_mix <= 0.001) {
+        normal = norm2;
+        return d2;
     }
     float2 q2 = q * q;
-    float distance = sqrt(sqrt(dot(q2, q2)));
-    float2 gradient = q * q2 / (distance * distance * distance);
+    float dist4 = sqrt(sqrt(dot(q2, q2)));
+    float2 gradient = q * q2 / (dist4 * dist4 * dist4);
     float slope = length(gradient);
-    normal = gradient * sign_p / slope;
-    return (distance - radius) / slope;
+    float2 norm4 = gradient * sign_p / slope;
+    float d4 = (dist4 - radius) / slope;
+    normal = normalize(lerp(norm2, norm4, sq_mix));
+    return lerp(d2, d4, sq_mix);
 }
 
+float smin_with_normal(
+    float d1,
+    float2 n1,
+    float d2,
+    float2 n2,
+    float k,
+    out float2 out_n
+) {
+    if (k <= 0.05) {
+        if (d1 <= d2) {
+            out_n = n1;
+            return d1;
+        }
+        out_n = n2;
+        return d2;
+    }
+    float h = saturate(0.5 + 0.5 * (d2 - d1) / k);
+    float2 merged = lerp(n2, n1, h);
+    out_n = merged * rsqrt(max(dot(merged, merged), 0.0001));
+    return lerp(d2, d1, h) - k * h * (1.0 - h);
+}
+
+// Single unified C1 distance field for the entire liquid mass:
+// 1) `body` (the Context Menu itself, temporarily assuming a spherical/teardrop form),
+// 2) `bead` (the neck/recoil mass continuously fused into `body` via `k_neck`),
+// 3) the horizontal Dock top edge (`y >= dock_lip_y`) merged via `k_dock` so a true concave
+//    capillary meniscus pulls tangentially out of the Dock without any separate floating oval.
 float menu_distance(float2 p, out float2 normal) {
     float d = rounded_distance(p - body.xy, body.zw, geometry.y, true, normal);
-    if (geometry.z > 0.05) {
-        float2 stem_normal;
-        float stem_d = rounded_distance(p - stem.xy, stem.zw, stem.w, false, stem_normal);
-        float h = saturate(0.5 + 0.5 * (stem_d - d) / geometry.z);
-        float2 merged = lerp(stem_normal, normal, h);
-        normal = merged * rsqrt(max(dot(merged, merged), 0.0001));
-        d = lerp(stem_d, d, h) - geometry.z * h * (1.0 - h);
+    if (bead.z > 0.15) {
+        float2 offset = p - bead.xy;
+        float len = max(length(offset), 0.0001);
+        float bead_d = len - bead.z;
+        float2 bead_n = offset / len;
+        d = smin_with_normal(d, normal, bead_d, bead_n, stem.w, normal);
+    }
+    if (stem.z > 0.15 && stem.y > 0.0) {
+        // Horizontal Dock shelf half-plane (`d = dock_lip_y - p.y`, outward normal = up).
+        // Gently confined horizontally around `dock_origin_x` so distant edges stay untouched.
+        float dx = max(abs(p.x - stem.x) - max(body.z, 44.0 * geometry.x), 0.0);
+        float dy = stem.y - p.y;
+        float2 shelf_n;
+        float shelf_d;
+        if (dx > 0.0 && dy > 0.0) {
+            shelf_d = length(float2(dx, dy));
+            shelf_n = float2(p.x >= stem.x ? dx : -dx, -dy) / max(shelf_d, 0.0001);
+        } else if (dx > dy) {
+            shelf_d = dx;
+            shelf_n = float2(p.x >= stem.x ? 1.0 : -1.0, 0.0);
+        } else {
+            shelf_d = dy;
+            shelf_n = float2(0.0, -1.0);
+        }
+        d = smin_with_normal(d, normal, shelf_d, shelf_n, stem.z, normal);
     }
     return d;
 }
@@ -70,9 +129,6 @@ float3 to_srgb(float3 rgb) {
 float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     float2 p = position.xy;
     float4 top = foreground.Load(int3(int2(p), 0));
-    if (top.a >= 1.0) {
-        return top;
-    }
     float highlight = 0.0;
     if (lighting.w > 0.001 && all(abs(p - hover.xy) < hover.zw + 0.5)) {
         float2 hover_normal;
@@ -82,16 +138,31 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
 
     float dpi = geometry.x;
     bool dark = geometry.w > 0.5;
+    float open_alpha = morph_fx.x > 0.0 ? saturate(morph_fx.x) : 1.0;
+    float mat_t = morph_fx.x > 0.0 ? saturate(morph_fx.y) : 1.0;
+    float meniscus_active = morph_fx.x > 0.0 ? saturate(morph_fx.z) : 0.0;
+    float dock_lip_y = stem.y;
     float2 normal;
     float d = menu_distance(p, normal);
+
+    // One continuous, spatially and temporally smooth optical material field across the entire
+    // unified liquid mass (body, neck, capillary meniscus, and pearl) — zero material jumps!
+    float y_cont = (dock_lip_y > 0.0 && meniscus_active > 0.001)
+        ? smoothstep(dock_lip_y + 2.0 * dpi, dock_lip_y - 44.0 * dpi, p.y)
+        : 1.0;
+    float frost_mix = lerp(mat_t * lerp(1.0, 0.62, meniscus_active), mat_t, y_cont);
     float coverage = saturate(0.5 - d);
     float d_dip = d / dpi;
-    // Wide, soft outer elevation shadow + subtle contact shadow so the menu visibly floats
-    // over dark backdrops while feathering cleanly to 0 before the 32-dip window border.
+    // Wide, soft outer elevation shadow + subtle contact shadow. Softly suppress shadow right
+    // along the Dock's top bevel while the capillary meniscus is fused into the Dock so there
+    // is never a dark smudge separating the emerging glass from the Dock lip.
     float wide_sh = saturate(1.0 - max(0.0, d_dip - normal.y * 4.5) / 27.0);
     float tight_sh = saturate(1.0 - max(0.0, d_dip - normal.y * 2.0) / 10.5);
+    float lip_shadow_mask = (dock_lip_y > 0.0 && meniscus_active > 0.001)
+        ? lerp(1.0, smoothstep(dock_lip_y + 1.0 * dpi, dock_lip_y - 10.0 * dpi, p.y), meniscus_active)
+        : 1.0;
     float shadow_alpha = ((dark ? 0.24 : 0.26) * wide_sh * wide_sh * wide_sh
-        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh) * (1.0 - coverage);
+        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh) * (1.0 - coverage) * lip_shadow_mask;
     float4 glass = float4(0.0, 0.0, 0.0, shadow_alpha);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
@@ -110,12 +181,16 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             float cos_i = sqrt(1.0 - sin_i * sin_i);
             float cos_t = sqrt(1.0 - sin_t * sin_t);
             float bend = (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
-            float2 offset = -normal * bend * (38.0 * dpi);
+            // Smoothly scale optical ray travel with local droplet thickness so small pearls and
+            // narrow necks refract proportionally with clean, jewel-like clarity (no dark core).
+            float size_scale = saturate(min(body.z, body.w) / (34.0 * dpi));
+            float ray_scale = lerp(0.58, 1.0, lerp(size_scale, 1.0, y_cont));
+            float2 offset = -normal * bend * (38.0 * dpi * ray_scale);
             float2 center = p + offset;
 
-            // 9-tap Gaussian-weighted frosted blur in the readable interior, tightening sharply on
-            // the curved squircle meniscus so lens refraction and dispersion stay crisp and wet.
-            float blur = lerp(dark ? 2.8 : 3.2, 0.50, edge2) * dpi;
+            // 9-tap Gaussian-weighted frosted blur in the readable interior, tightening smoothly
+            // toward the Dock's crystal clarity as the droplet emerges or re-absorbs.
+            float blur = lerp(dark ? 2.8 : 3.2, 0.50, edge2) * dpi * lerp(0.45, 1.0, frost_mix);
             float2 d_in = float2(0.48, 0.48) * blur;
             float3 middle = sample_desktop(center);
             float3 ring_in = sample_desktop(center + float2( d_in.x,  d_in.y))
@@ -152,29 +227,34 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             float3 weights = float3(0.2126, 0.7152, 0.0722);
             if (dark) {
                 through = saturate(lerp(dot(through, weights), through, 1.20));
-                float3 linear_rgb = lerp(to_linear(through), to_linear(tint.rgb), tint.a * 0.24);
+                float3 linear_rgb = lerp(
+                    to_linear(through),
+                    to_linear(tint.rgb),
+                    tint.a * 0.24 * lerp(0.35, 1.0, frost_mix)
+                );
                 float luma = dot(linear_rgb, weights);
                 // Keep deep colors and limit bright backgrounds behind the white labels.
                 float highlights = max(0.0, luma - 0.060);
                 float compressed = luma - highlights + 0.11 * highlights / (0.11 + highlights);
-                linear_rgb *= compressed / max(luma, 0.0001);
+                float comp_luma = lerp(luma, compressed, frost_mix);
+                linear_rgb *= comp_luma / max(luma, 0.0001);
                 color = to_srgb(saturate(linear_rgb));
             } else {
                 // Boost vibrancy and apply a clean optical transmission lift so dark/mid
                 // backdrops stay responsive and translucent instead of flattening into gray.
                 float luma_srgb = dot(through, weights);
-                float3 vivid = saturate(lerp(luma_srgb, through, 1.34));
-                float3 lifted = lerp(vivid, sqrt(max(vivid, 0.0)), 0.44);
+                float3 vivid = saturate(lerp(luma_srgb, through, lerp(1.24, 1.34, frost_mix)));
+                float3 lifted = lerp(vivid, sqrt(max(vivid, 0.0)), lerp(0.20, 0.44, frost_mix));
 
-                // Microscopic optical crystal-ice white (avoids flat neutral cement gray on
-                // uniform #202020-#606060 backdrops while preserving high dark-text contrast).
+                // One continuous frost gradient from crystal-clear Dock glass (`0.12`) up into
+                // the luminous ice-crystal menu card (`0.465`) — zero visible split between parts!
                 float3 ice_frost = tint.rgb * float3(0.988, 0.996, 1.0);
-                float frost = lerp(0.465, 0.36, edge2 * edge);
+                float frost = lerp(0.12, lerp(0.465, 0.36, edge2 * edge), frost_mix);
                 color = lerp(lifted, ice_frost, frost);
 
-                // Curved studio softbox reflection sweeping organically across the upper-left
-                // convex surface so even solid #202020 reads as polished, wet curved glass.
-                float2 u_cap = (p - body.xy) / max(body.zw, 1.0);
+                // Curved studio softbox reflection computed smoothly over the unified liquid mass
+                // so illumination flows continuously across body, neck, meniscus, and pearl.
+                float2 u_cap = clamp((p - body.xy) / max(body.zw, 22.0 * dpi), -1.15, 1.15);
                 float diag_tl = u_cap.x * 0.56 + u_cap.y * 0.83;
                 float curved_arc = diag_tl + 0.28 * (u_cap.x * u_cap.x - 0.35)
                     + 0.14 * (u_cap.y * u_cap.y);
@@ -190,15 +270,14 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                     * (0.50 + 0.50 * saturate(-normal.y * 0.65 - normal.x * 0.35 + 0.35));
                 float3 studio_tint = float3(0.975, 0.992, 1.0);
                 float3 ice_edge_tint = float3(0.91, 0.968, 1.0);
-                float studio_light = 0.055 + 0.145 * studio_sweep + 0.105 * crescent + counter_bounce;
+                float studio_light = (0.055 + 0.145 * studio_sweep + 0.105 * crescent + counter_bounce)
+                    * lerp(0.35, 1.0, frost_mix);
                 color = lerp(color, studio_tint, saturate(studio_light));
-                color = lerp(color, ice_edge_tint, saturate(fresnel_bevel));
+                color = lerp(color, ice_edge_tint, saturate(fresnel_bevel * lerp(0.65, 1.0, frost_mix)));
             }
         }
 
-        // Two-layer thick-glass edge optics (iOS 26 crystal depth, zero dark inner pillow):
-        // Layer 1: razor-sharp outer specular wire peaking at opposite diagonal corners.
-        // Layer 2: soft internal caustic band refracted inside the bevel, focused on opposite corners.
+        // Two-layer thick-glass edge optics unified across the entire liquid surface.
         float across = dot(normal, lighting.xy);
         float diagonal = abs(across);
         float diag2 = diagonal * diagonal;
@@ -214,7 +293,9 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float caustic_t = saturate(1.0 - abs(depth - 5.6) / 4.4);
         float caustic_bell = caustic_t * caustic_t * (3.0 - 2.0 * caustic_t);
         float caustic_focus = (0.16 + 0.84 * diag2) * (0.34 + 0.66 * corner) * opp_balance;
-        float inner_caustic = (dark ? 0.16 : 0.30) * caustic_bell * caustic_focus;
+        // Fade inner caustic smoothly with `frost_mix` so narrow necks/pearls stay clean crystal.
+        float inner_caustic = (dark ? 0.16 : 0.30) * caustic_bell * caustic_focus
+            * smoothstep(0.35, 0.90, frost_mix);
 
         float3 caustic_tint = dark ? float3(0.94, 0.97, 1.0) : float3(0.93, 0.978, 1.0);
         float3 rim_tint = dark ? float3(1.0, 1.0, 1.0) : float3(0.985, 0.996, 1.0);
@@ -225,5 +306,16 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float accent = highlight * selection.a * coverage;
         glass = float4(selection.rgb * accent, accent) + glass * (1.0 - accent);
     }
+    glass *= open_alpha;
+    if (stem.z > 0.15 && dock_lip_y > 0.0) {
+        // Whenever the virtual Dock shelf half-plane participates in the unified SDF, ALWAYS
+        // mask pixels below `dock_lip_y` cleanly at 100% strength so the half-plane never flashes
+        // over the Dock as `k_dock` tapers to 0.
+        float lip_fade = 1.0 - smoothstep(dock_lip_y - 0.5 * dpi, dock_lip_y + 2.0 * dpi, p.y);
+        glass *= lip_fade;
+    }
+    // Exact subpixel-AA GPU clipping of text/icons/separators inside the unified liquid silhouette
+    // + synchronized fade on close (eliminates per-frame CPU mask rasterization & close re-blits!).
+    top *= coverage * open_alpha;
     return top + glass * (1.0 - top.a);
 }

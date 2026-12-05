@@ -179,9 +179,9 @@ pub(crate) struct CropLock<'a>(&'a IDXGIKeyedMutex);
 
 impl<'a> CropLock<'a> {
     pub(crate) fn acquire(mutex: &'a IDXGIKeyedMutex) -> Result<Option<Self>> {
-        // SAFETY: The live resource uses key 0 on both devices. Check the raw HRESULT
-        // because WAIT_TIMEOUT is also a nonnegative value on this API.
-        let status = unsafe { (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, 8) };
+        // SAFETY: The live resource uses key 0 on both devices. Keep wait <= 1 ms so a busy
+        // capture worker can never blow the 8.33 ms 120 Hz UI frame budget.
+        let status = unsafe { (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, 1) };
         match status.0 {
             0 => Ok(Some(Self(mutex))),
             0x102 => Ok(None), // WAIT_TIMEOUT
@@ -473,6 +473,7 @@ impl CaptureClient {
 pub(crate) struct State {
     clients: [Option<CaptureClient>; 2],
     next_generation: u64,
+    pub(crate) refresh_epoch: u64,
     pub(crate) stop: bool,
 }
 
@@ -590,6 +591,7 @@ impl DockCapture {
             state: Mutex::new(State {
                 clients: [Some(CaptureClient::new(hwnd, 0)), None],
                 next_generation: 1,
+                refresh_epoch: 0,
                 stop: false,
             }),
             wake: Condvar::new(),
@@ -633,6 +635,7 @@ impl DockCapture {
             state: Mutex::new(State {
                 clients: [Some(CaptureClient::new(hwnd, 0)), None],
                 next_generation: 1,
+                refresh_epoch: 0,
                 stop: false,
             }),
             wake: Condvar::new(),
@@ -660,6 +663,15 @@ impl DockCapture {
 
     pub(crate) fn source(&self) -> CaptureSource {
         self.source.clone()
+    }
+
+    pub(crate) fn request_visual_refresh(&self) {
+        let shared = &self.source.0.shared;
+        if let Ok(mut state) = shared.state.lock() {
+            state.refresh_epoch = state.refresh_epoch.wrapping_add(1);
+            drop(state);
+            shared.notify();
+        }
     }
 
     pub(crate) fn request(&self, region: ScreenRect, capacity: (u32, u32)) {

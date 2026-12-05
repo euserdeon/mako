@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use shell_core::{DockTheme, DockThemeMode, ScreenRect};
-use tidal_glass::math::{
-    ColorRgb, Spring1D, SpringParams, Vec2, sdf_rounded_squircle_with_grad, smin_poly_with_grad,
-};
+use tidal_glass::math::{ColorRgb, Spring1D, SpringParams, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{
     GlassShape, blend_premul_over, pack_premul_argb, render_squircle_mask_band,
 };
@@ -455,17 +453,40 @@ enum MenuPresenter {
     Layered(DibSurface),
 }
 
-#[derive(Default)]
 struct MorphTiming {
     start: Option<Instant>,
     eighth: Option<Instant>,
     last: Option<Instant>,
+    gaps_us: [u32; 128],
+    gap_count: usize,
+}
+
+impl Default for MorphTiming {
+    fn default() -> Self {
+        Self {
+            start: None,
+            eighth: None,
+            last: None,
+            gaps_us: [0; 128],
+            gap_count: 0,
+        }
+    }
 }
 
 impl MorphTiming {
     fn record(&mut self, frame: u32, now: Instant, first: u32) {
         if frame == first {
             self.start = Some(now);
+            self.last = Some(now);
+            return;
+        }
+        if frame > first
+            && let Some(prev) = self.last
+            && self.gap_count < self.gaps_us.len()
+        {
+            let gap = now.saturating_duration_since(prev).as_micros().min(u32::MAX as u128) as u32;
+            self.gaps_us[self.gap_count] = gap;
+            self.gap_count += 1;
         }
         if frame == first + 7 {
             self.eighth = Some(now);
@@ -488,6 +509,29 @@ impl MorphTiming {
 
     fn fps(&self, frames: u32, first: u32) -> f64 {
         self.rate(self.last, frames.saturating_sub(first))
+    }
+
+    /// Returns `(p50_ms, p95_ms, p99_ms, max_ms, dropped_count)` across recorded frame intervals.
+    fn pacing_stats(&self, drop_threshold_us: u32) -> (f64, f64, f64, f64, usize) {
+        if self.gap_count == 0 {
+            return (0.0, 0.0, 0.0, 0.0, 0);
+        }
+        let mut sorted = [0u32; 128];
+        let n = self.gap_count;
+        sorted[..n].copy_from_slice(&self.gaps_us[..n]);
+        sorted[..n].sort_unstable();
+        let at = |num: usize, den: usize| -> f64 {
+            let idx = ((n - 1) * num / den).min(n - 1);
+            sorted[idx] as f64 / 1000.0
+        };
+        let dropped = sorted[..n].iter().filter(|&&g| g > drop_threshold_us).count();
+        (
+            at(50, 100),
+            at(95, 100),
+            at(99, 100),
+            sorted[n - 1] as f64 / 1000.0,
+            dropped,
+        )
     }
 }
 
@@ -512,17 +556,31 @@ struct GlassMenuRuntime {
     glass_mask: Vec<u32>,
     palette: MenuPalette,
     mode: DockThemeMode,
-    /// Real liquid open morph springs: organic teardrop pull + surface-tension jelly wobble!
+    dock_origin_x: f32,
+    dock_lip_y: f32,
+    /// Subtle droplet-from-Dock open springs + fast minimal fade-out close state.
+    morph_lift: Spring1D,
     morph_w: Spring1D,
     morph_h: Spring1D,
     morph_elapsed: f32,
     morph_settled: bool,
+    closing: bool,
+    close_elapsed: f32,
+    close_start_w: f32,
+    close_start_h: f32,
+    close_start_cx: f32,
+    close_start_bottom: f32,
+    close_start_radius: f32,
+    overlay_is_empty: bool,
     last_tick: Instant,
-    /// Real FPS / frame-time telemetry recorded cleanly once on menu dismiss.
+    frame_period_us: u32,
+    /// Real FPS / frame-pacing telemetry (`p50/p95/p99/dropped`) recorded separately for open & close.
     open_prep_us: u64,
     morph_timing: MorphTiming,
+    close_timing: MorphTiming,
     first_timed_frame: u32,
     morph_frames: u32,
+    close_frames: u32,
     first_live_opening_frame: Option<u32>,
     morph_us_sum: u64,
     morph_us_max: u64,
@@ -536,6 +594,44 @@ struct GlassMenuRuntime {
 }
 
 impl GlassMenuRuntime {
+    fn begin_close(&mut self) {
+        if self.closing {
+            return;
+        }
+        let base_bottom = self.capsule_y + self.capsule_h;
+        let final_cx = self.capsule_x + self.capsule_w * 0.5;
+        let snapshot = compute_liquid_morph_frame(LiquidMorphInput {
+            settled: self.morph_settled,
+            elapsed: self.morph_elapsed,
+            lift: self.morph_lift.value,
+            morph_w: self.morph_w.value,
+            morph_h: self.morph_h.value,
+            final_cx,
+            base_bottom,
+            capsule_w: self.capsule_w,
+            capsule_h: self.capsule_h,
+            corner_radius: self.corner_radius,
+            dock_origin_x: self.dock_origin_x,
+            dock_lip_y: self.dock_lip_y,
+            scale: self.scale,
+        });
+        self.closing = true;
+        self.close_elapsed = 0.0;
+        self.close_start_w = snapshot.body.half_size.x * 2.0;
+        self.close_start_h = snapshot.body.half_size.y * 2.0;
+        self.close_start_cx = snapshot.body.center.x;
+        self.close_start_bottom = snapshot.body.center.y + snapshot.body.half_size.y;
+        self.close_start_radius = snapshot.body.corner_radius;
+        self.last_tick = Instant::now();
+        self.animating = true;
+        self.hover_alpha.set_target(0.0);
+        // SAFETY: Release mouse capture immediately so outside clicks interact with other windows
+        // without waiting for the brief 110 ms fade-out to complete.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+
     fn hit_row(&self, lx: i32, ly: i32) -> Option<usize> {
         let pad_x = self.inset.round() as i32;
         let left = self.capsule_x.round() as i32 + pad_x;
@@ -622,41 +718,57 @@ impl GlassMenuRuntime {
         self.set_hovered_row(Some(next));
     }
 
-    fn step_and_present(&mut self, frame_period: Option<Duration>) -> bool {
+    fn step_and_present(&mut self, frame_period: Option<Duration>, vsync: bool) -> bool {
         let now = Instant::now();
-        // A triple-buffered swap chain initially has a spare slot. Its first two wakes can
-        // be close together, but each submitted frame still represents one display interval.
         let dt = frame_period
             .unwrap_or(now - self.last_tick)
             .as_secs_f32()
             .clamp(0.002, 0.025);
         self.last_tick = now;
 
-        // Silky, viscous Liquid Glass springs (`zeta ~= 0.86` -> fluid teardrop morph & settle
-        // with almost ZERO rubbery jelly bounce; both height AND width move continuously from
-        // Frame #1 so the opening never feels frozen or stepped!):
+        // Smooth C-infinity viscous Liquid Glass springs (`zeta ~= 0.88`, ZERO mid-flight target
+        // jump!): height gently leads width so the droplet naturally unfolds from the Dock lip
+        // into the concentric squircle in one fluid, unhurried Apple-grade motion (~255 ms).
+        const MORPH_LIFT_PARAMS: SpringParams = SpringParams {
+            stiffness: 420.0,
+            damping: 36.0,
+        };
         const MORPH_H_PARAMS: SpringParams = SpringParams {
-            stiffness: 540.0,
-            damping: 40.0,
+            stiffness: 460.0,
+            damping: 38.0,
         };
         const MORPH_W_PARAMS: SpringParams = SpringParams {
-            stiffness: 350.0,
-            damping: 33.0,
+            stiffness: 355.0,
+            damping: 33.5,
         };
 
-        let was_morphing = !self.morph_settled;
+        let is_closing = self.closing;
+        let was_opening = !is_closing && !self.morph_settled;
         let mut moving = false;
-        if !self.morph_settled {
+        if is_closing {
+            self.close_elapsed += dt;
+            if self.close_elapsed >= CLOSE_MORPH_DURATION {
+                self.close_elapsed = CLOSE_MORPH_DURATION;
+                self.done.store(true, Ordering::Release);
+            } else {
+                moving = true;
+            }
+        } else if !self.morph_settled {
             self.morph_elapsed += dt;
+            self.morph_lift.step(dt, MORPH_LIFT_PARAMS);
             self.morph_h.step(dt, MORPH_H_PARAMS);
             self.morph_w.step(dt, MORPH_W_PARAMS);
-            let w_done = (self.morph_w.target - self.morph_w.value).abs() < 0.30
-                && self.morph_w.velocity.abs() < 2.5;
-            let h_done = (self.morph_h.target - self.morph_h.value).abs() < 0.30
-                && self.morph_h.velocity.abs() < 2.5;
-            if self.morph_elapsed >= 0.04 && w_done && h_done {
-                self.morph_w = Spring1D::new(self.morph_w.target);
-                self.morph_h = Spring1D::new(self.morph_h.target);
+
+            let lift_done = (1.0 - self.morph_lift.value).abs() < 0.004
+                && self.morph_lift.velocity.abs() < 0.05;
+            let w_done = (self.capsule_w - self.morph_w.value).abs() < 0.28
+                && self.morph_w.velocity.abs() < 2.2;
+            let h_done = (self.capsule_h - self.morph_h.value).abs() < 0.28
+                && self.morph_h.velocity.abs() < 2.2;
+            if self.morph_elapsed >= 0.20 && lift_done && w_done && h_done {
+                self.morph_lift = Spring1D::new(1.0);
+                self.morph_w = Spring1D::new(self.capsule_w);
+                self.morph_h = Spring1D::new(self.capsule_h);
                 self.morph_settled = true;
             } else {
                 moving = true;
@@ -667,15 +779,20 @@ impl GlassMenuRuntime {
             stiffness: 880.0,
             damping: 58.0,
         };
-        self.hover_alpha.step(dt, HOVER);
-        self.hover_y.step(dt, HOVER);
-        moving |= !self.hover_alpha.is_settled()
-            || (self.hover_alpha.value > 0.01 && !self.hover_y.is_settled());
+        if !is_closing {
+            self.hover_alpha.step(dt, HOVER);
+            self.hover_y.step(dt, HOVER);
+            moving |= !self.hover_alpha.is_settled()
+                || (self.hover_alpha.value > 0.01 && !self.hover_y.is_settled());
+        }
 
         let t_render = Instant::now();
-        moving |= self.render_and_present();
+        moving |= self.render_and_present(vsync);
         let frame_us = t_render.elapsed().as_micros() as u64;
-        if was_morphing {
+        if is_closing {
+            self.close_frames += 1;
+            self.close_timing.record(self.close_frames, now, 1);
+        } else if was_opening {
             self.morph_frames += 1;
             if self.first_live_opening_frame.is_none()
                 && matches!(&self.presenter, MenuPresenter::Shader { shader, .. } if shader.live)
@@ -703,6 +820,9 @@ impl GlassMenuRuntime {
             .morph_timing
             .fps(self.morph_frames, self.first_timed_frame);
         let first8_fps = self.morph_timing.first8_fps();
+        let drop_thresh = self.frame_period_us.saturating_mul(3) / 2;
+        let (p50, p95, p99, max_gap, dropped) = self.morph_timing.pacing_stats(drop_thresh);
+        let close_fps = self.close_timing.fps(self.close_frames, 1);
         let prep_ms = self.open_prep_us as f64 / 1000.0;
         let morph_avg = if self.morph_frames > 0 {
             self.morph_us_sum as f64 / self.morph_frames as f64 / 1000.0
@@ -733,8 +853,9 @@ impl GlassMenuRuntime {
         };
         let is_dcomp = !matches!(self.presenter, MenuPresenter::Layered(_));
         let line = format!(
-            "[{ts}] menu_telemetry: dcomp={is_dcomp} host_backdrop={host_backdrop} hlsl={hlsl} live={live} backdrop_presents={backdrop_presents} prep={prep_ms:.2}ms first8_fps={first8_fps:.1} morph_fps={morph_fps:.1} morph_avg={morph_avg:.2}ms morph_max={morph_max:.2}ms morph_frames={} hover_frames={} hover_avg={hover_avg:.2}ms first_live_opening_frame={}\n",
+            "[{ts}] menu_telemetry: dcomp={is_dcomp} host_backdrop={host_backdrop} hlsl={hlsl} live={live} backdrop_presents={backdrop_presents} prep={prep_ms:.2}ms first8_fps={first8_fps:.1} open_fps={morph_fps:.1} p50={p50:.2}ms p95={p95:.2}ms p99={p99:.2}ms max_gap={max_gap:.2}ms dropped={dropped} work_avg={morph_avg:.2}ms work_max={morph_max:.2}ms open_frames={} close_frames={} close_fps={close_fps:.1} hover_frames={} hover_avg={hover_avg:.2}ms first_live_opening_frame={}\n",
             self.morph_frames,
+            self.close_frames,
             self.hover_frames,
             self.first_live_opening_frame.unwrap_or(0)
         );
@@ -746,7 +867,7 @@ impl GlassMenuRuntime {
     }
 
     /// Updates the optical silhouette, selection and premultiplied foreground.
-    fn render_and_present(&mut self) -> bool {
+    fn render_and_present(&mut self, vsync: bool) -> bool {
         self.backdrop_pending = false;
         let w = self.window_rect.width as usize;
         let h = self.window_rect.height as usize;
@@ -761,6 +882,71 @@ impl GlassMenuRuntime {
             let [r, g, b, _] = self.palette.tint;
             [r, g, b, self.palette.fallback_opacity]
         });
+
+        let morph = if self.closing {
+            compute_close_morph_frame(CloseMorphInput {
+                close_t: (self.close_elapsed / CLOSE_MORPH_DURATION).clamp(0.0, 1.0),
+                start_w: self.close_start_w,
+                start_h: self.close_start_h,
+                start_cx: self.close_start_cx,
+                start_bottom: self.close_start_bottom,
+                start_radius: self.close_start_radius,
+                scale: self.scale,
+            })
+        } else {
+            compute_liquid_morph_frame(LiquidMorphInput {
+                settled: self.morph_settled,
+                elapsed: self.morph_elapsed,
+                lift: self.morph_lift.value,
+                morph_w: self.morph_w.value,
+                morph_h: self.morph_h.value,
+                final_cx: cx,
+                base_bottom,
+                capsule_w: self.capsule_w,
+                capsule_h: self.capsule_h,
+                corner_radius: self.corner_radius,
+                dock_origin_x: self.dock_origin_x,
+                dock_lip_y: self.dock_lip_y,
+                scale: self.scale,
+            })
+        };
+        let main_drop = morph.body;
+        let meniscus = morph.meniscus;
+        let morph_fx = morph.morph_fx;
+        let bead = morph.bead;
+        let cur_cx = main_drop.center.x;
+        let cur_w = main_drop.half_size.x * 2.0;
+        let cur_h = main_drop.half_size.y * 2.0;
+        let cur_bottom = main_drop.center.y + main_drop.half_size.y;
+        let bloom = morph.bloom;
+
+        // GPU fast path for closing: the foreground overlay is already on the GPU and
+        // `menu_glass.hlsl` fades `top *= coverage * open_alpha` in lockstep — zero CPU pixel
+        // work and zero 258 KB `UpdateSubresource` uploads!
+        if has_shader && self.closing {
+            let hover_shape = [
+                cur_cx,
+                self.hover_y.value,
+                (cur_w - self.inset * 2.0).max(8.0) * 0.5,
+                self.pill_radius,
+            ];
+            let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * morph_fx[0];
+            if let MenuPresenter::Shader { shader, .. } = &mut self.presenter {
+                let material = MenuMaterial::new(
+                    main_drop,
+                    meniscus,
+                    morph_fx,
+                    bead,
+                    hover_shape,
+                    [self.pill_radius, hover_amount],
+                    self.scale,
+                    self.mode,
+                    self.palette.tint,
+                );
+                return matches!(shader.present(None, material, vsync), Ok(false));
+            }
+        }
+
         let dst = match &mut self.presenter {
             MenuPresenter::Shader { pixels, .. }
             | MenuPresenter::Live { pixels, .. }
@@ -768,48 +954,65 @@ impl GlassMenuRuntime {
             MenuPresenter::Layered(dib) => dib.pixels_mut(),
         };
 
-        let (progress, cur_w, cur_h, radius) = if self.morph_settled {
-            (1.0, self.capsule_w, self.capsule_h, self.corner_radius)
-        } else {
-            let start_h = 30.0 * self.scale;
-            let progress = ((self.morph_h.value - start_h) / (self.capsule_h - start_h).max(1.0))
-                .clamp(0.0, 1.0);
-            let w_overshoot = self.morph_w.value - self.capsule_w;
-            let cur_w = self
-                .morph_w
-                .value
-                .clamp(30.0 * self.scale, self.capsule_w * 1.04);
-            let cur_h = (self.morph_h.value - w_overshoot * 0.14)
-                .clamp(24.0 * self.scale, self.capsule_h * 1.04);
-            let max_r = cur_w.min(cur_h) * 0.495;
-            let radius = (self.corner_radius + (1.0 - progress) * 32.0 * self.scale).min(max_r);
-            (progress, cur_w, cur_h, radius)
-        };
-        let main_drop = GlassShape::rounded(
-            Vec2::new(cx, base_bottom - cur_h * 0.5),
-            Vec2::new(cur_w * 0.5, cur_h * 0.5),
-            radius,
-            4.0,
-        );
-        let neck = (progress < 0.70).then(|| {
-            let neck_t = (1.0 - progress / 0.70).clamp(0.0, 1.0);
-            let smoothness = 40.0 * self.scale * neck_t * neck_t.sqrt();
-            let stem_w = (24.0 * neck_t + 6.0) * self.scale;
-            let stem_h = (12.0 * neck_t + 3.0) * self.scale;
-            let stem_cy = base_bottom + 11.0 * self.scale * neck_t;
-            let shape = GlassShape::rounded(
-                Vec2::new(cx, stem_cy),
-                Vec2::new(stem_w, stem_h),
-                stem_h,
-                2.0,
-            );
-            (shape, smoothness)
-        });
-        if !self.morph_settled || (!has_shader && self.base_glass.is_empty()) {
-            draw_liquid_mask(&mut self.glass_mask, (w, h), main_drop, neck);
+        // On the GPU shader path, `menu_glass.hlsl` clips `top *= coverage` using exact subpixel
+        // AA SDF — skip the 64k-pixel CPU `render_squircle_mask_band` completely!
+        if !has_shader && (!self.morph_settled || self.base_glass.is_empty()) {
+            render_squircle_mask_band(&mut self.glass_mask, w, h, main_drop);
         }
+
+        let pill_w = (cur_w - self.inset * 2.0).max(8.0);
+        let icon_x_final = self.capsule_x + self.inset + 15.0 * self.scale;
+        let text_x_final = self.capsule_x + self.inset + 29.0 * self.scale;
+        let check_x_final = self.capsule_x + self.capsule_w - self.inset - 13.0 * self.scale;
+
+        let clip_to_glass = (!has_shader && !self.morph_settled).then_some(self.glass_mask.as_slice());
+        let scale_h = (cur_h / self.capsule_h.max(1.0)).clamp(0.10, 1.15);
+        let scale_w = (cur_w / self.capsule_w.max(1.0)).clamp(0.15, 1.15);
+        let x_spread = if self.morph_settled {
+            1.0
+        } else {
+            0.70 + 0.30 * scale_w
+        };
+
+        let row_position = |middle: f32| {
+            if self.morph_settled {
+                return (1.0, middle);
+            }
+            let distance = (base_bottom - middle).max(0.0);
+            let fraction = (distance / self.capsule_h.max(1.0)).clamp(0.0, 1.0);
+            let delay = fraction * 0.14;
+            // Content crystallizes smoothly bottom-to-top once the rising droplet opens past 28%.
+            let alpha = smoothstep(0.28 + delay, 0.74 + delay, bloom);
+            let mapped = cur_bottom - distance * (0.28 + 0.72 * scale_h);
+            (
+                alpha,
+                mapped + (1.0 - alpha) * (7.0 + 6.0 * fraction) * self.scale,
+            )
+        };
+        let (hover_reveal, hover_y) = row_position(self.hover_y.value);
+        let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal;
+        let hover_half_h = self.pill_radius;
+        let hover_radius = hover_half_h.min(pill_w * 0.5);
+        let hover_shape = [cur_cx, hover_y, pill_w * 0.5, hover_half_h];
+
+        let any_row_visible = self.morph_settled
+            || self
+                .rows
+                .iter()
+                .any(|row| row_position(row.y as f32 + row.height as f32 * 0.5).0 > 0.02);
+
+        let mut upload_overlay = true;
         if has_shader {
-            dst.fill(0);
+            if any_row_visible {
+                dst.fill(0);
+                self.overlay_is_empty = false;
+            } else if !self.overlay_is_empty {
+                dst.fill(0);
+                self.overlay_is_empty = true;
+            } else {
+                // Overlay texture on GPU is already 100% transparent — skip 258 KB memset + upload!
+                upload_overlay = false;
+            }
         } else if self.morph_settled && !self.base_glass.is_empty() {
             dst.copy_from_slice(&self.base_glass);
         } else {
@@ -819,45 +1022,12 @@ impl GlassMenuRuntime {
             }
         }
 
-        let pill_w = (cur_w - self.inset * 2.0).max(8.0);
-        let icon_x_final = self.capsule_x + self.inset + 15.0 * self.scale;
-        let text_x_final = self.capsule_x + self.inset + 29.0 * self.scale;
-        let check_x_final = self.capsule_x + self.capsule_w - self.inset - 13.0 * self.scale;
-
-        let clip_to_glass = (!self.morph_settled).then_some(self.glass_mask.as_slice());
-        let scale_h = (cur_h / self.capsule_h.max(1.0)).clamp(0.15, 1.15);
-        let scale_w = (cur_w / self.capsule_w.max(1.0)).clamp(0.25, 1.15);
-        let x_spread = if self.morph_settled {
-            1.0
-        } else {
-            0.74 + 0.26 * scale_w
-        };
-
-        let row_position = |middle: f32| {
-            if self.morph_settled {
-                return (1.0, middle);
-            }
-            let distance = (base_bottom - middle).max(0.0);
-            let fraction = (distance / self.capsule_h.max(1.0)).clamp(0.0, 1.0);
-            let delay = fraction * 0.18;
-            let alpha = smoothstep(0.14 + delay, 0.64 + delay, progress);
-            let mapped = base_bottom - distance * (0.24 + 0.76 * scale_h);
-            (
-                alpha,
-                mapped + (1.0 - alpha) * (10.0 + 8.0 * fraction) * self.scale,
-            )
-        };
-        let (hover_reveal, hover_y) = row_position(self.hover_y.value);
-        let hover_amount = self.hover_alpha.value.clamp(0.0, 1.0) * hover_reveal;
-        let hover_half_h = self.pill_radius;
-        let hover_radius = hover_half_h.min(pill_w * 0.5);
-        let hover_shape = [cx, hover_y, pill_w * 0.5, hover_half_h];
         if !has_shader && hover_amount > 0.001 {
             draw_selection(
                 dst,
                 (w, h),
                 [
-                    cx - pill_w * 0.5,
+                    cur_cx - pill_w * 0.5,
                     hover_y - hover_half_h,
                     pill_w,
                     hover_half_h * 2.0,
@@ -868,108 +1038,110 @@ impl GlassMenuRuntime {
             );
         }
 
-        for row in &self.rows {
-            let half_h = row.height as f32 * 0.5;
-            let (row_alpha, middle) = row_position(row.y as f32 + half_h);
-            let live_y_f = middle - half_h;
-            if row_alpha <= 0.02 {
-                continue;
-            }
-            let live_y = live_y_f.round() as i32;
-            let live_text_x = (cx + (text_x_final - cx) * x_spread).round().max(0.0) as usize;
-            match &row.entry {
-                GlassMenuEntry::Separator => {
-                    let sy = live_y + row.height / 2;
-                    if sy >= 0 && (sy as usize) < h {
-                        let half_sep =
-                            (self.capsule_w * 0.5 - 12.0 * self.scale).max(4.0) * x_spread;
-                        let sx0 = (cx - half_sep).round().max(0.0) as usize;
-                        let sx1 = ((cx + half_sep).round() as usize).min(w);
-                        let px = pack_premul_argb(self.palette.text, 0.16 * row_alpha);
-                        let row_start = sy as usize * w;
-                        for index in row_start + sx0..row_start + sx1 {
-                            if clip_to_glass.is_none_or(|mask| mask[index] >> 24 >= 190) {
-                                dst[index] = blend_premul_over(dst[index], px);
+        if any_row_visible {
+            for row in &self.rows {
+                let half_h = row.height as f32 * 0.5;
+                let (row_alpha, middle) = row_position(row.y as f32 + half_h);
+                let live_y_f = middle - half_h;
+                if row_alpha <= 0.02 {
+                    continue;
+                }
+                let live_y = live_y_f.round() as i32;
+                let live_text_x = (cur_cx + (text_x_final - cx) * x_spread).round().max(0.0) as usize;
+                match &row.entry {
+                    GlassMenuEntry::Separator => {
+                        let sy = live_y + row.height / 2;
+                        if sy >= 0 && (sy as usize) < h {
+                            let half_sep =
+                                (self.capsule_w * 0.5 - 12.0 * self.scale).max(4.0) * x_spread;
+                            let sx0 = (cur_cx - half_sep).round().max(0.0) as usize;
+                            let sx1 = ((cur_cx + half_sep).round() as usize).min(w);
+                            let px = pack_premul_argb(self.palette.text, 0.16 * row_alpha);
+                            let row_start = sy as usize * w;
+                            for index in row_start + sx0..row_start + sx1 {
+                                if clip_to_glass.is_none_or(|mask| mask[index] >> 24 >= 190) {
+                                    dst[index] = blend_premul_over(dst[index], px);
+                                }
                             }
                         }
                     }
-                }
-                GlassMenuEntry::Item {
-                    checked,
-                    destructive,
-                    ..
-                } => {
-                    let white_t = row_hover_blend(
-                        live_y_f,
-                        row.height as f32,
-                        hover_y,
-                        hover_half_h,
-                        hover_amount,
-                    );
-                    let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
-                    let icon_base = if *destructive {
-                        self.palette.destructive_icon
-                    } else {
-                        self.palette.text
-                    };
-                    let icon_col = icon_base.lerp(ColorRgb::WHITE, white_t);
-
-                    let live_icon_cx = cx + (icon_x_final - cx) * x_spread;
-                    let live_check_cx = cx + (check_x_final - cx) * x_spread;
-
-                    if let Some(ref imask) = row.icon_mask {
-                        let ix =
-                            (live_icon_cx - imask.width as f32 * 0.5).round().max(0.0) as usize;
-                        let iy = (live_y_f + (row.height as f32 - imask.height as f32) * 0.5)
-                            .round()
-                            .max(0.0) as usize;
-                        blit_text_mask(
-                            dst,
-                            w,
-                            h,
-                            imask,
-                            ix,
-                            iy,
-                            icon_col,
-                            row_alpha,
-                            clip_to_glass,
+                    GlassMenuEntry::Item {
+                        checked,
+                        destructive,
+                        ..
+                    } => {
+                        let white_t = row_hover_blend(
+                            live_y_f,
+                            row.height as f32,
+                            hover_y,
+                            hover_half_h,
+                            hover_amount,
                         );
-                    }
+                        let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
+                        let icon_base = if *destructive {
+                            self.palette.destructive_icon
+                        } else {
+                            self.palette.text
+                        };
+                        let icon_col = icon_base.lerp(ColorRgb::WHITE, white_t);
 
-                    if let Some(ref mask) = row.label_mask {
-                        let ty = live_y.max(0) as usize;
-                        blit_text_mask(
-                            dst,
-                            w,
-                            h,
-                            mask,
-                            live_text_x,
-                            ty,
-                            fg_col,
-                            row_alpha,
-                            clip_to_glass,
-                        );
-                    }
+                        let live_icon_cx = cur_cx + (icon_x_final - cx) * x_spread;
+                        let live_check_cx = cur_cx + (check_x_final - cx) * x_spread;
 
-                    if *checked {
-                        let ch_x = (live_check_cx - self.check_mask.width as f32 * 0.5)
-                            .round()
-                            .max(0.0) as usize;
-                        let ch_y = (live_y_f
-                            + (row.height as f32 - self.check_mask.height as f32) * 0.5)
-                            .round()
-                            .max(0.0) as usize;
-                        blit_text_mask(
-                            dst,
-                            w,
-                            h,
-                            &self.check_mask,
-                            ch_x,
-                            ch_y,
-                            fg_col,
-                            0.95 * row_alpha,
-                            clip_to_glass,
-                        );
+                        if let Some(ref imask) = row.icon_mask {
+                            let ix =
+                                (live_icon_cx - imask.width as f32 * 0.5).round().max(0.0) as usize;
+                            let iy = (live_y_f + (row.height as f32 - imask.height as f32) * 0.5)
+                                .round()
+                                .max(0.0) as usize;
+                            blit_text_mask(
+                                dst,
+                                w,
+                                h,
+                                imask,
+                                ix,
+                                iy,
+                                icon_col,
+                                row_alpha,
+                                clip_to_glass,
+                            );
+                        }
+
+                        if let Some(ref mask) = row.label_mask {
+                            let ty = live_y.max(0) as usize;
+                            blit_text_mask(
+                                dst,
+                                w,
+                                h,
+                                mask,
+                                live_text_x,
+                                ty,
+                                fg_col,
+                                row_alpha,
+                                clip_to_glass,
+                            );
+                        }
+
+                        if *checked {
+                            let ch_x = (live_check_cx - self.check_mask.width as f32 * 0.5)
+                                .round()
+                                .max(0.0) as usize;
+                            let ch_y = (live_y_f
+                                + (row.height as f32 - self.check_mask.height as f32) * 0.5)
+                                .round()
+                                .max(0.0) as usize;
+                            blit_text_mask(
+                                dst,
+                                w,
+                                h,
+                                &self.check_mask,
+                                ch_x,
+                                ch_y,
+                                fg_col,
+                                0.95 * row_alpha,
+                                clip_to_glass,
+                            );
+                        }
                     }
                 }
             }
@@ -979,14 +1151,17 @@ impl GlassMenuRuntime {
             MenuPresenter::Shader { shader, pixels } => {
                 let material = MenuMaterial::new(
                     main_drop,
-                    neck,
+                    meniscus,
+                    morph_fx,
+                    bead,
                     hover_shape,
                     [hover_radius, hover_amount],
                     self.scale,
                     self.mode,
                     self.palette.tint,
                 );
-                return matches!(shader.present(pixels, material), Ok(false));
+                let slice = upload_overlay.then_some(pixels.as_slice());
+                return matches!(shader.present(slice, material, vsync), Ok(false));
             }
             MenuPresenter::Live { backdrop, pixels } => {
                 let _ = backdrop.present(self.window_rect, &self.glass_mask, pixels);
@@ -1165,6 +1340,11 @@ pub(crate) fn show_glass_context_menu_with_capture(
     let window_rect = ScreenRect::new(cap_x - shadow_pad, cap_y - shadow_pad, win_w, win_h);
     let capsule_x = shadow_pad as f32;
     let capsule_y = shadow_pad as f32;
+    let dock_origin_x = ((anchor_x - window_rect.x) as f32).clamp(
+        capsule_x + 28.0 * scale,
+        capsule_x + capsule_w as f32 - 28.0 * scale,
+    );
+    let dock_lip_y = capsule_y + capsule_h as f32 + gap_above_pill as f32;
 
     let palette = MenuPalette::for_theme(theme.mode);
     let frame_pixels = win_w as usize * win_h as usize;
@@ -1287,10 +1467,17 @@ pub(crate) fn show_glass_context_menu_with_capture(
         (hwnd, MenuPresenter::Layered(dib), None)
     };
 
-    let mut morph_w = Spring1D::new(40.0 * scale);
+    let frame_period = primary_refresh_period();
+    let frame_period_us = frame_period.as_micros().max(1000) as u32;
+
+    let mut morph_lift = Spring1D::new(0.0);
+    morph_lift.velocity = 3.0;
+    morph_lift.set_target(1.0);
+    let mut morph_w = Spring1D::new(38.0 * scale);
+    morph_w.velocity = 220.0 * scale;
     morph_w.set_target(capsule_w as f32);
-    let mut morph_h = Spring1D::new(30.0 * scale);
-    morph_h.velocity = 440.0 * scale;
+    let mut morph_h = Spring1D::new(34.0 * scale);
+    morph_h.velocity = 380.0 * scale;
     morph_h.set_target(capsule_h as f32);
 
     let done_flag = Arc::new(AtomicBool::new(false));
@@ -1312,18 +1499,36 @@ pub(crate) fn show_glass_context_menu_with_capture(
         hover_y: Spring1D::new(0.0),
         hover_alpha: Spring1D::new(0.0),
         backdrop_pending: false,
-        glass_mask: vec![0; frame_pixels],
+        glass_mask: if matches!(presenter, MenuPresenter::Shader { .. }) {
+            Vec::new()
+        } else {
+            vec![0; frame_pixels]
+        },
         palette,
         mode: theme.mode,
+        dock_origin_x,
+        dock_lip_y,
+        morph_lift,
         morph_w,
         morph_h,
         morph_elapsed: 0.0,
         morph_settled: false,
+        closing: false,
+        close_elapsed: 0.0,
+        close_start_w: capsule_w as f32,
+        close_start_h: capsule_h as f32,
+        close_start_cx: capsule_x + capsule_w as f32 * 0.5,
+        close_start_bottom: capsule_y + capsule_h as f32,
+        close_start_radius: corner_radius,
+        overlay_is_empty: true,
         last_tick: Instant::now(),
+        frame_period_us,
         open_prep_us: 0,
         morph_timing: MorphTiming::default(),
-        first_timed_frame: if dcomp_waitable.is_some() { 2 } else { 1 },
+        close_timing: MorphTiming::default(),
+        first_timed_frame: 1,
         morph_frames: 0,
+        close_frames: 0,
         first_live_opening_frame: None,
         morph_us_sum: 0,
         morph_us_max: 0,
@@ -1346,8 +1551,8 @@ pub(crate) fn show_glass_context_menu_with_capture(
         }
         return None;
     }
-    // Present Frame #0 (initial liquid droplet emerging above the Dock) before ShowWindow.
-    runtime.render_and_present();
+    // Present Frame #0 hidden with sync_interval = 0 so ShowWindow displays live glass immediately.
+    runtime.render_and_present(false);
 
     let rt_ptr = Box::into_raw(runtime);
     // SAFETY: `rt_ptr` stays exclusively owned by this UI thread until reclaimed via `Box::from_raw`
@@ -1380,12 +1585,11 @@ pub(crate) fn show_glass_context_menu_with_capture(
         let _ = SetCapture(hwnd);
     }
 
-    // DXGI signals queue space. The refresh deadline prevents spare slots from advancing
-    // the springs faster than the display. Both waits let the UI dispatch input immediately.
-    let frame_period = primary_refresh_period();
-    let hr_timer = HighResTimer::new();
-    let fixed_step = dcomp_waitable.map(|_| frame_period);
-
+    // True hardware-VSync pacing: on a `SetMaximumFrameLatency(1)` DirectComposition swapchain
+    // using `Present(1, 0)`, `dcomp_waitable` wakes 1:1 on the exact monitor hardware VSync
+    // with zero timer drift or phase beat! `HighResTimer` is only used on non-waitable fallbacks.
+    let hr_timer = dcomp_waitable.is_none().then(HighResTimer::new).flatten();
+    let mut last_present_at = Instant::now();
     let mut next_frame_at = if dcomp_waitable.is_some() {
         let now = Instant::now();
         // SAFETY: Single UI thread; no `DispatchMessageW` active right here.
@@ -1402,8 +1606,9 @@ pub(crate) fn show_glass_context_menu_with_capture(
             let rt_ref = &mut *rt_ptr;
             rt_ref.open_prep_us = t_open_start.elapsed().as_micros() as u64;
             rt_ref.last_tick = now.checked_sub(frame_period).unwrap_or(now);
-            rt_ref.step_and_present(None);
+            rt_ref.step_and_present(None, false);
         }
+        last_present_at = now;
         now + frame_period
     };
 
@@ -1433,48 +1638,70 @@ pub(crate) fn show_glass_context_menu_with_capture(
                 break;
             }
 
-            let now = Instant::now();
-            let wait_for_slot = dcomp_waitable.filter(|_| !frame_slot);
-            let wait_handle = wait_for_slot.or_else(|| {
+            if let Some(wh) = dcomp_waitable {
+                if !frame_slot {
+                    let handles = [wh];
+                    // SAFETY: `wh` stays valid for the lifetime of the swapchain.
+                    let wait = unsafe {
+                        MsgWaitForMultipleObjectsEx(
+                            Some(&handles),
+                            INFINITE,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        )
+                    };
+                    if wait == WAIT_FAILED {
+                        break;
+                    }
+                    if wait == WAIT_OBJECT_0 {
+                        frame_slot = true;
+                    }
+                    continue;
+                }
+                // Guard against occluded/virtual-display immediate returns (< half refresh period).
+                let now = Instant::now();
+                let min_interval = frame_period / 2;
+                if now.saturating_duration_since(last_present_at) < min_interval {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                frame_slot = false;
+                last_present_at = now;
+                // SAFETY: Single UI thread; exclusive access outside `DispatchMessageW`.
+                unsafe {
+                    let _ = (*rt_ptr).step_and_present(None, true);
+                }
+            } else {
+                let now = Instant::now();
                 if now < next_frame_at {
-                    hr_timer
+                    if let Some(handle) = hr_timer
                         .as_ref()
                         .and_then(|timer| timer.arm(next_frame_at - now))
-                } else {
-                    None
+                    {
+                        let handles = [handle];
+                        let wait = unsafe {
+                            MsgWaitForMultipleObjectsEx(
+                                Some(&handles),
+                                INFINITE,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            )
+                        };
+                        if wait == WAIT_FAILED {
+                            break;
+                        }
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
                 }
-            });
-            if let Some(handle) = wait_handle {
-                let handles = [handle];
-                // SAFETY: Both queue and timer handles remain valid for this wait.
-                let wait = unsafe {
-                    MsgWaitForMultipleObjectsEx(
-                        Some(&handles),
-                        INFINITE,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    )
-                };
-                if wait == WAIT_FAILED {
-                    break;
-                }
-                if wait == WAIT_OBJECT_0 && wait_for_slot.is_some() {
-                    frame_slot = true;
-                }
-                continue;
-            }
-            if now < next_frame_at {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-
-            frame_slot = false;
-            // SAFETY: Single UI thread; exclusive access outside `DispatchMessageW`.
-            if unsafe { (*rt_ptr).step_and_present(fixed_step) } {
-                next_frame_at += frame_period;
-                let after = Instant::now();
-                if next_frame_at <= after {
-                    next_frame_at = after + frame_period;
+                last_present_at = now;
+                if unsafe { (*rt_ptr).step_and_present(None, false) } {
+                    next_frame_at += frame_period;
+                    let after = Instant::now();
+                    if next_frame_at <= after {
+                        next_frame_at = after + frame_period;
+                    }
                 }
             }
         } else {
@@ -1547,6 +1774,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            if rt.closing {
+                return LRESULT(0);
+            }
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let hit = rt.hit_row(lx, ly);
@@ -1558,16 +1788,23 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
+            if rt.closing {
+                rt.done.store(true, Ordering::Release);
+                return LRESULT(0);
+            }
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if !rt.is_inside_capsule(lx, ly) {
-                rt.done.store(true, Ordering::Release);
+                rt.begin_close();
             } else {
                 rt.pressed_row = rt.hit_row(lx, ly);
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            if rt.closing {
+                return LRESULT(0);
+            }
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Some(hit) = rt.hit_row(lx, ly) {
@@ -1575,26 +1812,33 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     if let GlassMenuEntry::Item { id, .. } = rt.rows[hit].entry {
                         rt.selected_id = Some(id);
                     }
-                    rt.done.store(true, Ordering::Release);
+                    rt.begin_close();
                 }
             } else if !rt.is_inside_capsule(lx, ly) {
-                rt.done.store(true, Ordering::Release);
+                rt.begin_close();
             }
             rt.pressed_row = None;
             return LRESULT(0);
         }
         WM_RBUTTONDOWN => {
+            if rt.closing {
+                rt.done.store(true, Ordering::Release);
+                return LRESULT(0);
+            }
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if !rt.is_inside_capsule(lx, ly) {
-                rt.done.store(true, Ordering::Release);
+                rt.begin_close();
             }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
+            if rt.closing {
+                return LRESULT(0);
+            }
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
-                rt.done.store(true, Ordering::Release);
+                rt.begin_close();
             } else if vk == VK_DOWN.0 {
                 rt.move_selection(1);
             } else if vk == VK_UP.0 {
@@ -1604,18 +1848,20 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                 && let GlassMenuEntry::Item { id, .. } = rt.rows[idx].entry
             {
                 rt.selected_id = Some(id);
-                rt.done.store(true, Ordering::Release);
+                rt.begin_close();
             }
             return LRESULT(0);
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                rt.done.store(true, Ordering::Release);
+                rt.begin_close();
             }
             return LRESULT(0);
         }
         WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
-            rt.done.store(true, Ordering::Release);
+            if !rt.closing {
+                rt.begin_close();
+            }
             return LRESULT(0);
         }
         _ => {}
@@ -1623,37 +1869,159 @@ unsafe extern "system" fn glass_menu_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn draw_liquid_mask(
-    mask: &mut [u32],
-    (w, h): (usize, usize),
-    body: GlassShape,
-    neck: Option<(GlassShape, f32)>,
-) {
-    render_squircle_mask_band(mask, w, h, body);
-    let Some((stem, smoothness)) = neck else {
-        return;
+const CLOSE_MORPH_DURATION: f32 = 0.110;
+
+pub(super) struct LiquidMorphInput {
+    pub(super) settled: bool,
+    pub(super) elapsed: f32,
+    pub(super) lift: f32,
+    pub(super) morph_w: f32,
+    pub(super) morph_h: f32,
+    pub(super) final_cx: f32,
+    pub(super) base_bottom: f32,
+    pub(super) capsule_w: f32,
+    pub(super) capsule_h: f32,
+    pub(super) corner_radius: f32,
+    pub(super) dock_origin_x: f32,
+    pub(super) dock_lip_y: f32,
+    pub(super) scale: f32,
+}
+
+pub(super) struct CloseMorphInput {
+    pub(super) close_t: f32,
+    pub(super) start_w: f32,
+    pub(super) start_h: f32,
+    pub(super) start_cx: f32,
+    pub(super) start_bottom: f32,
+    pub(super) start_radius: f32,
+    pub(super) scale: f32,
+}
+
+pub(super) struct LiquidMorphFrame {
+    pub(super) body: GlassShape,
+    /// `(dock_origin_x, dock_lip_y, k_dock, k_neck)` for the unified C1 SDF in `menu_glass.hlsl`.
+    pub(super) meniscus: [f32; 4],
+    /// `(open_alpha, mat_t, meniscus_active, 0)` passed to `menu_glass.hlsl`.
+    pub(super) morph_fx: [f32; 4],
+    /// `(center_x, center_y, radius, 0)` of the restrained liquid waist/recoil pearl.
+    pub(super) bead: [f32; 4],
+    pub(super) bloom: f32,
+}
+
+/// Evaluates the subtle, C-infinity continuous Liquid Glass opening from the Dock:
+/// - Single unbroken spring trajectory (zero mid-flight target jump or acceleration hitch!).
+/// - Restrained capillary meniscus (`k_dock <= 16 px`) + dainty jewel-like surface-tension pearl
+///   (`r <= 3.8 px`) fused in one unified C1 SDF, then cleanly detaching and melting back into the
+///   Dock bevel while the Context Menu itself smoothly unfolds into its concentric squircle.
+pub(super) fn compute_liquid_morph_frame(inp: LiquidMorphInput) -> LiquidMorphFrame {
+    if inp.settled {
+        return LiquidMorphFrame {
+            body: GlassShape::rounded(
+                Vec2::new(inp.final_cx, inp.base_bottom - inp.capsule_h * 0.5),
+                Vec2::new(inp.capsule_w * 0.5, inp.capsule_h * 0.5),
+                inp.corner_radius,
+                4.0,
+            ),
+            meniscus: [0.0; 4],
+            morph_fx: [1.0, 1.0, 0.0, 0.0],
+            bead: [0.0; 4],
+            bloom: 1.0,
+        };
+    }
+
+    let s = inp.scale;
+    let t = inp.elapsed;
+    let lift_clamped = inp.lift.clamp(0.0, 1.04);
+
+    // Restrained, organic liquid elasticity (zero rubbery overshoot).
+    let w_overshoot = inp.morph_w - inp.capsule_w;
+    let cur_w = inp.morph_w.clamp(34.0 * s, inp.capsule_w * 1.025);
+    let cur_h = (inp.morph_h - w_overshoot * 0.08).clamp(30.0 * s, inp.capsule_h * 1.025);
+
+    // Smooth horizontal glide from the clicked Dock icon center to the menu center.
+    let x_blend = smoothstep(0.08, 0.84, lift_clamped);
+    let cur_cx = inp.dock_origin_x + (inp.final_cx - inp.dock_origin_x) * x_blend;
+
+    // Emerges cleanly off the Dock's horizontal top edge and glides across the 14px gap.
+    let start_bottom = inp.dock_lip_y + 1.0 * s;
+    let cur_bottom = start_bottom + (inp.base_bottom - start_bottom) * lift_clamped;
+
+    // Continuous droplet -> concentric squircle radius transition.
+    let bloom_w = ((cur_w - 38.0 * s) / (inp.capsule_w - 38.0 * s).max(1.0)).clamp(0.0, 1.0);
+    let bloom_h = ((cur_h - 34.0 * s) / (inp.capsule_h - 34.0 * s).max(1.0)).clamp(0.0, 1.0);
+    let bloom = (bloom_w * 0.55 + bloom_h * 0.45).clamp(0.0, 1.0);
+    let max_r = cur_w.min(cur_h) * 0.498;
+    let radius = (max_r + (inp.corner_radius - max_r) * smoothstep(0.14, 0.86, bloom)).min(max_r);
+
+    let body = GlassShape::rounded(
+        Vec2::new(cur_cx, cur_bottom - cur_h * 0.5),
+        Vec2::new(cur_w * 0.5, cur_h * 0.5),
+        radius,
+        4.0,
+    );
+
+    // Refined, subtle surface-tension connection (`0..0.195s`):
+    // gentle capillary fillet off the Dock bevel + delicate waist pinch-off + subtle pearl recoil.
+    let meniscus_active = 1.0 - smoothstep(0.155, 0.200, t);
+    let k_neck = 15.0 * s * (1.0 - smoothstep(0.048, 0.096, t));
+    let k_dock = (16.5 * s * (1.0 - smoothstep(0.060, 0.138, t))
+        + 8.5 * s * smoothstep(0.105, 0.155, t) * meniscus_active)
+        .min(16.5 * s);
+
+    let bead = if t < 0.195 {
+        let recoil_t = ((t - 0.082) / (0.195 - 0.082)).clamp(0.0, 1.0);
+        let waist_y = (cur_bottom + inp.dock_lip_y) * 0.5 - 0.5 * s;
+        let sink_y = inp.dock_lip_y + 2.8 * s;
+        let bead_y = waist_y + (sink_y - waist_y) * (recoil_t * recoil_t);
+        let bead_x = inp.dock_origin_x + (cur_cx - inp.dock_origin_x) * (0.18 * (1.0 - recoil_t));
+        let grow = smoothstep(0.0, 0.025, t);
+        let shrink = 1.0 - smoothstep(0.55, 1.0, recoil_t);
+        let bead_r = 3.8 * s * grow * shrink;
+        [bead_x, bead_y, bead_r, 0.0]
+    } else {
+        [0.0; 4]
     };
-    let pad = smoothness + 2.0;
-    let x0 = (stem.center.x - stem.half_size.x - pad).floor() as usize;
-    let x1 = ((stem.center.x + stem.half_size.x + pad).ceil() as usize).min(w);
-    let y0 = (stem.center.y - stem.half_size.y - pad).floor() as usize;
-    let y1 = ((stem.center.y + stem.half_size.y + pad).ceil() as usize).min(h);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let point = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-            let sdf = |shape: GlassShape| {
-                sdf_rounded_squircle_with_grad(
-                    Vec2::new(point.x - shape.center.x, point.y - shape.center.y),
-                    shape.half_size,
-                    shape.corner_radius,
-                    shape.exponent,
-                )
-            };
-            let (body_d, body_normal) = sdf(body);
-            let (stem_d, stem_normal) = sdf(stem);
-            let (d, _) = smin_poly_with_grad(body_d, body_normal, stem_d, stem_normal, smoothness);
-            mask[y * w + x] = pack_premul_argb(ColorRgb::WHITE, (0.5 - d).clamp(0.0, 1.0));
-        }
+
+    let open_alpha = smoothstep(0.0, 0.024, t).max(0.001);
+    let mat_t = smoothstep(0.06, 0.78, bloom);
+
+    LiquidMorphFrame {
+        body,
+        meniscus: [inp.dock_origin_x, inp.dock_lip_y, k_dock, k_neck],
+        morph_fx: [open_alpha, mat_t, meniscus_active, 0.0],
+        bead,
+        bloom,
+    }
+}
+
+/// Evaluates the fast, discreet, Apple-native closing animation (~110 ms):
+/// subtle 5.5% scale-down + gentle 3.5px settle + crisp fade-out — ZERO droplet returning to Dock!
+pub(super) fn compute_close_morph_frame(inp: CloseMorphInput) -> LiquidMorphFrame {
+    let u = inp.close_t.clamp(0.0, 1.0);
+    // Smooth cubic ease-out for instant responsiveness and effortless fade.
+    let inv = 1.0 - u;
+    let ease = 1.0 - inv * inv * inv;
+
+    let scale_factor = 1.0 - 0.055 * ease;
+    let cur_w = (inp.start_w * scale_factor).max(16.0 * inp.scale);
+    let cur_h = (inp.start_h * scale_factor).max(16.0 * inp.scale);
+    let cur_center_y = (inp.start_bottom - inp.start_h * 0.5) + 3.5 * inp.scale * ease;
+    let cur_radius = (inp.start_radius * scale_factor).min(cur_w.min(cur_h) * 0.495);
+
+    let body = GlassShape::rounded(
+        Vec2::new(inp.start_cx, cur_center_y),
+        Vec2::new(cur_w * 0.5, cur_h * 0.5),
+        cur_radius,
+        4.0,
+    );
+
+    let open_alpha = (1.0 - ease).max(0.001);
+    LiquidMorphFrame {
+        body,
+        meniscus: [0.0; 4],
+        morph_fx: [open_alpha, 1.0, 0.0, 0.0],
+        bead: [0.0; 4],
+        bloom: 1.0,
     }
 }
 

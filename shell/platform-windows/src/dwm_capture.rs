@@ -432,6 +432,7 @@ pub(crate) fn dwm_capture_loop(
     let frame_ready = Arc::new(AtomicBool::new(false));
     let mut wgc: Option<WgcSession> = None;
     let mut active_excluded: Vec<isize> = Vec::new();
+    let mut active_refresh_epoch: u64 = 0;
     let mut last_desktop: Option<(u32, u32, ID3D11Texture2D)> = None;
     let mut lanes = [CropLane::default(), CropLane::default()];
     let mut msg = MSG::default();
@@ -446,11 +447,16 @@ pub(crate) fn dwm_capture_loop(
             }
         }
 
-        let (stop, requests, client_hwnds) = {
+        let (stop, requests, client_hwnds, refresh_epoch) = {
             let Ok(state) = shared.state.lock() else {
                 break;
             };
-            (state.stop, state.requests(), state.client_hwnds())
+            (
+                state.stop,
+                state.requests(),
+                state.client_hwnds(),
+                state.refresh_epoch,
+            )
         };
         if stop {
             break;
@@ -475,7 +481,9 @@ pub(crate) fn dwm_capture_loop(
         {
             let bounds = output.bounds;
             let need_new_session = wgc.as_ref().is_none_or(|s| s.bounds != bounds);
-            let need_exclude_update = need_new_session || desired_excluded != active_excluded;
+            let refresh_requested = refresh_epoch != active_refresh_epoch;
+            let need_exclude_update =
+                need_new_session || refresh_requested || desired_excluded != active_excluded;
 
             if need_exclude_update {
                 let excluded_hwnds: Vec<HWND> = desired_excluded
@@ -513,10 +521,11 @@ pub(crate) fn dwm_capture_loop(
                         1,
                     )
                 };
-                // SAFETY: Commits exclusion list / bounds update to DWM.
+                // SAFETY: Commits exclusion list / Z-order visual refresh to DWM.
                 let _ = unsafe { dcomp_dev2.Commit() };
                 if hr.is_ok() {
                     active_excluded = desired_excluded;
+                    active_refresh_epoch = refresh_epoch;
                 }
             }
 
@@ -565,6 +574,8 @@ pub(crate) fn dwm_capture_loop(
         }
 
         // Consume latest WGC frame (only when desktop content actually changed -> 0% GPU in idle).
+        // Always copy into our owned VRAM `cached` texture BEFORE closing the WGC frame so
+        // `lanes[slot].update` never reads from a pool buffer after `frame.Close()`.
         let mut fresh_desktop: Option<(ScreenRect, ID3D11Texture2D)> = None;
         if frame_ready.swap(false, Ordering::AcqRel)
             && let Some(session) = &wgc
@@ -579,13 +590,11 @@ pub(crate) fn dwm_capture_loop(
                 if let Ok(surface) = frame.Surface()
                     && let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>()
                     && let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
+                    && let Some(cached) = ensure_vram_copy(&device, &mut last_desktop, &tex)
                 {
-                    if let Some(cached) = ensure_vram_copy(&device, &mut last_desktop, &tex) {
-                        // SAFETY: Pure GPU VRAM copy so static-scene menu opens / resizes crop
-                        // immediately without waiting for another WGC frame or touching CPU.
-                        unsafe { context.CopyResource(&cached, &tex) };
-                    }
-                    fresh_desktop = Some((session.bounds, tex));
+                    // SAFETY: Pure GPU VRAM copy before `frame.Close()` returns the WGC buffer.
+                    unsafe { context.CopyResource(&cached, &tex) };
+                    fresh_desktop = Some((session.bounds, cached));
                 }
                 let _ = frame.Close();
             }

@@ -29,12 +29,17 @@ pub(super) struct MenuMaterial {
     selection: [f32; 4],
     crop: [f32; 4],
     sampling: [f32; 4],
+    morph_fx: [f32; 4],
+    bead: [f32; 4],
 }
 
 impl MenuMaterial {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         body: GlassShape,
-        neck: Option<(GlassShape, f32)>,
+        meniscus: [f32; 4],
+        morph_fx: [f32; 4],
+        bead: [f32; 4],
         hover: [f32; 4],
         highlight: [f32; 2],
         scale: f32,
@@ -42,21 +47,17 @@ impl MenuMaterial {
         tint: [f32; 4],
     ) -> Self {
         let shape = |s: GlassShape| [s.center.x, s.center.y, s.half_size.x, s.half_size.y];
-        let (stem, smoothing) = neck.map_or(([0.0; 4], 0.0), |(s, k)| (shape(s), k));
         let blue = ColorRgb::from_xrgb(SELECTION_BLUE);
         Self {
             body: shape(body),
-            stem,
-            geometry: [
-                scale,
-                body.corner_radius,
-                smoothing,
-                u8::from(mode.is_dark()).into(),
-            ],
+            stem: meniscus,
+            geometry: [scale, body.corner_radius, 0.0, u8::from(mode.is_dark()).into()],
             hover,
             lighting: [-0.707_106_77, -0.707_106_77, highlight[0], highlight[1]],
             tint,
             selection: [blue.r, blue.g, blue.b, SELECTION_OPACITY],
+            morph_fx,
+            bead,
             ..Self::default()
         }
     }
@@ -169,22 +170,33 @@ impl MenuShader {
         self.surface.waitable_handle()
     }
 
-    pub(super) fn present(&mut self, pixels: &[u32], material: MenuMaterial) -> Result<bool> {
+    pub(super) fn present(
+        &mut self,
+        pixels: Option<&[u32]>,
+        material: MenuMaterial,
+        vsync: bool,
+    ) -> Result<bool> {
         self.update_backdrop()?;
         self.material = material;
-        // SAFETY: The renderer owns a full popup-sized premultiplied BGRA buffer.
-        unsafe {
-            self.context.UpdateSubresource(
-                &self.overlay.texture,
-                0,
-                None,
-                pixels.as_ptr().cast(),
-                self.rect.width as u32 * 4,
-                0,
-            );
+        if let Some(pixels) = pixels {
+            // SAFETY: The renderer owns a full popup-sized premultiplied BGRA buffer.
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.overlay.texture,
+                    0,
+                    None,
+                    pixels.as_ptr().cast(),
+                    self.rect.width as u32 * 4,
+                    0,
+                );
+            }
         }
         self.draw();
-        self.surface.present_gpu()?;
+        if vsync {
+            self.surface.present_gpu_vsync()?;
+        } else {
+            self.surface.present_gpu()?;
+        }
         Ok(!self.retry_crop)
     }
 
@@ -633,7 +645,9 @@ mod tests {
 
         let light_mat = MenuMaterial::new(
             body,
-            None,
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0; 4],
             [w as f32 * 0.5, pad + 6.0 + 14.0, cap_w * 0.5 - 6.0, 14.0],
             [14.0, 0.0],
             1.0,
@@ -808,7 +822,9 @@ mod tests {
         // 4. Concentric vibrant macOS blue hover highlight + white glyph inversion.
         let hover_mat = MenuMaterial::new(
             body,
-            None,
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0; 4],
             [w as f32 * 0.5, pad + 6.0 + 14.0, cap_w * 0.5 - 6.0, 14.0],
             [14.0, 1.0],
             1.0,
@@ -837,7 +853,9 @@ mod tests {
         // 5. Dark mode keeps white text readable over pure white backdrop.
         let dark_mat = MenuMaterial::new(
             body,
-            None,
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0; 4],
             [0.0; 4],
             [14.0, 0.0],
             1.0,
@@ -903,6 +921,231 @@ mod tests {
                 }
             }
             write_bmp(&out_dir.join("menu_preview.bmp"), strip_w, h, &strip);
+        }
+    }
+
+    #[test]
+    fn offscreen_unified_liquid_morph_open_and_close_across_backdrops() {
+        use super::super::{
+            CloseMorphInput, LiquidMorphInput, compute_close_morph_frame,
+            compute_liquid_morph_frame,
+        };
+        use tidal_glass::math::{Spring1D, SpringParams};
+
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let scale = 1.0f32;
+        let cap_w = 200.0f32;
+        let cap_h = 180.0f32;
+        let shadow_pad = 32.0f32;
+        let gap_above_pill = 14.0f32;
+        let w = (cap_w + shadow_pad * 2.0) as u32;
+        let h = (cap_h + shadow_pad * 2.0) as u32;
+        let base_bottom = shadow_pad + cap_h;
+        let dock_lip_y = base_bottom + gap_above_pill;
+        let final_cx = shadow_pad + cap_w * 0.5;
+        let corner_radius = 20.0f32;
+
+        const MORPH_LIFT_PARAMS: SpringParams = SpringParams {
+            stiffness: 420.0,
+            damping: 36.0,
+        };
+        const MORPH_H_PARAMS: SpringParams = SpringParams {
+            stiffness: 460.0,
+            damping: 38.0,
+        };
+        const MORPH_W_PARAMS: SpringParams = SpringParams {
+            stiffness: 355.0,
+            damping: 33.5,
+        };
+
+        let mut morph_lift = Spring1D::new(0.0);
+        morph_lift.velocity = 3.0;
+        morph_lift.set_target(1.0);
+        let mut morph_w = Spring1D::new(38.0 * scale);
+        morph_w.velocity = 220.0 * scale;
+        morph_w.set_target(cap_w);
+        let mut morph_h = Spring1D::new(34.0 * scale);
+        morph_h.velocity = 380.0 * scale;
+        morph_h.set_target(cap_h);
+
+        let dt = 1.0 / 120.0;
+        let open_steps: [usize; 7] = [2, 5, 8, 12, 16, 22, 36];
+        let mut open_frames = Vec::new();
+        let mut all_open_frames = Vec::with_capacity(36);
+        let mut elapsed = 0.0f32;
+
+        for step in 1..=36usize {
+            elapsed += dt;
+            let settled = step == 36;
+            if !settled {
+                morph_lift.step(dt, MORPH_LIFT_PARAMS);
+                morph_h.step(dt, MORPH_H_PARAMS);
+                morph_w.step(dt, MORPH_W_PARAMS);
+            }
+            let f = compute_liquid_morph_frame(LiquidMorphInput {
+                settled,
+                elapsed,
+                lift: if settled { 1.0 } else { morph_lift.value },
+                morph_w: if settled { cap_w } else { morph_w.value },
+                morph_h: if settled { cap_h } else { morph_h.value },
+                final_cx,
+                base_bottom,
+                capsule_w: cap_w,
+                capsule_h: cap_h,
+                corner_radius,
+                dock_origin_x: final_cx,
+                dock_lip_y,
+                scale,
+            });
+            if open_steps.contains(&step) {
+                open_frames.push(compute_liquid_morph_frame(LiquidMorphInput {
+                    settled,
+                    elapsed,
+                    lift: if settled { 1.0 } else { morph_lift.value },
+                    morph_w: if settled { cap_w } else { morph_w.value },
+                    morph_h: if settled { cap_h } else { morph_h.value },
+                    final_cx,
+                    base_bottom,
+                    capsule_w: cap_w,
+                    capsule_h: cap_h,
+                    corner_radius,
+                    dock_origin_x: final_cx,
+                    dock_lip_y,
+                    scale,
+                }));
+            }
+            all_open_frames.push(f);
+        }
+
+        let close_ts: [f32; 6] = [0.0, 0.20, 0.40, 0.60, 0.80, 0.94];
+        let close_frames: Vec<_> = close_ts
+            .iter()
+            .map(|&ct| {
+                compute_close_morph_frame(CloseMorphInput {
+                    close_t: ct,
+                    start_w: cap_w,
+                    start_h: cap_h,
+                    start_cx: final_cx,
+                    start_bottom: base_bottom,
+                    start_radius: corner_radius,
+                    scale,
+                })
+            })
+            .collect();
+
+        // Objective checks: smooth monotonic opening (zero mid-flight stall), restrained meniscus,
+        // clean pinch-off, and discreet close with ZERO meniscus or bead returning to Dock.
+        assert!(open_frames[0].meniscus[2] > 12.0 && open_frames[0].meniscus[2] <= 17.0);
+        assert!(open_frames[3].meniscus[3] < 1.0 && open_frames[3].bead[2] > 1.5);
+        assert_eq!(open_frames[6].meniscus, [0.0; 4]);
+        assert_eq!(open_frames[6].bead, [0.0; 4]);
+        for cf in &close_frames {
+            assert_eq!(cf.meniscus, [0.0; 4], "close must never recreate Dock meniscus");
+            assert_eq!(cf.bead, [0.0; 4], "close must never spawn Dock droplet/pearl");
+        }
+        // Verify smooth C-infinity acceleration (width increases monotonically until gentle settle).
+        for win in all_open_frames[..16].windows(2) {
+            assert!(
+                win[1].body.half_size.x >= win[0].body.half_size.x,
+                "width should grow monotonically during opening (no mid-flight deceleration stall)"
+            );
+        }
+
+        let light = MenuPalette::for_theme(DockThemeMode::Light);
+        let empty_fg = vec![0u32; (w * h) as usize];
+
+        let make_bg = |kind: usize| -> Vec<u32> {
+            (0..h as usize)
+                .flat_map(|y| {
+                    (0..w as usize).map(move |x| {
+                        let fx = x as f32 / w as f32;
+                        let fy = y as f32 / h as f32;
+                        let (mut r, mut g, mut b) = match kind {
+                            // 0: Uniform dark #282828 (hardest color-cohesion stress test!)
+                            0 => (40u32, 40u32, 42u32),
+                            // 1: Rich blue-magenta gradient wallpaper
+                            1 => (
+                                (24.0 + 125.0 * fx) as u32,
+                                (38.0 + 88.0 * fy) as u32,
+                                (84.0 + 135.0 * (1.0 - fx * 0.6)) as u32,
+                            ),
+                            // 2: Bright light desktop #E4E9F0 with diagonal accent line
+                            _ => {
+                                if (x as i32 - y as i32).abs() < 6 {
+                                    (72, 130, 210)
+                                } else {
+                                    (228, 233, 240)
+                                }
+                            }
+                        };
+                        if (y as f32) >= dock_lip_y {
+                            let dy = y as f32 - dock_lip_y;
+                            let lift = if dy < 1.5 { 110 } else { 22 };
+                            r = (r + lift).min(255);
+                            g = (g + lift).min(255);
+                            b = (b + lift + 8).min(255);
+                        }
+                        0xFF00_0000 | (r << 16) | (g << 8) | b
+                    })
+                })
+                .collect()
+        };
+
+        let bgs = [make_bg(0), make_bg(1), make_bg(2)];
+
+        let render_grid = |frames: &[super::super::LiquidMorphFrame]| -> (u32, u32, Vec<u32>) {
+            let gw = w * frames.len() as u32;
+            let gh = h * bgs.len() as u32;
+            let mut grid = vec![0xFF_000000u32; (gw * gh) as usize];
+            for (row, bg) in bgs.iter().enumerate() {
+                for (col, frame) in frames.iter().enumerate() {
+                    let mat = MenuMaterial::new(
+                        frame.body,
+                        frame.meniscus,
+                        frame.morph_fx,
+                        frame.bead,
+                        [0.0; 4],
+                        [14.0, 0.0],
+                        scale,
+                        DockThemeMode::Light,
+                        light.tint,
+                    );
+                    let rendered = gpu.render((w, h), bg, &empty_fg, mat).expect("morph frame");
+                    // Regression guard: when the Dock capillary shelf participates in the SDF,
+                    // pixels below `dock_lip_y + 3` must NEVER leak a rectangular glass band over the Dock.
+                    if frame.meniscus[2] > 0.15 {
+                        let check_y = (dock_lip_y as usize + 5).min(h as usize - 1);
+                        let (_, _, _, below_a) = unpack(rendered[check_y * w as usize + (w as usize / 2)]);
+                        assert_eq!(
+                            below_a, 0,
+                            "no glass band may ever leak below dock_lip_y (col={col}, alpha={below_a})"
+                        );
+                    }
+                    for y in 0..h as usize {
+                        for x in 0..w as usize {
+                            let (br, bgc, bb, _) = unpack(bg[y * w as usize + x]);
+                            let (fr, fg_c, fb, fa) = unpack(rendered[y * w as usize + x]);
+                            let inv = 255 - fa as u32;
+                            let cr = (fr as u32 + (br as u32 * inv + 127) / 255).min(255);
+                            let cg = (fg_c as u32 + (bgc as u32 * inv + 127) / 255).min(255);
+                            let cb = (fb as u32 + (bb as u32 * inv + 127) / 255).min(255);
+                            grid[(row * h as usize + y) * gw as usize + col * w as usize + x] =
+                                0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                        }
+                    }
+                }
+            }
+            (gw, gh, grid)
+        };
+
+        let (ow, oh, open_grid) = render_grid(&open_frames);
+        let (cw, ch, close_grid) = render_grid(&close_frames);
+
+        if let Ok(dir) = std::env::var("MAKO_DUMP_DROPLET_STRIP") {
+            let out_dir = std::path::Path::new(&dir);
+            let _ = std::fs::create_dir_all(out_dir);
+            write_bmp(&out_dir.join("unified_open_grid.bmp"), ow, oh, &open_grid);
+            write_bmp(&out_dir.join("unified_close_grid.bmp"), cw, ch, &close_grid);
         }
     }
 }

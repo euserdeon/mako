@@ -137,7 +137,7 @@ impl DCompContext {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: if waitable_latency { 3 } else { 2 },
+            BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -153,8 +153,9 @@ impl DCompContext {
 
         let waitable_chain = if waitable_latency {
             let chain = swap_chain.cast::<IDXGISwapChain2>().ok()?;
-            // SAFETY: The swap chain was created with the frame-latency waitable flag.
-            unsafe { chain.SetMaximumFrameLatency(2) }.ok()?;
+            // SAFETY: Latency = 1 locks every visible `Present(1, 0)` 1:1 to hardware VSync
+            // with minimum latency and zero 2-frame startup burst.
+            unsafe { chain.SetMaximumFrameLatency(1) }.ok()?;
             Some(chain)
         } else {
             None
@@ -216,6 +217,12 @@ impl DCompWindowSurface {
     pub(crate) fn present_gpu(&self) -> windows::core::Result<()> {
         // SAFETY: The window thread submits the render and the flip on the same device.
         unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)).ok() }
+    }
+
+    pub(crate) fn present_gpu_vsync(&self) -> windows::core::Result<()> {
+        // SAFETY: Queues a VSync-aligned flip on this DirectComposition swap chain so
+        // `waitable_handle()` wakes on exact monitor hardware VSync (120/144/240 Hz).
+        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)).ok() }
     }
 
     /// Returns the hardware VSync frame-latency waitable `HANDLE` if created with `waitable_latency = true`.
