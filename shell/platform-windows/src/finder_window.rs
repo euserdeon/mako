@@ -287,6 +287,30 @@ struct PendingFinderMenu {
 
 /// Native borderless Win32 Finder window with DWM rounded corners, live DirectComposition
 /// Tidal Glass `HostBackdrop` (sidebar/toolbar blur), and automatic dirty-rect `BitBlt` fallback.
+use windows::Win32::UI::WindowsAndMessaging::{
+    HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON as SM_CXICON_METRIC,
+    SM_CXSMICON as SM_CXSMICON_METRIC, SYSTEM_METRICS_INDEX,
+};
+
+/// The executable's own application icon (resource id 1) at a system icon size, if it has
+/// one; otherwise Windows falls back to the generic application icon.
+fn app_icon(module: windows::Win32::Foundation::HMODULE, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: Reads a system metric and loads a shared icon from this module's resources.
+    unsafe {
+        let size = GetSystemMetrics(metric);
+        LoadImageW(
+            Some(module.into()),
+            PCWSTR(std::ptr::without_provenance(1)), // MAKEINTRESOURCE(1)
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .map(|handle| HICON(handle.0))
+    .unwrap_or_default()
+}
+
 pub struct FinderWindow {
     hwnd: HWND,
     settings: bool,
@@ -336,11 +360,17 @@ impl FinderWindow {
         let class_name = if settings { w!("MakoSettingsWindow") } else { w!("MakoFinderWindow") };
         // SAFETY: Loads standard arrow cursor.
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let (icon, icon_small) = (
+            app_icon(hmodule, SM_CXICON_METRIC),
+            app_icon(hmodule, SM_CXSMICON_METRIC),
+        );
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(finder_wnd_proc),
             hInstance: hmodule.into(),
+            hIcon: icon,
+            hIconSm: icon_small,
             hCursor: cursor,
             lpszClassName: class_name,
             ..Default::default()
