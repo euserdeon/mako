@@ -497,6 +497,28 @@ mod windows_app {
                     if let HitResult::Item(idx) = DockUiState::hit_test(&self.scene, lx, ly) {
                         self.ui.trigger_bounce(idx);
                         self.wake_animation(window);
+                        let is_finder = self.model.items().get(idx).is_some_and(|it| {
+                            it.app_id.eq_ignore_ascii_case("mako-finder")
+                                || it.exec.eq_ignore_ascii_case("mako-finder.exe")
+                        });
+                        if is_finder {
+                            let initial_dir = self
+                                .model
+                                .items()
+                                .get(idx)
+                                .and_then(|it| it.args.first())
+                                .map(PathBuf::from)
+                                .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                                .unwrap_or_else(|| PathBuf::from(r"C:\"));
+                            if shell_ipc::send_dock_message(
+                                &shell_ipc::default_pipe_name(),
+                                &shell_ipc::DockMessage::OpenAt { path: initial_dir },
+                            )
+                            .is_ok()
+                            {
+                                return;
+                            }
+                        }
                         if let Some(cmd) = self.model.click_action(idx) {
                             match cmd {
                                 DockCommand::LaunchApp { exec, args } => {

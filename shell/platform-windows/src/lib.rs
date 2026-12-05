@@ -21,6 +21,8 @@ pub mod finder_fonts;
 #[cfg(windows)]
 pub mod finder_fs;
 #[cfg(windows)]
+pub mod finder_ipc;
+#[cfg(windows)]
 pub mod finder_window;
 #[cfg(windows)]
 pub mod glass_menu;
@@ -53,6 +55,8 @@ pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_worki
 pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
 pub use finder_fs::{Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
+#[cfg(windows)]
+pub use finder_ipc::FinderIpcServer;
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,

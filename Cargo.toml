@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/tidal-glass",
     "shell/shell-core",
+    "shell/shell-ipc",
     "shell/shell-ports",
     "shell/shell-ui",
     "shell/shell-render",
@@ -28,6 +29,7 @@ serde_json = "1.0"
 fontdue = "0.9"
 tidal-glass = { path = "crates/tidal-glass", default-features = false }
 shell-core = { path = "shell/shell-core" }
+shell-ipc = { path = "shell/shell-ipc" }
 shell-ports = { path = "shell/shell-ports" }
 shell-ui = { path = "shell/shell-ui" }
 shell-render = { path = "shell/shell-render" }

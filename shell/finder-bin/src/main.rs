@@ -29,7 +29,7 @@ mod windows_finder {
     use anyhow::Context;
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
-        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
+        FinderTheme, FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
         unix_secs_to_local_datetime,
     };
     use finder_render::{FinderRenderContext, FinderRenderer};
@@ -38,13 +38,14 @@ mod windows_finder {
         MouseButton, UiInput, controller::CursorShape,
     };
     use platform_windows::{
-        FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
-        FinderWindowHandler, Win32DirWatcher, Win32FileIconProvider, Win32Filesystem,
-        Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2, finder_vk,
-        local_utc_offset_secs, primary_monitor_metrics,
+        FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow,
+        FinderWindowEvent, FinderWindowHandler, SingleInstanceGuard, Win32DirWatcher,
+        Win32FileIconProvider, Win32Filesystem, Win32FontSource, WinCursor, WinModifiers,
+        enable_per_monitor_v2, finder_vk, local_utc_offset_secs, primary_monitor_metrics,
     };
     use shell_core::{IconBitmap, ScreenRect};
-    use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind};
+    use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
+    use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind, PortError};
 
     use crate::perf;
 
@@ -570,6 +571,7 @@ mod windows_finder {
         fs_tx: Sender<FsJob>,
         icon_tx: Sender<IconJob>,
         worker_rx: Receiver<WorkerMsg>,
+        ipc_rx: Receiver<DockMessage>,
         worker_tx_clone: Sender<WorkerMsg>,
         wake: FinderWakeHandle,
         search_gen: Arc<AtomicU64>,
@@ -1161,6 +1163,38 @@ mod windows_finder {
             if !reload_effects.is_empty() {
                 self.dispatch_effects(window, reload_effects);
             }
+
+            let mut ipc_effects = Vec::new();
+            while let Ok(ipc_msg) = self.ipc_rx.try_recv() {
+                match ipc_msg {
+                    DockMessage::OpenAt { path } => {
+                        if path.exists() {
+                            self.controller
+                                .navigate_to(FinderLocation::Directory(path), &mut ipc_effects);
+                        }
+                        window.focus_and_restore();
+                    }
+                    DockMessage::ThemeChanged { mode } => {
+                        let next_mode = match mode {
+                            IpcThemeMode::Dark => FinderThemeMode::Dark,
+                            IpcThemeMode::Light => FinderThemeMode::Light,
+                        };
+                        if self.controller.model.config.theme != next_mode {
+                            self.controller.model.config.theme = next_mode;
+                            self.controller.model.theme = FinderTheme::from_mode(next_mode);
+                            self.controller.mark_dirty(DirtyRegion::FULL);
+                            ipc_effects.push(FinderEffect::SaveConfig);
+                        }
+                    }
+                    DockMessage::FocusWindow => {
+                        window.focus_and_restore();
+                    }
+                    DockMessage::Ping => {}
+                }
+            }
+            if !ipc_effects.is_empty() {
+                self.dispatch_effects(window, ipc_effects);
+            }
         }
 
         fn ensure_animation_timer(&mut self, window: &mut FinderWindow) {
@@ -1450,6 +1484,20 @@ mod windows_finder {
             .known_folder_path(KnownFolderKind::Home)
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
         let start_dir = cli.initial_path.unwrap_or(home_dir);
+
+        let _instance_guard = match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
+            Ok(guard) => guard,
+            Err(PortError::AlreadyRunning) => {
+                let _ = send_dock_message(
+                    &default_pipe_name(),
+                    &DockMessage::OpenAt { path: start_dir },
+                );
+                perf::flush();
+                return Ok(());
+            }
+            Err(e) => return Err(anyhow::anyhow!(e)),
+        };
+
         let initial_location = FinderLocation::Directory(start_dir);
 
         let monitor = primary_monitor_metrics();
@@ -1493,6 +1541,8 @@ mod windows_finder {
 
         let wake = window.wake_handle();
         let (worker_tx, worker_rx) = mpsc::channel();
+        let (ipc_tx, ipc_rx) = mpsc::channel();
+        let _ipc_server = FinderIpcServer::start(ipc_tx, wake);
         let (fs_tx, fs_rx) = mpsc::channel();
         let (icon_tx, icon_rx) = mpsc::channel();
         let search_gen = Arc::new(AtomicU64::new(0));
@@ -1522,6 +1572,7 @@ mod windows_finder {
             fs_tx,
             icon_tx,
             worker_rx,
+            ipc_rx,
             worker_tx_clone: worker_tx,
             wake,
             search_gen,
