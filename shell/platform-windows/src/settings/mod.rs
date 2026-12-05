@@ -355,7 +355,7 @@ impl KnobPhysics {
             self.pointer_velocity = 0.0;
         }
         let stretch_goal = if dragging.is_some() {
-            (self.pointer_velocity.abs() / (900.0 * scale)).min(1.0) * 0.42
+            (self.pointer_velocity.abs() / (900.0 * scale)).min(1.0) * 0.22
         } else {
             0.0
         };
@@ -364,9 +364,10 @@ impl KnobPhysics {
         while left > 0.0 {
             let h = left.min(1.0 / 240.0);
             left -= h;
-            // Swell: snappy with a visible overshoot. Stretch: looser, so it wobbles.
-            spring(&mut self.morph, &mut self.morph_velocity, target, 420.0, 0.5, h);
-            spring(&mut self.stretch, &mut self.stretch_velocity, stretch_goal, 260.0, 0.28, h);
+            // Swell: snappy with one small overshoot. Stretch: nearly critically damped, so
+            // it leans into the drag and settles without jiggling.
+            spring(&mut self.morph, &mut self.morph_velocity, target, 420.0, 0.62, h);
+            spring(&mut self.stretch, &mut self.stretch_velocity, stretch_goal, 320.0, 0.8, h);
         }
         if !self.is_moving() {
             self.morph = target;
@@ -823,7 +824,10 @@ mod tests {
             knob.step(at(t), Some(parameter), 1.0);
             widest = widest.max(knob.stretch);
         }
-        assert!(widest > 0.15, "drag speed stretches the knob: {widest}");
+        assert!(
+            (0.1..=0.25).contains(&widest),
+            "drag speed stretches the knob, gently: {widest}"
+        );
         // Released: it wobbles back to a solid knob and stops animating.
         let mut steps = 0;
         while knob.motion().is_some() && steps < 400 {

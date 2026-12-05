@@ -78,7 +78,6 @@ struct Palette {
     search_top: u32,
     search_rim: u32,
     search_rim_low: u32,
-    search_shadow: u32,
     primary: u32,
     secondary: u32,
 }
@@ -188,8 +187,8 @@ impl Scene {
         let search = layout.search;
         // A Liquid Glass capsule: lifted off the sidebar material by a soft shadow, lit from
         // above and edged with a specular rim, so it reads over any wallpaper.
+        // No drop shadow: under the sidebar's blur it read as a smudge below the field.
         let radius = search.height * 0.5;
-        canvas.draw_rounded_shadow(search, radius, 4.0 * s, 1.0 * s, palette.search_shadow);
         fill_rounded_gradient(canvas, search, radius, palette.search_top, palette.search);
         canvas.stroke_rounded_rect_specular(
             search,
@@ -197,11 +196,11 @@ impl Scene {
             palette.search_rim,
             palette.search_rim_low,
         );
-        let icon_size = (13.0 * s).round() as u32;
+        let icon_size = (14.0 * s).round() as u32;
         let icon_x = if layout.compact {
             search.center_x()
         } else {
-            search.x + (13.0 * s).round()
+            search.x + (15.0 * s).round()
         };
         self.blit_toolbar(
             canvas,
@@ -216,13 +215,13 @@ impl Scene {
                 canvas,
                 "Search",
                 RectF::new(
-                    search.x + (26.0 * s).round(),
+                    search.x + (29.0 * s).round(),
                     search.y,
-                    search.width - (34.0 * s).round(),
+                    search.width - (37.0 * s).round(),
                     search.height,
                 ),
                 FontFace::Regular,
-                (12.5 * s).round(),
+                (13.5 * s).round(),
                 with_alpha(palette.primary, 0.88),
             );
         }
@@ -576,6 +575,16 @@ impl Scene {
         let hovered = view.hovered == Some(choice.control);
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
         let radius = (9.0 * s).round();
+        draw_desktop_thumbnail(canvas, choice.tile, theme, s);
+        round_corners(
+            canvas,
+            choice.tile,
+            radius,
+            straight_to_premul(palette.card),
+        );
+        canvas.stroke_rounded_rect_specular(choice.tile, radius, 0x22_FFFFFF, 0x22_000000);
+        // The ring goes on after the corner mask, which would otherwise paint over the ring
+        // where it crosses the tile's square bounding-box corners.
         draw_thumbnail_ring(
             canvas,
             choice.tile,
@@ -585,14 +594,6 @@ impl Scene {
             palette,
             s,
         );
-        draw_desktop_thumbnail(canvas, choice.tile, theme, s);
-        round_corners(
-            canvas,
-            choice.tile,
-            radius,
-            straight_to_premul(palette.card),
-        );
-        canvas.stroke_rounded_rect_specular(choice.tile, radius, 0x22_FFFFFF, 0x22_000000);
         self.text.draw_text_centered(
             canvas,
             theme.label(),
@@ -736,15 +737,6 @@ impl Scene {
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
         let tile = choice.tile;
         let radius = (11.0 * s).round();
-        draw_thumbnail_ring(
-            canvas,
-            tile,
-            radius,
-            selected,
-            hovered || focused,
-            palette,
-            s,
-        );
 
         // A miniature desktop: the wallpaper with a menu bar and a Dock in this glass style.
         canvas.fill_rounded_rect(tile, radius, 0xFF_38464B);
@@ -816,6 +808,15 @@ impl Scene {
         // Mask last, so the photo, menu bar and Dock all share the thumbnail's corners.
         round_corners(canvas, tile, radius, straight_to_premul(palette.card));
         canvas.stroke_rounded_rect_specular(tile, radius, 0x22_FFFFFF, 0x22_000000);
+        draw_thumbnail_ring(
+            canvas,
+            tile,
+            radius,
+            selected,
+            hovered || focused,
+            palette,
+            s,
+        );
         self.text.draw_text_centered(
             canvas,
             mode.label(),
@@ -1051,9 +1052,11 @@ impl Scene {
             track.width,
             rail_h,
         );
-        let ticks = 9;
-        for i in 0..ticks {
-            let x = rail.x + rail.width * i as f32 / (ticks - 1) as f32;
+        // Quarter marks only; dots at the very ends sit under the rounded caps and read as
+        // a crooked track.
+        let ticks = 4;
+        for i in 1..ticks {
+            let x = rail.x + rail.width * i as f32 / ticks as f32;
             canvas.fill_circle(
                 x,
                 rail.bottom() + 5.0 * s,
@@ -1065,7 +1068,7 @@ impl Scene {
         // Size follows the spring (overshoot included); the stretch squashes it along the
         // drag like a drop of liquid, keeping roughly the same area.
         let grow = morph.max(-0.15);
-        let stretch = stretch.clamp(-0.3, 0.45);
+        let stretch = stretch.clamp(-0.15, 0.25);
         let knob_w = ((24.0 + 16.0 * grow) * (1.0 + stretch) * s).max(8.0 * s);
         let knob_h = ((16.0 + 12.0 * grow) / (1.0 + stretch * 0.8) * s).max(8.0 * s);
         let center_x = rail.x + rail.width * fraction;
@@ -1198,7 +1201,6 @@ impl Palette {
                 search_top: 0xD8_45454A,
                 search_rim: 0x5C_FFFFFF,
                 search_rim_low: 0x1A_FFFFFF,
-                search_shadow: 0x4D_000000,
                 primary: finder.text_primary,
                 secondary: finder.text_secondary,
             }
@@ -1231,7 +1233,6 @@ impl Palette {
                 search_top: 0xF5_FFFFFF,
                 search_rim: 0xFF_FFFFFF,
                 search_rim_low: 0x1F_000000,
-                search_shadow: 0x26_000000,
                 primary: finder.text_primary,
                 secondary: finder.text_secondary,
             }
