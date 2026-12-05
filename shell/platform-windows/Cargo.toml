@@ -14,11 +14,14 @@ tidal-glass.workspace = true
 windows-core = "0.101"
 windows-numerics = "0.101"
 windows = { version = "0.101", features = [
+    "Data_Pdf",
     "Foundation_Collections",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Graphics_Effects",
+    "Storage",
+    "Storage_Streams",
     "System",
     "UI_Composition_Desktop",
     "UI_ViewManagement",

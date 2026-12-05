@@ -32,7 +32,10 @@ mod windows_finder {
         FinderTheme, FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
         unix_secs_to_local_datetime,
     };
-    use finder_render::{FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache};
+    use finder_render::{
+        FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache, frame_image_thumbnail,
+        frame_pdf_thumbnail,
+    };
     use finder_ui::{
         ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers,
         MouseButton, UiInput, controller::CursorShape, visible_index_range,
@@ -178,9 +181,33 @@ mod windows_finder {
     }
 
     enum IconJob {
-        Extension { key: String, ext: String, size: u32 },
-        Path { key: String, path: PathBuf, size: u32 },
-        QuickLook { entry: FileEntry, max_w: u32, max_h: u32 },
+        Extension {
+            key: String,
+            ext: String,
+            size: u32,
+        },
+        Path {
+            key: String,
+            path: PathBuf,
+            size: u32,
+        },
+        ImageThumb {
+            key: String,
+            path: PathBuf,
+            size: u32,
+            generation: u64,
+        },
+        PdfThumb {
+            key: String,
+            path: PathBuf,
+            size: u32,
+            generation: u64,
+        },
+        QuickLook {
+            entry: FileEntry,
+            max_w: u32,
+            max_h: u32,
+        },
     }
 
     enum WorkerMsg {
@@ -576,11 +603,17 @@ mod windows_finder {
         }
     }
 
-    fn spawn_icon_worker_pool(rx: Receiver<IconJob>, tx: Sender<WorkerMsg>, wake: FinderWakeHandle) {
+    fn spawn_icon_worker_pool(
+        rx: Receiver<IconJob>,
+        tx: Sender<WorkerMsg>,
+        wake: FinderWakeHandle,
+        active_thumb_gen: Arc<AtomicU64>,
+    ) {
         let shared_rx = Arc::new(Mutex::new(rx));
         for worker_idx in 0..ICON_WORKER_COUNT {
             let rx_worker = Arc::clone(&shared_rx);
             let tx_worker = tx.clone();
+            let thumb_gen = Arc::clone(&active_thumb_gen);
             let _ = std::thread::Builder::new()
                 .name(format!("mako-finder-icons-{worker_idx}"))
                 .spawn(move || {
@@ -619,6 +652,56 @@ mod windows_finder {
                                     wake.wake();
                                 }
                             }
+                            IconJob::ImageThumb {
+                                key,
+                                path,
+                                size,
+                                generation,
+                            } => {
+                                if generation != thumb_gen.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                let bmp = fs
+                                    .load_image_thumbnail(&path, size)
+                                    .ok()
+                                    .map(|raw| frame_image_thumbnail(&raw, size));
+                                if let Some(start) = t0 {
+                                    perf::record("thumb_image", start.elapsed());
+                                }
+                                if generation != thumb_gen.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if let Some(bitmap) = bmp {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake.wake();
+                                }
+                            }
+                            IconJob::PdfThumb {
+                                key,
+                                path,
+                                size,
+                                generation,
+                            } => {
+                                if generation != thumb_gen.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                let bmp = fs
+                                    .load_pdf_preview(&path, size, size)
+                                    .ok()
+                                    .map(|raw| frame_pdf_thumbnail(&raw, size));
+                                if let Some(start) = t0 {
+                                    perf::record("thumb_pdf", start.elapsed());
+                                }
+                                if generation != thumb_gen.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if let Some(bitmap) = bmp {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake.wake();
+                                }
+                            }
                             IconJob::QuickLook {
                                 entry,
                                 max_w,
@@ -630,6 +713,15 @@ mod windows_finder {
                                     QuickLookContent::FolderSummary { item_count: count }
                                 } else if FileKind::is_previewable_image(&entry.extension) {
                                     match fs.load_image_preview(&entry.path, max_w, max_h) {
+                                        Ok(bitmap) => QuickLookContent::Image {
+                                            natural_width: bitmap.width,
+                                            natural_height: bitmap.height,
+                                            bitmap,
+                                        },
+                                        Err(_) => QuickLookContent::MetadataOnly,
+                                    }
+                                } else if FileKind::is_previewable_pdf(&entry.extension) {
+                                    match fs.load_pdf_preview(&entry.path, max_w, max_h) {
                                         Ok(bitmap) => QuickLookContent::Image {
                                             natural_width: bitmap.width,
                                             natural_height: bitmap.height,
@@ -675,6 +767,7 @@ mod windows_finder {
         wake: FinderWakeHandle,
         search_gen: Arc<AtomicU64>,
         active_load_gen: Arc<AtomicU64>,
+        active_thumb_gen: Arc<AtomicU64>,
         /// Monotonic per-tab navigation generation so abandoned/stale async loads are ignored.
         tab_load_gen: HashMap<u64, u64>,
         next_load_gen: u64,
@@ -722,6 +815,11 @@ mod windows_finder {
             self.next_load_gen = self.next_load_gen.wrapping_add(1).max(1);
             self.tab_load_gen.insert(tab_id, self.next_load_gen);
             self.active_load_gen.store(self.next_load_gen, Ordering::Relaxed);
+            // Cancel any in-flight thumbnail decodes from the previous directory and allow
+            // uncached items to be re-requested if the user navigates back later.
+            self.active_thumb_gen.fetch_add(1, Ordering::Relaxed);
+            let cached = self.os_icons.as_map();
+            self.requested_icons.retain(|k| cached.contains_key(k));
             self.next_load_gen
         }
 
@@ -760,9 +858,45 @@ mod windows_finder {
         }
 
         fn enqueue_icon_for_entry(&mut self, entry: &FileEntry, icon_size: u32) {
-            if entry.is_dir
-                || FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension).is_macos_styled()
-            {
+            if entry.is_dir {
+                return;
+            }
+            // Lightweight async thumbnail previews for local images (<= 25 MB) and PDFs (<= 40 MB).
+            if let Some(thumb_key) = entry.thumbnail_cache_key() {
+                const MAX_IMAGE_THUMB_BYTES: u64 = 25 * 1024 * 1024;
+                const MAX_PDF_THUMB_BYTES: u64 = 40 * 1024 * 1024;
+                if !self.controller.model.is_network_path(&entry.path)
+                    && !self.os_icons.contains_and_touch(&thumb_key)
+                {
+                    let generation = self.active_thumb_gen.load(Ordering::Relaxed);
+                    // 72x72 (~20 KB) stays crisp across List, Columns, Icon & Inspector views
+                    // without ever decoding the same file twice on view switches (< 8 MB at 384 LRU).
+                    const THUMB_SIZE: u32 = 72;
+                    if FileKind::is_previewable_image(&entry.extension)
+                        && entry.size_bytes <= MAX_IMAGE_THUMB_BYTES
+                        && self.requested_icons.insert(thumb_key.clone())
+                    {
+                        let _ = self.icon_tx.send(IconJob::ImageThumb {
+                            key: thumb_key,
+                            path: entry.path.clone(),
+                            size: THUMB_SIZE,
+                            generation,
+                        });
+                    } else if FileKind::is_previewable_pdf(&entry.extension)
+                        && entry.size_bytes <= MAX_PDF_THUMB_BYTES
+                        && self.requested_icons.insert(thumb_key.clone())
+                    {
+                        let _ = self.icon_tx.send(IconJob::PdfThumb {
+                            key: thumb_key,
+                            path: entry.path.clone(),
+                            size: THUMB_SIZE,
+                            generation,
+                        });
+                    }
+                }
+                return;
+            }
+            if FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension).is_macos_styled() {
                 return;
             }
             let key = entry.icon_cache_key();
@@ -1867,6 +2001,7 @@ mod windows_finder {
         let (icon_tx, icon_rx) = mpsc::channel();
         let search_gen = Arc::new(AtomicU64::new(0));
         let active_load_gen = Arc::new(AtomicU64::new(1));
+        let active_thumb_gen = Arc::new(AtomicU64::new(1));
 
         spawn_fs_worker_pool(
             fs_rx,
@@ -1875,7 +2010,12 @@ mod windows_finder {
             Arc::clone(&search_gen),
             Arc::clone(&active_load_gen),
         );
-        spawn_icon_worker_pool(icon_rx, worker_tx.clone(), wake);
+        spawn_icon_worker_pool(
+            icon_rx,
+            worker_tx.clone(),
+            wake,
+            Arc::clone(&active_thumb_gen),
+        );
 
         let initial_tab_id = controller.model.active_tab().id;
         let show_hidden = controller.model.config.show_hidden;
@@ -1904,12 +2044,13 @@ mod windows_finder {
             wake,
             search_gen,
             active_load_gen,
+            active_thumb_gen,
             tab_load_gen,
             next_load_gen: 1,
             watcher: None,
             watched_dir: None,
             known_folders,
-            os_icons: IconLruCache::new(512),
+            os_icons: IconLruCache::new(384),
             requested_icons: HashSet::with_capacity(64),
             last_icon_viewport: None,
             pending_select_and_rename: None,
