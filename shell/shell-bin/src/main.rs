@@ -17,6 +17,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(windows)]
 mod windows_app {
     use std::path::PathBuf;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, SyncSender};
     use std::sync::{Arc, OnceLock};
@@ -34,7 +35,7 @@ mod windows_app {
     };
     use shell_core::{
         Appearance, DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, GlassMode,
-        MonitorMetrics, ScreenRect, WindowInfo,
+        IconBitmap, MonitorMetrics, ScreenRect, WindowInfo,
     };
     use shell_ipc::{
         DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message,
@@ -309,6 +310,8 @@ mod windows_app {
         icons: Win32IconProvider,
         icon_keys: Vec<String>,
         icon_key_hashes: Vec<u64>,
+        /// Icons of apps that just closed, kept (by app id) while they shrink out of the row.
+        leaving_icons: HashMap<String, (u64, IconBitmap, u64)>,
         menu_app_id: Option<String>,
         is_hovering: bool,
         is_animating: bool,
@@ -403,8 +406,29 @@ mod windows_app {
         }
 
         fn apply_window_snapshot(&mut self, windows: &[WindowInfo]) -> bool {
+            let before: Vec<(String, usize)> = self
+                .model
+                .items()
+                .iter()
+                .enumerate()
+                .map(|(i, item)| (item.app_id.clone(), i))
+                .collect();
             let changed = self.model.sync_windows(windows, self.shell_pid);
             if changed {
+                // Keep the icon of every app that just left, so it can shrink out of the row
+                // after the icon cache lets it go.
+                for (app_id, i) in before {
+                    if self.model.items().iter().any(|item| item.app_id == app_id) {
+                        continue;
+                    }
+                    if let (Some(key), Some(&hash)) =
+                        (self.icon_keys.get(i), self.icon_key_hashes.get(i))
+                        && let Some((bitmap, generation)) = self.icons.get_cached_with_gen(key)
+                    {
+                        self.leaving_icons
+                            .insert(app_id, (hash, bitmap.clone(), generation));
+                    }
+                }
                 self.ensure_all_icons(true);
                 self.refresh_geometry_and_buffers();
                 self.ui.update_targets(
@@ -482,6 +506,12 @@ mod windows_app {
             if self.icon_keys.len() != self.model.items().len() {
                 self.ensure_all_icons(true);
             }
+            if !self.leaving_icons.is_empty() {
+                let scene = &self.scene;
+                self.leaving_icons.retain(|app_id, _| {
+                    scene.icons.iter().any(|slot| slot.leaving.as_deref() == Some(app_id))
+                });
+            }
 
             let pill = self.scene.pill_rect;
             if window.has_gpu_glass() {
@@ -489,14 +519,25 @@ mod windows_app {
                     .scene
                     .icons
                     .iter()
-                    .enumerate()
-                    .map(|(i, slot)| {
-                        let key = self.icon_key_hashes.get(i).copied().unwrap_or(i as u64);
-                        let (bitmap, generation) = self
-                            .icon_keys
-                            .get(i)
-                            .and_then(|k| self.icons.get_cached_with_gen(k))
-                            .map_or((None, 0), |(bmp, g)| (Some(bmp), g));
+                    .map(|slot| {
+                        let i = slot.item_index;
+                        let (key, bitmap, generation) = match slot.leaving.as_deref() {
+                            Some(app_id) => self
+                                .leaving_icons
+                                .get(app_id)
+                                .map_or((u64::MAX, None, 0), |(hash, bmp, g)| {
+                                    (*hash, Some(bmp), *g)
+                                }),
+                            None => {
+                                let key = self.icon_key_hashes.get(i).copied().unwrap_or(i as u64);
+                                let (bitmap, generation) = self
+                                    .icon_keys
+                                    .get(i)
+                                    .and_then(|k| self.icons.get_cached_with_gen(k))
+                                    .map_or((None, 0), |(bmp, g)| (Some(bmp), g));
+                                (key, bitmap, generation)
+                            }
+                        };
                         let dot = slot.is_running.then(|| {
                             let argb = if slot.is_focused {
                                 self.theme.dot_active_argb
@@ -547,7 +588,13 @@ mod windows_app {
             TidalGlassDockRenderer::render_gpu_layers(
                 &self.scene,
                 &self.theme,
-                self.icon_keys.iter().map(|key| self.icons.get_cached(key)),
+                self.scene.icons.iter().map(|slot| match slot.leaving.as_deref() {
+                    Some(app_id) => self.leaving_icons.get(app_id).map(|(_, bmp, _)| bmp),
+                    None => self
+                        .icon_keys
+                        .get(slot.item_index)
+                        .and_then(|key| self.icons.get_cached(key)),
+                }),
                 &mut self.hit_mask,
                 &mut self.frame_buf,
             );
@@ -909,7 +956,7 @@ mod windows_app {
                     // (never jumping higher when an icon is zoomed!), and smoothly relax Dock hover
                     // just like macOS so magnified icons settle cleanly out of the way.
                     let anchor_x = if let Some(idx) = hit_idx
-                        && let Some(slot) = self.scene.icons.get(idx)
+                        && let Some(slot) = self.scene.icons.iter().find(|s| s.item_index == idx)
                     {
                         self.window_rect.x + slot.rect.center_x().round() as i32
                     } else {
@@ -1226,6 +1273,7 @@ mod windows_app {
             icons,
             icon_keys: Vec::with_capacity(16),
             icon_key_hashes: Vec::with_capacity(16),
+            leaving_icons: HashMap::new(),
             menu_app_id: None,
             is_hovering: false,
             is_animating: false,
