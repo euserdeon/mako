@@ -171,7 +171,9 @@ impl FinderRenderer {
         let tl = &layout.traffic_lights;
         let focused = model.window_focused;
         let show_glyphs = ctrl.traffic_lights_hovered;
-        let glyph_sz = (8.0 * s).round().max(8.0) as u32;
+        // Clamp within `MacIconAtlas::toolbar_mask` bounds (`10..=32`) and read the actual
+        // mask dimension back so `blit_alpha_mask` never suffers a row-stride mismatch at 100% DPI.
+        let glyph_sz = (tl.close.width * 0.85).round().clamp(10.0, 32.0) as u32;
         for (rect, color, gkind) in [
             (tl.close, theme.traffic_close, ToolbarIconKind::TrafficClose),
             (tl.minimize, theme.traffic_minimize, ToolbarIconKind::TrafficMinimize),
@@ -186,9 +188,10 @@ impl FinderRenderer {
             canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
             if show_glyphs {
                 let mask = self.icons.toolbar_mask(gkind, glyph_sz);
-                let gx = (rect.center_x() - glyph_sz as f32 * 0.5).round() as i32;
-                let gy = (rect.center_y() - glyph_sz as f32 * 0.5).round() as i32;
-                canvas.blit_alpha_mask(mask, glyph_sz as usize, glyph_sz as usize, gx, gy, theme.traffic_glyph);
+                let mask_side = mask.len().isqrt();
+                let gx = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
+                let gy = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;
+                canvas.blit_alpha_mask(mask, mask_side, mask_side, gx, gy, theme.traffic_glyph);
             }
         }
 
