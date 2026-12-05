@@ -3,7 +3,7 @@
 //! Settings draws its own rounded window shape (a composition clip), so DWM's frame, which
 //! assumes Windows' small corners, is turned off for it. This window supplies the shadow
 //! instead: a click-through, never-activated layered popup kept directly beneath Settings,
-//! painted with a soft ambient shadow, a tight contact shadow and a hairline outline that all
+//! painted with a soft ambient shadow, and a faint contact shadow that both
 //! follow the large corner radius. The area under the window itself stays clear, so the
 //! translucent sidebar is not darkened.
 
@@ -237,17 +237,14 @@ fn render(look: Look, margin: i32, w: i32, h: i32) -> Vec<u32> {
         // contact shadow hugging its edge; both lighter when the window is inactive. Each is a
         // Gaussian-blurred copy of the window shape, so there is no hard band anywhere.
         let (ambient, contact) = match (look.active, look.dark) {
-            (true, true) => (0.50, 0.32),
-            (true, false) => (0.26, 0.16),
-            (false, true) => (0.30, 0.22),
-            (false, false) => (0.14, 0.10),
+            (true, true) => (0.50, 0.14),
+            (true, false) => (0.26, 0.08),
+            (false, true) => (0.30, 0.09),
+            (false, false) => (0.14, 0.05),
         };
         let (ambient_sigma, ambient_drop) = (14.0 * s, 10.0 * s);
-        let (contact_sigma, contact_drop) = (1.5 * s, 1.0 * s);
-        // A barely-there hairline: it separates the window from same-coloured backgrounds
-        // without reading as a drawn outline.
-        let outline = if look.dark { 0.30 } else { 0.10 };
-        let line = s.max(1.0);
+        // Wider and fainter than an outline: macOS draws no line around app windows.
+        let (contact_sigma, contact_drop) = (3.0 * s, 1.5 * s);
         for py in 0..h {
             let fy = py as f32 + 0.5;
             for px in 0..w {
@@ -263,8 +260,7 @@ fn render(look: Look, margin: i32, w: i32, h: i32) -> Vec<u32> {
                 let shadow = 1.0
                     - (1.0 - ambient * gaussian_edge(far, ambient_sigma))
                         * (1.0 - contact * gaussian_edge(near, contact_sigma));
-                let ring = (d + 0.5).min(line - d + 0.5).clamp(0.0, 1.0) * outline;
-                let alpha = (1.0 - (1.0 - shadow) * (1.0 - ring)) * outside;
+                let alpha = shadow * outside;
                 pixels[(py * w + px) as usize] = ((alpha * 255.0).round() as u32) << 24;
             }
         }

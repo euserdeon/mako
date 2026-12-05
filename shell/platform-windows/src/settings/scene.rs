@@ -1109,7 +1109,7 @@ impl Scene {
         canvas.stroke_rounded_rect_specular(
             knob,
             radius,
-            with_alpha(0xFF_FFFFFF, 0.55 + 0.4 * liquid),
+            with_alpha(0xFF_FFFFFF, 0.55 - 0.25 * liquid),
             with_alpha(0xFF_000000, 0.14 * solid + 0.04),
         );
         let value = row.parameter.value(view.appearance.glass, mode);
@@ -1749,15 +1749,17 @@ fn liquid_lens(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassProfile
             let b = sample(mx + nx * (push - split), my + ny * (push - split));
             let mut c = [g[0], r[1], g[2], b[3]];
             // Glass body: a faint white lift, brighter towards the rim (Fresnel).
-            let lift = tint + edge.powi(4) * 0.22;
+            let lift = tint + edge.powi(4) * 0.12;
             for channel in &mut c[1..] {
                 *channel += (255.0 - *channel) * lift;
             }
-            c[0] = c[0] + (255.0 - c[0]) * (tint + edge.powi(4) * 0.3);
-            // Specular arc on the lit edge, a softer glint opposite, inner shadow below.
+            c[0] = c[0] + (255.0 - c[0]) * (tint + edge.powi(4) * 0.18);
+            // A gentle specular arc on the lit edge and a faint glint opposite (thin and
+            // translucent, like light caught in the rim rather than painted on), inner shadow
+            // below.
             let facing = (nx * lx + ny * ly).max(0.0);
             let behind = (-(nx * lx + ny * ly)).max(0.0);
-            let spec = (facing.powi(3) * edge.powi(6) * 1.1 + behind.powi(2) * edge.powi(8) * 0.45)
+            let spec = (facing.powi(4) * edge.powi(9) * 0.42 + behind.powi(3) * edge.powi(10) * 0.14)
                 * rim;
             let shade = ny.max(0.0) * edge.powi(2) * depth.sqrt() * 0.22;
             for channel in &mut c[1..] {
