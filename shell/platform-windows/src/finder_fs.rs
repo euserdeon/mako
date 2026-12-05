@@ -102,8 +102,21 @@ fn wide_slice_to_string(slice: &[u16]) -> String {
 pub struct Win32Filesystem;
 
 impl Win32Filesystem {
-    /// Lists a directory in a single kernel pass using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`.
-    fn list_dir_fast(dir: &Path, show_hidden: bool) -> Result<Vec<FsEntryRaw>, PortError> {
+    /// Streams directory entries in fixed-size chunks using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`
+    /// so the UI can paint the first screen of results before a large directory finishes enumerating.
+    ///
+    /// Returning `false` from `on_chunk` cancels enumeration early.
+    pub fn list_dir_streaming<F>(
+        &self,
+        dir: &Path,
+        show_hidden: bool,
+        chunk_size: usize,
+        mut on_chunk: F,
+    ) -> Result<(), PortError>
+    where
+        F: FnMut(Vec<FsEntryRaw>) -> bool,
+    {
+        let batch_cap = chunk_size.max(32);
         let mut pattern = dir.to_string_lossy().into_owned();
         if !pattern.ends_with('\\') && !pattern.ends_with('/') {
             pattern.push('\\');
@@ -125,11 +138,11 @@ impl Win32Filesystem {
         };
         let handle = match handle {
             Ok(h) if !h.is_invalid() => h,
-            Ok(_) => return Ok(Vec::new()),
+            Ok(_) => return Ok(()),
             Err(e) => {
                 // ERROR_FILE_NOT_FOUND (2) or empty volume -> return empty list gracefully
                 if e.code().0 as u32 == 0x8007_0002 {
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 return Err(PortError::OsError {
                     op: "FindFirstFileExW",
@@ -147,7 +160,7 @@ impl Win32Filesystem {
         }
         let _guard = FindGuard(handle);
 
-        let mut entries = Vec::with_capacity(64);
+        let mut batch = Vec::with_capacity(batch_cap);
         loop {
             let name = wide_slice_to_string(&data.cFileName);
             if name != "." && name != ".." {
@@ -172,7 +185,7 @@ impl Win32Filesystem {
                             .unwrap_or("")
                             .to_ascii_lowercase()
                     };
-                    entries.push(FsEntryRaw {
+                    batch.push(FsEntryRaw {
                         name,
                         path,
                         is_dir,
@@ -184,6 +197,12 @@ impl Win32Filesystem {
                         created_unix_secs: filetime_to_unix_secs(data.ftCreationTime),
                         extension,
                     });
+                    if batch.len() >= batch_cap {
+                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(batch_cap));
+                        if !on_chunk(chunk) {
+                            return Ok(());
+                        }
+                    }
                 }
             }
 
@@ -193,6 +212,19 @@ impl Win32Filesystem {
             }
         }
 
+        if !batch.is_empty() {
+            let _ = on_chunk(batch);
+        }
+        Ok(())
+    }
+
+    /// Lists a directory in a single kernel pass using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`.
+    fn list_dir_fast(dir: &Path, show_hidden: bool) -> Result<Vec<FsEntryRaw>, PortError> {
+        let mut entries = Vec::with_capacity(64);
+        Win32Filesystem.list_dir_streaming(dir, show_hidden, 512, |chunk| {
+            entries.extend(chunk);
+            true
+        })?;
         Ok(entries)
     }
 

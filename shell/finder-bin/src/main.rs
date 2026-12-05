@@ -21,9 +21,9 @@ fn main() -> anyhow::Result<()> {
 mod windows_finder {
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
@@ -182,6 +182,20 @@ mod windows_finder {
 
     enum WorkerMsg {
         DrivesLoaded(Vec<shell_ports::DriveVolume>),
+        LocationChunk {
+            tab_id: u64,
+            generation: u64,
+            location: FinderLocation,
+            entries: Vec<FsEntryRaw>,
+            is_first: bool,
+        },
+        LocationComplete {
+            tab_id: u64,
+            generation: u64,
+            location: FinderLocation,
+            free_bytes: Option<u64>,
+            error: Option<String>,
+        },
         LocationLoaded {
             tab_id: u64,
             generation: u64,
@@ -309,257 +323,339 @@ mod windows_finder {
             });
     }
 
-    fn spawn_fs_worker(
+    const FS_WORKER_COUNT: usize = 3;
+    const ICON_WORKER_COUNT: usize = 3;
+    const STREAM_CHUNK_SIZE: usize = 256;
+
+    fn spawn_fs_worker_pool(
         rx: Receiver<FsJob>,
         tx: Sender<WorkerMsg>,
         wake: FinderWakeHandle,
         search_gen: Arc<AtomicU64>,
+        active_load_gen: Arc<AtomicU64>,
     ) {
-        let _ = std::thread::Builder::new()
-            .name("mako-finder-fs".to_string())
-            .spawn(move || {
-                let fs = Win32Filesystem;
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        FsJob::LoadSidebarDrives => {
-                            let drives = fs.list_drives().unwrap_or_default();
-                            let _ = tx.send(WorkerMsg::DrivesLoaded(drives));
-                            wake.wake();
-                        }
-                        FsJob::LoadLocation {
-                            tab_id,
-                            generation,
-                            location,
-                            show_hidden,
-                            tagged_paths,
-                        } => {
-                            let t0 = perf::is_enabled().then(Instant::now);
-                            let (entries, drives, free_bytes, error) =
-                                execute_load_location(&fs, &location, show_hidden, tagged_paths);
-                            if let Some(start) = t0 {
-                                perf::record("list_dir", start.elapsed());
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..FS_WORKER_COUNT {
+            let rx_worker = Arc::clone(&shared_rx);
+            let tx_worker = tx.clone();
+            let search_gen_w = Arc::clone(&search_gen);
+            let active_load_gen_w = Arc::clone(&active_load_gen);
+            let _ = std::thread::Builder::new()
+                .name(format!("mako-finder-fs-{worker_idx}"))
+                .spawn(move || {
+                    let fs = Win32Filesystem;
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx_worker.lock() else {
+                                break;
+                            };
+                            match guard.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
                             }
-                            let _ = tx.send(WorkerMsg::LocationLoaded {
+                        };
+                        match job {
+                            FsJob::LoadSidebarDrives => {
+                                let drives = fs.list_drives().unwrap_or_default();
+                                let _ = tx_worker.send(WorkerMsg::DrivesLoaded(drives));
+                                wake.wake();
+                            }
+                            FsJob::LoadLocation {
                                 tab_id,
                                 generation,
                                 location,
-                                entries,
-                                drives,
-                                free_bytes,
-                                error,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::LoadMillerColumn {
-                            tab_id,
-                            col_idx,
-                            dir,
-                            show_hidden,
-                        } => {
-                            let entries = fs.list_dir(&dir, show_hidden).unwrap_or_default();
-                            let _ = tx.send(WorkerMsg::MillerColumnLoaded {
+                                show_hidden,
+                                tagged_paths,
+                            } => {
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                if let FinderLocation::Directory(ref dir) = location {
+                                    let mut is_first = true;
+                                    let mut canceled = false;
+                                    let res = fs.list_dir_streaming(
+                                        dir,
+                                        show_hidden,
+                                        STREAM_CHUNK_SIZE,
+                                        |chunk| {
+                                            if active_load_gen_w.load(Ordering::Relaxed) != generation {
+                                                canceled = true;
+                                                return false;
+                                            }
+                                            if is_first && let Some(start) = t0 {
+                                                perf::record("list_dir_first_chunk", start.elapsed());
+                                            }
+                                            let _ = tx_worker.send(WorkerMsg::LocationChunk {
+                                                tab_id,
+                                                generation,
+                                                location: location.clone(),
+                                                entries: chunk,
+                                                is_first,
+                                            });
+                                            is_first = false;
+                                            wake.wake();
+                                            true
+                                        },
+                                    );
+                                    if !canceled {
+                                        let (free_bytes, error) = match res {
+                                            Ok(()) => (fs.disk_free_bytes(dir), None),
+                                            Err(e) => (None, Some(e.to_string())),
+                                        };
+                                        if let Some(start) = t0 {
+                                            perf::record("list_dir", start.elapsed());
+                                        }
+                                        let _ = tx_worker.send(WorkerMsg::LocationComplete {
+                                            tab_id,
+                                            generation,
+                                            location,
+                                            free_bytes,
+                                            error,
+                                        });
+                                        wake.wake();
+                                    }
+                                } else {
+                                    let (entries, drives, free_bytes, error) =
+                                        execute_load_location(&fs, &location, show_hidden, tagged_paths);
+                                    if let Some(start) = t0 {
+                                        perf::record("list_dir", start.elapsed());
+                                    }
+                                    let _ = tx_worker.send(WorkerMsg::LocationLoaded {
+                                        tab_id,
+                                        generation,
+                                        location,
+                                        entries,
+                                        drives,
+                                        free_bytes,
+                                        error,
+                                    });
+                                    wake.wake();
+                                }
+                            }
+                            FsJob::LoadMillerColumn {
                                 tab_id,
                                 col_idx,
                                 dir,
-                                entries,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::RecursiveSearch {
-                            tab_id,
-                            root,
-                            query,
-                            show_hidden,
-                            generation,
-                        } => {
-                            let q_lower = query.to_ascii_lowercase();
-                            let mut matches = Vec::new();
-                            let mut stack = vec![(root.clone(), 0usize)];
-                            const MAX_RESULTS: usize = 500;
-                            const MAX_DEPTH: usize = 6;
+                                show_hidden,
+                            } => {
+                                let entries = fs.list_dir(&dir, show_hidden).unwrap_or_default();
+                                let _ = tx_worker.send(WorkerMsg::MillerColumnLoaded {
+                                    tab_id,
+                                    col_idx,
+                                    dir,
+                                    entries,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::RecursiveSearch {
+                                tab_id,
+                                root,
+                                query,
+                                show_hidden,
+                                generation,
+                            } => {
+                                let q_lower = query.to_ascii_lowercase();
+                                let mut matches = Vec::new();
+                                let mut stack = vec![(root.clone(), 0usize)];
+                                const MAX_RESULTS: usize = 500;
+                                const MAX_DEPTH: usize = 6;
 
-                            while let Some((dir, depth)) = stack.pop() {
-                                if search_gen.load(Ordering::Relaxed) != generation {
-                                    break;
-                                }
-                                if matches.len() >= MAX_RESULTS {
-                                    break;
-                                }
-                                let Ok(items) = fs.list_dir(&dir, show_hidden) else {
-                                    continue;
-                                };
-                                for item in items {
-                                    if item.name.to_ascii_lowercase().contains(&q_lower) {
-                                        matches.push(item.clone());
-                                        if matches.len() >= MAX_RESULTS {
-                                            break;
+                                while let Some((dir, depth)) = stack.pop() {
+                                    if search_gen_w.load(Ordering::Relaxed) != generation {
+                                        break;
+                                    }
+                                    if matches.len() >= MAX_RESULTS {
+                                        break;
+                                    }
+                                    let Ok(items) = fs.list_dir(&dir, show_hidden) else {
+                                        continue;
+                                    };
+                                    for item in items {
+                                        if item.name.to_ascii_lowercase().contains(&q_lower) {
+                                            matches.push(item.clone());
+                                            if matches.len() >= MAX_RESULTS {
+                                                break;
+                                            }
+                                        }
+                                        if item.is_dir && !item.is_symlink && depth < MAX_DEPTH {
+                                            stack.push((item.path, depth + 1));
                                         }
                                     }
-                                    if item.is_dir && !item.is_symlink && depth < MAX_DEPTH {
-                                        stack.push((item.path, depth + 1));
-                                    }
+                                }
+                                if search_gen_w.load(Ordering::Relaxed) == generation {
+                                    let _ = tx_worker.send(WorkerMsg::LocationLoaded {
+                                        tab_id,
+                                        generation: 0,
+                                        location: FinderLocation::Search { root, query },
+                                        entries: matches,
+                                        drives: None,
+                                        free_bytes: None,
+                                        error: None,
+                                    });
+                                    wake.wake();
                                 }
                             }
-                            if search_gen.load(Ordering::Relaxed) == generation {
-                                let _ = tx.send(WorkerMsg::LocationLoaded {
-                                    tab_id,
-                                    generation: 0,
-                                    location: FinderLocation::Search { root, query },
-                                    entries: matches,
-                                    drives: None,
-                                    free_bytes: None,
-                                    error: None,
+                            FsJob::CreateFolder { parent } => {
+                                let res = fs.create_folder(&parent, "Untitled Folder");
+                                let (created_folder, notice) = match res {
+                                    Ok(p) => (Some(p), None),
+                                    Err(e) => (None, Some(format!("Create folder failed: {e}"))),
+                                };
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::Rename { from, new_name } => {
+                                let res = fs.rename_item(&from, &new_name);
+                                let (renamed, notice) = match res {
+                                    Ok(to) => (Some((from, to)), None),
+                                    Err(e) => (None, Some(format!("Rename failed: {e}"))),
+                                };
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed,
+                                    created_folder: None,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::CopyItems { sources, dst_dir } => {
+                                let notice = fs
+                                    .copy_items(&sources, &dst_dir)
+                                    .err()
+                                    .map(|e| format!("Copy failed: {e}"));
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder: None,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::MoveItems { sources, dst_dir } => {
+                                let notice = fs
+                                    .move_items(&sources, &dst_dir)
+                                    .err()
+                                    .map(|e| format!("Move failed: {e}"));
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder: None,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::TrashItems { paths } => {
+                                let notice = fs
+                                    .trash_items(&paths)
+                                    .err()
+                                    .map(|e| format!("Move to Recycle Bin failed: {e}"));
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder: None,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::DeletePermanent { paths } => {
+                                let notice = fs
+                                    .delete_permanent(&paths)
+                                    .err()
+                                    .map(|e| format!("Delete failed: {e}"));
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder: None,
+                                    notice,
                                 });
                                 wake.wake();
                             }
                         }
-                        FsJob::CreateFolder { parent } => {
-                            let res = fs.create_folder(&parent, "Untitled Folder");
-                            let (created_folder, notice) = match res {
-                                Ok(p) => (Some(p), None),
-                                Err(e) => (None, Some(format!("Create folder failed: {e}"))),
-                            };
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::Rename { from, new_name } => {
-                            let res = fs.rename_item(&from, &new_name);
-                            let (renamed, notice) = match res {
-                                Ok(to) => (Some((from, to)), None),
-                                Err(e) => (None, Some(format!("Rename failed: {e}"))),
-                            };
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::CopyItems { sources, dst_dir } => {
-                            let notice = fs
-                                .copy_items(&sources, &dst_dir)
-                                .err()
-                                .map(|e| format!("Copy failed: {e}"));
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::MoveItems { sources, dst_dir } => {
-                            let notice = fs
-                                .move_items(&sources, &dst_dir)
-                                .err()
-                                .map(|e| format!("Move failed: {e}"));
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::TrashItems { paths } => {
-                            let notice = fs
-                                .trash_items(&paths)
-                                .err()
-                                .map(|e| format!("Move to Recycle Bin failed: {e}"));
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::DeletePermanent { paths } => {
-                            let notice = fs
-                                .delete_permanent(&paths)
-                                .err()
-                                .map(|e| format!("Delete failed: {e}"));
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
                     }
-                }
-            });
+                });
+        }
     }
 
-    fn spawn_icon_worker(rx: Receiver<IconJob>, tx: Sender<WorkerMsg>, wake: FinderWakeHandle) {
-        let _ = std::thread::Builder::new()
-            .name("mako-finder-icons".to_string())
-            .spawn(move || {
-                let mut icons = Win32FileIconProvider::new();
-                let fs = Win32Filesystem;
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        IconJob::Extension { key, ext, size } => {
-                            let t0 = perf::is_enabled().then(Instant::now);
-                            let bmp = icons.get_extension_icon(&ext, size);
-                            if let Some(start) = t0 {
-                                perf::record("icon_extract", start.elapsed());
-                            }
-                            if let Some(bitmap) = bmp {
-                                let _ = tx.send(WorkerMsg::IconReady { key, bitmap });
-                                wake.wake();
-                            }
-                        }
-                        IconJob::Path { key, path, size } => {
-                            let t0 = perf::is_enabled().then(Instant::now);
-                            let bmp = icons.get_path_icon(&path, size);
-                            if let Some(start) = t0 {
-                                perf::record("icon_extract", start.elapsed());
-                            }
-                            if let Some(bitmap) = bmp {
-                                let _ = tx.send(WorkerMsg::IconReady { key, bitmap });
-                                wake.wake();
-                            }
-                        }
-                        IconJob::QuickLook {
-                            entry,
-                            max_w,
-                            max_h,
-                        } => {
-                            let content = if entry.is_dir {
-                                let count = fs.list_dir(&entry.path, false).map_or(0, |v| v.len());
-                                QuickLookContent::FolderSummary { item_count: count }
-                            } else if FileKind::is_previewable_image(&entry.extension) {
-                                match fs.load_image_preview(&entry.path, max_w, max_h) {
-                                    Ok(bitmap) => QuickLookContent::Image {
-                                        natural_width: bitmap.width,
-                                        natural_height: bitmap.height,
-                                        bitmap,
-                                    },
-                                    Err(_) => QuickLookContent::MetadataOnly,
-                                }
-                            } else if entry.kind.is_previewable_text(&entry.extension)
-                                && entry.size_bytes <= 2 * 1024 * 1024
-                            {
-                                match fs.load_text_preview(&entry.path, 96 * 1024, 600) {
-                                    Ok((lines, truncated)) => {
-                                        QuickLookContent::Text { lines, truncated }
-                                    }
-                                    Err(_) => QuickLookContent::MetadataOnly,
-                                }
-                            } else {
-                                QuickLookContent::MetadataOnly
+    fn spawn_icon_worker_pool(rx: Receiver<IconJob>, tx: Sender<WorkerMsg>, wake: FinderWakeHandle) {
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..ICON_WORKER_COUNT {
+            let rx_worker = Arc::clone(&shared_rx);
+            let tx_worker = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("mako-finder-icons-{worker_idx}"))
+                .spawn(move || {
+                    let mut icons = Win32FileIconProvider::new();
+                    let fs = Win32Filesystem;
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx_worker.lock() else {
+                                break;
                             };
-                            let _ = tx.send(WorkerMsg::QuickLookReady {
-                                path: entry.path,
-                                content,
-                            });
-                            wake.wake();
+                            match guard.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
+                            }
+                        };
+                        match job {
+                            IconJob::Extension { key, ext, size } => {
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                let bmp = icons.get_extension_icon(&ext, size);
+                                if let Some(start) = t0 {
+                                    perf::record("icon_extract", start.elapsed());
+                                }
+                                if let Some(bitmap) = bmp {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake.wake();
+                                }
+                            }
+                            IconJob::Path { key, path, size } => {
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                let bmp = icons.get_path_icon(&path, size);
+                                if let Some(start) = t0 {
+                                    perf::record("icon_extract", start.elapsed());
+                                }
+                                if let Some(bitmap) = bmp {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake.wake();
+                                }
+                            }
+                            IconJob::QuickLook {
+                                entry,
+                                max_w,
+                                max_h,
+                            } => {
+                                let content = if entry.is_dir {
+                                    let count =
+                                        fs.list_dir(&entry.path, false).map_or(0, |v| v.len());
+                                    QuickLookContent::FolderSummary { item_count: count }
+                                } else if FileKind::is_previewable_image(&entry.extension) {
+                                    match fs.load_image_preview(&entry.path, max_w, max_h) {
+                                        Ok(bitmap) => QuickLookContent::Image {
+                                            natural_width: bitmap.width,
+                                            natural_height: bitmap.height,
+                                            bitmap,
+                                        },
+                                        Err(_) => QuickLookContent::MetadataOnly,
+                                    }
+                                } else if entry.kind.is_previewable_text(&entry.extension)
+                                    && entry.size_bytes <= 2 * 1024 * 1024
+                                {
+                                    match fs.load_text_preview(&entry.path, 96 * 1024, 600) {
+                                        Ok((lines, truncated)) => {
+                                            QuickLookContent::Text { lines, truncated }
+                                        }
+                                        Err(_) => QuickLookContent::MetadataOnly,
+                                    }
+                                } else {
+                                    QuickLookContent::MetadataOnly
+                                };
+                                let _ = tx_worker.send(WorkerMsg::QuickLookReady {
+                                    path: entry.path,
+                                    content,
+                                });
+                                wake.wake();
+                            }
                         }
                     }
-                }
-            });
+                });
+        }
     }
 
     struct FinderApp {
@@ -575,6 +671,7 @@ mod windows_finder {
         worker_tx_clone: Sender<WorkerMsg>,
         wake: FinderWakeHandle,
         search_gen: Arc<AtomicU64>,
+        active_load_gen: Arc<AtomicU64>,
         /// Monotonic per-tab navigation generation so abandoned/stale async loads are ignored.
         tab_load_gen: HashMap<u64, u64>,
         next_load_gen: u64,
@@ -605,6 +702,7 @@ mod windows_finder {
         fn next_generation_for_tab(&mut self, tab_id: u64) -> u64 {
             self.next_load_gen = self.next_load_gen.wrapping_add(1).max(1);
             self.tab_load_gen.insert(tab_id, self.next_load_gen);
+            self.active_load_gen.store(self.next_load_gen, Ordering::Relaxed);
             self.next_load_gen
         }
 
@@ -1086,6 +1184,7 @@ mod windows_finder {
 
         fn drain_worker_messages(&mut self, window: &mut FinderWindow) {
             let mut reload_effects = Vec::new();
+            let mut streamed_tab_needs_sort: Option<(u64, bool)> = None;
             while let Ok(msg) = self.worker_rx.try_recv() {
                 match msg {
                     WorkerMsg::DrivesLoaded(drives) => {
@@ -1094,6 +1193,94 @@ mod windows_finder {
                             .rebuild_sidebar(&self.known_folders, drives);
                         self.controller.recompute_layout();
                         self.controller.mark_dirty(DirtyRegion::SIDEBAR);
+                    }
+                    WorkerMsg::LocationChunk {
+                        tab_id,
+                        generation,
+                        location,
+                        entries,
+                        is_first,
+                    } => {
+                        let latest_gen = self.tab_load_gen.get(&tab_id).copied().unwrap_or(0);
+                        if generation != 0 && generation != latest_gen {
+                            continue;
+                        }
+                        let domain_entries: Vec<FileEntry> = entries
+                            .into_iter()
+                            .map(|raw| {
+                                let tags = self.controller.model.tag_store.tags_for(&raw.path);
+                                FileEntry::from_raw(raw, tags)
+                            })
+                            .collect();
+                        if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
+                            && tab.location == location
+                        {
+                            if is_first {
+                                tab.entries.clear();
+                                tab.load_error = None;
+                            }
+                            tab.entries.extend(domain_entries);
+                            let was_first = streamed_tab_needs_sort.is_some_and(|(id, f)| id == tab_id && f);
+                            streamed_tab_needs_sort = Some((tab_id, is_first || was_first));
+                        }
+                    }
+                    WorkerMsg::LocationComplete {
+                        tab_id,
+                        generation,
+                        location,
+                        free_bytes,
+                        error,
+                    } => {
+                        if let Some(dir) = location.as_dir_path() {
+                            if let Some(ref err_msg) = error {
+                                self.controller
+                                    .model
+                                    .set_drive_state(dir, DriveConnectionState::Failed(err_msg.clone()));
+                            } else {
+                                self.controller
+                                    .model
+                                    .set_drive_state(dir, DriveConnectionState::Ready);
+                            }
+                            self.controller.mark_dirty(DirtyRegion::SIDEBAR);
+                        }
+                        let latest_gen = self.tab_load_gen.get(&tab_id).copied().unwrap_or(0);
+                        if generation != 0 && generation != latest_gen {
+                            continue;
+                        }
+                        let sc = self.controller.model.config.sort_column;
+                        let so = self.controller.model.config.sort_order;
+                        let ff = self.controller.model.config.folders_first;
+                        if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
+                            && tab.location == location
+                        {
+                            if let Some(err_msg) = error {
+                                tab.is_loading = false;
+                                tab.loading_message = None;
+                                tab.entries.clear();
+                                tab.visible_indices.clear();
+                                tab.load_error = Some(friendly_location_error(&location, &err_msg));
+                            } else {
+                                if streamed_tab_needs_sort.is_some_and(|(id, _)| id == tab_id) {
+                                    tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
+                                    streamed_tab_needs_sort = None;
+                                }
+                                tab.finish_streaming_load(free_bytes);
+                                if let Some(target_path) = self.pending_select_and_rename.take()
+                                    && let Some(vis_idx) = tab
+                                        .visible_indices
+                                        .iter()
+                                        .position(|&ei| tab.entries[ei].path == target_path)
+                                {
+                                    tab.selection.select_only(vis_idx);
+                                    self.controller.start_inline_rename();
+                                }
+                            }
+                        }
+                        self.controller.recompute_layout();
+                        self.controller.mark_dirty(DirtyRegion::FULL);
+                        self.sync_watcher();
+                        self.ensure_animation_timer(window);
+                        self.queue_visible_icons(true);
                     }
                     WorkerMsg::LocationLoaded {
                         tab_id,
@@ -1241,6 +1428,18 @@ mod windows_finder {
                         }
                     }
                 }
+            }
+            if let Some((tab_id, is_first)) = streamed_tab_needs_sort {
+                let sc = self.controller.model.config.sort_column;
+                let so = self.controller.model.config.sort_order;
+                let ff = self.controller.model.config.folders_first;
+                if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
+                }
+                self.controller.recompute_layout();
+                self.controller
+                    .mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                self.queue_visible_icons(is_first);
             }
             if !reload_effects.is_empty() {
                 self.dispatch_effects(window, reload_effects);
@@ -1632,9 +1831,16 @@ mod windows_finder {
         let (fs_tx, fs_rx) = mpsc::channel();
         let (icon_tx, icon_rx) = mpsc::channel();
         let search_gen = Arc::new(AtomicU64::new(0));
+        let active_load_gen = Arc::new(AtomicU64::new(1));
 
-        spawn_fs_worker(fs_rx, worker_tx.clone(), wake, Arc::clone(&search_gen));
-        spawn_icon_worker(icon_rx, worker_tx.clone(), wake);
+        spawn_fs_worker_pool(
+            fs_rx,
+            worker_tx.clone(),
+            wake,
+            Arc::clone(&search_gen),
+            Arc::clone(&active_load_gen),
+        );
+        spawn_icon_worker_pool(icon_rx, worker_tx.clone(), wake);
 
         let initial_tab_id = controller.model.active_tab().id;
         let show_hidden = controller.model.config.show_hidden;
@@ -1662,6 +1868,7 @@ mod windows_finder {
             worker_tx_clone: worker_tx,
             wake,
             search_gen,
+            active_load_gen,
             tab_load_gen,
             next_load_gen: 1,
             watcher: None,

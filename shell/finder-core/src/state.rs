@@ -486,6 +486,40 @@ impl FinderTab {
         self.rebuild_visible_indices();
 
         // Sync first Miller column when anchored at the same directory.
+        self.sync_first_miller_column();
+    }
+
+    /// Appends a streamed chunk of directory entries so large folders render progressively.
+    pub fn append_entries_chunk(
+        &mut self,
+        chunk: Vec<FileEntry>,
+        sort_col: SortColumn,
+        sort_order: SortOrder,
+        folders_first: bool,
+        is_first: bool,
+    ) {
+        if is_first {
+            self.entries.clear();
+            self.load_error = None;
+        }
+        self.entries.extend(chunk);
+        sort_entries(&mut self.entries, sort_col, sort_order, folders_first);
+        self.rebuild_visible_indices();
+        if is_first && self.miller_columns.is_empty() {
+            self.sync_first_miller_column();
+        }
+    }
+
+    /// Marks a streamed directory load complete and synchronizes free-space / Miller column state.
+    pub fn finish_streaming_load(&mut self, free_bytes: Option<u64>) {
+        self.free_bytes = free_bytes;
+        self.is_loading = false;
+        self.loading_message = None;
+        self.load_error = None;
+        self.sync_first_miller_column();
+    }
+
+    fn sync_first_miller_column(&mut self) {
         if let FinderLocation::Directory(ref dir) = self.location {
             if let Some(col0) = self.miller_columns.first_mut()
                 && col0.path == *dir
