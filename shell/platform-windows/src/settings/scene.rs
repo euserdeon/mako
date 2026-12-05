@@ -1177,8 +1177,10 @@ impl Palette {
                 background: 0xFF_1E1E1E,
                 sidebar: 0xFF_2A2A2C,
                 sidebar_edge: 0x48_000000,
-                panel: 0x30_3A3A3E,
-                panel_sheen: 0.06,
+                // Tahoe's dark sidebar is a dark smoked glass: the wallpaper's hue shows
+                // through, its brightness does not.
+                panel: 0x40_1C1C20,
+                panel_sheen: 0.03,
                 panel_shadow: 0x40_000000,
                 panel_rim: 0x30_FFFFFF,
                 panel_rim_low: 0x14_FFFFFF,
@@ -1490,7 +1492,7 @@ fn adaptive_veil(panel: u32, dark: bool, luma: Option<f32>) -> u32 {
     };
     let base = (panel >> 24) as f32 / 255.0;
     let (strength, ceiling) = if dark {
-        (((luma - 0.25) / 0.6).clamp(0.0, 1.0), 0.82)
+        (((luma - 0.3) / 0.6).clamp(0.0, 1.0), 0.72)
     } else {
         (((0.55 - luma) / 0.45).clamp(0.0, 1.0), 0.88)
     };
@@ -1817,16 +1819,16 @@ mod tests {
     fn sidebar_veil_thickens_only_where_the_wallpaper_fights_the_theme() {
         let alpha =
             |panel: u32, dark: bool, luma: Option<f32>| adaptive_veil(panel, dark, luma) >> 24;
-        let dark_panel = 0x30_3A3A3E;
-        assert_eq!(alpha(dark_panel, true, None), 0x30);
+        let dark_panel = 0x40_1C1C20;
+        assert_eq!(alpha(dark_panel, true, None), 0x40);
         assert_eq!(
             alpha(dark_panel, true, Some(0.1)),
-            0x30,
+            0x40,
             "dark wallpaper: stay clear"
         );
         assert_eq!(
             alpha(dark_panel, true, Some(1.0)),
-            (0.82f32 * 255.0).round() as u32
+            (0.72f32 * 255.0).round() as u32
         );
         let light_panel = 0x8C_F4F4F6;
         assert_eq!(
@@ -1840,7 +1842,7 @@ mod tests {
         );
         assert_eq!(
             adaptive_veil(dark_panel, true, Some(1.0)) & 0xFF_FFFF,
-            0x3A3A3E
+            0x1C1C20
         );
     }
     use crate::finder_fonts::Win32FontSource;

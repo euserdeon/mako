@@ -261,10 +261,25 @@ impl HostBackdrop {
     fn window_material(dark_mode: bool, transparent: bool, settings: bool) -> Material {
         let mut material = Self::finder_material(dark_mode, transparent);
         if settings {
-            // Keep the shared native blur, but let more desktop variation through the tint.
+            // Vibrancy, like macOS: whatever is behind the sidebar lends it its colour (boosted
+            // saturation) but not its brightness, which a tone curve squeezes into a narrow,
+            // theme-safe band. All on the GPU, so it follows windows behind it too and costs
+            // nothing at idle.
             material.tint[3] = if dark_mode { 0.12 } else { 0.24 };
-            // The sidebar renderer preserves contrast locally behind the labels.
-            material.tone_curve = None;
+            material.saturation = if dark_mode { 1.75 } else { 1.5 };
+            material.tone_curve = Some(if dark_mode {
+                BackdropToneCurve {
+                    amplitude: 0.36,
+                    exponent: 1.15,
+                    offset: 0.05,
+                }
+            } else {
+                BackdropToneCurve {
+                    amplitude: 0.30,
+                    exponent: 0.85,
+                    offset: 0.64,
+                }
+            });
         }
         material
     }
@@ -557,6 +572,21 @@ impl HostBackdrop {
 #[cfg(test)]
 mod settings_material_tests {
     use super::*;
+
+    #[test]
+    fn settings_vibrancy_keeps_colour_but_bounds_brightness() {
+        for dark in [false, true] {
+            let m = HostBackdrop::window_material(dark, true, true);
+            let curve = m.tone_curve.expect("Settings compresses brightness");
+            let (black, white) = (curve.offset, curve.offset + curve.amplitude);
+            if dark {
+                assert!(white <= 0.45, "a white window behind stays dark: {white}");
+            } else {
+                assert!(black >= 0.6, "a black window behind stays light: {black}");
+            }
+            assert!(m.saturation > 1.2, "colour behind comes through vivid");
+        }
+    }
 
     #[test]
     fn settings_glass_transmits_more_background_variation_than_finder() {
