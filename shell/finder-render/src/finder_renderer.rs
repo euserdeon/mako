@@ -12,7 +12,7 @@ use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
-use crate::icons::{MacIconAtlas, ToolbarIconKind};
+use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
 use crate::text::{FontFace, TextEngine};
 
@@ -168,6 +168,9 @@ impl FinderRenderer {
         );
 
         // macOS Traffic Lights
+        // NOTE: HOOK FUTURO — substituir botões nativos do Windows (close/min/max) via
+        // `WM_NCPAINT` + `DwmExtendFrameIntoClientArea` mapeando para o glifo macOS-style do shell
+        // (compartilhado entre Finder, Dock e futuras janelas; ver `NOTES.md` na raiz do repo).
         let tl = &layout.traffic_lights;
         let focused = model.window_focused;
         let show_glyphs = ctrl.traffic_lights_hovered;
@@ -1491,6 +1494,14 @@ impl FinderRenderer {
         if entry.is_dir && entry.kind != finder_core::FileKind::Drive {
             let bmp = self.icons.folder_icon(entry.folder_glyph, size, theme);
             canvas.blit_bitmap(bmp, rect, 1.0);
+            return;
+        }
+        // Prefer crisp macOS-style SDF icons for common media/doc/code/archive types;
+        // defer to OS Shell icons for applications (`.exe`/`.ico`/`.lnk`) and unknown extensions.
+        let variant = FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension);
+        if variant.is_macos_styled() {
+            let mac_bmp = self.icons.file_icon(entry.kind, &entry.extension, size);
+            canvas.blit_bitmap(mac_bmp, rect, 1.0);
             return;
         }
         let key = entry.icon_cache_key();

@@ -32,7 +32,7 @@ mod windows_finder {
         FinderTheme, FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
         unix_secs_to_local_datetime,
     };
-    use finder_render::{FinderRenderContext, FinderRenderer, IconLruCache};
+    use finder_render::{FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache};
     use finder_ui::{
         ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers,
         MouseButton, UiInput, controller::CursorShape, visible_index_range,
@@ -759,7 +759,9 @@ mod windows_finder {
         }
 
         fn enqueue_icon_for_entry(&mut self, entry: &FileEntry, icon_size: u32) {
-            if entry.is_dir {
+            if entry.is_dir
+                || FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension).is_macos_styled()
+            {
                 return;
             }
             let key = entry.icon_cache_key();

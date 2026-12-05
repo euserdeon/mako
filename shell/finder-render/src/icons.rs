@@ -82,6 +82,24 @@ impl FileIconVariant {
             _ => Self::Generic,
         }
     }
+
+    /// Returns `true` for common file types that should always render with Mako's
+    /// macOS-style procedural SDF icons rather than being overwritten by Windows Shell icons.
+    #[inline]
+    pub const fn is_macos_styled(self) -> bool {
+        matches!(
+            self,
+            Self::Drive
+                | Self::Pdf
+                | Self::Image
+                | Self::Audio
+                | Self::Video
+                | Self::Archive
+                | Self::Code
+                | Self::TextDoc
+                | Self::Spreadsheet
+        )
+    }
 }
 
 /// Pre-rasterized icon & alpha-mask atlas rebuilt only when DPI scale changes.
@@ -1009,6 +1027,12 @@ mod tests {
             assert!(bmp48.bgra_premul.iter().any(|&p| (p >> 24) > 0));
             samples.push((ext, bmp48.bgra_premul.clone()));
         }
+
+        assert!(FileIconVariant::Pdf.is_macos_styled());
+        assert!(FileIconVariant::Image.is_macos_styled());
+        assert!(FileIconVariant::Archive.is_macos_styled());
+        assert!(!FileIconVariant::Application.is_macos_styled());
+        assert!(!FileIconVariant::Generic.is_macos_styled());
 
         // Verify each category renders a visually distinct icon
         for i in 0..samples.len() {
