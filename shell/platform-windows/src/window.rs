@@ -949,6 +949,7 @@ impl PendingContextMenu {
                     id: CMD_UNPIN,
                     label: "Remove from Dock".to_string(),
                     icon: GlassMenuIcon::Unpin,
+                    shortcut_text: None,
                     checked: false,
                     destructive: false,
                 });
@@ -957,6 +958,7 @@ impl PendingContextMenu {
                     id: CMD_PIN,
                     label: "Pin to Dock".to_string(),
                     icon: GlassMenuIcon::Pin,
+                    shortcut_text: None,
                     checked: false,
                     destructive: false,
                 });
@@ -966,6 +968,7 @@ impl PendingContextMenu {
                     id: CMD_CLOSE,
                     label: "Close Window".to_string(),
                     icon: GlassMenuIcon::Close,
+                    shortcut_text: None,
                     checked: false,
                     destructive: true,
                 });
@@ -977,6 +980,7 @@ impl PendingContextMenu {
             id: CMD_REPLACE_TASKBAR,
             label: "Replace Taskbar".to_string(),
             icon: GlassMenuIcon::Taskbar,
+            shortcut_text: None,
             checked: state.replace_taskbar,
             destructive: false,
         });
@@ -984,6 +988,7 @@ impl PendingContextMenu {
             id: CMD_AUTOSTART,
             label: "Start at Login".to_string(),
             icon: GlassMenuIcon::Autostart,
+            shortcut_text: None,
             checked: state.autostart_enabled,
             destructive: false,
         });
@@ -991,6 +996,7 @@ impl PendingContextMenu {
             id: CMD_THEME,
             label: "Appearance".to_string(),
             icon: GlassMenuIcon::Appearance,
+            shortcut_text: None,
             checked: false,
             destructive: false,
         });
@@ -999,6 +1005,7 @@ impl PendingContextMenu {
             id: CMD_EXIT,
             label: "Quit Mako".to_string(),
             icon: GlassMenuIcon::Quit,
+            shortcut_text: None,
             checked: false,
             destructive: true,
         });

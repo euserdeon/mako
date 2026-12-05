@@ -52,6 +52,12 @@ pub mod window;
 #[cfg(windows)]
 pub use appbar::Win32AppBarHost;
 #[cfg(windows)]
+pub use comp_backdrop::HostBackdrop;
+#[cfg(windows)]
+pub use dcomp::DCompContext;
+#[cfg(windows)]
+pub use dock_capture::CaptureSource;
+#[cfg(windows)]
 pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_working_set};
 #[cfg(windows)]
 pub use finder_fonts::Win32FontSource;
@@ -63,6 +69,11 @@ pub use finder_ipc::FinderIpcServer;
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
     FinderWindowHandler, WinCursor, WinModifiers, vk as finder_vk,
+};
+#[cfg(windows)]
+pub use glass_menu::{
+    AnchorPlacement, GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, show_glass_context_menu,
+    show_glass_menu,
 };
 #[cfg(windows)]
 pub use hotkey::{EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard};

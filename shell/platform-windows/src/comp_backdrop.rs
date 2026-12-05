@@ -156,7 +156,7 @@ impl Drop for TransparencySettings {
     }
 }
 
-pub(crate) struct HostBackdrop {
+pub struct HostBackdrop {
     // Drop the target and all brushes/surfaces before the Compositor, queue and apartment.
     _target: DesktopWindowTarget,
     backdrop_visual: SpriteVisual,

@@ -63,31 +63,19 @@ pub(crate) fn prewarm_shader() {
     gpu::prewarm();
 }
 
-/// Minimal monochrome SF-Symbol-style vector icon for menu rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GlassMenuIcon {
-    #[default]
-    None,
-    Pin,
-    Unpin,
-    Close,
-    Taskbar,
-    Autostart,
-    Appearance,
-    Quit,
-}
+pub use shell_ui::glass_menu::{
+    AnchorPlacement, GlassMenuEntry, GlassMenuIcon, compute_menu_origin,
+};
 
-/// Single entry inside the Tidal Glass popup context menu.
-#[derive(Debug, Clone)]
-pub enum GlassMenuEntry {
-    Item {
-        id: u32,
-        label: String,
-        icon: GlassMenuIcon,
-        checked: bool,
-        destructive: bool,
-    },
-    Separator,
+/// Host-agnostic GPU/backdrop inputs for cross-process Tidal Glass popup menus.
+///
+/// Any Mako process (Dock, Finder, HUDs) can pass its own `DCompContext`, optional
+/// `CaptureSource`, or optional `HostBackdrop` reference without coupling to the Dock.
+#[derive(Default, Clone, Copy)]
+pub struct GlassBackdropContext<'a> {
+    pub dcomp_ctx: Option<&'a DCompContext>,
+    pub capture_source: Option<&'a CaptureSource>,
+    pub host_backdrop: Option<&'a HostBackdrop>,
 }
 
 struct RenderedLabel {
@@ -102,6 +90,7 @@ struct MenuRowLayout {
     y: i32,
     height: i32,
     label_mask: Option<RenderedLabel>,
+    shortcut_mask: Option<RenderedLabel>,
     icon_mask: Option<RenderedLabel>,
 }
 
@@ -504,6 +493,7 @@ struct GlassMenuRuntime {
     scale: f32,
     rows: Vec<MenuRowLayout>,
     check_mask: RenderedLabel,
+    submenu_mask: RenderedLabel,
     hovered_row: Option<usize>,
     pressed_row: Option<usize>,
     hover_y: Spring1D,
@@ -532,6 +522,7 @@ struct GlassMenuRuntime {
     base_glass: Vec<u32>,
     presenter: MenuPresenter,
     selected_id: Option<u32>,
+    selected_submenu: Option<(Vec<GlassMenuEntry>, (i32, i32))>,
     done: Arc<AtomicBool>,
 }
 
@@ -544,10 +535,7 @@ impl GlassMenuRuntime {
             return None;
         }
         for (idx, row) in self.rows.iter().enumerate() {
-            if matches!(row.entry, GlassMenuEntry::Item { .. })
-                && ly >= row.y
-                && ly < row.y + row.height
-            {
+            if row.entry.is_interactive() && ly >= row.y && ly < row.y + row.height {
                 return Some(idx);
             }
         }
@@ -597,7 +585,7 @@ impl GlassMenuRuntime {
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| matches!(r.entry, GlassMenuEntry::Item { .. }).then_some(i))
+            .filter_map(|(i, r)| r.entry.is_interactive().then_some(i))
             .collect();
         if selectable.is_empty() {
             return;
@@ -951,6 +939,28 @@ impl GlassMenuRuntime {
                         );
                     }
 
+                    if let Some(ref sc_mask) = row.shortcut_mask {
+                        let sc_right_final = self.capsule_x + self.capsule_w
+                            - self.inset
+                            - if *checked { 24.0 } else { 12.0 } * self.scale;
+                        let live_sc_x =
+                            (cx + (sc_right_final - sc_mask.width as f32 - cx) * x_spread)
+                                .round()
+                                .max(0.0) as usize;
+                        let ty = live_y.max(0) as usize;
+                        blit_text_mask(
+                            dst,
+                            w,
+                            h,
+                            sc_mask,
+                            live_sc_x,
+                            ty,
+                            fg_col,
+                            (0.58 + 0.32 * white_t) * row_alpha,
+                            clip_to_glass,
+                        );
+                    }
+
                     if *checked {
                         let ch_x = (live_check_cx - self.check_mask.width as f32 * 0.5)
                             .round()
@@ -971,6 +981,71 @@ impl GlassMenuRuntime {
                             clip_to_glass,
                         );
                     }
+                }
+                GlassMenuEntry::Submenu { .. } => {
+                    let white_t = row_hover_blend(
+                        live_y_f,
+                        row.height as f32,
+                        hover_y,
+                        hover_half_h,
+                        hover_amount,
+                    );
+                    let fg_col = self.palette.text.lerp(ColorRgb::WHITE, white_t);
+                    let live_icon_cx = cx + (icon_x_final - cx) * x_spread;
+                    let live_check_cx = cx + (check_x_final - cx) * x_spread;
+
+                    if let Some(ref imask) = row.icon_mask {
+                        let ix =
+                            (live_icon_cx - imask.width as f32 * 0.5).round().max(0.0) as usize;
+                        let iy = (live_y_f + (row.height as f32 - imask.height as f32) * 0.5)
+                            .round()
+                            .max(0.0) as usize;
+                        blit_text_mask(
+                            dst,
+                            w,
+                            h,
+                            imask,
+                            ix,
+                            iy,
+                            fg_col,
+                            row_alpha,
+                            clip_to_glass,
+                        );
+                    }
+
+                    if let Some(ref mask) = row.label_mask {
+                        let ty = live_y.max(0) as usize;
+                        blit_text_mask(
+                            dst,
+                            w,
+                            h,
+                            mask,
+                            live_text_x,
+                            ty,
+                            fg_col,
+                            row_alpha,
+                            clip_to_glass,
+                        );
+                    }
+
+                    let chev_x = (live_check_cx - self.submenu_mask.width as f32 * 0.5)
+                        .round()
+                        .max(0.0) as usize;
+                    let chev_y = (live_y_f
+                        + (row.height as f32 - self.submenu_mask.height as f32) * 0.5)
+                        .round()
+                        .max(0.0) as usize;
+                    blit_text_mask(
+                        dst,
+                        w,
+                        h,
+                        &self.submenu_mask,
+                        chev_x,
+                        chev_y,
+                        fg_col,
+                        (0.75 + 0.25 * white_t) * row_alpha,
+                        clip_to_glass,
+                    );
                 }
             }
         }
@@ -1059,8 +1134,18 @@ pub fn show_glass_context_menu(
     entries: &[GlassMenuEntry],
     dcomp_ctx: Option<&DCompContext>,
 ) -> Option<u32> {
-    show_glass_context_menu_with_capture(
-        anchor, monitor_rect, theme, dpi_scale, entries, dcomp_ctx, None,
+    show_glass_menu(
+        anchor,
+        monitor_rect,
+        AnchorPlacement::Above,
+        theme,
+        dpi_scale,
+        entries,
+        GlassBackdropContext {
+            dcomp_ctx,
+            capture_source: None,
+            host_backdrop: None,
+        },
     )
 }
 
@@ -1073,16 +1158,46 @@ pub(crate) fn show_glass_context_menu_with_capture(
     dcomp_ctx: Option<&DCompContext>,
     capture_source: Option<&CaptureSource>,
 ) -> Option<u32> {
+    show_glass_menu(
+        anchor,
+        monitor_rect,
+        AnchorPlacement::Above,
+        theme,
+        dpi_scale,
+        entries,
+        GlassBackdropContext {
+            dcomp_ctx,
+            capture_source,
+            host_backdrop: None,
+        },
+    )
+}
+
+/// Shows a shared Tidal Glass popup menu positioned with `AnchorPlacement` (automatic edge flip)
+/// and host-agnostic `GlassBackdropContext` (supports Dock, Finder, and external windows).
+pub fn show_glass_menu(
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    placement: AnchorPlacement,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    entries: &[GlassMenuEntry],
+    backdrop: GlassBackdropContext<'_>,
+) -> Option<u32> {
     if entries.is_empty() {
         return None;
     }
-    let (anchor_x, anchor_top_y) = anchor;
+    let dcomp_ctx = backdrop.dcomp_ctx;
+    let capture_source = backdrop.capture_source;
+    let _host_backdrop = backdrop.host_backdrop;
 
     let t_open_start = Instant::now();
     let _prio_guard = ThreadPriorityGuard::boost_above_normal();
     let scale = dpi_scale.clamp(1.0, 2.5);
     let font_px = (14.0 * scale).round() as i32;
+    let shortcut_font_px = (12.0 * scale).round() as i32;
     let font = OwnedFont::create_ui_font(font_px)?;
+    let shortcut_font = OwnedFont::create_ui_font(shortcut_font_px);
 
     let (corner_radius, inset_f, pill_radius) = concentric_menu_radii(scale);
     let inset = inset_f as i32;
@@ -1091,7 +1206,8 @@ pub(crate) fn show_glass_context_menu_with_capture(
     let shadow_pad = (32.0 * scale).round() as i32;
 
     let mut max_label_w = 0i32;
-    let mut any_checked = false;
+    let mut max_shortcut_w = 0i32;
+    let mut any_right_glyph = false;
     let mut layouts = Vec::with_capacity(entries.len());
     let mut cur_y = shadow_pad + inset;
     let icon_r = 6.1 * scale;
@@ -1100,10 +1216,39 @@ pub(crate) fn show_glass_context_menu_with_capture(
             GlassMenuEntry::Item {
                 label,
                 icon,
+                shortcut_text,
                 checked,
                 ..
             } => {
-                any_checked |= *checked;
+                any_right_glyph |= *checked;
+                let mask = rasterize_label(&font, label, item_h);
+                if let Some(ref m) = mask {
+                    max_label_w = max_label_w.max(m.width as i32);
+                }
+                let shortcut_mask = shortcut_text.as_deref().and_then(|sc| {
+                    let f = shortcut_font.as_ref().unwrap_or(&font);
+                    rasterize_label(f, sc, item_h)
+                });
+                if let Some(ref sm) = shortcut_mask {
+                    max_shortcut_w = max_shortcut_w.max(sm.width as i32);
+                }
+                let icon_mask = if *icon != GlassMenuIcon::None {
+                    Some(rasterize_icon_mask(*icon, icon_r))
+                } else {
+                    None
+                };
+                layouts.push(MenuRowLayout {
+                    entry: entry.clone(),
+                    y: cur_y,
+                    height: item_h,
+                    label_mask: mask,
+                    shortcut_mask,
+                    icon_mask,
+                });
+                cur_y += item_h;
+            }
+            GlassMenuEntry::Submenu { label, icon, .. } => {
+                any_right_glyph = true;
                 let mask = rasterize_label(&font, label, item_h);
                 if let Some(ref m) = mask {
                     max_label_w = max_label_w.max(m.width as i32);
@@ -1118,6 +1263,7 @@ pub(crate) fn show_glass_context_menu_with_capture(
                     y: cur_y,
                     height: item_h,
                     label_mask: mask,
+                    shortcut_mask: None,
                     icon_mask,
                 });
                 cur_y += item_h;
@@ -1128,6 +1274,7 @@ pub(crate) fn show_glass_context_menu_with_capture(
                     y: cur_y,
                     height: sep_h,
                     label_mask: None,
+                    shortcut_mask: None,
                     icon_mask: None,
                 });
                 cur_y += sep_h;
@@ -1135,32 +1282,39 @@ pub(crate) fn show_glass_context_menu_with_capture(
         }
     }
     let check_mask = rasterize_checkmark_mask(4.5 * scale);
+    let submenu_mask = rasterize_submenu_chevron_mask(4.5 * scale);
 
     let left_col = inset + (29.0 * scale).round() as i32;
+    let shortcut_gap = if max_shortcut_w > 0 {
+        (18.0 * scale).round() as i32 + max_shortcut_w
+    } else {
+        0
+    };
     let right_col = inset
-        + if any_checked {
+        + if any_right_glyph {
             (26.0 * scale).round() as i32
         } else {
             (16.0 * scale).round() as i32
         };
     let min_capsule_w = (188.0 * scale).round() as i32;
-    let capsule_w = (left_col + max_label_w + right_col).max(min_capsule_w);
+    let capsule_w = (left_col + max_label_w + shortcut_gap + right_col).max(min_capsule_w);
     let capsule_h = (cur_y - shadow_pad) + inset;
     let win_w = capsule_w + shadow_pad * 2;
     let win_h = capsule_h + shadow_pad * 2;
 
-    // Anchor at a FIXED consistent height above the Dock pill (zero jump on magnified icons!).
+    // Position using shared `AnchorPlacement` with automatic monitor-edge flip.
     let margin = (8.0 * scale).round() as i32;
-    let gap_above_pill = (14.0 * scale).round() as i32;
-    let desired_cap_x = anchor_x - capsule_w / 2;
-    let desired_cap_y = anchor_top_y - capsule_h - gap_above_pill;
-    let cap_x = desired_cap_x.clamp(
-        monitor_rect.x + margin,
-        (monitor_rect.right() - capsule_w - margin).max(monitor_rect.x + margin),
-    );
-    let cap_y = desired_cap_y.clamp(
-        monitor_rect.y + margin,
-        (monitor_rect.bottom() - capsule_h - margin).max(monitor_rect.y + margin),
+    let gap = match placement {
+        AnchorPlacement::Above | AnchorPlacement::Below => (14.0 * scale).round() as i32,
+        AnchorPlacement::Left | AnchorPlacement::Right => (6.0 * scale).round() as i32,
+    };
+    let (cap_x, cap_y, _resolved_placement) = compute_menu_origin(
+        anchor,
+        (capsule_w, capsule_h),
+        monitor_rect,
+        placement,
+        margin,
+        gap,
     );
     let window_rect = ScreenRect::new(cap_x - shadow_pad, cap_y - shadow_pad, win_w, win_h);
     let capsule_x = shadow_pad as f32;
@@ -1307,6 +1461,7 @@ pub(crate) fn show_glass_context_menu_with_capture(
         scale,
         rows: layouts,
         check_mask,
+        submenu_mask,
         hovered_row: None,
         pressed_row: None,
         hover_y: Spring1D::new(0.0),
@@ -1333,6 +1488,7 @@ pub(crate) fn show_glass_context_menu_with_capture(
         base_glass: Vec::new(),
         presenter,
         selected_id: None,
+        selected_submenu: None,
         done: Arc::clone(&done_flag),
     });
 
@@ -1504,17 +1660,35 @@ pub(crate) fn show_glass_context_menu_with_capture(
 
     // SAFETY: Releases capture, detaches `GWLP_USERDATA`, drops DirectComposition/DIB resources
     // cleanly BEFORE destroying the popup HWND so DWM never sees a dangling target.
-    unsafe {
+    let (selected, submenu_request) = unsafe {
         let _ = ReleaseCapture();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = ShowWindow(hwnd, SW_HIDE);
         let reclaimed = Box::from_raw(rt_ptr);
         reclaimed.log_telemetry();
         let selected = reclaimed.selected_id;
+        let submenu_request = reclaimed.selected_submenu.clone();
         drop(reclaimed);
         let _ = DestroyWindow(hwnd);
-        selected
+        (selected, submenu_request)
+    };
+    if selected.is_some() {
+        return selected;
     }
+    if let Some((sub_items, sub_anchor)) = submenu_request
+        && !sub_items.is_empty()
+    {
+        return show_glass_menu(
+            sub_anchor,
+            monitor_rect,
+            AnchorPlacement::Right,
+            theme,
+            dpi_scale,
+            &sub_items,
+            backdrop,
+        );
+    }
+    None
 }
 
 unsafe extern "system" fn glass_menu_wnd_proc(
@@ -1572,8 +1746,17 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Some(hit) = rt.hit_row(lx, ly) {
                 if rt.pressed_row.is_none() || rt.pressed_row == Some(hit) {
-                    if let GlassMenuEntry::Item { id, .. } = rt.rows[hit].entry {
-                        rt.selected_id = Some(id);
+                    match &rt.rows[hit].entry {
+                        GlassMenuEntry::Item { id, .. } => {
+                            rt.selected_id = Some(*id);
+                        }
+                        GlassMenuEntry::Submenu { items, .. } if !items.is_empty() => {
+                            let sub_x =
+                                rt.window_rect.x + (rt.capsule_x + rt.capsule_w).round() as i32;
+                            let sub_y = rt.window_rect.y + rt.rows[hit].y;
+                            rt.selected_submenu = Some((items.clone(), (sub_x, sub_y)));
+                        }
+                        _ => {}
                     }
                     rt.done.store(true, Ordering::Release);
                 }
@@ -1601,10 +1784,21 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                 rt.move_selection(-1);
             } else if vk == VK_RETURN.0
                 && let Some(idx) = rt.hovered_row
-                && let GlassMenuEntry::Item { id, .. } = rt.rows[idx].entry
             {
-                rt.selected_id = Some(id);
-                rt.done.store(true, Ordering::Release);
+                match &rt.rows[idx].entry {
+                    GlassMenuEntry::Item { id, .. } => {
+                        rt.selected_id = Some(*id);
+                        rt.done.store(true, Ordering::Release);
+                    }
+                    GlassMenuEntry::Submenu { items, .. } if !items.is_empty() => {
+                        let sub_x =
+                            rt.window_rect.x + (rt.capsule_x + rt.capsule_w).round() as i32;
+                        let sub_y = rt.window_rect.y + rt.rows[idx].y;
+                        rt.selected_submenu = Some((items.clone(), (sub_x, sub_y)));
+                        rt.done.store(true, Ordering::Release);
+                    }
+                    _ => {}
+                }
             }
             return LRESULT(0);
         }
@@ -1804,6 +1998,147 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                     let stem = dist_to_segment(lx, ly, 0.0, -r * 0.92, 0.0, -r * 0.14) - stroke;
                     ring.min(stem)
                 }
+                GlassMenuIcon::Open | GlassMenuIcon::Reveal => {
+                    let box_l = dist_to_segment(lx, ly, -r * 0.72, -r * 0.35, -r * 0.72, r * 0.72);
+                    let box_b = dist_to_segment(lx, ly, -r * 0.72, r * 0.72, r * 0.45, r * 0.72);
+                    let shaft = dist_to_segment(lx, ly, -r * 0.12, r * 0.12, r * 0.72, -r * 0.72);
+                    let head1 = dist_to_segment(lx, ly, r * 0.18, -r * 0.72, r * 0.72, -r * 0.72);
+                    let head2 = dist_to_segment(lx, ly, r * 0.72, -r * 0.72, r * 0.72, -r * 0.18);
+                    box_l.min(box_b).min(shaft).min(head1).min(head2) - stroke
+                }
+                GlassMenuIcon::QuickLook => {
+                    let arc_t = dist_to_segment(lx, ly, -r * 0.82, 0.0, 0.0, -r * 0.48)
+                        .min(dist_to_segment(lx, ly, 0.0, -r * 0.48, r * 0.82, 0.0));
+                    let arc_b = dist_to_segment(lx, ly, -r * 0.82, 0.0, 0.0, r * 0.48)
+                        .min(dist_to_segment(lx, ly, 0.0, r * 0.48, r * 0.82, 0.0));
+                    let pupil = (lx * lx + ly * ly).sqrt() - r * 0.24;
+                    arc_t.min(arc_b).min(pupil) - stroke
+                }
+                GlassMenuIcon::NewFolder | GlassMenuIcon::Folder => {
+                    let (box_d, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly + r * 0.08),
+                        Vec2::new(r * 0.86, r * 0.62),
+                        r * 0.20,
+                        3.0,
+                    );
+                    let tab = dist_to_segment(lx, ly, -r * 0.76, -r * 0.62, -r * 0.15, -r * 0.62)
+                        - stroke;
+                    let base = (box_d.abs() - stroke).min(tab);
+                    if icon == GlassMenuIcon::NewFolder {
+                        let ph = dist_to_segment(lx, ly, -r * 0.28, r * 0.08, r * 0.28, r * 0.08)
+                            - stroke;
+                        let pv = dist_to_segment(lx, ly, 0.0, -r * 0.20, 0.0, r * 0.36) - stroke;
+                        base.min(ph).min(pv)
+                    } else {
+                        base
+                    }
+                }
+                GlassMenuIcon::Cut => {
+                    let c1 = (((lx + r * 0.46).powi(2) + (ly - r * 0.44).powi(2)).sqrt()
+                        - r * 0.26)
+                        .abs()
+                        - stroke;
+                    let c2 = (((lx - r * 0.46).powi(2) + (ly - r * 0.44).powi(2)).sqrt()
+                        - r * 0.26)
+                        .abs()
+                        - stroke;
+                    let b1 = dist_to_segment(lx, ly, -r * 0.30, r * 0.24, r * 0.56, -r * 0.74)
+                        - stroke;
+                    let b2 = dist_to_segment(lx, ly, r * 0.30, r * 0.24, -r * 0.56, -r * 0.74)
+                        - stroke;
+                    c1.min(c2).min(b1).min(b2)
+                }
+                GlassMenuIcon::Copy | GlassMenuIcon::File => {
+                    let (front, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx - r * 0.14, ly - r * 0.14),
+                        Vec2::new(r * 0.54, r * 0.66),
+                        r * 0.16,
+                        3.0,
+                    );
+                    let f_out = front.abs() - stroke;
+                    if icon == GlassMenuIcon::Copy {
+                        let b1 =
+                            dist_to_segment(lx, ly, -r * 0.66, -r * 0.74, -r * 0.66, r * 0.40)
+                                - stroke;
+                        let b2 =
+                            dist_to_segment(lx, ly, -r * 0.66, -r * 0.74, r * 0.24, -r * 0.74)
+                                - stroke;
+                        f_out.min(b1).min(b2)
+                    } else {
+                        f_out
+                    }
+                }
+                GlassMenuIcon::Paste => {
+                    let (board, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly - r * 0.12),
+                        Vec2::new(r * 0.66, r * 0.72),
+                        r * 0.18,
+                        3.0,
+                    );
+                    let clip =
+                        dist_to_segment(lx, ly, -r * 0.28, -r * 0.74, r * 0.28, -r * 0.74)
+                            - stroke * 1.3;
+                    (board.abs() - stroke).min(clip)
+                }
+                GlassMenuIcon::Rename => {
+                    let shaft = dist_to_segment(lx, ly, -r * 0.62, r * 0.62, r * 0.56, -r * 0.56)
+                        - stroke * 1.15;
+                    let base =
+                        dist_to_segment(lx, ly, -r * 0.74, r * 0.76, r * 0.74, r * 0.76) - stroke;
+                    shaft.min(base)
+                }
+                GlassMenuIcon::Trash | GlassMenuIcon::Delete => {
+                    let lid =
+                        dist_to_segment(lx, ly, -r * 0.74, -r * 0.52, r * 0.74, -r * 0.52)
+                            - stroke;
+                    let left =
+                        dist_to_segment(lx, ly, -r * 0.54, -r * 0.52, -r * 0.44, r * 0.76)
+                            - stroke;
+                    let right =
+                        dist_to_segment(lx, ly, r * 0.54, -r * 0.52, r * 0.44, r * 0.76) - stroke;
+                    let bot =
+                        dist_to_segment(lx, ly, -r * 0.44, r * 0.76, r * 0.44, r * 0.76) - stroke;
+                    let handle =
+                        dist_to_segment(lx, ly, -r * 0.24, -r * 0.74, r * 0.24, -r * 0.74)
+                            - stroke;
+                    lid.min(left).min(right).min(bot).min(handle)
+                }
+                GlassMenuIcon::Terminal => {
+                    let (frame, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.88, r * 0.70),
+                        r * 0.20,
+                        3.0,
+                    );
+                    let p1 = dist_to_segment(lx, ly, -r * 0.48, -r * 0.24, -r * 0.16, 0.0)
+                        - stroke;
+                    let p2 =
+                        dist_to_segment(lx, ly, -r * 0.16, 0.0, -r * 0.48, r * 0.24) - stroke;
+                    let under =
+                        dist_to_segment(lx, ly, r * 0.06, r * 0.24, r * 0.46, r * 0.24) - stroke;
+                    (frame.abs() - stroke).min(p1).min(p2).min(under)
+                }
+                GlassMenuIcon::Info => {
+                    let ring = ((lx * lx + ly * ly).sqrt() - r * 0.84).abs() - stroke;
+                    let stem = dist_to_segment(lx, ly, 0.0, -r * 0.12, 0.0, r * 0.46) - stroke;
+                    let dot = ((lx * lx + (ly + r * 0.44).powi(2)).sqrt()) - stroke * 1.1;
+                    ring.min(stem).min(dot)
+                }
+                GlassMenuIcon::Tag => {
+                    let (body, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.78, r * 0.56),
+                        r * 0.22,
+                        3.0,
+                    );
+                    let hole = ((lx + r * 0.34).powi(2) + ly * ly).sqrt() - stroke * 1.25;
+                    (body.abs() - stroke).min(hole)
+                }
+                GlassMenuIcon::NewTab => {
+                    let h = dist_to_segment(lx, ly, -r * 0.62, 0.0, r * 0.62, 0.0) - stroke;
+                    let v = dist_to_segment(lx, ly, 0.0, -r * 0.62, 0.0, r * 0.62) - stroke;
+                    h.min(v)
+                }
             };
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov > 1e-3 {
@@ -1838,6 +2173,35 @@ fn rasterize_checkmark_mask(size: f32) -> RenderedLabel {
             let d1 = dist_to_segment(fx, fy, ax, ay, bx, by);
             let d2 = dist_to_segment(fx, fy, bx, by, ex, ey);
             let d = d1.min(d2) - stroke;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 1e-3 {
+                alpha[py * side + px] = (cov * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+    RenderedLabel {
+        width: side,
+        height: side,
+        alpha,
+    }
+}
+
+fn rasterize_submenu_chevron_mask(size: f32) -> RenderedLabel {
+    let stroke = (size * 0.18).clamp(0.75, 1.45);
+    let side = ((size + stroke + 2.0) * 2.0).ceil().max(12.0) as usize;
+    let cx = side as f32 * 0.5;
+    let cy = side as f32 * 0.5;
+    let mut alpha = vec![0u8; side * side];
+
+    for py in 0..side {
+        let ly = py as f32 + 0.5 - cy;
+        for px in 0..side {
+            let lx = px as f32 + 0.5 - cx;
+            let top =
+                dist_to_segment(lx, ly, -size * 0.28, -size * 0.62, size * 0.34, 0.0) - stroke;
+            let bot =
+                dist_to_segment(lx, ly, size * 0.34, 0.0, -size * 0.28, size * 0.62) - stroke;
+            let d = top.min(bot);
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov > 1e-3 {
                 alpha[py * side + px] = (cov * 255.0 + 0.5) as u8;

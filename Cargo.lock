@@ -1129,6 +1129,7 @@ dependencies = [
  "shell-core",
  "shell-ipc",
  "shell-ports",
+ "shell-ui",
  "tidal-glass",
  "windows",
  "windows-core",

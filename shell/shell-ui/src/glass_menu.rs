@@ -1,0 +1,226 @@
+//! Shared platform-agnostic Liquid Glass popup menu model, icons, and edge-flipping
+//! anchor placement geometry for Mako Shell (Dock, Finder, and future surfaces).
+
+use shell_core::ScreenRect;
+
+/// Preferred placement of a floating glass menu relative to its screen anchor point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnchorPlacement {
+    #[default]
+    Above,
+    Below,
+    Left,
+    Right,
+}
+
+impl AnchorPlacement {
+    /// Returns the opposite edge when the preferred placement overflows the monitor bounds.
+    #[inline]
+    pub const fn flipped(self) -> Self {
+        match self {
+            Self::Above => Self::Below,
+            Self::Below => Self::Above,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// Computes the top-left screen coordinates `(x, y)` and resolved `AnchorPlacement` for a menu
+/// capsule of `menu_size = (w, h)` anchored at `anchor = (ax, ay)` within `monitor_rect`.
+///
+/// Automatically flips along the primary axis when the preferred placement would overflow
+/// `monitor_rect` (while the opposite side fits), and clamps both axes inside `margin`.
+pub fn compute_menu_origin(
+    anchor: (i32, i32),
+    menu_size: (i32, i32),
+    monitor_rect: ScreenRect,
+    preferred: AnchorPlacement,
+    margin: i32,
+    gap: i32,
+) -> (i32, i32, AnchorPlacement) {
+    let (ax, ay) = anchor;
+    let (w, h) = menu_size;
+    let min_x = monitor_rect.x + margin;
+    let max_x = (monitor_rect.right() - w - margin).max(min_x);
+    let min_y = monitor_rect.y + margin;
+    let max_y = (monitor_rect.bottom() - h - margin).max(min_y);
+
+    let (desired_x, desired_y, resolved) = match preferred {
+        AnchorPlacement::Above => {
+            let above_y = ay - h - gap;
+            let below_y = ay + gap;
+            if above_y < min_y && below_y + h <= monitor_rect.bottom() - margin {
+                (ax - w / 2, below_y, AnchorPlacement::Below)
+            } else {
+                (ax - w / 2, above_y, AnchorPlacement::Above)
+            }
+        }
+        AnchorPlacement::Below => {
+            let below_y = ay + gap;
+            let above_y = ay - h - gap;
+            if below_y + h > monitor_rect.bottom() - margin && above_y >= min_y {
+                (ax - w / 2, above_y, AnchorPlacement::Above)
+            } else {
+                (ax - w / 2, below_y, AnchorPlacement::Below)
+            }
+        }
+        AnchorPlacement::Right => {
+            let right_x = ax + gap;
+            let left_x = ax - w - gap;
+            if right_x + w > monitor_rect.right() - margin && left_x >= min_x {
+                (left_x, ay, AnchorPlacement::Left)
+            } else {
+                (right_x, ay, AnchorPlacement::Right)
+            }
+        }
+        AnchorPlacement::Left => {
+            let left_x = ax - w - gap;
+            let right_x = ax + gap;
+            if left_x < min_x && right_x + w <= monitor_rect.right() - margin {
+                (right_x, ay, AnchorPlacement::Right)
+            } else {
+                (left_x, ay, AnchorPlacement::Left)
+            }
+        }
+    };
+
+    (
+        desired_x.clamp(min_x, max_x),
+        desired_y.clamp(min_y, max_y),
+        resolved,
+    )
+}
+
+/// Minimal monochrome SF-Symbol-style vector icon for shared Liquid Glass menu rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlassMenuIcon {
+    #[default]
+    None,
+    // Dock icons
+    Pin,
+    Unpin,
+    Close,
+    Taskbar,
+    Autostart,
+    Appearance,
+    Quit,
+    // Finder & general shell icons
+    Open,
+    QuickLook,
+    NewFolder,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Trash,
+    Delete,
+    Terminal,
+    Reveal,
+    Info,
+    Tag,
+    NewTab,
+    Folder,
+    File,
+}
+
+/// Single entry inside a shared Tidal Glass popup menu (supports shortcuts & nested submenus).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlassMenuEntry {
+    Item {
+        id: u32,
+        label: String,
+        icon: GlassMenuIcon,
+        shortcut_text: Option<String>,
+        checked: bool,
+        destructive: bool,
+    },
+    Submenu {
+        label: String,
+        icon: GlassMenuIcon,
+        items: Vec<GlassMenuEntry>,
+    },
+    Separator,
+}
+
+impl GlassMenuEntry {
+    /// Returns `true` for interactive rows (`Item` or `Submenu`).
+    #[inline]
+    pub const fn is_interactive(&self) -> bool {
+        !matches!(self, Self::Separator)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_placement_flips_automatically_on_all_monitor_edges() {
+        let monitor = ScreenRect::new(0, 0, 1920, 1080);
+        let menu = (220, 260);
+        let margin = 8;
+        let gap = 12;
+
+        // 1. Above near top edge -> flips to Below
+        let (x, y, resolved) =
+            compute_menu_origin((500, 100), menu, monitor, AnchorPlacement::Above, margin, gap);
+        assert_eq!(resolved, AnchorPlacement::Below);
+        assert_eq!(y, 112);
+        assert_eq!(x, 390);
+
+        // 2. Below near bottom edge -> flips to Above
+        let (x, y, resolved) =
+            compute_menu_origin((500, 1000), menu, monitor, AnchorPlacement::Below, margin, gap);
+        assert_eq!(resolved, AnchorPlacement::Above);
+        assert_eq!(y, 1000 - 260 - 12);
+        assert_eq!(x, 390);
+
+        // 3. Right near right edge -> flips to Left
+        let (x, y, resolved) =
+            compute_menu_origin((1850, 400), menu, monitor, AnchorPlacement::Right, margin, gap);
+        assert_eq!(resolved, AnchorPlacement::Left);
+        assert_eq!(x, 1850 - 220 - 12);
+        assert_eq!(y, 400);
+
+        // 4. Left near left edge -> flips to Right
+        let (x, y, resolved) =
+            compute_menu_origin((100, 400), menu, monitor, AnchorPlacement::Left, margin, gap);
+        assert_eq!(resolved, AnchorPlacement::Right);
+        assert_eq!(x, 112);
+        assert_eq!(y, 400);
+
+        // 5. Cross-axis clamping keeps menu inside monitor bounds
+        let (x, _, resolved) =
+            compute_menu_origin((20, 900), menu, monitor, AnchorPlacement::Above, margin, gap);
+        assert_eq!(resolved, AnchorPlacement::Above);
+        assert_eq!(x, margin);
+    }
+
+    #[test]
+    fn recursive_submenu_and_shortcut_text_build_cleanly() {
+        let entry = GlassMenuEntry::Submenu {
+            label: "Tags".to_string(),
+            icon: GlassMenuIcon::Tag,
+            items: vec![
+                GlassMenuEntry::Item {
+                    id: 1,
+                    label: "Copy".to_string(),
+                    icon: GlassMenuIcon::Copy,
+                    shortcut_text: Some("Ctrl+C".to_string()),
+                    checked: false,
+                    destructive: false,
+                },
+                GlassMenuEntry::Separator,
+            ],
+        };
+        assert!(entry.is_interactive());
+        if let GlassMenuEntry::Submenu { items, .. } = entry {
+            assert_eq!(items.len(), 2);
+            assert!(items[0].is_interactive());
+            assert!(!items[1].is_interactive());
+        } else {
+            panic!("expected Submenu");
+        }
+    }
+}
