@@ -7,23 +7,26 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use shell_core::{IconBitmap, WindowId};
 use shell_ports::IconProvider;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList,
-    SHIL_EXTRALARGE, SHIL_JUMBO,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON, ICON_BIG,
-    ICON_SMALL2, ICONINFO, PostMessageW, PrivateExtractIconsW, SMTO_ABORTIFHUNG,
+    DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, GetWindowThreadProcessId,
+    HICON, ICON_BIG, ICON_SMALL2, ICONINFO, PostMessageW, PrivateExtractIconsW, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, WM_GETICON,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::tracker::{ComStaGuard, to_wide_null};
 
@@ -108,8 +111,10 @@ impl AsyncDockIconLoader {
                     {
                         let target = HWND(hwnd_raw as *mut c_void);
                         // SAFETY: Posts coalesced lightweight notification to our Dock UI HWND.
-                        if unsafe { PostMessageW(Some(target), WM_APP_ICON_READY, WPARAM(0), LPARAM(0)) }
-                            .is_err()
+                        if unsafe {
+                            PostMessageW(Some(target), WM_APP_ICON_READY, WPARAM(0), LPARAM(0))
+                        }
+                        .is_err()
                         {
                             worker_pending.store(false, Ordering::Release);
                         }
@@ -241,10 +246,8 @@ impl Win32IconProvider {
             return key;
         }
         if self.loader.is_some() {
-            let placeholder = downscale_area_premul(
-                generate_monogram_icon(app_id, desired_size.max(96)),
-                84,
-            );
+            let placeholder =
+                downscale_area_premul(generate_monogram_icon(app_id, desired_size.max(96)), 84);
             let generation = self.bump_gen();
             self.cache.insert(key.clone(), (placeholder, generation));
             if self.in_flight.insert(key.clone())
@@ -305,6 +308,17 @@ fn extract_best_icon_standalone(
     if app_id.eq_ignore_ascii_case("mako-finder") {
         return generate_mako_finder_icon(desired_size.max(96));
     }
+    let packaged = exec_path.to_ascii_lowercase().contains("\\windowsapps\\");
+    if packaged {
+        // Packaged EXEs often embed only a generic document placeholder. The real logo lives in
+        // the package's asset catalog, reachable through the window process's AUMID.
+        if let Some(bmp) = packaged_app_icon(exec_path, window, desired_size) {
+            return bmp;
+        }
+        if let Some(bmp) = window.and_then(extract_icon_from_window) {
+            return bmp;
+        }
+    }
     // 1. Prefer high-resolution (256x256 / 128x128) icons from the executable / Shell Jumbo list
     //    over `WM_GETICON`, which typically returns low-res 32x32 icons.
     if let Some(bmp) = extract_high_res_icon_from_exec(exec_path) {
@@ -318,6 +332,72 @@ fn extract_best_icon_standalone(
     }
     // 3. Final crisp 128x128 squircle monogram fallback.
     generate_monogram_icon(app_id, desired_size.max(96))
+}
+
+struct OwnedProcess(HANDLE);
+
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Handle returned by `OpenProcess` and exclusively owned here.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Resolves the MSIX package identity of a window's process and loads the icon registered for
+/// that package in `shell:AppsFolder`. Packaged applications ship their logo in the package
+/// manifest, not in the executable's resources.
+fn packaged_app_icon(
+    exec_path: &str,
+    window: Option<WindowId>,
+    desired_size: u32,
+) -> Option<IconBitmap> {
+    if !exec_path.to_ascii_lowercase().contains("\\windowsapps\\") {
+        return None;
+    }
+    let hwnd = HWND(window?.0 as *mut c_void);
+    let mut pid = 0u32;
+    // SAFETY: Read-only query on a window that is still enumerated by the Dock.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Limited query access is enough for the AppModel API; handle closed by the guard.
+    let process =
+        OwnedProcess(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    let mut len = 512u32;
+    let mut buffer = vec![0u16; len as usize];
+    let error = loop {
+        // SAFETY: `buffer` has room for `len` UTF-16 characters.
+        let error = unsafe {
+            GetApplicationUserModelId(process.0, &mut len, Some(PWSTR(buffer.as_mut_ptr())))
+        };
+        if error == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER {
+            buffer.resize(len as usize, 0);
+            continue;
+        }
+        break error;
+    };
+    if error.0 != 0 || len <= 1 {
+        return None;
+    }
+    let aumid = String::from_utf16_lossy(&buffer[..len as usize - 1]);
+    let path = to_wide_null(&format!("shell:AppsFolder\\{aumid}"));
+    let _com = ComStaGuard::init();
+    // SAFETY: The shell item is read-only; COM is initialized above (or already owned by the caller).
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None) }.ok()?;
+    let side = desired_size.clamp(48, 256) as i32;
+    // SAFETY: Asking the Shell for the package's registered icon at the requested size.
+    let hbm = unsafe {
+        factory.GetImage(
+            SIZE { cx: side, cy: side },
+            SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT,
+        )
+    }
+    .ok()?;
+    crate::finder_fs::hbitmap_to_icon_bitmap(hbm)
 }
 
 impl IconProvider for Win32IconProvider {
@@ -667,8 +747,16 @@ fn generate_mako_finder_icon(size: u32) -> IconBitmap {
     for y in 0..size {
         let fy = y as f32 + 0.5;
         let vt = (fy / s).clamp(0.0, 1.0);
-        let l = [0.28 + (0.10 - 0.28) * vt, 0.68 + (0.44 - 0.68) * vt, 1.0 + (0.94 - 1.0) * vt];
-        let r_side = [0.96 + (0.82 - 0.96) * vt, 0.98 + (0.89 - 0.98) * vt, 1.0 + (0.98 - 1.0) * vt];
+        let l = [
+            0.28 + (0.10 - 0.28) * vt,
+            0.68 + (0.44 - 0.68) * vt,
+            1.0 + (0.94 - 1.0) * vt,
+        ];
+        let r_side = [
+            0.96 + (0.82 - 0.96) * vt,
+            0.98 + (0.89 - 0.98) * vt,
+            1.0 + (0.98 - 1.0) * vt,
+        ];
         for x in 0..size {
             let fx = x as f32 + 0.5;
             let qx = (fx - center).abs() - inner;
@@ -684,7 +772,8 @@ fn generate_mako_finder_icon(size: u32) -> IconBitmap {
             }
             let nx = (fx - center) / half;
             let ny = (fy - center) / half;
-            let split_x = -0.02 - 0.14 * (1.0 - ny * ny).max(0.0) + if ny > 0.18 { 0.10 } else { 0.0 };
+            let split_x =
+                -0.02 - 0.14 * (1.0 - ny * ny).max(0.0) + if ny > 0.18 { 0.10 } else { 0.0 };
             let t_side = ((nx - split_x) * (s * 0.25) + 0.5).clamp(0.0, 1.0);
             let mut rgb = [
                 l[0] + (r_side[0] - l[0]) * t_side,
@@ -827,4 +916,64 @@ pub(crate) fn downscale_area_premul(src: IconBitmap, max_side: u32) -> IconBitma
     }
 
     IconBitmap::new(max_side, max_side, dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shell_ports::WindowTracker;
+
+    #[test]
+    fn packaged_icon_fast_path_skips_shell_lookup_for_unpackaged_executables() {
+        assert!(packaged_app_icon(r"C:\Windows\System32\notepad.exe", None, 84).is_none());
+        assert!(
+            packaged_app_icon(
+                r"C:\Program Files\WindowsApps\Vendor.App_1.0_x64__hash\App.exe",
+                None,
+                84,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a running packaged (WindowsApps) window, such as WhatsApp"]
+    fn packaged_window_icon_comes_from_the_package_not_the_exe_placeholder() {
+        let windows = crate::tracker::Win32WindowTracker.list_windows().unwrap();
+        let win = windows
+            .iter()
+            .find(|w| w.exe_path.to_ascii_lowercase().contains("\\windowsapps\\"))
+            .expect("run a packaged app such as WhatsApp before this test");
+        let packaged =
+            packaged_app_icon(&win.exe_path, Some(win.id), 96).expect("resolve the package icon");
+        let exe = extract_high_res_icon_from_exec(&win.exe_path)
+            .expect("the packaged executable still exposes its embedded placeholder");
+        let packaged = downscale_area_premul(packaged, 84);
+        let exe = downscale_area_premul(exe, 84);
+        assert!(
+            packaged
+                .bgra_premul
+                .iter()
+                .filter(|p| **p >> 24 > 32)
+                .count()
+                > 1000
+        );
+        let different = packaged
+            .bgra_premul
+            .iter()
+            .zip(&exe.bgra_premul)
+            .filter(|(a, b)| {
+                let distance: u32 = (0..3)
+                    .map(|shift| {
+                        (((*a >> shift) & 255) as i32 - ((*b >> shift) & 255) as i32).unsigned_abs()
+                    })
+                    .sum();
+                distance > 90
+            })
+            .count();
+        assert!(
+            different > packaged.bgra_premul.len() / 4,
+            "package icon must differ substantially from the executable placeholder"
+        );
+    }
 }

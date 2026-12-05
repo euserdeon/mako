@@ -112,7 +112,7 @@ mod windows_finder {
         let dock_path = base_dir.join("dock.json");
         let raw = std::fs::read_to_string(&dock_path).ok()?;
         let dock_cfg = DockConfig::from_json_str(&raw).ok()?;
-        Some(dock_cfg.theme.is_dark())
+        Some(dock_cfg.appearance().glass_mode(windows_apps_use_dark_theme()).is_dark())
     }
 
     fn now_local_datetime(utc_offset_secs: i32) -> LocalDateTime {
@@ -1846,6 +1846,7 @@ mod windows_finder {
                 FinderWindowEvent::ContextMenuDismissed => {
                     self.pending_menu_targets.clear();
                 }
+                FinderWindowEvent::CaptureLost => {}
             }
         }
     }

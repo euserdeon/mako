@@ -92,12 +92,11 @@ impl TidalGlassDockRenderer {
         draw_foreground_overlay(overlay, w, h, scene, theme, icons, false);
     }
 
-    /// Keeps a translucent neutral shelf on systems that cannot create the shader.
+    /// Keeps a translucent shelf on systems that cannot create the shader.
     pub fn apply_flat_glass(theme: &DockTheme, mask: &[u32], overlay: &mut [u32]) {
-        let color = match theme.mode {
-            DockThemeMode::Light | DockThemeMode::DynamicLight => ColorRgb::WHITE,
-            DockThemeMode::Dark | DockThemeMode::DynamicDark => ColorRgb::BLACK,
-        };
+        let neutral = if theme.mode.is_dark() { 0.0 } else { 1.0 };
+        let [r, g, b] = theme.glass.colorize([neutral; 3], 0.38);
+        let color = ColorRgb::new(r, g, b);
         let opacity = theme.flat_glass_opacity() / 255.0;
         for (&coverage, pixel) in mask.iter().zip(overlay) {
             let glass = pack_premul_argb(color, (coverage >> 24) as f32 * opacity);

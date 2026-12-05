@@ -13,6 +13,8 @@ mod dock_capture;
 #[cfg(windows)]
 mod dock_glass;
 #[cfg(windows)]
+mod dock_launch_log;
+#[cfg(windows)]
 mod dwm_capture;
 #[cfg(windows)]
 pub mod dpi;
@@ -39,6 +41,8 @@ pub mod ole_drag;
 #[cfg(windows)]
 pub mod probe_dwm_visual;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
 pub mod taskbar;
@@ -59,6 +63,8 @@ pub use dcomp::DCompContext;
 pub use dock_capture::CaptureSource;
 #[cfg(windows)]
 pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
+#[cfg(windows)]
+pub use dock_launch_log::DockLaunchTrace;
 #[cfg(windows)]
 pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_working_set};
 #[cfg(windows)]
@@ -87,6 +93,8 @@ pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_A
 pub use menu_styler::Win32MenuStylerGuard;
 #[cfg(windows)]
 pub use probe_dwm_visual::run_probe_dwm_visual;
+#[cfg(windows)]
+pub use settings::SettingsWindow;
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]

@@ -781,7 +781,7 @@ impl FilesystemPort for Win32Filesystem {
 }
 
 /// Converts a Win32 `HBITMAP` into a top-down premultiplied BGRA `IconBitmap`, releasing `hbm`.
-fn hbitmap_to_icon_bitmap(hbm: HBITMAP) -> Option<IconBitmap> {
+pub(crate) fn hbitmap_to_icon_bitmap(hbm: HBITMAP) -> Option<IconBitmap> {
     struct OwnedBmp(HBITMAP);
     impl Drop for OwnedBmp {
         fn drop(&mut self) {

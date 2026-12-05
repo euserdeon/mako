@@ -1126,6 +1126,9 @@ dependencies = [
 name = "platform-windows"
 version = "0.1.0"
 dependencies = [
+ "finder-core",
+ "finder-render",
+ "finder-ui",
  "shell-core",
  "shell-ipc",
  "shell-ports",

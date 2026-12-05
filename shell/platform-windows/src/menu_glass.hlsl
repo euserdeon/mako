@@ -1,7 +1,7 @@
 cbuffer MenuGlass : register(b0) {
     float4 body;       // center.xy, half-size.xy of the morphing menu body
     float4 stem;       // dock_origin_x, dock_lip_y, k_dock (capillary meniscus radius), k_neck (body-pearl merge radius)
-    float4 geometry;   // DPI scale, body radius, unused, dark theme
+    float4 geometry;   // DPI scale, body radius, blur multiplier, dark theme
     float4 hover;      // center.xy, half-size.xy
     float4 lighting;   // key light.xy, hover radius, hover amount
     float4 tint;       // sRGB, tint strength
@@ -10,6 +10,8 @@ cbuffer MenuGlass : register(b0) {
     float4 sampling;   // reciprocal texture size, rotation, has desktop
     float4 morph_fx;   // open_alpha (0..1), mat_t (0..1), meniscus_active (0..1), standard_menu (0..1)
     float4 bead;       // unified liquid pearl inside/detaching from neck: center.xy, radius, unused
+    float4 optics;     // IOR, refraction multiplier, bevel width (DIPs), dispersion
+    float4 material;   // saturation, rim, shadow, adaptive mode
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -163,23 +165,24 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         ? lerp(1.0, smoothstep(dock_lip_y + 1.0 * dpi, dock_lip_y - 10.0 * dpi, p.y), meniscus_active)
         : 1.0;
     float shadow_alpha = ((dark ? 0.24 : 0.26) * wide_sh * wide_sh * wide_sh
-        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh) * (1.0 - coverage) * lip_shadow_mask;
+        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh) * (1.0 - coverage) * lip_shadow_mask * material.z;
     float4 glass = float4(0.0, 0.0, 0.0, shadow_alpha);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
-        const float bevel = 28.0;
+        float bevel = optics.z;
         const float prism_width = 6.4;
         float edge = saturate(1.0 - depth / bevel);
         float edge2 = edge * edge;
 
         float3 fallback_card = dark ? float3(0.135, 0.140, 0.158) : float3(0.968, 0.974, 0.988);
         float3 color = lerp(tint.rgb, fallback_card, standard_menu);
-        float opacity = lerp(dark ? 0.67 : 0.58, dark ? 0.88 : 0.92, standard_menu);
+        float tint_delta = tint.a - (dark ? 0.07 : 0.08);
+        float opacity = saturate(lerp(dark ? 0.67 : 0.58, dark ? 0.88 : 0.92, standard_menu) + tint_delta * 0.55);
         if (sampling.w > 0.0) {
             opacity = 1.0;
             // Snell's law, reduced to the tangent of the difference between the two rays.
             float sin_i = min(edge * (1.20 - 0.20 * edge), 0.985);
-            float sin_t = sin_i / 1.54;
+            float sin_t = sin_i / optics.x;
             float cos_i = sqrt(1.0 - sin_i * sin_i);
             float cos_t = sqrt(1.0 - sin_t * sin_t);
             float bend = (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
@@ -187,13 +190,13 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // narrow necks refract proportionally with clean, jewel-like clarity (no dark core).
             float size_scale = saturate(min(body.z, body.w) / (34.0 * dpi));
             float ray_scale = lerp(0.58, 1.0, lerp(size_scale, 1.0, y_cont));
-            float2 offset = -normal * bend * (38.0 * dpi * ray_scale);
+            float2 offset = -normal * bend * (38.0 * dpi * ray_scale * optics.y);
             float2 center = p + offset;
 
             // 9-tap Gaussian-weighted frosted blur in the readable interior, tightening smoothly
             // toward the Dock's crystal clarity as the droplet emerges or re-absorbs.
             float base_blur = lerp(dark ? 2.8 : 3.2, dark ? 3.8 : 4.2, standard_menu);
-            float blur = lerp(base_blur, 0.50, edge2) * dpi * lerp(0.45, 1.0, frost_mix);
+            float blur = lerp(base_blur, 0.50, edge2) * dpi * lerp(0.45, 1.0, frost_mix) * geometry.z;
             float2 d_in = float2(0.48, 0.48) * blur;
             float3 middle = sample_desktop(center);
             float3 ring_in = sample_desktop(center + float2( d_in.x,  d_in.y))
@@ -208,7 +211,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // Subtle RGB chromatic dispersion confined to the outer curved squircle lip.
             if (depth < prism_width) {
                 float u = depth / prism_width;
-                float2 split = offset * (0.28 * (1.0 - u * u));
+                float2 split = offset * (optics.w * (1.0 - u * u));
                 middle.r = sample_desktop(center + split).r;
                 middle.b = sample_desktop(center - split).b;
                 float2 split_soft = split * 0.65;
@@ -228,12 +231,13 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 + ring_in * (w_rem * 0.145)
                 + ring_out * (w_rem * 0.105);
             float3 weights = float3(0.2126, 0.7152, 0.0722);
+            float adaptive = material.w * smoothstep(0.20, 0.80, dot(through, weights));
             if (dark) {
-                through = saturate(lerp(dot(through, weights), through, 1.20));
+                through = saturate(lerp(dot(through, weights), through, 1.20 * material.x));
                 float3 linear_rgb = lerp(
                     to_linear(through),
                     to_linear(tint.rgb),
-                    tint.a * 0.24 * lerp(0.35, 1.0, frost_mix)
+                    (tint.a * 0.24 + adaptive * tint.a * 0.3) * lerp(0.35, 1.0, frost_mix)
                 );
                 float luma = dot(linear_rgb, weights);
                 // Keep deep colors and limit bright backgrounds behind the white labels.
@@ -252,7 +256,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 // Boost vibrancy and apply a clean optical transmission lift so dark/mid
                 // backdrops stay responsive and translucent instead of flattening into gray.
                 float luma_srgb = dot(through, weights);
-                float3 vivid = saturate(lerp(luma_srgb, through, lerp(1.24, 1.34, frost_mix)));
+                float3 vivid = saturate(lerp(luma_srgb, through, lerp(1.24, 1.34, frost_mix) * material.x));
                 float3 lifted = lerp(vivid, sqrt(max(vivid, 0.0)), lerp(0.20, 0.44, frost_mix));
 
                 // One continuous frost gradient from crystal-clear Dock glass (`0.12`) up into
@@ -261,7 +265,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 float3 ice_frost = tint.rgb * float3(0.988, 0.996, 1.0);
                 float dock_frost = lerp(0.465, 0.36, edge2 * edge);
                 float finder_frost = lerp(0.62, 0.50, edge2 * edge);
-                float frost = lerp(0.12, lerp(dock_frost, finder_frost, standard_menu), frost_mix);
+                float frost = saturate(lerp(0.12, lerp(dock_frost, finder_frost, standard_menu), frost_mix)
+                    + (tint_delta * 0.86 - adaptive * tint.a * 0.45) * frost_mix);
                 color = lerp(lifted, ice_frost, frost);
 
                 // Curved studio softbox reflection computed smoothly over the unified liquid mass
@@ -284,8 +289,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 float3 ice_edge_tint = float3(0.91, 0.968, 1.0);
                 float studio_light = (0.055 + 0.145 * studio_sweep + 0.105 * crescent + counter_bounce)
                     * lerp(0.35, 1.0, frost_mix);
-                color = lerp(color, studio_tint, saturate(studio_light));
-                color = lerp(color, ice_edge_tint, saturate(fresnel_bevel * lerp(0.65, 1.0, frost_mix)));
+                color = lerp(color, studio_tint, saturate(studio_light * material.y));
+                color = lerp(color, ice_edge_tint, saturate(fresnel_bevel * lerp(0.65, 1.0, frost_mix) * material.y));
             }
         }
 
@@ -311,8 +316,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
 
         float3 caustic_tint = dark ? float3(0.94, 0.97, 1.0) : float3(0.93, 0.978, 1.0);
         float3 rim_tint = dark ? float3(1.0, 1.0, 1.0) : float3(0.985, 0.996, 1.0);
-        color = lerp(color, caustic_tint, saturate(inner_caustic));
-        color = lerp(color, rim_tint, saturate(outer_gloss));
+        color = lerp(color, caustic_tint, saturate(inner_caustic * material.y));
+        color = lerp(color, rim_tint, saturate(outer_gloss * material.y));
         if (standard_menu > 0.001 && !dark) {
             // Subtle macOS Light Mode outer hairline so white frosted menus separate cleanly
             // from Finder's pure white content pane.

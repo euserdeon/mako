@@ -1,9 +1,10 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use shell_core::{DockTheme, DockThemeMode, ScreenRect};
+use shell_core::{DockTheme, ScreenRect};
 use tidal_glass::math::{ColorRgb, Spring1D, SpringParams, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{
     GlassShape, blend_premul_over, pack_premul_argb, render_squircle_mask_band,
@@ -51,7 +52,7 @@ use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::CaptureSource;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
-use crate::menu_styler::{MenuPalette, SELECTION_BLUE, SELECTION_OPACITY};
+use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 use crate::window::is_relevant_setting_change;
 
 #[path = "menu_glass_gpu.rs"]
@@ -555,7 +556,7 @@ struct GlassMenuRuntime {
     backdrop_pending: bool,
     glass_mask: Vec<u32>,
     palette: MenuPalette,
-    mode: DockThemeMode,
+    theme: DockTheme,
     dock_origin_x: f32,
     dock_lip_y: f32,
     /// Subtle droplet-from-Dock open springs + fast minimal fade-out close state.
@@ -606,6 +607,23 @@ const SUBMENU_HOVER_OPEN_DELAY: Duration = Duration::from_millis(110);
 const SUBMENU_GRACE_CLOSE_DELAY: Duration = Duration::from_millis(145);
 
 impl GlassMenuRuntime {
+    fn update_theme(&mut self, theme: &DockTheme) {
+        self.theme = theme.clone();
+        self.palette = MenuPalette::for_dock_theme(theme);
+        self.base_glass.clear();
+        self.overlay_dirty = true;
+        self.animating = true;
+        if let MenuPresenter::Live { backdrop, .. } = &mut self.presenter {
+            let blur = menu_backdrop_blur(theme, self.liquid_droplet, self.scale);
+            let _ = backdrop.set_menu_theme(
+                theme.mode, self.palette.tint, blur, theme.glass.saturation_boost, self.palette.tone_curve,
+            );
+        }
+        if let Some(child) = &mut self.active_submenu {
+            child.update_theme(theme);
+        }
+    }
+
     fn capsule_screen_rect(&self) -> ScreenRect {
         ScreenRect::new(
             self.window_rect.x + self.capsule_x.round() as i32,
@@ -1103,8 +1121,8 @@ impl GlassMenuRuntime {
                     hover_shape,
                     [self.pill_radius, hover_amount],
                     self.scale,
-                    self.mode,
-                    self.palette.tint,
+                    &self.theme,
+                    &self.palette,
                 );
                 return matches!(shader.present(None, material, vsync), Ok(false));
             }
@@ -1208,7 +1226,7 @@ impl GlassMenuRuntime {
             }
         } else if is_live_backdrop && !self.liquid_droplet {
             if self.base_glass.is_empty() {
-                draw_live_menu_chrome(dst, (w, h), main_drop, self.scale, self.mode.is_dark());
+                draw_live_menu_chrome(dst, (w, h), main_drop, self.scale, &self.theme);
                 self.base_glass.extend_from_slice(dst);
             } else {
                 dst.copy_from_slice(&self.base_glass);
@@ -1218,7 +1236,7 @@ impl GlassMenuRuntime {
             dst.copy_from_slice(&self.base_glass);
         } else {
             let scaled_tint = fallback_tint.map(|[r, g, b, op]| [r, g, b, op * fade_alpha]);
-            draw_fallback_glass(&self.glass_mask, dst, (w, h), scaled_tint);
+            draw_fallback_glass(&self.glass_mask, dst, (w, h), scaled_tint, self.theme.glass.rim_light_intensity);
             if self.morph_settled && !self.closing && self.base_glass.is_empty() {
                 self.base_glass.extend_from_slice(dst);
             }
@@ -1236,6 +1254,7 @@ impl GlassMenuRuntime {
                 ],
                 hover_radius,
                 hover_amount,
+                self.palette.accent,
                 clip_to_glass,
             );
         }
@@ -1447,8 +1466,8 @@ impl GlassMenuRuntime {
                     hover_shape,
                     [hover_radius, hover_amount],
                     self.scale,
-                    self.mode,
-                    self.palette.tint,
+                    &self.theme,
+                    &self.palette,
                 );
                 let slice = upload_overlay.then_some(pixels.as_slice());
                 return matches!(shader.present(slice, material, vsync), Ok(false));
@@ -1550,6 +1569,7 @@ pub fn show_glass_context_menu(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn show_glass_context_menu_with_capture(
     anchor: (i32, i32),
     monitor_rect: ScreenRect,
@@ -1558,8 +1578,9 @@ pub(crate) fn show_glass_context_menu_with_capture(
     entries: &[GlassMenuEntry],
     dcomp_ctx: Option<&DCompContext>,
     capture_source: Option<&CaptureSource>,
+    update: &RefCell<Option<DockTheme>>,
 ) -> Option<u32> {
-    show_glass_menu(
+    show_glass_menu_impl(
         anchor,
         monitor_rect,
         AnchorPlacement::Above,
@@ -1572,6 +1593,7 @@ pub(crate) fn show_glass_context_menu_with_capture(
             host_backdrop: None,
             liquid_droplet: true,
         },
+        Some(update),
     )
 }
 
@@ -1794,7 +1816,7 @@ fn build_menu_runtime(
     );
     let dock_lip_y = capsule_y + capsule_h as f32 + dock_gap as f32;
 
-    let palette = MenuPalette::for_theme(theme.mode);
+    let palette = MenuPalette::for_dock_theme(theme);
     let frame_pixels = win_w as usize * win_h as usize;
     let hmodule = unsafe { GetModuleHandleW(None) }.ok()?;
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
@@ -1859,6 +1881,7 @@ fn build_menu_runtime(
                     theme.mode,
                     menu_tint,
                     5.0,
+                    theme.glass.saturation_boost,
                     palette.tone_curve,
                 )
             }) {
@@ -1911,11 +1934,8 @@ fn build_menu_runtime(
                 &dxgi,
                 theme.mode,
                 palette.tint,
-                if liquid_droplet {
-                    MENU_BLUR_DIPS * scale
-                } else {
-                    4.5
-                },
+                menu_backdrop_blur(theme, liquid_droplet, scale),
+                theme.glass.saturation_boost,
                 palette.tone_curve,
             )
         }) {
@@ -1999,7 +2019,7 @@ fn build_menu_runtime(
             vec![0; frame_pixels]
         },
         palette,
-        mode: theme.mode,
+        theme: theme.clone(),
         dock_origin_x,
         dock_lip_y,
         morph_lift,
@@ -2081,6 +2101,25 @@ pub fn show_glass_menu(
     dpi_scale: f32,
     entries: &[GlassMenuEntry],
     backdrop: GlassBackdropContext<'_>,
+) -> Option<u32> {
+    show_glass_menu_impl(anchor, monitor_rect, placement, theme, dpi_scale, entries, backdrop, None)
+}
+
+fn menu_backdrop_blur(theme: &DockTheme, droplet: bool, scale: f32) -> f32 {
+    let base = if droplet { MENU_BLUR_DIPS * scale } else { 4.5 };
+    base * theme.gpu_blur_dips() / DockTheme::from_mode(theme.mode).gpu_blur_dips()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_glass_menu_impl(
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    placement: AnchorPlacement,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    entries: &[GlassMenuEntry],
+    backdrop: GlassBackdropContext<'_>,
+    update: Option<&RefCell<Option<DockTheme>>>,
 ) -> Option<u32> {
     if entries.is_empty() {
         return None;
@@ -2202,7 +2241,7 @@ pub fn show_glass_menu(
                     row_screen_y,
                 },
                 monitor_rect,
-                theme,
+                &rt.theme,
                 dpi_scale,
                 &sub_items,
                 dcomp_ctx,
@@ -2245,6 +2284,9 @@ pub fn show_glass_menu(
         // SAFETY: Single UI thread; no re-entrant `DispatchMessageW` active on this line.
         let (parent_anim, child_anim, submenu_deadline) = unsafe {
             let rt = &mut *rt_ptr;
+            if let Some(theme) = update.and_then(RefCell::take) {
+                rt.update_theme(&theme);
+            }
             sync_submenu_lifecycle(rt);
             let cur_child_hwnd = rt
                 .active_submenu
@@ -3130,9 +3172,10 @@ fn draw_live_menu_chrome(
     (w, h): (usize, usize),
     body: GlassShape,
     scale: f32,
-    dark: bool,
+    theme: &DockTheme,
 ) {
     dst.fill(0);
+    let dark = theme.mode.is_dark();
     let key_x = -0.707_106_77_f32;
     let key_y = -0.707_106_77_f32;
     let rim_col = if dark {
@@ -3156,8 +3199,8 @@ fn draw_live_menu_chrome(
                 }
                 let wide = (1.0 - (d_dip - normal.y * 4.5).max(0.0) / 27.0).clamp(0.0, 1.0);
                 let tight = (1.0 - (d_dip - normal.y * 2.0).max(0.0) / 10.5).clamp(0.0, 1.0);
-                let sh = (if dark { 0.24 } else { 0.22 }) * wide * wide * wide
-                    + (if dark { 0.14 } else { 0.11 }) * tight * tight;
+                let sh = ((if dark { 0.24 } else { 0.22 }) * wide * wide * wide
+                    + (if dark { 0.14 } else { 0.11 }) * tight * tight) * theme.glass.shadow_strength;
                 if sh > 1e-3 {
                     *dst_px = pack_premul_argb(ColorRgb::new(0.0, 0.0, 0.0), sh);
                 }
@@ -3170,7 +3213,8 @@ fn draw_live_menu_chrome(
                 let across = normal.x * key_x + normal.y * key_y;
                 let diag2 = across * across;
                 let rim_t = (1.0 - depth_dip / 1.45).clamp(0.0, 1.0);
-                let spec_a = (if dark { 0.22 } else { 0.34 } + 0.30 * diag2) * rim_t * cov;
+                let spec_a = (if dark { 0.22 } else { 0.34 } + 0.30 * diag2) * rim_t * cov
+                    * theme.glass.rim_light_intensity;
                 let mut px_out = pack_premul_argb(rim_col, spec_a);
                 if !dark {
                     let hl_t = (1.0 - depth_dip / 1.15).clamp(0.0, 1.0);
@@ -3190,6 +3234,7 @@ fn draw_fallback_glass(
     dst: &mut [u32],
     (w, h): (usize, usize),
     tint: Option<[f32; 4]>,
+    rim_light: f32,
 ) {
     let [r, g, b, opacity] = tint.unwrap_or([0.0; 4]);
     let tint = ColorRgb::new(r, g, b);
@@ -3208,7 +3253,7 @@ fn draw_fallback_glass(
                 .min(mask[i + 1]);
             let edge = (coverage - (neighbors >> 24) as f32 / 255.0).max(0.0);
             let base = pack_premul_argb(tint, coverage * opacity);
-            dst[i] = blend_premul_over(base, pack_premul_argb(ColorRgb::WHITE, edge * 0.34));
+            dst[i] = blend_premul_over(base, pack_premul_argb(ColorRgb::WHITE, edge * 0.34 * rim_light));
         }
     }
 }
@@ -3219,6 +3264,7 @@ fn draw_selection(
     [x, y, rect_w, rect_h]: [f32; 4],
     radius: f32,
     strength: f32,
+    accent: u32,
     clip_to_glass: Option<&[u32]>,
 ) {
     let half = Vec2::new(rect_w * 0.5, rect_h * 0.5);
@@ -3229,7 +3275,7 @@ fn draw_selection(
     let x1 = (x + rect_w + 1.0).ceil().min(w as f32) as usize;
     let y0 = (y - 1.0).floor() as usize;
     let y1 = (y + rect_h + 1.0).ceil().min(h as f32) as usize;
-    let blue = ColorRgb::from_xrgb(SELECTION_BLUE);
+    let color = ColorRgb::from_xrgb(accent);
     for py in y0..y1 {
         let row = &mut dst[py * w..(py + 1) * w];
         for (px, dst_px) in row.iter_mut().enumerate().take(x1).skip(x0) {
@@ -3240,7 +3286,7 @@ fn draw_selection(
             let (d, _) = sdf_rounded_squircle_with_grad(point, half, radius, 2.0);
             let coverage = (0.5 - d).clamp(0.0, 1.0);
             let alpha = SELECTION_OPACITY * strength * coverage;
-            *dst_px = blend_premul_over(*dst_px, pack_premul_argb(blue, alpha));
+            *dst_px = blend_premul_over(*dst_px, pack_premul_argb(color, alpha));
         }
     }
 }
@@ -3599,6 +3645,7 @@ fn blit_text_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu_styler::SELECTION_BLUE;
 
     #[test]
     fn selection_blends_blue_and_respects_the_morph_mask() {
@@ -3606,7 +3653,7 @@ mod tests {
         let mut frame = vec![0xFF_102030; w * h];
         frame[19 * w..].fill(0xFF_8090A0);
         let body = [4.0, 5.0, 64.0, 28.0];
-        draw_selection(&mut frame, (w, h), body, 9.0, 1.0, None);
+        draw_selection(&mut frame, (w, h), body, 9.0, 1.0, SELECTION_BLUE, None);
         let blue = pack_premul_argb(ColorRgb::from_xrgb(SELECTION_BLUE), SELECTION_OPACITY);
         assert_eq!(frame[9 * w + 36], blend_premul_over(0xFF_102030, blue));
         assert_eq!(frame[29 * w + 36], blend_premul_over(0xFF_8090A0, blue));
@@ -3614,7 +3661,7 @@ mod tests {
         let mut coverage = vec![u32::MAX; w * h];
         coverage[9 * w + 36] = 0;
         frame[9 * w + 36] = 0;
-        draw_selection(&mut frame, (w, h), body, 9.0, 1.0, Some(&coverage));
+        draw_selection(&mut frame, (w, h), body, 9.0, 1.0, SELECTION_BLUE, Some(&coverage));
         assert_eq!(frame[9 * w + 36], 0);
     }
     #[test]

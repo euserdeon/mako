@@ -1,7 +1,7 @@
 use std::mem::size_of;
 use std::sync::{Arc, Once, OnceLock};
 
-use shell_core::{DockThemeMode, ScreenRect};
+use shell_core::{DockTheme, ScreenRect};
 use tidal_glass::math::ColorRgb;
 use tidal_glass::tidal_glass::GlassShape;
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, WAIT_OBJECT_0};
@@ -15,7 +15,7 @@ use windows::core::{Error, Result, s};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source};
-use crate::menu_styler::{SELECTION_BLUE, SELECTION_OPACITY};
+use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -31,6 +31,8 @@ pub(super) struct MenuMaterial {
     sampling: [f32; 4],
     morph_fx: [f32; 4],
     bead: [f32; 4],
+    optics: [f32; 4],
+    material: [f32; 4],
 }
 
 impl MenuMaterial {
@@ -43,21 +45,26 @@ impl MenuMaterial {
         hover: [f32; 4],
         highlight: [f32; 2],
         scale: f32,
-        mode: DockThemeMode,
-        tint: [f32; 4],
+        theme: &DockTheme,
+        palette: &MenuPalette,
     ) -> Self {
         let shape = |s: GlassShape| [s.center.x, s.center.y, s.half_size.x, s.half_size.y];
-        let blue = ColorRgb::from_xrgb(SELECTION_BLUE);
+        let accent = ColorRgb::from_xrgb(palette.accent);
+        let profile = theme.glass;
+        let default_blur = if theme.mode.is_dark() { 0.78 } else { 1.20 };
+        let blur_scale = theme.gpu_blur_dips() / default_blur;
         Self {
             body: shape(body),
             stem: meniscus,
-            geometry: [scale, body.corner_radius, 0.0, u8::from(mode.is_dark()).into()],
+            geometry: [scale, body.corner_radius, blur_scale, u8::from(theme.mode.is_dark()).into()],
             hover,
             lighting: [-0.707_106_77, -0.707_106_77, highlight[0], highlight[1]],
-            tint,
-            selection: [blue.r, blue.g, blue.b, SELECTION_OPACITY],
+            tint: palette.tint,
+            selection: [accent.r, accent.g, accent.b, SELECTION_OPACITY],
             morph_fx,
             bead,
+            optics: [profile.ior + 0.02, profile.refraction_strength, profile.bevel_width * (28.0 / 24.0), profile.chromatic_dispersion * (0.28 / 0.18)],
+            material: [profile.saturation_boost, profile.rim_light_intensity, profile.shadow_strength, u8::from(theme.mode.is_dynamic()).into()],
             ..Self::default()
         }
     }
@@ -361,6 +368,7 @@ impl MenuShader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shell_core::{AccentColor, Appearance, DockThemeMode, GlassParameter};
     use crate::menu_styler::MenuPalette;
     use tidal_glass::math::Vec2;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -631,6 +639,35 @@ mod tests {
     }
 
     #[test]
+    fn live_controls_change_the_same_offscreen_menu_scene() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let size = (128, 120);
+        let body = GlassShape::rounded(Vec2::new(64.0, 60.0), Vec2::new(40.0, 36.0), 16.0, 4.0);
+        let backdrop: Vec<_> = (0..size.1).flat_map(|y| (0..size.0).map(move |x| {
+            0xFF00_0000 | (((x * 23 + y * 5) % 165) << 16)
+                | (((x * 7 + y * 31) % 190) << 8) | ((x * 13 + y * 7) % 225)
+        })).collect();
+        let foreground = vec![0; backdrop.len()];
+        let render = |appearance| {
+            let theme = DockTheme::light().with_appearance(appearance, false);
+            let palette = MenuPalette::for_dock_theme(&theme);
+            let material = MenuMaterial::new(body, [0.0; 4], [1.0, 1.0, 0.0, 0.0],
+                [0.0; 4], [64.0, 60.0, 30.0, 12.0], [8.0, 1.0], 1.0, &theme, &palette);
+            gpu.render(size, &backdrop, &foreground, material).unwrap()
+        };
+        let base = render(Appearance::default());
+        for parameter in GlassParameter::ALL {
+            let mut appearance = Appearance::default();
+            parameter.set_fraction(&mut appearance.glass, 0.0);
+            assert_ne!(base, render(appearance), "{parameter:?} did not change the menu");
+        }
+        let mut appearance = Appearance::default();
+        appearance.glass.tint_color = AccentColor::Purple;
+        assert_ne!(base, render(appearance));
+        assert_ne!(base, render(Appearance { accent: AccentColor::Green, ..Appearance::default() }));
+    }
+
+    #[test]
     fn offscreen_light_menu_shader_avoids_flat_gray_and_renders_glass_optics() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
         let (w, h) = (264u32, 224u32);
@@ -645,6 +682,8 @@ mod tests {
         );
         let light = MenuPalette::for_theme(DockThemeMode::Light);
         let dark = MenuPalette::for_theme(DockThemeMode::Dark);
+        let light_theme = DockTheme::light();
+        let dark_theme = DockTheme::dark();
         let empty_fg = vec![0u32; (w * h) as usize];
 
         let light_mat = MenuMaterial::new(
@@ -655,8 +694,8 @@ mod tests {
             [w as f32 * 0.5, pad + 6.0 + 14.0, cap_w * 0.5 - 6.0, 14.0],
             [14.0, 0.0],
             1.0,
-            DockThemeMode::Light,
-            light.tint,
+            &light_theme,
+            &light,
         );
 
         // 1. Uniform dark-gray sweep (#00, #20, #40, #60, #FF): no flat #7C-#82 card,
@@ -832,8 +871,8 @@ mod tests {
             [w as f32 * 0.5, pad + 6.0 + 14.0, cap_w * 0.5 - 6.0, 14.0],
             [14.0, 1.0],
             1.0,
-            DockThemeMode::Light,
-            light.tint,
+            &light_theme,
+            &light,
         );
         let mut fg = vec![0u32; (w * h) as usize];
         let glyph_y = pad as usize + 20;
@@ -863,8 +902,8 @@ mod tests {
             [0.0; 4],
             [14.0, 0.0],
             1.0,
-            DockThemeMode::Dark,
-            dark.tint,
+            &dark_theme,
+            &dark,
         );
         let dark_px = gpu
             .render(
@@ -1111,8 +1150,8 @@ mod tests {
                         [0.0; 4],
                         [14.0, 0.0],
                         scale,
-                        DockThemeMode::Light,
-                        light.tint,
+                        &DockTheme::light(),
+                        &light,
                     );
                     let rendered = gpu.render((w, h), bg, &empty_fg, mat).expect("morph frame");
                     // Regression guard: when the Dock capillary shelf participates in the SDF,

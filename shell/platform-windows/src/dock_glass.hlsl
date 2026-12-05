@@ -11,6 +11,7 @@ cbuffer Glass : register(b0) {
     float4 hover;      // pointer in pill-normalized xy, spring amount, spring speed
     float4 cursor;     // excluded embedded cursor: left, top, right, bottom in canvas pixels
     float4 appearance; // dark palette, luminance available, transition fraction, fallback opacity
+    float4 material;   // bevel width (DIPs), saturation multiplier, reserved
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -222,7 +223,7 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float4 glass = float4(0.0, 0.0, 0.0, shadow);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
-        const float bevel = 24.0;
+        float bevel = material.x;
         const float prism_width = 5.88;
         float edge = saturate(1.0 - depth / bevel);
         bool light = appearance.x <= 0.5;
@@ -271,7 +272,7 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
             float sharpness = lerp(0.59, 0.86, edge);
             float3 refracted = middle * sharpness + soft * ((1.0 - sharpness) * 0.5);
             float luminance = dot(refracted, float3(0.2126, 0.7152, 0.0722));
-            refracted = saturate(lerp(luminance, refracted, 1.19));
+            refracted = saturate(lerp(luminance, refracted, 1.19 * material.y));
             if (adaptive) {
                 refracted = lerp(ambient, refracted, contrast);
             }
@@ -279,7 +280,8 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
             base = lerp(refracted, tint.rgb, light ? 0.42 * tint.a : tint_strength);
             if (light) {
                 // Apply the same linear-light screen approximation from center to rim.
-                base = sqrt(lerp(base * base, 1.0, tint_strength));
+                float3 screen_tint = saturate(tint.rgb / 0.97);
+                base = sqrt(lerp(base * base, screen_tint * screen_tint, tint_strength));
             }
         }
         float alignment = dot(normal, lighting.xy);

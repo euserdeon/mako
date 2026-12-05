@@ -17,25 +17,28 @@ fn main() -> anyhow::Result<()> {
 #[cfg(windows)]
 mod windows_app {
     use std::path::PathBuf;
-    use std::sync::{Arc, OnceLock};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
     use platform_windows::{
-        AsyncWindowTracker, ContextMenuAction, ContextMenuState, DockIpcServer, DockWindowEvent,
-        DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay, LayeredDockWindow,
-        SingleInstanceGuard, TaskbarReplacementGuard, Win32AppBarHost, Win32IconProvider,
-        Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard, enable_per_monitor_v2,
-        is_autostart_enabled, primary_monitor_metrics, run_probe_dwm_visual, set_autostart_enabled,
-        spawn_launch_app, spawn_open_or_launch_finder,
+        AsyncWindowTracker, ContextMenuAction, ContextMenuState, DockIpcServer, DockLaunchTrace,
+        DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay,
+        LayeredDockWindow, SettingsWindow, SingleInstanceGuard, TaskbarReplacementGuard,
+        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
+        WinEventHookGuard, enable_per_monitor_v2, is_autostart_enabled, primary_monitor_metrics,
+        run_probe_dwm_visual, set_autostart_enabled, spawn_launch_app, spawn_open_or_launch_finder,
+        windows_apps_use_dark_theme,
     };
     use shell_core::{
-        DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, MonitorMetrics, ScreenRect,
-        WindowInfo,
+        Appearance, DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, GlassMode,
+        MonitorMetrics, ScreenRect, WindowId, WindowInfo,
     };
-    use shell_ipc::{DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message};
+    use shell_ipc::{
+        DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message,
+    };
     use shell_ports::{AppBarHost, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{DOCK_SHADOW_PAD_BOTTOM, DockRenderScene, DockUiState, HitResult};
@@ -180,7 +183,9 @@ mod windows_app {
                                 .create(true)
                                 .append(true)
                                 .open(&log_path)
-                                .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+                                .and_then(|mut f| {
+                                    std::io::Write::write_all(&mut f, line.as_bytes())
+                                });
                         } else if elapsed < 200 {
                             warned_stall = false;
                         }
@@ -292,7 +297,10 @@ mod windows_app {
         reserve_appbar: bool,
         replace_taskbar: bool,
         theme: DockTheme,
-        tint_override: Option<f32>,
+        appearance: Appearance,
+        os_dark: bool,
+        settings: SettingsWindow,
+        settings_save_after: Option<Instant>,
         monitor: MonitorMetrics,
         window_rect: ScreenRect,
         model: DockModel,
@@ -352,13 +360,8 @@ mod windows_app {
                 &self.theme,
                 self.monitor.screen_rect.width.max(220) as u32,
             );
-            self.window_rect = Self::compute_window_rect(
-                self.monitor,
-                cw,
-                ch,
-                &self.theme,
-                self.replace_taskbar,
-            );
+            self.window_rect =
+                Self::compute_window_rect(self.monitor, cw, ch, &self.theme, self.replace_taskbar);
             self.hit_region_mode = HitRegionMode::Unset;
             if !self.frame_buf.is_empty() {
                 let pixels = (self.window_rect.width as usize) * (self.window_rect.height as usize);
@@ -415,6 +418,13 @@ mod windows_app {
         }
 
         fn shutdown_before_exit(&mut self, window: &LayeredDockWindow) {
+            if let Some(appearance) = self.settings.stop_and_take_preview() {
+                self.appearance = appearance;
+                self.settings_save_after = Some(Instant::now());
+            }
+            if self.settings_save_after.is_some() {
+                self.save_config();
+            }
             self.win_hooks = None;
             self.window_sync = None;
             self.taskbar.restore();
@@ -429,15 +439,19 @@ mod windows_app {
                     return;
                 }
                 if self.is_hovering {
-                    let extra_top = (self.theme.base_icon_size
-                        * (self.theme.max_magnification - 1.0)
-                        + 18.0)
-                        .ceil();
+                    let extra_top =
+                        (self.theme.base_icon_size * (self.theme.max_magnification - 1.0) + 18.0)
+                            .ceil();
                     let cw = self.window_rect.width as f32;
                     let env_x = (pill.x - 48.0).max(4.0);
                     let env_r = (pill.right() + 48.0).min((cw - 4.0).max(env_x + 16.0));
                     let env_y = (pill.y - extra_top).max(0.0);
-                    let env = [env_x, env_y, env_r - env_x, (pill.bottom() - env_y).max(16.0)];
+                    let env = [
+                        env_x,
+                        env_y,
+                        env_r - env_x,
+                        (pill.bottom() - env_y).max(16.0),
+                    ];
                     window.set_interactive_shapes(pill_arr, self.scene.pill_corner_radius, &[env]);
                     self.hit_region_mode = HitRegionMode::HoverEnvelope;
                 }
@@ -578,32 +592,46 @@ mod windows_app {
             }
         }
 
-        fn save_config(&self) {
+        fn write_config(&self) -> bool {
+            let mode = self.appearance.glass_mode(self.os_dark);
             let mut cfg = self.model.to_config(
-                self.theme.mode,
+                mode,
                 self.theme.base_icon_size,
                 self.theme.max_magnification,
                 self.reserve_appbar,
                 self.replace_taskbar,
             );
-            cfg.tint_level = self.tint_override.map(|_| self.theme.tint_level);
-            let _ = cfg.save(&self.config_path);
+            cfg.set_appearance(self.appearance, mode);
+            if let Err(err) = cfg.save(&self.config_path) {
+                diag_log(&format!("saving dock config failed: {err}"));
+                return false;
+            }
+            true
         }
 
-        fn apply_theme_mode(
-            &mut self,
-            next_mode: DockThemeMode,
-            window: &mut LayeredDockWindow,
-            broadcast_to_finder: bool,
-        ) {
-            self.theme = DockTheme::from_mode(next_mode)
-                .with_overrides(self.theme.base_icon_size, self.theme.max_magnification)
-                .with_tint_level(self.tint_override);
-            self.menu_styler.set_dark_mode(self.theme.mode.is_dark());
-            self.save_config();
-            self.render_and_present(window);
+        fn save_config(&self) {
+            self.write_config();
+        }
 
-            if broadcast_to_finder {
+        fn apply_appearance(&mut self, appearance: Appearance, window: &mut LayeredDockWindow) {
+            let now_dark = appearance.interface.dark(self.os_dark);
+            let next_mode = appearance.glass_mode(self.os_dark);
+            let previous_mode = self.theme.mode;
+            if self.appearance != appearance {
+                self.appearance = appearance;
+                self.settings_save_after = Some(Instant::now() + Duration::from_millis(180));
+            }
+            let theme = DockTheme::from_mode(next_mode)
+                .with_overrides(self.theme.base_icon_size, self.theme.max_magnification)
+                .with_appearance(appearance, self.os_dark);
+            self.menu_styler.set_dark_mode(now_dark);
+            if self.theme != theme {
+                self.theme = theme;
+                window.set_context_menu_theme(&self.theme);
+                self.render_and_present(window);
+            }
+
+            if previous_mode.is_dark() != next_mode.is_dark() {
                 let ipc_mode = if self.theme.mode.is_dark() {
                     IpcThemeMode::Dark
                 } else {
@@ -632,7 +660,27 @@ mod windows_app {
 
     impl DockWindowHandler for DockApp {
         fn hit_test_interactive(&self, local_x: f32, local_y: f32) -> bool {
-            !matches!(DockUiState::hit_test(&self.scene, local_x, local_y), HitResult::None)
+            !matches!(
+                DockUiState::hit_test(&self.scene, local_x, local_y),
+                HitResult::None
+            )
+        }
+
+        fn foreground_target(&self, local_x: f32, local_y: f32) -> Option<u64> {
+            match DockUiState::hit_test(&self.scene, local_x, local_y) {
+                HitResult::Item(idx) => {
+                    Some(self.icon_key_hashes.get(idx).copied().unwrap_or(idx as u64))
+                }
+                _ => None,
+            }
+        }
+
+        fn last_foreground_window(&self) -> Option<WindowId> {
+            self.model
+                .items()
+                .iter()
+                .find(|item| item.is_focused)
+                .and_then(|item| item.primary_window())
         }
 
         fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent) {
@@ -640,6 +688,19 @@ mod windows_app {
 
             match event {
                 DockWindowEvent::HeartbeatTick => {
+                    if let Some(appearance) = self.settings.take_preview() {
+                        self.apply_appearance(appearance, window);
+                    }
+                    if self
+                        .settings_save_after
+                        .is_some_and(|at| Instant::now() >= at)
+                    {
+                        self.settings_save_after = if self.write_config() {
+                            None
+                        } else {
+                            Some(Instant::now() + Duration::from_secs(2))
+                        };
+                    }
                     if let Some(ms) = self.smoke_test_ms
                         && self.started_at.elapsed() >= Duration::from_millis(ms)
                     {
@@ -730,18 +791,50 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::LiveFrameReady => {
-                    if !self.is_animating && let Err(error) = window.present_gpu_backdrop() {
+                    if !self.is_animating
+                        && let Err(error) = window.present_gpu_backdrop()
+                    {
                         diag_log(&error.to_string());
                     }
                 }
                 DockWindowEvent::LeftClick(lx, ly) => {
-                    if let HitResult::Item(idx) = DockUiState::hit_test(&self.scene, lx, ly) {
+                    let trace = DockLaunchTrace::begin();
+                    let hit = DockUiState::hit_test(&self.scene, lx, ly);
+                    let dock_input = window.input_hwnd();
+                    if matches!(hit, HitResult::Item(_)) {
+                        // The tracker snapshot still names the app that owned the foreground
+                        // before this click (our own input activation is filtered out), giving
+                        // the watchdog a safe HWND to restore if activation fails.
+                        let previous = self
+                            .model
+                            .items()
+                            .iter()
+                            .find(|item| item.is_focused)
+                            .and_then(|item| item.primary_window());
+                        window.set_activation_previous_window(previous);
+                    }
+                    let previous_foreground = window.previous_foreground();
+                    let activation = window.activation_context();
+                    trace.record(format_args!(
+                        "click received dock_visual={:?} dock_input={dock_input:?} previous_foreground={previous_foreground:?} x={lx:.0} y={ly:.0} hit={hit:?}",
+                        window.hwnd(),
+                    ));
+                    self.settings.trace_dock_input(trace);
+                    if let HitResult::Item(idx) = hit {
+                        let Some(item) = self.model.items().get(idx) else {
+                            trace.record(format_args!("no command: icon slot no longer exists"));
+                            window.restore_previous_foreground();
+                            return;
+                        };
+                        trace.record(format_args!(
+                            "item={:?} target={:?}",
+                            item.app_id, item.exec
+                        ));
+                        let is_finder = item.app_id.eq_ignore_ascii_case("mako-finder")
+                            || item.exec.eq_ignore_ascii_case("mako-finder.exe");
+                        let finder_window = item.primary_window();
                         self.ui.trigger_bounce(idx);
                         self.wake_animation(window);
-                        let is_finder = self.model.items().get(idx).is_some_and(|it| {
-                            it.app_id.eq_ignore_ascii_case("mako-finder")
-                                || it.exec.eq_ignore_ascii_case("mako-finder.exe")
-                        });
                         if is_finder {
                             let initial_dir = self
                                 .model
@@ -777,16 +870,25 @@ mod windows_app {
                             } else {
                                 "mako-finder.exe".to_string()
                             };
-                            spawn_open_or_launch_finder(initial_dir, ipc_mode, resolved, args);
+                            spawn_open_or_launch_finder(
+                                initial_dir,
+                                ipc_mode,
+                                resolved,
+                                args,
+                                trace,
+                                activation.clone(),
+                                finder_window,
+                            );
                             return;
                         }
                         if let Some(cmd) = self.model.click_action(idx) {
                             match cmd {
                                 DockCommand::LaunchApp { exec, args } => {
-                                    spawn_launch_app(exec, args);
+                                    spawn_launch_app(exec, args, trace, activation.clone());
                                 }
                                 DockCommand::FocusOrToggleWindow(win_id) => {
-                                    let _ = self.tracker.focus_or_toggle(win_id);
+                                    self.tracker
+                                        .focus_from_dock(win_id, trace, activation.clone());
                                 }
                                 DockCommand::CloseWindow(win_id) => {
                                     let _ = self.tracker.close_window(win_id);
@@ -794,7 +896,14 @@ mod windows_app {
                                 DockCommand::PinChanged => self.save_config(),
                                 DockCommand::ExitShell => self.shutdown_before_exit(window),
                             }
+                        } else {
+                            trace.record(format_args!(
+                                "no command: item has no HWND or launch target"
+                            ));
+                            window.restore_previous_foreground();
                         }
+                    } else {
+                        trace.record(format_args!("no command: click did not hit an app icon"));
                     }
                 }
                 DockWindowEvent::RightClick {
@@ -912,13 +1021,26 @@ mod windows_app {
                             let _ = set_autostart_enabled(next);
                         }
                         ContextMenuAction::ToggleTheme => {
-                            let next_mode = match self.theme.mode {
-                                DockThemeMode::Light => DockThemeMode::Dark,
-                                DockThemeMode::Dark => DockThemeMode::Light,
-                                DockThemeMode::DynamicLight => DockThemeMode::DynamicDark,
-                                DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
-                            };
-                            self.apply_theme_mode(next_mode, window, true);
+                            let os_dark = self.os_dark;
+                            let appearance = self.settings.update(|appearance| {
+                                let next = match appearance.glass_mode(os_dark) {
+                                    DockThemeMode::Light => DockThemeMode::Dark,
+                                    DockThemeMode::Dark => DockThemeMode::Light,
+                                    DockThemeMode::DynamicLight => DockThemeMode::DynamicDark,
+                                    DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
+                                };
+                                appearance.glass.style = GlassMode::fixed(next);
+                            });
+                            self.apply_appearance(appearance, window);
+                        }
+                        ContextMenuAction::OpenSettings => {
+                            if let Err(err) = self.settings.show(
+                                self.monitor,
+                                window.ipc_wake_handle(),
+                                window.has_gpu_glass(),
+                            ) {
+                                diag_log(&format!("starting Settings failed: {err}"));
+                            }
                         }
                         ContextMenuAction::ExitShell => {
                             self.shutdown_before_exit(window);
@@ -945,6 +1067,9 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::IpcWake => {
+                    if let Some(appearance) = self.settings.take_preview() {
+                        self.apply_appearance(appearance, window);
+                    }
                     // Drain Finder IPC messages without letting Finder mutate the Dock's Liquid Glass theme.
                     while self.ipc_rx.try_recv().is_ok() {}
                 }
@@ -961,6 +1086,13 @@ mod windows_app {
                     if screen_or_dpi_changed || work_area_changed {
                         self.refresh_geometry_and_buffers();
                         self.render_and_present(window);
+                    }
+                }
+                DockWindowEvent::SystemThemeChanged => {
+                    let dark = windows_apps_use_dark_theme();
+                    if dark != self.os_dark {
+                        self.os_dark = dark;
+                        self.apply_appearance(self.appearance, window);
                     }
                 }
                 DockWindowEvent::EmergencyExitHotkey | DockWindowEvent::CloseRequested => {
@@ -990,10 +1122,15 @@ mod windows_app {
         let config = DockConfig::load_or_create(&config_path)
             .with_context(|| format!("failed to load dock config at {}", config_path.display()))?;
 
-        let theme_mode = cli.theme_override.unwrap_or(config.theme);
+        let os_dark = windows_apps_use_dark_theme();
+        let mut appearance = config.appearance();
+        if let Some(mode) = cli.theme_override {
+            appearance.glass.style = GlassMode::fixed(mode);
+        }
+        let theme_mode = appearance.glass_mode(os_dark);
         let theme = DockTheme::from_mode(theme_mode)
             .with_overrides(config.icon_size, config.max_magnification)
-            .with_tint_level(config.tint_level);
+            .with_appearance(appearance, os_dark);
         let reserve_appbar = cli.reserve_appbar || config.reserve_appbar;
         let replace_taskbar = cli
             .replace_taskbar_override
@@ -1073,7 +1210,7 @@ mod windows_app {
             canvas_size,
         );
 
-        let menu_styler = Win32MenuStylerGuard::install(theme.mode.is_dark());
+        let menu_styler = Win32MenuStylerGuard::install(appearance.interface.dark(os_dark));
         let (ipc_tx, ipc_rx) = mpsc::channel();
         let _ipc_server = DockIpcServer::start(ipc_tx, window.ipc_wake_handle());
 
@@ -1091,7 +1228,10 @@ mod windows_app {
             reserve_appbar,
             replace_taskbar,
             theme,
-            tint_override: config.tint_level,
+            appearance,
+            os_dark,
+            settings: SettingsWindow::new(appearance),
+            settings_save_after: None,
             monitor,
             window_rect: rect,
             model,
