@@ -44,8 +44,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -492,6 +492,7 @@ struct GlassMenuRuntime {
     capsule_h: f32,
     resolved_placement: AnchorPlacement,
     liquid_droplet: bool,
+    any_right_glyph: bool,
     corner_radius: f32,
     inset: f32,
     pill_radius: f32,
@@ -501,6 +502,9 @@ struct GlassMenuRuntime {
     submenu_mask: RenderedLabel,
     hovered_row: Option<usize>,
     pressed_row: Option<usize>,
+    /// True once the popup itself has received a `WM_LBUTTONDOWN` inside its capsule, so a
+    /// stray `WM_LBUTTONUP` from the trigger button that opened the menu cannot dismiss it.
+    saw_lbutton_down: bool,
     hover_y: Spring1D,
     hover_alpha: Spring1D,
     backdrop_pending: bool,
@@ -968,9 +972,10 @@ impl GlassMenuRuntime {
                     }
 
                     if let Some(ref sc_mask) = row.shortcut_mask {
+                        let sc_right_pad = if self.any_right_glyph { 26.0 } else { 12.0 };
                         let sc_right_final = self.capsule_x + self.capsule_w
                             - self.inset
-                            - if *checked { 24.0 } else { 12.0 } * self.scale;
+                            - sc_right_pad * self.scale;
                         let live_sc_x =
                             (cx + (sc_right_final - sc_mask.width as f32 - cx) * x_spread)
                                 .round()
@@ -1335,8 +1340,12 @@ pub fn show_glass_menu(
     // Position using shared `AnchorPlacement` with automatic monitor-edge flip.
     let margin = (8.0 * scale).round() as i32;
     let gap = match placement {
-        AnchorPlacement::Above | AnchorPlacement::Below => (14.0 * scale).round() as i32,
+        AnchorPlacement::Above | AnchorPlacement::Below if backdrop.liquid_droplet => {
+            (14.0 * scale).round() as i32
+        }
+        AnchorPlacement::Above | AnchorPlacement::Below => (4.0 * scale).round() as i32,
         AnchorPlacement::Left | AnchorPlacement::Right => (6.0 * scale).round() as i32,
+        AnchorPlacement::Cursor => (2.0 * scale).round() as i32,
     };
     let (cap_x, cap_y, resolved_placement) = compute_menu_origin(
         anchor,
@@ -1487,6 +1496,7 @@ pub fn show_glass_menu(
         capsule_h: capsule_h as f32,
         resolved_placement,
         liquid_droplet: backdrop.liquid_droplet,
+        any_right_glyph,
         corner_radius,
         inset: inset_f,
         pill_radius,
@@ -1496,6 +1506,7 @@ pub fn show_glass_menu(
         submenu_mask,
         hovered_row: None,
         pressed_row: None,
+        saw_lbutton_down: false,
         hover_y: Spring1D::new(0.0),
         hover_alpha: Spring1D::new(0.0),
         backdrop_pending: false,
@@ -1769,6 +1780,7 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             if !rt.is_inside_capsule(lx, ly) {
                 rt.done.store(true, Ordering::Release);
             } else {
+                rt.saw_lbutton_down = true;
                 rt.pressed_row = rt.hit_row(lx, ly);
             }
             return LRESULT(0);
@@ -1777,7 +1789,12 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let lx = (lparam.0 & 0xFFFF) as i16 as i32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Some(hit) = rt.hit_row(lx, ly) {
-                if rt.pressed_row.is_none() || rt.pressed_row == Some(hit) {
+                if should_activate_on_lbutton_up(
+                    rt.saw_lbutton_down,
+                    rt.pressed_row,
+                    rt.hovered_row,
+                    hit,
+                ) {
                     match &rt.rows[hit].entry {
                         GlassMenuEntry::Item { id, .. } => {
                             rt.selected_id = Some(*id);
@@ -1792,7 +1809,10 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     }
                     rt.done.store(true, Ordering::Release);
                 }
-            } else if !rt.is_inside_capsule(lx, ly) {
+            } else if should_dismiss_on_lbutton_up(
+                rt.saw_lbutton_down,
+                rt.is_inside_capsule(lx, ly),
+            ) {
                 rt.done.store(true, Ordering::Release);
             }
             rt.pressed_row = None;
@@ -1804,6 +1824,11 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             if !rt.is_inside_capsule(lx, ly) {
                 rt.done.store(true, Ordering::Release);
             }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            // Swallow right-button release from the trigger click that opened the menu so
+            // `DefWindowProcW` never synthesizes a spurious `WM_CONTEXTMENU`.
             return LRESULT(0);
         }
         WM_KEYDOWN => {
@@ -1847,6 +1872,26 @@ unsafe extern "system" fn glass_menu_wnd_proc(
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[inline]
+const fn should_dismiss_on_lbutton_up(saw_lbutton_down: bool, inside_capsule: bool) -> bool {
+    saw_lbutton_down && !inside_capsule
+}
+
+#[inline]
+const fn should_activate_on_lbutton_up(
+    saw_lbutton_down: bool,
+    pressed_row: Option<usize>,
+    hovered_row: Option<usize>,
+    hit: usize,
+) -> bool {
+    if saw_lbutton_down {
+        matches!(pressed_row, Some(p) if p == hit)
+    } else {
+        // Supports press-drag-release from a trigger button without blindly firing on a stray release.
+        matches!(hovered_row, Some(h) if h == hit)
+    }
 }
 
 fn draw_liquid_mask(
@@ -2389,5 +2434,21 @@ mod tests {
         let mid = row_hover_blend(row_top, row_h, 40.0, half_h, 1.0);
         assert!((mid - 0.5).abs() < 0.05, "expected smooth 50% midpoint, got {mid}");
         assert!(row_hover_blend(row_top, row_h, 54.0, half_h, 0.5) < 0.55);
+    }
+
+    #[test]
+    fn stray_lbutton_up_from_trigger_button_does_not_dismiss_or_blind_click() {
+        // Trigger button was clicked on WM_LBUTTONDOWN; menu opened with `saw_lbutton_down = false`.
+        // Releasing LMB outside the menu capsule must NOT dismiss the newly opened popup.
+        assert!(!should_dismiss_on_lbutton_up(false, false));
+        assert!(!should_dismiss_on_lbutton_up(false, true));
+        // Blind release over row 0 without hovering/pressing must NOT activate row 0.
+        assert!(!should_activate_on_lbutton_up(false, None, None, 0));
+        // Deliberate press-drag-release into hovered row 2 activates row 2.
+        assert!(should_activate_on_lbutton_up(false, None, Some(2), 2));
+        // Normal press inside menu then release outside dismisses; release on same row activates.
+        assert!(should_dismiss_on_lbutton_up(true, false));
+        assert!(should_activate_on_lbutton_up(true, Some(1), Some(1), 1));
+        assert!(!should_activate_on_lbutton_up(true, Some(1), Some(2), 2));
     }
 }

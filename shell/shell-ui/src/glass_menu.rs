@@ -11,6 +11,9 @@ pub enum AnchorPlacement {
     Below,
     Left,
     Right,
+    /// Cursor-anchored context menu: opens down-right from the pointer and flips up/left
+    /// automatically when near monitor edges.
+    Cursor,
 }
 
 impl AnchorPlacement {
@@ -22,6 +25,7 @@ impl AnchorPlacement {
             Self::Below => Self::Above,
             Self::Left => Self::Right,
             Self::Right => Self::Left,
+            Self::Cursor => Self::Above,
         }
     }
 }
@@ -81,6 +85,22 @@ pub fn compute_menu_origin(
                 (right_x, ay, AnchorPlacement::Right)
             } else {
                 (left_x, ay, AnchorPlacement::Left)
+            }
+        }
+        AnchorPlacement::Cursor => {
+            let right_x = ax + gap;
+            let left_x = ax - w - gap;
+            let x = if right_x + w > monitor_rect.right() - margin && left_x >= min_x {
+                left_x
+            } else {
+                right_x
+            };
+            let below_y = ay + gap;
+            let above_y = ay - h - gap;
+            if below_y + h > monitor_rect.bottom() - margin && above_y >= min_y {
+                (x, above_y, AnchorPlacement::Above)
+            } else {
+                (x, below_y, AnchorPlacement::Below)
             }
         }
     };
@@ -195,6 +215,17 @@ mod tests {
             compute_menu_origin((20, 900), menu, monitor, AnchorPlacement::Above, margin, gap);
         assert_eq!(resolved, AnchorPlacement::Above);
         assert_eq!(x, margin);
+
+        // 6. Cursor placement opens down-right and flips left/up near bottom-right corner
+        let (x, y, resolved) =
+            compute_menu_origin((400, 300), menu, monitor, AnchorPlacement::Cursor, margin, 2);
+        assert_eq!(resolved, AnchorPlacement::Below);
+        assert_eq!((x, y), (402, 302));
+
+        let (x, y, resolved) =
+            compute_menu_origin((1850, 980), menu, monitor, AnchorPlacement::Cursor, margin, 2);
+        assert_eq!(resolved, AnchorPlacement::Above);
+        assert_eq!((x, y), (1850 - 220 - 2, 980 - 260 - 2));
     }
 
     #[test]

@@ -685,6 +685,7 @@ mod windows_finder {
         requested_icons: HashSet<String>,
         last_icon_viewport: Option<(u64, u8, usize, usize)>,
         pending_select_and_rename: Option<PathBuf>,
+        pending_menu_targets: Vec<PathBuf>,
         frame_buf: Vec<u32>,
         width: usize,
         height: usize,
@@ -993,7 +994,7 @@ mod windows_finder {
                         window_x,
                         window_y,
                     } => {
-                        self.show_native_context_menu(window, kind, window_x, window_y);
+                        self.queue_context_menu(window, kind, window_x, window_y);
                     }
                     FinderEffect::OpenInTerminal(dir) => {
                         let _ = self.fs.open_in_terminal(&dir);
@@ -1006,7 +1007,7 @@ mod windows_finder {
                     }
                     FinderEffect::StartExternalDrag { paths, copy_mode } => {
                         self.render_if_dirty(window);
-                        let _ = window.start_external_drag(&paths, copy_mode);
+                        window.queue_external_drag(paths, copy_mode);
                     }
                     FinderEffect::MinimizeWindow => window.minimize(),
                     FinderEffect::ToggleMaximizeWindow => window.toggle_maximize(),
@@ -1028,7 +1029,7 @@ mod windows_finder {
             }
         }
 
-        fn show_native_context_menu(
+        fn queue_context_menu(
             &mut self,
             window: &mut FinderWindow,
             kind: ContextMenuKind,
@@ -1073,10 +1074,13 @@ mod windows_finder {
                 active_tags_mask: mask,
             };
 
-            let Some(action) = window.show_context_menu(wx, wy, &spec) else {
-                return;
-            };
+            if window.queue_context_menu(wx, wy, spec) {
+                self.pending_menu_targets = target_paths;
+            }
+        }
 
+        fn handle_context_menu_action(&mut self, window: &mut FinderWindow, action: FinderMenuAction) {
+            let target_paths = std::mem::take(&mut self.pending_menu_targets);
             let mut effects = Vec::new();
             match action {
                 FinderMenuAction::Open => {
@@ -1710,6 +1714,12 @@ mod windows_finder {
                     self.dispatch_effects(window, effects);
                     self.render_if_dirty(window);
                 }
+                FinderWindowEvent::ContextMenuSelected(action) => {
+                    self.handle_context_menu_action(window, action);
+                }
+                FinderWindowEvent::ContextMenuDismissed => {
+                    self.pending_menu_targets.clear();
+                }
             }
         }
     }
@@ -1903,6 +1913,7 @@ mod windows_finder {
             requested_icons: HashSet::with_capacity(64),
             last_icon_viewport: None,
             pending_select_and_rename: None,
+            pending_menu_targets: Vec::new(),
             frame_buf: vec![0u32; (cw as usize) * (ch as usize)],
             width: cw as usize,
             height: ch as usize,

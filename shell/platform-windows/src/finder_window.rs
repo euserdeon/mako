@@ -4,8 +4,10 @@
 //! native DWM shadows, Aero Snap / Snap Layouts, reusable 32-bit `DIBSection` with dirty-rect `BitBlt`,
 //! `WM_DROPFILES` external drag-in, and native Win32 context menus.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use shell_core::{DockTheme, DockThemeMode, ScreenRect};
 use shell_ports::PortError;
@@ -15,10 +17,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
-    ValidateRect,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP,
+    HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    SelectObject, ValidateRect,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,12 +41,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -98,6 +100,8 @@ pub enum FinderWindowEvent {
     SmokeTimeout,
     PaintRequested,
     CloseRequested,
+    ContextMenuSelected(FinderMenuAction),
+    ContextMenuDismissed,
 }
 
 /// Menu actions returned by `FinderWindow::show_context_menu`.
@@ -264,6 +268,15 @@ impl Drop for WindowDib {
     }
 }
 
+struct PendingFinderMenu {
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    placement: AnchorPlacement,
+    dpi_scale: f32,
+    spec: FinderMenuSpec,
+    dcomp_ctx: Option<Arc<DCompContext>>,
+}
+
 /// Native borderless Win32 Finder window with DWM rounded corners, live DirectComposition
 /// Tidal Glass `HostBackdrop` (sidebar/toolbar blur), and automatic dirty-rect `BitBlt` fallback.
 pub struct FinderWindow {
@@ -272,7 +285,10 @@ pub struct FinderWindow {
     host_backdrop: Option<HostBackdrop>,
     backdrop_mask: Vec<u32>,
     backdrop_mask_ready: bool,
-    dcomp_ctx: Option<DCompContext>,
+    dcomp_ctx: Option<Arc<DCompContext>>,
+    pending_context_menu: Option<PendingFinderMenu>,
+    context_menu_open: bool,
+    pending_external_drag: Option<(Vec<PathBuf>, bool)>,
     anim_timer_active: bool,
     tracking_leave: bool,
     _ole: Option<OleInitGuard>,
@@ -330,7 +346,7 @@ impl FinderWindow {
 
         // Prefer real DirectComposition Tidal Glass (`WS_EX_NOREDIRECTIONBITMAP` + `HostBackdrop`);
         // gracefully fall back to a classic GDI `BitBlt` window if unavailable.
-        let dcomp_ctx = DCompContext::new();
+        let dcomp_ctx = DCompContext::new().map(Arc::new);
         let (hwnd, host_backdrop) = if let Some(ref ctx) = dcomp_ctx
             && let Ok(dxgi) = ctx.dxgi_device()
             && let Ok(glass_hwnd) = create_hwnd(WS_EX_NOREDIRECTIONBITMAP)
@@ -374,6 +390,9 @@ impl FinderWindow {
             backdrop_mask: Vec::new(),
             backdrop_mask_ready: false,
             dcomp_ctx,
+            pending_context_menu: None,
+            context_menu_open: false,
+            pending_external_drag: None,
             anim_timer_active: false,
             tracking_leave: false,
             _ole: ole,
@@ -480,6 +499,14 @@ impl FinderWindow {
     pub fn request_close(&self) {
         // SAFETY: Posts quit message to end the blocking `GetMessageW` loop cleanly.
         unsafe { PostQuitMessage(0) };
+    }
+
+    /// Queues a Win32 OLE drag-out session to run outside `DispatchMessageW` so no `wnd_proc`
+    /// borrow is held while `DoDragDrop` pumps the modal drag message loop.
+    pub fn queue_external_drag(&mut self, paths: Vec<PathBuf>, copy_mode: bool) {
+        if !paths.is_empty() {
+            self.pending_external_drag = Some((paths, copy_mode));
+        }
     }
 
     /// Releases mouse capture and starts a Win32 OLE drag-out session for `paths`.
@@ -597,25 +624,104 @@ impl FinderWindow {
         primary_monitor_metrics().screen_rect
     }
 
-    /// Displays the shared Tidal Glass context menu at client coordinates `(local_x, local_y)`.
-    pub fn show_context_menu(
+    /// Queues the shared Tidal Glass context menu at client coordinates `(local_x, local_y)` to
+    /// open cleanly outside `DispatchMessageW` (zero re-entrancy into `finder_wnd_proc`).
+    pub fn queue_context_menu(
         &mut self,
         local_x: f32,
         local_y: f32,
-        spec: &FinderMenuSpec,
-    ) -> Option<FinderMenuAction> {
-        // Release any active mouse capture before presenting the modal glass popup.
-        let _ = unsafe { ReleaseCapture() };
-
-        let mut rc = RECT::default();
-        // SAFETY: Converts window-local coordinates to screen coordinates.
-        let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
-        let anchor = (
-            rc.left + local_x.round() as i32,
-            rc.top + local_y.round() as i32,
-        );
+        spec: FinderMenuSpec,
+    ) -> bool {
+        if self.context_menu_open {
+            return false;
+        }
+        let mut pt = POINT {
+            x: local_x.round() as i32,
+            y: local_y.round() as i32,
+        };
+        // SAFETY: Maps exact client coordinates to screen space (accurate even when maximized).
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut pt) };
         let monitor_rect = self.monitor_rect();
         let (_, _, dpi_scale) = self.client_size_and_dpi();
+        if self.dcomp_ctx.is_none() {
+            self.dcomp_ctx = DCompContext::new().map(Arc::new);
+        }
+        let placement = if spec.is_toolbar_tags_only || spec.is_toolbar_more_only {
+            AnchorPlacement::Below
+        } else {
+            AnchorPlacement::Cursor
+        };
+        self.pending_context_menu = Some(PendingFinderMenu {
+            anchor: (pt.x, pt.y),
+            monitor_rect,
+            placement,
+            dpi_scale,
+            spec,
+            dcomp_ctx: self.dcomp_ctx.clone(),
+        });
+        true
+    }
+
+    /// Runs the blocking event-driven Win32 message loop (`0%` CPU while idle).
+    pub fn run_event_loop<H: FinderWindowHandler>(&mut self, handler: &mut H) {
+        let hwnd = self.hwnd;
+        let ctx = RefCell::new(LoopContext {
+            window: self,
+            handler,
+        });
+        let ptr = (&raw const ctx) as isize;
+
+        // SAFETY: Stores stack-pinned `RefCell<LoopContext>` in `GWLP_USERDATA` for this loop.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+
+        let mut msg = MSG::default();
+        // SAFETY: Blocking event-driven Win32 loop.
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let pending_drag = ctx.borrow_mut().window.pending_external_drag.take();
+            if let Some((paths, copy_mode)) = pending_drag {
+                // Run modal OLE `DoDragDrop` with NO `LoopContext` borrow held.
+                let _ = unsafe { ReleaseCapture() };
+                let _ = start_ole_file_drag(&paths, copy_mode);
+            }
+
+            let pending_menu = ctx.borrow_mut().window.pending_context_menu.take();
+            if let Some(menu) = pending_menu {
+                ctx.borrow_mut().window.context_menu_open = true;
+                // Release any Finder mouse capture and run the modal glass popup with NO
+                // `LoopContext` borrow held so Finder handles `WM_ACTIVATE`/`WM_PAINT` safely.
+                let _ = unsafe { ReleaseCapture() };
+                let action = menu.show();
+                let mut context = ctx.borrow_mut();
+                let LoopContext { window, handler } = &mut *context;
+                window.context_menu_open = false;
+                if let Some(action) = action {
+                    handler.on_event(window, FinderWindowEvent::ContextMenuSelected(action));
+                } else {
+                    handler.on_event(window, FinderWindowEvent::ContextMenuDismissed);
+                }
+            }
+        }
+
+        // SAFETY: Clears `GWLP_USERDATA` before `ctx` leaves the stack.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+    }
+}
+
+impl PendingFinderMenu {
+    fn show(self) -> Option<FinderMenuAction> {
+        let Self {
+            anchor,
+            monitor_rect,
+            placement,
+            dpi_scale,
+            spec,
+            dcomp_ctx,
+        } = self;
 
         const ID_OPEN: u32 = 101;
         const ID_QUICKLOOK: u32 = 102;
@@ -853,16 +959,13 @@ impl FinderWindow {
             ));
         }
 
-        if self.dcomp_ctx.is_none() {
-            self.dcomp_ctx = DCompContext::new();
-        }
         let theme = DockTheme::from_mode(if spec.dark_mode {
             DockThemeMode::Dark
         } else {
             DockThemeMode::Light
         });
         let backdrop = GlassBackdropContext {
-            dcomp_ctx: self.dcomp_ctx.as_ref(),
+            dcomp_ctx: dcomp_ctx.as_deref(),
             capture_source: None,
             host_backdrop: None,
             liquid_droplet: false,
@@ -871,7 +974,7 @@ impl FinderWindow {
         let cmd = show_glass_menu(
             anchor,
             monitor_rect,
-            AnchorPlacement::Below,
+            placement,
             &theme,
             dpi_scale,
             &entries,
@@ -899,31 +1002,6 @@ impl FinderWindow {
             }
             _ => None,
         }
-    }
-
-    /// Runs the blocking event-driven Win32 message loop (`0%` CPU while idle).
-    pub fn run_event_loop<H: FinderWindowHandler>(&mut self, handler: &mut H) {
-        let mut ctx = LoopContext {
-            window: self,
-            handler,
-        };
-        let ptr = (&mut ctx as *mut LoopContext<'_>) as isize;
-        let hwnd = ctx.window.hwnd;
-
-        // SAFETY: Stores stack-pinned `LoopContext` in `GWLP_USERDATA` for the duration of this loop.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
-
-        let mut msg = MSG::default();
-        // SAFETY: Blocking event-driven Win32 loop.
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-
-        // SAFETY: Clears `GWLP_USERDATA` before `ctx` leaves the stack.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
     }
 }
 
@@ -1023,12 +1101,22 @@ unsafe extern "system" fn finder_wnd_proc(
         return LRESULT(0);
     }
 
-    // SAFETY: Retrieves our `LoopContext` pointer stored during `run_event_loop`.
+    // SAFETY: Retrieves our `RefCell<LoopContext>` pointer stored during `run_event_loop`.
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
     if raw == 0 {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let ctx = unsafe { &mut *(raw as *mut LoopContext<'_>) };
+    let cell = unsafe { &*(raw as *const RefCell<LoopContext<'_>>) };
+    let Ok(mut context) = cell.try_borrow_mut() else {
+        // Synchronous Win32 notifications (e.g. from `ShowWindow` / `SetWindowPos`) can re-enter
+        // `finder_wnd_proc`; defer wake messages and fall back cleanly for everything else.
+        if msg == WM_APP_FINDER_WAKE {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_FINDER_WAKE, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    let ctx = &mut *context;
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1191,6 +1279,7 @@ unsafe extern "system" fn finder_wnd_proc(
             );
             LRESULT(0)
         }
+        WM_CAPTURECHANGED => LRESULT(0),
         WM_LBUTTONUP => {
             // SAFETY: Releases capture acquired in `WM_LBUTTONDOWN`.
             let _ = unsafe { ReleaseCapture() };
