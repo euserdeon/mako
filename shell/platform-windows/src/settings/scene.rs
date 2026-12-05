@@ -1052,9 +1052,9 @@ impl Scene {
             track.width,
             rail_h,
         );
-        // Quarter marks only; dots at the very ends sit under the rounded caps and read as
-        // a crooked track.
-        let ticks = 4;
+        // Eighth marks, inner ones only: dots at the very ends sit under the rounded caps and
+        // read as a crooked track.
+        let ticks = 8;
         for i in 1..ticks {
             let x = rail.x + rail.width * i as f32 / ticks as f32;
             canvas.fill_circle(

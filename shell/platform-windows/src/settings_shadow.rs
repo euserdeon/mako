@@ -7,7 +7,6 @@
 //! follow the large corner radius. The area under the window itself stays clear, so the
 //! translucent sidebar is not darkened.
 
-use finder_render::primitives::Canvas;
 use shell_core::ScreenRect;
 use shell_ui::RectF;
 use std::cell::RefCell;
@@ -113,7 +112,7 @@ fn with_owner(owner: HWND, update: impl FnOnce(&mut Attached)) {
 }
 
 /// Shadow reach around the window, in DIPs.
-const MARGIN: f32 = 44.0;
+const MARGIN: f32 = 60.0;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Look {
@@ -218,6 +217,14 @@ impl SettingsShadow {
     }
 
     fn paint(&self, look: Look, margin: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
+        let pixels = render(look, margin, w, h);
+        upload_layered(self.hwnd, &pixels, x, y, w, h)
+    }
+}
+
+/// The shadow bitmap (premultiplied black) for a window of `look`'s size, `margin` px around.
+fn render(look: Look, margin: i32, w: i32, h: i32) -> Vec<u32> {
+    {
         let mut pixels = vec![0u32; (w * h) as usize];
         let s = look.dpi;
         let body = RectF::new(
@@ -226,54 +233,42 @@ impl SettingsShadow {
             look.width as f32,
             look.height as f32,
         );
-        {
-            let mut canvas = Canvas::new(&mut pixels, w as usize, h as usize);
-            // macOS: a wide ambient shadow that drops below, lighter when inactive, plus a
-            // tight contact shadow hugging the edge.
-            let (ambient, contact) = match (look.active, look.dark) {
-                (true, true) => (0.55, 0.40),
-                (true, false) => (0.32, 0.22),
-                (false, true) => (0.32, 0.30),
-                (false, false) => (0.16, 0.14),
-            };
-            canvas.draw_rounded_shadow(
-                body,
-                look.radius,
-                36.0 * s,
-                14.0 * s,
-                (((ambient * 255.0) as u32) << 24) & 0xFF00_0000,
-            );
-            canvas.draw_rounded_shadow(
-                body,
-                look.radius,
-                4.0 * s,
-                1.0 * s,
-                (((contact * 255.0) as u32) << 24) & 0xFF00_0000,
-            );
-        }
-        // Clear under the window and lay a hairline just outside its edge, both following
-        // the same rounded outline as the window's own clip.
-        let outline = if look.dark {
-            0xB0_000000u32
-        } else {
-            0x2E_000000u32
+        // macOS: a wide, soft ambient shadow that sinks a little below the window, plus a tight
+        // contact shadow hugging its edge; both lighter when the window is inactive. Each is a
+        // Gaussian-blurred copy of the window shape, so there is no hard band anywhere.
+        let (ambient, contact) = match (look.active, look.dark) {
+            (true, true) => (0.50, 0.32),
+            (true, false) => (0.26, 0.16),
+            (false, true) => (0.30, 0.22),
+            (false, false) => (0.14, 0.10),
         };
+        let (ambient_sigma, ambient_drop) = (14.0 * s, 10.0 * s);
+        let (contact_sigma, contact_drop) = (1.5 * s, 1.0 * s);
+        // A barely-there hairline: it separates the window from same-coloured backgrounds
+        // without reading as a drawn outline.
+        let outline = if look.dark { 0.30 } else { 0.10 };
         let line = s.max(1.0);
         for py in 0..h {
+            let fy = py as f32 + 0.5;
             for px in 0..w {
-                let d = rounded_rect_distance(px as f32 + 0.5, py as f32 + 0.5, body, look.radius);
-                let index = (py * w + px) as usize;
-                let inside = (0.5 - d).clamp(0.0, 1.0);
-                if inside > 0.0 {
-                    pixels[index] = scale_premul(pixels[index], 1.0 - inside);
+                let fx = px as f32 + 0.5;
+                let d = rounded_rect_distance(fx, fy, body, look.radius);
+                // Under the window itself stays clear, so the translucent sidebar is untouched.
+                let outside = (d + 0.5).clamp(0.0, 1.0);
+                if outside <= 0.0 {
+                    continue;
                 }
-                let ring = (d + 0.5).min(line - d + 0.5).clamp(0.0, 1.0);
-                if ring > 0.0 {
-                    pixels[index] = over(pixels[index], scale_premul(outline, ring));
-                }
+                let far = rounded_rect_distance(fx, fy - ambient_drop, body, look.radius);
+                let near = rounded_rect_distance(fx, fy - contact_drop, body, look.radius);
+                let shadow = 1.0
+                    - (1.0 - ambient * gaussian_edge(far, ambient_sigma))
+                        * (1.0 - contact * gaussian_edge(near, contact_sigma));
+                let ring = (d + 0.5).min(line - d + 0.5).clamp(0.0, 1.0) * outline;
+                let alpha = (1.0 - (1.0 - shadow) * (1.0 - ring)) * outside;
+                pixels[(py * w + px) as usize] = ((alpha * 255.0).round() as u32) << 24;
             }
         }
-        upload_layered(self.hwnd, &pixels, x, y, w, h)
+        pixels
     }
 }
 
@@ -301,19 +296,18 @@ fn rounded_rect_distance(px: f32, py: f32, rect: RectF, radius: f32) -> f32 {
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius
 }
 
-/// Scales every channel of a premultiplied pixel (which scales its alpha too).
-fn scale_premul(px: u32, t: f32) -> u32 {
-    [24u32, 16, 8, 0].into_iter().fold(0, |acc, shift| {
-        acc | ((((px >> shift) & 0xFF) as f32 * t).round() as u32) << shift
-    })
+/// Coverage of a Gaussian-blurred edge at signed distance `d` (0.5 on the edge).
+fn gaussian_edge(d: f32, sigma: f32) -> f32 {
+    0.5 * (1.0 - erf(d / (sigma * std::f32::consts::SQRT_2)))
 }
 
-fn over(dst: u32, src: u32) -> u32 {
-    let keep = 1.0 - (src >> 24) as f32 / 255.0;
-    [24u32, 16, 8, 0].into_iter().fold(0, |acc, shift| {
-        let v = ((src >> shift) & 0xFF) as f32 + ((dst >> shift) & 0xFF) as f32 * keep;
-        acc | (v.round().min(255.0) as u32) << shift
-    })
+/// Abramowitz–Stegun 7.1.26 approximation of erf (max error 1.5e-7).
+fn erf(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let poly = t
+        * (0.254_829_6
+            + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152_1 + t * 1.061_405_4))));
+    (1.0 - poly * (-x * x).exp()).copysign(x)
 }
 
 /// Pushes premultiplied BGRA `pixels` to a layered window with per-pixel alpha.
@@ -367,5 +361,48 @@ fn upload_layered(hwnd: HWND, pixels: &[u32], x: i32, y: i32, w: i32, h: i32) ->
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alpha_at(pixels: &[u32], w: i32, x: i32, y: i32) -> f32 {
+        (pixels[(y * w + x) as usize] >> 24) as f32 / 255.0
+    }
+
+    #[test]
+    fn shadow_fades_smoothly_below_the_window_with_no_hard_band() {
+        let look = Look {
+            width: 400,
+            height: 300,
+            radius: 26.0,
+            dpi: 1.0,
+            active: true,
+            dark: true,
+        };
+        let margin = 60;
+        let (w, h) = (400 + margin * 2, 300 + margin * 2);
+        let pixels = render(look, margin, w, h);
+        let column = w / 2;
+        let bottom = margin + 300;
+        // Under the window: clear.
+        assert_eq!(alpha_at(&pixels, w, column, margin + 150), 0.0);
+        // Below it: strongest near the edge, then strictly fading out, never a flat plateau.
+        let mut previous = alpha_at(&pixels, w, column, bottom + 2);
+        assert!(previous < 0.6, "soft at the edge: {previous}");
+        for y in bottom + 3..bottom + 50 {
+            let a = alpha_at(&pixels, w, column, y);
+            assert!(a <= previous, "fades at y={y}: {a} > {previous}");
+            previous = a;
+        }
+        assert!(previous < 0.03, "gone by the margin: {previous}");
+        // The sides are lighter than the bottom (the shadow sinks below).
+        let side = alpha_at(&pixels, w, margin + 400 + 4, margin + 150);
+        assert!(
+            side < alpha_at(&pixels, w, column, bottom + 4),
+            "side {side}"
+        );
     }
 }
