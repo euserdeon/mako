@@ -53,6 +53,7 @@ struct RoInitGuard(PhantomData<Rc<()>>);
 
 impl RoInitGuard {
     fn new() -> Result<Self> {
+        crate::probe_dwm_visual::pin_com_runtime();
         // SAFETY: The window message loop owns this STA. Each success is balanced in Drop.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }?;
         Ok(Self(PhantomData))
