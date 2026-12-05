@@ -36,7 +36,12 @@ impl DockLaunchTrace {
     }
 }
 
+/// Starts the background writer for `%APPDATA%\MakoShell\dock_launch.log`. Tracing is opt-in
+/// (`MAKO_DOCK_TRACE=1`) so normal use never writes to disk on every Dock click.
 fn start_writer() -> Option<SyncSender<String>> {
+    if std::env::var_os("MAKO_DOCK_TRACE").is_none_or(|value| value != "1") {
+        return None;
+    }
     let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("MakoShell");
     let (sender, receiver) = sync_channel::<String>(256);
     std::thread::Builder::new()

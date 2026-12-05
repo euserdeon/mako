@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -24,16 +24,15 @@ use windows::Win32::UI::Shell::{
     ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, OBJID_WINDOW,
-    PM_REMOVE, PeekMessageW, PostMessageW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetForegroundWindow,
-    SetWindowPlacement, TranslateMessage, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    ASFW_ANY, AllowSetForegroundWindow, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE,
+    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    OBJID_WINDOW, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow,
+    ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -41,7 +40,6 @@ use crate::DockLaunchTrace;
 use crate::dock_capture::CaptureSource;
 use crate::dwm_capture::WakeEvent;
 use crate::taskbar::TaskbarEnforceHandle;
-use crate::window::ActivationContext;
 
 /// Custom window message posted to the Dock HWND whenever `AsyncWindowTracker` publishes a fresh snapshot.
 pub const WM_APP_WINDOWS_READY: u32 = 0x8000 + 10;
@@ -149,43 +147,22 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Send-safe snapshot of the foreground gesture owned by the Dock input window.
-struct SendActivation {
-    latest: Arc<AtomicU64>,
-    id: u64,
-    input: isize,
-    previous: Option<isize>,
+/// Lets whichever process ends up owning the launched or focused window take the foreground.
+///
+/// The Dock never activates, but a click on it is this process's last input event, which is the
+/// documented condition for passing foreground rights on. Granting them to any process covers
+/// targets the Shell reaches indirectly: single-instance apps that forward the request to an
+/// already running copy, packaged apps started by the activation broker, and Finder over its
+/// pipe. Windows revokes the grant at the user's next input, and nothing ever takes the
+/// foreground back afterwards.
+fn grant_foreground_for_click() {
+    // SAFETY: No pointers; fails harmlessly when this process no longer holds the right.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
-impl SendActivation {
-    fn new(context: ActivationContext) -> Self {
-        Self {
-            latest: context.latest,
-            id: context.id,
-            input: context.input.0 as isize,
-            previous: context.previous.map(|hwnd| hwnd.0 as isize),
-        }
-    }
-
-    fn context(&self) -> ActivationContext {
-        ActivationContext {
-            latest: Arc::clone(&self.latest),
-            id: self.id,
-            input: HWND(self.input as *mut c_void),
-            previous: self.previous.map(|hwnd| HWND(hwnd as *mut c_void)),
-        }
-    }
-}
-
-/// Resolves Shell activation on a detached STA so it cannot stall the Dock.
-pub fn spawn_launch_app(
-    exec: String,
-    args: Vec<String>,
-    trace: DockLaunchTrace,
-    activation: Option<ActivationContext>,
-) {
-    let owned = activation.clone();
-    let activation = activation.map(SendActivation::new);
+/// Launches a Dock item through the Shell on a detached STA worker so it cannot stall the Dock.
+pub fn spawn_launch_app(exec: String, args: Vec<String>, trace: DockLaunchTrace) {
+    grant_foreground_for_click();
     let worker = std::thread::Builder::new()
         .name("mako-dock-launch".into())
         .spawn(move || {
@@ -194,83 +171,29 @@ pub fn spawn_launch_app(
                 "CoInitializeEx HRESULT=0x{:08X}",
                 com.status.0
             ));
-            if !com.status.is_ok() {
-                if let Some(ref activation) = activation {
-                    activation.context().restore_if_owned();
-                }
-                return;
-            }
-            match launch_through_shell(&exec, &args, Some(trace)) {
-                Ok(()) => {
-                    // The launched app should take focus; if it never does, never leave keyboard
-                    // focus on the invisible Dock input window.
-                    if let Some(ref activation) = activation {
-                        activation
-                            .context()
-                            .handoff_or_restore(std::time::Duration::from_millis(600));
-                    }
-                }
-                Err(_) => {
-                    if let Some(ref activation) = activation {
-                        activation.context().restore_if_owned();
-                    }
-                }
-            }
+            let _ = launch_through_shell(&exec, &args, Some(trace));
         });
     if let Err(err) = worker {
-        trace.record(format_args!("worker spawn failed: {err}"));
-        if let Some(activation) = owned {
-            activation.restore_if_owned();
-        }
+        trace.record(format_args!("launch worker spawn failed: {err}"));
     }
 }
 
-/// Runs the atomic Finder click sequence (`OpenAt` -> `ThemeChanged` IPC, or fallback launch
-/// of `mako-finder.exe` with COM STA) on a detached worker thread with zero UI-thread stall.
+/// Runs the Finder click sequence (focus the open window, `OpenAt` + `ThemeChanged` over IPC, or
+/// launch `mako-finder.exe`) on a detached worker thread with zero UI-thread stall.
 pub fn spawn_open_or_launch_finder(
     initial_dir: PathBuf,
     ipc_mode: IpcThemeMode,
     resolved_exec: String,
     args: Vec<String>,
     trace: DockLaunchTrace,
-    activation: Option<ActivationContext>,
     existing_window: Option<WindowId>,
 ) {
-    let owned = activation.clone();
-    let activation = activation.map(SendActivation::new);
+    grant_foreground_for_click();
     let worker = std::thread::Builder::new()
         .name("mako-dock-launch".into())
         .spawn(move || {
-            // One worker owns the Finder handoff: focus first, then navigate, then hand off.
             if let Some(existing) = existing_window {
-                match activate_window(
-                    existing,
-                    Some(trace),
-                    activation.as_ref().map(|activation| activation.context()),
-                ) {
-                    ActivationResult::Activated => {}
-                    ActivationResult::Superseded => {
-                        trace.record(format_args!("Finder click superseded before IPC"));
-                        return;
-                    }
-                    ActivationResult::Failed => {
-                        trace.record(format_args!("Finder focus failed before IPC"));
-                        return;
-                    }
-                }
-            } else if let Some(ref activation) = activation {
-                let context = activation.context();
-                if context.latest.load(Ordering::Acquire) != context.id {
-                    trace.record(format_args!("Finder gesture superseded before IPC"));
-                    return;
-                }
-                let foreground = unsafe { GetForegroundWindow() };
-                if foreground != context.input {
-                    trace.record(format_args!(
-                        "Finder handoff lost before IPC foreground={foreground:?}"
-                    ));
-                    return;
-                }
+                activate_window(existing, Some(trace));
             }
             let pipe = default_pipe_name();
             let open = send_dock_message(&pipe, &DockMessage::OpenAt { path: initial_dir });
@@ -278,11 +201,6 @@ pub fn spawn_open_or_launch_finder(
             if open.is_ok() {
                 let theme = send_dock_message(&pipe, &DockMessage::ThemeChanged { mode: ipc_mode });
                 trace.record(format_args!("Finder IPC ThemeChanged result={theme:?}"));
-                if let Some(ref activation) = activation {
-                    activation
-                        .context()
-                        .handoff_or_restore(std::time::Duration::from_millis(600));
-                }
                 return;
             }
             let com = ComStaGuard::init();
@@ -290,23 +208,10 @@ pub fn spawn_open_or_launch_finder(
                 "CoInitializeEx HRESULT=0x{:08X}",
                 com.status.0
             ));
-            if com.status.is_ok()
-                && launch_through_shell(&resolved_exec, &args, Some(trace)).is_ok()
-            {
-                if let Some(ref activation) = activation {
-                    activation
-                        .context()
-                        .handoff_or_restore(std::time::Duration::from_millis(600));
-                }
-            } else if let Some(ref activation) = activation {
-                activation.context().restore_if_owned();
-            }
+            let _ = launch_through_shell(&resolved_exec, &args, Some(trace));
         });
     if let Err(err) = worker {
-        trace.record(format_args!("worker spawn failed: {err}"));
-        if let Some(activation) = owned {
-            activation.restore_if_owned();
-        }
+        trace.record(format_args!("Finder worker spawn failed: {err}"));
     }
 }
 
@@ -315,27 +220,25 @@ pub fn spawn_open_or_launch_finder(
 pub struct Win32WindowTracker;
 
 impl Win32WindowTracker {
-    pub fn focus_from_dock(
-        &self,
-        id: WindowId,
-        trace: DockLaunchTrace,
-        activation: Option<ActivationContext>,
-    ) {
-        // Minimized targets must be restored and activated off the 120 Hz UI thread; a hung
-        // application or a synchronous ShowWindow must never stall the Dock's message loop.
-        let owned = activation.clone();
-        let activation = activation.map(SendActivation::new);
+    /// Dock click on a running app: brings its window forward, or minimizes it when it already
+    /// is the active window. The window calls run on a worker, so a hung target can never stall
+    /// the Dock's message loop.
+    pub fn focus_from_dock(&self, id: WindowId, trace: DockLaunchTrace) {
+        let minimize = is_active_window(id);
+        if !minimize {
+            grant_foreground_for_click();
+        }
         let worker = std::thread::Builder::new()
             .name("mako-dock-activate".into())
             .spawn(move || {
-                let activation = activation.map(|activation| activation.context());
-                let _ = activate_window(id, Some(trace), activation);
+                if minimize {
+                    minimize_window(id, Some(trace));
+                } else {
+                    activate_window(id, Some(trace));
+                }
             });
         if let Err(err) = worker {
             trace.record(format_args!("activation worker spawn failed: {err}"));
-            if let Some(activation) = owned {
-                activation.restore_if_owned();
-            }
         }
     }
 }
@@ -348,12 +251,17 @@ impl WindowTracker for Win32WindowTracker {
     }
 
     fn focus_or_toggle(&self, id: WindowId) -> Result<(), PortError> {
-        match activate_window(id, None, None) {
-            ActivationResult::Failed => Err(PortError::OsError {
+        if is_active_window(id) {
+            minimize_window(id, None);
+            return Ok(());
+        }
+        if activate_window(id, None) {
+            Ok(())
+        } else {
+            Err(PortError::OsError {
                 op: "SetForegroundWindow",
                 message: "target did not become foreground".to_string(),
-            }),
-            ActivationResult::Activated | ActivationResult::Superseded => Ok(()),
+            })
         }
     }
 
@@ -375,156 +283,51 @@ impl AppLauncher for Win32WindowTracker {
     }
 }
 
-/// Restores a minimized window without activating it, then waits for the restore to land.
-///
-/// `SetWindowPlacement` with `SW_SHOWNOACTIVATE` unminimizes the target without requesting
-/// activation, so a gesture that is cancelled during the wait cannot steal focus. The worker
-/// re-validates the gesture before issuing any explicit `SetForegroundWindow`.
-fn restore_minimized(hwnd: HWND) -> bool {
-    let mut placement = WINDOWPLACEMENT {
-        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `placement.length` matches the struct size for this Win32 call.
-    if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_err() {
-        return false;
-    }
-    placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-    // SAFETY: Valid placement with the target's own normal rectangle.
-    if unsafe { SetWindowPlacement(hwnd, &placement) }.is_err() {
-        return false;
-    }
-    let mut message = MSG::default();
-    for _ in 0..20 {
-        // SAFETY: Read-only window state query on the worker.
-        if !unsafe { IsIconic(hwnd) }.as_bool() {
-            return true;
-        }
-        // The activation worker owns no windows, so this only drains incidental messages; in the
-        // same-thread regression test it lets any queued placement messages land.
-        // SAFETY: Standard non-blocking message drain on this thread.
-        unsafe {
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    false
+/// True when `id` is the foreground window and not minimized. The Dock never activates, so the
+/// foreground at click time is still the user's app.
+fn is_active_window(id: WindowId) -> bool {
+    let hwnd = HWND(id.0 as *mut c_void);
+    // SAFETY: Read-only window state queries.
+    unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActivationResult {
-    Activated,
-    Superseded,
-    Failed,
+fn minimize_window(id: WindowId, trace: Option<DockLaunchTrace>) {
+    let hwnd = HWND(id.0 as *mut c_void);
+    // SAFETY: `ShowWindowAsync` posts the request and never waits on the target's thread.
+    let posted = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) }.as_bool();
+    if let Some(trace) = trace {
+        trace.record(format_args!("minimize hwnd={hwnd:?} posted={posted}"));
+    }
 }
 
-fn activate_window(
-    id: WindowId,
-    trace: Option<DockLaunchTrace>,
-    activation: Option<ActivationContext>,
-) -> ActivationResult {
+/// Restores `id` if minimized and asks Windows to bring it to the foreground. Returns whether
+/// Windows accepted the foreground request.
+fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
     let hwnd = HWND(id.0 as *mut c_void);
     let mut pid: u32 = 0;
-    // SAFETY: Read-only window queries and window state changes are issued on the activation
-    // worker, never on the Dock's 120 Hz UI thread.
+    // SAFETY: Window queries and asynchronous state changes on a worker thread; none of these
+    // calls waits on the target's message loop.
     unsafe {
         let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if tid == 0 {
-            let error = windows::core::Error::from_thread();
             if let Some(trace) = trace {
-                trace.record(format_args!(
-                    "GetWindowThreadProcessId hwnd={hwnd:?} return=0 HRESULT=0x{:08X}",
-                    error.code().0
-                ));
+                trace.record(format_args!("activate hwnd={hwnd:?}: window no longer exists"));
             }
-            if let Some(activation) = &activation {
-                activation.restore_if_owned();
-            }
-            return ActivationResult::Failed;
+            return false;
         }
-        if let Some(activation) = &activation {
-            if activation.latest.load(Ordering::Acquire) != activation.id {
-                if let Some(trace) = trace {
-                    trace.record(format_args!(
-                        "activation superseded hwnd={hwnd:?} gesture={}",
-                        activation.id
-                    ));
-                }
-                return ActivationResult::Superseded;
-            }
-            let foreground = GetForegroundWindow();
-            if foreground != hwnd && foreground != activation.input && !foreground.is_invalid() {
-                if let Some(trace) = trace {
-                    trace.record(format_args!(
-                        "activation superseded hwnd={hwnd:?} foreground={foreground:?}"
-                    ));
-                }
-                return ActivationResult::Superseded;
-            }
-        }
+        // Lets the target's own thread complete the activation the restore triggers.
+        let _ = AllowSetForegroundWindow(pid);
         let minimized = IsIconic(hwnd).as_bool();
-        if minimized && !restore_minimized(hwnd) {
-            if let Some(trace) = trace {
-                trace.record(format_args!(
-                    "restore timed out hwnd={hwnd:?}; returning focus"
-                ));
-            }
-            if let Some(activation) = &activation {
-                activation.restore_if_owned();
-            }
-            return ActivationResult::Failed;
+        if minimized {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
-        if let Some(activation) = &activation {
-            // Re-validate after the asynchronous restore window.
-            if activation.latest.load(Ordering::Acquire) != activation.id {
-                return ActivationResult::Superseded;
-            }
-            let foreground = GetForegroundWindow();
-            if foreground != hwnd && foreground != activation.input && !foreground.is_invalid() {
-                if let Some(trace) = trace {
-                    trace.record(format_args!(
-                        "activation superseded after restore hwnd={hwnd:?} foreground={foreground:?}"
-                    ));
-                }
-                return ActivationResult::Superseded;
-            }
-        }
-        // This process activated its own input window on the click, so it is now the foreground
-        // process and Windows accepts this documented activation request. Re-check the gesture
-        // id one final time so an older worker cannot override a newer click.
-        if let Some(activation) = &activation
-            && activation.latest.load(Ordering::Acquire) != activation.id
-        {
-            return ActivationResult::Superseded;
-        }
-        let requested = SetForegroundWindow(hwnd).as_bool();
-        let mut activated = GetForegroundWindow() == hwnd;
-        for _ in 0..12 {
-            if activated {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            activated = GetForegroundWindow() == hwnd;
-        }
+        let accepted = SetForegroundWindow(hwnd).as_bool();
         if let Some(trace) = trace {
             trace.record(format_args!(
-                "activate hwnd={hwnd:?} target_pid={pid} target_tid={tid} previous_foreground={:?} minimized_before={minimized} SetForegroundWindow={requested} foreground_now={:?} minimized_now={} activated={activated}",
-                activation.as_ref().and_then(|activation| activation.previous),
-                GetForegroundWindow(),
-                IsIconic(hwnd).as_bool(),
+                "activate hwnd={hwnd:?} pid={pid} tid={tid} minimized={minimized} SetForegroundWindow={accepted}"
             ));
         }
-        if activated {
-            return ActivationResult::Activated;
-        }
-        if let Some(activation) = &activation {
-            // Never leave keyboard focus on the invisible input window.
-            activation.restore_if_owned();
-        }
-        ActivationResult::Failed
+        accepted
     }
 }
 
@@ -1063,76 +866,6 @@ pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn restoring_a_minimized_window_is_complete_before_activation_returns() {
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SW_MINIMIZE,
-            SW_SHOWNOACTIVATE, ShowWindow, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_POPUP,
-        };
-        use windows::core::w;
-
-        unsafe extern "system" fn test_proc(
-            hwnd: HWND,
-            msg: u32,
-            wparam: WPARAM,
-            lparam: LPARAM,
-        ) -> windows::Win32::Foundation::LRESULT {
-            // SAFETY: Standard default processing for the no-activate test window.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-
-        // SAFETY: Creates a no-activate test window so the check never steals the user's focus.
-        unsafe {
-            let hmodule = GetModuleHandleW(None).unwrap();
-            let class = w!("MakoDockActivationTest");
-            let _ = RegisterClassExW(&WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(test_proc),
-                hInstance: hmodule.into(),
-                lpszClassName: class,
-                ..Default::default()
-            });
-            let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                class,
-                w!("activation test"),
-                WS_POPUP,
-                // Far outside every monitor so this visible test window cannot dirty the
-                // desktop-capture tests running in parallel.
-                -4000,
-                -4000,
-                120,
-                80,
-                None,
-                None,
-                Some(hmodule.into()),
-                None,
-            )
-            .unwrap();
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            assert!(IsIconic(hwnd).as_bool());
-            // SAFETY: Read-only query; the no-activate restore must leave foreground alone.
-            let foreground_before = GetForegroundWindow();
-            assert!(
-                restore_minimized(hwnd),
-                "a minimized Dock target must be restored within the activation deadline"
-            );
-            assert!(
-                !IsIconic(hwnd).as_bool(),
-                "a minimized Dock target must be restored before activation returns"
-            );
-            assert_eq!(
-                GetForegroundWindow(),
-                foreground_before,
-                "restoring a minimized target must not activate it"
-            );
-            let _ = DestroyWindow(hwnd);
-        }
-    }
 
     #[test]
     fn shell_parameters_round_trip_spaces_empty_arguments_quotes_and_backslashes() {

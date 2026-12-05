@@ -1,12 +1,11 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
 
-use shell_core::{DockTheme, ScreenRect, WindowId};
+use shell_core::{DockTheme, ScreenRect};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -28,13 +27,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
-    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKPATTERN,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKPATTERN,
     SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+    UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
     WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW,
@@ -131,14 +129,8 @@ struct PendingContextMenu {
 pub trait DockWindowHandler {
     fn hit_test_interactive(&self, local_x: f32, local_y: f32) -> bool;
     /// Returns the app-icon identity under a point, if any. A left press and release over the
-    /// same identity constitutes a click; only then may the invisible input window activate and
-    /// grant this process the documented foreground right.
-    fn foreground_target(&self, _local_x: f32, _local_y: f32) -> Option<u64> {
-        None
-    }
-    /// App window that owned focus before this click, from the tracker snapshot. Used as the
-    /// safe focus-return target even when the activation is cancelled before button release.
-    fn last_foreground_window(&self) -> Option<WindowId> {
+    /// same identity constitutes a click.
+    fn click_target(&self, _local_x: f32, _local_y: f32) -> Option<u64> {
         None
     }
     fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent);
@@ -545,65 +537,12 @@ impl DockHitRegion {
     }
 }
 
-/// Tracks one icon click that temporarily activated the invisible input window. The context is
-/// shared with the activation/launch workers so a superseded gesture cannot steal focus back.
-#[derive(Clone)]
-pub struct ActivationContext {
-    pub(crate) latest: Arc<AtomicU64>,
-    pub(crate) id: u64,
-    pub(crate) input: HWND,
-    pub(crate) previous: Option<HWND>,
-}
-
-impl ActivationContext {
-    /// Restores the pre-click application only while this exact gesture still owns the input    /// window's foreground. If the user moved on, or another worker already handed focus over,
-    /// this is a no-op.
-    pub(crate) fn restore_if_owned(&self) {
-        if self.latest.load(Ordering::Acquire) != self.id {
-            return;
-        }
-        // SAFETY: Read-only foreground query; SetForegroundWindow targets live windows.
-        unsafe {
-            if GetForegroundWindow() != self.input {
-                return;
-            }
-            if let Some(previous) = self.previous.filter(|hwnd| !hwnd.is_invalid()) {
-                let _ = SetForegroundWindow(previous);
-                if GetForegroundWindow() != self.input {
-                    return;
-                }
-            }
-            // No safe previous (or it could not take focus): hand the choice to Windows by
-            // temporarily hiding the invisible input, then restore the hit surface without
-            // activating it. This cannot loop and always runs before the context is dropped.
-            let _ = ShowWindow(self.input, SW_HIDE);
-            let _ = ShowWindow(self.input, SW_SHOWNOACTIVATE);
-        }
-    }
-
-    /// Waits briefly for a launched/activated app to take the foreground. If focus is still on
-    /// the invisible input window when the deadline expires, hands it back to the pre-click app.
-    pub(crate) fn handoff_or_restore(&self, timeout: std::time::Duration) {
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            // SAFETY: Read-only foreground query.
-            if unsafe { GetForegroundWindow() } != self.input {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        self.restore_if_owned();
-    }
-}
-
 /// Result of a left-button release over the Dock's input window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClickOutcome {
     /// Dispatch a Dock click to the handler.
     Emit,
-    /// Do not dispatch; hand foreground back to the pre-click app.
-    Restore,
-    /// Not a valid click (for example, pressed on empty Dock space and released on an icon).
+    /// Not a click (pressed on one target and released on another, or capture was lost).
     Ignore,
 }
 
@@ -614,11 +553,8 @@ fn dock_click_outcome(
 ) -> ClickOutcome {
     match (press_target, release_target) {
         (Some(press), Some(release)) if press == release => ClickOutcome::Emit,
-        // Pressed on an icon but released elsewhere: cancel and return focus.
-        (Some(_), _) => ClickOutcome::Restore,
         // A posted click without a press (tests) still acts on the release target.
         (None, Some(_)) if synthetic => ClickOutcome::Emit,
-        // Empty press, or a release after capture loss/foreground change.
         _ => ClickOutcome::Ignore,
     }
 }
@@ -642,10 +578,6 @@ pub struct LayeredDockWindow {
     pending_context_menu: Option<PendingContextMenu>,
     menu_theme_update: Option<Rc<RefCell<Option<DockTheme>>>>,
     context_menu_open: bool,
-    previous_foreground: HWND,
-    activation: Option<ActivationContext>,
-    activation_deadline: Option<Instant>,
-    activation_latest: Arc<AtomicU64>,
     press_target: Option<u64>,
     mouse_down: bool,
 }
@@ -677,12 +609,11 @@ impl LayeredDockWindow {
             RegisterClassExW(&wc);
         }
 
-        // Visual surface: never activates (layered, disabled, click-through).
+        // Neither the visual nor the input window ever activates: the Dock must not take the
+        // foreground from the user's app. Clicks still count as this process's last input,
+        // which is what lets the launch/focus workers hand the foreground to the target app.
         let visual_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        // Input surface: activatable so a left click on an app icon transfers foreground to
-        // this process, which is the documented precondition for SetForegroundWindow on the
-        // clicked app. `WM_MOUSEACTIVATE` returns MA_NOACTIVATE for every other click.
-        let input_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        let input_style = visual_style;
         let create_window = |base: WINDOW_EX_STYLE, style, title, window_style| {
             // SAFETY: Creates an owned top-level window on the Dock UI thread.
             unsafe {
@@ -822,10 +753,6 @@ impl LayeredDockWindow {
             pending_context_menu: None,
             menu_theme_update: None,
             context_menu_open: false,
-            previous_foreground: HWND::default(),
-            activation: None,
-            activation_deadline: None,
-            activation_latest: Arc::new(AtomicU64::new(0)),
             press_target: None,
             mouse_down: false,
         })
@@ -835,107 +762,9 @@ impl LayeredDockWindow {
         self.hwnd
     }
 
-    /// Invisible activatable HWND that receives clicks over the Dock's hit region.
+    /// Invisible, never-activating HWND that receives clicks over the Dock's hit region.
     pub fn input_hwnd(&self) -> HWND {
         self.input_hwnd
-    }
-
-    /// Application that owned the foreground immediately before an icon click activated the
-    /// Dock input window. Used for the active-app minimize toggle and to restore focus when a
-    /// click resolves to no action.
-    pub fn previous_foreground(&self) -> Option<HWND> {
-        (!self.previous_foreground.is_invalid()).then_some(self.previous_foreground)
-    }
-
-    pub fn restore_previous_foreground(&self) {
-        if let Some(activation) = &self.activation {
-            activation.restore_if_owned();
-        } else if let Some(previous) = self.previous_foreground() {
-            // SAFETY: Best-effort refocus of the app that was active before the click.
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
-    }
-
-    /// Records the app that was focused immediately before this click. The window-tracker
-    /// snapshot still points at it (our own foreground change is filtered out), so this is a
-    /// reliable fallback when `WM_MOUSEACTIVATE` observes NULL/our input as the foreground.
-    pub fn set_activation_previous_window(&mut self, window: Option<WindowId>) {
-        let Some(window) = window else {
-            return;
-        };
-        let hwnd = HWND(window.0 as *mut c_void);
-        if hwnd.is_invalid() {
-            return;
-        }
-        self.previous_foreground = hwnd;
-        if let Some(activation) = &mut self.activation
-            && activation.previous.is_none()
-        {
-            activation.previous = Some(hwnd);
-        }
-    }
-
-    pub fn activation_context(&self) -> Option<ActivationContext> {
-        self.activation.clone()
-    }
-
-    fn begin_activation(&mut self) {
-        let id = self.activation_latest.fetch_add(1, Ordering::AcqRel) + 1;
-        // SAFETY: Read-only query; records the app that owned the foreground before the click.
-        let foreground = unsafe { GetForegroundWindow() };
-        let previous = if foreground == self.input_hwnd || foreground.is_invalid() {
-            // Our own input already owns foreground (or the query returned NULL during the
-            // activation transition): use the snapshot recorded by the click handler.
-            self.activation
-                .as_ref()
-                .and_then(|activation| activation.previous)
-                .or_else(|| self.previous_foreground())
-        } else {
-            Some(foreground)
-        };
-        self.previous_foreground = previous.unwrap_or_default();
-        self.activation = Some(ActivationContext {
-            latest: Arc::clone(&self.activation_latest),
-            id,
-            input: self.input_hwnd,
-            previous,
-        });
-        self.activation_deadline = Some(Instant::now() + std::time::Duration::from_millis(400));
-    }
-
-    fn finish_activation(&mut self) {
-        self.activation = None;
-        self.activation_deadline = None;
-    }
-
-    fn cancel_activation(&mut self) {
-        if let Some(activation) = self.activation.take() {
-            activation.restore_if_owned();
-        }
-        self.activation_deadline = None;
-        // Invalidate in-flight workers so a slow activation cannot take focus afterwards.
-        self.activation_latest.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// One-shot watchdog: the Dock input window may never keep the keyboard while a worker is
-    /// blocked in ShowWindow/ShellExecute. Runs from the UI heartbeat, independent of workers.
-    fn expire_activation(&mut self) {
-        let Some(deadline) = self.activation_deadline else {
-            return;
-        };
-        if Instant::now() < deadline {
-            return;
-        }
-        if let Some(activation) = &self.activation
-            && unsafe { GetForegroundWindow() } == activation.input
-        {
-            activation.restore_if_owned();
-        }
-        self.activation_latest.fetch_add(1, Ordering::AcqRel);
-        self.activation = None;
-        self.activation_deadline = None;
-        // A press that outlived the deadline is cancelled; its release must not launch.
-        self.press_target = None;
     }
 
     pub fn ipc_wake_handle(&self) -> DockWakeHandle {
@@ -1667,31 +1496,7 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => {
-            // Only a left press on an app icon may activate this invisible input window. That
-            // activation is what legally grants this process foreground rights for the target.
-            if hwnd == ctx.window.input_hwnd {
-                let is_left = (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN;
-                let target = if is_left {
-                    let mut pt = POINT::default();
-                    // SAFETY: Reads the current cursor and maps it to the input window's client area.
-                    let _ = unsafe { GetCursorPos(&mut pt) };
-                    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
-                    let (lx, ly, _, _) =
-                        to_visual_and_screen_coords(hwnd, ctx.window.hwnd, pt.x, pt.y);
-                    ctx.handler.foreground_target(lx, ly)
-                } else {
-                    None
-                };
-                if is_left {
-                    ctx.window.press_target = target;
-                }
-                if target.is_some() {
-                    let previous = ctx.handler.last_foreground_window();
-                    ctx.window.set_activation_previous_window(previous);
-                    ctx.window.begin_activation();
-                    return LRESULT(MA_ACTIVATE as isize);
-                }
-            }
+            // The Dock never takes the foreground away from the user's app.
             return LRESULT(MA_NOACTIVATE as isize);
         }
         WM_NCHITTEST => {
@@ -1738,22 +1543,14 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             ctx.window.mouse_down = true;
-            if ctx.window.press_target.is_none() {
-                // No WM_MOUSEACTIVATE reached us (input was already active): classify the
-                // press at down time so a release over a different icon cannot fabricate one.
-                let cx = (lparam.0 & 0xFFFF) as i16 as i32;
-                let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
-                ctx.window.press_target = ctx.handler.foreground_target(lx, ly);
-                if ctx.window.press_target.is_some() {
-                    let previous = ctx.handler.last_foreground_window();
-                    ctx.window.set_activation_previous_window(previous);
-                    ctx.window.begin_activation();
-                }
-            }
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
+            // Classify the press now so a release over a different icon cannot fabricate a click.
+            ctx.window.press_target = ctx.handler.click_target(lx, ly);
             if ctx.window.press_target.is_some() {
-                // Capture guarantees the release (even outside the Dock) reaches this window so
-                // a cancelled gesture can hand the foreground back.
+                // SAFETY: Captures the mouse on this UI-thread window while the button is down so
+                // a release outside the Dock still cancels the gesture. Capture never activates.
                 let _ = unsafe { SetCapture(hwnd) };
             }
             return LRESULT(0);
@@ -1762,64 +1559,22 @@ unsafe extern "system" fn dock_wnd_proc(
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
-            let release_target = ctx.handler.foreground_target(lx, ly);
+            let release_target = ctx.handler.click_target(lx, ly);
             let synthetic = !std::mem::take(&mut ctx.window.mouse_down);
             let press_target = ctx.window.press_target.take();
-            let press_on_icon = press_target.is_some();
-            // A press that did not start on an icon belongs to no gesture; leave any watchdog
-            // context from an earlier click untouched.
-            let was_armed = press_on_icon && ctx.window.activation.is_some();
-            let activation = if press_on_icon {
-                ctx.window.activation.take()
-            } else {
-                None
-            };
-            // Release while the context is detached, so WM_CAPTURECHANGED cannot cancel it first.
-            let _ = unsafe { ReleaseCapture() };
+            if press_target.is_some() {
+                // SAFETY: Releases the capture taken on WM_LBUTTONDOWN by this thread.
+                let _ = unsafe { ReleaseCapture() };
+            }
             ctx.window.move_glass_pointer(lx, ly, true);
-            match dock_click_outcome(press_target, release_target, synthetic) {
-                ClickOutcome::Emit => {
-                    // A unique id per click makes an older worker discard itself before it can
-                    // steal focus back from the app the user clicked afterwards.
-                    let id = ctx.window.activation_latest.fetch_add(1, Ordering::AcqRel) + 1;
-                    let mut context = activation.unwrap_or_else(|| ActivationContext {
-                        latest: Arc::clone(&ctx.window.activation_latest),
-                        id,
-                        input: ctx.window.input_hwnd,
-                        previous: ctx.window.previous_foreground(),
-                    });
-                    context.id = id;
-                    ctx.window.activation = Some(context);
-                    ctx.handler
-                        .on_event(ctx.window, DockWindowEvent::LeftClick(lx, ly));
-                    if !was_armed {
-                        // Synthetic click: no press deadline to enforce.
-                        ctx.window.finish_activation();
-                    }
-                }
-                ClickOutcome::Restore => {
-                    if let Some(activation) = activation {
-                        activation.restore_if_owned();
-                    }
-                    ctx.window.finish_activation();
-                }
-                ClickOutcome::Ignore => {
-                    // A release after capture loss/foreground change is suppressed because
-                    // press_target is None; do not disturb an unrelated watchdog context.
-                }
+            if dock_click_outcome(press_target, release_target, synthetic) == ClickOutcome::Emit {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftClick(lx, ly));
             }
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
             ctx.window.press_target = None;
-            ctx.window.cancel_activation();
-            return LRESULT(0);
-        }
-        WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                ctx.window.press_target = None;
-                ctx.window.cancel_activation();
-            }
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
@@ -1842,7 +1597,6 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == HEARTBEAT_TIMER_ID {
-                ctx.window.expire_activation();
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::HeartbeatTick);
             }
@@ -1951,18 +1705,18 @@ mod tests {
 
     #[test]
     fn dock_click_gating_emits_only_for_press_and_release_on_an_icon() {
-        // Pressed on an icon: release on it emits; release elsewhere restores the old focus.
+        // Pressed on an icon: release on the same icon emits; release elsewhere cancels.
         assert_eq!(
             dock_click_outcome(Some(3), Some(3), false),
             ClickOutcome::Emit
         );
         assert_eq!(
             dock_click_outcome(Some(3), Some(4), false),
-            ClickOutcome::Restore
+            ClickOutcome::Ignore
         );
         assert_eq!(
             dock_click_outcome(Some(3), None, false),
-            ClickOutcome::Restore
+            ClickOutcome::Ignore
         );
         // Pressed on empty Dock space (or after a cancelled gesture) and released on an icon
         // must not launch anything.

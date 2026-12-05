@@ -34,7 +34,7 @@ mod windows_app {
     };
     use shell_core::{
         Appearance, DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, GlassMode,
-        MonitorMetrics, ScreenRect, WindowId, WindowInfo,
+        MonitorMetrics, ScreenRect, WindowInfo,
     };
     use shell_ipc::{
         DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message,
@@ -666,21 +666,13 @@ mod windows_app {
             )
         }
 
-        fn foreground_target(&self, local_x: f32, local_y: f32) -> Option<u64> {
+        fn click_target(&self, local_x: f32, local_y: f32) -> Option<u64> {
             match DockUiState::hit_test(&self.scene, local_x, local_y) {
                 HitResult::Item(idx) => {
                     Some(self.icon_key_hashes.get(idx).copied().unwrap_or(idx as u64))
                 }
                 _ => None,
             }
-        }
-
-        fn last_foreground_window(&self) -> Option<WindowId> {
-            self.model
-                .items()
-                .iter()
-                .find(|item| item.is_focused)
-                .and_then(|item| item.primary_window())
         }
 
         fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent) {
@@ -800,30 +792,12 @@ mod windows_app {
                 DockWindowEvent::LeftClick(lx, ly) => {
                     let trace = DockLaunchTrace::begin();
                     let hit = DockUiState::hit_test(&self.scene, lx, ly);
-                    let dock_input = window.input_hwnd();
-                    if matches!(hit, HitResult::Item(_)) {
-                        // The tracker snapshot still names the app that owned the foreground
-                        // before this click (our own input activation is filtered out), giving
-                        // the watchdog a safe HWND to restore if activation fails.
-                        let previous = self
-                            .model
-                            .items()
-                            .iter()
-                            .find(|item| item.is_focused)
-                            .and_then(|item| item.primary_window());
-                        window.set_activation_previous_window(previous);
-                    }
-                    let previous_foreground = window.previous_foreground();
-                    let activation = window.activation_context();
                     trace.record(format_args!(
-                        "click received dock_visual={:?} dock_input={dock_input:?} previous_foreground={previous_foreground:?} x={lx:.0} y={ly:.0} hit={hit:?}",
-                        window.hwnd(),
+                        "click received x={lx:.0} y={ly:.0} hit={hit:?}"
                     ));
-                    self.settings.trace_dock_input(trace);
                     if let HitResult::Item(idx) = hit {
                         let Some(item) = self.model.items().get(idx) else {
                             trace.record(format_args!("no command: icon slot no longer exists"));
-                            window.restore_previous_foreground();
                             return;
                         };
                         trace.record(format_args!(
@@ -876,7 +850,6 @@ mod windows_app {
                                 resolved,
                                 args,
                                 trace,
-                                activation.clone(),
                                 finder_window,
                             );
                             return;
@@ -884,11 +857,10 @@ mod windows_app {
                         if let Some(cmd) = self.model.click_action(idx) {
                             match cmd {
                                 DockCommand::LaunchApp { exec, args } => {
-                                    spawn_launch_app(exec, args, trace, activation.clone());
+                                    spawn_launch_app(exec, args, trace);
                                 }
                                 DockCommand::FocusOrToggleWindow(win_id) => {
-                                    self.tracker
-                                        .focus_from_dock(win_id, trace, activation.clone());
+                                    self.tracker.focus_from_dock(win_id, trace);
                                 }
                                 DockCommand::CloseWindow(win_id) => {
                                     let _ = self.tracker.close_window(win_id);
@@ -900,7 +872,6 @@ mod windows_app {
                             trace.record(format_args!(
                                 "no command: item has no HWND or launch target"
                             ));
-                            window.restore_previous_foreground();
                         }
                     } else {
                         trace.record(format_args!("no command: click did not hit an app icon"));
