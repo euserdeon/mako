@@ -12,6 +12,7 @@ use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
+use crate::chrome::{draw_sidebar, draw_traffic_lights};
 use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
 use crate::text::{FontFace, TextEngine};
@@ -164,64 +165,15 @@ impl FinderRenderer {
         let theme = &model.theme;
         let s = layout.scale;
 
-        // Floating inset Liquid Glass sidebar card (macOS Tahoe signature!)
-        let sidebar_fill = if ctx.glass_backdrop {
-            match theme.mode {
-                finder_core::FinderThemeMode::Dark => 0x54_24242C,
-                finder_core::FinderThemeMode::Light => 0x6E_FFFFFF,
-            }
-        } else {
-            theme.sidebar_bg
-        };
-        canvas.draw_rounded_shadow(
+        draw_sidebar(
+            canvas,
             layout.sidebar_rect,
             layout.sidebar_corner_radius,
-            10.0 * s,
-            3.0 * s,
-            theme.sidebar_shadow,
+            s,
+            theme,
+            ctx.glass_backdrop,
         );
-        canvas.fill_rounded_rect(
-            layout.sidebar_rect,
-            layout.sidebar_corner_radius,
-            sidebar_fill,
-        );
-        canvas.stroke_rounded_rect_specular(
-            layout.sidebar_rect,
-            layout.sidebar_corner_radius,
-            theme.sidebar_border_top,
-            theme.sidebar_border_bottom,
-        );
-
-        // macOS Traffic Lights
-        // NOTE: HOOK FUTURO — substituir botões nativos do Windows (close/min/max) via
-        // `WM_NCPAINT` + `DwmExtendFrameIntoClientArea` mapeando para o glifo macOS-style do shell
-        // (compartilhado entre Finder, Dock e futuras janelas; ver `NOTES.md` na raiz do repo).
-        let tl = &layout.traffic_lights;
-        let focused = model.window_focused;
-        let show_glyphs = ctrl.traffic_lights_hovered;
-        // Clamp within `MacIconAtlas::toolbar_mask` bounds (`10..=32`) and read the actual
-        // mask dimension back so `blit_alpha_mask` never suffers a row-stride mismatch at 100% DPI.
-        let glyph_sz = (tl.close.width * 0.85).round().clamp(10.0, 32.0) as u32;
-        for (rect, color, gkind) in [
-            (tl.close, theme.traffic_close, ToolbarIconKind::TrafficClose),
-            (tl.minimize, theme.traffic_minimize, ToolbarIconKind::TrafficMinimize),
-            (tl.maximize, theme.traffic_maximize, ToolbarIconKind::TrafficMaximize),
-        ] {
-            let fill = if focused || show_glyphs {
-                color
-            } else {
-                theme.traffic_unfocused
-            };
-            let r = rect.width * 0.5;
-            canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
-            if show_glyphs {
-                let mask = self.icons.toolbar_mask(gkind, glyph_sz);
-                let mask_side = mask.len().isqrt();
-                let gx = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
-                let gy = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;
-                canvas.blit_alpha_mask(mask, mask_side, mask_side, gx, gy, theme.traffic_glyph);
-            }
-        }
+        draw_traffic_lights(canvas, &mut self.icons, &layout.traffic_lights, theme, model.window_focused, ctrl.traffic_lights_hovered);
 
         // Scrollable Sidebar Sections (Favorites, OneDrive, Locations, Tags)
         let active_loc = &model.active_tab().location;

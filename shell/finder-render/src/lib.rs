@@ -5,6 +5,7 @@
 //! - macOS Tahoe Liquid Glass floating sidebar & toolbar capsules
 //! - Region-clipped dirty-rect compositing for `< 0.5 ms` hover/selection repaints
 
+pub mod chrome;
 pub mod finder_renderer;
 pub mod icon_cache;
 pub mod icons;

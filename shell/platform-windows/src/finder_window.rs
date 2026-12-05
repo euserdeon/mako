@@ -28,9 +28,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT,
-    VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
     IDC_SIZEWE, IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
     PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CAPTURECHANGED,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
@@ -89,6 +89,7 @@ pub enum WinCursor {
 pub enum FinderWindowEvent {
     MouseMove { x: f32, y: f32, mods: WinModifiers },
     MouseLeave,
+    CaptureLost,
     MouseDown { x: f32, y: f32, button: u8, mods: WinModifiers },
     MouseUp { x: f32, y: f32, button: u8, mods: WinModifiers },
     DoubleClick { x: f32, y: f32, mods: WinModifiers },
@@ -158,11 +159,14 @@ pub trait FinderWindowHandler {
 pub struct FinderWakeHandle(isize);
 
 impl FinderWakeHandle {
+    pub(crate) fn hwnd(self) -> HWND {
+        HWND(self.0 as *mut c_void)
+    }
+
     pub fn wake(self) {
         if self.0 != 0 {
-            let hwnd = HWND(self.0 as *mut c_void);
             // SAFETY: `PostMessageW` is thread-safe and delivers `WM_APP_FINDER_WAKE` asynchronously.
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_FINDER_WAKE, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_APP_FINDER_WAKE, WPARAM(0), LPARAM(0)) };
         }
     }
 }
@@ -285,6 +289,7 @@ struct PendingFinderMenu {
 /// Tidal Glass `HostBackdrop` (sidebar/toolbar blur), and automatic dirty-rect `BitBlt` fallback.
 pub struct FinderWindow {
     hwnd: HWND,
+    settings: bool,
     dib: Option<WindowDib>,
     host_backdrop: Option<HostBackdrop>,
     backdrop_mask: Vec<u32>,
@@ -302,7 +307,25 @@ pub struct FinderWindow {
 
 impl FinderWindow {
     pub fn create(rect: ScreenRect, title: &str, dark_mode: bool) -> Result<Self, PortError> {
-        let ole = OleInitGuard::init();
+        Self::create_window(rect, title, dark_mode, false, true)
+    }
+
+    pub(crate) fn create_settings(
+        rect: ScreenRect,
+        dark_mode: bool,
+        use_backdrop: bool,
+    ) -> Result<Self, PortError> {
+        Self::create_window(rect, "Mako Settings", dark_mode, true, use_backdrop)
+    }
+
+    fn create_window(
+        rect: ScreenRect,
+        title: &str,
+        dark_mode: bool,
+        settings: bool,
+        use_backdrop: bool,
+    ) -> Result<Self, PortError> {
+        let ole = if settings { None } else { OleInitGuard::init() };
 
         // SAFETY: Fetches module instance handle.
         let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| PortError::OsError {
@@ -310,7 +333,7 @@ impl FinderWindow {
             message: e.to_string(),
         })?;
 
-        let class_name = w!("MakoFinderWindow");
+        let class_name = if settings { w!("MakoSettingsWindow") } else { w!("MakoFinderWindow") };
         // SAFETY: Loads standard arrow cursor.
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
         let wc = WNDCLASSEXW {
@@ -352,7 +375,7 @@ impl FinderWindow {
 
         // Prefer real DirectComposition Tidal Glass (`WS_EX_NOREDIRECTIONBITMAP` + `HostBackdrop`);
         // gracefully fall back to a classic GDI `BitBlt` window if unavailable.
-        let dcomp_ctx = DCompContext::new().map(Arc::new);
+        let dcomp_ctx = use_backdrop.then(DCompContext::new).flatten().map(Arc::new);
         let (hwnd, host_backdrop) = if let Some(ref ctx) = dcomp_ctx
             && let Ok(dxgi) = ctx.dxgi_device()
             && let Ok(glass_hwnd) = create_hwnd(WS_EX_NOREDIRECTIONBITMAP)
@@ -361,11 +384,12 @@ impl FinderWindow {
             let _ = unsafe { GetClientRect(glass_hwnd, &mut client_rc) };
             let cw = (client_rc.right - client_rc.left).max(1);
             let ch = (client_rc.bottom - client_rc.top).max(1);
-            match HostBackdrop::new_finder(
+            match HostBackdrop::new_window(
                 glass_hwnd,
                 ScreenRect::new(0, 0, cw, ch),
                 &dxgi,
                 dark_mode,
+                settings,
             ) {
                 Ok(backdrop) => (glass_hwnd, Some(backdrop)),
                 Err(_) => {
@@ -392,6 +416,7 @@ impl FinderWindow {
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_FINDER_VSYNC);
         let mut win = Self {
             hwnd,
+            settings,
             dib: None,
             host_backdrop,
             backdrop_mask: Vec::new(),
@@ -402,14 +427,16 @@ impl FinderWindow {
             pending_external_drag: None,
             vsync_pacer,
             anim_active: false,
-            last_system_dark_mode: dark_mode,
+            last_system_dark_mode: windows_apps_use_dark_theme(),
             tracking_leave: false,
             _ole: ole,
         };
         win.set_dark_mode(dark_mode);
         // Accept external file drops (`WM_DROPFILES`).
         // SAFETY: Registers HWND for Explorer drag-and-drop.
-        unsafe { DragAcceptFiles(hwnd, true) };
+        if !settings {
+            unsafe { DragAcceptFiles(hwnd, true) };
+        }
         // Force Win32 to recompute non-client area via `WM_NCCALCSIZE` (removes native titlebar).
         // SAFETY: Standard Win32 frame refresh call.
         let _ = unsafe {
@@ -424,7 +451,9 @@ impl FinderWindow {
             )
         };
         // SAFETY: Displays and activates the Finder window.
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        if !settings {
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        }
         Ok(win)
     }
 
@@ -473,7 +502,7 @@ impl FinderWindow {
             )
         };
         if let Some(ref mut hb) = self.host_backdrop {
-            let _ = hb.set_finder_theme(dark);
+            let _ = hb.set_window_theme(dark, self.settings);
         }
     }
 
@@ -492,6 +521,33 @@ impl FinderWindow {
             }
             let _ = SetForegroundWindow(self.hwnd);
         }
+    }
+
+    pub(crate) fn is_minimized(&self) -> bool {
+        unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    pub(crate) fn hide(&self) {
+        self.release_pointer();
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+
+    pub(crate) fn capture_pointer(&self) {
+        // SAFETY: The window belongs to the current UI thread.
+        unsafe { SetCapture(self.hwnd) };
+    }
+
+    pub(crate) fn release_pointer(&self) {
+        // SAFETY: Release only capture owned by this window on the current UI thread.
+        unsafe {
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == self.hwnd }
     }
 
     pub fn toggle_maximize(&self) {
@@ -558,6 +614,7 @@ impl FinderWindow {
                     pixels,
                     &mut self.backdrop_mask,
                     &mut self.backdrop_mask_ready,
+                    dirty_rects,
                 )
                 .map_err(|e| PortError::OsError {
                     op: "HostBackdrop::present",
@@ -669,6 +726,11 @@ impl FinderWindow {
 
         // SAFETY: Stores stack-pinned `RefCell<LoopContext>` in `GWLP_USERDATA` for this loop.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        let show = ctx.borrow().window.settings;
+        if show {
+            // The caller has already composed the first frame while hidden.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        }
 
         let mut msg = MSG::default();
         // SAFETY: Blocking event-driven Win32 loop.
@@ -1129,12 +1191,16 @@ unsafe extern "system" fn finder_wnd_proc(
     if raw == 0 {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    if msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
     let cell = unsafe { &*(raw as *const RefCell<LoopContext<'_>>) };
     let Ok(mut context) = cell.try_borrow_mut() else {
         // Synchronous Win32 notifications (e.g. from `ShowWindow` / `SetWindowPos` / WinRT
         // `BeginDraw`) can re-enter `finder_wnd_proc`; defer wake & VSync messages so the
         // coalesced `DwmVsyncPacer` pending flag is NEVER stranded at `true`!
-        if matches!(msg, WM_APP_FINDER_WAKE | WM_APP_FINDER_VSYNC) {
+        if matches!(msg, WM_APP_FINDER_WAKE | WM_APP_FINDER_VSYNC | WM_CLOSE) {
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
@@ -1193,7 +1259,9 @@ unsafe extern "system" fn finder_wnd_proc(
                 }
             }
 
-            if ctx.handler.is_drag_area(lx, ly) {
+            let mut client = POINT { x: sx, y: sy };
+            let _ = unsafe { ScreenToClient(hwnd, &mut client) };
+            if ctx.handler.is_drag_area(client.x as f32, client.y as f32) {
                 return LRESULT(HTCAPTION as isize);
             }
             LRESULT(HTCLIENT as isize)
@@ -1210,6 +1278,7 @@ unsafe extern "system" fn finder_wnd_proc(
                 }
                 return LRESULT(1);
             }
+            drop(context);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_PAINT => {
@@ -1231,6 +1300,14 @@ unsafe extern "system" fn finder_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            if ctx.window.settings && lparam.0 != 0 {
+                // SAFETY: The suggested screen-space rectangle is valid for this message.
+                let r = unsafe { &*(lparam.0 as *const RECT) };
+                let _ = unsafe {
+                    SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER)
+                };
+            }
             let (w, h, dpi) = ctx.window.client_size_and_dpi();
             ctx.handler.on_event(
                 ctx.window,
@@ -1295,9 +1372,11 @@ unsafe extern "system" fn finder_wnd_proc(
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let button = match msg {
                 WM_LBUTTONDOWN => {
-                    // SAFETY: Capture mouse while left button is held so drag gestures detect
-                    // exiting the window bounding box reliably.
-                    unsafe { SetCapture(hwnd) };
+                    // Finder supports drag gestures across its client area. Settings takes
+                    // capture explicitly only when the pointer starts a slider drag.
+                    if !ctx.window.settings {
+                        ctx.window.capture_pointer();
+                    }
                     0
                 }
                 WM_RBUTTONDOWN => 1,
@@ -1316,10 +1395,13 @@ unsafe extern "system" fn finder_wnd_proc(
             );
             LRESULT(0)
         }
-        WM_CAPTURECHANGED => LRESULT(0),
+        WM_CAPTURECHANGED => {
+            ctx.handler.on_event(ctx.window, FinderWindowEvent::CaptureLost);
+            drop(context);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_LBUTTONUP => {
-            // SAFETY: Releases capture acquired in `WM_LBUTTONDOWN`.
-            let _ = unsafe { ReleaseCapture() };
+            ctx.window.release_pointer();
             let x = signed_lo_word(lparam.0) as f32;
             let y = signed_hi_word(lparam.0) as f32;
             ctx.handler.on_event(
@@ -1454,17 +1536,94 @@ unsafe extern "system" fn finder_wnd_proc(
                 .on_event(ctx.window, FinderWindowEvent::CloseRequested);
             LRESULT(0)
         }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            LRESULT(0)
+        _ => {
+            // Native caption dragging, sizing and system commands pump synchronous messages.
+            drop(context);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowDisplayAffinity, IsWindowVisible, SC_CLOSE, WDA_NONE, WM_SYSCOMMAND,
+    };
+
+    #[test]
+    fn native_system_close_reaches_the_hidden_window_handler() {
+        #[derive(Default)]
+        struct Probe {
+            close_requested: bool,
+        }
+
+        impl FinderWindowHandler for Probe {
+            fn is_drag_area(&self, _: f32, _: f32) -> bool {
+                false
+            }
+
+            fn cursor_shape(&self) -> WinCursor {
+                WinCursor::Arrow
+            }
+
+            fn on_event(&mut self, _: &mut FinderWindow, event: FinderWindowEvent) {
+                self.close_requested |= matches!(event, FinderWindowEvent::CloseRequested);
+            }
+        }
+
+        let mut window = FinderWindow::create_settings(ScreenRect::new(0, 0, 680, 420), false, false)
+            .expect("create hidden Settings host");
+        window.settings = false; // Keep the HWND hidden when attaching the message pump.
+        let mut probe = Probe::default();
+        // SAFETY: Both messages are posted to this thread's queue in order; no window is shown.
+        unsafe {
+            PostMessageW(Some(window.hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0))
+                .unwrap();
+            PostQuitMessage(0);
+        }
+        window.run_event_loop(&mut probe);
+        assert!(probe.close_requested);
+    }
+
+    #[test]
+    fn hiding_settings_releases_native_mouse_capture() {
+        let window = FinderWindow::create_settings(ScreenRect::new(0, 0, 680, 420), false, false)
+            .expect("create hidden Settings host");
+        window.capture_pointer();
+        // SAFETY: Queries capture on the current thread.
+        assert_eq!(unsafe { GetCapture() }, window.hwnd);
+        window.hide();
+        assert!(
+            unsafe { GetCapture() }.is_invalid(),
+            "closing Settings during a press leaves the hidden HWND capturing the mouse"
+        );
+    }
+
+    #[test]
+    fn settings_host_presents_full_and_dirty_frames_while_hidden() {
+        for use_backdrop in [true, false] {
+            let mut window = FinderWindow::create_settings(ScreenRect::new(0, 0, 680, 420), false, use_backdrop)
+                .expect("create hidden Settings host");
+            let (width, height, _) = window.client_size_and_dpi();
+            let mut frame = vec![0xFF_E9EAED; width as usize * height as usize];
+            let client = ScreenRect::new(0, 0, width as i32, height as i32);
+            window.present_rects(width, height, &frame, &[client]).unwrap();
+            let patch = ScreenRect::new(24, 25, 12, 12);
+            for y in patch.y..patch.bottom() {
+                let start = y as usize * width as usize + patch.x as usize;
+                frame[start..start + patch.width as usize].fill(0xFF_FF5F57);
+            }
+            window.present_rects(width, height, &frame, &[patch]).unwrap();
+            let mut affinity = u32::MAX;
+            // SAFETY: The window still belongs to this test's thread and has never been shown.
+            unsafe {
+                GetWindowDisplayAffinity(window.hwnd, &mut affinity).unwrap();
+                assert!(!IsWindowVisible(window.hwnd).as_bool());
+            }
+            assert_eq!(affinity, WDA_NONE.0);
+        }
+    }
 
     #[test]
     fn apps_use_light_theme_dword_maps_zero_to_dark_and_nonzero_to_light() {

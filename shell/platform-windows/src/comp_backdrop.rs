@@ -19,13 +19,13 @@ use windows::UI::Composition::{
     CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
-use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BORDER_MODE_HARD, D2D1_COMPOSITE_MODE_SOURCE_OVER,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Composite, CLSID_D2D1Flood, CLSID_D2D1GammaTransfer, CLSID_D2D1GaussianBlur,
-    D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
+    CLSID_D2D1Saturation, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
 };
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
@@ -185,6 +185,7 @@ pub(crate) struct BackdropToneCurve {
 struct Material {
     tint: [f32; 4],
     blur: f32,
+    saturation: f32,
     mode: DockThemeMode,
     transparent: bool,
     tone_curve: Option<BackdropToneCurve>,
@@ -199,7 +200,7 @@ impl Material {
     ) -> Result<()> {
         if self.transparent {
             target.SetSource(&create_glass_brush(
-                compositor, host, self.tint, self.blur, self.tone_curve,
+                compositor, host, self.tint, self.blur, self.saturation, self.tone_curve,
             )?)
         } else {
             let gray = match self.mode {
@@ -222,6 +223,7 @@ impl HostBackdrop {
             Material {
                 tint: [0.10, 0.10, 0.13, 0.56],
                 blur: 28.0,
+                saturation: 1.0,
                 mode: DockThemeMode::Dark,
                 transparent,
                 tone_curve: Some(BackdropToneCurve {
@@ -234,6 +236,7 @@ impl HostBackdrop {
             Material {
                 tint: [0.95, 0.96, 0.98, 0.62],
                 blur: 28.0,
+                saturation: 1.0,
                 mode: DockThemeMode::Light,
                 transparent,
                 tone_curve: Some(BackdropToneCurve {
@@ -245,22 +248,35 @@ impl HostBackdrop {
         }
     }
 
-    pub(crate) fn new_finder(
+    fn window_material(dark_mode: bool, transparent: bool, settings: bool) -> Material {
+        let mut material = Self::finder_material(dark_mode, transparent);
+        if settings {
+            // Keep the shared native blur, but let more desktop variation through the tint.
+            material.tint[3] = if dark_mode { 0.12 } else { 0.24 };
+            // The sidebar renderer preserves contrast locally behind the labels.
+            material.tone_curve = None;
+        }
+        material
+    }
+
+    pub(crate) fn new_window(
         hwnd: HWND,
         rect: ScreenRect,
         dxgi: &IDXGIDevice,
         dark_mode: bool,
+        settings: bool,
     ) -> Result<Self> {
         Self::create(hwnd, rect, dxgi, |transparent| {
-            Self::finder_material(dark_mode, transparent)
+            Self::window_material(dark_mode, transparent, settings)
         })
     }
 
-    pub(crate) fn set_finder_theme(&mut self, dark_mode: bool) -> Result<()> {
+    pub(crate) fn set_window_theme(&mut self, dark_mode: bool, settings: bool) -> Result<()> {
         let transparent = self.settings.enabled();
-        self.update_material(Self::finder_material(dark_mode, transparent))
+        self.update_material(Self::window_material(dark_mode, transparent, settings))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_menu(
         hwnd: HWND,
         rect: ScreenRect,
@@ -268,13 +284,33 @@ impl HostBackdrop {
         mode: DockThemeMode,
         tint: [f32; 4],
         blur: f32,
+        saturation: f32,
         tone_curve: BackdropToneCurve,
     ) -> Result<Self> {
         Self::create(hwnd, rect, dxgi, |transparent| Material {
             tint,
             blur,
+            saturation,
             mode,
             transparent,
+            tone_curve: Some(tone_curve),
+        })
+    }
+
+    pub(crate) fn set_menu_theme(
+        &mut self,
+        mode: DockThemeMode,
+        tint: [f32; 4],
+        blur: f32,
+        saturation: f32,
+        tone_curve: BackdropToneCurve,
+    ) -> Result<()> {
+        self.update_material(Material {
+            tint,
+            blur,
+            saturation,
+            mode,
+            transparent: self.settings.enabled(),
             tone_curve: Some(tone_curve),
         })
     }
@@ -420,6 +456,7 @@ impl HostBackdrop {
         overlay: &[u32],
         mask_scratch: &mut Vec<u32>,
         mask_ready: &mut bool,
+        dirty_rects: &[ScreenRect],
     ) -> Result<()> {
         let size = surface_size(rect);
         let total = surface_pixels(size)?;
@@ -441,10 +478,44 @@ impl HostBackdrop {
                 mask_scratch.fill(0xFFFF_FFFF);
             }
             self.mask_surface.upload(size, mask_scratch)?;
+            self.overlay_surface.upload(size, overlay)?;
             *mask_ready = true;
+            return Ok(());
         }
-        self.overlay_surface.upload(size, overlay)?;
+        for r in dirty_rects {
+            let left = r.x.clamp(0, size.Width);
+            let top = r.y.clamp(0, size.Height);
+            let right = r.right().clamp(left, size.Width);
+            let bottom = r.bottom().clamp(top, size.Height);
+            if left < right && top < bottom {
+                let rect = RECT { left, top, right, bottom };
+                let offset = top as usize * size.Width as usize + left as usize;
+                self.overlay_surface.upload_region(
+                    SizeInt32 { Width: right - left, Height: bottom - top },
+                    &overlay[offset..],
+                    size.Width as u32,
+                    Some(&rect),
+                )?;
+            }
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod settings_material_tests {
+    use super::*;
+
+    #[test]
+    fn settings_glass_transmits_more_background_variation_than_finder() {
+        for dark in [false, true] {
+            let finder = HostBackdrop::window_material(dark, true, false);
+            let settings = HostBackdrop::window_material(dark, true, true);
+            assert!(
+                finder.tint[3] - settings.tint[3] >= 0.35,
+                "dark={dark}: Settings should transmit substantially more background"
+            );
+        }
     }
 }
 
@@ -486,9 +557,14 @@ impl DrawingSurface {
     }
 
     fn upload(&self, size: SizeInt32, pixels: &[u32]) -> Result<()> {
+        self.upload_region(size, pixels, size.Width as u32, None)
+    }
+
+    fn upload_region(&self, size: SizeInt32, pixels: &[u32], stride: u32, rect: Option<&RECT>) -> Result<()> {
         let mut offset = POINT::default();
+        let rect = rect.map(std::ptr::from_ref);
         // SAFETY: BeginDraw returns a texture for this update, valid until the matching EndDraw.
-        let surface = unsafe { self.interop.BeginDraw::<IDXGISurface>(None, &mut offset) }
+        let surface = unsafe { self.interop.BeginDraw::<IDXGISurface>(rect, &mut offset) }
             .map_err(|error| draw_error("BeginDraw", error))?;
         let copy = (|| {
             let left =
@@ -524,7 +600,7 @@ impl DrawingSurface {
                 };
                 let device = texture.GetDevice()?;
                 let context = device.GetImmediateContext()?;
-                let pitch = (size.Width as u32).checked_mul(4).ok_or(E_INVALIDARG)?;
+                let pitch = stride.checked_mul(4).ok_or(E_INVALIDARG)?;
                 context.UpdateSubresource(
                     &texture,
                     subresource,
@@ -553,6 +629,7 @@ fn create_glass_brush(
     host: &CompositionBackdropBrush,
     tint: [f32; 4],
     blur: f32,
+    saturation: f32,
     tone_curve: Option<BackdropToneCurve>,
 ) -> Result<CompositionEffectBrush> {
     let source = HSTRING::from("Desktop");
@@ -566,6 +643,15 @@ fn create_glass_brush(
         ],
         vec![EffectSource::Backdrop(parameter)],
     );
+    let backdrop = if saturation != 1.0 {
+        effect(
+            CLSID_D2D1Saturation,
+            vec![EffectProperty::Float(saturation.clamp(0.0, 2.0))],
+            vec![EffectSource::Effect(backdrop)],
+        )
+    } else {
+        backdrop
+    };
     let backdrop = match tone_curve {
         Some(curve) => {
             // D2D1_GAMMATRANSFER_PROP orders amplitude, exponent, offset and disable

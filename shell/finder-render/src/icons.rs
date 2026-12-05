@@ -26,6 +26,7 @@ pub enum ToolbarIconKind {
     ChevronUp,
     ChevronDown,
     ChevronRight,
+    Appearance,
     TrafficClose,
     TrafficMinimize,
     TrafficMaximize,
@@ -1281,6 +1282,10 @@ fn render_toolbar_glyph(kind: ToolbarIconKind, size: u32) -> Vec<u8> {
                     let lens = (((nx + 0.14).powi(2) + (ny + 0.14).powi(2)).sqrt() - 0.48).abs() - stroke;
                     let handle = sdf_segment(nx, ny, 0.22, 0.22, 0.68, 0.68) - stroke * 1.1;
                     lens.min(handle)
+                }
+                ToolbarIconKind::Appearance => {
+                    let circle = (nx * nx + ny * ny).sqrt() - 0.66;
+                    (circle.abs() - stroke * 0.8).min(circle.max(nx))
                 }
                 ToolbarIconKind::CloseSmall | ToolbarIconKind::TrafficClose => {
                     sdf_segment(nx, ny, -0.44, -0.44, 0.44, 0.44)

@@ -30,6 +30,22 @@ pub struct TrafficLightsLayout {
     pub maximize: RectF,
 }
 
+impl TrafficLightsLayout {
+    pub fn in_sidebar(sidebar: RectF, scale: f32) -> Self {
+        let diameter = (6.0 * scale).round() * 2.0;
+        let gap = (20.0 * scale).round();
+        let x = sidebar.x + (15.0 * scale).round();
+        let y = sidebar.y + (16.0 * scale).round();
+        let pad = 4.0 * scale;
+        Self {
+            group_rect: RectF::new(x - pad, y - pad, 2.0 * gap + diameter + 2.0 * pad, diameter + 2.0 * pad),
+            close: RectF::new(x, y, diameter, diameter),
+            minimize: RectF::new(x + gap, y, diameter, diameter),
+            maximize: RectF::new(x + 2.0 * gap, y, diameter, diameter),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SidebarItemLayout {
     pub section_idx: usize,
@@ -196,23 +212,10 @@ impl FinderLayout {
         );
 
         // Traffic lights nestled in the top-left of the floating sidebar
-        let tl_r = (6.0 * s).round();
-        let tl_d = tl_r * 2.0;
-        let tl_y = sidebar_rect.y + (16.0 * s).round();
-        let tl_x0 = sidebar_rect.x + (15.0 * s).round();
-        let tl_gap = (20.0 * s).round();
-        let close = RectF::new(tl_x0, tl_y, tl_d, tl_d);
-        let minimize = RectF::new(tl_x0 + tl_gap, tl_y, tl_d, tl_d);
-        let maximize = RectF::new(tl_x0 + tl_gap * 2.0, tl_y, tl_d, tl_d);
-        let traffic_lights = TrafficLightsLayout {
-            group_rect: RectF::new(tl_x0 - 4.0 * s, tl_y - 4.0 * s, tl_gap * 2.0 + tl_d + 8.0 * s, tl_d + 8.0 * s),
-            close,
-            minimize,
-            maximize,
-        };
+        let traffic_lights = TrafficLightsLayout::in_sidebar(sidebar_rect, s);
 
         // Sidebar scrollable sections
-        let sb_top = tl_y + tl_d + (14.0 * s).round();
+        let sb_top = traffic_lights.close.bottom() + (14.0 * s).round();
         let sidebar_scroll_viewport = RectF::new(
             sidebar_rect.x,
             sb_top,

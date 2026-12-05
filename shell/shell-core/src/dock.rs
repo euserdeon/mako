@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::appearance::{AccentColor, Appearance, GlassMode, GlassProfile, InterfaceTheme};
 use crate::error::CoreError;
 use crate::policy::should_show_in_dock;
 use crate::theme::DockThemeMode;
@@ -29,6 +32,12 @@ pub struct DockConfig {
     pub theme: DockThemeMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tint_level: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_appearance: Option<InterfaceTheme>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquid_glass: Option<GlassProfile>,
+    #[serde(default)]
+    pub accent_color: AccentColor,
     #[serde(default = "default_icon_size")]
     pub icon_size: f32,
     #[serde(default = "default_max_magnification")]
@@ -94,6 +103,9 @@ impl DockConfig {
             ],
             theme: DockThemeMode::Light,
             tint_level: None,
+            system_appearance: Some(InterfaceTheme::Auto),
+            liquid_glass: Some(GlassProfile::default()),
+            accent_color: AccentColor::default(),
             icon_size: default_icon_size(),
             max_magnification: default_max_magnification(),
             reserve_appbar: false,
@@ -102,7 +114,58 @@ impl DockConfig {
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, CoreError> {
-        Ok(serde_json::from_str(raw)?)
+        Self::parse_config(raw).map(|(config, _)| config)
+    }
+
+    fn parse_config(raw: &str) -> Result<(Self, bool), CoreError> {
+        #[derive(Deserialize)]
+        struct ConfigWithLegacy {
+            #[serde(flatten)]
+            config: DockConfig,
+            appearance: Option<serde_json::Value>,
+        }
+
+        let ConfigWithLegacy { mut config, appearance } = serde_json::from_str(raw)?;
+        let mut migrated = false;
+        if let Some(old) = appearance
+            && config.liquid_glass.is_none()
+            && old.is_object()
+        {
+            let mut appearance = config.appearance();
+            let read_number = |key| old.get(key).and_then(serde_json::Value::as_f64).map(|x| x as f32);
+            appearance.glass.blur_radius = read_number("blur").map(|blur| appearance.glass.blur(config.theme) * blur);
+            appearance.glass.refraction_strength = read_number("depth").unwrap_or(1.0);
+            if let Some(accent) = old.get("accent").and_then(|value| AccentColor::deserialize(value).ok()) {
+                appearance.glass.tint_color = accent;
+                appearance.accent = accent;
+            }
+            appearance.glass = appearance.glass.sanitize();
+            config.set_appearance(appearance, config.theme);
+            migrated = true;
+        }
+        Ok((config, migrated))
+    }
+
+    pub fn appearance(&self) -> Appearance {
+        Appearance {
+            interface: self.system_appearance.unwrap_or_else(|| {
+                if self.theme.is_dark() { InterfaceTheme::Dark } else { InterfaceTheme::Light }
+            }),
+            accent: self.accent_color,
+            glass: self.liquid_glass.unwrap_or(GlassProfile {
+                style: GlassMode::fixed(self.theme),
+                tint_level: self.tint_level,
+                ..GlassProfile::default()
+            }).sanitize(),
+        }
+    }
+
+    pub fn set_appearance(&mut self, appearance: Appearance, mode: DockThemeMode) {
+        self.system_appearance = Some(appearance.interface);
+        self.liquid_glass = Some(appearance.glass);
+        self.accent_color = appearance.accent;
+        self.theme = mode;
+        self.tint_level = appearance.glass.tint_level;
     }
 
     pub fn to_json_pretty(&self) -> Result<String, CoreError> {
@@ -116,7 +179,7 @@ impl DockConfig {
                 path: path.display().to_string(),
                 source,
             })?;
-            let mut cfg = Self::from_json_str(&text)?;
+            let (mut cfg, mut migrated) = Self::parse_config(&text)?;
             if cfg.version < 4 {
                 if cfg.version < 2 && (cfg.max_magnification - 1.45).abs() < 0.02 {
                     cfg.max_magnification = default_max_magnification();
@@ -135,6 +198,9 @@ impl DockConfig {
                     };
                 }
                 cfg.version = default_config_version();
+                migrated = true;
+            }
+            if migrated {
                 let _ = cfg.save(path);
             }
             Ok(cfg)
@@ -153,7 +219,18 @@ impl DockConfig {
             })?;
         }
         let json = self.to_json_pretty()?;
-        std::fs::write(path, json).map_err(|source| CoreError::ConfigIo {
+        static WRITE_ID: AtomicU64 = AtomicU64::new(0);
+        let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".dock-{}-{id}.tmp", std::process::id()));
+        let write = || -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            let result = file.write_all(json.as_bytes());
+            drop(file);
+            result.and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp);
+            })
+        };
+        write().map_err(|source| CoreError::ConfigIo {
             path: path.display().to_string(),
             source,
         })
@@ -404,6 +481,9 @@ impl DockModel {
             pinned: self.pinned.clone(),
             theme,
             tint_level: None,
+            system_appearance: None,
+            liquid_glass: None,
+            accent_color: AccentColor::default(),
             icon_size,
             max_magnification,
             reserve_appbar,
@@ -415,6 +495,58 @@ impl DockModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serialized_settings_keep_interface_separate_from_glass() {
+        let config = DockConfig::from_json_str(
+            r#"{"theme":"light","system_appearance":"dark","liquid_glass":{"style":"dynamic_light","blur_radius":2.5}}"#,
+        ).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&config.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(json["system_appearance"], "dark");
+        assert_eq!(json["liquid_glass"]["style"], "dynamic_light");
+        assert_eq!(json["liquid_glass"]["blur_radius"], 2.5);
+        assert_eq!(config.appearance().glass_mode(true), DockThemeMode::DynamicLight);
+        assert_eq!(config.appearance().interface, InterfaceTheme::Dark);
+    }
+
+    #[test]
+    fn match_system_does_not_follow_the_settings_interface_override() {
+        let config = DockConfig::from_json_str(
+            r#"{"system_appearance":"dark","liquid_glass":{"style":"match_system"}}"#,
+        ).unwrap();
+        assert!(config.appearance().interface.dark(false));
+        assert_eq!(config.appearance().glass_mode(false), DockThemeMode::Light);
+        assert_eq!(config.appearance().glass_mode(true), DockThemeMode::Dark);
+    }
+
+    #[test]
+    fn migrates_the_previous_appearance_schema_without_changing_the_saved_theme() {
+        let cfg = DockConfig::from_json_str(
+            r#"{"theme":"dynamic_dark","tint_level":0.055,"appearance":{"accent":"purple","blur":1.5,"depth":0.75}}"#,
+        ).unwrap();
+        let appearance = cfg.appearance();
+        assert_eq!(appearance.glass_mode(false), DockThemeMode::DynamicDark);
+        assert_eq!(appearance.glass.tint_level, Some(0.055));
+        assert_eq!(appearance.accent, AccentColor::Purple);
+        assert_eq!(appearance.glass.tint_color, AccentColor::Purple);
+        assert_eq!(appearance.glass.refraction_strength, 0.75);
+        assert!((appearance.glass.blur_radius.unwrap() - 1.17).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_legacy_values_do_not_hide_a_new_profile_or_valid_legacy_fields() {
+        let new = DockConfig::from_json_str(
+            r#"{"liquid_glass":{"style":"dark_glass"},"appearance":{"accent":"retired","blur":"invalid"}}"#,
+        )
+        .unwrap();
+        assert_eq!(new.appearance().glass.style, GlassMode::DarkGlass);
+        let old = DockConfig::from_json_str(
+            r#"{"theme":"dark","appearance":{"accent":"retired","blur":"invalid","depth":0.75}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.appearance().glass.refraction_strength, 0.75);
+        assert_eq!(old.appearance().glass.blur_radius, None);
+    }
 
     #[test]
     fn config_round_trips_dynamic_modes_and_leaves_legacy_tint_unset() {

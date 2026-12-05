@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use shell_core::DockThemeMode;
+use shell_core::{AccentColor, DockTheme, DockThemeMode};
 use tidal_glass::math::ColorRgb;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
@@ -27,6 +27,7 @@ pub(crate) struct MenuPalette {
     pub(crate) tint: [f32; 4],
     pub(crate) tone_curve: BackdropToneCurve,
     pub(crate) fallback_opacity: f32,
+    pub(crate) accent: u32,
 }
 
 impl MenuPalette {
@@ -42,6 +43,7 @@ impl MenuPalette {
                     offset: 0.52,
                 },
                 fallback_opacity: 0.58,
+                accent: SELECTION_BLUE,
             },
             DockThemeMode::Dark | DockThemeMode::DynamicDark => Self {
                 text: ColorRgb::WHITE,
@@ -53,8 +55,24 @@ impl MenuPalette {
                     offset: 0.0,
                 },
                 fallback_opacity: 0.67,
+                accent: SELECTION_BLUE,
             },
         }
+    }
+
+    pub(crate) fn for_dock_theme(theme: &DockTheme) -> Self {
+        let mut palette = Self::for_theme(theme.mode);
+        if theme.accent != AccentColor::Multicolor {
+            palette.accent = theme.accent.selection();
+        }
+        let level = theme.tint_level - theme.mode.default_tint_level();
+        let [r, g, b] = theme.glass.colorize([palette.tint[0], palette.tint[1], palette.tint[2]], 0.33);
+        palette.tint = [r, g, b, (palette.tint[3] + level * 0.55).clamp(0.0, 1.0)];
+        palette.fallback_opacity = (palette.fallback_opacity + level * 0.32).clamp(0.53, 0.96);
+        if theme.mode.is_dynamic() {
+            palette.tone_curve.exponent = if theme.mode.is_dark() { 1.04 } else { 0.72 };
+        }
+        palette
     }
 }
 
