@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shell_core::ScreenRect;
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, LPARAM, RECT, WPARAM};
@@ -432,10 +432,8 @@ impl CropComparison {
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&self.vertex, None);
             context.PSSetShader(&self.pixel, None);
-            context.PSSetShaderResources(
-                0,
-                Some(&[Some(old_view.clone()), Some(next_view.clone())]),
-            );
+            context
+                .PSSetShaderResources(0, Some(&[Some(old_view.clone()), Some(next_view.clone())]));
             context.Begin(&self.query);
             context.Draw(3, 0);
             context.End(&self.query);
@@ -469,26 +467,34 @@ impl CropComparison {
             }
             thread::yield_now();
         }
-        // Sub-millisecond wait via high-resolution timer (max 4 * 250 us = 1 ms; never 15.6 ms).
-        if let Some(ref timer) = self.timer {
-            for _ in 0..4 {
-                if let Some(h) = timer.arm(Duration::from_micros(250)) {
-                    // SAFETY: `h` is a valid high-resolution waitable timer handle.
-                    unsafe {
-                        let _ = WaitForSingleObject(h, 2);
-                    }
-                } else {
-                    thread::yield_now();
-                }
-                if let Some(res) = poll()? {
-                    return Ok(res);
-                }
+        // This runs on the capture worker, never on the Dock UI thread, so it can afford to wait
+        // for the GPU: right after a full-monitor copy the query routinely needs more than 1 ms,
+        // and treating that as "changed" published identical frames (idle GPU wake-ups).
+        // 250 us high-resolution waits keep the latency tight without ever sleeping 15.6 ms.
+        let deadline = Instant::now() + COMPARISON_BUDGET;
+        while Instant::now() < deadline {
+            match self
+                .timer
+                .as_ref()
+                .and_then(|timer| timer.arm(Duration::from_micros(250)))
+            {
+                // SAFETY: `h` is a valid high-resolution waitable timer handle.
+                Some(h) => unsafe {
+                    let _ = WaitForSingleObject(h, 2);
+                },
+                None => thread::sleep(Duration::from_micros(250)),
+            }
+            if let Some(res) = poll()? {
+                return Ok(res);
             }
         }
-        // Keep desktop changes visible even if the driver does not complete the query in time.
+        // Keep desktop changes visible if the driver never completes the query.
         Ok(true)
     }
 }
+
+/// Longest the capture worker waits for the crop comparison query before assuming a change.
+const COMPARISON_BUDGET: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy)]
 pub(crate) struct CaptureRequest {
@@ -989,9 +995,10 @@ impl CropLane {
         let source = region.output.source_box(region.screen);
         let size = (source.right - source.left, source.bottom - source.top);
         let next = (self.active + 1) % CROP_SLOTS;
-        if self.crops[next].as_ref().is_none_or(|c| {
-            c.size.0 < size.0 || c.size.1 < size.1 || (bind_rt && c.rtv.is_none())
-        }) {
+        if self.crops[next]
+            .as_ref()
+            .is_none_or(|c| c.size.0 < size.0 || c.size.1 < size.1 || (bind_rt && c.rtv.is_none()))
+        {
             let (w, h) = region.request.capacity;
             let (w, h) = if region.output.rotation % 2 == 1 {
                 (h, w)
