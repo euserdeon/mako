@@ -4,6 +4,9 @@
 //!
 //! Zero `unsafe` in this binary crate; all OS interop lives strictly inside `platform-windows`.
 
+#[cfg(windows)]
+mod perf;
+
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("mako-finder currently targets Windows (Linux Wayland window host planned for F4)");
@@ -43,10 +46,14 @@ mod windows_finder {
     use shell_core::{IconBitmap, ScreenRect};
     use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind};
 
+    use crate::perf;
+
     struct CliArgs {
         initial_path: Option<PathBuf>,
         theme_override: Option<FinderThemeMode>,
         smoke_test_ms: Option<u32>,
+        perf_trace: bool,
+        perf_trace_file: Option<PathBuf>,
     }
 
     impl CliArgs {
@@ -55,12 +62,21 @@ mod windows_finder {
                 initial_path: None,
                 theme_override: None,
                 smoke_test_ms: None,
+                perf_trace: false,
+                perf_trace_file: None,
             };
             let mut it = std::env::args().skip(1);
             while let Some(arg) = it.next() {
                 match arg.as_str() {
                     "--dark" => out.theme_override = Some(FinderThemeMode::Dark),
                     "--light" => out.theme_override = Some(FinderThemeMode::Light),
+                    "--perf-trace" => out.perf_trace = true,
+                    "--perf-trace-file" => {
+                        if let Some(p) = it.next() {
+                            out.perf_trace = true;
+                            out.perf_trace_file = Some(PathBuf::from(p));
+                        }
+                    }
                     "--smoke-test-ms" => {
                         if let Some(ms) = it.next().and_then(|v| v.parse::<u32>().ok()) {
                             out.smoke_test_ms = Some(ms.clamp(50, 30_000));
@@ -316,8 +332,12 @@ mod windows_finder {
                             show_hidden,
                             tagged_paths,
                         } => {
+                            let t0 = perf::is_enabled().then(Instant::now);
                             let (entries, drives, free_bytes, error) =
                                 execute_load_location(&fs, &location, show_hidden, tagged_paths);
+                            if let Some(start) = t0 {
+                                perf::record("list_dir", start.elapsed());
+                            }
                             let _ = tx.send(WorkerMsg::LocationLoaded {
                                 tab_id,
                                 generation,
@@ -480,13 +500,23 @@ mod windows_finder {
                 while let Ok(job) = rx.recv() {
                     match job {
                         IconJob::Extension { key, ext, size } => {
-                            if let Some(bitmap) = icons.get_extension_icon(&ext, size) {
+                            let t0 = perf::is_enabled().then(Instant::now);
+                            let bmp = icons.get_extension_icon(&ext, size);
+                            if let Some(start) = t0 {
+                                perf::record("icon_extract", start.elapsed());
+                            }
+                            if let Some(bitmap) = bmp {
                                 let _ = tx.send(WorkerMsg::IconReady { key, bitmap });
                                 wake.wake();
                             }
                         }
                         IconJob::Path { key, path, size } => {
-                            if let Some(bitmap) = icons.get_path_icon(&path, size) {
+                            let t0 = perf::is_enabled().then(Instant::now);
+                            let bmp = icons.get_path_icon(&path, size);
+                            if let Some(start) = t0 {
+                                perf::record("icon_extract", start.elapsed());
+                            }
+                            if let Some(bitmap) = bmp {
                                 let _ = tx.send(WorkerMsg::IconReady { key, bitmap });
                                 wake.wake();
                             }
@@ -601,7 +631,16 @@ mod windows_finder {
             }
         }
 
+        fn flush_layout_perf(&mut self) {
+            if perf::is_enabled() {
+                for us in self.controller.drain_layout_samples_us() {
+                    perf::record_us("layout_compute", us);
+                }
+            }
+        }
+
         fn queue_visible_icons(&mut self) {
+            let t0 = perf::is_enabled().then(Instant::now);
             let tab = self.controller.model.active_tab();
             let icon_size = if self.controller.model.config.view_mode == finder_core::ViewMode::Icons {
                 64
@@ -629,6 +668,9 @@ mod windows_finder {
                         size: icon_size,
                     });
                 }
+            }
+            if let Some(start) = t0 {
+                perf::record("queue_icons", start.elapsed());
             }
         }
 
@@ -1133,6 +1175,7 @@ mod windows_finder {
         }
 
         fn render_if_dirty(&mut self, window: &mut FinderWindow) {
+            self.flush_layout_perf();
             let dirty = self.controller.take_dirty();
             if dirty.is_empty() || self.width == 0 || self.height == 0 {
                 return;
@@ -1147,10 +1190,18 @@ mod windows_finder {
                 os_icons: &self.os_icons,
                 now_local,
             };
+            let t_render = perf::is_enabled().then(Instant::now);
             let rects = self
                 .renderer
                 .render(&ctx, dirty, self.width, self.height, &mut self.frame_buf);
+            if let Some(start) = t_render {
+                perf::record("render", start.elapsed());
+            }
+            let t_blt = perf::is_enabled().then(Instant::now);
             let _ = window.present_rects(self.width as u32, self.height as u32, &self.frame_buf, &rects);
+            if let Some(start) = t_blt {
+                perf::record("bitblt", start.elapsed());
+            }
         }
     }
 
@@ -1170,8 +1221,12 @@ mod windows_finder {
         fn on_event(&mut self, window: &mut FinderWindow, event: FinderWindowEvent) {
             match event {
                 FinderWindowEvent::WorkerWake => {
+                    let t_wake = perf::is_enabled().then(Instant::now);
                     self.drain_worker_messages(window);
                     self.render_if_dirty(window);
+                    if let Some(start) = t_wake {
+                        perf::record("wake_to_present", start.elapsed());
+                    }
                 }
                 FinderWindowEvent::AnimationTick => {
                     let now = Instant::now();
@@ -1354,6 +1409,7 @@ mod windows_finder {
     pub fn run() -> anyhow::Result<()> {
         enable_per_monitor_v2();
         let cli = CliArgs::parse();
+        perf::init(cli.perf_trace, cli.perf_trace_file.clone());
 
         let base_dir = appdata_dir();
         let config_path = base_dir.join("finder.json");
@@ -1432,7 +1488,8 @@ mod windows_finder {
         let (cw, ch, dpi_scale) = window.client_size_and_dpi();
         let fonts = Win32FontSource.load_ui_fonts();
         let renderer = FinderRenderer::new(&fonts);
-        let controller = FinderController::new(model, cw as f32, ch as f32, dpi_scale);
+        let mut controller = FinderController::new(model, cw as f32, ch as f32, dpi_scale);
+        controller.set_perf_trace(perf::is_enabled());
 
         let wake = window.wake_handle();
         let (worker_tx, worker_rx) = mpsc::channel();
@@ -1485,6 +1542,8 @@ mod windows_finder {
         app.sync_watcher();
         app.render_if_dirty(&mut window);
         window.run_event_loop(&mut app);
+        app.flush_layout_perf();
+        perf::flush();
         Ok(())
     }
 }

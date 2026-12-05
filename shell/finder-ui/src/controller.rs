@@ -4,6 +4,7 @@
 //! and asynchronous OS side effects (`FinderEffect`) without touching Win32/Wayland.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use finder_core::{
     DragState, DriveConnectionState, DropTarget, FileEntry, FinderLocation, FinderModel,
@@ -246,6 +247,8 @@ pub struct FinderController {
     viewport_height: f32,
     dpi_scale: f32,
     dirty: DirtyRegion,
+    perf_trace: bool,
+    layout_samples_us: Vec<u64>,
 }
 
 impl FinderController {
@@ -268,9 +271,22 @@ impl FinderController {
             viewport_height: height,
             dpi_scale,
             dirty: DirtyRegion::FULL,
+            perf_trace: false,
+            layout_samples_us: Vec::new(),
         };
         ctrl.recompute_layout();
         ctrl
+    }
+
+    pub fn set_perf_trace(&mut self, enabled: bool) {
+        self.perf_trace = enabled;
+        if !enabled {
+            self.layout_samples_us.clear();
+        }
+    }
+
+    pub fn drain_layout_samples_us(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.layout_samples_us)
     }
 
     pub fn mark_dirty(&mut self, region: DirtyRegion) {
@@ -342,6 +358,7 @@ impl FinderController {
     }
 
     pub fn recompute_layout(&mut self) {
+        let t0 = self.perf_trace.then(Instant::now);
         self.layout = FinderLayout::compute(
             &self.model,
             self.viewport_width,
@@ -351,6 +368,10 @@ impl FinderController {
             self.content_scroll.offset(),
             self.miller_scroll_x.offset(),
         );
+        if let Some(start) = t0 {
+            self.layout_samples_us
+                .push(start.elapsed().as_micros() as u64);
+        }
         self.sidebar_scroll.set_bounds(
             self.layout.sidebar_content_height,
             self.layout.sidebar_scroll_viewport.height,
