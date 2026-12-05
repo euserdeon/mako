@@ -19,7 +19,9 @@ impl DockLaunchTrace {
 
     pub fn record(self, event: fmt::Arguments<'_>) {
         static LOGGER: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
-        let Some(sender) = LOGGER.get_or_init(start_writer) else {
+        let Some(sender) =
+            LOGGER.get_or_init(|| start_writer("MAKO_DOCK_TRACE", "dock_launch.log"))
+        else {
             return;
         };
         let ts = SystemTime::now()
@@ -36,16 +38,31 @@ impl DockLaunchTrace {
     }
 }
 
-/// Starts the background writer for `%APPDATA%\MakoShell\dock_launch.log`. Tracing is opt-in
-/// (`MAKO_DOCK_TRACE=1`) so normal use never writes to disk on every Dock click.
-fn start_writer() -> Option<SyncSender<String>> {
-    if std::env::var_os("MAKO_DOCK_TRACE").is_none_or(|value| value != "1") {
+/// Records one line of the Liquid Glass capture timeline to `%APPDATA%\MakoShell\glass_trace.log`
+/// when `MAKO_GLASS_TRACE=1`. Disabled, it costs one cached check per call.
+pub(crate) fn glass_trace(event: fmt::Arguments<'_>) {
+    static LOGGER: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
+    let Some(sender) = LOGGER.get_or_init(|| start_writer("MAKO_GLASS_TRACE", "glass_trace.log"))
+    else {
+        return;
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let _ = sender.try_send(format!("{ts} {event}\n"));
+}
+
+/// Starts a background writer for `%APPDATA%\MakoShell\<file>`. Tracing is opt-in (`<env>=1`)
+/// so normal use never writes to disk.
+fn start_writer(env: &str, file: &'static str) -> Option<SyncSender<String>> {
+    if std::env::var_os(env).is_none_or(|value| value != "1") {
         return None;
     }
     let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("MakoShell");
     let (sender, receiver) = sync_channel::<String>(256);
     std::thread::Builder::new()
-        .name("mako-dock-launch-log".into())
+        .name("mako-trace-log".into())
         .spawn(move || {
             if create_dir_all(&dir).is_err() {
                 return;
@@ -53,7 +70,7 @@ fn start_writer() -> Option<SyncSender<String>> {
             let Ok(mut file) = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join("dock_launch.log"))
+                .open(dir.join(file))
             else {
                 return;
             };

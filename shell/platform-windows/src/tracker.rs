@@ -47,6 +47,10 @@ pub const WM_APP_WINDOWS_READY: u32 = 0x8000 + 10;
 const FLAG_STRUCTURAL: u32 = 1 << 0;
 const FLAG_NAMECHANGE: u32 = 1 << 1;
 const FLAG_STOP: u32 = 1 << 2;
+/// The set of visible windows or their Z-order may have changed, so the shared DWM visual behind
+/// the Dock glass must be rebuilt. `EVENT_OBJECT_CREATE` alone never sets this: apps create many
+/// hidden top-level windows while starting, and a window only matters once it is shown.
+const FLAG_VISUAL: u32 = 1 << 3;
 
 const STRUCTURAL_DEBOUNCE: Duration = Duration::from_millis(16);
 const NAMECHANGE_DEBOUNCE: Duration = Duration::from_millis(45);
@@ -311,7 +315,9 @@ fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
         let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if tid == 0 {
             if let Some(trace) = trace {
-                trace.record(format_args!("activate hwnd={hwnd:?}: window no longer exists"));
+                trace.record(format_args!(
+                    "activate hwnd={hwnd:?}: window no longer exists"
+                ));
             }
             return false;
         }
@@ -556,10 +562,12 @@ fn window_sync_loop(
             }
         }
 
+        if (flags & FLAG_VISUAL) != 0
+            && let Some(ref src) = capture_source
+        {
+            src.request_visual_refresh();
+        }
         if (flags & FLAG_STRUCTURAL) != 0 {
-            if let Some(ref src) = capture_source {
-                src.request_visual_refresh();
-            }
             taskbar_enforce.enforce_hidden_if_unfocused();
         }
 
@@ -666,11 +674,7 @@ unsafe extern "system" fn win_event_proc(
         }
     }
 
-    let flag = if event == EVENT_OBJECT_NAMECHANGE {
-        FLAG_NAMECHANGE
-    } else {
-        FLAG_STRUCTURAL
-    };
+    let flag = event_flags(event);
     HOOK_PENDING_FLAGS.fetch_or(flag, Ordering::Release);
     let wake_raw = HOOK_WAKE_HANDLE.load(Ordering::Acquire);
     if wake_raw != 0 {
@@ -678,6 +682,15 @@ unsafe extern "system" fn win_event_proc(
         unsafe {
             let _ = SetEvent(HANDLE(wake_raw as *mut c_void));
         }
+    }
+}
+
+/// Maps a WinEvent to the tracker work it requires.
+fn event_flags(event: u32) -> u32 {
+    match event {
+        EVENT_OBJECT_NAMECHANGE => FLAG_NAMECHANGE,
+        EVENT_OBJECT_CREATE => FLAG_STRUCTURAL,
+        _ => FLAG_STRUCTURAL | FLAG_VISUAL,
     }
 }
 
@@ -866,6 +879,23 @@ pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_visibility_and_z_order_events_rebuild_the_dock_visual() {
+        assert_eq!(event_flags(EVENT_OBJECT_CREATE) & FLAG_VISUAL, 0);
+        assert_eq!(event_flags(EVENT_OBJECT_NAMECHANGE), FLAG_NAMECHANGE);
+        for event in [
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_DESTROY,
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+        ] {
+            assert_ne!(event_flags(event) & FLAG_VISUAL, 0, "event {event:#x}");
+            assert_ne!(event_flags(event) & FLAG_STRUCTURAL, 0, "event {event:#x}");
+        }
+    }
 
     #[test]
     fn shell_parameters_round_trip_spaces_empty_arguments_quotes_and_backslashes() {
