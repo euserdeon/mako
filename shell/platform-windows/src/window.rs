@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_glass::GpuDockGlass;
+use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
 use crate::dock_capture::CaptureSource;
 use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu_with_capture};
 use crate::hotkey::EMERGENCY_HOTKEY_ID;
@@ -233,14 +233,14 @@ struct VsyncPacerState {
 }
 
 /// Hardware DWM VSync pacer (`DwmFlush`) delivering exact monitor refresh rate (60/120/144/240 Hz)
-/// for hover/magnification springs instead of Win32 `SetTimer` (which Windows clamps to 10 ms!).
-struct DwmVsyncPacer {
+/// for hover/magnification/scroll springs instead of Win32 `SetTimer` (which Windows clamps to 10 ms!).
+pub(crate) struct DwmVsyncPacer {
     shared: Arc<VsyncPacerState>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl DwmVsyncPacer {
-    fn new(hwnd: HWND) -> Self {
+    pub(crate) fn new(hwnd: HWND, msg: u32) -> Self {
         let shared = Arc::new(VsyncPacerState {
             state: Mutex::new((false, false)),
             cv: Condvar::new(),
@@ -288,9 +288,8 @@ impl DwmVsyncPacer {
                         .is_ok()
                     {
                         let h = HWND(hwnd_raw as *mut c_void);
-                        // SAFETY: Posts coalesced VSync animation tick to our own Dock window.
-                        let _ =
-                            unsafe { PostMessageW(Some(h), WM_APP_ANIM_VSYNC, WPARAM(0), LPARAM(0)) };
+                        // SAFETY: Posts coalesced VSync animation tick to our own window.
+                        let _ = unsafe { PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0)) };
                     }
                 }
             })
@@ -298,7 +297,7 @@ impl DwmVsyncPacer {
         Self { shared, worker }
     }
 
-    fn set_active(&self, active: bool) {
+    pub(crate) fn set_active(&self, active: bool) {
         if let Ok(mut g) = self.shared.state.lock()
             && g.0 != active
         {
@@ -310,7 +309,7 @@ impl DwmVsyncPacer {
         }
     }
 
-    fn clear_pending(&self) {
+    pub(crate) fn clear_pending(&self) {
         self.shared.pending.store(false, Ordering::Release);
     }
 }
@@ -384,6 +383,99 @@ impl DockHitRegion {
                 bottom = row + 1;
             }
         }
+        let rect_words = self.pending.len() - REGION_HEADER_WORDS;
+        if rect_words == 0 {
+            self.pending.clear();
+            return;
+        }
+        self.pending[..REGION_HEADER_WORDS].copy_from_slice(&[
+            size_of::<RGNDATAHEADER>() as i32,
+            RDH_RECTANGLES as i32,
+            (rect_words / 4) as i32,
+            (rect_words * size_of::<i32>()) as i32,
+            left,
+            top,
+            right,
+            bottom,
+        ]);
+    }
+
+    /// Analytically builds the exact exponent-3 squircle pill + extra rects hit region
+    /// without scanning any CPU framebuffer pixels (~3 microseconds).
+    fn prepare_analytical(
+        &mut self,
+        canvas: ScreenRect,
+        pill: [f32; 4],
+        radius: f32,
+        extra_rects: &[[f32; 4]],
+    ) {
+        self.pending.clear();
+        let (w, h) = (canvas.width.max(0), canvas.height.max(0));
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.pending.resize(REGION_HEADER_WORDS, 0);
+
+        let [px, py, pw, ph] = pill;
+        let hx = (pw * 0.5).max(0.0);
+        let hy = (ph * 0.5).max(0.0);
+        let cx = px + hx;
+        let cy = py + hy;
+        let r = radius.clamp(0.0, hx.min(hy));
+        let r3 = r * r * r;
+
+        let mut spans: Vec<(i32, i32)> = Vec::with_capacity(extra_rects.len() + 2);
+        let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+
+        for y in 0..h {
+            spans.clear();
+            let fy = y as f32 + 0.5;
+            let dy = (fy - cy).abs();
+            if dy <= hy {
+                let qy = (dy - (hy - r)).max(0.0);
+                let half_span = if qy <= 0.0 {
+                    hx
+                } else {
+                    (hx - r) + (r3 - qy * qy * qy).max(0.0).cbrt()
+                };
+                let x0 = (cx - half_span).floor().clamp(0.0, w as f32) as i32;
+                let x1 = (cx + half_span).ceil().clamp(0.0, w as f32) as i32;
+                if x0 < x1 {
+                    spans.push((x0, x1));
+                }
+            }
+            for &[rx, ry, rw, rh] in extra_rects {
+                if fy >= ry && fy <= ry + rh {
+                    let x0 = rx.floor().clamp(0.0, w as f32) as i32;
+                    let x1 = (rx + rw).ceil().clamp(0.0, w as f32) as i32;
+                    if x0 < x1 {
+                        spans.push((x0, x1));
+                    }
+                }
+            }
+            if spans.is_empty() {
+                continue;
+            }
+            spans.sort_unstable_by_key(|&(a, _)| a);
+            let mut cur = spans[0];
+            for &(s0, s1) in &spans[1..] {
+                if s0 <= cur.1 {
+                    cur.1 = cur.1.max(s1);
+                } else {
+                    self.pending.extend_from_slice(&[cur.0, y, cur.1, y + 1]);
+                    left = left.min(cur.0);
+                    top = top.min(y);
+                    right = right.max(cur.1);
+                    cur = (s0, s1);
+                }
+            }
+            self.pending.extend_from_slice(&[cur.0, y, cur.1, y + 1]);
+            left = left.min(cur.0);
+            top = top.min(y);
+            right = right.max(cur.1);
+            bottom = y + 1;
+        }
+
         let rect_words = self.pending.len() - REGION_HEADER_WORDS;
         if rect_words == 0 {
             self.pending.clear();
@@ -595,7 +687,7 @@ impl LayeredDockWindow {
             let _ = SetTimer(Some(hwnd), HEARTBEAT_TIMER_ID, 100, None);
         }
 
-        let vsync_pacer = DwmVsyncPacer::new(hwnd);
+        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_ANIM_VSYNC);
 
         Ok(Self {
             hwnd,
@@ -643,15 +735,13 @@ impl LayeredDockWindow {
         pill: [f32; 4],
         radius: f32,
         theme: &DockTheme,
-        mask: &[u32],
-        overlay: &[u32],
+        overlay: &GpuDockOverlay<'_>,
     ) -> Result<(), PortError> {
         self.position_visual(rect);
         let glass = self
             .gpu_glass
             .as_mut()
             .ok_or(PortError::Unsupported("D3D11 Dock glass"))?;
-        self.hit_region.prepare(rect, mask, overlay);
         let result = glass
             .present_scene(rect, pill, radius, theme, overlay)
             .map_err(|error| PortError::OsError {
@@ -671,6 +761,14 @@ impl LayeredDockWindow {
         })
     }
 
+    /// Refreshes the DWM shared backdrop visual after window/tab/Z-order switches so newly
+    /// foregrounded or MPO-flipped apps stay live behind the Dock with 0% idle cost.
+    pub fn refresh_live_capture(&self) {
+        if let Some(glass) = &self.gpu_glass {
+            glass.refresh_capture();
+        }
+    }
+
     fn position_visual(&mut self, rect: ScreenRect) {
         if rect != self.last_visual_rect {
             self.last_visual_rect = rect;
@@ -686,6 +784,48 @@ impl LayeredDockWindow {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
+        }
+    }
+
+    /// Analytically installs the interactive hit region over the Dock canvas without scanning
+    /// CPU pixels and without calling `SetWindowPos` unless the canvas rect itself changed.
+    pub fn set_interactive_shapes(
+        &mut self,
+        pill: [f32; 4],
+        radius: f32,
+        extra_rects: &[[f32; 4]],
+    ) {
+        let canvas = self.last_visual_rect;
+        if canvas.is_empty() {
+            return;
+        }
+        self.hit_region
+            .prepare_analytical(canvas, pill, radius, extra_rects);
+        if !self.hit_region.pending.is_empty()
+            && self.hit_region.install(self.input_hwnd, (0, 0))
+            && (canvas == self.last_input_rect
+                || unsafe {
+                    SetWindowPos(
+                        self.input_hwnd,
+                        None,
+                        canvas.x,
+                        canvas.y,
+                        canvas.width.max(1),
+                        canvas.height.max(1),
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                    )
+                }
+                .is_ok())
+        {
+            self.last_input_rect = canvas;
+            return;
+        }
+        if !self.last_input_rect.is_empty() {
+            // SAFETY: Hide the input HWND if no valid hit region can be installed.
+            unsafe {
+                let _ = ShowWindow(self.input_hwnd, SW_HIDE);
+            }
+            self.last_input_rect = ScreenRect::default();
         }
     }
 

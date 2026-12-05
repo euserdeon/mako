@@ -17,6 +17,82 @@ Texture2D<float4> desktop : register(t0);
 Texture2D<float4> foreground : register(t1);
 Texture2D<float2> backdrop_luminance : register(t2);
 SamplerState bilinear : register(s0);
+SamplerState icon_sampler : register(s1);
+
+cbuffer OverlayQuad : register(b1) {
+    float4 quad_canvas; // inv_w, inv_h, mode (0=icon, 1=shadow, 2=dot, 3=separator), pad_px
+    float4 quad_rect;   // x, y, width, height in canvas pixels
+    float4 quad_color;  // RGBA color (dot/separator) or (texel_dx, texel_dy, shadow_alpha, 0)
+    float4 quad_extra;  // dot: (shadow_offset_y, shadow_radius_add, shadow_alpha, dot_radius)
+};
+
+struct QuadOut {
+    float4 pos : SV_Position;
+    float2 px : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+};
+
+QuadOut dock_quad_vertex(uint vertex : SV_VertexID) {
+    // 2 triangles covering [quad_rect.xy - pad, quad_rect.xy + quad_rect.zw + pad].
+    uint corner = vertex;
+    if (vertex == 3) {
+        corner = 2;
+    } else if (vertex == 4) {
+        corner = 1;
+    } else if (vertex == 5) {
+        corner = 3;
+    }
+    float2 unit = float2(corner & 1, (corner >> 1) & 1);
+    float pad = quad_canvas.w;
+    float2 min_p = quad_rect.xy - pad;
+    float2 max_p = quad_rect.xy + quad_rect.zw + pad;
+    float2 px = lerp(min_p, max_p, unit);
+    float2 ndc = float2(px.x * quad_canvas.x * 2.0 - 1.0, 1.0 - px.y * quad_canvas.y * 2.0);
+    QuadOut o;
+    o.pos = float4(ndc, 0.0, 1.0);
+    o.px = px;
+    o.uv = (px - quad_rect.xy) / max(quad_rect.zw, 1e-4);
+    return o;
+}
+
+float4 dock_quad_pixel(QuadOut i) : SV_Target {
+    int mode = (int)(quad_canvas.z + 0.5);
+    if (mode == 0) {
+        // Hardware trilinear mipmapped premultiplied BGRA icon with transparent border AA.
+        return foreground.Sample(icon_sampler, i.uv);
+    }
+    if (mode == 1) {
+        // 5-tap blurred icon silhouette elevation shadow (premultiplied black).
+        float2 step_uv = quad_color.xy;
+        float a_sum = foreground.Sample(icon_sampler, i.uv).a * 2.0
+            + foreground.Sample(icon_sampler, i.uv + float2(0.0, -step_uv.y)).a
+            + foreground.Sample(icon_sampler, i.uv + float2(0.0, step_uv.y)).a
+            + foreground.Sample(icon_sampler, i.uv + float2(-step_uv.x, 0.0)).a
+            + foreground.Sample(icon_sampler, i.uv + float2(step_uv.x, 0.0)).a;
+        float sh_a = (a_sum / 6.0) * quad_color.z;
+        return float4(0.0, 0.0, 0.0, sh_a);
+    }
+    if (mode == 2) {
+        // Running indicator dot: soft drop shadow + crisp AA foreground circle.
+        float2 center = quad_rect.xy + quad_rect.zw * 0.5;
+        float r = quad_extra.w;
+        float sh_d = length(i.px - (center + float2(0.0, quad_extra.x))) - (r + quad_extra.y);
+        float sh_a = saturate(0.5 - sh_d) * quad_extra.z;
+        float4 sh = float4(0.0, 0.0, 0.0, sh_a);
+
+        float fg_d = length(i.px - center) - r;
+        float fg_a = saturate(0.5 - fg_d) * quad_color.a;
+        float4 fg = float4(quad_color.rgb * fg_a, fg_a);
+        return fg + sh * (1.0 - fg.a);
+    }
+    // mode == 3: Vertical separator with smooth faded tips and 1px horizontal AA.
+    float cx = quad_rect.x + quad_rect.z * 0.5;
+    float vt = saturate((i.px.y - quad_rect.y) / max(quad_rect.w, 1.0));
+    float v_fade = saturate(min(vt * 5.0, (1.0 - vt) * 5.0));
+    float h_cov = saturate(1.0 - abs(i.px.x - cx));
+    float a = quad_color.a * v_fade * h_cov;
+    return float4(quad_color.rgb * a, a);
+}
 
 float4 dock_vertex(uint vertex : SV_VertexID) : SV_Position {
     float2 p = float2((vertex << 1) & 2, vertex & 2);
@@ -137,10 +213,6 @@ float2 dock_luminance() : SV_Target {
 }
 
 float4 dock_pixel(float4 position : SV_Position) : SV_Target {
-    float4 top = foreground.Load(int3(int2(position.xy), 0));
-    if (top.a >= 1.0) {
-        return top;
-    }
     float2 normal;
     float d = liquid_distance(position.xy - pill.xy, normal);
     float coverage = saturate(0.5 - d);
@@ -221,6 +293,5 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
         glass.rgb = base * (coverage * opacity);
         glass.a += coverage * opacity;
     }
-    // Compose the premultiplied foreground over the finished optical material.
-    return top + glass * (1.0 - top.a);
+    return glass;
 }

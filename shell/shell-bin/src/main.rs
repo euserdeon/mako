@@ -25,10 +25,10 @@ mod windows_app {
     use anyhow::Context;
     use platform_windows::{
         ContextMenuAction, ContextMenuState, DockIpcServer, DockWindowEvent, DockWindowHandler,
-        EmergencyHotkeyGuard, LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard,
-        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
-        WinEventHookGuard, enable_per_monitor_v2, is_autostart_enabled, primary_monitor_metrics,
-        run_probe_dwm_visual, set_autostart_enabled,
+        EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay, LayeredDockWindow, SingleInstanceGuard,
+        TaskbarReplacementGuard, Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard,
+        Win32WindowTracker, WinEventHookGuard, enable_per_monitor_v2, is_autostart_enabled,
+        primary_monitor_metrics, run_probe_dwm_visual, set_autostart_enabled,
     };
     use shell_core::{
         DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, MonitorMetrics,
@@ -196,6 +196,83 @@ mod windows_app {
         }
     }
 
+    fn hash_icon_key(key: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in key.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HitRegionMode {
+        Unset,
+        Tight,
+        HoverEnvelope,
+    }
+
+    struct DockAnimTelemetry {
+        burst_start: Option<Instant>,
+        last_frame: Option<Instant>,
+        frames: u32,
+        total_work_us: u64,
+        max_work_us: u64,
+        max_gap_ms: f32,
+    }
+
+    impl DockAnimTelemetry {
+        fn new() -> Self {
+            Self {
+                burst_start: None,
+                last_frame: None,
+                frames: 0,
+                total_work_us: 0,
+                max_work_us: 0,
+                max_gap_ms: 0.0,
+            }
+        }
+
+        fn start(&mut self, now: Instant) {
+            self.burst_start = Some(now);
+            self.last_frame = Some(now);
+            self.frames = 0;
+            self.total_work_us = 0;
+            self.max_work_us = 0;
+            self.max_gap_ms = 0.0;
+        }
+
+        fn record(&mut self, now: Instant, work_us: u64) {
+            if let Some(prev) = self.last_frame {
+                let gap_ms = (now - prev).as_secs_f32() * 1000.0;
+                if gap_ms > self.max_gap_ms {
+                    self.max_gap_ms = gap_ms;
+                }
+            }
+            self.last_frame = Some(now);
+            self.frames += 1;
+            self.total_work_us += work_us;
+            self.max_work_us = self.max_work_us.max(work_us);
+        }
+
+        fn finish(&mut self, gpu_icons: bool) {
+            if let Some(start) = self.burst_start.take()
+                && self.frames >= 6
+            {
+                let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+                let fps = f64::from(self.frames) / elapsed;
+                let avg_ms = (self.total_work_us as f64 / f64::from(self.frames)) / 1000.0;
+                let max_ms = self.max_work_us as f64 / 1000.0;
+                diag_log(&format!(
+                    "dock_telemetry: gpu_icons={gpu_icons} frames={} fps={fps:.1} avg={avg_ms:.2}ms max={max_ms:.2}ms max_gap={:.2}ms",
+                    self.frames, self.max_gap_ms
+                ));
+            }
+            self.last_frame = None;
+            self.frames = 0;
+        }
+    }
+
     struct DockApp {
         shell_pid: u32,
         config_path: PathBuf,
@@ -211,9 +288,12 @@ mod windows_app {
         tracker: Win32WindowTracker,
         icons: Win32IconProvider,
         icon_keys: Vec<String>,
+        icon_key_hashes: Vec<u64>,
         menu_app_id: Option<String>,
         is_hovering: bool,
         is_animating: bool,
+        hit_region_mode: HitRegionMode,
+        anim_telemetry: DockAnimTelemetry,
         appbar: Win32AppBarHost,
         taskbar: TaskbarReplacementGuard,
         menu_styler: Win32MenuStylerGuard,
@@ -262,13 +342,17 @@ mod windows_app {
                 &self.theme,
                 self.replace_taskbar,
             );
-            let pixels = (self.window_rect.width as usize) * (self.window_rect.height as usize);
-            self.hit_mask.resize(pixels, 0);
-            self.frame_buf.resize(pixels, 0);
+            self.hit_region_mode = HitRegionMode::Unset;
+            if !self.frame_buf.is_empty() {
+                let pixels = (self.window_rect.width as usize) * (self.window_rect.height as usize);
+                self.hit_mask.resize(pixels, 0);
+                self.frame_buf.resize(pixels, 0);
+            }
         }
 
         fn ensure_all_icons(&mut self) {
             self.icon_keys.clear();
+            self.icon_key_hashes.clear();
             let desired_icon_px = (self.theme.base_icon_size * self.monitor.dpi_scale * 1.75)
                 .round()
                 .clamp(64.0, 128.0) as u32;
@@ -279,6 +363,7 @@ mod windows_app {
                     item.primary_window(),
                     desired_icon_px,
                 );
+                self.icon_key_hashes.push(hash_icon_key(&key));
                 self.icon_keys.push(key);
             }
             self.icons.retain_keys(&self.icon_keys);
@@ -306,6 +391,38 @@ mod windows_app {
             changed
         }
 
+        fn install_gpu_hit_region(&mut self, window: &mut LayeredDockWindow, force_tight: bool) {
+            let pill = self.scene.pill_rect;
+            let pill_arr = [pill.x, pill.y, pill.width, pill.height];
+            if !force_tight && self.is_animating {
+                if self.hit_region_mode == HitRegionMode::HoverEnvelope {
+                    return;
+                }
+                if self.is_hovering {
+                    let extra_top = (self.theme.base_icon_size
+                        * (self.theme.max_magnification - 1.0)
+                        + 18.0)
+                        .ceil();
+                    let cw = self.window_rect.width as f32;
+                    let env_x = (pill.x - 48.0).max(4.0);
+                    let env_r = (pill.right() + 48.0).min((cw - 4.0).max(env_x + 16.0));
+                    let env_y = (pill.y - extra_top).max(0.0);
+                    let env = [env_x, env_y, env_r - env_x, (pill.bottom() - env_y).max(16.0)];
+                    window.set_interactive_shapes(pill_arr, self.scene.pill_corner_radius, &[env]);
+                    self.hit_region_mode = HitRegionMode::HoverEnvelope;
+                }
+                return;
+            }
+            let extra_rects: Vec<[f32; 4]> = self
+                .scene
+                .icons
+                .iter()
+                .map(|slot| [slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height])
+                .collect();
+            window.set_interactive_shapes(pill_arr, self.scene.pill_corner_radius, &extra_rects);
+            self.hit_region_mode = HitRegionMode::Tight;
+        }
+
         fn render_and_present(&mut self, window: &mut LayeredDockWindow) {
             let cw = self.window_rect.width as u32;
             let ch = self.window_rect.height as u32;
@@ -322,6 +439,65 @@ mod windows_app {
                 self.ensure_all_icons();
             }
 
+            let pill = self.scene.pill_rect;
+            if window.has_gpu_glass() {
+                let gpu_icons: Vec<GpuDockIcon<'_>> = self
+                    .scene
+                    .icons
+                    .iter()
+                    .enumerate()
+                    .map(|(i, slot)| {
+                        let key = self.icon_key_hashes.get(i).copied().unwrap_or(i as u64);
+                        let bitmap = self
+                            .icon_keys
+                            .get(i)
+                            .and_then(|k| self.icons.get_cached(k));
+                        let dot = slot.is_running.then(|| {
+                            let argb = if slot.is_focused {
+                                self.theme.dot_active_argb
+                            } else {
+                                self.theme.dot_running_argb
+                            };
+                            (
+                                [slot.dot_center.0, slot.dot_center.1],
+                                self.theme.dot_radius,
+                                argb,
+                            )
+                        });
+                        GpuDockIcon {
+                            key,
+                            bitmap,
+                            rect: [slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height],
+                            dot,
+                        }
+                    })
+                    .collect();
+                let overlay = GpuDockOverlay {
+                    icons: &gpu_icons,
+                    separator: self
+                        .scene
+                        .separator
+                        .map(|(sx, y0, y1)| ([sx, y0, y1], self.theme.separator_argb)),
+                };
+                if let Err(err) = window.present_gpu_scene(
+                    self.window_rect,
+                    [pill.x, pill.y, pill.width, pill.height],
+                    self.scene.pill_corner_radius,
+                    &self.theme,
+                    &overlay,
+                ) {
+                    diag_log(&format!("present failed: {err}"));
+                }
+                self.install_gpu_hit_region(window, false);
+                return;
+            }
+
+            // CPU flat-glass fallback when D3D11 GPU glass is unavailable.
+            let pixels = (cw as usize) * (ch as usize);
+            if self.hit_mask.len() != pixels {
+                self.hit_mask.resize(pixels, 0);
+                self.frame_buf.resize(pixels, 0);
+            }
             TidalGlassDockRenderer::render_gpu_layers(
                 &self.scene,
                 &self.theme,
@@ -329,25 +505,14 @@ mod windows_app {
                 &mut self.hit_mask,
                 &mut self.frame_buf,
             );
-            let pill = self.scene.pill_rect;
-            let result = if window.has_gpu_glass() {
-                window.present_gpu_scene(
-                    self.window_rect,
-                    [pill.x, pill.y, pill.width, pill.height],
-                    self.scene.pill_corner_radius,
-                    &self.theme,
-                    &self.hit_mask,
-                    &self.frame_buf,
-                )
-            } else {
-                TidalGlassDockRenderer::apply_flat_glass(
-                    &self.theme,
-                    &self.hit_mask,
-                    &mut self.frame_buf,
-                );
+            TidalGlassDockRenderer::apply_flat_glass(
+                &self.theme,
+                &self.hit_mask,
+                &mut self.frame_buf,
+            );
+            if let Err(err) =
                 window.present_flat_scene(self.window_rect, &self.hit_mask, &self.frame_buf)
-            };
-            if let Err(err) = result {
+            {
                 diag_log(&format!("present failed: {err}"));
             }
             // Keep the zero-draw DirectComposition input target strictly over the Dock pill
@@ -373,8 +538,10 @@ mod windows_app {
 
         fn wake_animation(&mut self, window: &mut LayeredDockWindow) {
             if !self.is_animating {
-                self.last_tick = Instant::now();
+                let now = Instant::now();
+                self.last_tick = now;
                 self.is_animating = true;
+                self.anim_telemetry.start(now);
                 window.set_animating(true);
             }
         }
@@ -501,7 +668,7 @@ mod windows_app {
                 }
                 DockWindowEvent::AnimationTick => {
                     let now = Instant::now();
-                    let dt = (now - self.last_tick).as_secs_f32().clamp(0.004, 0.05);
+                    let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.05);
                     self.last_tick = now;
 
                     let still_moving = self.ui.step(
@@ -516,9 +683,18 @@ mod windows_app {
                         ),
                     );
                     self.render_and_present(window);
+                    let work_us = now.elapsed().as_micros() as u64;
+                    self.anim_telemetry.record(now, work_us);
                     if !still_moving {
                         self.is_animating = false;
                         window.set_animating(false);
+                        if window.has_gpu_glass() {
+                            self.install_gpu_hit_region(window, true);
+                            // Drain any unread live backdrop frame that arrived while animating so
+                            // `publish_crop` can never stall with `unread == true`.
+                            let _ = window.present_gpu_backdrop();
+                        }
+                        self.anim_telemetry.finish(window.has_gpu_glass());
                     }
                 }
                 DockWindowEvent::LiveFrameReady => {
@@ -709,6 +885,7 @@ mod windows_app {
                 }
                 DockWindowEvent::WindowsDirty => {
                     self.taskbar.enforce_hidden_if_unfocused();
+                    window.refresh_live_capture();
                     if self.sync_windows() {
                         if self.ui.is_animating() {
                             self.wake_animation(window);
@@ -734,6 +911,7 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::DisplayOrWallpaperChanged => {
+                    window.refresh_live_capture();
                     let next_mon = primary_monitor_metrics();
                     let screen_changed = next_mon.screen_rect != self.monitor.screen_rect
                         || (next_mon.dpi_scale - self.monitor.dpi_scale).abs() > 1e-3;
@@ -851,7 +1029,11 @@ mod windows_app {
         let (ipc_tx, ipc_rx) = mpsc::channel();
         let _ipc_server = DockIpcServer::start(ipc_tx, window.ipc_wake_handle());
 
-        let pixel_count = (rect.width as usize) * (rect.height as usize);
+        let pixel_count = if window.has_gpu_glass() {
+            0
+        } else {
+            (rect.width as usize) * (rect.height as usize)
+        };
         let mut app = DockApp {
             shell_pid,
             config_path,
@@ -867,9 +1049,12 @@ mod windows_app {
             tracker,
             icons: Win32IconProvider::new(),
             icon_keys: Vec::with_capacity(16),
+            icon_key_hashes: Vec::with_capacity(16),
             menu_app_id: None,
             is_hovering: false,
             is_animating: false,
+            hit_region_mode: HitRegionMode::Unset,
+            anim_telemetry: DockAnimTelemetry::new(),
             appbar,
             taskbar,
             menu_styler,
@@ -887,16 +1072,14 @@ mod windows_app {
         // 8. Present initial Dock frame (keep hot render pages resident — no working-set eviction
         //    so the very first hover & right-click are 100% page-fault free!) and enter event loop.
         app.render_and_present(&mut window);
-        let opaque_px = app.frame_buf.iter().filter(|&&p| (p >> 24) > 0).count();
         diag_log(&format!(
-            "started: monitor={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} foreground_px={}/{}",
+            "started: monitor={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} gpu_icons={}",
             app.monitor.screen_rect,
             app.window_rect,
             app.model.items().len(),
             window.is_dcomp_active(),
             window.has_gpu_glass(),
-            opaque_px,
-            app.frame_buf.len()
+            window.has_gpu_glass(),
         ));
         window.run_event_loop(&mut app);
 

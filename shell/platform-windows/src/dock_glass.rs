@@ -1,23 +1,30 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
 
-use shell_core::{DockTheme, ScreenRect};
+use shell_core::{DockTheme, IconBitmap, ScreenRect};
 use tidal_glass::math::{Spring1D, Spring2D, SpringParams, Vec2};
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND};
+use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
-    D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+    D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_BORDER, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_SAMPLE_DESC,
@@ -139,7 +146,6 @@ impl HoverMotion {
 pub(crate) struct Texture {
     pub(crate) texture: ID3D11Texture2D,
     pub(crate) view: ID3D11ShaderResourceView,
-    size: (u32, u32),
 }
 
 impl Texture {
@@ -180,7 +186,6 @@ impl Texture {
             Ok(Self {
                 texture,
                 view: view.ok_or(E_FAIL)?,
-                size,
             })
         }
     }
@@ -410,6 +415,329 @@ impl LuminanceMeter {
     }
 }
 
+/// A single icon slot submitted for zero-CPU GPU quad rendering on the Dock.
+pub struct GpuDockIcon<'a> {
+    pub key: u64,
+    pub bitmap: Option<&'a IconBitmap>,
+    pub rect: [f32; 4],
+    pub dot: Option<([f32; 2], f32, u32)>,
+}
+
+/// Complete foreground description (icons, running dots, separator) rendered on the GPU.
+pub struct GpuDockOverlay<'a> {
+    pub icons: &'a [GpuDockIcon<'a>],
+    pub separator: Option<([f32; 3], u32)>,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct QuadConstants {
+    canvas_and_mode: [f32; 4],
+    rect: [f32; 4],
+    color: [f32; 4],
+    extra: [f32; 4],
+}
+
+struct CachedIconTexture {
+    view: ID3D11ShaderResourceView,
+    size: (u32, u32),
+    ptr: usize,
+    last_frame: u64,
+}
+
+struct DrawnIcon {
+    view: Option<ID3D11ShaderResourceView>,
+    rect: [f32; 4],
+    dot: Option<([f32; 2], f32, u32)>,
+}
+
+struct GpuForeground {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    icon_sampler: ID3D11SamplerState,
+    premul_blend: ID3D11BlendState,
+    cache: HashMap<u64, CachedIconTexture>,
+    frame_counter: u64,
+    drawn_icons: Vec<DrawnIcon>,
+    separator: Option<([f32; 3], u32)>,
+}
+
+fn argb_to_rgba_f32(argb: u32) -> [f32; 4] {
+    [
+        ((argb >> 16) & 0xFF) as f32 / 255.0,
+        ((argb >> 8) & 0xFF) as f32 / 255.0,
+        (argb & 0xFF) as f32 / 255.0,
+        ((argb >> 24) & 0xFF) as f32 / 255.0,
+    ]
+}
+
+impl GpuForeground {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let vs_blob = compile(s!("dock_quad_vertex"), s!("vs_4_0"))?;
+        let ps_blob = compile(s!("dock_quad_pixel"), s!("ps_4_0"))?;
+        let (mut vs, mut ps, mut cb, mut icon_sampler, mut premul_blend) =
+            (None, None, None, None, None);
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        // SAFETY: Compiled shader blobs and descriptors remain valid during D3D11 creation.
+        unsafe {
+            device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs))?;
+            device.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&mut ps))?;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: size_of::<QuadConstants>() as u32,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut cb),
+            )?;
+            device.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_BORDER,
+                    AddressV: D3D11_TEXTURE_ADDRESS_BORDER,
+                    AddressW: D3D11_TEXTURE_ADDRESS_BORDER,
+                    BorderColor: [0.0, 0.0, 0.0, 0.0],
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    MaxAnisotropy: 1,
+                    MinLOD: 0.0,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                Some(&mut icon_sampler),
+            )?;
+            device.CreateBlendState(&blend_desc, Some(&mut premul_blend))?;
+        }
+        Ok(Self {
+            vs: vs.ok_or(E_FAIL)?,
+            ps: ps.ok_or(E_FAIL)?,
+            cb: cb.ok_or(E_FAIL)?,
+            icon_sampler: icon_sampler.ok_or(E_FAIL)?,
+            premul_blend: premul_blend.ok_or(E_FAIL)?,
+            cache: HashMap::with_capacity(32),
+            frame_counter: 0,
+            drawn_icons: Vec::with_capacity(24),
+            separator: None,
+        })
+    }
+
+    fn upload_icon(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        icon: &IconBitmap,
+    ) -> Result<ID3D11ShaderResourceView> {
+        let mut tex = None;
+        let mut srv = None;
+        // SAFETY: Creates a mipmapped BGRA texture on the Dock GPU and generates hardware mipmaps
+        // once so downscaled/magnified icons have continuous trilinear filtering with zero pop.
+        unsafe {
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: icon.width,
+                    Height: icon.height,
+                    MipLevels: 0,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                    MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut tex),
+            )?;
+            let tex = tex.ok_or(E_FAIL)?;
+            context.UpdateSubresource(
+                &tex,
+                0,
+                None,
+                icon.bgra_premul.as_ptr().cast::<c_void>(),
+                icon.width * 4,
+                0,
+            );
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: u32::MAX,
+                    },
+                },
+            };
+            device.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))?;
+            let srv = srv.ok_or(E_FAIL)?;
+            context.GenerateMips(&srv);
+            Ok(srv)
+        }
+    }
+
+    fn update_scene(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        overlay: &GpuDockOverlay<'_>,
+    ) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let frame = self.frame_counter;
+        self.separator = overlay.separator;
+        self.drawn_icons.clear();
+        self.drawn_icons.reserve(overlay.icons.len());
+
+        for item in overlay.icons {
+            let view = item
+                .bitmap
+                .filter(|b| b.is_valid())
+                .and_then(|bmp| {
+                    let size = (bmp.width, bmp.height);
+                    let ptr = bmp.bgra_premul.as_ptr() as usize;
+                    let needs_upload = self.cache.get(&item.key).is_none_or(|entry| {
+                        entry.size != size || entry.ptr != ptr
+                    });
+                    if needs_upload {
+                        let srv = Self::upload_icon(device, context, bmp).ok()?;
+                        self.cache.insert(
+                            item.key,
+                            CachedIconTexture {
+                                view: srv.clone(),
+                                size,
+                                ptr,
+                                last_frame: frame,
+                            },
+                        );
+                        Some(srv)
+                    } else if let Some(entry) = self.cache.get_mut(&item.key) {
+                        entry.last_frame = frame;
+                        Some(entry.view.clone())
+                    } else {
+                        None
+                    }
+                });
+            self.drawn_icons.push(DrawnIcon {
+                view,
+                rect: item.rect,
+                dot: item.dot,
+            });
+        }
+
+        if self.cache.len() > overlay.icons.len() + 12 {
+            self.cache.retain(|_, v| v.last_frame == frame);
+        }
+    }
+
+    fn draw(&self, context: &ID3D11DeviceContext, canvas_size: (u32, u32)) {
+        let inv_w = 1.0 / canvas_size.0.max(1) as f32;
+        let inv_h = 1.0 / canvas_size.1.max(1) as f32;
+        let draw_quad = |constants: &QuadConstants, srv: Option<&ID3D11ShaderResourceView>| {
+            // SAFETY: Constant buffer and SRV are bound exclusively on the Dock UI thread.
+            unsafe {
+                context.UpdateSubresource(
+                    &self.cb,
+                    0,
+                    None,
+                    (constants as *const QuadConstants).cast::<c_void>(),
+                    0,
+                    0,
+                );
+                if let Some(srv) = srv {
+                    context.PSSetShaderResources(1, Some(&[Some(srv.clone())]));
+                }
+                context.Draw(6, 0);
+            }
+        };
+
+        // SAFETY: Switches to premultiplied alpha-blended quad shaders on the current render target.
+        unsafe {
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.VSSetConstantBuffers(1, Some(&[Some(self.cb.clone())]));
+            context.PSSetConstantBuffers(1, Some(&[Some(self.cb.clone())]));
+            context.PSSetSamplers(1, Some(&[Some(self.icon_sampler.clone())]));
+            context.OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF);
+        }
+
+        // 1. Optional vertical separator line.
+        if let Some(([sx, y0, y1], argb)) = self.separator {
+            let q = QuadConstants {
+                canvas_and_mode: [inv_w, inv_h, 3.0, 0.0],
+                rect: [sx - 1.5, y0, 3.0, (y1 - y0).max(1.0)],
+                color: argb_to_rgba_f32(argb),
+                extra: [0.0; 4],
+            };
+            draw_quad(&q, None);
+        }
+
+        // 2. All icon silhouette elevation shadows under all icons (even when magnified neighbors overlap).
+        for icon in &self.drawn_icons {
+            let Some(srv) = icon.view.as_ref() else {
+                continue;
+            };
+            let [x, y, w, h] = icon.rect;
+            let sw = (w + 2.0).max(1.0);
+            let sh = (h + 2.0).max(1.0);
+            let q = QuadConstants {
+                canvas_and_mode: [inv_w, inv_h, 1.0, 3.0],
+                rect: [x - 1.0, y + 2.1, sw, sh],
+                color: [1.1 / sw, 1.1 / sh, 0.24, 0.0],
+                extra: [0.0; 4],
+            };
+            draw_quad(&q, Some(srv));
+        }
+
+        // 3. All icons with hardware trilinear mipmapping + 1px transparent border AA.
+        for icon in &self.drawn_icons {
+            let Some(srv) = icon.view.as_ref() else {
+                continue;
+            };
+            let q = QuadConstants {
+                canvas_and_mode: [inv_w, inv_h, 0.0, 1.0],
+                rect: icon.rect,
+                color: [0.0; 4],
+                extra: [0.0; 4],
+            };
+            draw_quad(&q, Some(srv));
+        }
+
+        // 4. Running indicator dots.
+        for icon in &self.drawn_icons {
+            let Some(([dx, dy], radius, argb)) = icon.dot else {
+                continue;
+            };
+            let pad = 2.5;
+            let box_r = radius + 0.75 + pad;
+            let q = QuadConstants {
+                canvas_and_mode: [inv_w, inv_h, 2.0, 0.0],
+                rect: [dx - box_r, dy - box_r, box_r * 2.0, box_r * 2.0],
+                color: argb_to_rgba_f32(argb),
+                extra: [0.5, 0.75, 0x54 as f32 / 255.0, radius],
+            };
+            draw_quad(&q, None);
+        }
+
+        // SAFETY: Restore unblended default state and unbind SRV slot 1.
+        unsafe {
+            context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            context.PSSetShaderResources(1, Some(&[None]));
+        }
+    }
+}
+
 pub(crate) struct GpuDockGlass {
     // The worker must stop before the window and its device are released.
     capture: Option<DockCapture>,
@@ -418,7 +746,8 @@ pub(crate) struct GpuDockGlass {
     target: Option<ID3D11RenderTargetView>,
     surface: DCompWindowSurface,
     program: Program,
-    overlay: Texture,
+    foreground: GpuForeground,
+    canvas_size: (u32, u32),
     crops: [Option<RenderCrop>; 2],
     canvas: ScreenRect,
     constants: Constants,
@@ -439,7 +768,7 @@ impl GpuDockGlass {
         let device = ctx.device();
         let size = (canvas.width.max(1) as u32, canvas.height.max(1) as u32);
         let program = Program::new(device)?;
-        let overlay = Texture::new(device, size)?;
+        let foreground = GpuForeground::new(device)?;
         let surface = ctx
             .create_surface(hwnd, size.0, size.1, false)
             .ok_or(E_FAIL)?;
@@ -496,7 +825,8 @@ impl GpuDockGlass {
             target: None,
             surface,
             program,
-            overlay,
+            foreground,
+            canvas_size: size,
             crops: [None, None],
             canvas,
             constants: Constants::default(),
@@ -525,20 +855,17 @@ impl GpuDockGlass {
         [x, y, w, h]: [f32; 4],
         radius: f32,
         theme: &DockTheme,
-        overlay: &[u32],
+        overlay: &GpuDockOverlay<'_>,
     ) -> Result<()> {
         let size = (canvas.width.max(1) as u32, canvas.height.max(1) as u32);
-        if overlay.len() < (size.0 as usize * size.1 as usize) {
-            return Err(E_INVALIDARG.into());
-        }
-        if self.overlay.size != size {
+        if self.canvas_size != size {
             // SAFETY: Unbind and release the old RTV before ResizeBuffers.
             unsafe { self.context.OMSetRenderTargets(None, None) };
             self.target = None;
             if !self.surface.resize_if_needed(size.0, size.1) {
                 return Err(E_FAIL.into());
             }
-            self.overlay = Texture::new(&self.device, size)?;
+            self.canvas_size = size;
         }
         if self.target.is_none() {
             self.create_target()?;
@@ -594,23 +921,19 @@ impl GpuDockGlass {
             1.0,
             theme.flat_glass_opacity(),
         ];
-        // SAFETY: Uploads the existing premultiplied icons and labels. Desktop pixels
-        // never participate in this CPU upload.
-        unsafe {
-            self.context.UpdateSubresource(
-                &self.overlay.texture,
-                0,
-                None,
-                overlay.as_ptr().cast(),
-                size.0 * 4,
-                0,
-            );
-        }
+        self.foreground
+            .update_scene(&self.device, &self.context, overlay);
         self.present_latest(false)
     }
 
     pub(crate) fn present_backdrop(&mut self) -> Result<()> {
         self.present_latest(true)
+    }
+
+    pub(crate) fn refresh_capture(&self) {
+        if let Some(capture) = &self.capture {
+            capture.request_visual_refresh();
+        }
     }
 
     pub(crate) fn capture_source(&self) -> Option<CaptureSource> {
@@ -684,7 +1007,7 @@ impl GpuDockGlass {
         let Some(target) = &self.target else {
             return Err(E_FAIL.into());
         };
-        let (width, height) = self.overlay.size;
+        let (width, height) = self.canvas_size;
         let mut constants = self.constants;
         let _lock = if let Some((frame, crop)) = desktop {
             let Some(lock) = CropLock::acquire(&crop.mutex)? else {
@@ -761,19 +1084,17 @@ impl GpuDockGlass {
             }]));
             self.context
                 .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
             self.context.PSSetShader(&self.program.pixel, None);
             self.context.PSSetShaderResources(
                 0,
-                Some(&[
-                    desktop.map(|(_, crop)| crop.view.clone()),
-                    Some(self.overlay.view.clone()),
-                    measured,
-                ]),
+                Some(&[desktop.map(|(_, crop)| crop.view.clone()), None, measured]),
             );
             self.context.Draw(3, 0);
             self.context
                 .PSSetShaderResources(0, Some(&[None, None, None]));
         }
+        self.foreground.draw(&self.context, (width, height));
         Ok(true)
     }
 }
@@ -826,5 +1147,79 @@ mod tests {
         }
         assert_eq!(hover.uniform(pill), [0.0; 4]);
         assert!(!hover.is_moving());
+    }
+
+    #[test]
+    fn gpu_foreground_renders_mipmapped_icons_shadows_dots_and_separator_offscreen() {
+        let Some(ctx) = DCompContext::new() else {
+            return;
+        };
+        let device = ctx.device();
+        let context = ctx.immediate_context();
+        let (w, h) = (807u32, 221u32);
+
+        let rt = Texture::with_format(
+            device,
+            (w, h),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET.0,
+        )
+        .expect("offscreen RT texture");
+        let mut rtv = None;
+        unsafe { device.CreateRenderTargetView(&rt.texture, None, Some(&mut rtv)) }
+            .expect("offscreen RTV");
+        let rtv = rtv.expect("RTV");
+
+        let mut fg = GpuForeground::new(device).expect("GpuForeground shaders");
+        // Create 10 synthetic 96x96 premultiplied icons.
+        let icons: Vec<IconBitmap> = (0..10u32)
+            .map(|i| {
+                let color = 0xFF00_0000 | ((40 + i * 20) << 16) | ((180 - i * 10) << 8) | 220;
+                IconBitmap::new(96, 96, vec![color; 96 * 96])
+            })
+            .collect();
+
+        let start = Instant::now();
+        for frame in 0..120u32 {
+            let t = frame as f32 / 119.0;
+            let gpu_icons: Vec<GpuDockIcon<'_>> = icons
+                .iter()
+                .enumerate()
+                .map(|(i, bmp)| {
+                    let s = 48.0 + 26.0 * (1.0 - ((i as f32 - t * 9.0).abs() / 3.0).min(1.0));
+                    let x = 80.0 + i as f32 * 56.0;
+                    let y = 180.0 - s;
+                    GpuDockIcon {
+                        key: i as u64 + 1,
+                        bitmap: Some(bmp),
+                        rect: [x, y, s, s],
+                        dot: (i % 2 == 0).then_some(([x + s * 0.5, 190.0], 2.2, 0xFF_FFFFFF)),
+                    }
+                })
+                .collect();
+            let overlay = GpuDockOverlay {
+                icons: &gpu_icons,
+                separator: Some(([420.0, 130.0, 178.0], 0x44_FFFFFF)),
+            };
+            fg.update_scene(device, context, &overlay);
+            unsafe {
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: w as f32,
+                    Height: h as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            }
+            fg.draw(context, (w, h));
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let per_frame_ms = elapsed_ms / 120.0;
+        assert_eq!(fg.cache.len(), 10, "all 10 icons cached without re-upload");
+        assert!(
+            per_frame_ms < 4.0,
+            "120-frame GPU foreground magnification averaged {per_frame_ms:.3} ms/frame (must easily clear 8.33 ms @ 120 Hz)"
+        );
     }
 }

@@ -22,7 +22,6 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
     SelectObject, ValidateRect,
 };
-use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -58,10 +57,11 @@ use crate::glass_menu::{
 };
 use crate::ole_drag::{OleInitGuard, start_ole_file_drag};
 use crate::tracker::to_wide_null;
+use crate::window::DwmVsyncPacer;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_FINDER_WAKE: u32 = 0x8000 + 24;
-const ANIM_TIMER_ID: usize = 1;
+const WM_APP_FINDER_VSYNC: u32 = 0x8000 + 25;
 const SMOKE_TIMER_ID: usize = 2;
 
 /// Native modifier flags passed with Finder window input events.
@@ -289,7 +289,8 @@ pub struct FinderWindow {
     pending_context_menu: Option<PendingFinderMenu>,
     context_menu_open: bool,
     pending_external_drag: Option<(Vec<PathBuf>, bool)>,
-    anim_timer_active: bool,
+    vsync_pacer: DwmVsyncPacer,
+    anim_active: bool,
     tracking_leave: bool,
     _ole: Option<OleInitGuard>,
 }
@@ -383,6 +384,7 @@ impl FinderWindow {
                 std::mem::size_of_val(&corner_pref) as u32,
             )
         };
+        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_FINDER_VSYNC);
         let mut win = Self {
             hwnd,
             dib: None,
@@ -393,7 +395,8 @@ impl FinderWindow {
             pending_context_menu: None,
             context_menu_open: false,
             pending_external_drag: None,
-            anim_timer_active: false,
+            vsync_pacer,
+            anim_active: false,
             tracking_leave: false,
             _ole: ole,
         };
@@ -517,24 +520,11 @@ impl FinderWindow {
     }
 
     pub fn set_animating(&mut self, active: bool) {
-        if active == self.anim_timer_active {
+        if active == self.anim_active {
             return;
         }
-        if active {
-            // SAFETY: 8ms timer (~120 FPS) active strictly during scroll springs / fades.
-            unsafe {
-                let _ = timeBeginPeriod(1);
-                let _ = SetTimer(Some(self.hwnd), ANIM_TIMER_ID, 8, None);
-            }
-            self.anim_timer_active = true;
-        } else {
-            // SAFETY: Stops animation timer so idle CPU returns to 0.0%.
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER_ID);
-                let _ = timeEndPeriod(1);
-            }
-            self.anim_timer_active = false;
-        }
+        self.anim_active = active;
+        self.vsync_pacer.set_active(active);
     }
 
     pub fn start_smoke_timer(&self, ms: u32) {
@@ -1396,11 +1386,16 @@ unsafe extern "system" fn finder_wnd_proc(
                 .on_event(ctx.window, FinderWindowEvent::WorkerWake);
             LRESULT(0)
         }
-        WM_TIMER => {
-            if wparam.0 == ANIM_TIMER_ID {
+        WM_APP_FINDER_VSYNC => {
+            ctx.window.vsync_pacer.clear_pending();
+            if ctx.window.anim_active {
                 ctx.handler
                     .on_event(ctx.window, FinderWindowEvent::AnimationTick);
-            } else if wparam.0 == SMOKE_TIMER_ID {
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == SMOKE_TIMER_ID {
                 let _ = unsafe { KillTimer(Some(hwnd), SMOKE_TIMER_ID) };
                 ctx.handler
                     .on_event(ctx.window, FinderWindowEvent::SmokeTimeout);

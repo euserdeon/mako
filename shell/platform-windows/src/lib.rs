@@ -58,6 +58,8 @@ pub use dcomp::DCompContext;
 #[cfg(windows)]
 pub use dock_capture::CaptureSource;
 #[cfg(windows)]
+pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
+#[cfg(windows)]
 pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_working_set};
 #[cfg(windows)]
 pub use finder_fonts::Win32FontSource;
