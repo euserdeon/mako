@@ -70,7 +70,7 @@ pub use finder_ipc::{DockIpcServer, FinderIpcServer};
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
-    FinderWindowHandler, WinCursor, WinModifiers, vk as finder_vk,
+    FinderWindowHandler, WinCursor, WinModifiers, vk as finder_vk, windows_apps_use_dark_theme,
 };
 #[cfg(windows)]
 pub use glass_menu::{
@@ -90,9 +90,14 @@ pub use probe_dwm_visual::run_probe_dwm_visual;
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
-pub use taskbar::{TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled};
+pub use taskbar::{
+    TaskbarEnforceHandle, TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled,
+};
 #[cfg(windows)]
-pub use tracker::{Win32WindowTracker, WinEventHookGuard};
+pub use tracker::{
+    AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, spawn_launch_app,
+    spawn_open_or_launch_finder,
+};
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;
 #[cfg(windows)]

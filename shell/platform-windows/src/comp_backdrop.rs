@@ -16,7 +16,7 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBackdropBrush, CompositionDrawingSurface, CompositionEffectBrush,
     CompositionEffectSourceParameter, CompositionGraphicsDevice, CompositionMaskBrush,
-    CompositionStretch, CompositionSurfaceBrush, Compositor, SpriteVisual,
+    CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, POINT, WPARAM};
@@ -159,6 +159,7 @@ impl Drop for TransparencySettings {
 pub struct HostBackdrop {
     // Drop the target and all brushes/surfaces before the Compositor, queue and apartment.
     _target: DesktopWindowTarget,
+    root: ContainerVisual,
     backdrop_visual: SpriteVisual,
     overlay_visual: SpriteVisual,
     mask_surface: DrawingSurface,
@@ -330,6 +331,7 @@ impl HostBackdrop {
 
         let mut backdrop = Self {
             _target: target,
+            root,
             backdrop_visual,
             overlay_visual,
             mask_surface,
@@ -371,6 +373,19 @@ impl HostBackdrop {
             self.material = material;
         }
         Ok(())
+    }
+
+    pub(crate) fn set_opacity(&self, opacity: f32) -> Result<()> {
+        self.root.SetOpacity(opacity.clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn present_overlay(&mut self, rect: ScreenRect, overlay: &[u32]) -> Result<()> {
+        let size = surface_size(rect);
+        let total = surface_pixels(size)?;
+        if overlay.len() < total || size != self.size {
+            return Err(E_INVALIDARG.into());
+        }
+        self.overlay_surface.upload(size, overlay)
     }
 
     pub(crate) fn present(

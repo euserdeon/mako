@@ -1,6 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use shell_core::{IconBitmap, WindowId};
 use shell_ports::IconProvider;
@@ -17,11 +20,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON, ICON_BIG,
-    ICON_SMALL2, ICONINFO, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+    ICON_SMALL2, ICONINFO, PostMessageW, PrivateExtractIconsW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_GETICON,
 };
 use windows::core::PCWSTR;
 
-use crate::tracker::to_wide_null;
+use crate::tracker::{ComStaGuard, to_wide_null};
+
+/// Custom window message posted to the Dock HWND whenever `AsyncDockIconLoader` finishes extracting icons.
+pub const WM_APP_ICON_READY: u32 = 0x8000 + 12;
 
 struct OwnedIcon(HICON);
 impl Drop for OwnedIcon {
@@ -53,38 +60,144 @@ impl Drop for OwnedDc {
     }
 }
 
-/// High-DPI Win32 application icon extractor with per-`app_id` premultiplied BGRA cache.
+struct IconJob {
+    key: String,
+    app_id: String,
+    exec_path: String,
+    window: Option<WindowId>,
+    desired_size: u32,
+}
+
+/// Offloads PE/Shell/WM_GETICON extraction and area downscaling off the 120 Hz Dock UI thread.
+///
+/// Parks at `0.00%` CPU on `Receiver::recv()` when idle, initializes COM STA for `SHGetImageList`,
+/// and drops its sender without blocking `join()` so slow Shell/Defender I/O never stalls exit.
+struct AsyncDockIconLoader {
+    tx: Option<Sender<IconJob>>,
+    rx: Receiver<(String, IconBitmap)>,
+    notify_pending: Arc<AtomicBool>,
+}
+
+impl AsyncDockIconLoader {
+    fn start(notify_hwnd: HWND) -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<IconJob>();
+        let (done_tx, done_rx) = mpsc::channel::<(String, IconBitmap)>();
+        let notify_pending = Arc::new(AtomicBool::new(false));
+        let worker_pending = Arc::clone(&notify_pending);
+        let hwnd_raw = notify_hwnd.0 as isize;
+
+        let _ = std::thread::Builder::new()
+            .name("mako-dock-icons".into())
+            .spawn(move || {
+                let _com = ComStaGuard::init();
+                while let Ok(job) = job_rx.recv() {
+                    let raw = extract_best_icon_standalone(
+                        &job.app_id,
+                        &job.exec_path,
+                        job.window,
+                        job.desired_size,
+                    );
+                    let mip = downscale_area_premul(raw, 84);
+                    if done_tx.send((job.key, mip)).is_err() {
+                        break;
+                    }
+                    if hwnd_raw != 0
+                        && worker_pending
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        let target = HWND(hwnd_raw as *mut c_void);
+                        // SAFETY: Posts coalesced lightweight notification to our Dock UI HWND.
+                        if unsafe { PostMessageW(Some(target), WM_APP_ICON_READY, WPARAM(0), LPARAM(0)) }
+                            .is_err()
+                        {
+                            worker_pending.store(false, Ordering::Release);
+                        }
+                    }
+                }
+            });
+
+        Self {
+            tx: Some(job_tx),
+            rx: done_rx,
+            notify_pending,
+        }
+    }
+
+    fn enqueue(&self, job: IconJob) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(job);
+        }
+    }
+}
+
+impl Drop for AsyncDockIconLoader {
+    fn drop(&mut self) {
+        // Drop sender so the worker exits cleanly once any in-flight Shell/PE query completes;
+        // intentionally do NOT join() so shutdown of the Dock never stalls on Defender/Shell I/O.
+        self.tx = None;
+    }
+}
+
+/// High-DPI Win32 application icon extractor with per-`app_id` premultiplied BGRA cache
+/// and generation counter for reliable in-place GPU texture updates.
 ///
 /// Prefers native 256x256 / 128x128 executable & Shell Jumbo icons so magnified Dock icons stay
 /// Retina-sharp instead of upscaling blurry 32x32 icons.
-#[derive(Default)]
 pub struct Win32IconProvider {
-    cache: HashMap<String, IconBitmap>,
+    cache: HashMap<String, (IconBitmap, u64)>,
+    next_gen: u64,
+    in_flight: HashSet<String>,
+    loader: Option<AsyncDockIconLoader>,
+}
+
+impl Default for Win32IconProvider {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Win32IconProvider {
     pub fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            next_gen: 1,
+            in_flight: HashSet::new(),
+            loader: None,
         }
+    }
+
+    /// Attaches the background COM STA icon extraction worker targeting `notify_hwnd`.
+    pub fn attach_async_loader(&mut self, notify_hwnd: HWND) {
+        self.loader = Some(AsyncDockIconLoader::start(notify_hwnd));
+    }
+
+    fn bump_gen(&mut self) -> u64 {
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        g
     }
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.cache.shrink_to_fit();
+        self.in_flight.clear();
     }
 
-    /// Evicts cached icons for closed unpinned apps so RAM never grows unbounded over long uptime.
+    /// Evicts cached icons and pending jobs for closed unpinned apps so RAM never grows unbounded.
     pub fn retain_keys(&mut self, active_keys: &[String]) {
         let before = self.cache.len();
         self.cache
             .retain(|k, _| active_keys.iter().any(|ak| ak == k));
+        self.in_flight
+            .retain(|k| active_keys.iter().any(|ak| ak == k));
         if self.cache.len() + 4 < before {
             self.cache.shrink_to_fit();
         }
     }
 
-    /// Ensures the icon for `app_id` is cached and returns its normalized key (zero per-frame clone!).
+    /// Synchronously ensures the icon for `app_id` is cached (used during initial startup so Frame #0
+    /// has real icons with zero pop-in).
     pub fn ensure_icon(
         &mut self,
         app_id: &str,
@@ -94,44 +207,117 @@ impl Win32IconProvider {
     ) -> String {
         let key = app_id.to_ascii_lowercase();
         if !self.cache.contains_key(&key) {
-            let raw = self.extract_best_icon(app_id, exec_path, window, desired_size);
+            let raw = extract_best_icon_standalone(app_id, exec_path, window, desired_size);
             // Pre-filter large 256px icons down to an exact 84x84 Retina mip once at cache
             // time (matches max 1.75x magnification 1:1 while keeping RAM tiny and blit 6x faster).
             let mip = downscale_area_premul(raw, 84);
-            self.cache.insert(key.clone(), mip);
+            let generation = self.bump_gen();
+            self.cache.insert(key.clone(), (mip, generation));
         }
         key
     }
 
-    /// Zero-allocation lookup of a previously ensured cached icon.
-    pub fn get_cached(&self, normalized_key: &str) -> Option<&IconBitmap> {
-        self.cache.get(normalized_key)
-    }
-
-    fn extract_best_icon(
-        &self,
+    /// Non-blocking runtime icon lookup for the 120 Hz Dock UI thread:
+    /// - Returns immediately if cached.
+    /// - Synthesizes `mako-finder` synchronously in memory (zero I/O, zero placeholder flash).
+    /// - Otherwise inserts a lightweight monogram placeholder and offloads PE/Shell/`WM_GETICON`
+    ///   extraction to `mako-dock-icons`.
+    pub fn ensure_icon_async(
+        &mut self,
         app_id: &str,
         exec_path: &str,
         window: Option<WindowId>,
         desired_size: u32,
-    ) -> IconBitmap {
+    ) -> String {
+        let key = app_id.to_ascii_lowercase();
+        if self.cache.contains_key(&key) {
+            return key;
+        }
         if app_id.eq_ignore_ascii_case("mako-finder") {
-            return generate_mako_finder_icon(desired_size.max(96));
+            let raw = generate_mako_finder_icon(desired_size.max(96));
+            let mip = downscale_area_premul(raw, 84);
+            let generation = self.bump_gen();
+            self.cache.insert(key.clone(), (mip, generation));
+            return key;
         }
-        // 1. Prefer high-resolution (256x256 / 128x128) icons from the executable / Shell Jumbo list
-        //    over `WM_GETICON`, which typically returns low-res 32x32 icons.
-        if let Some(bmp) = extract_high_res_icon_from_exec(exec_path) {
-            return bmp;
+        if self.loader.is_some() {
+            let placeholder = downscale_area_premul(
+                generate_monogram_icon(app_id, desired_size.max(96)),
+                84,
+            );
+            let generation = self.bump_gen();
+            self.cache.insert(key.clone(), (placeholder, generation));
+            if self.in_flight.insert(key.clone())
+                && let Some(ref loader) = self.loader
+            {
+                loader.enqueue(IconJob {
+                    key: key.clone(),
+                    app_id: app_id.to_string(),
+                    exec_path: exec_path.to_string(),
+                    window,
+                    desired_size,
+                });
+            }
+            return key;
         }
-        // 2. Fallback to window-reported icon (handles UWP / dynamic icons without a direct exe icon).
-        if let Some(win_id) = window
-            && let Some(bmp) = extract_icon_from_window(win_id)
-        {
-            return bmp;
-        }
-        // 3. Final crisp 128x128 squircle monogram fallback.
-        generate_monogram_icon(app_id, desired_size.max(96))
+        self.ensure_icon(app_id, exec_path, window, desired_size)
     }
+
+    /// Drains finished icons from `mako-dock-icons`, clearing the coalescing flag BEFORE draining
+    /// so concurrent completions never drop a wakeup, and ignoring apps that already closed.
+    pub fn drain_ready(&mut self, active_keys: &[String]) -> bool {
+        let mut ready = Vec::new();
+        if let Some(ref loader) = self.loader {
+            loader.notify_pending.store(false, Ordering::Release);
+            while let Ok(item) = loader.rx.try_recv() {
+                ready.push(item);
+            }
+        }
+        let mut updated = false;
+        for (key, mip) in ready {
+            self.in_flight.remove(&key);
+            if active_keys.iter().any(|ak| ak == &key) {
+                let generation = self.bump_gen();
+                self.cache.insert(key, (mip, generation));
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    /// Zero-allocation lookup of a previously ensured cached icon.
+    pub fn get_cached(&self, normalized_key: &str) -> Option<&IconBitmap> {
+        self.cache.get(normalized_key).map(|(bmp, _)| bmp)
+    }
+
+    /// Zero-allocation lookup returning both the cached icon bitmap and its monotonic generation.
+    pub fn get_cached_with_gen(&self, normalized_key: &str) -> Option<(&IconBitmap, u64)> {
+        self.cache.get(normalized_key).map(|(bmp, g)| (bmp, *g))
+    }
+}
+
+fn extract_best_icon_standalone(
+    app_id: &str,
+    exec_path: &str,
+    window: Option<WindowId>,
+    desired_size: u32,
+) -> IconBitmap {
+    if app_id.eq_ignore_ascii_case("mako-finder") {
+        return generate_mako_finder_icon(desired_size.max(96));
+    }
+    // 1. Prefer high-resolution (256x256 / 128x128) icons from the executable / Shell Jumbo list
+    //    over `WM_GETICON`, which typically returns low-res 32x32 icons.
+    if let Some(bmp) = extract_high_res_icon_from_exec(exec_path) {
+        return bmp;
+    }
+    // 2. Fallback to window-reported icon (handles UWP / dynamic icons without a direct exe icon).
+    if let Some(win_id) = window
+        && let Some(bmp) = extract_icon_from_window(win_id)
+    {
+        return bmp;
+    }
+    // 3. Final crisp 128x128 squircle monogram fallback.
+    generate_monogram_icon(app_id, desired_size.max(96))
 }
 
 impl IconProvider for Win32IconProvider {
@@ -145,7 +331,7 @@ impl IconProvider for Win32IconProvider {
         let key = self.ensure_icon(app_id, exec_path, window, desired_size);
         self.cache
             .get(&key)
-            .cloned()
+            .map(|(bmp, _)| bmp.clone())
             .unwrap_or_else(|| generate_monogram_icon(app_id, desired_size.max(96)))
     }
 }

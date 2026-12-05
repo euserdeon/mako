@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{Error, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CaptureFrame, CaptureSource, CropLock, DockCapture};
+use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source};
 use crate::menu_styler::{SELECTION_BLUE, SELECTION_OPACITY};
 
@@ -108,7 +108,7 @@ pub(super) struct MenuShader {
     surface: DCompWindowSurface,
     program: Program,
     overlay: Texture,
-    crops: [Option<RenderCrop>; 2],
+    crops: [Option<RenderCrop>; CROP_SLOTS],
     backdrop: Option<MenuCrop>,
     retry_crop: bool,
     rect: ScreenRect,
@@ -155,7 +155,7 @@ impl MenuShader {
             surface,
             program,
             overlay,
-            crops: [None, None],
+            crops: std::array::from_fn(|_| None),
             backdrop: None,
             retry_crop: false,
             rect,

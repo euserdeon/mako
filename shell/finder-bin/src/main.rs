@@ -45,19 +45,18 @@ mod windows_finder {
         FinderWindowEvent, FinderWindowHandler, SingleInstanceGuard, Win32DirWatcher,
         Win32FileIconProvider, Win32Filesystem, Win32FontSource, WinCursor, WinModifiers,
         enable_per_monitor_v2, finder_vk, local_utc_offset_secs, primary_monitor_metrics,
+        windows_apps_use_dark_theme,
     };
-    use shell_core::{DockConfig, DockThemeMode, IconBitmap, ScreenRect};
-    use shell_ipc::{
-        DockMessage, FinderMessage, IpcThemeMode, default_dock_pipe_name, default_pipe_name,
-        send_dock_message, send_finder_message,
-    };
+    use shell_core::{DockConfig, IconBitmap, ScreenRect};
+    use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
     use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind, PortError};
 
     use crate::perf;
 
     struct CliArgs {
         initial_path: Option<PathBuf>,
-        theme_override: Option<FinderThemeMode>,
+        /// Optional Liquid Glass context-menu theme passed by the Dock (`--dark`/`--light`).
+        glass_theme_override: Option<bool>,
         smoke_test_ms: Option<u32>,
         perf_trace: bool,
         perf_trace_file: Option<PathBuf>,
@@ -67,7 +66,7 @@ mod windows_finder {
         fn parse() -> Self {
             let mut out = Self {
                 initial_path: None,
-                theme_override: None,
+                glass_theme_override: None,
                 smoke_test_ms: None,
                 perf_trace: false,
                 perf_trace_file: None,
@@ -75,8 +74,8 @@ mod windows_finder {
             let mut it = std::env::args().skip(1);
             while let Some(arg) = it.next() {
                 match arg.as_str() {
-                    "--dark" => out.theme_override = Some(FinderThemeMode::Dark),
-                    "--light" => out.theme_override = Some(FinderThemeMode::Light),
+                    "--dark" => out.glass_theme_override = Some(true),
+                    "--light" => out.glass_theme_override = Some(false),
                     "--perf-trace" => out.perf_trace = true,
                     "--perf-trace-file" => {
                         if let Some(p) = it.next() {
@@ -109,35 +108,11 @@ mod windows_finder {
             .join("MakoShell")
     }
 
-    fn load_global_dock_theme(base_dir: &Path) -> Option<FinderThemeMode> {
+    fn load_global_dock_dark_mode(base_dir: &Path) -> Option<bool> {
         let dock_path = base_dir.join("dock.json");
         let raw = std::fs::read_to_string(&dock_path).ok()?;
         let dock_cfg = DockConfig::from_json_str(&raw).ok()?;
-        Some(if dock_cfg.theme.is_dark() {
-            FinderThemeMode::Dark
-        } else {
-            FinderThemeMode::Light
-        })
-    }
-
-    fn sync_global_dock_theme_file(base_dir: &Path, want_dark: bool) {
-        let dock_path = base_dir.join("dock.json");
-        let Ok(raw) = std::fs::read_to_string(&dock_path) else {
-            return;
-        };
-        let Ok(mut dock_cfg) = DockConfig::from_json_str(&raw) else {
-            return;
-        };
-        let next_mode = match (dock_cfg.theme.is_dynamic(), want_dark) {
-            (true, true) => DockThemeMode::DynamicDark,
-            (true, false) => DockThemeMode::DynamicLight,
-            (false, true) => DockThemeMode::Dark,
-            (false, false) => DockThemeMode::Light,
-        };
-        if dock_cfg.theme != next_mode {
-            dock_cfg.theme = next_mode;
-            let _ = dock_cfg.save(&dock_path);
-        }
+        Some(dock_cfg.theme.is_dark())
     }
 
     fn now_local_datetime(utc_offset_secs: i32) -> LocalDateTime {
@@ -787,6 +762,8 @@ mod windows_finder {
     struct FinderApp {
         config_path: PathBuf,
         tags_path: PathBuf,
+        /// Independent Liquid Glass theme for Finder's context menus/submenus (synced from Dock).
+        glass_dark_mode: bool,
         controller: FinderController,
         renderer: FinderRenderer,
         fs: Win32Filesystem,
@@ -825,31 +802,6 @@ mod windows_finder {
 
         fn save_tags(&self) {
             let _ = self.controller.model.tag_store.save(&self.tags_path);
-        }
-
-        fn broadcast_theme_changed(&self) {
-            let want_dark = self.controller.model.config.theme == FinderThemeMode::Dark;
-            let mode = if want_dark {
-                IpcThemeMode::Dark
-            } else {
-                IpcThemeMode::Light
-            };
-            let base_dir = self
-                .config_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(appdata_dir);
-            let _ = std::thread::Builder::new()
-                .name("mako-finder-ipc-tx".to_string())
-                .spawn(move || {
-                    let sent = send_finder_message(
-                        &default_dock_pipe_name(),
-                        &FinderMessage::ThemeChanged { mode },
-                    );
-                    if sent.is_err() {
-                        sync_global_dock_theme_file(&base_dir, want_dark);
-                    }
-                });
         }
 
         fn next_generation_for_tab(&mut self, tab_id: u64) -> u64 {
@@ -1191,11 +1143,7 @@ mod windows_finder {
                         window.request_close();
                     }
                     FinderEffect::SaveConfig => {
-                        window.set_dark_mode(self.controller.model.config.theme == FinderThemeMode::Dark);
                         self.save_config(window);
-                    }
-                    FinderEffect::NotifyThemeChanged => {
-                        self.broadcast_theme_changed();
                     }
                     FinderEffect::SaveTags => {
                         self.save_tags();
@@ -1245,7 +1193,7 @@ mod windows_finder {
                 can_create_folder: can_create,
                 show_hidden: self.controller.model.config.show_hidden,
                 folders_first: self.controller.model.config.folders_first,
-                dark_mode: self.controller.model.config.theme == FinderThemeMode::Dark,
+                glass_dark_mode: self.glass_dark_mode,
                 active_tags_mask: mask,
             };
 
@@ -1340,12 +1288,6 @@ mod windows_finder {
                     if let Some(p) = target_paths.first() {
                         effects.push(FinderEffect::ShowProperties(p.clone()));
                     }
-                }
-                FinderMenuAction::ToggleTheme => {
-                    self.controller.model.toggle_theme();
-                    self.controller.mark_dirty(DirtyRegion::FULL);
-                    effects.push(FinderEffect::SaveConfig);
-                    effects.push(FinderEffect::NotifyThemeChanged);
                 }
                 FinderMenuAction::ToggleHidden => {
                     self.controller.model.config.show_hidden = !self.controller.model.config.show_hidden;
@@ -1659,16 +1601,8 @@ mod windows_finder {
                         window.focus_and_restore();
                     }
                     DockMessage::ThemeChanged { mode } => {
-                        let next_mode = match mode {
-                            IpcThemeMode::Dark => FinderThemeMode::Dark,
-                            IpcThemeMode::Light => FinderThemeMode::Light,
-                        };
-                        if self.controller.model.config.theme != next_mode {
-                            self.controller.model.config.theme = next_mode;
-                            self.controller.model.theme = FinderTheme::from_mode(next_mode);
-                            self.controller.mark_dirty(DirtyRegion::FULL);
-                            ipc_effects.push(FinderEffect::SaveConfig);
-                        }
+                        // Dock Appearance controls Liquid Glass context menus only — never the Finder window.
+                        self.glass_dark_mode = matches!(mode, IpcThemeMode::Dark);
                     }
                     DockMessage::FocusWindow => {
                         window.focus_and_restore();
@@ -1795,6 +1729,20 @@ mod windows_finder {
                     let effects = self.controller.handle_input(UiInput::FocusChanged(focused));
                     self.dispatch_effects(window, effects);
                     self.render_if_dirty(window);
+                }
+                FinderWindowEvent::SystemThemeChanged(dark) => {
+                    let next = if dark {
+                        FinderThemeMode::Dark
+                    } else {
+                        FinderThemeMode::Light
+                    };
+                    if self.controller.model.config.theme != next {
+                        self.controller.model.config.theme = next;
+                        self.controller.model.theme = FinderTheme::from_mode(next);
+                        window.set_dark_mode(dark);
+                        self.controller.mark_dirty(DirtyRegion::FULL);
+                        self.render_if_dirty(window);
+                    }
                 }
                 FinderWindowEvent::MouseMove { x, y, mods } => {
                     let effects = self.controller.handle_input(UiInput::PointerMove {
@@ -1948,14 +1896,18 @@ mod windows_finder {
         let tags_path = base_dir.join("finder_tags.json");
 
         let mut config = FinderConfig::load_or_create(&config_path);
-        if let Some(theme) = cli.theme_override {
-            config.theme = theme;
-        } else if let Some(global_theme) = load_global_dock_theme(&base_dir)
-            && config.theme != global_theme
-        {
-            config.theme = global_theme;
-            let _ = config.save(&config_path);
-        }
+        // Finder window always follows Windows' App Theme (`AppsUseLightTheme`) without overwriting finder.json.
+        let system_dark = windows_apps_use_dark_theme();
+        config.theme = if system_dark {
+            FinderThemeMode::Dark
+        } else {
+            FinderThemeMode::Light
+        };
+        // Context menus / submenus follow the Dock's Liquid Glass theme (`--dark`/`--light` -> dock.json -> Light).
+        let glass_dark_mode = cli
+            .glass_theme_override
+            .or_else(|| load_global_dock_dark_mode(&base_dir))
+            .unwrap_or(false);
         let tag_store = TagStore::load_or_default(&tags_path);
         let fs = Win32Filesystem;
 
@@ -1991,10 +1943,16 @@ mod windows_finder {
         let _instance_guard = match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
             Ok(guard) => guard,
             Err(PortError::AlreadyRunning) => {
-                let _ = send_dock_message(
-                    &default_pipe_name(),
-                    &DockMessage::OpenAt { path: start_dir },
-                );
+                let pipe = default_pipe_name();
+                let _ = send_dock_message(&pipe, &DockMessage::OpenAt { path: start_dir });
+                if let Some(dark) = cli.glass_theme_override {
+                    let mode = if dark {
+                        IpcThemeMode::Dark
+                    } else {
+                        IpcThemeMode::Light
+                    };
+                    let _ = send_dock_message(&pipe, &DockMessage::ThemeChanged { mode });
+                }
                 perf::flush();
                 return Ok(());
             }
@@ -2082,6 +2040,7 @@ mod windows_finder {
         let mut app = FinderApp {
             config_path,
             tags_path,
+            glass_dark_mode,
             controller,
             renderer,
             fs,

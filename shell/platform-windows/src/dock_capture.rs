@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HGDIOBJ};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, PostMessageW,
 };
@@ -32,8 +33,11 @@ use windows::core::{Interface, Result, s};
 use crate::dcomp::DCompContext;
 use crate::dock_glass::{blob_bytes, compile};
 use crate::dwm_capture::{StartupLatch, WakeEvent, dwm_capture_loop};
+use crate::glass_menu::HighResTimer;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::probe_dwm_visual::{capture_log, dwm_visual_capture_supported};
+
+pub(crate) const CROP_SLOTS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureBackend {
@@ -121,14 +125,20 @@ pub(crate) fn adapter_for_rect(rect: ScreenRect) -> Option<IDXGIAdapter> {
 pub(crate) struct SharedCrop {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
+    rtv: Option<ID3D11RenderTargetView>,
     mutex: IDXGIKeyedMutex,
     handle: isize,
     pub(crate) size: (u32, u32),
 }
 
 impl SharedCrop {
-    fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+    fn new(device: &ID3D11Device, size: (u32, u32), bind_rt: bool) -> Result<Self> {
         let mut texture = None;
+        let bind_flags = if bind_rt {
+            (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
+        } else {
+            D3D11_BIND_SHADER_RESOURCE.0 as u32
+        };
         // SAFETY: Both devices are on the same adapter. Only the cropped GPU texture is shared.
         unsafe {
             device.CreateTexture2D(
@@ -143,7 +153,7 @@ impl SharedCrop {
                         Quality: 0,
                     },
                     Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    BindFlags: bind_flags,
                     MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
                     ..Default::default()
                 },
@@ -155,12 +165,21 @@ impl SharedCrop {
         let mut view = None;
         // SAFETY: The crop has shader-resource access on the capture device.
         unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
+        let rtv = if bind_rt {
+            let mut rt = None;
+            // SAFETY: The texture was created with `D3D11_BIND_RENDER_TARGET`.
+            unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rt))? };
+            Some(rt.ok_or(E_FAIL)?)
+        } else {
+            None
+        };
         let mutex = texture.cast()?;
         // SAFETY: The legacy shared handle remains valid for the life of the texture.
         let handle = unsafe { texture.cast::<IDXGIResource>()?.GetSharedHandle()? };
         Ok(Self {
             texture,
             view: view.ok_or(E_FAIL)?,
+            rtv,
             mutex,
             handle: handle.0 as isize,
             size,
@@ -200,6 +219,7 @@ impl Drop for CropLock<'_> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CaptureFrame {
     pub(crate) crop: Arc<SharedCrop>,
     pub(crate) slot: usize,
@@ -313,6 +333,7 @@ pub(crate) struct CropComparison {
     pixel: ID3D11PixelShader,
     query: ID3D11Predicate,
     target: Option<((u32, u32), ID3D11RenderTargetView)>,
+    timer: Option<HighResTimer>,
 }
 
 impl CropComparison {
@@ -337,6 +358,7 @@ impl CropComparison {
             pixel: pixel.ok_or(E_FAIL)?,
             query: query.ok_or(E_FAIL)?,
             target: None,
+            timer: HighResTimer::new(),
         })
     }
 
@@ -392,13 +414,13 @@ impl CropComparison {
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        old: &SharedCrop,
-        next: &SharedCrop,
+        old_view: &ID3D11ShaderResourceView,
+        next_view: &ID3D11ShaderResourceView,
         (width, height): (u32, u32),
     ) -> Result<bool> {
-        let target = self.target(device, next.size)?.clone();
-        // SAFETY: The capture worker owns the device context and both keyed texture locks.
-        // The pixel shader discards equal texels so only differences count toward the predicate.
+        let target = self.target(device, (width, height))?.clone();
+        // SAFETY: The capture worker owns the device context, `old_view` is a private GPU
+        // texture (no keyed mutex), and `next_view` is under the worker's exclusive lock.
         unsafe {
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: width as f32,
@@ -410,16 +432,19 @@ impl CropComparison {
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&self.vertex, None);
             context.PSSetShader(&self.pixel, None);
-            context
-                .PSSetShaderResources(0, Some(&[Some(old.view.clone()), Some(next.view.clone())]));
+            context.PSSetShaderResources(
+                0,
+                Some(&[Some(old_view.clone()), Some(next_view.clone())]),
+            );
             context.Begin(&self.query);
             context.Draw(3, 0);
             context.End(&self.query);
             context.PSSetShaderResources(0, Some(&[None, None]));
+            context.OMSetRenderTargets(None, None);
             context.Flush();
         }
         let mut visible = 0u32;
-        for _ in 0..8 {
+        let mut poll = || -> Result<Option<bool>> {
             // SAFETY: An occlusion predicate writes one four-byte BOOL. No image resource is mapped.
             let status = unsafe {
                 (context.vtable().GetData)(
@@ -431,10 +456,34 @@ impl CropComparison {
                 )
             };
             if status.0 == 0 {
-                return Ok(visible != 0);
+                return Ok(Some(visible != 0));
             }
             status.ok()?;
-            thread::sleep(Duration::from_micros(500));
+            Ok(None)
+        };
+
+        // Fast yield loop (typically resolves in < 100 us on modern GPUs without sleeping).
+        for _ in 0..4 {
+            if let Some(res) = poll()? {
+                return Ok(res);
+            }
+            thread::yield_now();
+        }
+        // Sub-millisecond wait via high-resolution timer (max 4 * 250 us = 1 ms; never 15.6 ms).
+        if let Some(ref timer) = self.timer {
+            for _ in 0..4 {
+                if let Some(h) = timer.arm(Duration::from_micros(250)) {
+                    // SAFETY: `h` is a valid high-resolution waitable timer handle.
+                    unsafe {
+                        let _ = WaitForSingleObject(h, 2);
+                    }
+                } else {
+                    thread::yield_now();
+                }
+                if let Some(res) = poll()? {
+                    return Ok(res);
+                }
+            }
         }
         // Keep desktop changes visible even if the driver does not complete the query in time.
         Ok(true)
@@ -453,6 +502,7 @@ struct CaptureClient {
     request: CaptureRequest,
     frame: Option<CaptureFrame>,
     unread: bool,
+    suppress_notify: bool,
 }
 
 impl CaptureClient {
@@ -466,6 +516,7 @@ impl CaptureClient {
             },
             frame: None,
             unread: false,
+            suppress_notify: false,
         }
     }
 }
@@ -474,6 +525,7 @@ pub(crate) struct State {
     clients: [Option<CaptureClient>; 2],
     next_generation: u64,
     pub(crate) refresh_epoch: u64,
+    pub(crate) wallpaper_epoch: u64,
     pub(crate) stop: bool,
 }
 
@@ -522,6 +574,30 @@ pub struct CaptureSource(Arc<CaptureWorker>);
 impl CaptureSource {
     pub(crate) fn uses_dwm_visual(&self) -> bool {
         self.0.backend == CaptureBackend::DwmVisual
+    }
+
+    pub(crate) fn request_wallpaper_refresh(&self) {
+        if self.0.backend != CaptureBackend::DwmVisual {
+            return;
+        }
+        let shared = &self.0.shared;
+        if let Ok(mut state) = shared.state.lock() {
+            state.wallpaper_epoch = state.wallpaper_epoch.wrapping_add(1);
+            drop(state);
+            shared.notify();
+        }
+    }
+
+    pub fn request_visual_refresh(&self) {
+        if self.0.backend != CaptureBackend::DwmVisual {
+            return;
+        }
+        let shared = &self.0.shared;
+        if let Ok(mut state) = shared.state.lock() {
+            state.refresh_epoch = state.refresh_epoch.wrapping_add(1);
+            drop(state);
+            shared.notify();
+        }
     }
 
     pub(crate) fn subscribe(&self, hwnd: HWND) -> Option<DockCapture> {
@@ -592,6 +668,7 @@ impl DockCapture {
                 clients: [Some(CaptureClient::new(hwnd, 0)), None],
                 next_generation: 1,
                 refresh_epoch: 0,
+                wallpaper_epoch: 0,
                 stop: false,
             }),
             wake: Condvar::new(),
@@ -636,6 +713,7 @@ impl DockCapture {
                 clients: [Some(CaptureClient::new(hwnd, 0)), None],
                 next_generation: 1,
                 refresh_epoch: 0,
+                wallpaper_epoch: 0,
                 stop: false,
             }),
             wake: Condvar::new(),
@@ -674,6 +752,10 @@ impl DockCapture {
         }
     }
 
+    pub(crate) fn request_wallpaper_refresh(&self) {
+        self.source.request_wallpaper_refresh();
+    }
+
     pub(crate) fn request(&self, region: ScreenRect, capacity: (u32, u32)) {
         let shared = &self.source.0.shared;
         if let Ok(mut state) = shared.state.lock()
@@ -687,21 +769,33 @@ impl DockCapture {
         }
     }
 
+    pub(crate) fn set_suppress_notify(&self, suppress: bool) {
+        if let Ok(mut state) = self.source.0.shared.state.lock()
+            && let Some(client) = &mut state.clients[self.slot]
+            && client.request.generation == self.generation
+        {
+            client.suppress_notify = suppress;
+        }
+    }
+
     pub(crate) fn with_frame<T>(
         &self,
         only_new: bool,
         draw: impl FnOnce(Option<&CaptureFrame>) -> T,
     ) -> Option<T> {
-        let mut state = self.source.0.shared.state.lock().ok()?;
-        let client = state.clients[self.slot]
-            .as_mut()
-            .filter(|client| client.request.generation == self.generation)?;
-        if only_new && !client.unread {
-            return None;
-        }
-        client.unread = false;
-        // Keep the crop pixels and their screen coordinates from the same desktop frame.
-        Some(draw(client.frame.as_ref()))
+        let frame = {
+            let mut state = self.source.0.shared.state.lock().ok()?;
+            let client = state.clients[self.slot]
+                .as_mut()
+                .filter(|client| client.request.generation == self.generation)?;
+            if only_new && !client.unread {
+                return None;
+            }
+            client.unread = false;
+            // Clone only the lightweight Arc handle and release `shared.state` before GPU draw.
+            client.frame.clone()
+        };
+        Some(draw(frame.as_ref()))
     }
 }
 
@@ -760,9 +854,51 @@ impl CaptureRegion {
     }
 }
 
+struct PrivateCrop {
+    texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    size: (u32, u32),
+}
+
+impl PrivateCrop {
+    fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+        let mut texture = None;
+        let mut view = None;
+        // SAFETY: Worker-private VRAM texture (no keyed mutex) used for contention-free GPU diff.
+        unsafe {
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: size.0,
+                    Height: size.1,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut texture),
+            )?;
+            let texture = texture.ok_or(E_FAIL)?;
+            device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+            Ok(Self {
+                texture,
+                view: view.ok_or(E_FAIL)?,
+                size,
+            })
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CropLane {
-    crops: [Option<Arc<SharedCrop>>; 2],
+    crops: [Option<Arc<SharedCrop>>; CROP_SLOTS],
+    last_private: Option<PrivateCrop>,
     active: usize,
     copied: Option<(u64, ScreenRect, u32)>,
     serial: u64,
@@ -771,6 +907,7 @@ pub(crate) struct CropLane {
 impl CropLane {
     pub(crate) fn clear_copied(&mut self) {
         self.copied = None;
+        self.last_private = None;
     }
 
     pub(crate) fn needs_seed(&self, region: CaptureRegion) -> bool {
@@ -789,13 +926,72 @@ impl CropLane {
         comparison: &mut CropComparison,
         cursor: Option<&mut DesktopCursor>,
     ) -> Result<Option<CaptureFrame>> {
+        self.update_with_writer(
+            (device, context),
+            region,
+            comparison,
+            cursor,
+            false,
+            |crop, source, _| {
+                // SAFETY: The source lies inside the acquired DXGI frame and the locked crop holds it.
+                unsafe {
+                    context.CopySubresourceRegion(
+                        &crop.texture,
+                        0,
+                        0,
+                        0,
+                        0,
+                        desktop,
+                        0,
+                        Some(&source),
+                    );
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub(crate) fn update_composited<F>(
+        &mut self,
+        (device, context): (&ID3D11Device, &ID3D11DeviceContext),
+        region: CaptureRegion,
+        comparison: &mut CropComparison,
+        write: F,
+    ) -> Result<Option<CaptureFrame>>
+    where
+        F: FnOnce(&ID3D11RenderTargetView, (u32, u32), (u32, u32)) -> Result<()>,
+    {
+        self.update_with_writer(
+            (device, context),
+            region,
+            comparison,
+            None,
+            true,
+            |crop, source, size| {
+                let rtv = crop.rtv.as_ref().ok_or(E_FAIL)?;
+                write(rtv, (source.left, source.top), size)
+            },
+        )
+    }
+
+    fn update_with_writer<F>(
+        &mut self,
+        (device, context): (&ID3D11Device, &ID3D11DeviceContext),
+        region: CaptureRegion,
+        comparison: &mut CropComparison,
+        cursor: Option<&mut DesktopCursor>,
+        bind_rt: bool,
+        write: F,
+    ) -> Result<Option<CaptureFrame>>
+    where
+        F: FnOnce(&SharedCrop, D3D11_BOX, (u32, u32)) -> Result<()>,
+    {
         let source = region.output.source_box(region.screen);
         let size = (source.right - source.left, source.bottom - source.top);
-        let next = 1 - self.active;
-        if self.crops[next]
-            .as_ref()
-            .is_none_or(|c| c.size.0 < size.0 || c.size.1 < size.1)
-        {
+        let next = (self.active + 1) % CROP_SLOTS;
+        if self.crops[next].as_ref().is_none_or(|c| {
+            c.size.0 < size.0 || c.size.1 < size.1 || (bind_rt && c.rtv.is_none())
+        }) {
             let (w, h) = region.request.capacity;
             let (w, h) = if region.output.rotation % 2 == 1 {
                 (h, w)
@@ -805,34 +1001,70 @@ impl CropLane {
             self.crops[next] = Some(Arc::new(SharedCrop::new(
                 device,
                 (w.max(size.0), h.max(size.1)),
+                bind_rt,
             )?));
         }
         let crop = self.crops[next].as_ref().ok_or(E_FAIL)?;
         let lock = CropLock::acquire(&crop.mutex)?.ok_or(E_FAIL)?;
-        // SAFETY: The source lies inside the acquired DXGI frame and the locked crop holds it.
-        unsafe {
-            context.CopySubresourceRegion(&crop.texture, 0, 0, 0, 0, desktop, 0, Some(&source));
-        }
+        write(crop, source, size)?;
         let key = (
             region.request.generation,
             region.screen,
             region.output.rotation,
         );
+        // Compare against worker-private `last_private` texture — NEVER acquires `previous.mutex`,
+        // eliminating all cross-thread IDXGIKeyedMutex contention with the 120 Hz UI thread!
         let pixels_changed = if self.copied == Some(key)
-            && let Some(previous) = &self.crops[self.active]
-            && let Ok(Some(_read)) = CropLock::acquire(&previous.mutex)
+            && let Some(prev_priv) = &self.last_private
+            && prev_priv.size.0 >= size.0
+            && prev_priv.size.1 >= size.1
         {
             comparison
-                .changed(device, context, previous, crop, size)
-                .ok()
+                .changed(device, context, &prev_priv.view, &crop.view, size)
+                .unwrap_or(true)
         } else {
-            None
-        };
-        let pixels_changed = pixels_changed.unwrap_or_else(|| {
-            // SAFETY: Submit the crop before releasing the acquired DXGI texture.
-            unsafe { context.Flush() };
             true
-        });
+        };
+        if pixels_changed {
+            let needs_priv = self
+                .last_private
+                .as_ref()
+                .is_none_or(|p| p.size.0 < size.0 || p.size.1 < size.1);
+            if needs_priv {
+                let cap = self
+                    .last_private
+                    .as_ref()
+                    .map_or(size, |p| (p.size.0.max(size.0), p.size.1.max(size.1)));
+                if let Ok(priv_crop) = PrivateCrop::new(device, cap) {
+                    self.last_private = Some(priv_crop);
+                }
+            }
+            if let Some(priv_crop) = &self.last_private {
+                let copy_box = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: size.0,
+                    bottom: size.1,
+                    back: 1,
+                };
+                // SAFETY: Both textures are at least `size` and `lock` covers `crop.texture`.
+                unsafe {
+                    context.CopySubresourceRegion(
+                        &priv_crop.texture,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &crop.texture,
+                        0,
+                        Some(&copy_box),
+                    );
+                }
+            }
+            // SAFETY: Flush the crop write + private copy before releasing the keyed mutex.
+            unsafe { context.Flush() };
+        }
         drop(lock);
         if !pixels_changed {
             return Ok(None);
@@ -891,7 +1123,7 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
                     .map(|dup| (dup, info))
             });
             for lane in &mut lanes {
-                lane.copied = None;
+                lane.clear_copied();
             }
             cursor = DesktopCursor::default();
         }
@@ -1009,28 +1241,36 @@ pub(crate) fn publish_crop(
     request: CaptureRequest,
     frame: CaptureFrame,
 ) {
-    let Ok(mut state) = shared.state.lock() else {
-        return;
-    };
-    let Some(client) = &mut state.clients[slot] else {
-        return;
-    };
-    if client.request.generation != request.generation {
-        return;
-    }
-    client.frame = Some(frame);
-    if !client.unread {
+    let post_hwnd = {
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
+        let Some(client) = &mut state.clients[slot] else {
+            return;
+        };
+        if client.request.generation != request.generation {
+            return;
+        }
+        client.frame = Some(frame);
+        let notify = !client.unread && !client.suppress_notify;
         client.unread = true;
-        // SAFETY: The client's capture handle unregisters before its HWND is destroyed.
+        notify.then_some(request.hwnd)
+    };
+    if let Some(hwnd_raw) = post_hwnd {
+        // SAFETY: `PostMessageW` runs outside `shared.state` lock; client unregisters before destroy.
         if unsafe {
             PostMessageW(
-                Some(HWND(request.hwnd as *mut c_void)),
+                Some(HWND(hwnd_raw as *mut c_void)),
                 WM_APP_LIVE_FRAME,
                 WPARAM(0),
                 LPARAM(0),
             )
         }
         .is_err()
+            && let Ok(mut state) = shared.state.lock()
+            && state.clients[slot]
+                .as_ref()
+                .is_some_and(|c| c.request.generation == request.generation)
         {
             state.clients[slot] = None;
         }
@@ -1168,5 +1408,95 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn crop_lane_triple_buffers_without_locking_active_slot_and_compares_sub_millisecond() {
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D11::{D3D11_SUBRESOURCE_DATA, D3D11_USAGE_IMMUTABLE};
+
+        let Some((device, context)) = DCompContext::create_hardware(None) else {
+            return;
+        };
+        let mut comparison = CropComparison::new(&device).expect("CropComparison");
+        let mut lane = CropLane::default();
+        let make_tex = |bgra: u32| -> ID3D11Texture2D {
+            let pixels = vec![bgra; 64 * 64];
+            let mut tex = None;
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: 64 * 4,
+                SysMemSlicePitch: 0,
+            };
+            unsafe {
+                device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: 64,
+                            Height: 64,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_IMMUTABLE,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            ..Default::default()
+                        },
+                        Some(&init),
+                        Some(&mut tex),
+                    )
+                    .expect("src tex");
+            }
+            tex.unwrap()
+        };
+
+        let region = CaptureRegion::new(
+            CaptureRequest {
+                hwnd: 0,
+                generation: 1,
+                requested: ScreenRect::new(0, 0, 64, 64),
+                capacity: (64, 64),
+            },
+            CaptureOutput {
+                bounds: ScreenRect::new(0, 0, 64, 64),
+                rotation: 0,
+            },
+        )
+        .expect("region");
+
+        let tex_a = make_tex(0xFF_204080);
+        let tex_b = make_tex(0xFF_804020);
+
+        let f1 = lane
+            .update((&device, &context), &tex_a, region, &mut comparison, None)
+            .expect("frame 1")
+            .expect("first frame publishes");
+
+        // Hold the active slot's keyed mutex as if the 120 Hz UI thread is mid-draw.
+        let _ui_hold = CropLock::acquire(&f1.crop.mutex)
+            .expect("ui lock")
+            .expect("ui acquired");
+
+        // Identical frame must NOT block on `f1.crop.mutex` and must resolve well under 15.6 ms.
+        let t0 = Instant::now();
+        let dup = lane
+            .update((&device, &context), &tex_a, region, &mut comparison, None)
+            .expect("identical frame");
+        assert!(dup.is_none(), "identical frame must return None");
+        assert!(
+            t0.elapsed() < Duration::from_millis(12),
+            "CropComparison took {:?} (must never hit 15.6 ms OS timer tick)",
+            t0.elapsed()
+        );
+
+        // Changed frame must publish into the next triple-buffer slot while UI still holds `f1`!
+        let f2 = lane
+            .update((&device, &context), &tex_b, region, &mut comparison, None)
+            .expect("changed frame")
+            .expect("changed frame must publish without waiting on active slot");
+        assert_ne!(f1.slot, f2.slot);
     }
 }

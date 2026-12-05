@@ -23,6 +23,9 @@ use windows::Win32::Graphics::Gdi::{
     ScreenToClient, SelectObject, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RegGetValueW,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
@@ -94,6 +97,7 @@ pub enum FinderWindowEvent {
     Char(char),
     Resized { width: u32, height: u32, dpi_scale: f32 },
     FocusChanged(bool),
+    SystemThemeChanged(bool),
     ExternalDrop(Vec<PathBuf>),
     WorkerWake,
     AnimationTick,
@@ -119,7 +123,6 @@ pub enum FinderMenuAction {
     OpenInTerminal,
     RevealInExplorer,
     Properties,
-    ToggleTheme,
     ToggleHidden,
     ToggleFoldersFirst,
     NewTab,
@@ -137,7 +140,8 @@ pub struct FinderMenuSpec {
     pub can_create_folder: bool,
     pub show_hidden: bool,
     pub folders_first: bool,
-    pub dark_mode: bool,
+    /// Theme of the Liquid Glass context menu (synced with the Dock, independent of Windows app theme).
+    pub glass_dark_mode: bool,
     /// Bitmask for the 7 macOS tag colors (bit 0 = Red .. bit 6 = Gray).
     pub active_tags_mask: u8,
 }
@@ -291,6 +295,7 @@ pub struct FinderWindow {
     pending_external_drag: Option<(Vec<PathBuf>, bool)>,
     vsync_pacer: DwmVsyncPacer,
     anim_active: bool,
+    last_system_dark_mode: bool,
     tracking_leave: bool,
     _ole: Option<OleInitGuard>,
 }
@@ -397,6 +402,7 @@ impl FinderWindow {
             pending_external_drag: None,
             vsync_pacer,
             anim_active: false,
+            last_system_dark_mode: dark_mode,
             tracking_leave: false,
             _ole: ole,
         };
@@ -725,7 +731,6 @@ impl PendingFinderMenu {
         const ID_TERMINAL: u32 = 110;
         const ID_EXPLORER: u32 = 111;
         const ID_PROPS: u32 = 112;
-        const ID_THEME: u32 = 113;
         const ID_HIDDEN: u32 = 114;
         const ID_FOLDERS_FIRST: u32 = 115;
         const ID_NEW_TAB: u32 = 116;
@@ -791,18 +796,6 @@ impl PendingFinderMenu {
                 GlassMenuIcon::QuickLook,
                 Some("Ctrl+H"),
                 spec.show_hidden,
-                false,
-            ));
-            entries.push(item(
-                ID_THEME,
-                if spec.dark_mode {
-                    "Switch to Light Mode"
-                } else {
-                    "Switch to Dark Mode"
-                },
-                GlassMenuIcon::Appearance,
-                Some("Ctrl+D"),
-                false,
                 false,
             ));
             entries.push(GlassMenuEntry::Separator);
@@ -935,21 +928,9 @@ impl PendingFinderMenu {
                 spec.show_hidden,
                 false,
             ));
-            entries.push(item(
-                ID_THEME,
-                if spec.dark_mode {
-                    "Switch to Light Mode"
-                } else {
-                    "Switch to Dark Mode"
-                },
-                GlassMenuIcon::Appearance,
-                Some("Ctrl+D"),
-                false,
-                false,
-            ));
         }
 
-        let theme = DockTheme::from_mode(if spec.dark_mode {
+        let theme = DockTheme::from_mode(if spec.glass_dark_mode {
             DockThemeMode::Dark
         } else {
             DockThemeMode::Light
@@ -983,7 +964,6 @@ impl PendingFinderMenu {
             ID_TERMINAL => Some(FinderMenuAction::OpenInTerminal),
             ID_EXPLORER => Some(FinderMenuAction::RevealInExplorer),
             ID_PROPS => Some(FinderMenuAction::Properties),
-            ID_THEME => Some(FinderMenuAction::ToggleTheme),
             ID_HIDDEN => Some(FinderMenuAction::ToggleHidden),
             ID_FOLDERS_FIRST => Some(FinderMenuAction::ToggleFoldersFirst),
             ID_NEW_TAB => Some(FinderMenuAction::NewTab),
@@ -1061,6 +1041,59 @@ pub mod vk {
     pub const NUMPAD0: u16 = VK_NUMPAD0.0;
 }
 
+pub(crate) fn apps_use_light_theme_dword_is_dark(dword: u32) -> bool {
+    dword == 0
+}
+
+/// Reads Windows' App Theme (`HKCU\...\Personalize\AppsUseLightTheme`) with strict `REG_DWORD`
+/// validation (`0` = Dark, non-zero or missing = Light fallback).
+pub fn windows_apps_use_dark_theme() -> bool {
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut val: u32 = 1;
+    let mut cb_data: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Standard read-only registry query for Windows app theme preference.
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            Some(&mut reg_type),
+            Some((&raw mut val).cast()),
+            Some(&mut cb_data),
+        )
+    }
+    .is_ok();
+    if ok && reg_type == REG_DWORD && cb_data == std::mem::size_of::<u32>() as u32 {
+        apps_use_light_theme_dword_is_dark(val)
+    } else {
+        false
+    }
+}
+
+pub(crate) fn is_immersive_color_section(section: Option<&str>) -> bool {
+    match section {
+        None => true,
+        Some(sec) => sec.eq_ignore_ascii_case("ImmersiveColorSet"),
+    }
+}
+
+fn is_immersive_color_or_null(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return true;
+    }
+    let ptr = lparam.0 as *const u16;
+    let mut len = 0usize;
+    // SAFETY: `WM_SETTINGCHANGE` `lparam` points to a NUL-terminated UTF-16 string inside WndProc.
+    let section = unsafe {
+        while len < 128 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    };
+    is_immersive_color_section(Some(&section))
+}
+
 unsafe extern "system" fn finder_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1103,6 +1136,11 @@ unsafe extern "system" fn finder_wnd_proc(
         // coalesced `DwmVsyncPacer` pending flag is NEVER stranded at `true`!
         if matches!(msg, WM_APP_FINDER_WAKE | WM_APP_FINDER_VSYNC) {
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
+        if msg == WM_SETTINGCHANGE && is_immersive_color_or_null(lparam) {
+            // SAFETY: `lparam` pointer is transient; re-post `(0, 0)` safely.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1207,6 +1245,14 @@ unsafe extern "system" fn finder_wnd_proc(
         WM_SETTINGCHANGE => {
             if let Some(ref mut hb) = ctx.window.host_backdrop {
                 let _ = hb.refresh_transparency();
+            }
+            if is_immersive_color_or_null(lparam) {
+                let dark = windows_apps_use_dark_theme();
+                if dark != ctx.window.last_system_dark_mode {
+                    ctx.window.last_system_dark_mode = dark;
+                    ctx.handler
+                        .on_event(ctx.window, FinderWindowEvent::SystemThemeChanged(dark));
+                }
             }
             LRESULT(0)
         }
@@ -1413,5 +1459,27 @@ unsafe extern "system" fn finder_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apps_use_light_theme_dword_maps_zero_to_dark_and_nonzero_to_light() {
+        assert!(apps_use_light_theme_dword_is_dark(0));
+        assert!(!apps_use_light_theme_dword_is_dark(1));
+        assert!(!apps_use_light_theme_dword_is_dark(2));
+    }
+
+    #[test]
+    fn immersive_color_filter_accepts_null_and_immersive_color_set_only() {
+        assert!(is_immersive_color_section(None));
+        assert!(is_immersive_color_section(Some("ImmersiveColorSet")));
+        assert!(is_immersive_color_section(Some("immersivecolorset")));
+        assert!(!is_immersive_color_section(Some("Environment")));
+        assert!(!is_immersive_color_section(Some("intl")));
+        assert!(!is_immersive_color_section(Some("Policy")));
     }
 }

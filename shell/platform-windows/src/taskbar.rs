@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use shell_core::{MonitorMetrics, ScreenRect};
 use shell_ports::PortError;
@@ -11,7 +12,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible,
-    SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOW, ShowWindow, SystemParametersInfoW,
+    SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOW, ShowWindow, ShowWindowAsync,
+    SystemParametersInfoW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -32,44 +34,19 @@ impl Drop for OwnedRegKey {
     }
 }
 
-/// Crash-safe RAII controller that hides the Windows taskbar while Mako Shell is active
-/// and guarantees restoration on normal exit, logoff, or process crash/termination.
-#[derive(Default)]
-pub struct TaskbarReplacementGuard {
-    active: bool,
-    original_work_area: Option<ScreenRect>,
-    watcher_spawned: bool,
-}
+/// Thread-safe handle used by `AsyncWindowTracker` to gently re-hide the Windows taskbar
+/// without racing `TaskbarReplacementGuard::activate()` or `restore()`.
+#[derive(Clone)]
+pub struct TaskbarEnforceHandle(Arc<Mutex<bool>>);
 
-impl TaskbarReplacementGuard {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// Hides the Windows taskbar(s), reclaims full screen work area for maximized windows,
-    /// and spawns a 0%-CPU kernel-wait `shell-recovery.exe --watch-pid` failsafe.
-    pub fn activate(&mut self, monitor: MonitorMetrics) {
-        if self.original_work_area.is_none() && !monitor.work_area.is_empty() {
-            self.original_work_area = Some(monitor.work_area);
-        }
-
-        set_all_taskbars_visible(false);
-        set_work_area(monitor.screen_rect);
-        self.active = true;
-
-        if !self.watcher_spawned {
-            self.watcher_spawned = spawn_recovery_watcher(self.original_work_area);
-        }
-    }
-
-    /// Gently re-hides `Shell_TrayWnd` if Windows popped it back up (e.g. after Start Menu closed),
-    /// while NEVER interfering while Start Menu or the taskbar itself is actively focused.
+impl TaskbarEnforceHandle {
+    /// Gently re-hides `Shell_TrayWnd` asynchronously if Windows popped it back up (e.g. after
+    /// Start Menu closed), serialized with `activate()` / `restore()` to prevent TOCTOU races.
     pub fn enforce_hidden_if_unfocused(&self) {
-        if !self.active {
+        let Ok(active) = self.0.lock() else {
+            return;
+        };
+        if !*active {
             return;
         }
         // SAFETY: Read-only foreground class check to avoid interfering with Start Menu.
@@ -89,25 +66,84 @@ impl TaskbarReplacementGuard {
             }
         }
 
-        // SAFETY: Checks whether the primary taskbar became visible again and hides it.
+        // SAFETY: Checks whether the primary taskbar became visible again and hides it asynchronously.
         if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
             && !tray.is_invalid()
             && unsafe { IsWindowVisible(tray) }.as_bool()
         {
-            set_all_taskbars_visible(false);
+            set_all_taskbars_visible_async(false);
+        }
+    }
+}
+
+/// Crash-safe RAII controller that hides the Windows taskbar while Mako Shell is active
+/// and guarantees restoration on normal exit, logoff, or process crash/termination.
+pub struct TaskbarReplacementGuard {
+    active: Arc<Mutex<bool>>,
+    original_work_area: Option<ScreenRect>,
+    watcher_spawned: bool,
+}
+
+impl Default for TaskbarReplacementGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskbarReplacementGuard {
+    pub fn new() -> Self {
+        Self {
+            active: Arc::new(Mutex::new(false)),
+            original_work_area: None,
+            watcher_spawned: false,
         }
     }
 
-    /// Immediately restores the Windows taskbar and original desktop work area.
+    pub fn enforce_handle(&self) -> TaskbarEnforceHandle {
+        TaskbarEnforceHandle(Arc::clone(&self.active))
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.lock().map(|g| *g).unwrap_or(false)
+    }
+
+    /// Hides the Windows taskbar(s), reclaims full screen work area for maximized windows,
+    /// and spawns a 0%-CPU kernel-wait `shell-recovery.exe --watch-pid` failsafe.
+    pub fn activate(&mut self, monitor: MonitorMetrics) {
+        if self.original_work_area.is_none() && !monitor.work_area.is_empty() {
+            self.original_work_area = Some(monitor.work_area);
+        }
+
+        if let Ok(mut active) = self.active.lock() {
+            set_all_taskbars_visible(false);
+            set_work_area(monitor.screen_rect);
+            *active = true;
+        }
+
+        if !self.watcher_spawned {
+            self.watcher_spawned = spawn_recovery_watcher(self.original_work_area);
+        }
+    }
+
+    /// Gently re-hides `Shell_TrayWnd` if Windows popped it back up (e.g. after Start Menu closed),
+    /// while NEVER interfering while Start Menu or the taskbar itself is actively focused.
+    pub fn enforce_hidden_if_unfocused(&self) {
+        self.enforce_handle().enforce_hidden_if_unfocused();
+    }
+
+    /// Immediately restores the Windows taskbar and original desktop work area synchronously.
     pub fn restore(&mut self) {
-        if !self.active {
+        let Ok(mut active) = self.active.lock() else {
+            return;
+        };
+        if !*active {
             return;
         }
+        *active = false;
         set_all_taskbars_visible(true);
         if let Some(orig) = self.original_work_area {
             set_work_area(orig);
         }
-        self.active = false;
     }
 }
 
@@ -117,16 +153,26 @@ impl Drop for TaskbarReplacementGuard {
     }
 }
 
-fn set_all_taskbars_visible(visible: bool) {
+fn set_all_taskbars_visible_impl(visible: bool, async_show: bool) {
     let cmd = if visible { SW_SHOW } else { SW_HIDE };
 
+    let apply = |hwnd: HWND| {
+        // SAFETY: Shows or hides taskbar window without terminating explorer.exe.
+        unsafe {
+            if async_show {
+                let _ = ShowWindowAsync(hwnd, cmd);
+            } else {
+                let _ = ShowWindow(hwnd, cmd);
+            }
+        }
+    };
+
     // Primary Windows taskbar (`Shell_TrayWnd`).
-    // SAFETY: Standard Win32 `FindWindowW` + `ShowWindow` on Explorer taskbar chrome.
+    // SAFETY: Standard Win32 `FindWindowW` on Explorer taskbar chrome.
     if let Ok(hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
         && !hwnd.is_invalid()
     {
-        // SAFETY: Shows or hides taskbar window without terminating explorer.exe.
-        let _ = unsafe { ShowWindow(hwnd, cmd) };
+        apply(hwnd);
     }
 
     // Secondary monitor taskbars (`Shell_SecondaryTrayWnd`) — enumerate all of them.
@@ -141,10 +187,17 @@ fn set_all_taskbars_visible(visible: bool) {
         if next.is_invalid() {
             break;
         }
-        // SAFETY: Shows or hides secondary monitor taskbar.
-        let _ = unsafe { ShowWindow(next, cmd) };
+        apply(next);
         prev = next;
     }
+}
+
+fn set_all_taskbars_visible(visible: bool) {
+    set_all_taskbars_visible_impl(visible, false);
+}
+
+fn set_all_taskbars_visible_async(visible: bool) {
+    set_all_taskbars_visible_impl(visible, true);
 }
 
 fn set_work_area(rect: ScreenRect) {

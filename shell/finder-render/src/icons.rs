@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use finder_core::{FileKind, FinderTheme, SidebarIconKind, SpecialFolderGlyph};
+use finder_core::{FileKind, FinderTheme, FinderThemeMode, SidebarIconKind, SpecialFolderGlyph};
 use shell_core::IconBitmap;
 use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
@@ -108,7 +108,7 @@ impl FileIconVariant {
 /// Pre-rasterized icon & alpha-mask atlas rebuilt only when DPI scale changes.
 pub struct MacIconAtlas {
     cached_scale_q: u16,
-    folders: HashMap<(SpecialFolderGlyph, u32), IconBitmap>,
+    folders: HashMap<(SpecialFolderGlyph, u32, FinderThemeMode), IconBitmap>,
     file_fallbacks: HashMap<(FileIconVariant, u32), IconBitmap>,
     sidebar_masks: HashMap<(SidebarIconKind, u32), Vec<u8>>,
     toolbar_masks: HashMap<(ToolbarIconKind, u32), Vec<u8>>,
@@ -150,7 +150,7 @@ impl MacIconAtlas {
     ) -> &IconBitmap {
         let sz = size.clamp(14, 128);
         self.folders
-            .entry((glyph, sz))
+            .entry((glyph, sz, theme.mode))
             .or_insert_with(|| render_macos_folder(glyph, sz, theme))
     }
 
@@ -1465,5 +1465,26 @@ mod tests {
         assert_eq!(framed_pdf.bgra_premul[32 * 64 + 32] >> 24, 255);
         // Top-right corner is clipped by the dog-ear diagonal
         assert_eq!(framed_pdf.bgra_premul[8 * 64 + 54] >> 24, 0);
+    }
+
+    #[test]
+    fn folder_icon_cache_distinguishes_dark_and_light_themes() {
+        let mut atlas = MacIconAtlas::new();
+        atlas.ensure_scale(1.0);
+        let dark_theme = FinderTheme::from_mode(FinderThemeMode::Dark);
+        let light_theme = FinderTheme::from_mode(FinderThemeMode::Light);
+        let dark_pixels = atlas
+            .folder_icon(SpecialFolderGlyph::Desktop, 48, &dark_theme)
+            .bgra_premul
+            .clone();
+        let light_pixels = atlas
+            .folder_icon(SpecialFolderGlyph::Desktop, 48, &light_theme)
+            .bgra_premul
+            .clone();
+        assert_eq!(atlas.folders.len(), 2);
+        assert_ne!(
+            dark_pixels, light_pixels,
+            "dark and light themes must cache distinct folder palettes"
+        );
     }
 }

@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+    THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -30,12 +31,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetTimer,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SPI_SETDESKPATTERN,
+    SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -44,8 +46,9 @@ use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
 use crate::dock_capture::CaptureSource;
 use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu_with_capture};
 use crate::hotkey::EMERGENCY_HOTKEY_ID;
+use crate::icons::WM_APP_ICON_READY;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
-use crate::tracker::WM_APP_WINDOWS_DIRTY;
+use crate::tracker::WM_APP_WINDOWS_READY;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
@@ -82,7 +85,8 @@ pub enum DockWindowEvent {
     AnimationTick,
     LiveFrameReady,
     HeartbeatTick,
-    WindowsDirty,
+    WindowsReady,
+    IconsReady,
     IpcWake,
     DisplayOrWallpaperChanged,
     EmergencyExitHotkey,
@@ -540,6 +544,7 @@ pub struct LayeredDockWindow {
     dib: Option<LayeredDib>,
     vsync_pacer: DwmVsyncPacer,
     scene_animating: bool,
+    saved_thread_priority: Option<i32>,
     tracking_mouse_leave: bool,
     pending_context_menu: Option<PendingContextMenu>,
     context_menu_open: bool,
@@ -704,6 +709,7 @@ impl LayeredDockWindow {
             dib: None,
             vsync_pacer,
             scene_animating: false,
+            saved_thread_priority: None,
             tracking_mouse_leave: false,
             pending_context_menu: None,
             context_menu_open: false,
@@ -729,6 +735,12 @@ impl LayeredDockWindow {
 
     pub fn gpu_glass_error(&self) -> Option<&str> {
         self.gpu_glass_error.as_deref()
+    }
+
+    pub fn capture_source(&self) -> Option<CaptureSource> {
+        self.gpu_glass
+            .as_deref()
+            .and_then(GpuDockGlass::capture_source)
     }
 
     pub fn present_gpu_scene(
@@ -768,6 +780,14 @@ impl LayeredDockWindow {
     pub fn refresh_live_capture(&self) {
         if let Some(glass) = &self.gpu_glass {
             glass.refresh_capture();
+        }
+    }
+
+    /// Triggers an asynchronous refresh of the monitor's GPU wallpaper texture for the
+    /// `DwmVisual` capture backend (no-op for DXGI Duplication).
+    pub fn refresh_wallpaper(&self) {
+        if let Some(glass) = &self.gpu_glass {
+            glass.refresh_wallpaper();
         }
     }
 
@@ -981,14 +1001,38 @@ impl LayeredDockWindow {
     /// while animating and sleep at 0.00% CPU when settled.
     pub fn set_animating(&mut self, animating: bool) {
         self.scene_animating = animating;
+        if let Some(glass) = &self.gpu_glass {
+            glass.set_suppress_live_notify(animating);
+        }
         self.refresh_pacer();
     }
 
-    fn refresh_pacer(&self) {
-        self.vsync_pacer.set_active(
-            self.scene_animating
-                || self.gpu_glass.as_ref().is_some_and(|glass| glass.needs_animation()),
-        );
+    fn refresh_pacer(&mut self) {
+        let animating = self.scene_animating
+            || self
+                .gpu_glass
+                .as_ref()
+                .is_some_and(|glass| glass.needs_animation());
+        self.vsync_pacer.set_active(animating);
+
+        // Centralize UI thread priority boost so Dock animations and context menus never fight
+        // over `SetThreadPriority` or leave the Dock elevated at idle.
+        let want_boost = self.context_menu_open || animating;
+        if want_boost && self.saved_thread_priority.is_none() {
+            // SAFETY: Queries and boosts this UI thread's priority temporarily while animating.
+            unsafe {
+                let prev = GetThreadPriority(GetCurrentThread());
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                self.saved_thread_priority = Some(prev);
+            }
+        } else if !want_boost
+            && let Some(prev) = self.saved_thread_priority.take()
+        {
+            // SAFETY: Restores the previous thread priority saved above.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prev));
+            }
+        }
     }
 
     fn move_glass_pointer(&mut self, x: f32, y: f32, pressed: bool) {
@@ -1064,13 +1108,18 @@ impl LayeredDockWindow {
             }
             let pending = ctx.borrow_mut().window.pending_context_menu.take();
             if let Some(menu) = pending {
-                ctx.borrow_mut().window.context_menu_open = true;
+                {
+                    let mut context = ctx.borrow_mut();
+                    context.window.context_menu_open = true;
+                    context.window.refresh_pacer();
+                }
                 // The popup pumps messages from this thread. Run it with no handler or window
                 // borrow held so Dock animation/input can still process queued messages.
                 let action = menu.show();
                 let mut context = ctx.borrow_mut();
                 let WndProcContext { window, handler } = &mut *context;
                 window.context_menu_open = false;
+                window.refresh_pacer();
                 if let Some(action) = action {
                     handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
                 }
@@ -1198,6 +1247,12 @@ impl PendingContextMenu {
 impl Drop for LayeredDockWindow {
     fn drop(&mut self) {
         self.vsync_pacer.set_active(false);
+        if let Some(prev) = self.saved_thread_priority.take() {
+            // SAFETY: Restores original UI thread priority on window teardown.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prev));
+            }
+        }
         // Drop DirectComposition surface cleanly BEFORE destroying the HWND.
         self.gpu_glass = None;
         self.dcomp_surface = None;
@@ -1236,6 +1291,71 @@ struct WndProcContext<'a> {
     handler: &'a mut dyn DockWindowHandler,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingChangeScope {
+    pub(crate) wallpaper_or_color: bool,
+    pub(crate) display_or_workarea: bool,
+}
+
+pub(crate) fn classify_setting_change_parts(
+    spi: usize,
+    section: Option<&str>,
+) -> SettingChangeScope {
+    if spi == SPI_SETDESKWALLPAPER.0 as usize || spi == SPI_SETDESKPATTERN.0 as usize {
+        return SettingChangeScope {
+            wallpaper_or_color: true,
+            display_or_workarea: false,
+        };
+    }
+    if spi == SPI_SETWORKAREA.0 as usize {
+        return SettingChangeScope {
+            wallpaper_or_color: false,
+            display_or_workarea: true,
+        };
+    }
+    if let Some(sec) = section {
+        let relevant_wp = sec.eq_ignore_ascii_case("Desktop")
+            || sec.eq_ignore_ascii_case(r"Control Panel\Desktop")
+            || sec.eq_ignore_ascii_case(r"Control Panel\Colors")
+            || sec.eq_ignore_ascii_case("ImmersiveColorSet")
+            || sec.eq_ignore_ascii_case("WindowsThemeElement");
+        return SettingChangeScope {
+            wallpaper_or_color: relevant_wp,
+            display_or_workarea: false,
+        };
+    }
+    if spi == 0 {
+        return SettingChangeScope {
+            wallpaper_or_color: true,
+            display_or_workarea: true,
+        };
+    }
+    SettingChangeScope {
+        wallpaper_or_color: false,
+        display_or_workarea: false,
+    }
+}
+
+pub(crate) fn is_relevant_setting_change(wparam: WPARAM, lparam: LPARAM) -> SettingChangeScope {
+    let section_owned = if lparam.0 != 0 {
+        let ptr = lparam.0 as *const u16;
+        let mut len = 0usize;
+        // SAFETY: `WM_SETTINGCHANGE` `lparam` points to a NUL-terminated UTF-16 section name
+        // while inside the window procedure; cap scan at 128 code units.
+        unsafe {
+            while len < 128 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                ptr, len,
+            )))
+        }
+    } else {
+        None
+    };
+    classify_setting_change_parts(wparam.0, section_owned.as_deref())
+}
+
 unsafe extern "system" fn dock_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1253,14 +1373,25 @@ unsafe extern "system" fn dock_wnd_proc(
     let cell = unsafe { &*(raw as *const RefCell<WndProcContext<'_>>) };
     let Ok(mut context) = cell.try_borrow_mut() else {
         // SetWindowPos and other synchronous Win32 calls may reenter the window procedure.
-        if matches!(msg, WM_APP_LIVE_FRAME | WM_APP_ANIM_VSYNC) {
+        if matches!(
+            msg,
+            WM_APP_LIVE_FRAME | WM_APP_ANIM_VSYNC | WM_APP_WINDOWS_READY | WM_APP_ICON_READY
+        ) {
             // The producer coalesces this message until the UI consumes it.
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
-        if matches!(msg, WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED) {
-            // SAFETY: The app only needs the notification. Pointer-valued message data is transient.
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+        if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SYSCOLORCHANGE) {
+            // SAFETY: Re-posts the exact display/color notification asynchronously.
+            let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
+        if msg == WM_SETTINGCHANGE {
+            let scope = is_relevant_setting_change(wparam, lparam);
+            if scope.wallpaper_or_color || scope.display_or_workarea {
+                // SAFETY: Pointer-valued `lparam` is transient, so re-post `(0, 0)` only when relevant.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+            }
             return LRESULT(0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1367,18 +1498,49 @@ unsafe extern "system" fn dock_wnd_proc(
                 .on_event(ctx.window, DockWindowEvent::LiveFrameReady);
             return LRESULT(0);
         }
-        WM_APP_WINDOWS_DIRTY => {
+        WM_APP_WINDOWS_READY => {
             ctx.handler
-                .on_event(ctx.window, DockWindowEvent::WindowsDirty);
+                .on_event(ctx.window, DockWindowEvent::WindowsReady);
+            return LRESULT(0);
+        }
+        WM_APP_ICON_READY => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::IconsReady);
             return LRESULT(0);
         }
         WM_APP_DOCK_IPC => {
             ctx.handler.on_event(ctx.window, DockWindowEvent::IpcWake);
             return LRESULT(0);
         }
-        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            ctx.handler
-                .on_event(ctx.window, DockWindowEvent::DisplayOrWallpaperChanged);
+        WM_SYSCOLORCHANGE => {
+            if hwnd == ctx.window.hwnd {
+                ctx.window.refresh_wallpaper();
+            }
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if hwnd == ctx.window.hwnd {
+                ctx.window.refresh_wallpaper();
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::DisplayOrWallpaperChanged);
+            }
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            if hwnd != ctx.window.hwnd {
+                return LRESULT(0);
+            }
+            let scope = is_relevant_setting_change(wparam, lparam);
+            if !scope.wallpaper_or_color && !scope.display_or_workarea {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            if scope.wallpaper_or_color {
+                ctx.window.refresh_wallpaper();
+            }
+            if scope.display_or_workarea {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::DisplayOrWallpaperChanged);
+            }
             return LRESULT(0);
         }
         WM_HOTKEY => {
@@ -1408,4 +1570,67 @@ unsafe extern "system" fn dock_wnd_proc(
 
     // SAFETY: Standard fallback window procedure.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_change_filter_routes_wallpaper_workarea_and_ignores_noise() {
+        assert_eq!(
+            classify_setting_change_parts(SPI_SETDESKWALLPAPER.0 as usize, None),
+            SettingChangeScope {
+                wallpaper_or_color: true,
+                display_or_workarea: false,
+            }
+        );
+        assert_eq!(
+            classify_setting_change_parts(SPI_SETDESKPATTERN.0 as usize, None),
+            SettingChangeScope {
+                wallpaper_or_color: true,
+                display_or_workarea: false,
+            }
+        );
+        assert_eq!(
+            classify_setting_change_parts(SPI_SETWORKAREA.0 as usize, None),
+            SettingChangeScope {
+                wallpaper_or_color: false,
+                display_or_workarea: true,
+            }
+        );
+        for section in [
+            "Desktop",
+            "Control Panel\\Desktop",
+            "Control Panel\\Colors",
+            "ImmersiveColorSet",
+            "WindowsThemeElement",
+        ] {
+            assert_eq!(
+                classify_setting_change_parts(0, Some(section)),
+                SettingChangeScope {
+                    wallpaper_or_color: true,
+                    display_or_workarea: false,
+                },
+                "section={section}"
+            );
+        }
+        assert_eq!(
+            classify_setting_change_parts(0, None),
+            SettingChangeScope {
+                wallpaper_or_color: true,
+                display_or_workarea: true,
+            }
+        );
+        for noise in ["Environment", "intl", "Policy", "Font"] {
+            assert_eq!(
+                classify_setting_change_parts(0, Some(noise)),
+                SettingChangeScope {
+                    wallpaper_or_color: false,
+                    display_or_workarea: false,
+                },
+                "noise={noise}"
+            );
+        }
+    }
 }

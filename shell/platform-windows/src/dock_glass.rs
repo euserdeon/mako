@@ -34,7 +34,8 @@ use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
-    CaptureBackend, CaptureFrame, CaptureSource, CropLock, DockCapture, SharedCrop, intersection,
+    CROP_SLOTS, CaptureBackend, CaptureFrame, CaptureSource, CropLock, DockCapture, SharedCrop,
+    intersection,
 };
 use crate::probe_dwm_visual::{capture_log, set_excluded_from_live_preview};
 
@@ -418,6 +419,7 @@ impl LuminanceMeter {
 /// A single icon slot submitted for zero-CPU GPU quad rendering on the Dock.
 pub struct GpuDockIcon<'a> {
     pub key: u64,
+    pub generation: u64,
     pub bitmap: Option<&'a IconBitmap>,
     pub rect: [f32; 4],
     pub dot: Option<([f32; 2], f32, u32)>,
@@ -442,6 +444,7 @@ struct CachedIconTexture {
     view: ID3D11ShaderResourceView,
     size: (u32, u32),
     ptr: usize,
+    generation: u64,
     last_frame: u64,
 }
 
@@ -608,7 +611,9 @@ impl GpuForeground {
                     let size = (bmp.width, bmp.height);
                     let ptr = bmp.bgra_premul.as_ptr() as usize;
                     let needs_upload = self.cache.get(&item.key).is_none_or(|entry| {
-                        entry.size != size || entry.ptr != ptr
+                        entry.generation != item.generation
+                            || entry.size != size
+                            || entry.ptr != ptr
                     });
                     if needs_upload {
                         let srv = Self::upload_icon(device, context, bmp).ok()?;
@@ -618,6 +623,7 @@ impl GpuForeground {
                                 view: srv.clone(),
                                 size,
                                 ptr,
+                                generation: item.generation,
                                 last_frame: frame,
                             },
                         );
@@ -748,7 +754,7 @@ pub(crate) struct GpuDockGlass {
     program: Program,
     foreground: GpuForeground,
     canvas_size: (u32, u32),
-    crops: [Option<RenderCrop>; 2],
+    crops: [Option<RenderCrop>; CROP_SLOTS],
     canvas: ScreenRect,
     constants: Constants,
     uploaded: Option<Constants>,
@@ -827,7 +833,7 @@ impl GpuDockGlass {
             program,
             foreground,
             canvas_size: size,
-            crops: [None, None],
+            crops: std::array::from_fn(|_| None),
             canvas,
             constants: Constants::default(),
             uploaded: None,
@@ -933,6 +939,18 @@ impl GpuDockGlass {
     pub(crate) fn refresh_capture(&self) {
         if let Some(capture) = &self.capture {
             capture.request_visual_refresh();
+        }
+    }
+
+    pub(crate) fn refresh_wallpaper(&self) {
+        if let Some(capture) = &self.capture {
+            capture.request_wallpaper_refresh();
+        }
+    }
+
+    pub(crate) fn set_suppress_live_notify(&self, suppress: bool) {
+        if let Some(capture) = &self.capture {
+            capture.set_suppress_notify(suppress);
         }
     }
 
@@ -1191,6 +1209,7 @@ mod tests {
                     let y = 180.0 - s;
                     GpuDockIcon {
                         key: i as u64 + 1,
+                        generation: 1,
                         bitmap: Some(bmp),
                         rect: [x, y, s, s],
                         dot: (i % 2 == 0).then_some(([x + s * 0.5, 190.0], 2.2, 0xFF_FFFFFF)),
