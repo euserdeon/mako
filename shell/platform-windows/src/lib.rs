@@ -72,7 +72,7 @@ pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
 pub use finder_fs::{Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
 #[cfg(windows)]
-pub use finder_ipc::{DockIpcServer, FinderIpcServer};
+pub use finder_ipc::{DockIpcServer, FinderIpcServer, SettingsIpcServer};
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
@@ -94,7 +94,7 @@ pub use menu_styler::Win32MenuStylerGuard;
 #[cfg(windows)]
 pub use probe_dwm_visual::run_probe_dwm_visual;
 #[cfg(windows)]
-pub use settings::SettingsWindow;
+pub use settings::{default_dock_config_path, run_settings_app};
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
@@ -104,7 +104,7 @@ pub use taskbar::{
 #[cfg(windows)]
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window,
-    spawn_launch_app, spawn_open_or_launch_finder,
+    spawn_launch_app, spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_settings,
 };
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;

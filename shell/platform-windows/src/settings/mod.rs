@@ -1,167 +1,170 @@
-//! Dock preferences hosted by the Finder window and compositor.
+//! Mako Settings: its own process (`mako-settings.exe`) hosted by the Finder window and
+//! compositor. Edits stream live to the Dock over `\\.\pipe\mako-dock-<user>`; the Dock
+//! applies and persists them. When the Dock is not running, Settings saves `dock.json`.
 
 mod glyphs;
 mod layout;
 mod scene;
 
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use finder_render::primitives::Canvas;
-use shell_core::{Appearance, GlassProfile, MonitorMetrics, ScreenRect};
-use shell_ports::FontSourcePort;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+use shell_core::{Appearance, DockConfig, GlassProfile, ScreenRect};
+use shell_ipc::{
+    FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
+use shell_ports::{FontSourcePort, PortError};
 
-use crate::DockLaunchTrace;
 use crate::finder_fonts::Win32FontSource;
+use crate::finder_ipc::SettingsIpcServer;
 use crate::finder_window::{
-    FinderWakeHandle, FinderWindow, FinderWindowEvent, FinderWindowHandler, WinCursor, vk,
+    FinderWindow, FinderWindowEvent, FinderWindowHandler, WinCursor, vk,
     windows_apps_use_dark_theme,
 };
-use crate::window::DockWakeHandle;
+use crate::primary_monitor_metrics;
 
 use self::layout::{Control, Layout, WindowButton};
 use self::scene::{Scene, View};
 
 const PRESENT_ATTEMPTS: u8 = 3;
+/// Writes to `dock.json` happen this long after the last edit when Settings saves itself.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// The Dock pipe briefly has no listening instance between two connections.
+const SEND_RETRIES: u32 = 25;
+const SEND_RETRY_DELAY: Duration = Duration::from_millis(4);
 
-struct Shared {
-    appearance: Appearance,
-    pending_preview: bool,
-    wake: Option<FinderWakeHandle>,
-    show_requested: bool,
+/// `%APPDATA%\MakoShell\dock.json`, the file the Dock reads and writes.
+pub fn default_dock_config_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("MakoShell").join("dock.json")
+}
+
+#[derive(Default)]
+struct PreviewState {
+    latest: Option<Appearance>,
     stop: bool,
 }
 
-impl Shared {
-    fn preview(&mut self, update: impl FnOnce(&mut Appearance)) -> bool {
-        if self.stop {
-            return false;
-        }
-        let before = self.appearance;
-        update(&mut self.appearance);
-        self.appearance != before && !std::mem::replace(&mut self.pending_preview, true)
-    }
-}
-
-/// Owner of the single Settings window and its coalesced live appearance preview.
-pub struct SettingsWindow {
-    shared: Arc<Mutex<Shared>>,
+/// Latest-wins delivery of live edits to the Dock on a background thread, so a slow or
+/// missing Dock never stalls the Settings UI.
+struct PreviewSender {
+    state: Arc<(Mutex<PreviewState>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl SettingsWindow {
-    pub fn new(appearance: Appearance) -> Self {
-        Self {
-            shared: Arc::new(Mutex::new(Shared {
-                appearance,
-                pending_preview: false,
-                wake: None,
-                show_requested: false,
-                stop: false,
-            })),
-            thread: None,
+impl PreviewSender {
+    fn start(config_path: PathBuf) -> Self {
+        let state = Arc::new((Mutex::new(PreviewState::default()), Condvar::new()));
+        let worker = state.clone();
+        let thread = thread::Builder::new()
+            .name("mako-settings-preview".into())
+            .spawn(move || run_preview_sender(&worker, &config_path, &default_dock_pipe_name()))
+            .ok();
+        Self { state, thread }
+    }
+
+    fn send(&self, appearance: Appearance) {
+        let (lock, wake) = &*self.state;
+        lock.lock().unwrap().latest = Some(appearance);
+        wake.notify_one();
+    }
+}
+
+impl Drop for PreviewSender {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.state;
+        lock.lock().unwrap().stop = true;
+        wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
+}
 
-    pub fn take_preview(&self) -> Option<Appearance> {
-        let mut shared = self.shared.lock().unwrap();
-        std::mem::take(&mut shared.pending_preview).then_some(shared.appearance)
-    }
-
-    pub fn trace_dock_input(&self, trace: DockLaunchTrace) {
-        let Some(wake) = self.shared.try_lock().ok().and_then(|state| state.wake) else {
-            trace.record(format_args!("settings=unavailable blocked=false"));
-            return;
+fn run_preview_sender(state: &(Mutex<PreviewState>, Condvar), config_path: &Path, pipe: &str) {
+    let (lock, wake) = state;
+    let mut unsaved: Option<(Appearance, Instant)> = None;
+    loop {
+        let (next, stop) = {
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if guard.stop || guard.latest.is_some() {
+                    break;
+                }
+                match unsaved {
+                    Some((_, due)) => {
+                        let now = Instant::now();
+                        if now >= due {
+                            break;
+                        }
+                        guard = wake.wait_timeout(guard, due - now).unwrap().0;
+                    }
+                    None => guard = wake.wait(guard).unwrap(),
+                }
+            }
+            (guard.latest.take(), guard.stop)
         };
-        let hwnd = wake.hwnd();
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: These query the Settings thread without sending it messages or taking its lock.
-        let (visible, minimized, captured) = unsafe {
-            let thread = GetWindowThreadProcessId(hwnd, None);
-            let captured = (thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok())
-                .then_some(info.hwndCapture == hwnd);
-            (
-                IsWindowVisible(hwnd).as_bool(),
-                IsIconic(hwnd).as_bool(),
-                captured,
-            )
-        };
-        // A left-button message reached Dock, so this click was not blocked by Settings.
-        trace.record(format_args!(
-            "settings_hwnd={hwnd:?} visible={visible} minimized={minimized} captured={captured:?} blocked=false"
-        ));
-    }
-
-    pub fn stop_and_take_preview(&self) -> Option<Appearance> {
-        let mut shared = self.shared.lock().unwrap();
-        if !std::mem::replace(&mut shared.stop, true)
-            && let Some(wake) = shared.wake
-        {
-            wake.wake();
-        }
-        std::mem::take(&mut shared.pending_preview).then_some(shared.appearance)
-    }
-
-    pub fn update(&self, update: impl FnOnce(&mut Appearance)) -> Appearance {
-        let mut shared = self.shared.lock().unwrap();
-        update(&mut shared.appearance);
-        if let Some(wake) = shared.wake {
-            wake.wake();
-        }
-        shared.appearance
-    }
-
-    pub fn show(
-        &mut self,
-        monitor: MonitorMetrics,
-        dock_wake: DockWakeHandle,
-        dock_has_optics: bool,
-    ) -> std::io::Result<()> {
-        {
-            let mut shared = self.shared.lock().unwrap();
-            shared.show_requested = true;
-            if let Some(wake) = shared.wake {
-                wake.wake();
-                return Ok(());
+        if let Some(appearance) = next {
+            if deliver_to_dock(pipe, appearance) {
+                unsaved = None;
+            } else {
+                unsaved = Some((appearance, Instant::now() + SAVE_DEBOUNCE));
             }
         }
-        if self
-            .thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
+        if let Some((appearance, due)) = unsaved
+            && (stop || Instant::now() >= due)
         {
-            return Ok(());
+            save_appearance(config_path, appearance);
+            unsaved = None;
         }
-        let shared = self.shared.clone();
-        self.thread = Some(thread::Builder::new().name("mako-settings".into()).spawn(
-            move || {
-                if let Err(err) = run_window(shared, monitor, dock_wake, dock_has_optics) {
-                    eprintln!("opening Mako Settings: {err}");
-                }
-            },
-        )?);
-        Ok(())
+        if stop {
+            return;
+        }
     }
 }
 
-impl Drop for SettingsWindow {
-    fn drop(&mut self) {
-        self.stop_and_take_preview();
+fn deliver_to_dock(pipe: &str, appearance: Appearance) -> bool {
+    let message = FinderMessage::AppearancePreview { appearance };
+    for _ in 0..SEND_RETRIES {
+        match send_finder_message(pipe, &message) {
+            Ok(()) => return true,
+            // 2 = no listening instance right now, 231 = all instances busy.
+            Err(IpcError::Io { source, .. })
+                if matches!(source.raw_os_error(), Some(2) | Some(231)) =>
+            {
+                thread::sleep(SEND_RETRY_DELAY);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Persists `appearance` into `dock.json` for when the Dock is not running.
+fn save_appearance(config_path: &Path, appearance: Appearance) {
+    let result = DockConfig::load_or_create(config_path).and_then(|mut config| {
+        let mode = appearance.glass_mode(windows_apps_use_dark_theme());
+        config.set_appearance(appearance, mode);
+        config.save(config_path)
+    });
+    if let Err(err) = result {
+        eprintln!("saving Mako Settings: {err}");
     }
 }
 
-fn run_window(
-    shared: Arc<Mutex<Shared>>,
-    monitor: MonitorMetrics,
-    dock_wake: DockWakeHandle,
-    dock_has_optics: bool,
-) -> Result<(), shell_ports::PortError> {
+/// Runs the Settings app on the calling thread until its window closes.
+pub fn run_settings_app() -> Result<(), PortError> {
+    let config_path = default_dock_config_path();
+    let appearance = DockConfig::load_or_create(&config_path)
+        .map(|config| config.appearance())
+        .unwrap_or_default();
+    let monitor = primary_monitor_metrics();
     let area = monitor.work_area;
     let scale = monitor.dpi_scale;
     let width = ((782.0 * scale).round() as i32).min(area.width - 20);
@@ -172,20 +175,20 @@ fn run_window(
         width,
         height,
     );
-    let appearance = shared.lock().unwrap().appearance;
     let os_dark = windows_apps_use_dark_theme();
     let mut window = FinderWindow::create_settings(rect, appearance.interface.dark(os_dark), true)?;
+    let (tx, rx) = mpsc::channel();
     let size = window.client_size_and_dpi();
     let mut app = SettingsApp {
-        shared: shared.clone(),
-        dock_wake,
+        preview: PreviewSender::start(config_path),
+        inbox: rx,
         size,
         scene: Scene::new(&Win32FontSource.load_ui_fonts()),
         layout: Layout::new(size.0, size.1, size.2, 0.0),
         view: View {
             appearance,
             os_dark,
-            dock_has_optics,
+            dock_has_optics: true,
             ..View::default()
         },
         frame: Vec::new(),
@@ -195,28 +198,18 @@ fn run_window(
         drag: None,
         pressed: None,
         pressed_window_button: None,
-        visible: true,
         host_dark: appearance.interface.dark(os_dark),
+        closing: false,
     };
     loop {
-        {
-            let mut state = shared.lock().unwrap();
-            if state.stop {
-                return Ok(());
-            }
-            state.show_requested = false;
-            state.wake = Some(window.wake_handle());
-            app.set_appearance(state.appearance);
-        }
+        let server = SettingsIpcServer::start(tx.clone(), window.wake_handle());
+        window.focus_and_restore();
+        app.view.focused = window.is_active();
         app.paint(&mut window);
         window.run_event_loop(&mut app);
-        {
-            let mut state = shared.lock().unwrap();
-            state.wake = None;
-            if state.stop || !window.has_glass_backdrop() || app.present_failures < PRESENT_ATTEMPTS
-            {
-                return Ok(());
-            }
+        drop(server);
+        if app.closing || !window.has_glass_backdrop() || app.present_failures < PRESENT_ATTEMPTS {
+            return Ok(());
         }
         // A lost compositor surface needs a new HWND to restore the normal redirection bitmap.
         let rect = window.window_rect();
@@ -251,8 +244,8 @@ impl Damage {
 }
 
 struct SettingsApp {
-    shared: Arc<Mutex<Shared>>,
-    dock_wake: DockWakeHandle,
+    preview: PreviewSender,
+    inbox: Receiver<SettingsMessage>,
     scene: Scene,
     view: View,
     layout: Layout,
@@ -264,8 +257,8 @@ struct SettingsApp {
     drag: Option<Control>,
     pressed: Option<Control>,
     pressed_window_button: Option<WindowButton>,
-    visible: bool,
     host_dark: bool,
+    closing: bool,
 }
 
 impl SettingsApp {
@@ -280,15 +273,28 @@ impl SettingsApp {
     }
 
     fn change(&mut self, update: impl FnOnce(&mut Appearance)) {
-        let (appearance, wake) = {
-            let mut state = self.shared.lock().unwrap();
-            let wake = state.preview(update);
-            (state.appearance, wake)
-        };
-        if wake {
-            self.dock_wake.wake();
+        let mut appearance = self.view.appearance;
+        update(&mut appearance);
+        if appearance != self.view.appearance {
+            self.preview.send(appearance);
+            self.set_appearance(appearance);
         }
-        self.set_appearance(appearance);
+    }
+
+    fn handle_inbox(&mut self, window: &FinderWindow) {
+        while let Ok(message) = self.inbox.try_recv() {
+            match message {
+                SettingsMessage::Focus => {
+                    window.focus_and_restore();
+                    self.view.focused = window.is_active();
+                    self.present_failures = 0;
+                    self.damage = Damage::Full;
+                }
+                SettingsMessage::AppearanceChanged { appearance } => {
+                    self.set_appearance(appearance);
+                }
+            }
+        }
     }
 
     fn activate(&mut self, control: Control) {
@@ -323,7 +329,7 @@ impl SettingsApp {
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
-        self.visible
+        !self.closing
             && !minimized
             && self.present_failures < PRESENT_ATTEMPTS
             && self
@@ -360,14 +366,12 @@ impl SettingsApp {
         self.damage.mark(Damage::Pane);
     }
 
-    fn hide(&mut self, window: &FinderWindow) {
-        self.visible = false;
+    fn close(&mut self, window: &FinderWindow) {
+        self.closing = true;
         self.drag = None;
         self.pressed = None;
         self.pressed_window_button = None;
-        self.view.hovered = None;
-        self.view.lights_hovered = false;
-        window.hide();
+        window.request_close();
     }
 
     fn paint(&mut self, window: &mut FinderWindow) {
@@ -377,7 +381,7 @@ impl SettingsApp {
             self.update_layout(self.layout.scroll);
             self.damage = Damage::Full;
         }
-        if !self.visible || window.is_minimized() {
+        if self.closing || window.is_minimized() {
             return;
         }
         if self.scroll_goal != self.layout.scroll {
@@ -516,7 +520,7 @@ impl FinderWindowHandler for SettingsApp {
                     && self.layout.window_button(x, y) == Some(button)
                 {
                     match button {
-                        WindowButton::Close => self.hide(window),
+                        WindowButton::Close => self.close(window),
                         WindowButton::Minimize => window.minimize(),
                         WindowButton::Maximize => {
                             window.toggle_maximize();
@@ -538,7 +542,6 @@ impl FinderWindowHandler for SettingsApp {
                 self.scroll_by(-delta_y * 54.0);
             }
             FinderWindowEvent::KeyDown { vk, mods } => match vk {
-                vk::ESCAPE => self.hide(window),
                 vk::TAB => self.select_next_control(mods.shift),
                 vk::PAGE_UP => {
                     self.scroll_by(-self.layout.viewport.height / self.layout.scale * 0.85)
@@ -591,29 +594,8 @@ impl FinderWindowHandler for SettingsApp {
                 self.damage = Damage::Full;
             }
             FinderWindowEvent::AnimationTick => self.paint(window),
-            FinderWindowEvent::WorkerWake => {
-                let (appearance, show, stop) = {
-                    let mut state = self.shared.lock().unwrap();
-                    (
-                        state.appearance,
-                        std::mem::take(&mut state.show_requested),
-                        state.stop,
-                    )
-                };
-                if stop {
-                    window.request_close();
-                    return;
-                }
-                self.set_appearance(appearance);
-                if show {
-                    self.visible = true;
-                    window.focus_and_restore();
-                    self.view.focused = window.is_active();
-                    self.present_failures = 0;
-                    self.damage = Damage::Full;
-                }
-            }
-            FinderWindowEvent::CloseRequested => self.hide(window),
+            FinderWindowEvent::WorkerWake => self.handle_inbox(window),
+            FinderWindowEvent::CloseRequested => self.close(window),
             _ => {}
         }
         window.set_animating(self.needs_frame(window.is_minimized()));
@@ -636,15 +618,27 @@ mod tests {
     }
 
     #[test]
-    fn settings_coalesces_edits_and_flushes_the_last_preview_on_shutdown() {
-        let settings = SettingsWindow::new(Appearance::default());
-        {
-            let mut state = settings.shared.lock().unwrap();
-            assert!(state.preview(|a| a.glass.tint_level = Some(0.28)));
-            assert!(!state.preview(|a| a.glass.tint_level = Some(0.35)));
+    fn edits_without_a_dock_are_saved_once_with_the_last_value() {
+        let dir = std::env::temp_dir().join(format!("mako-settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dock.json");
+        let pipe = format!(r"\.\pipe\mako-settings-test-missing-{}", std::process::id());
+        let state = Arc::new((Mutex::new(PreviewState::default()), Condvar::new()));
+        let worker = {
+            let (state, path) = (state.clone(), path.clone());
+            thread::spawn(move || run_preview_sender(&state, &path, &pipe))
+        };
+        for level in [0.28, 0.35] {
+            let mut appearance = Appearance::default();
+            appearance.glass.tint_level = Some(level);
+            state.0.lock().unwrap().latest = Some(appearance);
+            state.1.notify_one();
         }
-        let last = settings.stop_and_take_preview().unwrap();
-        assert_eq!(last.glass.tint_level, Some(0.35));
-        assert!(settings.take_preview().is_none());
+        state.0.lock().unwrap().stop = true;
+        state.1.notify_one();
+        worker.join().unwrap();
+        let saved = DockConfig::load_or_create(&path).unwrap().appearance();
+        assert_eq!(saved.glass.tint_level, Some(0.35));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

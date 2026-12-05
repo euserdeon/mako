@@ -6,8 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use shell_core::{WindowId, WindowInfo, normalize_app_id};
-use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
+use shell_core::{Appearance, WindowId, WindowInfo, normalize_app_id};
+use shell_ipc::{
+    DockMessage, IpcThemeMode, SettingsMessage, default_pipe_name, default_settings_pipe_name,
+    send_dock_message, send_settings_message,
+};
 use shell_ports::{AppLauncher, PortError, WindowTracker};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -231,6 +234,42 @@ pub fn spawn_open_or_launch_finder(
         trace.record(format_args!("Finder worker spawn failed: {err}"));
         focus_return.restore();
     }
+}
+
+/// Opens Mako Settings from the Dock menu: brings the running instance forward over its pipe,
+/// or launches `mako-settings.exe` from the Dock's own folder. Runs on a detached worker.
+pub fn spawn_open_settings() {
+    grant_foreground_for_click();
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-settings".into())
+        .spawn(|| {
+            if send_settings_message(&default_settings_pipe_name(), &SettingsMessage::Focus).is_ok()
+            {
+                return;
+            }
+            let Some(exe) = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("mako-settings.exe"))
+                .filter(|exe| exe.is_file())
+            else {
+                return;
+            };
+            let _com = ComStaGuard::init();
+            let _ = launch_through_shell(&exe.to_string_lossy(), &[], None);
+        });
+}
+
+/// Tells an open Settings window that the Dock changed the appearance itself. Fire and forget:
+/// with no Settings running there is nobody to tell.
+pub fn spawn_notify_settings(appearance: Appearance) {
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-settings".into())
+        .spawn(move || {
+            let _ = send_settings_message(
+                &default_settings_pipe_name(),
+                &SettingsMessage::AppearanceChanged { appearance },
+            );
+        });
 }
 
 /// Win32 implementation of `WindowTracker` and `AppLauncher`.

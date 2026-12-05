@@ -387,7 +387,7 @@ impl GlassPreset {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Appearance {
     pub interface: InterfaceTheme,
     pub accent: AccentColor,

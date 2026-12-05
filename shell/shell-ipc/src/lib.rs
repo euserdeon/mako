@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
-//! Minimal Dock <-> Finder IPC contract and newline-delimited JSON transport over
-//! Windows named pipes (`\\.\pipe\mako-finder-<user>`).
+//! Minimal Dock <-> Finder <-> Settings IPC contract and newline-delimited JSON transport
+//! over per-user Windows named pipes (`\\.\pipe\mako-{finder,dock,settings}-<user>`).
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use shell_core::ScreenRect;
+use shell_core::{Appearance, ScreenRect};
 use thiserror::Error;
 
 /// Errors returned by IPC message framing or pipe client I/O.
@@ -43,10 +43,14 @@ pub enum DockMessage {
     Ping,
 }
 
-/// Messages sent from the Finder process back to the Dock.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Messages sent to the Dock (`\\.\pipe\mako-dock-<user>`) by Finder and Settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FinderMessage {
+    /// Live appearance from Settings. The Dock applies it at once and persists it debounced.
+    AppearancePreview {
+        appearance: Appearance,
+    },
     WindowStateChanged {
         hwnd: u64,
         focused: bool,
@@ -56,6 +60,16 @@ pub enum FinderMessage {
         mode: IpcThemeMode,
     },
     Pong,
+}
+
+/// Messages sent to the Settings app (`\\.\pipe\mako-settings-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SettingsMessage {
+    /// Bring the existing Settings window forward (single instance).
+    Focus,
+    /// The Dock changed the appearance itself (for example from its context menu).
+    AppearanceChanged { appearance: Appearance },
 }
 
 fn sanitize_username(username: &str) -> String {
@@ -88,20 +102,31 @@ pub fn dock_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-dock-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-settings-<user>`.
+pub fn settings_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-settings-{suffix}")
+}
+
+fn current_user() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string())
+}
+
 /// Returns `\\.\pipe\mako-finder-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_pipe_name() -> String {
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "default".to_string());
-    pipe_name_for_user(&user)
+    pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-settings-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_settings_pipe_name() -> String {
+    settings_pipe_name_for_user(&current_user())
 }
 
 /// Returns `\\.\pipe\mako-dock-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_dock_pipe_name() -> String {
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "default".to_string());
-    dock_pipe_name_for_user(&user)
+    dock_pipe_name_for_user(&current_user())
 }
 
 /// Encodes a message as a single newline-terminated JSON line.
@@ -158,6 +183,16 @@ pub fn send_dock_message(
 
 /// Sends a single `FinderMessage` to a listening Dock named pipe (`\\.\pipe\mako-dock-<user>`).
 pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), IpcError> {
+    send_line(pipe_path, msg)
+}
+
+/// Sends a single `SettingsMessage` to a listening Settings named pipe.
+pub fn send_settings_message(pipe_path: &str, msg: &SettingsMessage) -> Result<(), IpcError> {
+    send_line(pipe_path, msg)
+}
+
+/// Writes one newline-delimited JSON message to a listening pipe.
+fn send_line<T: Serialize>(pipe_path: &str, msg: &T) -> Result<(), IpcError> {
     let payload = encode_line(msg)?;
     let mut stream = OpenOptions::new()
         .read(true)
@@ -179,6 +214,26 @@ pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), I
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_and_appearance_messages_round_trip_json() {
+        let mut appearance = Appearance::default();
+        appearance.glass.tint_level = Some(0.42);
+        let preview = FinderMessage::AppearancePreview { appearance };
+        let line = encode_line(&preview).unwrap();
+        assert_eq!(decode_line::<FinderMessage>(&line).unwrap(), preview);
+        for msg in [
+            SettingsMessage::Focus,
+            SettingsMessage::AppearanceChanged { appearance },
+        ] {
+            let line = encode_line(&msg).unwrap();
+            assert_eq!(decode_line::<SettingsMessage>(&line).unwrap(), msg);
+        }
+        assert_eq!(
+            settings_pipe_name_for_user("Deon M"),
+            r"\\.\pipe\mako-settings-deon_m"
+        );
+    }
 
     #[test]
     fn dock_messages_round_trip_json() {
