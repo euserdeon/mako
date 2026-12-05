@@ -8,7 +8,8 @@ use finder_render::{
     text::{FontFace, TextEngine},
 };
 use shell_core::{
-    AccentColor, Appearance, GlassMode, GlassParameter, IconBitmap, InterfaceTheme, ScreenRect,
+    AccentColor, Appearance, GlassMode, GlassParameter, GlassProfile, IconBitmap, InterfaceTheme,
+    ScreenRect,
 };
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
@@ -38,9 +39,11 @@ pub(super) struct Scene {
 struct Palette {
     background: u32,
     sidebar: u32,
-    sidebar_edge: u32,
-    sidebar_label_shade: u32,
-    navigation: u32,
+    panel: u32,
+    panel_shadow: u32,
+    panel_rim: u32,
+    panel_rim_low: u32,
+    glass_tint: u32,
     card: u32,
     border: u32,
     control: u32,
@@ -110,32 +113,24 @@ impl Scene {
         let column = RectF::new(0.0, 0.0, layout.pane.x, layout.pane.height);
         let mut sidebar_canvas = canvas.with_clip(RenderClip::from_rect_f(column));
         let canvas = &mut sidebar_canvas;
-        if backdrop {
-            // Finder's HostBackdrop already supplies the tint and blur.
-            canvas.clear_rect(column);
-            if !layout.compact {
-                // Feather the contrast layer horizontally, leaving the edges and the
-                // open area beside the labels on the full-strength native backdrop.
-                let start = layout.sidebar.x + 15.0 * s;
-                let solid_start = start + 23.0 * s;
-                let solid_end = layout.sidebar.x + 156.0 * s;
-                let end = layout.sidebar.right();
-                let left = canvas.clip.x0.max(start.floor() as i32);
-                let right = canvas.clip.x1.min(end.ceil() as i32);
-                for x in left..right {
-                    let center = x as f32 + 0.5;
-                    let fade_in = (center - start) / (solid_start - start);
-                    let fade_out = (end - center) / (end - solid_end);
-                    let t = fade_in.min(fade_out).clamp(0.0, 1.0);
-                    canvas.fill_rect(
-                        RectF::new(x as f32, column.y, 1.0, column.height),
-                        with_alpha(palette.sidebar_label_shade, t * t * (3.0 - 2.0 * t)),
-                    );
-                }
-            }
+        // A floating Tahoe sidebar: the window surface surrounds a rounded glass panel that
+        // lets Finder's HostBackdrop (blurred desktop) through under a light tint.
+        let panel = layout.sidebar;
+        let radius = (12.0 * s).round();
+        canvas.fill_rect(column, palette.background);
+        canvas.draw_rounded_shadow(panel, radius, 7.0 * s, 1.5 * s, palette.panel_shadow);
+        let fill = if backdrop {
+            palette.panel
         } else {
-            canvas.fill_rect(column, palette.sidebar);
-        }
+            palette.sidebar
+        };
+        replace_rounded(canvas, panel, radius, straight_to_premul(fill));
+        canvas.stroke_rounded_rect_specular(
+            panel,
+            radius,
+            palette.panel_rim,
+            palette.panel_rim_low,
+        );
 
         self.icons.ensure_scale(s);
         draw_traffic_lights(
@@ -253,7 +248,8 @@ impl Scene {
         if row.active {
             canvas.fill_rounded_rect(row.rect, (7.0 * s).round(), palette.blue_row);
         }
-        let icon_alpha = if row.active { 1.0 } else { 0.83 };
+        // Only Appearance is available yet; the other panes are listed but disabled.
+        let icon_alpha = if row.active { 1.0 } else { 0.42 };
         let icon_size = (21.0 * s).round();
         let icon = RectF::new(
             if layout.compact {
@@ -275,7 +271,11 @@ impl Scene {
             (15.0 * s).round() as u32,
             icon.center_x(),
             icon.center_y(),
-            if row.active { 0xFF_FFFFFF } else { 0xE6_FFFFFF },
+            if row.active {
+                0xFF_FFFFFF
+            } else {
+                with_alpha(0xFF_FFFFFF, 0.6)
+            },
         );
         if layout.compact {
             return;
@@ -283,7 +283,7 @@ impl Scene {
         let text_color = if row.active {
             0xFF_FFFFFF
         } else {
-            with_alpha(palette.primary, 0.90)
+            with_alpha(palette.primary, 0.40)
         };
         self.text.draw_text_in_rect(
             canvas,
@@ -314,14 +314,17 @@ impl Scene {
     ) {
         let s = layout.scale;
         canvas.fill_rect(layout.pane, palette.background);
-        canvas.fill_rect(
-            RectF::new(layout.pane.x, 0.0, 1.0, layout.pane.height),
-            palette.sidebar_edge,
-        );
-        self.draw_header(canvas, layout, palette, s);
 
-        let mut content = canvas.with_clip(RenderClip::from_rect_f(layout.viewport));
+        // Content scrolls on under the header; `draw_header` fades it out there.
+        let scroll_area = RectF::new(
+            layout.pane.x,
+            layout.pane.y,
+            layout.pane.width,
+            layout.viewport.bottom() - layout.pane.y,
+        );
+        let mut content = canvas.with_clip(RenderClip::from_rect_f(scroll_area));
         if content.clip.is_empty() {
+            self.draw_header(canvas, layout, view, palette, s);
             return;
         }
 
@@ -445,12 +448,36 @@ impl Scene {
             );
             content.fill_rounded_rect(bar, (2.0 * s).round(), with_alpha(palette.secondary, 0.48));
         }
+        self.draw_header(canvas, layout, view, palette, s);
     }
 
-    fn draw_header(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, palette: &Palette, s: f32) {
-        let radius = (layout.nav_pill.height * 0.5).round();
+    fn draw_header(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        // Soft scroll edge: content dissolves into the window surface under the toolbar.
+        let fade_start = layout.title.center_y();
+        let fade_end = layout.viewport.y + 4.0 * s;
+        let top = canvas.clip.y0.max(layout.pane.y as i32);
+        let bottom = canvas.clip.y1.min(fade_end.ceil() as i32);
+        for y in top..bottom {
+            let t = ((y as f32 + 0.5 - fade_start) / (fade_end - fade_start)).clamp(0.0, 1.0);
+            let alpha = 0.94 * (1.0 - t * t * (3.0 - 2.0 * t));
+            canvas.fill_rect(
+                RectF::new(layout.pane.x, y as f32, layout.pane.width, 1.0),
+                with_alpha(palette.background, alpha),
+            );
+        }
+
         let pill = layout.nav_pill;
-        canvas.fill_rounded_rect(pill, radius, palette.navigation);
+        let radius = (pill.height * 0.5).round();
+        canvas.draw_rounded_shadow(pill, radius, 5.0 * s, 1.0 * s, palette.panel_shadow);
+        glass_capsule(canvas, pill, s, view.appearance.glass, palette.glass_tint);
+        canvas.stroke_rounded_rect_specular(pill, radius, palette.panel_rim, palette.panel_rim_low);
         canvas.fill_rect(
             RectF::new(
                 pill.center_x().round(),
@@ -965,9 +992,11 @@ impl Palette {
             Self {
                 background: 0xFF_232325,
                 sidebar: 0xFF_30343A,
-                sidebar_edge: 0x17_FFFFFF,
-                sidebar_label_shade: 0xA4_0B0E16,
-                navigation: 0xFF_333336,
+                panel: 0x73_1C1E24,
+                panel_shadow: 0x40_000000,
+                panel_rim: 0x30_FFFFFF,
+                panel_rim_low: 0x14_FFFFFF,
+                glass_tint: 0x1A_FFFFFF,
                 card: 0xFF_2D2D30,
                 border: 0xFF_3A3A3C,
                 control: 0xFF_3A3A3C,
@@ -986,9 +1015,11 @@ impl Palette {
             Self {
                 background: 0xFF_FCFCFD,
                 sidebar: 0xFF_EBF3F8,
-                sidebar_edge: 0x12_000000,
-                sidebar_label_shade: 0x74_FFFFFF,
-                navigation: 0xFF_F3F3F4,
+                panel: 0x8C_F4F6F9,
+                panel_shadow: 0x1E_000000,
+                panel_rim: 0xB0_FFFFFF,
+                panel_rim_low: 0x12_000000,
+                glass_tint: 0x66_FFFFFF,
                 card: 0xFF_F4F4F5,
                 border: 0xFF_E4E4E9,
                 control: 0xFF_E9E9EE,
@@ -1225,6 +1256,170 @@ fn color_argb(red: f32, green: f32, blue: f32, alpha: f32) -> u32 {
     (channel(alpha) << 24) | (channel(red) << 16) | (channel(green) << 8) | channel(blue)
 }
 
+fn straight_to_premul(argb: u32) -> u32 {
+    let a = argb >> 24;
+    let channel = |shift: u32| ((((argb >> shift) & 0xFF) * a + 127) / 255) << shift;
+    (a << 24) | channel(16) | channel(8) | channel(0)
+}
+
+/// Signed distance from (`px`, `py`) to a rounded rectangle, negative inside, with the
+/// outward unit normal of the nearest edge.
+fn rounded_rect_sdf(px: f32, py: f32, rect: RectF, radius: f32) -> (f32, f32, f32) {
+    let (dx, dy) = (px - rect.center_x(), py - rect.center_y());
+    let qx = dx.abs() - (rect.width * 0.5 - radius);
+    let qy = dy.abs() - (rect.height * 0.5 - radius);
+    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+    let outside = (ox * ox + oy * oy).sqrt();
+    let distance = outside + qx.max(qy).min(0.0) - radius;
+    let (nx, ny) = if outside > 1e-4 {
+        (ox / outside, oy / outside)
+    } else if qx > qy {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+    (distance, nx.copysign(dx), ny.copysign(dy))
+}
+
+/// Replaces the pixels under an anti-aliased rounded rectangle with `premul` (no blending),
+/// so a translucent fill really lets the window backdrop through.
+fn replace_rounded(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, premul: u32) {
+    let clip = canvas.clip.intersect(RenderClip::from_rect_f(rect));
+    for y in clip.y0.max(0)..clip.y1 {
+        for x in clip.x0.max(0)..clip.x1 {
+            let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
+            let coverage = (0.5 - d).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                let index = y as usize * canvas.width + x as usize;
+                canvas.pixels[index] = lerp_premul(canvas.pixels[index], premul, coverage);
+            }
+        }
+    }
+}
+
+fn lerp_premul(from: u32, to: u32, t: f32) -> u32 {
+    let mut out = 0;
+    for shift in [24u32, 16, 8, 0] {
+        let a = ((from >> shift) & 0xFF) as f32;
+        let b = ((to >> shift) & 0xFF) as f32;
+        out |= ((a + (b - a) * t).round().clamp(0.0, 255.0) as u32) << shift;
+    }
+    out
+}
+
+/// Liquid Glass capsule drawn from the window's own pixels under it: a blur, a lens that pulls
+/// the surroundings in along the bevel, a tint and a light rim. Runs only when the header
+/// repaints, so an idle window costs nothing and no screen capture is involved.
+fn glass_capsule(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassProfile, tint: u32) {
+    let radius = rect.height * 0.5;
+    let blur = (glass.blur_radius.unwrap_or(1.2).clamp(0.0, 3.0) * 2.5 * s)
+        .round()
+        .max(1.0) as i32;
+    let bevel = (glass.bevel_width.clamp(4.0, 40.0) * 0.32 * s).min(radius);
+    let pull = bevel * 0.85 * glass.refraction_strength.clamp(0.0, 2.0);
+    let margin = blur * 2 + pull.ceil() as i32 + 1;
+    let bounds = canvas.clip.intersect(RenderClip::from_rect_f(rect));
+    if bounds.is_empty() {
+        return;
+    }
+    // Source window: the pill plus a margin, limited to pixels repainted in this frame.
+    let sx0 = (bounds.x0 - margin).max(canvas.clip.x0).max(0);
+    let sy0 = (bounds.y0 - margin).max(canvas.clip.y0).max(0);
+    let sx1 = (bounds.x1 + margin)
+        .min(canvas.clip.x1)
+        .min(canvas.width as i32);
+    let sy1 = (bounds.y1 + margin)
+        .min(canvas.clip.y1)
+        .min(canvas.height as i32);
+    let (sw, sh) = ((sx1 - sx0) as usize, (sy1 - sy0) as usize);
+    let mut planes = vec![[0f32; 4]; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let px = canvas.pixels[(sy0 as usize + y) * canvas.width + sx0 as usize + x];
+            planes[y * sw + x] = [24u32, 16, 8, 0].map(|shift| ((px >> shift) & 0xFF) as f32);
+        }
+    }
+    for _ in 0..2 {
+        box_blur(&mut planes, sw, sh, blur as usize, true);
+        box_blur(&mut planes, sw, sh, blur as usize, false);
+    }
+    let sample = |x: f32, y: f32| -> [f32; 4] {
+        let ix = (x - sx0 as f32).clamp(0.0, sw as f32 - 1.0) as usize;
+        let iy = (y - sy0 as f32).clamp(0.0, sh as f32 - 1.0) as usize;
+        planes[iy * sw + ix]
+    };
+    let tint_premul = straight_to_premul(tint);
+    let tint_a = (tint >> 24) as f32 / 255.0;
+    let tint_c = [24u32, 16, 8, 0].map(|shift| ((tint_premul >> shift) & 0xFF) as f32);
+    let rim = glass.rim_light_intensity.clamp(0.0, 2.0);
+    for y in bounds.y0..bounds.y1 {
+        for x in bounds.x0..bounds.x1 {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (d, nx, ny) = rounded_rect_sdf(px, py, rect, radius);
+            let coverage = (0.5 - d).clamp(0.0, 1.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let edge = (1.0 + d / bevel).clamp(0.0, 1.0);
+            let shift = edge * edge * pull;
+            let mut c = sample(px + nx * shift, py + ny * shift);
+            for (channel, tint) in c.iter_mut().zip(tint_c) {
+                *channel = *channel * (1.0 - tint_a) + tint;
+            }
+            // Light from the upper left catches the bevel; the far side gets a faint glint.
+            let light = (-0.55 * nx - 0.83 * ny).max(0.0);
+            let glint = (0.55 * nx + 0.83 * ny).max(0.0) * 0.35;
+            let highlight = (light + glint) * edge.powi(3) * 70.0 * rim;
+            let alpha = c[0];
+            for channel in &mut c[1..] {
+                *channel = (*channel + highlight * (alpha / 255.0)).min(alpha);
+            }
+            let out = c
+                .iter()
+                .zip([24u32, 16, 8, 0])
+                .fold(0u32, |acc, (v, shift)| {
+                    acc | ((v.round().clamp(0.0, 255.0) as u32) << shift)
+                });
+            let index = y as usize * canvas.width + x as usize;
+            canvas.pixels[index] = lerp_premul(canvas.pixels[index], out, coverage);
+        }
+    }
+}
+
+/// One box-blur pass with clamped edges over interleaved premultiplied channels.
+fn box_blur(planes: &mut [[f32; 4]], w: usize, h: usize, r: usize, horizontal: bool) {
+    let (lines, len) = if horizontal { (h, w) } else { (w, h) };
+    let at = |line: usize, i: usize| {
+        if horizontal {
+            line * w + i
+        } else {
+            i * w + line
+        }
+    };
+    let mut row = vec![[0f32; 4]; len];
+    let norm = 1.0 / (2 * r + 1) as f32;
+    for line in 0..lines {
+        for (i, value) in row.iter_mut().enumerate() {
+            *value = planes[at(line, i)];
+        }
+        let mut sum = [0f32; 4];
+        for k in 0..=2 * r {
+            let v = row[k.saturating_sub(r).min(len - 1)];
+            for c in 0..4 {
+                sum[c] += v[c];
+            }
+        }
+        for i in 0..len {
+            planes[at(line, i)] = sum.map(|v| v * norm);
+            let add = row[(i + r + 1).min(len - 1)];
+            let sub = row[i.saturating_sub(r)];
+            for c in 0..4 {
+                sum[c] += add[c] - sub[c];
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,30 +1508,37 @@ mod tests {
                     ScreenRect::new(0, 0, w as i32, h as i32),
                 );
                 let pixel = |x: f32, y: f32| frame[y as usize * w as usize + x as usize];
-                let sidebar = pixel(layout.sidebar.right() + 2.0, layout.sidebar.bottom() - 20.0);
                 let color = pixel(
                     layout.lights.close.center_x(),
                     layout.lights.close.center_y(),
                 );
-                assert_eq!(sidebar, 0, "only the native material fills the sidebar");
-                let shaded = pixel(layout.sidebar.center_x(), 2.0);
-                let alpha = (shaded >> 24) as f32 / 255.0;
-                let green = ((shaded >> 8) & 255) as f32;
-                if interface == InterfaceTheme::Dark {
-                    assert!(green + 255.0 * (1.0 - alpha) <= 102.0);
-                } else {
-                    assert!(green >= 115.0);
+                let dark = interface == InterfaceTheme::Dark;
+                let palette = Palette::new(
+                    &if dark {
+                        FinderTheme::dark()
+                    } else {
+                        FinderTheme::light()
+                    },
+                    dark,
+                );
+                let panel = pixel(layout.sidebar.center_x(), layout.sidebar.bottom() - 6.0);
+                assert_eq!(
+                    panel,
+                    straight_to_premul(palette.panel),
+                    "the floating sidebar is a translucent tint over the native material"
+                );
+                assert!(panel >> 24 < 255);
+                for (x, y) in [
+                    (1.0, layout.sidebar.center_y()),
+                    (layout.sidebar.center_x(), 1.0),
+                    (layout.sidebar.right() + 3.0, layout.sidebar.center_y()),
+                ] {
+                    assert_eq!(
+                        pixel(x, y) >> 24,
+                        255,
+                        "the window surface surrounds the floating sidebar"
+                    );
                 }
-                assert_eq!(
-                    pixel(1.0, layout.sidebar.bottom() - 20.0),
-                    sidebar,
-                    "the sidebar surface reaches the window edge without a frame"
-                );
-                assert_eq!(
-                    pixel(layout.pane.x - 2.0, 2.0),
-                    sidebar,
-                    "the sidebar surface reaches the top and meets the content pane"
-                );
                 let label = layout.sections[0].1;
                 assert_eq!(
                     pixel(label.x + 3.0, layout.interface[0].tile.bottom() - 2.0),

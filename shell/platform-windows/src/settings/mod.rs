@@ -606,6 +606,131 @@ impl FinderWindowHandler for SettingsApp {
 mod tests {
     use super::*;
 
+    /// Renders Settings offscreen to PNGs for visual review (no window is created):
+    /// `MAKO_SETTINGS_SNAPSHOT_DIR=<dir> cargo test -p platform-windows settings_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn settings_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_SETTINGS_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        for (name, interface, scale, scroll) in [
+            ("dark", shell_core::InterfaceTheme::Dark, 1.0f32, 0.0f32),
+            ("light", shell_core::InterfaceTheme::Light, 1.0, 0.0),
+            ("dark-2x", shell_core::InterfaceTheme::Dark, 2.0, 0.0),
+            (
+                "dark-scrolled",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                400.0,
+            ),
+        ] {
+            let (w, h) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
+            let mut layout = Layout::new(w, h, scale, 0.0);
+            layout = Layout::new(w, h, scale, scroll.min(layout.max_scroll));
+            let appearance = Appearance {
+                interface,
+                ..Appearance::default()
+            };
+            let view = View {
+                appearance,
+                dock_has_optics: true,
+                focused: true,
+                ..View::default()
+            };
+            let mut frame = vec![0u32; (w * h) as usize];
+            scene.draw(
+                &mut Canvas::new(&mut frame, w as usize, h as usize),
+                &layout,
+                &view,
+                true,
+                ScreenRect::new(0, 0, w as i32, h as i32),
+            );
+            let backdrop = |x: u32, y: u32| -> [f32; 3] {
+                // Stand-in for the blurred desktop seen through the host backdrop.
+                let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+                let base: f32 = if interface == shell_core::InterfaceTheme::Dark {
+                    34.0
+                } else {
+                    226.0
+                };
+                [base + 30.0 * u, base + 10.0 * v, base + 30.0 * (1.0 - u)]
+            };
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let px = frame[(y * w + x) as usize];
+                    let a = (px >> 24) as f32 / 255.0;
+                    let bg = backdrop(x, y);
+                    for (i, shift) in [16u32, 8, 0].into_iter().enumerate() {
+                        let c = ((px >> shift) & 0xFF) as f32 + bg[i].min(255.0) * (1.0 - a);
+                        rgb.push(c.round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+            std::fs::write(
+                dir.join(format!("settings-{name}.png")),
+                encode_png(w, h, &rgb),
+            )
+            .unwrap();
+        }
+    }
+
+    fn encode_png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        }
+        let mut raw = Vec::with_capacity(rgb.len() + h as usize);
+        for row in rgb.chunks((w * 3) as usize) {
+            raw.push(0);
+            raw.extend_from_slice(row);
+        }
+        let mut z = vec![0x78, 0x01];
+        let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+        for (i, block) in blocks.iter().enumerate() {
+            z.push(u8::from(i + 1 == blocks.len()));
+            let len = block.len() as u16;
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(block);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &raw {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &z);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
     #[test]
     fn settled_settings_does_not_request_another_frame() {
         let mut damage = Damage::Clean;
