@@ -227,9 +227,20 @@ impl Layout {
         let pane = pixels(RectF::new(pane_x, 0.0, (w - pane_x).max(1.0), h), scale);
         let content_x = pane_x + 16.0;
         let card_w = (w - content_x - 20.0).max(1.0);
-        let nav_pill = pixels(RectF::new(pane_x + 3.0, 10.0, 78.0, 36.0), scale);
+        // Toolbar row: the glass `< >` pill and the title share the traffic lights' centre
+        // line, with the pill clear of the floating sidebar like a Tahoe toolbar item.
+        let toolbar_center = (lights.close.center_y() / scale).round();
+        let nav_pill = pixels(
+            RectF::new(pane_x + 6.0, toolbar_center - 16.0, 72.0, 32.0),
+            scale,
+        );
         let title = pixels(
-            RectF::new(pane_x + 94.0, 10.0, (card_w - 78.0).max(1.0), 36.0),
+            RectF::new(
+                pane_x + 92.0,
+                toolbar_center - 16.0,
+                (card_w - 76.0).max(1.0),
+                32.0,
+            ),
             scale,
         );
         let viewport = pixels(
