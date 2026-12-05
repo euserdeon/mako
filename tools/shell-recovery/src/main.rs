@@ -1,12 +1,13 @@
 //! Standalone emergency recovery utility & crash-safe watchdog for Mako Shell (ADR D7).
 //!
 //! Zero dependencies on any shell crate:
-//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s) & work area,
+//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s), work area and window shadows,
 //!   and relaunches `explorer.exe` if not running.
 //! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-workarea l,t,r,b]`): sleeps at
 //!   0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores the
 //!   Windows taskbar & work area the moment `mako-shell.exe` exits — even on a forced crash or
-//!   Task Manager termination.
+//!   Task Manager termination. With `--restore-shadows` it instead turns Windows' window
+//!   shadows back on (Mako Shell switches them off for the session).
 
 #[cfg(not(windows))]
 fn main() {
@@ -29,8 +30,8 @@ fn main() {
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SPI_SETWORKAREA, SPIF_SENDCHANGE,
-        SW_SHOW, ShowWindow, SystemParametersInfoW, WM_CLOSE,
+        FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SPI_SETDROPSHADOW,
+        SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow, SystemParametersInfoW, WM_CLOSE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -57,7 +58,12 @@ fn main() {
         for _ in 0..16 {
             // SAFETY: Enumerates all secondary monitor taskbars.
             let Ok(next) = (unsafe {
-                FindWindowExW(None, Some(prev), w!("Shell_SecondaryTrayWnd"), PCWSTR::null())
+                FindWindowExW(
+                    None,
+                    Some(prev),
+                    w!("Shell_SecondaryTrayWnd"),
+                    PCWSTR::null(),
+                )
             }) else {
                 break;
             };
@@ -111,6 +117,19 @@ fn main() {
         };
     }
 
+    /// Turns Windows' window shadows back on for this session (Mako Shell turns them off).
+    fn restore_window_shadows() {
+        // SAFETY: `SPI_SETDROPSHADOW` takes the BOOL itself in `pvParam`; nothing is read.
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_SETDROPSHADOW,
+                0,
+                Some(std::ptr::without_provenance_mut::<c_void>(1)),
+                SPIF_SENDCHANGE,
+            )
+        };
+    }
+
     fn parse_rect(s: &str) -> Option<RECT> {
         let parts: Vec<i32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
         if parts.len() == 4 {
@@ -127,12 +146,14 @@ fn main() {
 
     let mut watch_pid: Option<u32> = None;
     let mut workarea_rect: Option<RECT> = None;
+    let mut restore_shadows = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--watch-pid" => {
                 watch_pid = args.next().and_then(|v| v.parse::<u32>().ok());
             }
+            "--restore-shadows" => restore_shadows = true,
             "--restore-workarea" => {
                 workarea_rect = args.next().and_then(|v| parse_rect(&v));
             }
@@ -154,8 +175,13 @@ fn main() {
                 WaitForSingleObject(proc_h.0, INFINITE);
             }
         }
-        show_all_taskbars();
-        restore_work_area(workarea_rect);
+        if restore_shadows {
+            // Shadow-only watcher: the taskbar has its own watcher when it was replaced.
+            restore_window_shadows();
+        } else {
+            show_all_taskbars();
+            restore_work_area(workarea_rect);
+        }
         return;
     }
 
@@ -216,6 +242,7 @@ fn main() {
     // 3. Ensure all Windows taskbar windows & desktop work area are restored.
     show_all_taskbars();
     restore_work_area(workarea_rect);
+    restore_window_shadows();
 
     // 4. Relaunch `explorer.exe` if it is not currently running.
     let explorer_pids = find_pids_by_name("explorer.exe");

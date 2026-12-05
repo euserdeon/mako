@@ -45,6 +45,8 @@ mod settings;
 #[cfg(windows)]
 mod settings_shadow;
 #[cfg(windows)]
+mod window_shadows;
+#[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
 pub mod taskbar;
@@ -99,6 +101,8 @@ pub use probe_dwm_visual::run_probe_dwm_visual;
 pub use settings::{default_dock_config_path, run_settings_app};
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
+#[cfg(windows)]
+pub use window_shadows::WindowShadowGuard;
 #[cfg(windows)]
 pub use taskbar::{
     TaskbarEnforceHandle, TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled,
