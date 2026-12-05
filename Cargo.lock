@@ -405,6 +405,7 @@ dependencies = [
  "platform-linux",
  "platform-windows",
  "shell-core",
+ "shell-ipc",
  "shell-ports",
 ]
 
@@ -1126,7 +1127,9 @@ name = "platform-windows"
 version = "0.1.0"
 dependencies = [
  "shell-core",
+ "shell-ipc",
  "shell-ports",
+ "shell-ui",
  "tidal-glass",
  "windows",
  "windows-core",
@@ -1349,6 +1352,7 @@ dependencies = [
  "platform-linux",
  "platform-windows",
  "shell-core",
+ "shell-ipc",
  "shell-ports",
  "shell-render",
  "shell-ui",
@@ -1360,6 +1364,16 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "shell-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shell-core",
  "thiserror 2.0.21",
 ]
 

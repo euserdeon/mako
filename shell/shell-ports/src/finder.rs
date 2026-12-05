@@ -132,6 +132,21 @@ pub trait FilesystemPort: Send + Sync {
         max_h: u32,
     ) -> Result<IconBitmap, PortError>;
 
+    /// Renders page 1 of a PDF file into a premultiplied BGRA bitmap scaled to fit `(max_w, max_h)`.
+    fn load_pdf_preview(
+        &self,
+        _path: &Path,
+        _max_w: u32,
+        _max_h: u32,
+    ) -> Result<IconBitmap, PortError> {
+        Err(PortError::Unsupported("load_pdf_preview"))
+    }
+
+    /// Loads a lightweight thumbnail for an image file, preferring the OS thumbnail cache when available.
+    fn load_image_thumbnail(&self, path: &Path, max_side: u32) -> Result<IconBitmap, PortError> {
+        self.load_image_preview(path, max_side, max_side)
+    }
+
     /// Reads a UTF-8 (or lossy UTF-8) text preview bounded by `max_bytes` and `max_lines`.
     fn load_text_preview(
         &self,

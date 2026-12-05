@@ -4,6 +4,9 @@
 //!
 //! Zero `unsafe` in this binary crate; all OS interop lives strictly inside `platform-windows`.
 
+#[cfg(windows)]
+mod perf;
+
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("mako-finder currently targets Windows (Linux Wayland window host planned for F4)");
@@ -18,35 +21,46 @@ fn main() -> anyhow::Result<()> {
 mod windows_finder {
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
-        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
+        FinderTheme, FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
         unix_secs_to_local_datetime,
     };
-    use finder_render::{FinderRenderContext, FinderRenderer};
+    use finder_render::{
+        FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache, frame_image_thumbnail,
+        frame_pdf_thumbnail,
+    };
     use finder_ui::{
         ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers,
-        MouseButton, UiInput, controller::CursorShape,
+        MouseButton, UiInput, controller::CursorShape, visible_index_range,
     };
     use platform_windows::{
-        FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
-        FinderWindowHandler, Win32DirWatcher, Win32FileIconProvider, Win32Filesystem,
-        Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2, finder_vk,
-        local_utc_offset_secs, primary_monitor_metrics,
+        FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow,
+        FinderWindowEvent, FinderWindowHandler, SingleInstanceGuard, Win32DirWatcher,
+        Win32FileIconProvider, Win32Filesystem, Win32FontSource, WinCursor, WinModifiers,
+        enable_per_monitor_v2, finder_vk, local_utc_offset_secs, primary_monitor_metrics,
     };
     use shell_core::{IconBitmap, ScreenRect};
-    use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind};
+    use shell_ipc::{
+        DockMessage, FinderMessage, IpcThemeMode, default_dock_pipe_name, default_pipe_name,
+        send_dock_message, send_finder_message,
+    };
+    use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind, PortError};
+
+    use crate::perf;
 
     struct CliArgs {
         initial_path: Option<PathBuf>,
         theme_override: Option<FinderThemeMode>,
         smoke_test_ms: Option<u32>,
+        perf_trace: bool,
+        perf_trace_file: Option<PathBuf>,
     }
 
     impl CliArgs {
@@ -55,12 +69,21 @@ mod windows_finder {
                 initial_path: None,
                 theme_override: None,
                 smoke_test_ms: None,
+                perf_trace: false,
+                perf_trace_file: None,
             };
             let mut it = std::env::args().skip(1);
             while let Some(arg) = it.next() {
                 match arg.as_str() {
                     "--dark" => out.theme_override = Some(FinderThemeMode::Dark),
                     "--light" => out.theme_override = Some(FinderThemeMode::Light),
+                    "--perf-trace" => out.perf_trace = true,
+                    "--perf-trace-file" => {
+                        if let Some(p) = it.next() {
+                            out.perf_trace = true;
+                            out.perf_trace_file = Some(PathBuf::from(p));
+                        }
+                    }
                     "--smoke-test-ms" => {
                         if let Some(ms) = it.next().and_then(|v| v.parse::<u32>().ok()) {
                             out.smoke_test_ms = Some(ms.clamp(50, 30_000));
@@ -158,13 +181,51 @@ mod windows_finder {
     }
 
     enum IconJob {
-        Extension { key: String, ext: String, size: u32 },
-        Path { key: String, path: PathBuf, size: u32 },
-        QuickLook { entry: FileEntry, max_w: u32, max_h: u32 },
+        Extension {
+            key: String,
+            ext: String,
+            size: u32,
+        },
+        Path {
+            key: String,
+            path: PathBuf,
+            size: u32,
+        },
+        ImageThumb {
+            key: String,
+            path: PathBuf,
+            size: u32,
+            generation: u64,
+        },
+        PdfThumb {
+            key: String,
+            path: PathBuf,
+            size: u32,
+            generation: u64,
+        },
+        QuickLook {
+            entry: FileEntry,
+            max_w: u32,
+            max_h: u32,
+        },
     }
 
     enum WorkerMsg {
         DrivesLoaded(Vec<shell_ports::DriveVolume>),
+        LocationChunk {
+            tab_id: u64,
+            generation: u64,
+            location: FinderLocation,
+            entries: Vec<FsEntryRaw>,
+            is_first: bool,
+        },
+        LocationComplete {
+            tab_id: u64,
+            generation: u64,
+            location: FinderLocation,
+            free_bytes: Option<u64>,
+            error: Option<String>,
+        },
         LocationLoaded {
             tab_id: u64,
             generation: u64,
@@ -292,243 +353,404 @@ mod windows_finder {
             });
     }
 
-    fn spawn_fs_worker(
+    const FS_WORKER_COUNT: usize = 3;
+    const ICON_WORKER_COUNT: usize = 3;
+    const STREAM_CHUNK_SIZE: usize = 256;
+
+    fn spawn_fs_worker_pool(
         rx: Receiver<FsJob>,
         tx: Sender<WorkerMsg>,
         wake: FinderWakeHandle,
         search_gen: Arc<AtomicU64>,
+        active_load_gen: Arc<AtomicU64>,
     ) {
-        let _ = std::thread::Builder::new()
-            .name("mako-finder-fs".to_string())
-            .spawn(move || {
-                let fs = Win32Filesystem;
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        FsJob::LoadSidebarDrives => {
-                            let drives = fs.list_drives().unwrap_or_default();
-                            let _ = tx.send(WorkerMsg::DrivesLoaded(drives));
-                            wake.wake();
-                        }
-                        FsJob::LoadLocation {
-                            tab_id,
-                            generation,
-                            location,
-                            show_hidden,
-                            tagged_paths,
-                        } => {
-                            let (entries, drives, free_bytes, error) =
-                                execute_load_location(&fs, &location, show_hidden, tagged_paths);
-                            let _ = tx.send(WorkerMsg::LocationLoaded {
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..FS_WORKER_COUNT {
+            let rx_worker = Arc::clone(&shared_rx);
+            let tx_worker = tx.clone();
+            let search_gen_w = Arc::clone(&search_gen);
+            let active_load_gen_w = Arc::clone(&active_load_gen);
+            let _ = std::thread::Builder::new()
+                .name(format!("mako-finder-fs-{worker_idx}"))
+                .spawn(move || {
+                    let fs = Win32Filesystem;
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx_worker.lock() else {
+                                break;
+                            };
+                            match guard.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
+                            }
+                        };
+                        match job {
+                            FsJob::LoadSidebarDrives => {
+                                let drives = fs.list_drives().unwrap_or_default();
+                                let _ = tx_worker.send(WorkerMsg::DrivesLoaded(drives));
+                                wake.wake();
+                            }
+                            FsJob::LoadLocation {
                                 tab_id,
                                 generation,
                                 location,
-                                entries,
-                                drives,
-                                free_bytes,
-                                error,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::LoadMillerColumn {
-                            tab_id,
-                            col_idx,
-                            dir,
-                            show_hidden,
-                        } => {
-                            let entries = fs.list_dir(&dir, show_hidden).unwrap_or_default();
-                            let _ = tx.send(WorkerMsg::MillerColumnLoaded {
+                                show_hidden,
+                                tagged_paths,
+                            } => {
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                if let FinderLocation::Directory(ref dir) = location {
+                                    let mut is_first = true;
+                                    let mut canceled = false;
+                                    let res = fs.list_dir_streaming(
+                                        dir,
+                                        show_hidden,
+                                        STREAM_CHUNK_SIZE,
+                                        |chunk| {
+                                            if active_load_gen_w.load(Ordering::Relaxed) != generation {
+                                                canceled = true;
+                                                return false;
+                                            }
+                                            if is_first && let Some(start) = t0 {
+                                                perf::record("list_dir_first_chunk", start.elapsed());
+                                            }
+                                            let _ = tx_worker.send(WorkerMsg::LocationChunk {
+                                                tab_id,
+                                                generation,
+                                                location: location.clone(),
+                                                entries: chunk,
+                                                is_first,
+                                            });
+                                            is_first = false;
+                                            wake.wake();
+                                            true
+                                        },
+                                    );
+                                    if !canceled {
+                                        let (free_bytes, error) = match res {
+                                            Ok(()) => (fs.disk_free_bytes(dir), None),
+                                            Err(e) => (None, Some(e.to_string())),
+                                        };
+                                        if let Some(start) = t0 {
+                                            perf::record("list_dir", start.elapsed());
+                                        }
+                                        let _ = tx_worker.send(WorkerMsg::LocationComplete {
+                                            tab_id,
+                                            generation,
+                                            location,
+                                            free_bytes,
+                                            error,
+                                        });
+                                        wake.wake();
+                                    }
+                                } else {
+                                    let (entries, drives, free_bytes, error) =
+                                        execute_load_location(&fs, &location, show_hidden, tagged_paths);
+                                    if let Some(start) = t0 {
+                                        perf::record("list_dir", start.elapsed());
+                                    }
+                                    let _ = tx_worker.send(WorkerMsg::LocationLoaded {
+                                        tab_id,
+                                        generation,
+                                        location,
+                                        entries,
+                                        drives,
+                                        free_bytes,
+                                        error,
+                                    });
+                                    wake.wake();
+                                }
+                            }
+                            FsJob::LoadMillerColumn {
                                 tab_id,
                                 col_idx,
                                 dir,
-                                entries,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::RecursiveSearch {
-                            tab_id,
-                            root,
-                            query,
-                            show_hidden,
-                            generation,
-                        } => {
-                            let q_lower = query.to_ascii_lowercase();
-                            let mut matches = Vec::new();
-                            let mut stack = vec![(root.clone(), 0usize)];
-                            const MAX_RESULTS: usize = 500;
-                            const MAX_DEPTH: usize = 6;
+                                show_hidden,
+                            } => {
+                                let entries = fs.list_dir(&dir, show_hidden).unwrap_or_default();
+                                let _ = tx_worker.send(WorkerMsg::MillerColumnLoaded {
+                                    tab_id,
+                                    col_idx,
+                                    dir,
+                                    entries,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::RecursiveSearch {
+                                tab_id,
+                                root,
+                                query,
+                                show_hidden,
+                                generation,
+                            } => {
+                                let q_lower = query.to_ascii_lowercase();
+                                let mut matches = Vec::new();
+                                let mut stack = vec![(root.clone(), 0usize)];
+                                const MAX_RESULTS: usize = 500;
+                                const MAX_DEPTH: usize = 6;
 
-                            while let Some((dir, depth)) = stack.pop() {
-                                if search_gen.load(Ordering::Relaxed) != generation {
-                                    break;
-                                }
-                                if matches.len() >= MAX_RESULTS {
-                                    break;
-                                }
-                                let Ok(items) = fs.list_dir(&dir, show_hidden) else {
-                                    continue;
-                                };
-                                for item in items {
-                                    if item.name.to_ascii_lowercase().contains(&q_lower) {
-                                        matches.push(item.clone());
-                                        if matches.len() >= MAX_RESULTS {
-                                            break;
+                                while let Some((dir, depth)) = stack.pop() {
+                                    if search_gen_w.load(Ordering::Relaxed) != generation {
+                                        break;
+                                    }
+                                    if matches.len() >= MAX_RESULTS {
+                                        break;
+                                    }
+                                    let Ok(items) = fs.list_dir(&dir, show_hidden) else {
+                                        continue;
+                                    };
+                                    for item in items {
+                                        if item.name.to_ascii_lowercase().contains(&q_lower) {
+                                            matches.push(item.clone());
+                                            if matches.len() >= MAX_RESULTS {
+                                                break;
+                                            }
+                                        }
+                                        if item.is_dir && !item.is_symlink && depth < MAX_DEPTH {
+                                            stack.push((item.path, depth + 1));
                                         }
                                     }
-                                    if item.is_dir && !item.is_symlink && depth < MAX_DEPTH {
-                                        stack.push((item.path, depth + 1));
-                                    }
+                                }
+                                if search_gen_w.load(Ordering::Relaxed) == generation {
+                                    let _ = tx_worker.send(WorkerMsg::LocationLoaded {
+                                        tab_id,
+                                        generation: 0,
+                                        location: FinderLocation::Search { root, query },
+                                        entries: matches,
+                                        drives: None,
+                                        free_bytes: None,
+                                        error: None,
+                                    });
+                                    wake.wake();
                                 }
                             }
-                            if search_gen.load(Ordering::Relaxed) == generation {
-                                let _ = tx.send(WorkerMsg::LocationLoaded {
-                                    tab_id,
-                                    generation: 0,
-                                    location: FinderLocation::Search { root, query },
-                                    entries: matches,
-                                    drives: None,
-                                    free_bytes: None,
-                                    error: None,
+                            FsJob::CreateFolder { parent } => {
+                                let res = fs.create_folder(&parent, "Untitled Folder");
+                                let (created_folder, notice) = match res {
+                                    Ok(p) => (Some(p), None),
+                                    Err(e) => (None, Some(format!("Create folder failed: {e}"))),
+                                };
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::Rename { from, new_name } => {
+                                let res = fs.rename_item(&from, &new_name);
+                                let (renamed, notice) = match res {
+                                    Ok(to) => (Some((from, to)), None),
+                                    Err(e) => (None, Some(format!("Rename failed: {e}"))),
+                                };
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed,
+                                    created_folder: None,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::CopyItems { sources, dst_dir } => {
+                                let notice = fs
+                                    .copy_items(&sources, &dst_dir)
+                                    .err()
+                                    .map(|e| format!("Copy failed: {e}"));
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder: None,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::MoveItems { sources, dst_dir } => {
+                                let notice = fs
+                                    .move_items(&sources, &dst_dir)
+                                    .err()
+                                    .map(|e| format!("Move failed: {e}"));
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder: None,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::TrashItems { paths } => {
+                                let notice = fs
+                                    .trash_items(&paths)
+                                    .err()
+                                    .map(|e| format!("Move to Recycle Bin failed: {e}"));
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder: None,
+                                    notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::DeletePermanent { paths } => {
+                                let notice = fs
+                                    .delete_permanent(&paths)
+                                    .err()
+                                    .map(|e| format!("Delete failed: {e}"));
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed: None,
+                                    created_folder: None,
+                                    notice,
                                 });
                                 wake.wake();
                             }
                         }
-                        FsJob::CreateFolder { parent } => {
-                            let res = fs.create_folder(&parent, "Untitled Folder");
-                            let (created_folder, notice) = match res {
-                                Ok(p) => (Some(p), None),
-                                Err(e) => (None, Some(format!("Create folder failed: {e}"))),
-                            };
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::Rename { from, new_name } => {
-                            let res = fs.rename_item(&from, &new_name);
-                            let (renamed, notice) = match res {
-                                Ok(to) => (Some((from, to)), None),
-                                Err(e) => (None, Some(format!("Rename failed: {e}"))),
-                            };
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::CopyItems { sources, dst_dir } => {
-                            let notice = fs
-                                .copy_items(&sources, &dst_dir)
-                                .err()
-                                .map(|e| format!("Copy failed: {e}"));
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::MoveItems { sources, dst_dir } => {
-                            let notice = fs
-                                .move_items(&sources, &dst_dir)
-                                .err()
-                                .map(|e| format!("Move failed: {e}"));
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::TrashItems { paths } => {
-                            let notice = fs
-                                .trash_items(&paths)
-                                .err()
-                                .map(|e| format!("Move to Recycle Bin failed: {e}"));
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
-                        FsJob::DeletePermanent { paths } => {
-                            let notice = fs
-                                .delete_permanent(&paths)
-                                .err()
-                                .map(|e| format!("Delete failed: {e}"));
-                            let _ = tx.send(WorkerMsg::MutationDone {
-                                renamed: None,
-                                created_folder: None,
-                                notice,
-                            });
-                            wake.wake();
-                        }
                     }
-                }
-            });
+                });
+        }
     }
 
-    fn spawn_icon_worker(rx: Receiver<IconJob>, tx: Sender<WorkerMsg>, wake: FinderWakeHandle) {
-        let _ = std::thread::Builder::new()
-            .name("mako-finder-icons".to_string())
-            .spawn(move || {
-                let mut icons = Win32FileIconProvider::new();
-                let fs = Win32Filesystem;
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        IconJob::Extension { key, ext, size } => {
-                            if let Some(bitmap) = icons.get_extension_icon(&ext, size) {
-                                let _ = tx.send(WorkerMsg::IconReady { key, bitmap });
-                                wake.wake();
-                            }
-                        }
-                        IconJob::Path { key, path, size } => {
-                            if let Some(bitmap) = icons.get_path_icon(&path, size) {
-                                let _ = tx.send(WorkerMsg::IconReady { key, bitmap });
-                                wake.wake();
-                            }
-                        }
-                        IconJob::QuickLook {
-                            entry,
-                            max_w,
-                            max_h,
-                        } => {
-                            let content = if entry.is_dir {
-                                let count = fs.list_dir(&entry.path, false).map_or(0, |v| v.len());
-                                QuickLookContent::FolderSummary { item_count: count }
-                            } else if FileKind::is_previewable_image(&entry.extension) {
-                                match fs.load_image_preview(&entry.path, max_w, max_h) {
-                                    Ok(bitmap) => QuickLookContent::Image {
-                                        natural_width: bitmap.width,
-                                        natural_height: bitmap.height,
-                                        bitmap,
-                                    },
-                                    Err(_) => QuickLookContent::MetadataOnly,
-                                }
-                            } else if entry.kind.is_previewable_text(&entry.extension)
-                                && entry.size_bytes <= 2 * 1024 * 1024
-                            {
-                                match fs.load_text_preview(&entry.path, 96 * 1024, 600) {
-                                    Ok((lines, truncated)) => {
-                                        QuickLookContent::Text { lines, truncated }
-                                    }
-                                    Err(_) => QuickLookContent::MetadataOnly,
-                                }
-                            } else {
-                                QuickLookContent::MetadataOnly
+    fn spawn_icon_worker_pool(
+        rx: Receiver<IconJob>,
+        tx: Sender<WorkerMsg>,
+        wake: FinderWakeHandle,
+        active_thumb_gen: Arc<AtomicU64>,
+    ) {
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..ICON_WORKER_COUNT {
+            let rx_worker = Arc::clone(&shared_rx);
+            let tx_worker = tx.clone();
+            let thumb_gen = Arc::clone(&active_thumb_gen);
+            let _ = std::thread::Builder::new()
+                .name(format!("mako-finder-icons-{worker_idx}"))
+                .spawn(move || {
+                    let mut icons = Win32FileIconProvider::new();
+                    let fs = Win32Filesystem;
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx_worker.lock() else {
+                                break;
                             };
-                            let _ = tx.send(WorkerMsg::QuickLookReady {
-                                path: entry.path,
-                                content,
-                            });
-                            wake.wake();
+                            match guard.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
+                            }
+                        };
+                        match job {
+                            IconJob::Extension { key, ext, size } => {
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                let bmp = icons.get_extension_icon(&ext, size);
+                                if let Some(start) = t0 {
+                                    perf::record("icon_extract", start.elapsed());
+                                }
+                                if let Some(bitmap) = bmp {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake.wake();
+                                }
+                            }
+                            IconJob::Path { key, path, size } => {
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                let bmp = icons.get_path_icon(&path, size);
+                                if let Some(start) = t0 {
+                                    perf::record("icon_extract", start.elapsed());
+                                }
+                                if let Some(bitmap) = bmp {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake.wake();
+                                }
+                            }
+                            IconJob::ImageThumb {
+                                key,
+                                path,
+                                size,
+                                generation,
+                            } => {
+                                if generation != thumb_gen.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                let bmp = fs
+                                    .load_image_thumbnail(&path, size)
+                                    .ok()
+                                    .map(|raw| frame_image_thumbnail(&raw, size));
+                                if let Some(start) = t0 {
+                                    perf::record("thumb_image", start.elapsed());
+                                }
+                                if generation != thumb_gen.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if let Some(bitmap) = bmp {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake.wake();
+                                }
+                            }
+                            IconJob::PdfThumb {
+                                key,
+                                path,
+                                size,
+                                generation,
+                            } => {
+                                if generation != thumb_gen.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let t0 = perf::is_enabled().then(Instant::now);
+                                let bmp = fs
+                                    .load_pdf_preview(&path, size, size)
+                                    .ok()
+                                    .map(|raw| frame_pdf_thumbnail(&raw, size));
+                                if let Some(start) = t0 {
+                                    perf::record("thumb_pdf", start.elapsed());
+                                }
+                                if generation != thumb_gen.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if let Some(bitmap) = bmp {
+                                    let _ = tx_worker.send(WorkerMsg::IconReady { key, bitmap });
+                                    wake.wake();
+                                }
+                            }
+                            IconJob::QuickLook {
+                                entry,
+                                max_w,
+                                max_h,
+                            } => {
+                                let content = if entry.is_dir {
+                                    let count =
+                                        fs.list_dir(&entry.path, false).map_or(0, |v| v.len());
+                                    QuickLookContent::FolderSummary { item_count: count }
+                                } else if FileKind::is_previewable_image(&entry.extension) {
+                                    match fs.load_image_preview(&entry.path, max_w, max_h) {
+                                        Ok(bitmap) => QuickLookContent::Image {
+                                            natural_width: bitmap.width,
+                                            natural_height: bitmap.height,
+                                            bitmap,
+                                        },
+                                        Err(_) => QuickLookContent::MetadataOnly,
+                                    }
+                                } else if FileKind::is_previewable_pdf(&entry.extension) {
+                                    match fs.load_pdf_preview(&entry.path, max_w, max_h) {
+                                        Ok(bitmap) => QuickLookContent::Image {
+                                            natural_width: bitmap.width,
+                                            natural_height: bitmap.height,
+                                            bitmap,
+                                        },
+                                        Err(_) => QuickLookContent::MetadataOnly,
+                                    }
+                                } else if entry.kind.is_previewable_text(&entry.extension)
+                                    && entry.size_bytes <= 2 * 1024 * 1024
+                                {
+                                    match fs.load_text_preview(&entry.path, 96 * 1024, 600) {
+                                        Ok((lines, truncated)) => {
+                                            QuickLookContent::Text { lines, truncated }
+                                        }
+                                        Err(_) => QuickLookContent::MetadataOnly,
+                                    }
+                                } else {
+                                    QuickLookContent::MetadataOnly
+                                };
+                                let _ = tx_worker.send(WorkerMsg::QuickLookReady {
+                                    path: entry.path,
+                                    content,
+                                });
+                                wake.wake();
+                            }
                         }
                     }
-                }
-            });
+                });
+        }
     }
 
     struct FinderApp {
@@ -540,18 +762,23 @@ mod windows_finder {
         fs_tx: Sender<FsJob>,
         icon_tx: Sender<IconJob>,
         worker_rx: Receiver<WorkerMsg>,
+        ipc_rx: Receiver<DockMessage>,
         worker_tx_clone: Sender<WorkerMsg>,
         wake: FinderWakeHandle,
         search_gen: Arc<AtomicU64>,
+        active_load_gen: Arc<AtomicU64>,
+        active_thumb_gen: Arc<AtomicU64>,
         /// Monotonic per-tab navigation generation so abandoned/stale async loads are ignored.
         tab_load_gen: HashMap<u64, u64>,
         next_load_gen: u64,
         watcher: Option<Win32DirWatcher>,
         watched_dir: Option<PathBuf>,
         known_folders: Vec<(KnownFolderKind, String, PathBuf)>,
-        os_icons: HashMap<String, IconBitmap>,
+        os_icons: IconLruCache,
         requested_icons: HashSet<String>,
+        last_icon_viewport: Option<(u64, u8, usize, usize)>,
         pending_select_and_rename: Option<PathBuf>,
+        pending_menu_targets: Vec<PathBuf>,
         frame_buf: Vec<u32>,
         width: usize,
         height: usize,
@@ -569,9 +796,30 @@ mod windows_finder {
             let _ = self.controller.model.tag_store.save(&self.tags_path);
         }
 
+        fn broadcast_theme_changed(&self) {
+            let mode = match self.controller.model.config.theme {
+                FinderThemeMode::Dark => IpcThemeMode::Dark,
+                FinderThemeMode::Light => IpcThemeMode::Light,
+            };
+            let _ = std::thread::Builder::new()
+                .name("mako-finder-ipc-tx".to_string())
+                .spawn(move || {
+                    let _ = send_finder_message(
+                        &default_dock_pipe_name(),
+                        &FinderMessage::ThemeChanged { mode },
+                    );
+                });
+        }
+
         fn next_generation_for_tab(&mut self, tab_id: u64) -> u64 {
             self.next_load_gen = self.next_load_gen.wrapping_add(1).max(1);
             self.tab_load_gen.insert(tab_id, self.next_load_gen);
+            self.active_load_gen.store(self.next_load_gen, Ordering::Relaxed);
+            // Cancel any in-flight thumbnail decodes from the previous directory and allow
+            // uncached items to be re-requested if the user navigates back later.
+            self.active_thumb_gen.fetch_add(1, Ordering::Relaxed);
+            let cached = self.os_icons.as_map();
+            self.requested_icons.retain(|k| cached.contains_key(k));
             self.next_load_gen
         }
 
@@ -601,34 +849,158 @@ mod windows_finder {
             }
         }
 
-        fn queue_visible_icons(&mut self) {
-            let tab = self.controller.model.active_tab();
-            let icon_size = if self.controller.model.config.view_mode == finder_core::ViewMode::Icons {
+        fn flush_layout_perf(&mut self) {
+            if perf::is_enabled() {
+                for us in self.controller.drain_layout_samples_us() {
+                    perf::record_us("layout_compute", us);
+                }
+            }
+        }
+
+        fn enqueue_icon_for_entry(&mut self, entry: &FileEntry, icon_size: u32) {
+            if entry.is_dir {
+                return;
+            }
+            // Lightweight async thumbnail previews for local images (<= 25 MB) and PDFs (<= 40 MB).
+            if let Some(thumb_key) = entry.thumbnail_cache_key() {
+                const MAX_IMAGE_THUMB_BYTES: u64 = 25 * 1024 * 1024;
+                const MAX_PDF_THUMB_BYTES: u64 = 40 * 1024 * 1024;
+                if !self.controller.model.is_network_path(&entry.path)
+                    && !self.os_icons.contains_and_touch(&thumb_key)
+                {
+                    let generation = self.active_thumb_gen.load(Ordering::Relaxed);
+                    // 72x72 (~20 KB) stays crisp across List, Columns, Icon & Inspector views
+                    // without ever decoding the same file twice on view switches (< 8 MB at 384 LRU).
+                    const THUMB_SIZE: u32 = 72;
+                    if FileKind::is_previewable_image(&entry.extension)
+                        && entry.size_bytes <= MAX_IMAGE_THUMB_BYTES
+                        && self.requested_icons.insert(thumb_key.clone())
+                    {
+                        let _ = self.icon_tx.send(IconJob::ImageThumb {
+                            key: thumb_key,
+                            path: entry.path.clone(),
+                            size: THUMB_SIZE,
+                            generation,
+                        });
+                    } else if FileKind::is_previewable_pdf(&entry.extension)
+                        && entry.size_bytes <= MAX_PDF_THUMB_BYTES
+                        && self.requested_icons.insert(thumb_key.clone())
+                    {
+                        let _ = self.icon_tx.send(IconJob::PdfThumb {
+                            key: thumb_key,
+                            path: entry.path.clone(),
+                            size: THUMB_SIZE,
+                            generation,
+                        });
+                    }
+                }
+                return;
+            }
+            if FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension).is_macos_styled() {
+                return;
+            }
+            let key = entry.icon_cache_key();
+            if self.os_icons.contains_and_touch(&key) || !self.requested_icons.insert(key.clone()) {
+                return;
+            }
+            if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
+                let _ = self.icon_tx.send(IconJob::Path {
+                    key,
+                    path: entry.path.clone(),
+                    size: icon_size,
+                });
+            } else {
+                let _ = self.icon_tx.send(IconJob::Extension {
+                    key,
+                    ext: entry.extension.clone(),
+                    size: icon_size,
+                });
+            }
+        }
+
+        fn queue_visible_icons(&mut self, force: bool) {
+            let view_mode = self.controller.model.config.view_mode;
+            let tab_id = self.controller.model.active_tab().id;
+            let total = self.controller.model.active_tab().visible_len();
+            let mode_tag = match view_mode {
+                finder_core::ViewMode::Icons => 0u8,
+                finder_core::ViewMode::List => 1u8,
+                finder_core::ViewMode::Columns => 2u8,
+            };
+            let icon_size = if view_mode == finder_core::ViewMode::Icons {
                 64
             } else {
                 32
             };
-            for entry in tab.entries.iter().take(256) {
-                if entry.is_dir {
-                    continue;
+
+            let (start, end) = match view_mode {
+                finder_core::ViewMode::List => visible_index_range(
+                    total,
+                    self.controller.content_scroll.offset(),
+                    self.controller.layout.content_viewport.height,
+                    self.controller.layout.row_height,
+                    8,
+                ),
+                finder_core::ViewMode::Icons => {
+                    let cols = self.controller.layout.icon_grid_cols.max(1);
+                    let total_rows = total.div_ceil(cols);
+                    let (r0, r1) = visible_index_range(
+                        total_rows,
+                        self.controller.content_scroll.offset(),
+                        self.controller.layout.content_viewport.height,
+                        self.controller.layout.icon_cell_height,
+                        2,
+                    );
+                    ((r0 * cols).min(total), (r1 * cols).min(total))
                 }
-                let key = entry.icon_cache_key();
-                if self.os_icons.contains_key(&key) || !self.requested_icons.insert(key.clone()) {
-                    continue;
+                finder_core::ViewMode::Columns => {
+                    let col_count = self.controller.layout.miller_columns.len();
+                    (0, col_count)
                 }
-                if matches!(entry.extension.as_str(), "exe" | "ico" | "lnk") {
-                    let _ = self.icon_tx.send(IconJob::Path {
-                        key,
-                        path: entry.path.clone(),
-                        size: icon_size,
-                    });
-                } else {
-                    let _ = self.icon_tx.send(IconJob::Extension {
-                        key,
-                        ext: entry.extension.clone(),
-                        size: icon_size,
-                    });
+            };
+
+            let viewport_sig = (tab_id, mode_tag, start, end);
+            if !force && self.last_icon_viewport == Some(viewport_sig) {
+                return;
+            }
+            self.last_icon_viewport = Some(viewport_sig);
+
+            let t0 = perf::is_enabled().then(Instant::now);
+            match view_mode {
+                finder_core::ViewMode::List | finder_core::ViewMode::Icons => {
+                    // Collect lightweight references by visible index so LRU mutation stays borrow-clean.
+                    let entries: Vec<FileEntry> = {
+                        let tab = self.controller.model.active_tab();
+                        (start..end)
+                            .filter_map(|vis_idx| tab.visible_entry(vis_idx).cloned())
+                            .collect()
+                    };
+                    for entry in &entries {
+                        self.enqueue_icon_for_entry(entry, icon_size);
+                    }
                 }
+                finder_core::ViewMode::Columns => {
+                    let entries: Vec<FileEntry> = {
+                        let tab = self.controller.model.active_tab();
+                        let mut out = Vec::new();
+                        for col_layout in &self.controller.layout.miller_columns {
+                            if let Some(col) = tab.miller_columns.get(col_layout.col_idx) {
+                                for row in &col_layout.rows {
+                                    if let Some(e) = col.entries.get(row.visible_idx) {
+                                        out.push(e.clone());
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    };
+                    for entry in &entries {
+                        self.enqueue_icon_for_entry(entry, icon_size);
+                    }
+                }
+            }
+            if let Some(start_t) = t0 {
+                perf::record("queue_icons", start_t.elapsed());
             }
         }
 
@@ -756,7 +1128,7 @@ mod windows_finder {
                         window_x,
                         window_y,
                     } => {
-                        self.show_native_context_menu(window, kind, window_x, window_y);
+                        self.queue_context_menu(window, kind, window_x, window_y);
                     }
                     FinderEffect::OpenInTerminal(dir) => {
                         let _ = self.fs.open_in_terminal(&dir);
@@ -766,6 +1138,10 @@ mod windows_finder {
                     }
                     FinderEffect::ShowProperties(path) => {
                         let _ = self.fs.show_properties(&path);
+                    }
+                    FinderEffect::StartExternalDrag { paths, copy_mode } => {
+                        self.render_if_dirty(window);
+                        window.queue_external_drag(paths, copy_mode);
                     }
                     FinderEffect::MinimizeWindow => window.minimize(),
                     FinderEffect::ToggleMaximizeWindow => window.toggle_maximize(),
@@ -777,6 +1153,9 @@ mod windows_finder {
                         window.set_dark_mode(self.controller.model.config.theme == FinderThemeMode::Dark);
                         self.save_config(window);
                     }
+                    FinderEffect::NotifyThemeChanged => {
+                        self.broadcast_theme_changed();
+                    }
                     FinderEffect::SaveTags => {
                         self.save_tags();
                     }
@@ -784,7 +1163,7 @@ mod windows_finder {
             }
         }
 
-        fn show_native_context_menu(
+        fn queue_context_menu(
             &mut self,
             window: &mut FinderWindow,
             kind: ContextMenuKind,
@@ -829,10 +1208,13 @@ mod windows_finder {
                 active_tags_mask: mask,
             };
 
-            let Some(action) = window.show_context_menu(wx, wy, &spec) else {
-                return;
-            };
+            if window.queue_context_menu(wx, wy, spec) {
+                self.pending_menu_targets = target_paths;
+            }
+        }
 
+        fn handle_context_menu_action(&mut self, window: &mut FinderWindow, action: FinderMenuAction) {
+            let target_paths = std::mem::take(&mut self.pending_menu_targets);
             let mut effects = Vec::new();
             match action {
                 FinderMenuAction::Open => {
@@ -922,6 +1304,7 @@ mod windows_finder {
                     self.controller.model.toggle_theme();
                     self.controller.mark_dirty(DirtyRegion::FULL);
                     effects.push(FinderEffect::SaveConfig);
+                    effects.push(FinderEffect::NotifyThemeChanged);
                 }
                 FinderMenuAction::ToggleHidden => {
                     self.controller.model.config.show_hidden = !self.controller.model.config.show_hidden;
@@ -963,6 +1346,7 @@ mod windows_finder {
 
         fn drain_worker_messages(&mut self, window: &mut FinderWindow) {
             let mut reload_effects = Vec::new();
+            let mut streamed_tab_needs_sort: Option<(u64, bool)> = None;
             while let Ok(msg) = self.worker_rx.try_recv() {
                 match msg {
                     WorkerMsg::DrivesLoaded(drives) => {
@@ -971,6 +1355,94 @@ mod windows_finder {
                             .rebuild_sidebar(&self.known_folders, drives);
                         self.controller.recompute_layout();
                         self.controller.mark_dirty(DirtyRegion::SIDEBAR);
+                    }
+                    WorkerMsg::LocationChunk {
+                        tab_id,
+                        generation,
+                        location,
+                        entries,
+                        is_first,
+                    } => {
+                        let latest_gen = self.tab_load_gen.get(&tab_id).copied().unwrap_or(0);
+                        if generation != 0 && generation != latest_gen {
+                            continue;
+                        }
+                        let domain_entries: Vec<FileEntry> = entries
+                            .into_iter()
+                            .map(|raw| {
+                                let tags = self.controller.model.tag_store.tags_for(&raw.path);
+                                FileEntry::from_raw(raw, tags)
+                            })
+                            .collect();
+                        if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
+                            && tab.location == location
+                        {
+                            if is_first {
+                                tab.entries.clear();
+                                tab.load_error = None;
+                            }
+                            tab.entries.extend(domain_entries);
+                            let was_first = streamed_tab_needs_sort.is_some_and(|(id, f)| id == tab_id && f);
+                            streamed_tab_needs_sort = Some((tab_id, is_first || was_first));
+                        }
+                    }
+                    WorkerMsg::LocationComplete {
+                        tab_id,
+                        generation,
+                        location,
+                        free_bytes,
+                        error,
+                    } => {
+                        if let Some(dir) = location.as_dir_path() {
+                            if let Some(ref err_msg) = error {
+                                self.controller
+                                    .model
+                                    .set_drive_state(dir, DriveConnectionState::Failed(err_msg.clone()));
+                            } else {
+                                self.controller
+                                    .model
+                                    .set_drive_state(dir, DriveConnectionState::Ready);
+                            }
+                            self.controller.mark_dirty(DirtyRegion::SIDEBAR);
+                        }
+                        let latest_gen = self.tab_load_gen.get(&tab_id).copied().unwrap_or(0);
+                        if generation != 0 && generation != latest_gen {
+                            continue;
+                        }
+                        let sc = self.controller.model.config.sort_column;
+                        let so = self.controller.model.config.sort_order;
+                        let ff = self.controller.model.config.folders_first;
+                        if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
+                            && tab.location == location
+                        {
+                            if let Some(err_msg) = error {
+                                tab.is_loading = false;
+                                tab.loading_message = None;
+                                tab.entries.clear();
+                                tab.visible_indices.clear();
+                                tab.load_error = Some(friendly_location_error(&location, &err_msg));
+                            } else {
+                                if streamed_tab_needs_sort.is_some_and(|(id, _)| id == tab_id) {
+                                    tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
+                                    streamed_tab_needs_sort = None;
+                                }
+                                tab.finish_streaming_load(free_bytes);
+                                if let Some(target_path) = self.pending_select_and_rename.take()
+                                    && let Some(vis_idx) = tab
+                                        .visible_indices
+                                        .iter()
+                                        .position(|&ei| tab.entries[ei].path == target_path)
+                                {
+                                    tab.selection.select_only(vis_idx);
+                                    self.controller.start_inline_rename();
+                                }
+                            }
+                        }
+                        self.controller.recompute_layout();
+                        self.controller.mark_dirty(DirtyRegion::FULL);
+                        self.sync_watcher();
+                        self.ensure_animation_timer(window);
+                        self.queue_visible_icons(true);
                     }
                     WorkerMsg::LocationLoaded {
                         tab_id,
@@ -1041,7 +1513,7 @@ mod windows_finder {
                         self.controller.mark_dirty(DirtyRegion::FULL);
                         self.sync_watcher();
                         self.ensure_animation_timer(window);
-                        self.queue_visible_icons();
+                        self.queue_visible_icons(true);
                     }
                     WorkerMsg::MillerColumnLoaded {
                         tab_id,
@@ -1069,6 +1541,7 @@ mod windows_finder {
                         }
                         self.controller.recompute_layout();
                         self.controller.mark_dirty(DirtyRegion::CONTENT);
+                        self.queue_visible_icons(true);
                     }
                     WorkerMsg::MutationDone {
                         renamed,
@@ -1090,7 +1563,9 @@ mod windows_finder {
                         }
                     }
                     WorkerMsg::IconReady { key, bitmap } => {
-                        self.os_icons.insert(key, bitmap);
+                        if let Some(evicted) = self.os_icons.insert(key, bitmap) {
+                            self.requested_icons.remove(&evicted);
+                        }
                         self.controller.mark_dirty(DirtyRegion::CONTENT);
                     }
                     WorkerMsg::QuickLookReady { path, content } => {
@@ -1116,8 +1591,52 @@ mod windows_finder {
                     }
                 }
             }
+            if let Some((tab_id, is_first)) = streamed_tab_needs_sort {
+                let sc = self.controller.model.config.sort_column;
+                let so = self.controller.model.config.sort_order;
+                let ff = self.controller.model.config.folders_first;
+                if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
+                }
+                self.controller.recompute_layout();
+                self.controller
+                    .mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
+                self.queue_visible_icons(is_first);
+            }
             if !reload_effects.is_empty() {
                 self.dispatch_effects(window, reload_effects);
+            }
+
+            let mut ipc_effects = Vec::new();
+            while let Ok(ipc_msg) = self.ipc_rx.try_recv() {
+                match ipc_msg {
+                    DockMessage::OpenAt { path } => {
+                        if path.exists() {
+                            self.controller
+                                .navigate_to(FinderLocation::Directory(path), &mut ipc_effects);
+                        }
+                        window.focus_and_restore();
+                    }
+                    DockMessage::ThemeChanged { mode } => {
+                        let next_mode = match mode {
+                            IpcThemeMode::Dark => FinderThemeMode::Dark,
+                            IpcThemeMode::Light => FinderThemeMode::Light,
+                        };
+                        if self.controller.model.config.theme != next_mode {
+                            self.controller.model.config.theme = next_mode;
+                            self.controller.model.theme = FinderTheme::from_mode(next_mode);
+                            self.controller.mark_dirty(DirtyRegion::FULL);
+                            ipc_effects.push(FinderEffect::SaveConfig);
+                        }
+                    }
+                    DockMessage::FocusWindow => {
+                        window.focus_and_restore();
+                    }
+                    DockMessage::Ping => {}
+                }
+            }
+            if !ipc_effects.is_empty() {
+                self.dispatch_effects(window, ipc_effects);
             }
         }
 
@@ -1133,6 +1652,7 @@ mod windows_finder {
         }
 
         fn render_if_dirty(&mut self, window: &mut FinderWindow) {
+            self.flush_layout_perf();
             let dirty = self.controller.take_dirty();
             if dirty.is_empty() || self.width == 0 || self.height == 0 {
                 return;
@@ -1144,13 +1664,22 @@ mod windows_finder {
             let now_local = now_local_datetime(self.controller.model.utc_offset_secs);
             let ctx = FinderRenderContext {
                 controller: &self.controller,
-                os_icons: &self.os_icons,
+                os_icons: self.os_icons.as_map(),
                 now_local,
+                glass_backdrop: window.has_glass_backdrop(),
             };
+            let t_render = perf::is_enabled().then(Instant::now);
             let rects = self
                 .renderer
                 .render(&ctx, dirty, self.width, self.height, &mut self.frame_buf);
+            if let Some(start) = t_render {
+                perf::record("render", start.elapsed());
+            }
+            let t_blt = perf::is_enabled().then(Instant::now);
             let _ = window.present_rects(self.width as u32, self.height as u32, &self.frame_buf, &rects);
+            if let Some(start) = t_blt {
+                perf::record("bitblt", start.elapsed());
+            }
         }
     }
 
@@ -1170,14 +1699,19 @@ mod windows_finder {
         fn on_event(&mut self, window: &mut FinderWindow, event: FinderWindowEvent) {
             match event {
                 FinderWindowEvent::WorkerWake => {
+                    let t_wake = perf::is_enabled().then(Instant::now);
                     self.drain_worker_messages(window);
                     self.render_if_dirty(window);
+                    if let Some(start) = t_wake {
+                        perf::record("wake_to_present", start.elapsed());
+                    }
                 }
                 FinderWindowEvent::AnimationTick => {
                     let now = Instant::now();
                     let dt = (now - self.last_tick).as_secs_f32().clamp(0.004, 0.05);
                     self.last_tick = now;
                     let still = self.controller.step_animations(dt);
+                    self.queue_visible_icons(false);
                     self.render_if_dirty(window);
                     if !still {
                         self.animating = false;
@@ -1213,6 +1747,7 @@ mod windows_finder {
                         dpi_scale,
                     });
                     self.dispatch_effects(window, effects);
+                    self.queue_visible_icons(false);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::FocusChanged(focused) => {
@@ -1293,6 +1828,7 @@ mod windows_finder {
                     });
                     self.dispatch_effects(window, effects);
                     self.ensure_animation_timer(window);
+                    self.queue_visible_icons(false);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::KeyDown { vk, mods } => {
@@ -1303,6 +1839,7 @@ mod windows_finder {
                         });
                         self.dispatch_effects(window, effects);
                         self.ensure_animation_timer(window);
+                        self.queue_visible_icons(false);
                         self.render_if_dirty(window);
                     }
                 }
@@ -1310,6 +1847,12 @@ mod windows_finder {
                     let effects = self.controller.handle_input(UiInput::CharInput(ch));
                     self.dispatch_effects(window, effects);
                     self.render_if_dirty(window);
+                }
+                FinderWindowEvent::ContextMenuSelected(action) => {
+                    self.handle_context_menu_action(window, action);
+                }
+                FinderWindowEvent::ContextMenuDismissed => {
+                    self.pending_menu_targets.clear();
                 }
             }
         }
@@ -1341,6 +1884,9 @@ mod windows_finder {
             finder_vk::TAB => Some(KeyCode::Tab),
             finder_vk::F2 => Some(KeyCode::F2),
             finder_vk::F5 => Some(KeyCode::F5),
+            finder_vk::OEM_PLUS | finder_vk::ADD => Some(KeyCode::Char('+')),
+            finder_vk::OEM_MINUS | finder_vk::SUBTRACT => Some(KeyCode::Char('-')),
+            finder_vk::NUMPAD0 => Some(KeyCode::Char('0')),
             0x30..=0x39 => Some(KeyCode::Char((vk as u8) as char)),
             0x41..=0x5A => Some(KeyCode::Char(((vk as u8) as char).to_ascii_lowercase())),
             0xBE => Some(KeyCode::Char('.')),
@@ -1351,6 +1897,7 @@ mod windows_finder {
     pub fn run() -> anyhow::Result<()> {
         enable_per_monitor_v2();
         let cli = CliArgs::parse();
+        perf::init(cli.perf_trace, cli.perf_trace_file.clone());
 
         let base_dir = appdata_dir();
         let config_path = base_dir.join("finder.json");
@@ -1391,6 +1938,20 @@ mod windows_finder {
             .known_folder_path(KnownFolderKind::Home)
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
         let start_dir = cli.initial_path.unwrap_or(home_dir);
+
+        let _instance_guard = match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
+            Ok(guard) => guard,
+            Err(PortError::AlreadyRunning) => {
+                let _ = send_dock_message(
+                    &default_pipe_name(),
+                    &DockMessage::OpenAt { path: start_dir },
+                );
+                perf::flush();
+                return Ok(());
+            }
+            Err(e) => return Err(anyhow::anyhow!(e)),
+        };
+
         let initial_location = FinderLocation::Directory(start_dir);
 
         let monitor = primary_monitor_metrics();
@@ -1429,16 +1990,32 @@ mod windows_finder {
         let (cw, ch, dpi_scale) = window.client_size_and_dpi();
         let fonts = Win32FontSource.load_ui_fonts();
         let renderer = FinderRenderer::new(&fonts);
-        let controller = FinderController::new(model, cw as f32, ch as f32, dpi_scale);
+        let mut controller = FinderController::new(model, cw as f32, ch as f32, dpi_scale);
+        controller.set_perf_trace(perf::is_enabled());
 
         let wake = window.wake_handle();
         let (worker_tx, worker_rx) = mpsc::channel();
+        let (ipc_tx, ipc_rx) = mpsc::channel();
+        let _ipc_server = FinderIpcServer::start(ipc_tx, wake);
         let (fs_tx, fs_rx) = mpsc::channel();
         let (icon_tx, icon_rx) = mpsc::channel();
         let search_gen = Arc::new(AtomicU64::new(0));
+        let active_load_gen = Arc::new(AtomicU64::new(1));
+        let active_thumb_gen = Arc::new(AtomicU64::new(1));
 
-        spawn_fs_worker(fs_rx, worker_tx.clone(), wake, Arc::clone(&search_gen));
-        spawn_icon_worker(icon_rx, worker_tx.clone(), wake);
+        spawn_fs_worker_pool(
+            fs_rx,
+            worker_tx.clone(),
+            wake,
+            Arc::clone(&search_gen),
+            Arc::clone(&active_load_gen),
+        );
+        spawn_icon_worker_pool(
+            icon_rx,
+            worker_tx.clone(),
+            wake,
+            Arc::clone(&active_thumb_gen),
+        );
 
         let initial_tab_id = controller.model.active_tab().id;
         let show_hidden = controller.model.config.show_hidden;
@@ -1462,17 +2039,22 @@ mod windows_finder {
             fs_tx,
             icon_tx,
             worker_rx,
+            ipc_rx,
             worker_tx_clone: worker_tx,
             wake,
             search_gen,
+            active_load_gen,
+            active_thumb_gen,
             tab_load_gen,
             next_load_gen: 1,
             watcher: None,
             watched_dir: None,
             known_folders,
-            os_icons: HashMap::with_capacity(64),
+            os_icons: IconLruCache::new(384),
             requested_icons: HashSet::with_capacity(64),
+            last_icon_viewport: None,
             pending_select_and_rename: None,
+            pending_menu_targets: Vec::new(),
             frame_buf: vec![0u32; (cw as usize) * (ch as usize)],
             width: cw as usize,
             height: ch as usize,
@@ -1482,6 +2064,8 @@ mod windows_finder {
         app.sync_watcher();
         app.render_if_dirty(&mut window);
         window.run_event_loop(&mut app);
+        app.flush_layout_perf();
+        perf::flush();
         Ok(())
     }
 }

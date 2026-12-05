@@ -517,7 +517,7 @@ struct CaptureWorker {
 
 /// A second crop can subscribe to the same output while the Dock remains live.
 #[derive(Clone)]
-pub(crate) struct CaptureSource(Arc<CaptureWorker>);
+pub struct CaptureSource(Arc<CaptureWorker>);
 
 impl CaptureSource {
     pub(crate) fn uses_dwm_visual(&self) -> bool {

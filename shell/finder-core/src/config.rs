@@ -31,6 +31,8 @@ pub struct FinderConfig {
     pub list_column_widths: [f32; 4],
     #[serde(default = "default_miller_width")]
     pub miller_column_width: f32,
+    #[serde(default = "default_user_zoom_scale")]
+    pub user_zoom_scale: f32,
     #[serde(default)]
     pub window_rect: Option<ScreenRect>,
 }
@@ -56,6 +58,10 @@ const fn default_miller_width() -> f32 {
     244.0
 }
 
+const fn default_user_zoom_scale() -> f32 {
+    1.0
+}
+
 impl Default for FinderConfig {
     fn default() -> Self {
         Self {
@@ -69,6 +75,7 @@ impl Default for FinderConfig {
             sidebar_width: default_sidebar_width(),
             list_column_widths: default_column_widths(),
             miller_column_width: default_miller_width(),
+            user_zoom_scale: default_user_zoom_scale(),
             window_rect: None,
         }
     }
@@ -109,6 +116,7 @@ impl FinderConfig {
         self.list_column_widths[1] = self.list_column_widths[1].clamp(64.0, 240.0);
         self.list_column_widths[2] = self.list_column_widths[2].clamp(84.0, 320.0);
         self.list_column_widths[3] = self.list_column_widths[3].clamp(130.0, 360.0);
+        self.user_zoom_scale = self.user_zoom_scale.clamp(0.75, 2.0);
     }
 }
 

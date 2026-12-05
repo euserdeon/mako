@@ -83,7 +83,8 @@ impl FileKind {
             "rs" | "toml" | "json" | "yaml" | "yml" | "ts" | "tsx" | "js" | "jsx" | "py" | "c"
             | "h" | "cpp" | "hpp" | "cs" | "go" | "java" | "kt" | "swift" | "html" | "css"
             | "scss" | "xml" | "sql" | "sh" | "ps1" | "bat" | "cmd" | "lua" | "zig" => Self::Code,
-            "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" => Self::Archive,
+            "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" | "img" | "dmg"
+            | "vhd" | "vhdx" => Self::Archive,
             "exe" | "msi" | "appx" | "msix" | "com" => Self::Application,
             "lnk" | "url" => Self::Shortcut,
             "txt" | "md" | "markdown" | "log" | "ini" | "cfg" | "conf" | "env" | "gitignore"
@@ -92,13 +93,19 @@ impl FileKind {
         }
     }
 
-    /// Returns `true` if Quick Look can decode this entry as a raster image.
+    /// Returns `true` if Finder can decode this entry as a raster image preview/thumbnail.
     #[inline]
     pub fn is_previewable_image(ext: &str) -> bool {
         matches!(
             ext,
             "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" | "tif" | "tiff"
         )
+    }
+
+    /// Returns `true` if Finder can render page 1 of this entry as a PDF preview/thumbnail.
+    #[inline]
+    pub fn is_previewable_pdf(ext: &str) -> bool {
+        ext.eq_ignore_ascii_case("pdf")
     }
 
     /// Returns `true` if Quick Look can display this entry as UTF-8 text/code.
@@ -290,6 +297,23 @@ impl FileEntry {
             tags: Vec::new(),
             drive_total_bytes: Some(vol.total_bytes),
             drive_free_bytes: Some(vol.free_bytes),
+        }
+    }
+
+    /// Cache key for live per-file thumbnails (images & PDFs), or `None` for non-previewable items.
+    pub fn thumbnail_cache_key(&self) -> Option<String> {
+        if self.is_dir {
+            return None;
+        }
+        if FileKind::is_previewable_image(&self.extension)
+            || FileKind::is_previewable_pdf(&self.extension)
+        {
+            Some(format!(
+                "thumb:{}",
+                self.path.to_string_lossy().to_ascii_lowercase()
+            ))
+        } else {
+            None
         }
     }
 

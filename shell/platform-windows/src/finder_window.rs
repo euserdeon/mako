@@ -4,10 +4,12 @@
 //! native DWM shadows, Aero Snap / Snap Layouts, reusable 32-bit `DIBSection` with dirty-rect `BitBlt`,
 //! `WM_DROPFILES` external drag-in, and native Win32 context menus.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use shell_core::ScreenRect;
+use shell_core::{DockTheme, DockThemeMode, ScreenRect};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -15,38 +17,45 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP,
+    HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
     SelectObject, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IDC_SIZEWE, IsZoomed, KillTimer,
-    LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
-    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
+    IDC_SIZEWE, IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
+use crate::comp_backdrop::HostBackdrop;
+use crate::dcomp::DCompContext;
+use crate::dpi::primary_monitor_metrics;
+use crate::glass_menu::{
+    AnchorPlacement, GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, show_glass_menu,
+};
+use crate::ole_drag::{OleInitGuard, start_ole_file_drag};
 use crate::tracker::to_wide_null;
 use crate::window::DwmVsyncPacer;
 
@@ -91,6 +100,8 @@ pub enum FinderWindowEvent {
     SmokeTimeout,
     PaintRequested,
     CloseRequested,
+    ContextMenuSelected(FinderMenuAction),
+    ContextMenuDismissed,
 }
 
 /// Menu actions returned by `FinderWindow::show_context_menu`.
@@ -257,17 +268,37 @@ impl Drop for WindowDib {
     }
 }
 
-/// Native borderless Win32 Finder window with DWM rounded corners and dirty-rect `BitBlt`.
+struct PendingFinderMenu {
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    placement: AnchorPlacement,
+    dpi_scale: f32,
+    spec: FinderMenuSpec,
+    dcomp_ctx: Option<Arc<DCompContext>>,
+}
+
+/// Native borderless Win32 Finder window with DWM rounded corners, live DirectComposition
+/// Tidal Glass `HostBackdrop` (sidebar/toolbar blur), and automatic dirty-rect `BitBlt` fallback.
 pub struct FinderWindow {
     hwnd: HWND,
     dib: Option<WindowDib>,
+    host_backdrop: Option<HostBackdrop>,
+    backdrop_mask: Vec<u32>,
+    backdrop_mask_ready: bool,
+    dcomp_ctx: Option<Arc<DCompContext>>,
+    pending_context_menu: Option<PendingFinderMenu>,
+    context_menu_open: bool,
+    pending_external_drag: Option<(Vec<PathBuf>, bool)>,
     vsync_pacer: DwmVsyncPacer,
     anim_active: bool,
     tracking_leave: bool,
+    _ole: Option<OleInitGuard>,
 }
 
 impl FinderWindow {
     pub fn create(rect: ScreenRect, title: &str, dark_mode: bool) -> Result<Self, PortError> {
+        let ole = OleInitGuard::init();
+
         // SAFETY: Fetches module instance handle.
         let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| PortError::OsError {
             op: "GetModuleHandleW",
@@ -290,27 +321,57 @@ impl FinderWindow {
         let _ = unsafe { RegisterClassExW(&wc) };
 
         let wide_title = to_wide_null(title);
-        // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
-        let hwnd = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                class_name,
-                PCWSTR(wide_title.as_ptr()),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                rect.x,
-                rect.y,
-                rect.width.max(640),
-                rect.height.max(420),
-                None,
-                None,
-                Some(hmodule.into()),
-                None,
-            )
-        }
-        .map_err(|e| PortError::OsError {
-            op: "CreateWindowExW",
-            message: e.to_string(),
-        })?;
+        let create_hwnd = |ex_style| {
+            // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
+            unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    class_name,
+                    PCWSTR(wide_title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    rect.x,
+                    rect.y,
+                    rect.width.max(640),
+                    rect.height.max(420),
+                    None,
+                    None,
+                    Some(hmodule.into()),
+                    None,
+                )
+            }
+            .map_err(|e| PortError::OsError {
+                op: "CreateWindowExW",
+                message: e.to_string(),
+            })
+        };
+
+        // Prefer real DirectComposition Tidal Glass (`WS_EX_NOREDIRECTIONBITMAP` + `HostBackdrop`);
+        // gracefully fall back to a classic GDI `BitBlt` window if unavailable.
+        let dcomp_ctx = DCompContext::new().map(Arc::new);
+        let (hwnd, host_backdrop) = if let Some(ref ctx) = dcomp_ctx
+            && let Ok(dxgi) = ctx.dxgi_device()
+            && let Ok(glass_hwnd) = create_hwnd(WS_EX_NOREDIRECTIONBITMAP)
+        {
+            let mut client_rc = RECT::default();
+            let _ = unsafe { GetClientRect(glass_hwnd, &mut client_rc) };
+            let cw = (client_rc.right - client_rc.left).max(1);
+            let ch = (client_rc.bottom - client_rc.top).max(1);
+            match HostBackdrop::new_finder(
+                glass_hwnd,
+                ScreenRect::new(0, 0, cw, ch),
+                &dxgi,
+                dark_mode,
+            ) {
+                Ok(backdrop) => (glass_hwnd, Some(backdrop)),
+                Err(_) => {
+                    // SAFETY: Tears down unused `WS_EX_NOREDIRECTIONBITMAP` HWND before GDI fallback.
+                    let _ = unsafe { DestroyWindow(glass_hwnd) };
+                    (create_hwnd(Default::default())?, None)
+                }
+            }
+        } else {
+            (create_hwnd(Default::default())?, None)
+        };
 
         // Enable Windows 11 rounded corners + immersive dark/light shadow framing.
         let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
@@ -324,12 +385,20 @@ impl FinderWindow {
             )
         };
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_FINDER_VSYNC);
-        let win = Self {
+        let mut win = Self {
             hwnd,
             dib: None,
+            host_backdrop,
+            backdrop_mask: Vec::new(),
+            backdrop_mask_ready: false,
+            dcomp_ctx,
+            pending_context_menu: None,
+            context_menu_open: false,
+            pending_external_drag: None,
             vsync_pacer,
             anim_active: false,
             tracking_leave: false,
+            _ole: ole,
         };
         win.set_dark_mode(dark_mode);
         // Accept external file drops (`WM_DROPFILES`).
@@ -382,7 +451,11 @@ impl FinderWindow {
         let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) };
     }
 
-    pub fn set_dark_mode(&self, dark: bool) {
+    pub fn has_glass_backdrop(&self) -> bool {
+        self.host_backdrop.is_some()
+    }
+
+    pub fn set_dark_mode(&mut self, dark: bool) {
         let flag = BOOL::from(dark);
         // SAFETY: Sets DWM immersive dark mode attribute for crisp window shadow & menus.
         let _ = unsafe {
@@ -393,11 +466,26 @@ impl FinderWindow {
                 std::mem::size_of::<BOOL>() as u32,
             )
         };
+        if let Some(ref mut hb) = self.host_backdrop {
+            let _ = hb.set_finder_theme(dark);
+        }
     }
 
     pub fn minimize(&self) {
         // SAFETY: Standard Win32 minimize.
         let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+    }
+
+    pub fn focus_and_restore(&self) {
+        // SAFETY: Restores minimized Finder window and brings it to foreground.
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
     }
 
     pub fn toggle_maximize(&self) {
@@ -416,6 +504,21 @@ impl FinderWindow {
         unsafe { PostQuitMessage(0) };
     }
 
+    /// Queues a Win32 OLE drag-out session to run outside `DispatchMessageW` so no `wnd_proc`
+    /// borrow is held while `DoDragDrop` pumps the modal drag message loop.
+    pub fn queue_external_drag(&mut self, paths: Vec<PathBuf>, copy_mode: bool) {
+        if !paths.is_empty() {
+            self.pending_external_drag = Some((paths, copy_mode));
+        }
+    }
+
+    /// Releases mouse capture and starts a Win32 OLE drag-out session for `paths`.
+    pub fn start_external_drag(&self, paths: &[PathBuf], copy_mode: bool) -> Result<u32, PortError> {
+        // SAFETY: Release any active mouse capture before handing control to `DoDragDrop`.
+        let _ = unsafe { ReleaseCapture() };
+        start_ole_file_drag(paths, copy_mode)
+    }
+
     pub fn set_animating(&mut self, active: bool) {
         if active == self.anim_active {
             return;
@@ -429,7 +532,8 @@ impl FinderWindow {
         let _ = unsafe { SetTimer(Some(self.hwnd), SMOKE_TIMER_ID, ms.max(50), None) };
     }
 
-    /// Presents `dirty_rects` from `pixels` (`width x height` top-down BGRA) via partial `BitBlt`.
+    /// Presents `dirty_rects` from `pixels` (`width x height` top-down premultiplied BGRA) via
+    /// live DirectComposition `HostBackdrop` when active, or partial GDI `BitBlt` otherwise.
     pub fn present_rects(
         &mut self,
         width: u32,
@@ -439,6 +543,20 @@ impl FinderWindow {
     ) -> Result<(), PortError> {
         if width == 0 || height == 0 || dirty_rects.is_empty() {
             return Ok(());
+        }
+        if let Some(ref mut hb) = self.host_backdrop {
+            let rect = ScreenRect::new(0, 0, width as i32, height as i32);
+            return hb
+                .present_overlay_solid_mask(
+                    rect,
+                    pixels,
+                    &mut self.backdrop_mask,
+                    &mut self.backdrop_mask_ready,
+                )
+                .map_err(|e| PortError::OsError {
+                    op: "HostBackdrop::present",
+                    message: e.to_string(),
+                });
         }
         let needs_alloc = match self.dib {
             Some(ref d) => d.width != width || d.height != height,
@@ -482,219 +600,100 @@ impl FinderWindow {
         Ok(())
     }
 
-    /// Displays a native Win32 context menu at client coordinates `(local_x, local_y)`.
-    pub fn show_context_menu(
-        &self,
+    fn monitor_rect(&self) -> ScreenRect {
+        // SAFETY: Queries monitor bounds containing this Finder window.
+        let hmon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+            let r = mi.rcMonitor;
+            return ScreenRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
+        primary_monitor_metrics().screen_rect
+    }
+
+    /// Queues the shared Tidal Glass context menu at client coordinates `(local_x, local_y)` to
+    /// open cleanly outside `DispatchMessageW` (zero re-entrancy into `finder_wnd_proc`).
+    pub fn queue_context_menu(
+        &mut self,
         local_x: f32,
         local_y: f32,
-        spec: &FinderMenuSpec,
-    ) -> Option<FinderMenuAction> {
+        spec: FinderMenuSpec,
+    ) -> bool {
+        if self.context_menu_open {
+            return false;
+        }
         let mut pt = POINT {
             x: local_x.round() as i32,
             y: local_y.round() as i32,
         };
-        // SAFETY: Converts window-local coordinates to screen coordinates for `TrackPopupMenu`.
-        let mut rc = RECT::default();
-        let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
-        pt.x += rc.left;
-        pt.y += rc.top;
-
-        // SAFETY: Builds native HMENU destroyed unconditionally before returning.
-        unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            struct MenuGuard(windows::Win32::UI::WindowsAndMessaging::HMENU);
-            impl Drop for MenuGuard {
-                fn drop(&mut self) {
-                    let _ = unsafe { DestroyMenu(self.0) };
-                }
-            }
-            let _guard = MenuGuard(menu);
-
-            const ID_OPEN: usize = 101;
-            const ID_QUICKLOOK: usize = 102;
-            const ID_NEW_FOLDER: usize = 103;
-            const ID_CUT: usize = 104;
-            const ID_COPY: usize = 105;
-            const ID_PASTE: usize = 106;
-            const ID_RENAME: usize = 107;
-            const ID_TRASH: usize = 108;
-            const ID_DELETE_PERM: usize = 109;
-            const ID_TERMINAL: usize = 110;
-            const ID_EXPLORER: usize = 111;
-            const ID_PROPS: usize = 112;
-            const ID_THEME: usize = 113;
-            const ID_HIDDEN: usize = 114;
-            const ID_FOLDERS_FIRST: usize = 115;
-            const ID_NEW_TAB: usize = 116;
-            const ID_TAG_BASE: usize = 200;
-
-            let tag_names = [
-                w!("Red"),
-                w!("Orange"),
-                w!("Yellow"),
-                w!("Green"),
-                w!("Blue"),
-                w!("Purple"),
-                w!("Gray"),
-            ];
-
-            if spec.is_toolbar_tags_only {
-                for (i, &label) in tag_names.iter().enumerate() {
-                    let flag = if (spec.active_tags_mask & (1 << i)) != 0 {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING | MF_UNCHECKED
-                    };
-                    let _ = AppendMenuW(menu, flag, ID_TAG_BASE + i, label);
-                }
-            } else if spec.is_toolbar_more_only {
-                let _ = AppendMenuW(menu, MF_STRING, ID_NEW_TAB, w!("New Tab\tCtrl+T"));
-                if spec.can_create_folder {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_NEW_FOLDER, w!("New Folder\tCtrl+Shift+N"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | if spec.folders_first { MF_CHECKED } else { MF_UNCHECKED },
-                    ID_FOLDERS_FIRST,
-                    w!("Keep Folders on Top"),
-                );
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | if spec.show_hidden { MF_CHECKED } else { MF_UNCHECKED },
-                    ID_HIDDEN,
-                    w!("Show Hidden Files\tCtrl+H"),
-                );
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    ID_THEME,
-                    if spec.dark_mode {
-                        w!("Switch to Light Mode\tCtrl+D")
-                    } else {
-                        w!("Switch to Dark Mode\tCtrl+D")
-                    },
-                );
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_TERMINAL, w!("Open in Terminal"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_EXPLORER, w!("Reveal in Windows Explorer"));
-            } else if spec.is_item_menu {
-                let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open"));
-                if spec.is_single_item {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_QUICKLOOK, w!("Quick Look\tSpace"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_CUT, w!("Cut\tCtrl+X"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_COPY, w!("Copy\tCtrl+C"));
-                if spec.can_paste {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_PASTE, w!("Paste\tCtrl+V"));
-                }
-                if spec.is_single_item {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_RENAME, w!("Rename\tF2"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                if let Ok(sub) = CreatePopupMenu() {
-                    for (i, &label) in tag_names.iter().enumerate() {
-                        let flag = if (spec.active_tags_mask & (1 << i)) != 0 {
-                            MF_STRING | MF_CHECKED
-                        } else {
-                            MF_STRING | MF_UNCHECKED
-                        };
-                        let _ = AppendMenuW(sub, flag, ID_TAG_BASE + i, label);
-                    }
-                    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Tags"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_TERMINAL, w!("Open in Terminal"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_EXPLORER, w!("Reveal in Windows Explorer"));
-                if spec.is_single_item {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_PROPS, w!("Get Info / Properties"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_TRASH, w!("Move to Recycle Bin\tDel"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_DELETE_PERM, w!("Delete Permanently\tShift+Del"));
-            } else {
-                if spec.can_create_folder {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_NEW_FOLDER, w!("New Folder\tCtrl+Shift+N"));
-                }
-                if spec.can_paste {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_PASTE, w!("Paste\tCtrl+V"));
-                }
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, ID_TERMINAL, w!("Open in Terminal"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_EXPLORER, w!("Reveal in Windows Explorer"));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | if spec.show_hidden { MF_CHECKED } else { MF_UNCHECKED },
-                    ID_HIDDEN,
-                    w!("Show Hidden Files"),
-                );
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    ID_THEME,
-                    if spec.dark_mode {
-                        w!("Switch to Light Mode")
-                    } else {
-                        w!("Switch to Dark Mode")
-                    },
-                );
-            }
-
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                Some(0),
-                self.hwnd,
-                None,
-            );
-            match cmd.0 as usize {
-                ID_OPEN => Some(FinderMenuAction::Open),
-                ID_QUICKLOOK => Some(FinderMenuAction::QuickLook),
-                ID_NEW_FOLDER => Some(FinderMenuAction::NewFolder),
-                ID_CUT => Some(FinderMenuAction::Cut),
-                ID_COPY => Some(FinderMenuAction::Copy),
-                ID_PASTE => Some(FinderMenuAction::Paste),
-                ID_RENAME => Some(FinderMenuAction::Rename),
-                ID_TRASH => Some(FinderMenuAction::Trash),
-                ID_DELETE_PERM => Some(FinderMenuAction::DeletePermanent),
-                ID_TERMINAL => Some(FinderMenuAction::OpenInTerminal),
-                ID_EXPLORER => Some(FinderMenuAction::RevealInExplorer),
-                ID_PROPS => Some(FinderMenuAction::Properties),
-                ID_THEME => Some(FinderMenuAction::ToggleTheme),
-                ID_HIDDEN => Some(FinderMenuAction::ToggleHidden),
-                ID_FOLDERS_FIRST => Some(FinderMenuAction::ToggleFoldersFirst),
-                ID_NEW_TAB => Some(FinderMenuAction::NewTab),
-                id if (ID_TAG_BASE..ID_TAG_BASE + 7).contains(&id) => {
-                    Some(FinderMenuAction::ToggleTag((id - ID_TAG_BASE) as u8))
-                }
-                _ => None,
-            }
+        // SAFETY: Maps exact client coordinates to screen space (accurate even when maximized).
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut pt) };
+        let monitor_rect = self.monitor_rect();
+        let (_, _, dpi_scale) = self.client_size_and_dpi();
+        if self.dcomp_ctx.is_none() {
+            self.dcomp_ctx = DCompContext::new().map(Arc::new);
         }
+        let placement = if spec.is_toolbar_tags_only || spec.is_toolbar_more_only {
+            AnchorPlacement::Below
+        } else {
+            AnchorPlacement::Cursor
+        };
+        self.pending_context_menu = Some(PendingFinderMenu {
+            anchor: (pt.x, pt.y),
+            monitor_rect,
+            placement,
+            dpi_scale,
+            spec,
+            dcomp_ctx: self.dcomp_ctx.clone(),
+        });
+        true
     }
 
     /// Runs the blocking event-driven Win32 message loop (`0%` CPU while idle).
     pub fn run_event_loop<H: FinderWindowHandler>(&mut self, handler: &mut H) {
-        let mut ctx = LoopContext {
+        let hwnd = self.hwnd;
+        let ctx = RefCell::new(LoopContext {
             window: self,
             handler,
-        };
-        let ptr = (&mut ctx as *mut LoopContext<'_>) as isize;
-        let hwnd = ctx.window.hwnd;
+        });
+        let ptr = (&raw const ctx) as isize;
 
-        // SAFETY: Stores stack-pinned `LoopContext` in `GWLP_USERDATA` for the duration of this loop.
+        // SAFETY: Stores stack-pinned `RefCell<LoopContext>` in `GWLP_USERDATA` for this loop.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
 
         let mut msg = MSG::default();
         // SAFETY: Blocking event-driven Win32 loop.
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            let pending_drag = ctx.borrow_mut().window.pending_external_drag.take();
+            if let Some((paths, copy_mode)) = pending_drag {
+                // Run modal OLE `DoDragDrop` with NO `LoopContext` borrow held.
+                let _ = unsafe { ReleaseCapture() };
+                let _ = start_ole_file_drag(&paths, copy_mode);
+            }
+
+            let pending_menu = ctx.borrow_mut().window.pending_context_menu.take();
+            if let Some(menu) = pending_menu {
+                ctx.borrow_mut().window.context_menu_open = true;
+                // Release any Finder mouse capture and run the modal glass popup with NO
+                // `LoopContext` borrow held so Finder handles `WM_ACTIVATE`/`WM_PAINT` safely.
+                let _ = unsafe { ReleaseCapture() };
+                let action = menu.show();
+                let mut context = ctx.borrow_mut();
+                let LoopContext { window, handler } = &mut *context;
+                window.context_menu_open = false;
+                if let Some(action) = action {
+                    handler.on_event(window, FinderWindowEvent::ContextMenuSelected(action));
+                } else {
+                    handler.on_event(window, FinderWindowEvent::ContextMenuDismissed);
+                }
             }
         }
 
@@ -703,9 +702,305 @@ impl FinderWindow {
     }
 }
 
+impl PendingFinderMenu {
+    fn show(self) -> Option<FinderMenuAction> {
+        let Self {
+            anchor,
+            monitor_rect,
+            placement,
+            dpi_scale,
+            spec,
+            dcomp_ctx,
+        } = self;
+
+        const ID_OPEN: u32 = 101;
+        const ID_QUICKLOOK: u32 = 102;
+        const ID_NEW_FOLDER: u32 = 103;
+        const ID_CUT: u32 = 104;
+        const ID_COPY: u32 = 105;
+        const ID_PASTE: u32 = 106;
+        const ID_RENAME: u32 = 107;
+        const ID_TRASH: u32 = 108;
+        const ID_DELETE_PERM: u32 = 109;
+        const ID_TERMINAL: u32 = 110;
+        const ID_EXPLORER: u32 = 111;
+        const ID_PROPS: u32 = 112;
+        const ID_THEME: u32 = 113;
+        const ID_HIDDEN: u32 = 114;
+        const ID_FOLDERS_FIRST: u32 = 115;
+        const ID_NEW_TAB: u32 = 116;
+        const ID_TAG_BASE: u32 = 200;
+
+        let tag_names = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Gray"];
+        let build_tag_items = || -> Vec<GlassMenuEntry> {
+            tag_names
+                .iter()
+                .enumerate()
+                .map(|(i, &label)| GlassMenuEntry::Item {
+                    id: ID_TAG_BASE + i as u32,
+                    label: label.to_string(),
+                    icon: GlassMenuIcon::Tag,
+                    shortcut_text: None,
+                    checked: (spec.active_tags_mask & (1 << i)) != 0,
+                    destructive: false,
+                })
+                .collect()
+        };
+
+        let item = |id: u32,
+                    label: &str,
+                    icon: GlassMenuIcon,
+                    shortcut: Option<&str>,
+                    checked: bool,
+                    destructive: bool| GlassMenuEntry::Item {
+            id,
+            label: label.to_string(),
+            icon,
+            shortcut_text: shortcut.map(str::to_string),
+            checked,
+            destructive,
+        };
+
+        let mut entries = Vec::with_capacity(16);
+        if spec.is_toolbar_tags_only {
+            entries.extend(build_tag_items());
+        } else if spec.is_toolbar_more_only {
+            entries.push(item(ID_NEW_TAB, "New Tab", GlassMenuIcon::NewTab, Some("Ctrl+T"), false, false));
+            if spec.can_create_folder {
+                entries.push(item(
+                    ID_NEW_FOLDER,
+                    "New Folder",
+                    GlassMenuIcon::NewFolder,
+                    Some("Ctrl+Shift+N"),
+                    false,
+                    false,
+                ));
+            }
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(item(
+                ID_FOLDERS_FIRST,
+                "Keep Folders on Top",
+                GlassMenuIcon::Folder,
+                None,
+                spec.folders_first,
+                false,
+            ));
+            entries.push(item(
+                ID_HIDDEN,
+                "Show Hidden Files",
+                GlassMenuIcon::QuickLook,
+                Some("Ctrl+H"),
+                spec.show_hidden,
+                false,
+            ));
+            entries.push(item(
+                ID_THEME,
+                if spec.dark_mode {
+                    "Switch to Light Mode"
+                } else {
+                    "Switch to Dark Mode"
+                },
+                GlassMenuIcon::Appearance,
+                Some("Ctrl+D"),
+                false,
+                false,
+            ));
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(item(
+                ID_TERMINAL,
+                "Open in Terminal",
+                GlassMenuIcon::Terminal,
+                None,
+                false,
+                false,
+            ));
+            entries.push(item(
+                ID_EXPLORER,
+                "Reveal in Explorer",
+                GlassMenuIcon::Reveal,
+                None,
+                false,
+                false,
+            ));
+        } else if spec.is_item_menu {
+            entries.push(item(ID_OPEN, "Open", GlassMenuIcon::Open, Some("Enter"), false, false));
+            if spec.is_single_item {
+                entries.push(item(
+                    ID_QUICKLOOK,
+                    "Quick Look",
+                    GlassMenuIcon::QuickLook,
+                    Some("Space"),
+                    false,
+                    false,
+                ));
+            }
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(item(ID_CUT, "Cut", GlassMenuIcon::Cut, Some("Ctrl+X"), false, false));
+            entries.push(item(ID_COPY, "Copy", GlassMenuIcon::Copy, Some("Ctrl+C"), false, false));
+            if spec.can_paste {
+                entries.push(item(ID_PASTE, "Paste", GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
+            }
+            if spec.is_single_item {
+                entries.push(item(ID_RENAME, "Rename", GlassMenuIcon::Rename, Some("F2"), false, false));
+            }
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(GlassMenuEntry::Submenu {
+                label: "Tags".to_string(),
+                icon: GlassMenuIcon::Tag,
+                items: build_tag_items(),
+            });
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(item(
+                ID_TERMINAL,
+                "Open in Terminal",
+                GlassMenuIcon::Terminal,
+                None,
+                false,
+                false,
+            ));
+            entries.push(item(
+                ID_EXPLORER,
+                "Reveal in Explorer",
+                GlassMenuIcon::Reveal,
+                None,
+                false,
+                false,
+            ));
+            if spec.is_single_item {
+                entries.push(item(
+                    ID_PROPS,
+                    "Get Info / Properties",
+                    GlassMenuIcon::Info,
+                    None,
+                    false,
+                    false,
+                ));
+            }
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(item(
+                ID_TRASH,
+                "Move to Recycle Bin",
+                GlassMenuIcon::Trash,
+                Some("Del"),
+                false,
+                true,
+            ));
+            entries.push(item(
+                ID_DELETE_PERM,
+                "Delete Permanently",
+                GlassMenuIcon::Delete,
+                Some("Shift+Del"),
+                false,
+                true,
+            ));
+        } else {
+            if spec.can_create_folder {
+                entries.push(item(
+                    ID_NEW_FOLDER,
+                    "New Folder",
+                    GlassMenuIcon::NewFolder,
+                    Some("Ctrl+Shift+N"),
+                    false,
+                    false,
+                ));
+            }
+            if spec.can_paste {
+                entries.push(item(ID_PASTE, "Paste", GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
+            }
+            if !entries.is_empty() {
+                entries.push(GlassMenuEntry::Separator);
+            }
+            entries.push(item(
+                ID_TERMINAL,
+                "Open in Terminal",
+                GlassMenuIcon::Terminal,
+                None,
+                false,
+                false,
+            ));
+            entries.push(item(
+                ID_EXPLORER,
+                "Reveal in Explorer",
+                GlassMenuIcon::Reveal,
+                None,
+                false,
+                false,
+            ));
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(item(
+                ID_HIDDEN,
+                "Show Hidden Files",
+                GlassMenuIcon::QuickLook,
+                Some("Ctrl+H"),
+                spec.show_hidden,
+                false,
+            ));
+            entries.push(item(
+                ID_THEME,
+                if spec.dark_mode {
+                    "Switch to Light Mode"
+                } else {
+                    "Switch to Dark Mode"
+                },
+                GlassMenuIcon::Appearance,
+                Some("Ctrl+D"),
+                false,
+                false,
+            ));
+        }
+
+        let theme = DockTheme::from_mode(if spec.dark_mode {
+            DockThemeMode::Dark
+        } else {
+            DockThemeMode::Light
+        });
+        let backdrop = GlassBackdropContext {
+            dcomp_ctx: dcomp_ctx.as_deref(),
+            capture_source: None,
+            host_backdrop: None,
+            liquid_droplet: false,
+        };
+
+        let cmd = show_glass_menu(
+            anchor,
+            monitor_rect,
+            placement,
+            &theme,
+            dpi_scale,
+            &entries,
+            backdrop,
+        )?;
+        match cmd {
+            ID_OPEN => Some(FinderMenuAction::Open),
+            ID_QUICKLOOK => Some(FinderMenuAction::QuickLook),
+            ID_NEW_FOLDER => Some(FinderMenuAction::NewFolder),
+            ID_CUT => Some(FinderMenuAction::Cut),
+            ID_COPY => Some(FinderMenuAction::Copy),
+            ID_PASTE => Some(FinderMenuAction::Paste),
+            ID_RENAME => Some(FinderMenuAction::Rename),
+            ID_TRASH => Some(FinderMenuAction::Trash),
+            ID_DELETE_PERM => Some(FinderMenuAction::DeletePermanent),
+            ID_TERMINAL => Some(FinderMenuAction::OpenInTerminal),
+            ID_EXPLORER => Some(FinderMenuAction::RevealInExplorer),
+            ID_PROPS => Some(FinderMenuAction::Properties),
+            ID_THEME => Some(FinderMenuAction::ToggleTheme),
+            ID_HIDDEN => Some(FinderMenuAction::ToggleHidden),
+            ID_FOLDERS_FIRST => Some(FinderMenuAction::ToggleFoldersFirst),
+            ID_NEW_TAB => Some(FinderMenuAction::NewTab),
+            id if (ID_TAG_BASE..ID_TAG_BASE + 7).contains(&id) => {
+                Some(FinderMenuAction::ToggleTag((id - ID_TAG_BASE) as u8))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Drop for FinderWindow {
     fn drop(&mut self) {
         self.set_animating(false);
+        // Drop DirectComposition / WinRT backdrop targets BEFORE destroying the HWND.
+        self.host_backdrop = None;
+        self.dcomp_ctx = None;
         if !self.hwnd.is_invalid() {
             // SAFETY: Destroys our owned Win32 window.
             let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -759,6 +1054,11 @@ pub mod vk {
     pub const TAB: u16 = VK_TAB.0;
     pub const F2: u16 = VK_F2.0;
     pub const F5: u16 = VK_F5.0;
+    pub const OEM_PLUS: u16 = VK_OEM_PLUS.0;
+    pub const OEM_MINUS: u16 = VK_OEM_MINUS.0;
+    pub const ADD: u16 = VK_ADD.0;
+    pub const SUBTRACT: u16 = VK_SUBTRACT.0;
+    pub const NUMPAD0: u16 = VK_NUMPAD0.0;
 }
 
 unsafe extern "system" fn finder_wnd_proc(
@@ -791,12 +1091,22 @@ unsafe extern "system" fn finder_wnd_proc(
         return LRESULT(0);
     }
 
-    // SAFETY: Retrieves our `LoopContext` pointer stored during `run_event_loop`.
+    // SAFETY: Retrieves our `RefCell<LoopContext>` pointer stored during `run_event_loop`.
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
     if raw == 0 {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let ctx = unsafe { &mut *(raw as *mut LoopContext<'_>) };
+    let cell = unsafe { &*(raw as *const RefCell<LoopContext<'_>>) };
+    let Ok(mut context) = cell.try_borrow_mut() else {
+        // Synchronous Win32 notifications (e.g. from `ShowWindow` / `SetWindowPos`) can re-enter
+        // `finder_wnd_proc`; defer wake messages and fall back cleanly for everything else.
+        if msg == WM_APP_FINDER_WAKE {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_FINDER_WAKE, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    let ctx = &mut *context;
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -893,6 +1203,12 @@ unsafe extern "system" fn finder_wnd_proc(
             );
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            if let Some(ref mut hb) = ctx.window.host_backdrop {
+                let _ = hb.refresh_transparency();
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
             ctx.handler
@@ -931,7 +1247,12 @@ unsafe extern "system" fn finder_wnd_proc(
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let button = match msg {
-                WM_LBUTTONDOWN => 0,
+                WM_LBUTTONDOWN => {
+                    // SAFETY: Capture mouse while left button is held so drag gestures detect
+                    // exiting the window bounding box reliably.
+                    unsafe { SetCapture(hwnd) };
+                    0
+                }
                 WM_RBUTTONDOWN => 1,
                 _ => 2,
             };
@@ -948,7 +1269,10 @@ unsafe extern "system" fn finder_wnd_proc(
             );
             LRESULT(0)
         }
+        WM_CAPTURECHANGED => LRESULT(0),
         WM_LBUTTONUP => {
+            // SAFETY: Releases capture acquired in `WM_LBUTTONDOWN`.
+            let _ = unsafe { ReleaseCapture() };
             let x = signed_lo_word(lparam.0) as f32;
             let y = signed_hi_word(lparam.0) as f32;
             ctx.handler.on_event(
@@ -993,6 +1317,11 @@ unsafe extern "system" fn finder_wnd_proc(
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let fw_keys = (wparam.0 & 0xFFFF) as u32;
+            let mut mods = current_modifiers();
+            // `MK_CONTROL` (0x0008) / `MK_SHIFT` (0x0004) are encoded directly in `wparam`.
+            mods.ctrl |= (fw_keys & 0x0008) != 0;
+            mods.shift |= (fw_keys & 0x0004) != 0;
             let mut pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut pt) };
             let mut rc = RECT::default();
@@ -1011,7 +1340,7 @@ unsafe extern "system" fn finder_wnd_proc(
                     y: ly,
                     delta_x: dx,
                     delta_y: dy,
-                    mods: current_modifiers(),
+                    mods,
                 },
             );
             LRESULT(0)

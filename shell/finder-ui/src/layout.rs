@@ -176,7 +176,8 @@ impl FinderLayout {
         content_scroll_y: f32,
         miller_scroll_x: f32,
     ) -> Self {
-        let s = dpi_scale.clamp(1.0, 2.5);
+        let zoom = model.config.user_zoom_scale.clamp(0.75, 2.0);
+        let s = (dpi_scale * zoom).clamp(0.75, 4.0);
         let w = width.max(480.0);
         let h = height.max(320.0);
 

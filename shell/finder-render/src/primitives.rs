@@ -86,6 +86,18 @@ impl<'a> Canvas<'a> {
         self.pixels[idx] = blend_premul_over(self.pixels[idx], premul_argb);
     }
 
+    /// Clears an axis-aligned rectangle to fully transparent (`0x00_000000`) for DComp glass regions.
+    pub fn clear_rect(&mut self, rect: RectF) {
+        let bounds = ClipRect::from_rect_f(rect).intersect(self.clip);
+        if bounds.is_empty() {
+            return;
+        }
+        for y in bounds.y0..bounds.y1 {
+            let row = (y as usize) * self.width;
+            self.pixels[row + bounds.x0 as usize..row + bounds.x1 as usize].fill(0);
+        }
+    }
+
     /// Fills an axis-aligned rectangle with straight-alpha `argb` (`0xAARRGGBB`).
     pub fn fill_rect(&mut self, rect: RectF, argb: u32) {
         let a = (argb >> 24) & 0xFF;

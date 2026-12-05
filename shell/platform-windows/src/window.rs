@@ -49,7 +49,22 @@ use crate::tracker::WM_APP_WINDOWS_DIRTY;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
+pub const WM_APP_DOCK_IPC: u32 = 0x8000 + 32;
 const HEARTBEAT_TIMER_ID: usize = 2;
+
+/// Thread-safe handle allowing background IPC threads to wake the Dock UI loop.
+#[derive(Debug, Clone, Copy)]
+pub struct DockWakeHandle(isize);
+
+impl DockWakeHandle {
+    pub fn wake(self) {
+        if self.0 != 0 {
+            let hwnd = HWND(self.0 as *mut std::ffi::c_void);
+            // SAFETY: `PostMessageW` is thread-safe and delivers `WM_APP_DOCK_IPC` asynchronously.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_DOCK_IPC, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
 
 /// High-level events dispatched by the Win32 layered Dock window.
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +83,7 @@ pub enum DockWindowEvent {
     LiveFrameReady,
     HeartbeatTick,
     WindowsDirty,
+    IpcWake,
     DisplayOrWallpaperChanged,
     EmergencyExitHotkey,
     CloseRequested,
@@ -696,6 +712,10 @@ impl LayeredDockWindow {
         self.hwnd
     }
 
+    pub fn ipc_wake_handle(&self) -> DockWakeHandle {
+        DockWakeHandle(self.hwnd.0 as isize)
+    }
+
     /// Returns `true` when the Dock is presenting via native GPU DirectComposition Flip-Model.
     pub fn is_dcomp_active(&self) -> bool {
         self.dcomp_surface.is_some() || self.gpu_glass.is_some()
@@ -1089,6 +1109,7 @@ impl PendingContextMenu {
                     id: CMD_UNPIN,
                     label: "Remove from Dock".to_string(),
                     icon: GlassMenuIcon::Unpin,
+                    shortcut_text: None,
                     checked: false,
                     destructive: false,
                 });
@@ -1097,6 +1118,7 @@ impl PendingContextMenu {
                     id: CMD_PIN,
                     label: "Pin to Dock".to_string(),
                     icon: GlassMenuIcon::Pin,
+                    shortcut_text: None,
                     checked: false,
                     destructive: false,
                 });
@@ -1106,6 +1128,7 @@ impl PendingContextMenu {
                     id: CMD_CLOSE,
                     label: "Close Window".to_string(),
                     icon: GlassMenuIcon::Close,
+                    shortcut_text: None,
                     checked: false,
                     destructive: true,
                 });
@@ -1117,6 +1140,7 @@ impl PendingContextMenu {
             id: CMD_REPLACE_TASKBAR,
             label: "Replace Taskbar".to_string(),
             icon: GlassMenuIcon::Taskbar,
+            shortcut_text: None,
             checked: state.replace_taskbar,
             destructive: false,
         });
@@ -1124,6 +1148,7 @@ impl PendingContextMenu {
             id: CMD_AUTOSTART,
             label: "Start at Login".to_string(),
             icon: GlassMenuIcon::Autostart,
+            shortcut_text: None,
             checked: state.autostart_enabled,
             destructive: false,
         });
@@ -1131,6 +1156,7 @@ impl PendingContextMenu {
             id: CMD_THEME,
             label: "Appearance".to_string(),
             icon: GlassMenuIcon::Appearance,
+            shortcut_text: None,
             checked: false,
             destructive: false,
         });
@@ -1139,6 +1165,7 @@ impl PendingContextMenu {
             id: CMD_EXIT,
             label: "Quit Mako".to_string(),
             icon: GlassMenuIcon::Quit,
+            shortcut_text: None,
             checked: false,
             destructive: true,
         });
@@ -1341,6 +1368,10 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_APP_WINDOWS_DIRTY => {
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::WindowsDirty);
+            return LRESULT(0);
+        }
+        WM_APP_DOCK_IPC => {
+            ctx.handler.on_event(ctx.window, DockWindowEvent::IpcWake);
             return LRESULT(0);
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {

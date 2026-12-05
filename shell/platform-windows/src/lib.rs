@@ -21,6 +21,8 @@ pub mod finder_fonts;
 #[cfg(windows)]
 pub mod finder_fs;
 #[cfg(windows)]
+pub mod finder_ipc;
+#[cfg(windows)]
 pub mod finder_window;
 #[cfg(windows)]
 pub mod glass_menu;
@@ -32,6 +34,8 @@ pub mod icons;
 pub mod live_backdrop;
 #[cfg(windows)]
 pub mod menu_styler;
+#[cfg(windows)]
+pub mod ole_drag;
 #[cfg(windows)]
 pub mod probe_dwm_visual;
 #[cfg(windows)]
@@ -48,6 +52,12 @@ pub mod window;
 #[cfg(windows)]
 pub use appbar::Win32AppBarHost;
 #[cfg(windows)]
+pub use comp_backdrop::HostBackdrop;
+#[cfg(windows)]
+pub use dcomp::DCompContext;
+#[cfg(windows)]
+pub use dock_capture::CaptureSource;
+#[cfg(windows)]
 pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
 #[cfg(windows)]
 pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_working_set};
@@ -56,9 +66,16 @@ pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
 pub use finder_fs::{Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
 #[cfg(windows)]
+pub use finder_ipc::{DockIpcServer, FinderIpcServer};
+#[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
     FinderWindowHandler, WinCursor, WinModifiers, vk as finder_vk,
+};
+#[cfg(windows)]
+pub use glass_menu::{
+    AnchorPlacement, GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, show_glass_context_menu,
+    show_glass_menu,
 };
 #[cfg(windows)]
 pub use hotkey::{EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard};
@@ -80,5 +97,6 @@ pub use tracker::{Win32WindowTracker, WinEventHookGuard};
 pub use wallpaper::Win32WallpaperBackdrop;
 #[cfg(windows)]
 pub use window::{
-    ContextMenuAction, ContextMenuState, DockWindowEvent, DockWindowHandler, LayeredDockWindow,
+    ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,
+    LayeredDockWindow,
 };

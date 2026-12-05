@@ -13,6 +13,7 @@ finder-core.workspace = true
 finder-render.workspace = true
 finder-ui.workspace = true
 shell-core.workspace = true
+shell-ipc.workspace = true
 shell-ports.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -12,7 +12,7 @@ use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
-use crate::icons::{MacIconAtlas, ToolbarIconKind};
+use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
 use crate::text::{FontFace, TextEngine};
 
@@ -21,6 +21,9 @@ pub struct FinderRenderContext<'a> {
     pub controller: &'a FinderController,
     pub os_icons: &'a HashMap<String, IconBitmap>,
     pub now_local: LocalDateTime,
+    /// When `true`, leaves the floating sidebar chrome and toolbar translucent (`alpha < 255`)
+    /// so Windows DirectComposition Tidal Glass (`HostBackdrop`) blurs live content behind them.
+    pub glass_backdrop: bool,
 }
 
 /// Stateful CPU renderer holding cached TrueType glyphs and procedural SDF icon atlases.
@@ -81,7 +84,13 @@ impl FinderRenderer {
         let mut canvas = Canvas::new(&mut dst_bgra[..total], width, height);
 
         if effective_dirty == DirtyRegion::FULL {
-            canvas.fill_rect(RectF::new(0.0, 0.0, width as f32, height as f32), theme.window_bg);
+            if ctx.glass_backdrop {
+                canvas.clear_rect(RectF::new(0.0, 0.0, width as f32, height as f32));
+                canvas.fill_rect(layout.main_rect, theme.content_bg);
+                canvas.fill_rect(layout.status_bar_rect, theme.content_bg);
+            } else {
+                canvas.fill_rect(RectF::new(0.0, 0.0, width as f32, height as f32), theme.window_bg);
+            }
             self.render_sidebar(&mut canvas, ctx);
             self.render_toolbar(&mut canvas, ctx);
             self.render_content(&mut canvas, ctx);
@@ -102,7 +111,11 @@ impl FinderRenderer {
             let r = RectF::new(0.0, 0.0, layout.sidebar_rect.right() + 12.0 * s, height as f32);
             let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
             let mut sub = canvas.with_clip(clip);
-            sub.fill_rect(r, theme.window_bg);
+            if ctx.glass_backdrop {
+                sub.clear_rect(r);
+            } else {
+                sub.fill_rect(r, theme.window_bg);
+            }
             self.render_sidebar(&mut sub, ctx);
             push_clip_rect(&mut present_rects, clip);
         }
@@ -114,7 +127,11 @@ impl FinderRenderer {
             let r = RectF::new(layout.toolbar.rect.x, 0.0, layout.toolbar.rect.width, top_h);
             let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
             let mut sub = canvas.with_clip(clip);
-            sub.fill_rect(r, theme.window_bg);
+            if ctx.glass_backdrop {
+                sub.clear_rect(r);
+            } else {
+                sub.fill_rect(r, theme.window_bg);
+            }
             self.render_toolbar(&mut sub, ctx);
             push_clip_rect(&mut present_rects, clip);
         }
@@ -148,6 +165,14 @@ impl FinderRenderer {
         let s = layout.scale;
 
         // Floating inset Liquid Glass sidebar card (macOS Tahoe signature!)
+        let sidebar_fill = if ctx.glass_backdrop {
+            match theme.mode {
+                finder_core::FinderThemeMode::Dark => 0x54_24242C,
+                finder_core::FinderThemeMode::Light => 0x6E_FFFFFF,
+            }
+        } else {
+            theme.sidebar_bg
+        };
         canvas.draw_rounded_shadow(
             layout.sidebar_rect,
             layout.sidebar_corner_radius,
@@ -158,7 +183,7 @@ impl FinderRenderer {
         canvas.fill_rounded_rect(
             layout.sidebar_rect,
             layout.sidebar_corner_radius,
-            theme.sidebar_bg,
+            sidebar_fill,
         );
         canvas.stroke_rounded_rect_specular(
             layout.sidebar_rect,
@@ -168,10 +193,15 @@ impl FinderRenderer {
         );
 
         // macOS Traffic Lights
+        // NOTE: HOOK FUTURO — substituir botões nativos do Windows (close/min/max) via
+        // `WM_NCPAINT` + `DwmExtendFrameIntoClientArea` mapeando para o glifo macOS-style do shell
+        // (compartilhado entre Finder, Dock e futuras janelas; ver `NOTES.md` na raiz do repo).
         let tl = &layout.traffic_lights;
         let focused = model.window_focused;
         let show_glyphs = ctrl.traffic_lights_hovered;
-        let glyph_sz = (8.0 * s).round().max(8.0) as u32;
+        // Clamp within `MacIconAtlas::toolbar_mask` bounds (`10..=32`) and read the actual
+        // mask dimension back so `blit_alpha_mask` never suffers a row-stride mismatch at 100% DPI.
+        let glyph_sz = (tl.close.width * 0.85).round().clamp(10.0, 32.0) as u32;
         for (rect, color, gkind) in [
             (tl.close, theme.traffic_close, ToolbarIconKind::TrafficClose),
             (tl.minimize, theme.traffic_minimize, ToolbarIconKind::TrafficMinimize),
@@ -186,9 +216,10 @@ impl FinderRenderer {
             canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
             if show_glyphs {
                 let mask = self.icons.toolbar_mask(gkind, glyph_sz);
-                let gx = (rect.center_x() - glyph_sz as f32 * 0.5).round() as i32;
-                let gy = (rect.center_y() - glyph_sz as f32 * 0.5).round() as i32;
-                canvas.blit_alpha_mask(mask, glyph_sz as usize, glyph_sz as usize, gx, gy, theme.traffic_glyph);
+                let mask_side = mask.len().isqrt();
+                let gx = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
+                let gy = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;
+                canvas.blit_alpha_mask(mask, mask_side, mask_side, gx, gy, theme.traffic_glyph);
             }
         }
 
@@ -262,14 +293,15 @@ impl FinderRenderer {
                     }
                     other => {
                         let mask = self.icons.sidebar_mask(other, icon_sz);
-                        let ix = (icon_cx - icon_sz as f32 * 0.5).round() as i32;
-                        let iy = (icon_cy - icon_sz as f32 * 0.5).round() as i32;
+                        let mask_side = mask.len().isqrt();
+                        let ix = (icon_cx - mask_side as f32 * 0.5).round() as i32;
+                        let iy = (icon_cy - mask_side as f32 * 0.5).round() as i32;
                         let tint = if is_active {
                             theme.text_primary
                         } else {
                             theme.sidebar_icon_tint
                         };
-                        sb_canvas.blit_alpha_mask(mask, icon_sz as usize, icon_sz as usize, ix, iy, tint);
+                        sb_canvas.blit_alpha_mask(mask, mask_side, mask_side, ix, iy, tint);
                     }
                 }
 
@@ -335,8 +367,16 @@ impl FinderRenderer {
         let glyph_sz = (14.0 * s).round() as u32;
 
         // 1. Back / Forward Liquid Glass Pill Capsule
+        let pill_bg = if ctx.glass_backdrop {
+            match theme.mode {
+                finder_core::FinderThemeMode::Dark => 0x66_2C2C36,
+                finder_core::FinderThemeMode::Light => 0x88_FFFFFF,
+            }
+        } else {
+            theme.toolbar_pill_bg
+        };
         let pill_r = tb.nav_pill.height * 0.5;
-        canvas.fill_rounded_rect(tb.nav_pill, pill_r, theme.toolbar_pill_bg);
+        canvas.fill_rounded_rect(tb.nav_pill, pill_r, pill_bg);
         if ctrl.hovered == FinderHitTarget::ToolbarBack && tab.can_go_back() {
             canvas.fill_rounded_rect(tb.back_btn, pill_r, theme.toolbar_pill_hover_bg);
         }
@@ -392,7 +432,7 @@ impl FinderRenderer {
             } else if hovered {
                 theme.toolbar_pill_hover_bg
             } else {
-                theme.toolbar_pill_bg
+                pill_bg
             };
             let r = btn.height * 0.5;
             canvas.fill_rounded_rect(btn, r, bg);
@@ -1469,9 +1509,10 @@ impl FinderRenderer {
         argb: u32,
     ) {
         let mask = self.icons.toolbar_mask(kind, size);
-        let x = (rect.center_x() - size as f32 * 0.5).round() as i32;
-        let y = (rect.center_y() - size as f32 * 0.5).round() as i32;
-        canvas.blit_alpha_mask(mask, size as usize, size as usize, x, y, argb);
+        let mask_side = mask.len().isqrt();
+        let x = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
+        let y = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;
+        canvas.blit_alpha_mask(mask, mask_side, mask_side, x, y, argb);
     }
 
     fn draw_entry_icon(
@@ -1488,12 +1529,27 @@ impl FinderRenderer {
             canvas.blit_bitmap(bmp, rect, 1.0);
             return;
         }
+        // 1. Live framed thumbnail preview for images & PDFs once ready in LRU cache.
+        if let Some(thumb_key) = entry.thumbnail_cache_key()
+            && let Some(thumb_bmp) = os_icons.get(&thumb_key)
+        {
+            canvas.blit_bitmap(thumb_bmp, rect, 1.0);
+            return;
+        }
+        // 2. Crisp macOS Tahoe procedural SDF icons for common media/doc/code/archive types;
+        // defer to OS Shell icons for applications (`.exe`/`.ico`/`.lnk`) and unknown extensions.
+        let variant = FileIconVariant::from_kind_and_ext(entry.kind, &entry.extension);
+        if variant.is_macos_styled() {
+            let mac_bmp = self.icons.file_icon(entry.kind, &entry.extension, size);
+            canvas.blit_bitmap(mac_bmp, rect, 1.0);
+            return;
+        }
         let key = entry.icon_cache_key();
         if let Some(os_bmp) = os_icons.get(&key) {
             canvas.blit_bitmap(os_bmp, rect, 1.0);
             return;
         }
-        let fallback = self.icons.file_fallback_icon(entry.kind, size);
+        let fallback = self.icons.file_icon(entry.kind, &entry.extension, size);
         canvas.blit_bitmap(fallback, rect, 1.0);
     }
 }
@@ -1585,10 +1641,53 @@ mod tests {
                 controller: &ctrl,
                 os_icons: &icons,
                 now_local: now,
+                glass_backdrop: false,
             };
             let rects = renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
             assert_eq!(rects.len(), 1);
             assert!(buf.iter().any(|&p| p != 0));
         }
+    }
+
+    #[test]
+    fn glass_backdrop_keeps_sidebar_translucent_and_content_opaque() {
+        let model = FinderModel::new(
+            FinderConfig::default(),
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon")),
+            0,
+        );
+        let w = 960usize;
+        let h = 600usize;
+        let mut buf = vec![0u32; w * h];
+        let mut renderer = FinderRenderer::default();
+        let icons = HashMap::new();
+        let ctrl = FinderController::new(model, w as f32, h as f32, 1.0);
+        let ctx = FinderRenderContext {
+            controller: &ctrl,
+            os_icons: &icons,
+            now_local: LocalDateTime {
+                year: 2026,
+                month: 12,
+                day: 4,
+                hour: 18,
+                minute: 0,
+                second: 0,
+            },
+            glass_backdrop: true,
+        };
+        let _ = renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
+
+        // Top-left outer inset outside sidebar card stays transparent for live DComp blur
+        assert_eq!(buf[2 * w + 2] >> 24, 0);
+        // Inside sidebar card is translucent (live desktop shines through)
+        let sb_x = (ctrl.layout.sidebar_rect.center_x()) as usize;
+        let sb_y = (ctrl.layout.sidebar_rect.bottom() - 20.0) as usize;
+        let sb_alpha = buf[sb_y * w + sb_x] >> 24;
+        assert!(sb_alpha > 0 && sb_alpha < 255, "sidebar alpha was {sb_alpha}");
+        // Inside main content pane stays fully opaque for crisp file-row readability
+        let cx = (ctrl.layout.content_viewport.center_x()) as usize;
+        let cy = (ctrl.layout.content_viewport.center_y()) as usize;
+        assert_eq!(buf[cy * w + cx] >> 24, 255);
     }
 }

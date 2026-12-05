@@ -13,12 +13,20 @@ use shell_ports::{
     ClipboardFiles, DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw, KnownFolderKind,
     PortError,
 };
+use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+use windows::Storage::StorageFile;
+use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+use windows::UI::Color as WinRtColor;
 use windows::Win32::Foundation::{
-    CloseHandle, FILETIME, GENERIC_READ, HANDLE, HGLOBAL, MAX_PATH, RPC_E_CHANGED_MODE,
+    CloseHandle, FILETIME, GENERIC_READ, HANDLE, HGLOBAL, MAX_PATH, RPC_E_CHANGED_MODE, SIZE,
     WAIT_OBJECT_0,
 };
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICDecodeMetadataCacheOnLoad,
 };
@@ -49,13 +57,15 @@ use windows::Win32::UI::Shell::{
     DROPFILES, DragQueryFileW, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOLDERID_Desktop,
     FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
-    FOLDERID_SkyDrive, FOLDERID_Videos, HDROP, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST,
-    SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList,
-    SHGetKnownFolderPath, SHIL_EXTRALARGE, SHIL_JUMBO, ShellExecuteExW, ShellExecuteW,
+    FOLDERID_SkyDrive, FOLDERID_Videos, HDROP, IShellItemImageFactory, KF_FLAG_DEFAULT,
+    SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHFILEINFOW,
+    SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderPath,
+    SHIL_EXTRALARGE, SHIL_JUMBO, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::icons::{downscale_area_premul, hicon_to_bitmap, trim_jumbo_padding_if_needed};
 use crate::tracker::to_wide_null;
@@ -102,8 +112,21 @@ fn wide_slice_to_string(slice: &[u16]) -> String {
 pub struct Win32Filesystem;
 
 impl Win32Filesystem {
-    /// Lists a directory in a single kernel pass using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`.
-    fn list_dir_fast(dir: &Path, show_hidden: bool) -> Result<Vec<FsEntryRaw>, PortError> {
+    /// Streams directory entries in fixed-size chunks using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`
+    /// so the UI can paint the first screen of results before a large directory finishes enumerating.
+    ///
+    /// Returning `false` from `on_chunk` cancels enumeration early.
+    pub fn list_dir_streaming<F>(
+        &self,
+        dir: &Path,
+        show_hidden: bool,
+        chunk_size: usize,
+        mut on_chunk: F,
+    ) -> Result<(), PortError>
+    where
+        F: FnMut(Vec<FsEntryRaw>) -> bool,
+    {
+        let batch_cap = chunk_size.max(32);
         let mut pattern = dir.to_string_lossy().into_owned();
         if !pattern.ends_with('\\') && !pattern.ends_with('/') {
             pattern.push('\\');
@@ -125,11 +148,11 @@ impl Win32Filesystem {
         };
         let handle = match handle {
             Ok(h) if !h.is_invalid() => h,
-            Ok(_) => return Ok(Vec::new()),
+            Ok(_) => return Ok(()),
             Err(e) => {
                 // ERROR_FILE_NOT_FOUND (2) or empty volume -> return empty list gracefully
                 if e.code().0 as u32 == 0x8007_0002 {
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 return Err(PortError::OsError {
                     op: "FindFirstFileExW",
@@ -147,7 +170,7 @@ impl Win32Filesystem {
         }
         let _guard = FindGuard(handle);
 
-        let mut entries = Vec::with_capacity(64);
+        let mut batch = Vec::with_capacity(batch_cap);
         loop {
             let name = wide_slice_to_string(&data.cFileName);
             if name != "." && name != ".." {
@@ -172,7 +195,7 @@ impl Win32Filesystem {
                             .unwrap_or("")
                             .to_ascii_lowercase()
                     };
-                    entries.push(FsEntryRaw {
+                    batch.push(FsEntryRaw {
                         name,
                         path,
                         is_dir,
@@ -184,6 +207,12 @@ impl Win32Filesystem {
                         created_unix_secs: filetime_to_unix_secs(data.ftCreationTime),
                         extension,
                     });
+                    if batch.len() >= batch_cap {
+                        let chunk = std::mem::replace(&mut batch, Vec::with_capacity(batch_cap));
+                        if !on_chunk(chunk) {
+                            return Ok(());
+                        }
+                    }
                 }
             }
 
@@ -193,6 +222,19 @@ impl Win32Filesystem {
             }
         }
 
+        if !batch.is_empty() {
+            let _ = on_chunk(batch);
+        }
+        Ok(())
+    }
+
+    /// Lists a directory in a single kernel pass using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`.
+    fn list_dir_fast(dir: &Path, show_hidden: bool) -> Result<Vec<FsEntryRaw>, PortError> {
+        let mut entries = Vec::with_capacity(64);
+        Win32Filesystem.list_dir_streaming(dir, show_hidden, 512, |chunk| {
+            entries.extend(chunk);
+            true
+        })?;
         Ok(entries)
     }
 
@@ -717,12 +759,226 @@ impl FilesystemPort for Win32Filesystem {
         max_w: u32,
         max_h: u32,
     ) -> Result<IconBitmap, PortError> {
-        decode_wic_image_scaled(path, max_w.max(32), max_h.max(32))
+        decode_wic_image_scaled(path, max_w.max(32), max_h.max(32), false)
+    }
+
+    fn load_image_thumbnail(&self, path: &Path, max_side: u32) -> Result<IconBitmap, PortError> {
+        let side = max_side.clamp(24, 128);
+        if let Some(cached) = extract_cached_shell_thumbnail(path, side) {
+            return Ok(cached);
+        }
+        decode_wic_image_scaled(path, side, side, true)
+    }
+
+    fn load_pdf_preview(
+        &self,
+        path: &Path,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<IconBitmap, PortError> {
+        decode_pdf_page_scaled(path, max_w.max(24), max_h.max(24))
     }
 }
 
+/// Converts a Win32 `HBITMAP` into a top-down premultiplied BGRA `IconBitmap`, releasing `hbm`.
+fn hbitmap_to_icon_bitmap(hbm: HBITMAP) -> Option<IconBitmap> {
+    struct OwnedBmp(HBITMAP);
+    impl Drop for OwnedBmp {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Releases owned GDI bitmap.
+                let _ = unsafe { DeleteObject(HGDIOBJ(self.0.0)) };
+            }
+        }
+    }
+    let _owned = OwnedBmp(hbm);
+
+    let mut bm = BITMAP::default();
+    // SAFETY: Queries dimensions of `hbm`.
+    let got = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbm.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut bm).cast::<c_void>()),
+        )
+    };
+    if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return None;
+    }
+    let w = bm.bmWidth as u32;
+    let h = bm.bmHeight as u32;
+    let mem_dc = unsafe { CreateCompatibleDC(None) };
+    if mem_dc.is_invalid() {
+        return None;
+    }
+    struct OwnedDc(windows::Win32::Graphics::Gdi::HDC);
+    impl Drop for OwnedDc {
+        fn drop(&mut self) {
+            let _ = unsafe { DeleteDC(self.0) };
+        }
+    }
+    let _dc = OwnedDc(mem_dc);
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u32; (w as usize) * (h as usize)];
+    // SAFETY: Reads 32-bit top-down BGRA pixels into `pixels`.
+    let lines = unsafe {
+        GetDIBits(
+            mem_dc,
+            hbm,
+            0,
+            h,
+            Some(pixels.as_mut_ptr().cast::<c_void>()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return None;
+    }
+    // Shell thumbnails for opaque JPEGs/BMPs sometimes leave the alpha byte at 0; promote to 255
+    // when every pixel has alpha == 0 so they render cleanly with premultiplied compositing.
+    let any_alpha = pixels.iter().any(|&p| (p >> 24) != 0);
+    if !any_alpha {
+        for p in &mut pixels {
+            *p |= 0xFF00_0000;
+        }
+    }
+    Some(IconBitmap::new(w, h, pixels))
+}
+
+/// Fast-path lookup in Windows' persistent on-disk thumbnail cache (`SIIGBF_INCACHEONLY`).
+/// Never triggers slow shell extraction; returns `None` immediately on cache miss.
+fn extract_cached_shell_thumbnail(path: &Path, max_side: u32) -> Option<IconBitmap> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = hr.is_ok();
+    if !should_uninit && hr != RPC_E_CHANGED_MODE {
+        return None;
+    }
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = ComGuard(should_uninit);
+
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: Queries Windows' cached thumbnail only (`SIIGBF_INCACHEONLY` = zero decode latency).
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let sz = SIZE {
+            cx: max_side as i32,
+            cy: max_side as i32,
+        };
+        let hbm = factory
+            .GetImage(
+                sz,
+                SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_RESIZETOFIT,
+            )
+            .ok()?;
+        if hbm.is_invalid() {
+            return None;
+        }
+        hbitmap_to_icon_bitmap(hbm)
+    }
+}
+
+/// Converts any `IWICBitmapSource` into a scaled premultiplied BGRA `IconBitmap`.
+unsafe fn wic_source_to_scaled_bitmap(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    max_w: u32,
+    max_h: u32,
+) -> Result<IconBitmap, PortError> {
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    unsafe { source.GetSize(&mut src_w, &mut src_h) }.map_err(|e| PortError::OsError {
+        op: "GetSize",
+        message: e.to_string(),
+    })?;
+    if src_w == 0 || src_h == 0 {
+        return Err(PortError::OsError {
+            op: "WIC",
+            message: "empty image dimensions".to_string(),
+        });
+    }
+
+    let scale = (max_w as f32 / src_w as f32)
+        .min(max_h as f32 / src_h as f32)
+        .min(1.0);
+    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+
+    let scaler = unsafe { factory.CreateBitmapScaler() }.map_err(|e| PortError::OsError {
+        op: "CreateBitmapScaler",
+        message: e.to_string(),
+    })?;
+    unsafe { scaler.Initialize(source, dst_w, dst_h, WICBitmapInterpolationModeFant) }.map_err(
+        |e| PortError::OsError {
+            op: "Scaler::Initialize",
+            message: e.to_string(),
+        },
+    )?;
+
+    let converter = unsafe { factory.CreateFormatConverter() }.map_err(|e| PortError::OsError {
+        op: "CreateFormatConverter",
+        message: e.to_string(),
+    })?;
+    unsafe {
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+    }
+    .map_err(|e| PortError::OsError {
+        op: "Converter::Initialize",
+        message: e.to_string(),
+    })?;
+
+    let stride = dst_w * 4;
+    let mut bytes = vec![0u8; (stride as usize) * (dst_h as usize)];
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut bytes) }.map_err(|e| {
+        PortError::OsError {
+            op: "CopyPixels",
+            message: e.to_string(),
+        }
+    })?;
+
+    let mut pixels = Vec::with_capacity((dst_w as usize) * (dst_h as usize));
+    for chunk in bytes.chunks_exact(4) {
+        pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(IconBitmap::new(dst_w, dst_h, pixels))
+}
+
 /// Decodes PNG/JPG/BMP/WEBP/GIF/ICO via WIC directly into an aspect-fitted premultiplied BGRA `IconBitmap`.
-fn decode_wic_image_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBitmap, PortError> {
+/// When `allow_embedded_thumb` is `true`, uses the file's embedded EXIF thumbnail if large enough
+/// so high-megapixel photos decode in `< 0.5 ms`.
+fn decode_wic_image_scaled(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+    allow_embedded_thumb: bool,
+) -> Result<IconBitmap, PortError> {
     // SAFETY: Initializes COM apartment for WIC decoding on this worker thread.
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let should_uninit = hr.is_ok();
@@ -768,74 +1024,169 @@ fn decode_wic_image_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBi
             op: "GetFrame(0)",
             message: e.to_string(),
         })?;
-        let mut src_w = 0u32;
-        let mut src_h = 0u32;
-        frame
-            .GetSize(&mut src_w, &mut src_h)
-            .map_err(|e| PortError::OsError {
-                op: "GetSize",
-                message: e.to_string(),
-            })?;
-        if src_w == 0 || src_h == 0 {
-            return Err(PortError::OsError {
-                op: "WIC",
-                message: "empty image dimensions".to_string(),
-            });
+        if allow_embedded_thumb
+            && max_w <= 128
+            && max_h <= 128
+            && let Ok(thumb) = frame.GetThumbnail()
+        {
+            let mut tw = 0u32;
+            let mut th = 0u32;
+            if thumb.GetSize(&mut tw, &mut th).is_ok()
+                && tw >= max_w.min(48)
+                && th >= max_h.min(48)
+            {
+                return wic_source_to_scaled_bitmap(&factory, &thumb, max_w, max_h);
+            }
         }
+        let source: IWICBitmapSource = frame.cast().map_err(|e| PortError::OsError {
+            op: "Cast(IWICBitmapSource)",
+            message: e.to_string(),
+        })?;
+        wic_source_to_scaled_bitmap(&factory, &source, max_w, max_h)
+    }
+}
 
-        let scale = (max_w as f32 / src_w as f32)
-            .min(max_h as f32 / src_h as f32)
-            .min(1.0);
-        let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
-        let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
-
-        let scaler = factory
-            .CreateBitmapScaler()
-            .map_err(|e| PortError::OsError {
-                op: "CreateBitmapScaler",
-                message: e.to_string(),
-            })?;
-        scaler
-            .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
-            .map_err(|e| PortError::OsError {
-                op: "Scaler::Initialize",
-                message: e.to_string(),
-            })?;
-
-        let converter = factory
-            .CreateFormatConverter()
-            .map_err(|e| PortError::OsError {
-                op: "CreateFormatConverter",
-                message: e.to_string(),
-            })?;
-        converter
-            .Initialize(
-                &scaler,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .map_err(|e| PortError::OsError {
-                op: "Converter::Initialize",
-                message: e.to_string(),
-            })?;
-
-        let stride = dst_w * 4;
-        let mut bytes = vec![0u8; (stride as usize) * (dst_h as usize)];
-        converter
-            .CopyPixels(std::ptr::null(), stride, &mut bytes)
-            .map_err(|e| PortError::OsError {
-                op: "CopyPixels",
-                message: e.to_string(),
-            })?;
-
-        let mut pixels = Vec::with_capacity((dst_w as usize) * (dst_h as usize));
-        for chunk in bytes.chunks_exact(4) {
-            pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+/// Renders page 1 of a PDF file using Windows' native `Windows.Data.Pdf` runtime directly into
+/// an in-memory stream at the requested tiny dimensions (zero external DLLs, zero temp files).
+fn decode_pdf_page_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBitmap, PortError> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = hr.is_ok();
+    if !should_uninit && hr != RPC_E_CHANGED_MODE {
+        return Err(PortError::OsError {
+            op: "CoInitializeEx(PDF)",
+            message: hr.message(),
+        });
+    }
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
         }
-        Ok(IconBitmap::new(dst_w, dst_h, pixels))
+    }
+    let _com = ComGuard(should_uninit);
+
+    let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = abs_path.to_string_lossy();
+    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+    let hpath = HSTRING::from(clean_path);
+
+    let file = StorageFile::GetFileFromPathAsync(&hpath)
+        .and_then(|op| op.join())
+        .map_err(|e| PortError::OsError {
+            op: "StorageFile::GetFileFromPathAsync",
+            message: e.to_string(),
+        })?;
+    let doc = PdfDocument::LoadFromFileAsync(&file)
+        .and_then(|op| op.join())
+        .map_err(|e| PortError::OsError {
+            op: "PdfDocument::LoadFromFileAsync",
+            message: e.to_string(),
+        })?;
+    if doc.PageCount().unwrap_or(0) == 0 {
+        return Err(PortError::OsError {
+            op: "PdfDocument",
+            message: "PDF contains zero pages".to_string(),
+        });
+    }
+    let page = doc.GetPage(0).map_err(|e| PortError::OsError {
+        op: "PdfDocument::GetPage(0)",
+        message: e.to_string(),
+    })?;
+    let page_sz = page.Size().map_err(|e| PortError::OsError {
+        op: "PdfPage::Size",
+        message: e.to_string(),
+    })?;
+    let pw = page_sz.Width.max(1.0);
+    let ph = page_sz.Height.max(1.0);
+    let scale = (max_w as f32 / pw).min(max_h as f32 / ph).min(2.0);
+    let dst_w = ((pw * scale).round() as u32).clamp(16, max_w.max(16));
+    let dst_h = ((ph * scale).round() as u32).clamp(16, max_h.max(16));
+
+    let opts = PdfPageRenderOptions::new().map_err(|e| PortError::OsError {
+        op: "PdfPageRenderOptions::new",
+        message: e.to_string(),
+    })?;
+    let _ = opts.SetDestinationWidth(dst_w);
+    let _ = opts.SetDestinationHeight(dst_h);
+    let _ = opts.SetBackgroundColor(WinRtColor {
+        A: 255,
+        R: 255,
+        G: 255,
+        B: 255,
+    });
+
+    let stream = InMemoryRandomAccessStream::new().map_err(|e| PortError::OsError {
+        op: "InMemoryRandomAccessStream::new",
+        message: e.to_string(),
+    })?;
+    page.RenderWithOptionsToStreamAsync(&stream, &opts)
+        .and_then(|op| op.join())
+        .map_err(|e| PortError::OsError {
+            op: "PdfPage::RenderWithOptionsToStreamAsync",
+            message: e.to_string(),
+        })?;
+
+    let byte_len = stream.Size().unwrap_or(0).min(8 * 1024 * 1024) as u32;
+    if byte_len == 0 {
+        return Err(PortError::OsError {
+            op: "PdfPage",
+            message: "empty rendered PDF stream".to_string(),
+        });
+    }
+    let _ = stream.Seek(0);
+    let reader = DataReader::CreateDataReader(&stream).map_err(|e| PortError::OsError {
+        op: "DataReader::CreateDataReader",
+        message: e.to_string(),
+    })?;
+    let loaded = reader
+        .LoadAsync(byte_len)
+        .and_then(|op| op.join())
+        .map_err(|e| PortError::OsError {
+            op: "DataReader::LoadAsync",
+            message: e.to_string(),
+        })?;
+    let mut encoded = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut encoded).map_err(|e| PortError::OsError {
+        op: "DataReader::ReadBytes",
+        message: e.to_string(),
+    })?;
+
+    // Decode the tiny in-memory PNG/BMP stream via WIC into premultiplied BGRA.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(
+                |e| PortError::OsError {
+                    op: "CoCreateInstance(WIC)",
+                    message: e.to_string(),
+                },
+            )?;
+        let wic_stream = factory.CreateStream().map_err(|e| PortError::OsError {
+            op: "WIC::CreateStream",
+            message: e.to_string(),
+        })?;
+        wic_stream
+            .InitializeFromMemory(&encoded)
+            .map_err(|e| PortError::OsError {
+                op: "WIC::InitializeFromMemory",
+                message: e.to_string(),
+            })?;
+        let decoder = factory
+            .CreateDecoderFromStream(&wic_stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .map_err(|e| PortError::OsError {
+                op: "WIC::CreateDecoderFromStream",
+                message: e.to_string(),
+            })?;
+        let frame = decoder.GetFrame(0).map_err(|e| PortError::OsError {
+            op: "WIC::GetFrame(0)",
+            message: e.to_string(),
+        })?;
+        let source: IWICBitmapSource = frame.cast().map_err(|e| PortError::OsError {
+            op: "Cast(IWICBitmapSource)",
+            message: e.to_string(),
+        })?;
+        wic_source_to_scaled_bitmap(&factory, &source, dst_w, dst_h)
     }
 }
 

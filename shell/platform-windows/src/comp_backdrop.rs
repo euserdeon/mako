@@ -156,7 +156,7 @@ impl Drop for TransparencySettings {
     }
 }
 
-pub(crate) struct HostBackdrop {
+pub struct HostBackdrop {
     // Drop the target and all brushes/surfaces before the Compositor, queue and apartment.
     _target: DesktopWindowTarget,
     backdrop_visual: SpriteVisual,
@@ -216,6 +216,50 @@ impl Material {
 }
 
 impl HostBackdrop {
+    fn finder_material(dark_mode: bool, transparent: bool) -> Material {
+        if dark_mode {
+            Material {
+                tint: [0.10, 0.10, 0.13, 0.56],
+                blur: 28.0,
+                mode: DockThemeMode::Dark,
+                transparent,
+                tone_curve: Some(BackdropToneCurve {
+                    amplitude: 0.72,
+                    exponent: 1.05,
+                    offset: 0.04,
+                }),
+            }
+        } else {
+            Material {
+                tint: [0.95, 0.96, 0.98, 0.62],
+                blur: 28.0,
+                mode: DockThemeMode::Light,
+                transparent,
+                tone_curve: Some(BackdropToneCurve {
+                    amplitude: 0.42,
+                    exponent: 0.92,
+                    offset: 0.48,
+                }),
+            }
+        }
+    }
+
+    pub(crate) fn new_finder(
+        hwnd: HWND,
+        rect: ScreenRect,
+        dxgi: &IDXGIDevice,
+        dark_mode: bool,
+    ) -> Result<Self> {
+        Self::create(hwnd, rect, dxgi, |transparent| {
+            Self::finder_material(dark_mode, transparent)
+        })
+    }
+
+    pub(crate) fn set_finder_theme(&mut self, dark_mode: bool) -> Result<()> {
+        let transparent = self.settings.enabled();
+        self.update_material(Self::finder_material(dark_mode, transparent))
+    }
+
     pub(crate) fn new_menu(
         hwnd: HWND,
         rect: ScreenRect,
@@ -349,6 +393,41 @@ impl HostBackdrop {
         // A graphics device accepts one active BeginDraw. Finish both surfaces in this
         // dispatcher turn so the compositor sees the mask and chrome from the same scene.
         self.mask_surface.upload(size, mask)?;
+        self.overlay_surface.upload(size, overlay)?;
+        Ok(())
+    }
+
+    /// Presents a premultiplied-BGRA foreground `overlay` over a full-window opaque backdrop mask,
+    /// re-uploading the mask surface only on first frame or window resize (zero steady-state allocs).
+    pub(crate) fn present_overlay_solid_mask(
+        &mut self,
+        rect: ScreenRect,
+        overlay: &[u32],
+        mask_scratch: &mut Vec<u32>,
+        mask_ready: &mut bool,
+    ) -> Result<()> {
+        let size = surface_size(rect);
+        let total = surface_pixels(size)?;
+        if overlay.len() < total {
+            return Err(E_INVALIDARG.into());
+        }
+        let resized = size != self.size;
+        if resized {
+            self.mask_surface.surface.Resize(size)?;
+            self.overlay_surface.surface.Resize(size)?;
+            self.set_visual_size(size)?;
+            self.size = size;
+            *mask_ready = false;
+        }
+        if !*mask_ready {
+            if mask_scratch.len() != total {
+                mask_scratch.resize(total, 0xFFFF_FFFF);
+            } else {
+                mask_scratch.fill(0xFFFF_FFFF);
+            }
+            self.mask_surface.upload(size, mask_scratch)?;
+            *mask_ready = true;
+        }
         self.overlay_surface.upload(size, overlay)?;
         Ok(())
     }
