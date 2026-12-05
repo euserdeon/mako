@@ -265,14 +265,15 @@ impl FinderRenderer {
                     }
                     other => {
                         let mask = self.icons.sidebar_mask(other, icon_sz);
-                        let ix = (icon_cx - icon_sz as f32 * 0.5).round() as i32;
-                        let iy = (icon_cy - icon_sz as f32 * 0.5).round() as i32;
+                        let mask_side = mask.len().isqrt();
+                        let ix = (icon_cx - mask_side as f32 * 0.5).round() as i32;
+                        let iy = (icon_cy - mask_side as f32 * 0.5).round() as i32;
                         let tint = if is_active {
                             theme.text_primary
                         } else {
                             theme.sidebar_icon_tint
                         };
-                        sb_canvas.blit_alpha_mask(mask, icon_sz as usize, icon_sz as usize, ix, iy, tint);
+                        sb_canvas.blit_alpha_mask(mask, mask_side, mask_side, ix, iy, tint);
                     }
                 }
 
@@ -1472,9 +1473,10 @@ impl FinderRenderer {
         argb: u32,
     ) {
         let mask = self.icons.toolbar_mask(kind, size);
-        let x = (rect.center_x() - size as f32 * 0.5).round() as i32;
-        let y = (rect.center_y() - size as f32 * 0.5).round() as i32;
-        canvas.blit_alpha_mask(mask, size as usize, size as usize, x, y, argb);
+        let mask_side = mask.len().isqrt();
+        let x = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
+        let y = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;
+        canvas.blit_alpha_mask(mask, mask_side, mask_side, x, y, argb);
     }
 
     fn draw_entry_icon(

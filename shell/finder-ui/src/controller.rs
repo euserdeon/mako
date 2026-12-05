@@ -322,6 +322,25 @@ impl FinderController {
         moving
     }
 
+    pub fn effective_scale(&self) -> f32 {
+        (self.dpi_scale * self.model.config.user_zoom_scale.clamp(0.75, 2.0)).clamp(0.75, 4.0)
+    }
+
+    fn set_user_zoom_scale(&mut self, next: f32, effects: &mut Vec<FinderEffect>) {
+        let clamped = (next.clamp(0.75, 2.0) * 100.0).round() / 100.0;
+        if (clamped - self.model.config.user_zoom_scale).abs() > 1e-4 {
+            self.model.config.user_zoom_scale = clamped;
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+            effects.push(FinderEffect::SaveConfig);
+        }
+    }
+
+    fn adjust_user_zoom(&mut self, delta: f32, effects: &mut Vec<FinderEffect>) {
+        let next = self.model.config.user_zoom_scale + delta;
+        self.set_user_zoom_scale(next, effects);
+    }
+
     pub fn recompute_layout(&mut self) {
         self.layout = FinderLayout::compute(
             &self.model,
@@ -398,7 +417,7 @@ impl FinderController {
                 delta_y,
                 mods,
             } => {
-                self.handle_wheel(x, y, delta_x, delta_y, mods);
+                self.handle_wheel(x, y, delta_x, delta_y, mods, &mut effects);
             }
             UiInput::KeyDown { key, mods } => {
                 self.handle_key_down(key, mods, &mut effects);
@@ -413,12 +432,13 @@ impl FinderController {
     fn handle_pointer_move(&mut self, x: f32, y: f32, mods: Modifiers) {
         // 1. Active divider / scrollbar resize drag
         if let Some(drag) = self.resize_drag {
+            let eff_scale = self.effective_scale();
             match drag {
                 ResizeDrag::Sidebar {
                     start_x,
                     start_width,
                 } => {
-                    let delta = (x - start_x) / self.dpi_scale;
+                    let delta = (x - start_x) / eff_scale;
                     self.model.config.sidebar_width = (start_width + delta).clamp(168.0, 340.0);
                     self.recompute_layout();
                     self.mark_dirty(DirtyRegion::FULL);
@@ -428,7 +448,7 @@ impl FinderController {
                     start_x,
                     start_width,
                 } => {
-                    let delta = (x - start_x) / self.dpi_scale;
+                    let delta = (x - start_x) / eff_scale;
                     // Adjusting divider 0 widens/narrows Name by inversely adjusting Size or Kind
                     if col_idx == 0 {
                         // Shift column 1..3 slightly or adjust size column
@@ -445,7 +465,7 @@ impl FinderController {
                     start_x,
                     start_width,
                 } => {
-                    let delta = (x - start_x) / self.dpi_scale;
+                    let delta = (x - start_x) / eff_scale;
                     self.model.config.miller_column_width = (start_width + delta).clamp(180.0, 420.0);
                     self.recompute_layout();
                     self.mark_dirty(DirtyRegion::CONTENT);
@@ -1032,11 +1052,27 @@ impl FinderController {
         }
     }
 
-    fn handle_wheel(&mut self, x: f32, y: f32, delta_x: f32, delta_y: f32, mods: Modifiers) {
+    fn handle_wheel(
+        &mut self,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        mods: Modifiers,
+        effects: &mut Vec<FinderEffect>,
+    ) {
+        // Ctrl+Scroll zooms the Finder UI without scrolling content.
+        if mods.ctrl && delta_y.abs() > 0.0 {
+            self.adjust_user_zoom(delta_y.signum() * 0.1, effects);
+            return;
+        }
+
+        let eff_scale = self.effective_scale();
+
         // Quick Look text scrolling
         if let Some(ref mut ql) = self.model.quick_look {
             if let QuickLookContent::Text { ref lines, .. } = ql.content {
-                let max_scroll = ((lines.len() as f32) * 18.0 * self.dpi_scale - 240.0).max(0.0);
+                let max_scroll = ((lines.len() as f32) * 18.0 * eff_scale - 240.0).max(0.0);
                 ql.scroll_y = (ql.scroll_y - delta_y * 48.0).clamp(0.0, max_scroll);
                 self.mark_dirty(DirtyRegion::FULL);
             }
@@ -1044,7 +1080,7 @@ impl FinderController {
         }
 
         if self.layout.sidebar_rect.contains(x, y) {
-            self.sidebar_scroll.scroll_by(-delta_y * 46.0 * self.dpi_scale);
+            self.sidebar_scroll.scroll_by(-delta_y * 46.0 * eff_scale);
             self.mark_dirty(DirtyRegion::SIDEBAR);
             return;
         }
@@ -1052,7 +1088,7 @@ impl FinderController {
         if self.model.config.view_mode == ViewMode::Columns {
             if mods.shift || delta_x.abs() > 0.01 {
                 let dx = if delta_x.abs() > 0.01 { delta_x } else { -delta_y };
-                self.miller_scroll_x.scroll_by(dx * 68.0 * self.dpi_scale);
+                self.miller_scroll_x.scroll_by(dx * 68.0 * eff_scale);
                 self.mark_dirty(DirtyRegion::CONTENT);
                 return;
             }
@@ -1060,10 +1096,10 @@ impl FinderController {
             for col_layout in &self.layout.miller_columns {
                 if col_layout.rect.contains(x, y) {
                     let col_idx = col_layout.col_idx;
-                    let col_row_h = (25.0 * self.dpi_scale).round();
+                    let col_row_h = (25.0 * eff_scale).round();
                     if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
                         let max_s = ((col.entries.len() as f32) * col_row_h + 10.0 - col_layout.rect.height).max(0.0);
-                        col.scroll_offset = (col.scroll_offset - delta_y * 54.0 * self.dpi_scale).clamp(0.0, max_s);
+                        col.scroll_offset = (col.scroll_offset - delta_y * 54.0 * eff_scale).clamp(0.0, max_s);
                         self.recompute_layout();
                         self.mark_dirty(DirtyRegion::CONTENT);
                     }
@@ -1072,7 +1108,7 @@ impl FinderController {
             }
         }
 
-        self.content_scroll.scroll_by(-delta_y * 68.0 * self.dpi_scale);
+        self.content_scroll.scroll_by(-delta_y * 68.0 * eff_scale);
         self.mark_dirty(DirtyRegion::CONTENT);
     }
 
@@ -1308,6 +1344,18 @@ impl FinderController {
                     self.model.toggle_theme();
                     effects.push(FinderEffect::SaveConfig);
                     self.mark_dirty(DirtyRegion::FULL);
+                    return;
+                }
+                KeyCode::Char('+') | KeyCode::Char('=') => {
+                    self.adjust_user_zoom(0.1, effects);
+                    return;
+                }
+                KeyCode::Char('-') => {
+                    self.adjust_user_zoom(-0.1, effects);
+                    return;
+                }
+                KeyCode::Char('0') => {
+                    self.set_user_zoom_scale(1.0, effects);
                     return;
                 }
                 _ => {}
@@ -2044,5 +2092,85 @@ mod tests {
         assert!(ctrl.model.active_tab().is_loading);
         assert!(ctrl.model.active_tab().load_error.is_none());
         assert!(retry_eff.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+    }
+
+    #[test]
+    fn zoom_scales_layout_and_hit_test_consistently() {
+        let mut ctrl = sample_controller();
+        let base_row_h = ctrl.layout.row_height;
+        let base_sidebar_w = ctrl.layout.sidebar_rect.width;
+
+        // Zoom in 5 times via Ctrl+Plus/Equal -> 1.5x
+        let ctrl_mod = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        for i in 0..5 {
+            let key = if i % 2 == 0 {
+                KeyCode::Char('+')
+            } else {
+                KeyCode::Char('=')
+            };
+            let eff = ctrl.handle_input(UiInput::KeyDown { key, mods: ctrl_mod });
+            assert!(eff.contains(&FinderEffect::SaveConfig));
+        }
+        assert!((ctrl.model.config.user_zoom_scale - 1.5).abs() < 1e-4);
+        assert!((ctrl.layout.scale - 1.5).abs() < 1e-4);
+        assert!((ctrl.layout.row_height - (base_row_h * 1.5).round()).abs() <= 1.0);
+        assert!(ctrl.layout.sidebar_rect.width > base_sidebar_w * 1.4);
+
+        // Hit-testing every zoomed element at its computed center matches the zoomed layout.
+        let close_tl = ctrl.layout.traffic_lights.close;
+        assert_eq!(
+            hit_test(&ctrl.layout, close_tl.center_x(), close_tl.center_y()),
+            FinderHitTarget::TrafficLight(TrafficLightKind::Close)
+        );
+        let row1 = ctrl.layout.list_rows[1].pill_rect;
+        assert_eq!(
+            hit_test(&ctrl.layout, row1.center_x(), row1.center_y()),
+            FinderHitTarget::ListRow(1)
+        );
+
+        // Ctrl+Scroll zooms out by one notch (1.5 -> 1.4) without scrolling content.
+        let scroll_before = ctrl.content_scroll.target();
+        let wheel_eff = ctrl.handle_input(UiInput::Wheel {
+            x: row1.center_x(),
+            y: row1.center_y(),
+            delta_x: 0.0,
+            delta_y: -1.0,
+            mods: ctrl_mod,
+        });
+        assert!(wheel_eff.contains(&FinderEffect::SaveConfig));
+        assert!((ctrl.model.config.user_zoom_scale - 1.4).abs() < 1e-4);
+        assert_eq!(ctrl.content_scroll.target(), scroll_before);
+
+        // Ctrl+Minus steps down, and Ctrl+0 resets to 1.0.
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('-'),
+            mods: ctrl_mod,
+        });
+        assert!((ctrl.model.config.user_zoom_scale - 1.3).abs() < 1e-4);
+
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('0'),
+            mods: ctrl_mod,
+        });
+        assert!((ctrl.model.config.user_zoom_scale - 1.0).abs() < 1e-4);
+
+        // Clamping lower bound (0.75) and upper bound (2.0).
+        for _ in 0..10 {
+            let _ = ctrl.handle_input(UiInput::KeyDown {
+                key: KeyCode::Char('-'),
+                mods: ctrl_mod,
+            });
+        }
+        assert!((ctrl.model.config.user_zoom_scale - 0.75).abs() < 1e-4);
+        for _ in 0..20 {
+            let _ = ctrl.handle_input(UiInput::KeyDown {
+                key: KeyCode::Char('+'),
+                mods: ctrl_mod,
+            });
+        }
+        assert!((ctrl.model.config.user_zoom_scale - 2.0).abs() < 1e-4);
     }
 }

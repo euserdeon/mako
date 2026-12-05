@@ -128,7 +128,9 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
             return FinderHitTarget::ToolbarActionMore;
         }
         if tb.search_pill.contains(x, y) {
-            if tb.search_pill.width > tb.search_pill.height + 12.0 && tb.search_clear_btn.contains(x, y) {
+            if tb.search_pill.width > tb.search_pill.height + 12.0 * layout.scale
+                && tb.search_clear_btn.contains(x, y)
+            {
                 return FinderHitTarget::ToolbarSearchClear;
             }
             return FinderHitTarget::ToolbarSearch;
@@ -174,14 +176,15 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
 
     // 8. Scrollbar
     if let Some(thumb) = layout.scrollbar_thumb {
-        let hit_thumb = shell_ui::RectF::new(thumb.x - 4.0, thumb.y, thumb.width + 8.0, thumb.height);
+        let pad = 4.0 * layout.scale;
+        let hit_thumb = shell_ui::RectF::new(thumb.x - pad, thumb.y, thumb.width + pad * 2.0, thumb.height);
         if hit_thumb.contains(x, y) {
             return FinderHitTarget::ScrollbarThumb;
         }
         let hit_track = shell_ui::RectF::new(
-            layout.scrollbar_track.x - 4.0,
+            layout.scrollbar_track.x - pad,
             layout.scrollbar_track.y,
-            layout.scrollbar_track.width + 8.0,
+            layout.scrollbar_track.width + pad * 2.0,
             layout.scrollbar_track.height,
         );
         if hit_track.contains(x, y) {

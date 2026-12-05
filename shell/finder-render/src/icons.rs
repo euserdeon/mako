@@ -58,7 +58,7 @@ impl MacIconAtlas {
     }
 
     pub fn ensure_scale(&mut self, dpi_scale: f32) {
-        let q = (dpi_scale.clamp(1.0, 2.5) * 100.0).round() as u16;
+        let q = (dpi_scale.clamp(0.75, 4.0) * 100.0).round() as u16;
         if self.cached_scale_q != q {
             self.cached_scale_q = q;
             self.folders.clear();
@@ -88,14 +88,14 @@ impl MacIconAtlas {
     }
 
     pub fn sidebar_mask(&mut self, kind: SidebarIconKind, size: u32) -> &[u8] {
-        let sz = size.clamp(12, 36);
+        let sz = size.clamp(8, 64);
         self.sidebar_masks
             .entry((kind, sz))
             .or_insert_with(|| render_sidebar_glyph(kind, sz))
     }
 
     pub fn toolbar_mask(&mut self, kind: ToolbarIconKind, size: u32) -> &[u8] {
-        let sz = size.clamp(10, 32);
+        let sz = size.clamp(8, 64);
         self.toolbar_masks
             .entry((kind, sz))
             .or_insert_with(|| render_toolbar_glyph(kind, sz))

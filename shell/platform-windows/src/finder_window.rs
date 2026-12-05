@@ -23,9 +23,10 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
+    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -769,6 +770,11 @@ pub mod vk {
     pub const TAB: u16 = VK_TAB.0;
     pub const F2: u16 = VK_F2.0;
     pub const F5: u16 = VK_F5.0;
+    pub const OEM_PLUS: u16 = VK_OEM_PLUS.0;
+    pub const OEM_MINUS: u16 = VK_OEM_MINUS.0;
+    pub const ADD: u16 = VK_ADD.0;
+    pub const SUBTRACT: u16 = VK_SUBTRACT.0;
+    pub const NUMPAD0: u16 = VK_NUMPAD0.0;
 }
 
 unsafe extern "system" fn finder_wnd_proc(
@@ -1003,6 +1009,11 @@ unsafe extern "system" fn finder_wnd_proc(
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let fw_keys = (wparam.0 & 0xFFFF) as u32;
+            let mut mods = current_modifiers();
+            // `MK_CONTROL` (0x0008) / `MK_SHIFT` (0x0004) are encoded directly in `wparam`.
+            mods.ctrl |= (fw_keys & 0x0008) != 0;
+            mods.shift |= (fw_keys & 0x0004) != 0;
             let mut pt = POINT::default();
             let _ = unsafe { GetCursorPos(&mut pt) };
             let mut rc = RECT::default();
@@ -1021,7 +1032,7 @@ unsafe extern "system" fn finder_wnd_proc(
                     y: ly,
                     delta_x: dx,
                     delta_y: dy,
-                    mods: current_modifiers(),
+                    mods,
                 },
             );
             LRESULT(0)
