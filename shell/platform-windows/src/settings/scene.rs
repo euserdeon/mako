@@ -39,16 +39,22 @@ pub(super) struct Scene {
 struct Palette {
     background: u32,
     sidebar: u32,
+    sidebar_edge: u32,
     panel: u32,
+    panel_sheen: f32,
     panel_shadow: u32,
     panel_rim: u32,
     panel_rim_low: u32,
     glass_tint: u32,
+    track_fill: u32,
+    segment: u32,
+    segment_hover: u32,
+    segment_divider: u32,
+    button_rim: u32,
+    button_shadow: u32,
     card: u32,
-    border: u32,
     control: u32,
     control_hover: u32,
-    selected_fill: u32,
     separator: u32,
     track: u32,
     knob: u32,
@@ -113,23 +119,29 @@ impl Scene {
         let column = RectF::new(0.0, 0.0, layout.pane.x, layout.pane.height);
         let mut sidebar_canvas = canvas.with_clip(RenderClip::from_rect_f(column));
         let canvas = &mut sidebar_canvas;
-        // A floating Tahoe sidebar: the window surface surrounds a rounded glass panel that
-        // lets Finder's HostBackdrop (blurred desktop) through under a light tint.
-        let panel = layout.sidebar;
-        let radius = (12.0 * s).round();
-        canvas.fill_rect(column, palette.background);
-        canvas.draw_rounded_shadow(panel, radius, 7.0 * s, 1.5 * s, palette.panel_shadow);
-        let fill = if backdrop {
-            palette.panel
+        // The Tahoe sidebar is the window's own translucent material from edge to edge:
+        // Finder's HostBackdrop (blurred desktop) under a light veil with a soft sheen.
+        if backdrop {
+            canvas.clear_rect(column);
+            let (top, bottom) = (canvas.clip.y0.max(0), canvas.clip.y1);
+            let height = column.height.max(1.0);
+            for y in top..bottom {
+                let t = (y as f32 + 0.5) / height;
+                let sheen = (1.0 - t).powi(2) * palette.panel_sheen;
+                let veil = blend_straight(palette.panel, 0xFF_FFFFFF, sheen);
+                canvas.fill_rect(RectF::new(column.x, y as f32, column.width, 1.0), veil);
+            }
         } else {
-            palette.sidebar
-        };
-        replace_rounded(canvas, panel, radius, straight_to_premul(fill));
-        canvas.stroke_rounded_rect_specular(
-            panel,
-            radius,
-            palette.panel_rim,
-            palette.panel_rim_low,
+            canvas.fill_rect(column, palette.sidebar);
+        }
+        canvas.fill_rect(
+            RectF::new(
+                column.right() - s.round().max(1.0),
+                0.0,
+                s.round().max(1.0),
+                column.height,
+            ),
+            palette.sidebar_edge,
         );
 
         self.icons.ensure_scale(s);
@@ -248,8 +260,8 @@ impl Scene {
         if row.active {
             canvas.fill_rounded_rect(row.rect, (7.0 * s).round(), palette.blue_row);
         }
-        // Only Appearance is available yet; the other panes are listed but disabled.
-        let icon_alpha = if row.active { 1.0 } else { 0.42 };
+        // Only Appearance is available yet: other panes keep their colours (like macOS) and
+        // only their labels recede.
         let icon_size = (21.0 * s).round();
         let icon = RectF::new(
             if layout.compact {
@@ -262,20 +274,22 @@ impl Scene {
             icon_size,
         );
         let radius = (5.5 * s).round();
-        canvas.draw_rounded_shadow(icon, radius, 2.0 * s, s, 0x32_000000);
-        canvas.fill_rounded_rect(icon, radius, with_alpha(row.color, icon_alpha));
-        canvas.stroke_rounded_rect_specular(icon, radius, 0x60_FFFFFF, 0x26_000000);
+        canvas.draw_rounded_shadow(icon, radius, 1.5 * s, 0.5 * s, 0x2A_000000);
+        fill_rounded_gradient(
+            canvas,
+            icon,
+            radius,
+            blend_straight(row.color, 0xFF_FFFFFF, 0.22),
+            blend_straight(row.color, 0xFF_000000, 0.10),
+        );
+        canvas.stroke_rounded_rect_specular(icon, radius, 0x55_FFFFFF, 0x1A_000000);
         self.blit_glyph(
             canvas,
             row.glyph,
             (15.0 * s).round() as u32,
             icon.center_x(),
             icon.center_y(),
-            if row.active {
-                0xFF_FFFFFF
-            } else {
-                with_alpha(0xFF_FFFFFF, 0.6)
-            },
+            0xFF_FFFFFF,
         );
         if layout.compact {
             return;
@@ -283,7 +297,7 @@ impl Scene {
         let text_color = if row.active {
             0xFF_FFFFFF
         } else {
-            with_alpha(palette.primary, 0.40)
+            with_alpha(palette.primary, 0.55)
         };
         self.text.draw_text_in_rect(
             canvas,
@@ -399,6 +413,12 @@ impl Scene {
                 continue;
             }
             self.draw_mode_tile(&mut content, choice, view, palette, s, dark);
+        }
+        if !RenderClip::from_rect_f(layout.preset_track)
+            .intersect(content.clip)
+            .is_empty()
+        {
+            self.draw_preset_track(&mut content, layout, view, palette, s);
         }
         for (control, rect) in &layout.presets {
             if RenderClip::from_rect_f(*rect)
@@ -524,27 +544,24 @@ impl Scene {
         let selected = theme == view.appearance.interface;
         let hovered = view.hovered == Some(choice.control);
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
-        let frame = if selected {
-            palette.blue
-        } else if hovered {
-            with_alpha(palette.blue, 0.45)
-        } else {
-            palette.border
-        };
-        canvas.fill_rounded_rect(choice.tile, (7.0 * s).round(), frame);
-        let inset = if selected { 2.0 * s } else { 1.0 * s };
-        let inner = inset_rect(choice.tile, inset);
-        canvas.fill_rounded_rect(inner, (5.5 * s).round(), palette.background);
-        let preview = inset_rect(inner, 0.75 * s);
-        draw_desktop_thumbnail(canvas, preview, theme, s);
-        if focused && !selected {
-            canvas.stroke_rounded_rect_specular(
-                choice.tile,
-                (7.0 * s).round(),
-                palette.blue,
-                palette.blue,
-            );
-        }
+        let radius = (9.0 * s).round();
+        draw_thumbnail_ring(
+            canvas,
+            choice.tile,
+            radius,
+            selected,
+            hovered || focused,
+            palette,
+            s,
+        );
+        draw_desktop_thumbnail(canvas, choice.tile, theme, s);
+        round_corners(
+            canvas,
+            choice.tile,
+            radius,
+            straight_to_premul(palette.card),
+        );
+        canvas.stroke_rounded_rect_specular(choice.tile, radius, 0x22_FFFFFF, 0x22_000000);
         self.text.draw_text_centered(
             canvas,
             theme.label(),
@@ -678,63 +695,87 @@ impl Scene {
         let selected = mode == view.appearance.glass.style;
         let hovered = view.hovered == Some(choice.control);
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
-        let frame = if selected {
-            palette.blue
-        } else if hovered {
-            with_alpha(palette.blue, 0.40)
-        } else {
-            palette.border
-        };
-        canvas.fill_rounded_rect(choice.tile, (6.0 * s).round(), frame);
-        let inner = inset_rect(choice.tile, if selected { 2.0 * s } else { 1.0 * s });
-        canvas.fill_rounded_rect(inner, (4.5 * s).round(), palette.card);
-        let preview = inset_rect(inner, 1.0 * s);
-        let style_dark = match mode {
-            GlassMode::MatchSystem => dark,
-            GlassMode::LightGlass | GlassMode::DynamicLight => false,
-            GlassMode::DarkGlass | GlassMode::DynamicDark => true,
-        };
-        let base = if style_dark { 0xFF_202B3A } else { 0xFF_EAF4FB };
-        canvas.fill_rounded_rect(preview, (4.0 * s).round(), base);
-        if mode == GlassMode::MatchSystem {
-            canvas.fill_rounded_rect(
-                RectF::new(
-                    preview.center_x(),
-                    preview.y,
-                    preview.width * 0.5,
-                    preview.height,
-                ),
-                (4.0 * s).round(),
-                if dark { 0xFF_EAF4FB } else { 0xFF_202B3A },
-            );
-        } else if matches!(mode, GlassMode::DynamicLight | GlassMode::DynamicDark) {
-            canvas.fill_rounded_rect(
-                RectF::new(
-                    preview.x + preview.width * 0.56,
-                    preview.y,
-                    preview.width * 0.40,
-                    preview.height,
-                ),
-                (4.0 * s).round(),
-                with_alpha(if style_dark { 0xFF_EAF4FB } else { 0xFF_202B3A }, 0.55),
-            );
-        }
-        let cap = RectF::new(
-            preview.x + preview.width * 0.18,
-            preview.y + preview.height * 0.30,
-            preview.width * 0.64,
-            preview.height * 0.40,
+        let tile = choice.tile;
+        let radius = (11.0 * s).round();
+        draw_thumbnail_ring(
+            canvas,
+            tile,
+            radius,
+            selected,
+            hovered || focused,
+            palette,
+            s,
         );
-        canvas.fill_rounded_rect(cap, cap.height * 0.5, 0x55_FFFFFF);
-        canvas.stroke_rounded_rect_specular(cap, cap.height * 0.5, 0xAA_FFFFFF, 0x44_FFFFFF);
-        if focused && !selected {
-            canvas.stroke_rounded_rect_specular(
-                choice.tile,
-                (6.0 * s).round(),
-                palette.blue,
-                palette.blue,
+
+        // A miniature desktop: the wallpaper with a menu bar and a Dock in this glass style.
+        canvas.fill_rounded_rect(tile, radius, 0xFF_38464B);
+        canvas.blit_bitmap(&self.lake, tile, 1.0);
+        round_corners(canvas, tile, radius, straight_to_premul(palette.card));
+        let bar = RectF::new(tile.x, tile.y, tile.width, (6.0 * s).round());
+        let dock_w = (tile.width * 0.62).round();
+        let dock = RectF::new(
+            (tile.center_x() - dock_w * 0.5).round(),
+            tile.bottom() - (14.0 * s).round(),
+            dock_w,
+            (9.0 * s).round(),
+        );
+        let glass = |dark: bool, clear: bool| -> (u32, u32) {
+            match (dark, clear) {
+                (false, false) => (0xC8_F4F6FA, 0xE0_FFFFFF),
+                (false, true) => (0x66_FFFFFF, 0xF0_FFFFFF),
+                (true, false) => (0xC0_1C1E24, 0x50_FFFFFF),
+                (true, true) => (0x70_14161B, 0x70_FFFFFF),
+            }
+        };
+        let paint = |canvas: &mut Canvas<'_>, dark: bool, clear: bool| {
+            let (fill, rim) = glass(dark, clear);
+            let mut menu = canvas.with_clip(RenderClip::from_rect_f(bar));
+            menu.fill_rounded_rect(
+                RectF::new(tile.x, tile.y, tile.width, bar.height + radius),
+                radius,
+                fill,
             );
+            canvas.draw_rounded_shadow(dock, dock.height * 0.5, 2.0 * s, 0.5 * s, 0x30_000000);
+            canvas.fill_rounded_rect(dock, dock.height * 0.5, fill);
+            canvas.stroke_rounded_rect_specular(dock, dock.height * 0.5, rim, with_alpha(rim, 0.3));
+            for i in 0..4 {
+                let d = (5.0 * s).round();
+                let x = dock.x + dock.width * (0.2 + 0.2 * i as f32) - d * 0.5;
+                canvas.fill_rounded_rect(
+                    RectF::new(x.round(), dock.center_y() - d * 0.5, d, d),
+                    (1.5 * s).round(),
+                    [0xFF_0A84FF, 0xFF_34C759, 0xFF_FF9F0A, 0xFF_FF453A][i],
+                );
+            }
+        };
+        match mode {
+            GlassMode::MatchSystem => {
+                // Split like the Auto appearance: light glass on the left, dark on the right.
+                let half = RectF::new(tile.x, tile.y, (tile.width * 0.5).round(), tile.height);
+                paint(
+                    &mut canvas.with_clip(RenderClip::from_rect_f(half)),
+                    false,
+                    false,
+                );
+                let right = RectF::new(
+                    half.right(),
+                    tile.y,
+                    tile.right() - half.right(),
+                    tile.height,
+                );
+                paint(
+                    &mut canvas.with_clip(RenderClip::from_rect_f(right)),
+                    true,
+                    false,
+                );
+            }
+            GlassMode::LightGlass => paint(canvas, false, false),
+            GlassMode::DarkGlass => paint(canvas, true, false),
+            GlassMode::DynamicLight => paint(canvas, false, true),
+            GlassMode::DynamicDark => paint(canvas, true, true),
         }
+        let _ = dark;
+        canvas.stroke_rounded_rect_specular(tile, radius, 0x22_FFFFFF, 0x22_000000);
         self.text.draw_text_centered(
             canvas,
             mode.label(),
@@ -744,7 +785,7 @@ impl Scene {
             } else {
                 FontFace::Regular
             },
-            (9.5 * s).round(),
+            (10.5 * s).round(),
             if selected {
                 palette.primary
             } else {
@@ -762,30 +803,54 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
+        let hovered = view.hovered == Some(control);
+        let focused = view.focused && view.keyboard_focus == Some(control);
         let (label, selected) = match control {
             Control::Preset(preset) => (
                 preset.label(),
                 preset.apply(view.appearance.glass) == view.appearance.glass,
             ),
-            Control::Reset => ("Reset", false),
+            Control::Reset => {
+                // A capsule push button, as Tahoe draws them.
+                let radius = rect.height * 0.5;
+                canvas.draw_rounded_shadow(rect, radius, 1.5 * s, 0.5 * s, palette.button_shadow);
+                canvas.fill_rounded_rect(
+                    rect,
+                    radius,
+                    if hovered {
+                        palette.control_hover
+                    } else {
+                        palette.control
+                    },
+                );
+                canvas.stroke_rounded_rect_specular(rect, radius, palette.button_rim, 0x10_000000);
+                if focused {
+                    canvas.stroke_rounded_rect_specular(rect, radius, palette.blue, palette.blue);
+                }
+                self.text.draw_text_centered(
+                    canvas,
+                    "Reset",
+                    rect,
+                    FontFace::Regular,
+                    (11.5 * s).round(),
+                    palette.primary,
+                );
+                return;
+            }
             _ => return,
         };
-        let hovered = view.hovered == Some(control);
-        let focused = view.focused && view.keyboard_focus == Some(control);
-        let fill = if selected {
-            palette.selected_fill
+        // One segment of the preset control; the track is drawn by `draw_preset_track`.
+        let radius = rect.height * 0.5;
+        if selected {
+            canvas.draw_rounded_shadow(rect, radius, 2.0 * s, 0.5 * s, palette.button_shadow);
+            canvas.fill_rounded_rect(rect, radius, palette.segment);
+            canvas.stroke_rounded_rect_specular(rect, radius, palette.button_rim, 0x0C_000000);
         } else if hovered {
-            palette.control_hover
-        } else {
-            palette.control
-        };
-        let border = if selected || focused {
-            palette.blue
-        } else {
-            palette.border
-        };
-        canvas.fill_rounded_rect(rect, (6.0 * s).round(), fill);
-        canvas.stroke_rounded_rect_specular(rect, (6.0 * s).round(), border, border);
+            canvas.fill_rounded_rect(rect, radius, palette.segment_hover);
+        }
+        if focused {
+            canvas.stroke_rounded_rect_specular(rect, radius, palette.blue, palette.blue);
+        }
         self.text.draw_text_centered(
             canvas,
             label,
@@ -795,13 +860,45 @@ impl Scene {
             } else {
                 FontFace::Regular
             },
-            (10.5 * s).round(),
-            if selected {
-                palette.blue
-            } else {
-                palette.primary
-            },
+            (11.0 * s).round(),
+            palette.primary,
         );
+    }
+
+    fn draw_preset_track(
+        &self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let track = layout.preset_track;
+        canvas.fill_rounded_rect(track, track.height * 0.5, palette.track_fill);
+        // Hairlines between unselected neighbours, hidden next to the raised segment.
+        let selected = |control: Control| match control {
+            Control::Preset(preset) => preset.apply(view.appearance.glass) == view.appearance.glass,
+            _ => false,
+        };
+        let segments: Vec<_> = layout
+            .presets
+            .iter()
+            .filter(|(control, _)| matches!(control, Control::Preset(_)))
+            .collect();
+        for pair in segments.windows(2) {
+            let ((left, a), (right, _)) = (*pair[0], *pair[1]);
+            if !selected(left) && !selected(right) {
+                canvas.fill_rect(
+                    RectF::new(
+                        a.right().round(),
+                        a.y + 5.0 * s,
+                        s.round().max(1.0),
+                        a.height - 10.0 * s,
+                    ),
+                    palette.segment_divider,
+                );
+            }
+        }
     }
 
     fn draw_color_row(
@@ -988,49 +1085,62 @@ impl Scene {
 
 impl Palette {
     fn new(finder: &FinderTheme, dark: bool) -> Self {
+        // Neutral macOS greys and system blues (no blue cast in the surfaces).
         if dark {
             Self {
-                background: 0xFF_232325,
-                sidebar: 0xFF_30343A,
-                panel: 0x73_1C1E24,
+                background: 0xFF_1E1E1E,
+                sidebar: 0xFF_2A2A2C,
+                sidebar_edge: 0x48_000000,
+                panel: 0x30_3A3A3E,
+                panel_sheen: 0.06,
                 panel_shadow: 0x40_000000,
                 panel_rim: 0x30_FFFFFF,
                 panel_rim_low: 0x14_FFFFFF,
                 glass_tint: 0x1A_FFFFFF,
-                card: 0xFF_2D2D30,
-                border: 0xFF_3A3A3C,
-                control: 0xFF_3A3A3C,
-                control_hover: 0xFF_47474B,
-                selected_fill: 0xFF_18334F,
-                separator: 0xFF_38383C,
-                track: 0xFF_48484A,
-                knob: 0xFF_F2F2F7,
+                track_fill: 0xFF_333333,
+                segment: 0xFF_5C5C60,
+                segment_hover: 0x14_FFFFFF,
+                segment_divider: 0x26_FFFFFF,
+                button_rim: 0x26_FFFFFF,
+                button_shadow: 0x40_000000,
+                card: 0xFF_282828,
+                control: 0xFF_414141,
+                control_hover: 0xFF_4C4C4C,
+                separator: 0xFF_343434,
+                track: 0xFF_484848,
+                knob: 0xFF_F2F2F2,
                 blue: 0xFF_0A84FF,
-                blue_row: 0xFF_0A6BDD,
-                search: 0xB8_111117,
+                blue_row: 0xFF_0058D0,
+                search: 0xD0_2A2A2C,
                 primary: finder.text_primary,
                 secondary: finder.text_secondary,
             }
         } else {
             Self {
-                background: 0xFF_FCFCFD,
-                sidebar: 0xFF_EBF3F8,
-                panel: 0x8C_F4F6F9,
+                background: 0xFF_FBFBFB,
+                sidebar: 0xFF_EEEEF0,
+                sidebar_edge: 0x14_000000,
+                panel: 0x8C_F4F4F6,
+                panel_sheen: 0.10,
                 panel_shadow: 0x1E_000000,
                 panel_rim: 0xB0_FFFFFF,
                 panel_rim_low: 0x12_000000,
                 glass_tint: 0x66_FFFFFF,
-                card: 0xFF_F4F4F5,
-                border: 0xFF_E4E4E9,
-                control: 0xFF_E9E9EE,
-                control_hover: 0xFF_E0E0E7,
-                selected_fill: 0xFF_E8F2FF,
-                separator: 0xFF_ECECF0,
-                track: 0xFF_D9D9DF,
+                track_fill: 0xFF_E4E4E7,
+                segment: 0xFF_FFFFFF,
+                segment_hover: 0x0D_000000,
+                segment_divider: 0x1F_000000,
+                button_rim: 0x14_000000,
+                button_shadow: 0x26_000000,
+                card: 0xFF_F2F2F2,
+                control: 0xFF_FFFFFF,
+                control_hover: 0xFF_F2F2F2,
+                separator: 0xFF_E3E3E3,
+                track: 0xFF_D9D9D9,
                 knob: 0xFF_FFFFFF,
-                blue: 0xFF_0A84FF,
-                blue_row: 0xFF_0A6BDD,
-                search: 0xC0_FFFFFF,
+                blue: 0xFF_007AFF,
+                blue_row: 0xFF_0064E1,
+                search: 0x99_FFFFFF,
                 primary: finder.text_primary,
                 secondary: finder.text_secondary,
             }
@@ -1281,20 +1391,79 @@ fn rounded_rect_sdf(px: f32, py: f32, rect: RectF, radius: f32) -> (f32, f32, f3
     (distance, nx.copysign(dx), ny.copysign(dy))
 }
 
-/// Replaces the pixels under an anti-aliased rounded rectangle with `premul` (no blending),
-/// so a translucent fill really lets the window backdrop through.
-fn replace_rounded(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, premul: u32) {
+/// Mixes two straight-alpha colours channel by channel.
+fn blend_straight(from: u32, to: u32, t: f32) -> u32 {
+    let mut out = 0;
+    for shift in [24u32, 16, 8, 0] {
+        let a = ((from >> shift) & 0xFF) as f32;
+        let b = ((to >> shift) & 0xFF) as f32;
+        let v = if shift == 24 { a } else { a + (b - a) * t };
+        out |= (v.round().clamp(0.0, 255.0) as u32) << shift;
+    }
+    out
+}
+
+/// A rounded rectangle lit from above: `top` fades to `bottom`.
+fn fill_rounded_gradient(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, top: u32, bottom: u32) {
+    let y0 = canvas.clip.y0.max(rect.y.floor() as i32);
+    let y1 = canvas.clip.y1.min(rect.bottom().ceil() as i32);
+    for y in y0..y1 {
+        let t = ((y as f32 + 0.5 - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
+        let mut line = canvas.with_clip(RenderClip::from_rect_f(RectF::new(
+            rect.x.floor(),
+            y as f32,
+            rect.width.ceil() + 1.0,
+            1.0,
+        )));
+        line.fill_rounded_rect(rect, radius, blend_straight(top, bottom, t));
+    }
+}
+
+/// Paints `premul` over whatever lies outside the rounded corners of `rect`, so a bitmap
+/// blitted into `rect` gets anti-aliased round corners on the given surface.
+fn round_corners(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, premul: u32) {
     let clip = canvas.clip.intersect(RenderClip::from_rect_f(rect));
+    let r = radius.ceil() as i32 + 1;
+    let (left, right) = (rect.x.floor() as i32 + r, rect.right().ceil() as i32 - r);
+    let (top, bottom) = (rect.y.floor() as i32 + r, rect.bottom().ceil() as i32 - r);
     for y in clip.y0.max(0)..clip.y1 {
+        if y >= top && y < bottom {
+            continue;
+        }
         for x in clip.x0.max(0)..clip.x1 {
+            if x >= left && x < right {
+                continue;
+            }
             let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
-            let coverage = (0.5 - d).clamp(0.0, 1.0);
-            if coverage > 0.0 {
+            let outside = (d + 0.5).clamp(0.0, 1.0);
+            if outside > 0.0 {
                 let index = y as usize * canvas.width + x as usize;
-                canvas.pixels[index] = lerp_premul(canvas.pixels[index], premul, coverage);
+                canvas.pixels[index] = lerp_premul(canvas.pixels[index], premul, outside);
             }
         }
     }
+}
+
+/// macOS selection for picture choices: an accent ring around the thumbnail with a small gap.
+fn draw_thumbnail_ring(
+    canvas: &mut Canvas<'_>,
+    tile: RectF,
+    radius: f32,
+    selected: bool,
+    hovered: bool,
+    palette: &Palette,
+    s: f32,
+) {
+    let ring = inset_rect(tile, -3.0 * s);
+    let color = if selected {
+        palette.blue
+    } else if hovered {
+        with_alpha(palette.secondary, 0.35)
+    } else {
+        return;
+    };
+    canvas.fill_rounded_rect(ring, radius + 3.0 * s, color);
+    canvas.fill_rounded_rect(inset_rect(tile, -s), radius + s, palette.card);
 }
 
 fn lerp_premul(from: u32, to: u32, t: f32) -> u32 {
@@ -1521,31 +1690,31 @@ mod tests {
                     },
                     dark,
                 );
-                let panel = pixel(layout.sidebar.center_x(), layout.sidebar.bottom() - 6.0);
-                assert_eq!(
-                    panel,
-                    straight_to_premul(palette.panel),
-                    "the floating sidebar is a translucent tint over the native material"
-                );
-                assert!(panel >> 24 < 255);
+                // One translucent material from the window's left, top and bottom edges
+                // to the content pane: no card nested inside the window.
+                let bottom = layout.pane.height - 2.0;
+                let veil = straight_to_premul(palette.panel);
                 for (x, y) in [
-                    (1.0, layout.sidebar.center_y()),
-                    (layout.sidebar.center_x(), 1.0),
-                    (layout.sidebar.right() + 3.0, layout.sidebar.center_y()),
+                    (1.0, 1.0),
+                    (1.0, bottom),
+                    (layout.sidebar.center_x(), bottom),
+                    (layout.pane.x - 3.0, bottom),
                 ] {
                     assert_eq!(
                         pixel(x, y) >> 24,
-                        255,
-                        "the window surface surrounds the floating sidebar"
+                        veil >> 24,
+                        "translucent sidebar at ({x}, {y})"
                     );
                 }
+                assert!(veil >> 24 < 255);
+                assert_eq!(pixel(layout.pane.x + 3.0, bottom) >> 24, 255);
                 let label = layout.sections[0].1;
                 assert_eq!(
                     pixel(label.x + 3.0, layout.interface[0].tile.bottom() - 2.0),
                     if interface == InterfaceTheme::Dark {
-                        0xFF_2D2D30
+                        0xFF_282828
                     } else {
-                        0xFF_F4F4F5
+                        0xFF_F2F2F2
                     },
                     "the Appearance row is on the same card as the preview and tint"
                 );
@@ -1558,7 +1727,7 @@ mod tests {
                     .expect("Appearance row");
                 assert_eq!(
                     pixel(active.rect.right() - 4.0, active.rect.center_y()),
-                    0xFF_0A6BDD
+                    palette.blue_row
                 );
                 assert!(layout.search.width > 0.0);
                 assert!(!layout.interface.is_empty());

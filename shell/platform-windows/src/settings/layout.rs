@@ -88,6 +88,7 @@ pub(super) struct Layout {
     pub hero: RectF,
     pub modes: Vec<TileChoice>,
     pub presets: Vec<(Control, RectF)>,
+    pub preset_track: RectF,
     pub colors: Vec<ColorRow>,
     pub sliders: Vec<SliderRow>,
     pub controls: Vec<(Control, RectF)>,
@@ -343,25 +344,41 @@ impl Layout {
             y,
             inner_w,
             72.0,
-            8.0,
-            25.0,
-            15.0,
-            8.0,
+            12.0,
+            48.0,
+            16.0,
+            10.0,
         );
         modes.extend(mode_choices);
         y = mode_bottom + 10.0;
         sections.push(("Presets", RectF::new(inner_x, y, inner_w, 16.0)));
         y += 20.0;
-        let preset_labels = [
-            Control::Preset(GlassPreset::Tahoe),
-            Control::Preset(GlassPreset::Crystal),
-            Control::Preset(GlassPreset::Frosted),
-            Control::Preset(GlassPreset::WetIce),
-            Control::Reset,
+        // A Tahoe segmented control for the presets, with Reset as its own push button.
+        let reset_w = 64.0;
+        let mut preset_track = RectF::new(inner_x, y, (inner_w - reset_w - 10.0).max(1.0), 24.0);
+        let segments = [
+            GlassPreset::Tahoe,
+            GlassPreset::Crystal,
+            GlassPreset::Frosted,
+            GlassPreset::WetIce,
         ];
-        let (preset_choices, preset_bottom) =
-            button_grid(&preset_labels, inner_x, y, inner_w, 77.0, 7.0, 25.0);
-        presets.extend(preset_choices);
+        let segment_w = (preset_track.width - 4.0) / segments.len() as f32;
+        for (index, preset) in segments.into_iter().enumerate() {
+            presets.push((
+                Control::Preset(preset),
+                RectF::new(
+                    preset_track.x + 2.0 + index as f32 * segment_w,
+                    y + 2.0,
+                    segment_w,
+                    20.0,
+                ),
+            ));
+        }
+        presets.push((
+            Control::Reset,
+            RectF::new(inner_x + inner_w - reset_w, y, reset_w, 24.0),
+        ));
+        let preset_bottom = preset_track.bottom();
         let options_bottom = preset_bottom + 12.0;
         cards.push((
             CardKind::GlassOptions,
@@ -417,6 +434,7 @@ impl Layout {
         for (_, rect) in &mut presets {
             *rect = map(*rect);
         }
+        preset_track = map(preset_track);
         for row in &mut colors {
             row.row = map(row.row);
             for (_, rect) in &mut row.swatches {
@@ -466,6 +484,7 @@ impl Layout {
             hero,
             modes,
             presets,
+            preset_track,
             colors,
             sliders,
             controls,
@@ -549,36 +568,6 @@ fn tile_grid(
         choices,
         y + rows * (tile_h + label_h) + (rows - 1.0).max(0.0) * row_gap,
     )
-}
-
-/// Builds compact macOS-style text buttons (presets and Reset).
-fn button_grid(
-    controls: &[Control],
-    x: f32,
-    y: f32,
-    width: f32,
-    min_width: f32,
-    gap: f32,
-    height: f32,
-) -> (Vec<(Control, RectF)>, f32) {
-    let columns = (((width + gap) / (min_width + gap)).floor() as usize).clamp(1, controls.len());
-    let cell = (width - gap * (columns - 1) as f32) / columns as f32;
-    let mut buttons = Vec::with_capacity(controls.len());
-    for (index, control) in controls.iter().copied().enumerate() {
-        let column = index % columns;
-        let row = index / columns;
-        buttons.push((
-            control,
-            RectF::new(
-                x + column as f32 * (cell + gap),
-                y + row as f32 * (height + 5.0),
-                cell,
-                height,
-            ),
-        ));
-    }
-    let rows = controls.len().div_ceil(columns) as f32;
-    (buttons, y + rows * height + (rows - 1.0).max(0.0) * 5.0)
 }
 
 fn color_row(
