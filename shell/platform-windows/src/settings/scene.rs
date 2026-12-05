@@ -26,10 +26,20 @@ pub(super) struct View {
     pub lights_hovered: bool,
     pub hovered: Option<Control>,
     pub keyboard_focus: Option<Control>,
-    /// The slider being dragged and how far its knob has turned to liquid (0..=1).
-    pub slider_morph: Option<(GlassParameter, f32)>,
+    /// The slider whose knob is (or is settling back from being) liquid.
+    pub slider_motion: Option<SliderMotion>,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
+}
+
+/// Spring-driven state of a dragged slider knob.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SliderMotion {
+    pub parameter: GlassParameter,
+    /// 0 = solid white knob, 1 = liquid lens; overshoots on the way in and out.
+    pub morph: f32,
+    /// Squash and stretch along the drag: positive is wider and flatter.
+    pub stretch: f32,
 }
 
 pub(super) struct Scene {
@@ -1030,11 +1040,10 @@ impl Scene {
         );
         // Tahoe slider: a thin capsule track with faint ticks and a white capsule knob that,
         // while dragged, swells into a Liquid Glass lens over the track and springs back.
-        let morph = match view.slider_morph {
-            Some((parameter, t)) if parameter == row.parameter => t.clamp(0.0, 1.0),
-            _ => 0.0,
+        let (morph, stretch) = match view.slider_motion {
+            Some(motion) if motion.parameter == row.parameter => (motion.morph, motion.stretch),
+            _ => (0.0, 0.0),
         };
-        let ease = morph * morph * (3.0 - 2.0 * morph);
         let rail_h = (4.0 * s).round().max(2.0);
         let rail = RectF::new(
             track.x,
@@ -1053,8 +1062,12 @@ impl Scene {
             );
         }
         canvas.fill_rounded_rect(rail, rail.height * 0.5, palette.track);
-        let knob_w = (24.0 + 14.0 * ease) * s;
-        let knob_h = (16.0 + 10.0 * ease) * s;
+        // Size follows the spring (overshoot included); the stretch squashes it along the
+        // drag like a drop of liquid, keeping roughly the same area.
+        let grow = morph.max(-0.15);
+        let stretch = stretch.clamp(-0.3, 0.45);
+        let knob_w = ((24.0 + 16.0 * grow) * (1.0 + stretch) * s).max(8.0 * s);
+        let knob_h = ((16.0 + 12.0 * grow) / (1.0 + stretch * 0.8) * s).max(8.0 * s);
         let center_x = rail.x + rail.width * fraction;
         canvas.fill_rounded_rect(
             RectF::new(rail.x, rail.y, (center_x - rail.x).max(0.0), rail.height),
@@ -1067,7 +1080,7 @@ impl Scene {
             knob_w,
             knob_h,
         );
-        let radius = knob_h * 0.5;
+        let radius = knob_h.min(knob_w) * 0.5;
         if view.focused && view.keyboard_focus == Some(Control::Slider(row.parameter)) {
             canvas.fill_rounded_rect(
                 inset_rect(knob, -3.0 * s),
@@ -1075,24 +1088,26 @@ impl Scene {
                 with_alpha(palette.blue, 0.5),
             );
         }
+        let liquid = morph.clamp(0.0, 1.0);
         canvas.draw_rounded_shadow(
             knob,
             radius,
-            (3.0 + 3.0 * ease) * s,
-            (1.0 + ease) * s,
-            // Lighter while liquid: the lens samples what lies under it, shadow included.
-            with_alpha(0xFF_000000, 0.28 * (1.0 - ease) + 0.05),
+            (3.0 + 4.0 * liquid) * s,
+            (1.0 + 1.5 * liquid) * s,
+            with_alpha(0xFF_000000, 0.26 * (1.0 - liquid) + 0.10 * liquid),
         );
-        if ease > 0.0 {
-            glass_capsule(canvas, knob, s, view.appearance.glass, palette.glass_tint);
+        if liquid > 0.0 {
+            let dark = view.appearance.interface.dark(view.os_dark);
+            liquid_lens(canvas, knob, s, view.appearance.glass, dark);
         }
-        // The solid knob fades into the glass as it swells.
-        canvas.fill_rounded_rect(knob, radius, with_alpha(palette.knob, 1.0 - ease));
+        // The white knob dissolves into the lens, fastest at the start of the press.
+        let solid = (1.0 - liquid).powf(1.6);
+        canvas.fill_rounded_rect(knob, radius, with_alpha(palette.knob, solid));
         canvas.stroke_rounded_rect_specular(
             knob,
             radius,
-            with_alpha(0xFF_FFFFFF, 0.55 + 0.35 * ease),
-            with_alpha(0xFF_000000, 0.14 * (1.0 - ease) + 0.05),
+            with_alpha(0xFF_FFFFFF, 0.55 + 0.4 * liquid),
+            with_alpha(0xFF_000000, 0.14 * solid + 0.04),
         );
         let value = row.parameter.value(view.appearance.glass, mode);
         let text = match row.parameter {
@@ -1536,7 +1551,8 @@ fn round_corners(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, premul: u32)
     }
 }
 
-/// macOS selection for picture choices: an accent ring around the thumbnail with a small gap.
+/// macOS selection for picture choices: an accent ring that follows the thumbnail's own
+/// rounded outline at a small gap, computed from its distance field so it stays concentric.
 fn draw_thumbnail_ring(
     canvas: &mut Canvas<'_>,
     tile: RectF,
@@ -1546,16 +1562,25 @@ fn draw_thumbnail_ring(
     palette: &Palette,
     s: f32,
 ) {
-    let ring = inset_rect(tile, -3.0 * s);
-    let color = if selected {
-        palette.blue
+    let (color, inner, outer) = if selected {
+        (palette.blue, 1.5 * s, 4.5 * s)
     } else if hovered {
-        with_alpha(palette.secondary, 0.35)
+        (with_alpha(palette.secondary, 0.45), 1.5 * s, 3.0 * s)
     } else {
         return;
     };
-    canvas.fill_rounded_rect(ring, radius + 3.0 * s, color);
-    canvas.fill_rounded_rect(inset_rect(tile, -s), radius + s, palette.card);
+    let area = canvas
+        .clip
+        .intersect(RenderClip::from_rect_f(inset_rect(tile, -(outer + 1.0))));
+    for y in area.y0.max(0)..area.y1 {
+        for x in area.x0.max(0)..area.x1 {
+            let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, tile, radius);
+            let coverage = (d - inner + 0.5).min(outer - d + 0.5).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, coverage)));
+            }
+        }
+    }
 }
 
 fn lerp_premul(from: u32, to: u32, t: f32) -> u32 {
@@ -1641,6 +1666,108 @@ fn glass_capsule(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassProfi
                 .fold(0u32, |acc, (v, shift)| {
                     acc | ((v.round().clamp(0.0, 255.0) as u32) << shift)
                 });
+            let index = y as usize * canvas.width + x as usize;
+            canvas.pixels[index] = lerp_premul(canvas.pixels[index], out, coverage);
+        }
+    }
+}
+
+/// The slider's liquid knob: a clear lens over the window's own pixels. The centre magnifies
+/// what lies beneath, the rim bends the surroundings in with a slight RGB split, light rakes
+/// the upper left edge, and a soft inner shadow along the bottom gives it thickness.
+fn liquid_lens(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassProfile, dark: bool) {
+    let radius = rect.height.min(rect.width) * 0.5;
+    let margin = (rect.height * 0.6).ceil() as i32 + 2;
+    let bounds = canvas.clip.intersect(RenderClip::from_rect_f(rect));
+    if bounds.is_empty() || radius < 1.0 {
+        return;
+    }
+    let sx0 = (bounds.x0 - margin).max(canvas.clip.x0).max(0);
+    let sy0 = (bounds.y0 - margin).max(canvas.clip.y0).max(0);
+    let sx1 = (bounds.x1 + margin).min(canvas.clip.x1).min(canvas.width as i32);
+    let sy1 = (bounds.y1 + margin).min(canvas.clip.y1).min(canvas.height as i32);
+    let (sw, sh) = ((sx1 - sx0) as usize, (sy1 - sy0) as usize);
+    let mut planes = vec![[0f32; 4]; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let px = canvas.pixels[(sy0 as usize + y) * canvas.width + sx0 as usize + x];
+            planes[y * sw + x] = [24u32, 16, 8, 0].map(|shift| ((px >> shift) & 0xFF) as f32);
+        }
+    }
+    // Clear glass: no frost at the default blur, a touch only when the user raises it.
+    let frost = ((glass.blur_radius.unwrap_or(1.2).clamp(0.0, 3.0) - 1.5).max(0.0) * 0.5 * s)
+        .round() as usize;
+    if frost > 0 {
+        box_blur(&mut planes, sw, sh, frost, true);
+        box_blur(&mut planes, sw, sh, frost, false);
+    }
+    let sample = |x: f32, y: f32| -> [f32; 4] {
+        // Bilinear, so the magnified track stays smooth.
+        let fx = (x - sx0 as f32 - 0.5).clamp(0.0, sw as f32 - 1.001);
+        let fy = (y - sy0 as f32 - 0.5).clamp(0.0, sh as f32 - 1.001);
+        let (ix, iy) = (fx as usize, fy as usize);
+        let (tx, ty) = (fx - ix as f32, fy - iy as f32);
+        let (x1, y1) = ((ix + 1).min(sw - 1), (iy + 1).min(sh - 1));
+        let mut out = [0f32; 4];
+        for (c, value) in out.iter_mut().enumerate() {
+            let top = planes[iy * sw + ix][c] * (1.0 - tx) + planes[iy * sw + x1][c] * tx;
+            let bottom = planes[y1 * sw + ix][c] * (1.0 - tx) + planes[y1 * sw + x1][c] * tx;
+            *value = top * (1.0 - ty) + bottom * ty;
+        }
+        out
+    };
+    let refraction = glass.refraction_strength.clamp(0.0, 2.0);
+    let dispersion = glass.chromatic_dispersion.clamp(0.0, 1.0);
+    let rim = glass.rim_light_intensity.clamp(0.0, 2.0);
+    let (cx, cy) = (rect.center_x(), rect.center_y());
+    let magnify = 1.0 / (1.0 + 0.22 * refraction);
+    let bend = radius * 0.55 * refraction;
+    let (lx, ly) = (-0.48f32, -0.88f32);
+    let tint = if dark { 0.06 } else { 0.10 };
+    for y in bounds.y0..bounds.y1 {
+        for x in bounds.x0..bounds.x1 {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (d, nx, ny) = rounded_rect_sdf(px, py, rect, radius);
+            let coverage = (0.5 - d).clamp(0.0, 1.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            // 0 at the rim, 1 a radius inside: a curved glass profile.
+            let depth = (-d / radius).clamp(0.0, 1.0);
+            let edge = 1.0 - depth;
+            let curve = edge * edge * edge;
+            // Magnify towards the centre, then let the rim pull the outside in.
+            let mx = cx + (px - cx) * magnify;
+            let my = cy + (py - cy) * magnify;
+            let push = curve * bend;
+            let split = curve * dispersion * radius * 0.18;
+            let r = sample(mx + nx * (push + split), my + ny * (push + split));
+            let g = sample(mx + nx * push, my + ny * push);
+            let b = sample(mx + nx * (push - split), my + ny * (push - split));
+            let mut c = [g[0], r[1], g[2], b[3]];
+            // Glass body: a faint white lift, brighter towards the rim (Fresnel).
+            let lift = tint + edge.powi(4) * 0.22;
+            for channel in &mut c[1..] {
+                *channel += (255.0 - *channel) * lift;
+            }
+            c[0] = c[0] + (255.0 - c[0]) * (tint + edge.powi(4) * 0.3);
+            // Specular arc on the lit edge, a softer glint opposite, inner shadow below.
+            let facing = (nx * lx + ny * ly).max(0.0);
+            let behind = (-(nx * lx + ny * ly)).max(0.0);
+            let spec = (facing.powi(3) * edge.powi(6) * 1.1 + behind.powi(2) * edge.powi(8) * 0.45)
+                * rim;
+            let shade = ny.max(0.0) * edge.powi(2) * depth.sqrt() * 0.22;
+            for channel in &mut c[1..] {
+                *channel = (*channel * (1.0 - shade) + 255.0 * spec).min(255.0);
+            }
+            c[0] = c[0].max(255.0 * spec.min(1.0));
+            let alpha = c[0];
+            for channel in &mut c[1..] {
+                *channel = channel.min(alpha);
+            }
+            let out = c.iter().zip([24u32, 16, 8, 0]).fold(0u32, |acc, (v, shift)| {
+                acc | ((v.round().clamp(0.0, 255.0) as u32) << shift)
+            });
             let index = y as usize * canvas.width + x as usize;
             canvas.pixels[index] = lerp_premul(canvas.pixels[index], out, coverage);
         }

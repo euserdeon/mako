@@ -43,6 +43,8 @@ pub mod probe_dwm_visual;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+mod settings_shadow;
+#[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
 pub mod taskbar;

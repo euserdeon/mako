@@ -452,9 +452,27 @@ impl FinderWindow {
                 std::mem::size_of_val(&corner_pref) as u32,
             )
         };
+        if settings
+            && host_backdrop.is_some()
+            && std::env::var_os("MAKO_SETTINGS_SYSTEM_FRAME").is_none()
+            && crate::settings_shadow::attach(hwnd, SETTINGS_CORNER_RADIUS, dark_mode)
+        {
+            // Our own rounded clip shapes the window, so DWM's frame (its small corner, dark
+            // edge and shadow) is switched off and our own macOS shadow sits beneath instead.
+            let policy = windows::Win32::Graphics::Dwm::DWMNCRP_DISABLED;
+            // SAFETY: Optional DWM attribute on this thread's window.
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY,
+                    (&policy as *const windows::Win32::Graphics::Dwm::DWMNCRENDERINGPOLICY)
+                        .cast::<c_void>(),
+                    std::mem::size_of_val(&policy) as u32,
+                )
+            };
+        }
         if settings && host_backdrop.is_some() {
-            // Our own rounded clip shapes the window; drop the 1px DWM outline that would
-            // trace the smaller system corner around it.
+            // Drop the 1px DWM outline that would trace the smaller system corner.
             let none = DWMWA_COLOR_NONE_VALUE;
             // SAFETY: Optional DWM attribute on this thread's window (Windows 11+).
             let _ = unsafe {
@@ -556,6 +574,9 @@ impl FinderWindow {
         };
         if let Some(ref mut hb) = self.host_backdrop {
             let _ = hb.set_window_theme(dark, self.settings);
+        }
+        if self.settings {
+            crate::settings_shadow::set_dark(self.hwnd, dark);
         }
     }
 
@@ -1232,6 +1253,8 @@ unsafe extern "system" fn finder_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Settings' own shadow follows the window (a no-op for every other window).
+    crate::settings_shadow::observe(hwnd, msg, wparam.0);
     // Remove standard non-client titlebar while keeping DWM shadow, rounded corners & Aero Snap!
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
         if unsafe { IsZoomed(hwnd).as_bool() } && lparam.0 != 0 {

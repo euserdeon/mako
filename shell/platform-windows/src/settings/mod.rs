@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use finder_render::primitives::Canvas;
-use shell_core::{Appearance, DockConfig, GlassProfile, ScreenRect};
+use shell_core::{Appearance, DockConfig, GlassParameter, GlassProfile, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
@@ -30,7 +30,7 @@ use crate::primary_monitor_metrics;
 use crate::wallpaper::Win32WallpaperBackdrop;
 
 use self::layout::{Control, Layout, WindowButton};
-use self::scene::{Scene, View};
+use self::scene::{Scene, SliderMotion, View};
 
 const PRESENT_ATTEMPTS: u8 = 3;
 /// Writes to `dock.json` happen this long after the last edit when Settings saves itself.
@@ -241,7 +241,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         pressed_window_button: None,
         host_dark: appearance.interface.dark(os_dark),
         closing: false,
-        morph: 0.0,
+        knob: KnobPhysics::default(),
         wallpaper: WallpaperProbe::default(),
     };
     app.wallpaper.load(window.wake_handle());
@@ -287,6 +287,117 @@ impl Damage {
     }
 }
 
+/// Damped springs behind the liquid slider knob: it swells with an overshoot when pressed,
+/// stretches with drag speed and wobbles back, then pops back to a solid knob on release.
+#[derive(Default)]
+struct KnobPhysics {
+    parameter: Option<GlassParameter>,
+    morph: f32,
+    morph_velocity: f32,
+    stretch: f32,
+    stretch_velocity: f32,
+    pointer: Option<(Instant, f32)>,
+    pointer_velocity: f32,
+    last_step: Option<Instant>,
+}
+
+impl KnobPhysics {
+    const SETTLE: f32 = 0.002;
+
+    fn track_pointer(&mut self, now: Instant, x: f32) {
+        if let Some((then, last_x)) = self.pointer {
+            let dt = now.duration_since(then).as_secs_f32();
+            if dt > 0.0005 {
+                let velocity = (x - last_x) / dt;
+                self.pointer_velocity += (velocity - self.pointer_velocity) * 0.5;
+            }
+        }
+        self.pointer = Some((now, x));
+    }
+
+    fn target(&self) -> f32 {
+        if self.pointer.is_some() { 1.0 } else { 0.0 }
+    }
+
+    fn is_moving(&self) -> bool {
+        self.parameter.is_some()
+            && (self.morph_velocity.abs() > 0.01
+                || self.stretch.abs() > Self::SETTLE
+                || self.stretch_velocity.abs() > 0.01
+                || (self.morph - self.target()).abs() > Self::SETTLE
+                || self.pointer_velocity.abs() > 1.0)
+    }
+
+    /// Integrates to `now`. Returns whether the knob changed shape.
+    fn step(&mut self, now: Instant, dragging: Option<GlassParameter>, scale: f32) -> bool {
+        let dt = self
+            .last_step
+            .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
+            .min(1.0 / 30.0);
+        self.last_step = Some(now);
+        match dragging {
+            Some(parameter) => {
+                self.parameter = Some(parameter);
+                if self.pointer.is_none() {
+                    self.pointer = Some((now, f32::NAN));
+                }
+            }
+            None => self.pointer = None,
+        }
+        if self.parameter.is_none() {
+            self.last_step = None;
+            return false;
+        }
+        let before = (self.morph, self.stretch);
+        // Speed of the drag, decaying once the pointer rests.
+        self.pointer_velocity *= (-dt * 9.0).exp();
+        if !self.pointer_velocity.is_finite() {
+            self.pointer_velocity = 0.0;
+        }
+        let stretch_goal = if dragging.is_some() {
+            (self.pointer_velocity.abs() / (900.0 * scale)).min(1.0) * 0.42
+        } else {
+            0.0
+        };
+        let target = self.target();
+        let mut left = dt;
+        while left > 0.0 {
+            let h = left.min(1.0 / 240.0);
+            left -= h;
+            // Swell: snappy with a visible overshoot. Stretch: looser, so it wobbles.
+            spring(&mut self.morph, &mut self.morph_velocity, target, 420.0, 0.5, h);
+            spring(&mut self.stretch, &mut self.stretch_velocity, stretch_goal, 260.0, 0.28, h);
+        }
+        if !self.is_moving() {
+            self.morph = target;
+            self.morph_velocity = 0.0;
+            self.stretch = 0.0;
+            self.stretch_velocity = 0.0;
+            if target == 0.0 {
+                self.parameter = None;
+                self.last_step = None;
+                return true;
+            }
+        }
+        (self.morph, self.stretch) != before
+    }
+
+    fn motion(&self) -> Option<SliderMotion> {
+        self.parameter.map(|parameter| SliderMotion {
+            parameter,
+            morph: self.morph,
+            stretch: self.stretch,
+        })
+    }
+}
+
+/// One semi-implicit Euler step of a damped spring (`zeta` < 1 overshoots).
+fn spring(x: &mut f32, v: &mut f32, target: f32, stiffness: f32, zeta: f32, dt: f32) {
+    let damping = 2.0 * zeta * stiffness.sqrt();
+    *v += (stiffness * (target - *x) - damping * *v) * dt;
+    *x += *v * dt;
+}
+
 struct SettingsApp {
     preview: PreviewSender,
     inbox: Receiver<SettingsMessage>,
@@ -303,8 +414,8 @@ struct SettingsApp {
     pressed_window_button: Option<WindowButton>,
     host_dark: bool,
     closing: bool,
-    /// Liquid morph of the dragged slider's knob: 0 at rest, 1 fully liquid.
-    morph: f32,
+    /// Spring physics of the liquid slider knob.
+    knob: KnobPhysics,
     wallpaper: WallpaperProbe,
 }
 
@@ -378,6 +489,7 @@ impl SettingsApp {
             && let Some(&(_, row)) = self.layout.controls.iter().find(|(id, _)| *id == control)
         {
             let track = self.layout.slider_track(row);
+            self.knob.track_pointer(Instant::now(), x);
             self.change(|a| parameter.set_fraction(&mut a.glass, (x - track.x) / track.width));
         }
     }
@@ -392,37 +504,20 @@ impl SettingsApp {
         self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
     }
 
-    fn morph_target(&self) -> f32 {
-        if matches!(self.drag, Some(Control::Slider(_))) {
-            1.0
-        } else {
-            0.0
-        }
-    }
-
-    /// Springs the knob toward liquid while dragging and back to solid after release.
-    fn step_morph(&mut self) {
-        let target = self.morph_target();
-        if self.morph != target {
-            let next = self.morph + (target - self.morph) * 0.28;
-            self.morph = if (next - target).abs() < 0.02 {
-                target
-            } else {
-                next
-            };
+    /// Advances the knob's springs to now; marks the pane dirty while anything moves.
+    fn step_motion(&mut self) {
+        let dragging = match self.drag {
+            Some(Control::Slider(parameter)) => Some(parameter),
+            _ => None,
+        };
+        if self.knob.step(Instant::now(), dragging, self.layout.scale) {
             self.damage.mark(Damage::Pane);
         }
-        if let Some(Control::Slider(parameter)) = self.drag {
-            self.view.slider_morph = Some((parameter, self.morph));
-        } else if self.morph == 0.0 {
-            self.view.slider_morph = None;
-        } else if let Some((parameter, _)) = self.view.slider_morph {
-            self.view.slider_morph = Some((parameter, self.morph));
-        }
+        self.view.slider_motion = self.knob.motion();
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
-        !self.closing && !minimized && (self.morph != self.morph_target() || self.needs_paint())
+        !self.closing && !minimized && (self.knob.is_moving() || self.needs_paint())
     }
 
     fn needs_paint(&self) -> bool {
@@ -479,7 +574,7 @@ impl SettingsApp {
         if self.closing || window.is_minimized() {
             return;
         }
-        self.step_morph();
+        self.step_motion();
         if self.scroll_goal != self.layout.scroll {
             let delta = self.scroll_goal - self.layout.scroll;
             let next = if delta.abs() < 0.8 {
@@ -704,6 +799,42 @@ impl FinderWindowHandler for SettingsApp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn liquid_knob_pops_stretches_with_speed_and_settles_solid() {
+        let parameter = GlassParameter::Blur;
+        let mut knob = KnobPhysics::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        knob.track_pointer(at(0), 100.0);
+        let mut peak: f32 = 0.0;
+        let mut t = 0;
+        for _ in 0..60 {
+            t += 8;
+            knob.step(at(t), Some(parameter), 1.0);
+            peak = peak.max(knob.morph);
+        }
+        assert!(peak > 1.03, "the swell overshoots like liquid: {peak}");
+        assert!((knob.morph - 1.0).abs() < 0.02);
+        // A fast drag stretches the knob along the motion.
+        let mut widest: f32 = 0.0;
+        for i in 1..=12 {
+            t += 8;
+            knob.track_pointer(at(t), 100.0 + 12.0 * i as f32);
+            knob.step(at(t), Some(parameter), 1.0);
+            widest = widest.max(knob.stretch);
+        }
+        assert!(widest > 0.15, "drag speed stretches the knob: {widest}");
+        // Released: it wobbles back to a solid knob and stops animating.
+        let mut steps = 0;
+        while knob.motion().is_some() && steps < 400 {
+            t += 8;
+            knob.step(at(t), None, 1.0);
+            steps += 1;
+        }
+        assert!(knob.motion().is_none(), "settles within {steps} frames");
+        assert!(!knob.is_moving());
+    }
+
     /// Renders Settings offscreen to PNGs for visual review (no window is created):
     /// `MAKO_SETTINGS_SNAPSHOT_DIR=<dir> cargo test -p platform-windows settings_snapshot -- --ignored`
     #[test]
@@ -757,7 +888,11 @@ mod tests {
                 appearance,
                 dock_has_optics: true,
                 focused: true,
-                slider_morph: sliding.then_some((layout.sliders[1].parameter, 1.0)),
+                slider_motion: sliding.then_some(SliderMotion {
+                    parameter: layout.sliders[1].parameter,
+                    morph: 1.0,
+                    stretch: 0.25,
+                }),
                 ..View::default()
             };
             let mut frame = vec![0u32; (w * h) as usize];
