@@ -26,7 +26,7 @@ mod windows_app {
     use platform_windows::{
         AsyncWindowTracker, ContextMenuAction, ContextMenuState, DockIpcServer, DockLaunchTrace,
         DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay,
-        LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard, Win32AppBarHost,
+        LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard, WindowShadowGuard, Win32AppBarHost,
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
         enable_per_monitor_v2, is_active_window, is_autostart_enabled, primary_monitor_metrics,
         run_probe_dwm_visual, set_autostart_enabled, spawn_launch_app, spawn_notify_settings,
@@ -1129,6 +1129,9 @@ mod windows_app {
         // Hide Windows taskbar(s) and spawn 0%-CPU `shell-recovery.exe --watch-pid` failsafe
         // if `replace_taskbar` is enabled (automatically restored on exit, logoff, or crash!).
         let mut taskbar = TaskbarReplacementGuard::new();
+        // macOS-style desktop: no Windows drop shadow under app windows while the shell runs
+        // (session-only; restored on exit, and by the recovery watchdog after a crash).
+        let _window_shadows = WindowShadowGuard::suppress();
         if replace_taskbar {
             taskbar.activate(monitor);
             monitor = primary_monitor_metrics();
