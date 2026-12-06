@@ -9,6 +9,10 @@ pub enum AnchorPlacement {
     #[default]
     Above,
     Below,
+    /// Below the anchor, left-aligned to `anchor.0` (used by left-side top menu bar dropdowns).
+    BelowLeft,
+    /// Below the anchor, right-aligned to `anchor.0` (used by right-side top menu bar panels).
+    BelowRight,
     Left,
     Right,
     /// Cursor-anchored context menu: opens down-right from the pointer and flips up/left
@@ -22,7 +26,7 @@ impl AnchorPlacement {
     pub const fn flipped(self) -> Self {
         match self {
             Self::Above => Self::Below,
-            Self::Below => Self::Above,
+            Self::Below | Self::BelowLeft | Self::BelowRight => Self::Above,
             Self::Left => Self::Right,
             Self::Right => Self::Left,
             Self::Cursor => Self::Above,
@@ -67,6 +71,24 @@ pub fn compute_menu_origin(
                 (ax - w / 2, above_y, AnchorPlacement::Above)
             } else {
                 (ax - w / 2, below_y, AnchorPlacement::Below)
+            }
+        }
+        AnchorPlacement::BelowLeft => {
+            let below_y = ay + gap;
+            let above_y = ay - h - gap;
+            if below_y + h > monitor_rect.bottom() - margin && above_y >= min_y {
+                (ax, above_y, AnchorPlacement::Above)
+            } else {
+                (ax, below_y, AnchorPlacement::Below)
+            }
+        }
+        AnchorPlacement::BelowRight => {
+            let below_y = ay + gap;
+            let above_y = ay - h - gap;
+            if below_y + h > monitor_rect.bottom() - margin && above_y >= min_y {
+                (ax - w, above_y, AnchorPlacement::Above)
+            } else {
+                (ax - w, below_y, AnchorPlacement::Below)
             }
         }
         AnchorPlacement::Right => {
@@ -142,6 +164,33 @@ pub enum GlassMenuIcon {
     NewTab,
     Folder,
     File,
+    // Top Menu Bar & System icons
+    Settings,
+    ForceQuit,
+    Sleep,
+    Restart,
+    Shutdown,
+    Lock,
+    Hide,
+    ShowAll,
+    Undo,
+    Redo,
+    SelectAll,
+    Search,
+    Home,
+    Desktop,
+    Downloads,
+    Computer,
+    Minimize,
+    Maximize,
+    TileLeft,
+    TileRight,
+    Center,
+    Help,
+    Refresh,
+    ViewIcons,
+    ViewList,
+    ViewColumns,
 }
 
 /// Single entry inside a shared Tidal Glass popup menu (supports shortcuts & nested submenus).

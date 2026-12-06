@@ -3,9 +3,14 @@
 
 pub mod dock_layout;
 pub mod glass_menu;
+pub mod menu_bar_layout;
 
 pub use dock_layout::{
     DOCK_SHADOW_PAD_BOTTOM, DOCK_SHADOW_PAD_X, DockRenderScene, DockUiState, HitResult,
     HoverBlobLayout, IconSlotLayout, RectF, TooltipLayout,
 };
 pub use glass_menu::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, compute_menu_origin};
+pub use menu_bar_layout::{
+    INK_TO_DARK_LUMA, INK_TO_LIGHT_LUMA, MENU_BAR_EDGE_PAD_DIP, MENU_BAR_HEIGHT_DIP,
+    MENU_BAR_MIN_CENTER_GAP_DIP, MenuBarLayout, MenuBarSlot, MenuBarUiState,
+};
