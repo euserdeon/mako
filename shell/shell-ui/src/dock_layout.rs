@@ -202,10 +202,11 @@ struct LeavingItem {
     after: Option<String>,
 }
 
-/// Click: a quick press squash, then a pop that swells ~13% and wobbles back, all in place.
-const PRESS_TIME: f32 = 0.06;
-const POP_KICK: f32 = 8.0;
-const POP_STRETCH_KICK: f32 = 5.0;
+/// Click: the icon sinks while pressed, then swells around its own centre like a blob of
+/// liquid (~1.25x), overshooting once and settling in one soft dip.
+const PRESS_TIME: f32 = 0.09;
+const POP_KICK: f32 = 9.0;
+const POP_STRETCH_KICK: f32 = 3.0;
 /// Grow-in waits for the new app's window to finish appearing (when the system is busiest).
 const APPEAR_DELAY: f32 = 0.14;
 
@@ -228,11 +229,11 @@ const JELLY_SPRING: SpringParams = SpringParams {
     damping: 28.0,
 };
 
-/// The pop's swell (ζ ≈ 0.6, ω ≈ 26 rad/s): snaps out in ~60 ms, settles in one small
-/// dip instead of ringing.
+/// The pop's swell (ζ ≈ 0.6, ω ≈ 15 rad/s): a soft, gooey rise over ~130 ms, one
+/// overshoot and one shallow dip, then still.
 const POP_SPRING: SpringParams = SpringParams {
-    stiffness: 700.0,
-    damping: 32.0,
+    stiffness: 225.0,
+    damping: 18.0,
 };
 
 const PILL_SPRING: SpringParams = SpringParams {
@@ -327,8 +328,8 @@ impl DockUiState {
     pub fn trigger_bounce(&mut self, index: usize) {
         if let Some(st) = self.springs.get_mut(index) {
             st.press = PRESS_TIME;
-            st.jelly.set_target(-0.16);
-            st.pop.set_target(-0.08);
+            st.jelly.set_target(-0.05);
+            st.pop.set_target(-0.12);
         }
     }
 
@@ -625,13 +626,21 @@ impl DockUiState {
             } else {
                 0.5 + 0.5 * appear.min(1.0) + (appear - 1.0).max(0.0)
             };
-            let icon = theme.base_icon_size * st.scale.value * presence * (1.0 + st.pop.value);
+            let icon = theme.base_icon_size * st.scale.value * presence;
             let jelly = st.jelly.value.clamp(-0.3, 0.3);
             // Squash and stretch keep roughly the same area, anchored on the shelf.
             let width = icon * (1.0 - jelly * 0.6);
             let height = icon * (1.0 + jelly);
             let icon_y = baseline_y - height - st.lift_y.value;
-            let rect = RectF::new(cur_x + (size - width) * 0.5, icon_y, width, height);
+            let shelf = RectF::new(cur_x + (size - width) * 0.5, icon_y, width, height);
+            // The click pop scales around the icon's own centre.
+            let grow = (1.0 + st.pop.value).max(0.0);
+            let rect = RectF::new(
+                shelf.center_x() - shelf.width * grow * 0.5,
+                shelf.center_y() - shelf.height * grow * 0.5,
+                shelf.width * grow,
+                shelf.height * grow,
+            );
 
             scene.icons.push(match entry {
                 Entry::Item(i) => IconSlotLayout {
@@ -871,8 +880,8 @@ mod tests {
             }
             biggest = biggest.max(r.width * r.height / (r0.width * r0.height));
             tallest = tallest.max(r.height / r0.height);
-            // In place: sits on the shelf, never jumps, neighbours never move.
-            assert!((r.bottom() - r0.bottom()).abs() < 0.5, "stays on the shelf");
+            // In place: scales around its own centre, never jumps, neighbours never move.
+            assert!((r.center_y() - r0.center_y()).abs() < 1.5, "stays centred vertically");
             assert!((r.center_x() - r0.center_x()).abs() < 0.5, "stays centred");
             assert_eq!(now.icons[0].rect, rest.icons[0].rect);
         }
@@ -896,8 +905,8 @@ mod tests {
             }
         }
         assert!(crossings <= 2, "no jiggle: {crossings} crossings");
-        assert!(biggest > 1.15, "pops bigger: area x{biggest}");
-        assert!(tallest > 1.1, "stretches as it pops: {tallest}");
+        assert!(biggest > 1.4, "pops bigger: area x{biggest}");
+        assert!(tallest > 1.2, "swells as it pops: {tallest}");
         assert!(!ui.is_animating(), "settles back to 0% idle");
         let end = scene(&ui, &model, &theme, size).icons[1].rect;
         assert!((end.width - r0.width).abs() < 0.5 && (end.height - r0.height).abs() < 0.5);

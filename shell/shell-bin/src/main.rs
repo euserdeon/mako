@@ -360,13 +360,42 @@ mod windows_app {
             ScreenRect::new(x, y.max(anchor.y), w, h)
         }
 
+        /// Room for this many more icons (and the separator) is kept in the Dock window, so
+        /// apps opening and closing animate inside it instead of resizing and re-centring the
+        /// window mid-animation (which shows as a one-frame jump of the whole Dock).
+        const CANVAS_HEADROOM_ITEMS: usize = 4;
+
         fn refresh_geometry_and_buffers(&mut self) {
             let (cw, ch) = DockUiState::required_canvas_size(
+                self.model.items().len() + Self::CANVAS_HEADROOM_ITEMS,
+                true,
+                &self.theme,
+                self.monitor.screen_rect.width.max(220) as u32,
+            );
+            self.apply_canvas(cw, ch);
+        }
+
+        /// After apps open or close: keep the window as it is while the row still fits, and
+        /// only grow it (with fresh headroom) when it no longer does.
+        fn refresh_geometry_for_item_change(&mut self) {
+            let (need_w, need_h) = DockUiState::required_canvas_size(
                 self.model.items().len(),
                 self.model.has_separator(),
                 &self.theme,
                 self.monitor.screen_rect.width.max(220) as u32,
             );
+            let current = self.window_rect;
+            let fits = need_h as i32 == current.height
+                && (need_w as i32 <= current.width
+                    || current.width >= self.monitor.screen_rect.width);
+            if fits {
+                self.hit_region_mode = HitRegionMode::Unset;
+            } else {
+                self.refresh_geometry_and_buffers();
+            }
+        }
+
+        fn apply_canvas(&mut self, cw: u32, ch: u32) {
             self.window_rect =
                 Self::compute_window_rect(self.monitor, cw, ch, &self.theme, self.replace_taskbar);
             self.hit_region_mode = HitRegionMode::Unset;
@@ -430,7 +459,7 @@ mod windows_app {
                     }
                 }
                 self.ensure_all_icons(true);
-                self.refresh_geometry_and_buffers();
+                self.refresh_geometry_for_item_change();
                 self.ui.update_targets(
                     self.model.items(),
                     self.model.pinned_count(),
@@ -1185,8 +1214,8 @@ mod windows_app {
         }
 
         let (cw, ch) = DockUiState::required_canvas_size(
-            model.items().len(),
-            model.has_separator(),
+            model.items().len() + DockApp::CANVAS_HEADROOM_ITEMS,
+            true,
             &theme,
             monitor.screen_rect.width.max(220) as u32,
         );
