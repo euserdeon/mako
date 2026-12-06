@@ -217,6 +217,30 @@ pub fn fill_rounded_top_bar_bgra(
     fill_argb: u32,
     bottom_hairline_argb: u32,
 ) {
+    fill_top_bar_bgra_corners(
+        dst_bgra,
+        width,
+        height,
+        top_corner_radius,
+        true,
+        true,
+        fill_argb,
+        bottom_hairline_argb,
+    );
+}
+
+/// Fills a titlebar rectangle with independent top-left / top-right corner rounding.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_top_bar_bgra_corners(
+    dst_bgra: &mut [u32],
+    width: usize,
+    height: usize,
+    top_corner_radius: f32,
+    round_top_left: bool,
+    round_top_right: bool,
+    fill_argb: u32,
+    bottom_hairline_argb: u32,
+) {
     let total = match width.checked_mul(height) {
         Some(n) if n > 0 && dst_bgra.len() >= n => n,
         _ => return,
@@ -230,7 +254,7 @@ pub fn fill_rounded_top_bar_bgra(
     for y in 0..height {
         let fy = y as f32 + 0.5;
         let row = y * width;
-        let in_corner_band = r > 0.5 && fy < r;
+        let in_corner_band = (round_top_left || round_top_right) && r > 0.5 && fy < r;
         let is_bottom_hairline = y + 1 == height && (bottom_hairline_argb >> 24) != 0;
 
         if !in_corner_band {
@@ -245,12 +269,12 @@ pub fn fill_rounded_top_bar_bgra(
 
         for x in 0..width {
             let fx = x as f32 + 0.5;
-            let cov = if fx < r {
+            let cov = if round_top_left && fx < r {
                 let dx = r - fx;
                 let dy = r - fy;
                 let dist = (dx * dx + dy * dy).sqrt() - r;
                 (0.5 - dist).clamp(0.0, 1.0)
-            } else if fx > w_f - r {
+            } else if round_top_right && fx > w_f - r {
                 let dx = fx - (w_f - r);
                 let dy = r - fy;
                 let dist = (dx * dx + dy * dy).sqrt() - r;

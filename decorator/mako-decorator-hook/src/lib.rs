@@ -5,17 +5,17 @@
 //!   via targeted per-thread `SetWindowsHookExW(WH_CALLWNDPROC, ..., target_tid)` (never global!).
 //! - Uses Comctl32 `SetWindowSubclass` / `RemoveWindowSubclass` / `DefSubclassProc` so subclass
 //!   removal is order-independent and never corrupts third-party `GWLP_WNDPROC` chains.
-//! - Keeps the target window's `WM_NCCALCSIZE` and DWM frame (`DWMWCP_ROUND`, shadows, Aero Snap)
-//!   100% untouched; synchronizes a lightweight owned layered titlebar band (`MakoDecoratorBand`)
-//!   on the exact same UI thread (zero drag lag, zero `HMENU` breakage).
-//! - Renders standardized macOS traffic lights via `mako-chrome` (pixel-identical to Mako Finder).
+//! - Keeps the target window's `WM_NCCALCSIZE` and DWM frame (`DWMWCP_ROUND`, shadows, Aero Snap,
+//!   1px native Win11 border) 100% untouched; synchronizes a lightweight owned layered titlebar
+//!   band (`MakoDecoratorBand`) aligned to the exact pixel boundary above the app's menu/client area.
+//! - Automatically adapts to each application's real native titlebar color (live unobscured DWM
+//!   caption sampling -> `DWMWA_CAPTION_COLOR` -> Windows `ColorPrevalence` AccentColor ->
+//!   `DWMWA_USE_IMMERSIVE_DARK_MODE` / `AppsUseLightTheme`) and preserves the app's own small icon
+//!   and full title text while rendering standardized `mako-chrome` macOS traffic lights.
 //! - Panic-free by construction (`deny(unwrap_used, expect_used, indexing_slicing, panic)`) and
 //!   wrapped in `catch_unwind` at every FFI entrypoint (compiled with `--profile release-dll` /
 //!   `panic = "unwind"`). Any fault detaches ONLY that HWND, restores the native Windows frame,
 //!   and notifies `mako-decorator.exe` to quarantine the app.
-//! - Monitors `mako-decorator.exe` via a 0.00% CPU kernel wait (`WaitForMultipleObjects`): if the
-//!   host exits or crashes, every attached HWND auto-detaches and the DLL safely unloads itself
-//!   via `FreeLibraryAndExitThread`.
 
 #![deny(
     clippy::unwrap_used,
@@ -38,27 +38,29 @@ mod win_hook {
     use mako_chrome::{
         ChromeAction, ChromeClipRect, ChromeRect, ChromeThemeMode, TrafficLightMetrics,
         TrafficLightPalette, TrafficLightRasterCache, TrafficLightSide, TrafficLightsLayout,
-        WindowCapabilities, WindowChromeState, fill_rounded_top_bar_bgra, render_traffic_lights,
+        WindowCapabilities, WindowChromeState, fill_top_bar_bgra_corners, render_traffic_lights,
     };
     use windows::Win32::Foundation::{
         COLORREF, CloseHandle, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DwmGetWindowAttribute,
+        DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DWMWA_EXTENDED_FRAME_BOUNDS,
+        DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-        BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
-        HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
-        RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, SelectObject, SetBkMode,
-        SetTextColor, TRANSPARENT, GetMonitorInfoW,
+        BLENDFUNCTION, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
+        CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL,
+        GetDC, GetMonitorInfoW, GetPixel, HBITMAP, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, RDW_ALLCHILDREN, RDW_FRAME,
+        RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::{
         FreeLibraryAndExitThread, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
     };
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::Win32::System::Threading::{
         CreateEventW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
         WaitForMultipleObjects,
@@ -70,24 +72,31 @@ mod win_hook {
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CS_DBLCLKS, CWPSTRUCT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        GWL_STYLE, GWLP_USERDATA, GetCursorPos, GetSystemMenu, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, HTCAPTION, HTCLIENT, HTTRANSPARENT, IDC_ARROW,
-        IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW, RegisterClassExW,
-        RegisterWindowMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME,
-        SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYFRAME, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
-        SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, ULW_ALPHA, UpdateLayeredWindow,
-        WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE,
-        WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT,
-        WM_SIZE, WM_SYSCOMMAND, WM_THEMECHANGED, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPSIBLINGS,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-        WS_POPUP, WS_THICKFRAME,
+        CS_DBLCLKS, CWPSTRUCT, CallNextHookEx, CreateWindowExW, DI_NORMAL, DefWindowProcW,
+        DestroyWindow, DrawIconEx, GA_ROOT, GCLP_HICON, GCLP_HICONSM, GWL_STYLE, GWLP_USERDATA,
+        GetAncestor, GetClassLongPtrW, GetCursorPos, GetForegroundWindow, GetMenuBarInfo,
+        GetSystemMenu, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        HICON, HTCAPTION, HTCLIENT, HTTRANSPARENT, ICON_SMALL, ICON_SMALL2, IDC_ARROW, IsIconic,
+        IsWindow, IsWindowVisible, IsZoomed, LoadCursorW, MENUBARINFO, OBJID_MENU, PostMessageW,
+        RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+        SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYFRAME, SMTO_ABORTIFHUNG, SW_HIDE,
+        SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu, ULW_ALPHA, UpdateLayeredWindow, WM_DPICHANGED,
+        WM_GETICON, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE,
+        WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETICON,
+        WM_SETTINGCHANGE, WM_SETTEXT, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED,
+        WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
     };
     use windows::core::{BOOL, PCWSTR, w};
 
     const SUBCLASS_ID: usize = 0x4D41_4B4F; // "MAKO"
     const WM_MOUSELEAVE: u32 = 0x02A3;
+    const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    const CLR_INVALID: u32 = 0xFFFF_FFFF;
 
     const FLAG_DARK_MODE: u32 = 1 << 0;
     const FLAG_RIGHT_SIDE: u32 = 1 << 1;
@@ -222,9 +231,8 @@ mod win_hook {
         // Block at 0.00% CPU until either `mako-decorator.exe` exits OR `ACTIVE_COUNT` hits 0.
         if let Some(hp) = host_h {
             let handles = [stop_ev, hp];
-            // SAFETY: Both handles are valid synchronization objects owned by this thread.
             let waited = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-            // `WAIT_OBJECT_0 + 1` means `host_proc` terminated while windows may still be attached!
+            // `WAIT_OBJECT_0 + 1` means `host_proc` terminated while windows may still be attached.
             if waited.0 == 1 {
                 let detach_msg = msgs().detach;
                 let snapshot: Vec<isize> = active_hwnd_registry()
@@ -239,14 +247,12 @@ mod win_hook {
                         };
                     }
                 }
-                // Wait briefly for UI threads to process `WM_MAKO_DETACH` and signal `stop_ev`.
                 let _ = unsafe { WaitForMultipleObjects(&[stop_ev], false, 750) };
             }
         } else {
             let _ = unsafe { WaitForMultipleObjects(&[stop_ev], false, INFINITE) };
         }
 
-        // Cleanup handles before unloading the DLL.
         STOP_EVENT.store(0, Ordering::Release);
         unsafe {
             let _ = CloseHandle(stop_ev);
@@ -255,15 +261,181 @@ mod win_hook {
             }
         }
 
-        // Small grace period so the final `RemoveWindowSubclass` call finishes unwinding off the UI stack.
         std::thread::sleep(std::time::Duration::from_millis(30));
 
         if ACTIVE_COUNT.load(Ordering::Acquire) == 0 && mod_raw != 0 {
             let hmod = HMODULE(mod_raw as *mut c_void);
-            // SAFETY: Atomically decrements our self-pin refcount and exits this thread without
-            // returning to any instruction inside the unmapped DLL image.
             unsafe { FreeLibraryAndExitThread(hmod, 0) };
         }
+    }
+
+    #[inline]
+    fn colorref_to_argb(cr: u32) -> u32 {
+        let r = cr & 0xFF;
+        let g = (cr >> 8) & 0xFF;
+        let b = (cr >> 16) & 0xFF;
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    }
+
+    #[inline]
+    fn argb_luma(argb: u32) -> f32 {
+        let r = ((argb >> 16) & 0xFF) as f32 / 255.0;
+        let g = ((argb >> 8) & 0xFF) as f32 / 255.0;
+        let b = (argb & 0xFF) as f32 / 255.0;
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn read_hkcu_dword(subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey,
+                value,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut data as *mut u32).cast::<c_void>()),
+                Some(&mut size),
+            )
+        };
+        if status.is_ok() { Some(data) } else { None }
+    }
+
+    /// Reads the live native DWM titlebar RGB color of `target_hwnd` while `band_hwnd` is hidden.
+    ///
+    /// Samples 5 unobstructed points along the top 3-pixel padding strip of the caption bar
+    /// (verified via `WindowFromPoint` -> `GetAncestor(GA_ROOT) == target_hwnd`) and takes the
+    /// median RGB, matching custom `DWMWA_CAPTION_COLOR`, `DWMWA_USE_IMMERSIVE_DARK_MODE`,
+    /// Windows accent titlebars, and classic light/dark apps automatically.
+    fn sample_live_caption_argb(target_hwnd: HWND, vis_rc: RECT, scale: f32) -> Option<u32> {
+        let w = vis_rc.right - vis_rc.left;
+        if w < 180 {
+            return None;
+        }
+        let sample_y = vis_rc.top + (3.0 * scale).round().clamp(2.0, 6.0) as i32;
+        // Spread points across the upper caption strip away from window corners and right buttons.
+        let right_safe = (vis_rc.right - (155.0 * scale).round() as i32).max(vis_rc.left + 32);
+        let left_safe = (vis_rc.left + (48.0 * scale).round() as i32).min(right_safe);
+        let span = (right_safe - left_safe).max(1);
+
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return None;
+        }
+
+        let mut samples_r = [0u32; 5];
+        let mut samples_g = [0u32; 5];
+        let mut samples_b = [0u32; 5];
+        let mut count = 0usize;
+
+        for i in 0..5usize {
+            let x = left_safe + (span * (i as i32 + 1)) / 6;
+            let pt = POINT { x, y: sample_y };
+            let hit = unsafe { WindowFromPoint(pt) };
+            let root = if hit.is_invalid() {
+                HWND::default()
+            } else {
+                unsafe { GetAncestor(hit, GA_ROOT) }
+            };
+            if root != target_hwnd {
+                continue;
+            }
+            let cr = unsafe { GetPixel(screen_dc, x, sample_y) };
+            if cr.0 != CLR_INVALID {
+                let argb = colorref_to_argb(cr.0);
+                if let (Some(sr), Some(sg), Some(sb)) = (
+                    samples_r.get_mut(count),
+                    samples_g.get_mut(count),
+                    samples_b.get_mut(count),
+                ) {
+                    *sr = (argb >> 16) & 0xFF;
+                    *sg = (argb >> 8) & 0xFF;
+                    *sb = argb & 0xFF;
+                    count += 1;
+                }
+            }
+        }
+        let _ = unsafe { ReleaseDC(None, screen_dc) };
+
+        if count == 0 {
+            return None;
+        }
+        if let (Some(rs), Some(gs), Some(bs)) = (
+            samples_r.get_mut(..count),
+            samples_g.get_mut(..count),
+            samples_b.get_mut(..count),
+        ) {
+            rs.sort_unstable();
+            gs.sort_unstable();
+            bs.sort_unstable();
+            let mid = count / 2;
+            if let (Some(&r), Some(&g), Some(&b)) = (rs.get(mid), gs.get(mid), bs.get(mid)) {
+                return Some(0xFF00_0000 | (r << 16) | (g << 8) | b);
+            }
+        }
+        None
+    }
+
+    /// Derives a subtle Windows 11-faithful inactive caption color from the sampled active color.
+    fn derive_inactive_bg(active_argb: u32) -> u32 {
+        let luma = argb_luma(active_argb);
+        if luma > 0.92 {
+            // Pure white Win11 light titlebar -> soft Win11 light inactive `#F3F3F3`.
+            0xFF_F3F3F3
+        } else if luma < 0.20 {
+            // Dark titlebars (like `#202020` / Notepad++ dark) keep the same seamless surface color
+            // when inactive on Windows 11 and indicate inactivity via muted text & traffic lights.
+            active_argb
+        } else {
+            // Colored accent titlebars soften slightly toward neutral gray when inactive.
+            let r = (((active_argb >> 16) & 0xFF) * 3 + 235) / 4;
+            let g = (((active_argb >> 8) & 0xFF) * 3 + 235) / 4;
+            let b = ((active_argb & 0xFF) * 3 + 235) / 4;
+            0xFF00_0000 | (r << 16) | (g << 8) | b
+        }
+    }
+
+    fn query_window_small_icon(target_hwnd: HWND, dpi: u32) -> Option<HICON> {
+        let mut res: usize = 0;
+        let got_small2 = unsafe {
+            SendMessageTimeoutW(
+                target_hwnd,
+                WM_GETICON,
+                WPARAM(ICON_SMALL2 as usize),
+                LPARAM(dpi as isize),
+                SMTO_ABORTIFHUNG,
+                40,
+                Some(&mut res),
+            )
+        };
+        if got_small2.0 != 0 && res != 0 {
+            return Some(HICON(res as *mut c_void));
+        }
+        res = 0;
+        let got_small = unsafe {
+            SendMessageTimeoutW(
+                target_hwnd,
+                WM_GETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(dpi as isize),
+                SMTO_ABORTIFHUNG,
+                40,
+                Some(&mut res),
+            )
+        };
+        if got_small.0 != 0 && res != 0 {
+            return Some(HICON(res as *mut c_void));
+        }
+        let cls_sm = unsafe { GetClassLongPtrW(target_hwnd, GCLP_HICONSM) };
+        if cls_sm != 0 {
+            return Some(HICON(cls_sm as *mut c_void));
+        }
+        let cls_big = unsafe { GetClassLongPtrW(target_hwnd, GCLP_HICON) };
+        if cls_big != 0 {
+            return Some(HICON(cls_big as *mut c_void));
+        }
+        None
     }
 
     struct BandDib {
@@ -321,7 +493,6 @@ mod win_hook {
             if self.bits.is_null() || len == 0 {
                 return None;
             }
-            // SAFETY: `self.bits` points to `width * height` valid 32-bit pixels owned by `self.bitmap`.
             Some(unsafe { std::slice::from_raw_parts_mut(self.bits, len) })
         }
     }
@@ -349,14 +520,15 @@ mod win_hook {
 
     impl BandFont {
         fn for_scale(scale: f32) -> Self {
-            let px = -((12.5 * scale.clamp(0.75, 4.0)).round() as i32);
+            // Exact Windows 11 native caption font: Segoe UI 9pt (`12px` at 96 DPI), regular weight.
+            let px = -((12.0 * scale.clamp(0.75, 4.0)).round() as i32);
             let font = unsafe {
                 CreateFontW(
                     px,
                     0,
                     0,
                     0,
-                    FW_SEMIBOLD.0 as i32,
+                    FW_NORMAL.0 as i32,
                     0,
                     0,
                     0,
@@ -383,6 +555,16 @@ mod win_hook {
         }
     }
 
+    struct BandGeometry {
+        band_rect: RECT,
+        vis_rc: RECT,
+        scale: f32,
+        dpi: u32,
+        maximized: bool,
+        /// `true` when right-side mode only patches the `[ - [] X ]` caption button box.
+        buttons_only_patch: bool,
+    }
+
     struct DecoratedWindowState {
         target_hwnd: HWND,
         band_hwnd: HWND,
@@ -393,33 +575,18 @@ mod win_hook {
         raster_cache: TrafficLightRasterCache,
         dib: Option<BandDib>,
         font: Option<BandFont>,
+        cached_icon: Option<HICON>,
+        sampled_active_bg: Option<u32>,
+        sampled_inactive_bg: Option<u32>,
         band_rect: RECT,
         dpi_scale: f32,
+        buttons_only_patch: bool,
         tracking_leave: bool,
+        band_visible: bool,
         detaching: bool,
     }
 
     impl DecoratedWindowState {
-        fn resolved_dark_mode(&self) -> bool {
-            let default_dark = (self.flags & FLAG_DARK_MODE) != 0;
-            if (self.flags & FLAG_SYNC_THEME) != 0 {
-                let mut val: BOOL = BOOL(0);
-                let ok = unsafe {
-                    DwmGetWindowAttribute(
-                        self.target_hwnd,
-                        DWMWA_USE_IMMERSIVE_DARK_MODE,
-                        (&mut val as *mut BOOL).cast::<c_void>(),
-                        std::mem::size_of::<BOOL>() as u32,
-                    )
-                }
-                .is_ok();
-                if ok && val.as_bool() {
-                    return true;
-                }
-            }
-            default_dark
-        }
-
         fn side(&self) -> TrafficLightSide {
             if (self.flags & FLAG_RIGHT_SIDE) != 0 {
                 TrafficLightSide::Right
@@ -438,7 +605,142 @@ mod win_hook {
             }
         }
 
-        fn compute_band_geometry(&self) -> Option<(RECT, f32, bool)> {
+        /// Resolves the app's real native titlebar background and text colors in exact DWM order.
+        fn resolve_native_colors(&self) -> (u32, COLORREF, bool) {
+            let focused = self.chrome.focused;
+
+            // 1. Prefer live-sampled caption color captured directly from this window's native DWM bar.
+            let sampled_bg = if focused {
+                self.sampled_active_bg
+            } else {
+                self.sampled_inactive_bg
+                    .or_else(|| self.sampled_active_bg.map(derive_inactive_bg))
+            };
+
+            // 2. Otherwise query `DWMWA_CAPTION_COLOR` (if supported by OS build).
+            let dwm_caption_bg = if sampled_bg.is_none() {
+                let mut cr: u32 = DWMWA_COLOR_DEFAULT;
+                let ok = unsafe {
+                    DwmGetWindowAttribute(
+                        self.target_hwnd,
+                        DWMWA_CAPTION_COLOR,
+                        (&mut cr as *mut u32).cast::<c_void>(),
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                }
+                .is_ok();
+                if ok && cr != DWMWA_COLOR_DEFAULT && cr != DWMWA_COLOR_NONE {
+                    Some(colorref_to_argb(cr))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // 3. Otherwise follow Windows Accent titlebar (`ColorPrevalence == 1`) or app/OS theme.
+            let bg_argb = if let Some(c) = sampled_bg.or(dwm_caption_bg) {
+                c
+            } else {
+                let prevalence = read_hkcu_dword(
+                    w!(r"Software\Microsoft\Windows\DWM"),
+                    w!("ColorPrevalence"),
+                )
+                .unwrap_or(0);
+                let accent_bg = if prevalence == 1 {
+                    let key = if focused {
+                        w!("AccentColor")
+                    } else {
+                        w!("AccentColorInactive")
+                    };
+                    read_hkcu_dword(w!(r"Software\Microsoft\Windows\DWM"), key)
+                        .map(colorref_to_argb)
+                } else {
+                    None
+                };
+
+                if let Some(acc) = accent_bg {
+                    acc
+                } else {
+                    let app_dark = self.query_app_dark_mode();
+                    match (app_dark, focused) {
+                        (true, _) => 0xFF_202020,
+                        (false, true) => 0xFF_FFFFFF,
+                        (false, false) => 0xFF_F3F3F3,
+                    }
+                }
+            };
+
+            let is_dark_bg = argb_luma(bg_argb) < 0.5;
+
+            // Resolve exact text color (`DWMWA_TEXT_COLOR` if set, else luminance-adaptive Win11 text).
+            let mut dwm_text: u32 = DWMWA_COLOR_DEFAULT;
+            let has_dwm_text = unsafe {
+                DwmGetWindowAttribute(
+                    self.target_hwnd,
+                    DWMWA_TEXT_COLOR,
+                    (&mut dwm_text as *mut u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }
+            .is_ok()
+                && dwm_text != DWMWA_COLOR_DEFAULT
+                && dwm_text != DWMWA_COLOR_NONE;
+
+            let text_colorref = if has_dwm_text && focused {
+                COLORREF(dwm_text & 0x00FF_FFFF)
+            } else {
+                match (is_dark_bg, focused) {
+                    (true, true) => COLORREF(0x00_FFFFFF),
+                    (true, false) => COLORREF(0x00_9A9A9A),
+                    (false, true) => COLORREF(0x00_000000),
+                    (false, false) => COLORREF(0x00_767676),
+                }
+            };
+
+            (bg_argb, text_colorref, is_dark_bg)
+        }
+
+        fn query_app_dark_mode(&self) -> bool {
+            if (self.flags & FLAG_SYNC_THEME) != 0 {
+                let mut val: BOOL = BOOL(0);
+                if unsafe {
+                    DwmGetWindowAttribute(
+                        self.target_hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        (&mut val as *mut BOOL).cast::<c_void>(),
+                        std::mem::size_of::<BOOL>() as u32,
+                    )
+                }
+                .is_ok()
+                {
+                    return val.as_bool();
+                }
+                // Fallback to Windows system app theme (`AppsUseLightTheme == 0` -> Dark).
+                if let Some(use_light) = read_hkcu_dword(
+                    w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                    w!("AppsUseLightTheme"),
+                ) {
+                    return use_light == 0;
+                }
+            }
+            (self.flags & FLAG_DARK_MODE) != 0
+        }
+
+        fn try_sample_caption_if_hidden(&mut self, vis_rc: RECT, scale: f32) {
+            if self.band_visible {
+                return;
+            }
+            if let Some(sampled) = sample_live_caption_argb(self.target_hwnd, vis_rc, scale) {
+                if self.chrome.focused {
+                    self.sampled_active_bg = Some(sampled);
+                } else {
+                    self.sampled_inactive_bg = Some(sampled);
+                }
+            }
+        }
+
+        fn compute_band_geometry(&self) -> Option<BandGeometry> {
             if !unsafe { IsWindow(Some(self.target_hwnd)) }.as_bool()
                 || !unsafe { IsWindowVisible(self.target_hwnd) }.as_bool()
                 || unsafe { IsIconic(self.target_hwnd) }.as_bool()
@@ -451,7 +753,7 @@ mod win_hook {
                 return None;
             }
 
-            // Detect fullscreen transition dynamically and hide band immediately!
+            // Detect fullscreen transition dynamically and hide band immediately.
             let hmon = unsafe { MonitorFromWindow(self.target_hwnd, MONITOR_DEFAULTTONEAREST) };
             if !hmon.is_invalid() {
                 let mut mi = MONITORINFO {
@@ -475,8 +777,6 @@ mod win_hook {
             let dpi_eff = if dpi == 0 { 96 } else { dpi };
             let scale = (dpi_eff as f32 / 96.0).clamp(0.75, 4.0);
 
-            // Use `DWMWA_EXTENDED_FRAME_BOUNDS` so the band aligns cleanly with the visible frame
-            // (excluding Win10/11's invisible 7px shadow gutter).
             let mut vis_rc = win_rc;
             let _ = unsafe {
                 DwmGetWindowAttribute(
@@ -487,7 +787,7 @@ mod win_hook {
                 )
             };
 
-            let left = if maximized {
+            let outer_left = if maximized {
                 let bx = unsafe {
                     GetSystemMetricsForDpi(SM_CXFRAME, dpi_eff)
                         + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi_eff)
@@ -496,7 +796,7 @@ mod win_hook {
             } else {
                 vis_rc.left
             };
-            let right = if maximized {
+            let outer_right = if maximized {
                 let bx = unsafe {
                     GetSystemMetricsForDpi(SM_CXFRAME, dpi_eff)
                         + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi_eff)
@@ -505,7 +805,7 @@ mod win_hook {
             } else {
                 vis_rc.right
             };
-            let top = if maximized {
+            let outer_top = if maximized {
                 let by = unsafe {
                     GetSystemMetricsForDpi(SM_CYFRAME, dpi_eff)
                         + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi_eff)
@@ -515,9 +815,47 @@ mod win_hook {
                 vis_rc.top
             };
 
-            // Measure exact caption bar height from DWM caption button bounds (with DPI metric fallback).
+            // Measure pixel-exact caption bottom:
+            // 1. If the app has a classic Win32 `HMENU` (e.g. Notepad++, 7-Zip), stop at the EXACT
+            //    top pixel of its menu bar (`GetMenuBarInfo(OBJID_MENU)`).
+            // 2. Otherwise stop at the EXACT top pixel of its client area (`ClientToScreen(0, 0)`).
+            // 3. Fallback to `DWMWA_CAPTION_BUTTON_BOUNDS` or DPI system metrics.
+            let max_cap_h = (64.0 * scale).round() as i32;
+            let min_cap_h = (22.0 * scale).round() as i32;
+
+            let mut mbi = MENUBARINFO {
+                cbSize: std::mem::size_of::<MENUBARINFO>() as u32,
+                ..Default::default()
+            };
+            let menu_top = if unsafe { GetMenuBarInfo(self.target_hwnd, OBJID_MENU, 0, &mut mbi) }
+                .is_ok()
+                && mbi.rcBar.bottom > mbi.rcBar.top
+                && mbi.rcBar.top > outer_top
+                && (mbi.rcBar.top - outer_top) >= min_cap_h
+                && (mbi.rcBar.top - outer_top) <= max_cap_h
+            {
+                Some(mbi.rcBar.top)
+            } else {
+                None
+            };
+
+            let client_top = if menu_top.is_none() {
+                let mut pt0 = POINT { x: 0, y: 0 };
+                if unsafe { ClientToScreen(self.target_hwnd, &mut pt0) }.as_bool()
+                    && pt0.y > outer_top
+                    && (pt0.y - outer_top) >= min_cap_h
+                    && (pt0.y - outer_top) <= max_cap_h
+                {
+                    Some(pt0.y)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let mut cap_bounds = RECT::default();
-            let cap_h_from_dwm = unsafe {
+            let has_cap_bounds = unsafe {
                 DwmGetWindowAttribute(
                     self.target_hwnd,
                     DWMWA_CAPTION_BUTTON_BOUNDS,
@@ -525,76 +863,115 @@ mod win_hook {
                     std::mem::size_of::<RECT>() as u32,
                 )
             }
-            .ok()
-            .and_then(|()| {
-                let h = cap_bounds.bottom;
-                if h >= (22.0 * scale) as i32 && h <= (64.0 * scale) as i32 {
-                    Some(h)
-                } else {
-                    None
+            .is_ok();
+
+            let caption_bottom = if let Some(mt) = menu_top {
+                mt
+            } else if let Some(ct) = client_top {
+                ct
+            } else if has_cap_bounds && cap_bounds.bottom >= min_cap_h && cap_bounds.bottom <= max_cap_h {
+                outer_top + cap_bounds.bottom
+            } else {
+                let fallback_h = unsafe {
+                    GetSystemMetricsForDpi(SM_CYCAPTION, dpi_eff)
+                        + GetSystemMetricsForDpi(SM_CYFRAME, dpi_eff)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi_eff)
                 }
-            });
+                .max((30.0 * scale).round() as i32);
+                outer_top + fallback_h
+            };
 
-            let fallback_h = unsafe {
-                GetSystemMetricsForDpi(SM_CYCAPTION, dpi_eff)
-                    + GetSystemMetricsForDpi(SM_CYFRAME, dpi_eff)
-                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi_eff)
-            }
-            .max((30.0 * scale).round() as i32);
+            // Inset 1px on top/left/right when restored so Windows 11's native 1px outer DWM
+            // rounded border remains completely intact around our titlebar!
+            let frame_inset = if maximized { 0 } else { 1 };
+            let band_top = outer_top + frame_inset;
+            let band_right = outer_right - frame_inset;
+            let band_bottom = caption_bottom;
 
-            let caption_h = cap_h_from_dwm.unwrap_or(fallback_h);
-            let width = right - left;
-            if width < 120 || caption_h < 20 {
+            // In Right-side mode, only patch the native `[ - [] X ]` caption buttons area so 100%
+            // of the app's own native icon & titlebar text on the left stay completely untouched!
+            let (band_left, buttons_only_patch) = if self.side() == TrafficLightSide::Right
+                && has_cap_bounds
+                && cap_bounds.right > cap_bounds.left
+            {
+                let patch_w = (cap_bounds.right - cap_bounds.left).max((88.0 * scale).round() as i32);
+                let left_edge = (band_right - patch_w).max(outer_left + frame_inset);
+                (left_edge, true)
+            } else {
+                (outer_left + frame_inset, false)
+            };
+
+            let width = band_right - band_left;
+            let height = band_bottom - band_top;
+            if width < 72 || height < 20 {
                 return None;
             }
 
-            Some((
-                RECT {
-                    left,
-                    top,
-                    right,
-                    bottom: top + caption_h,
+            Some(BandGeometry {
+                band_rect: RECT {
+                    left: band_left,
+                    top: band_top,
+                    right: band_right,
+                    bottom: band_bottom,
+                },
+                vis_rc: RECT {
+                    left: outer_left,
+                    top: outer_top,
+                    right: outer_right,
+                    bottom: band_bottom,
                 },
                 scale,
+                dpi: dpi_eff,
                 maximized,
-            ))
+                buttons_only_patch,
+            })
         }
 
         fn sync_and_paint(&mut self) -> Result<(), ()> {
-            let Some((rect, scale, maximized)) = self.compute_band_geometry() else {
+            let Some(geom) = self.compute_band_geometry() else {
                 let _ = unsafe { ShowWindow(self.band_hwnd, SW_HIDE) };
+                self.band_visible = false;
                 return Ok(());
             };
 
-            self.band_rect = rect;
-            self.dpi_scale = scale;
-            self.chrome.on_maximized_changed(maximized);
+            // Sample real native caption color before showing the band for the first time (zero flash).
+            self.try_sample_caption_if_hidden(geom.vis_rc, geom.scale);
+
+            if self.cached_icon.is_none() {
+                self.cached_icon = query_window_small_icon(self.target_hwnd, geom.dpi);
+            }
+
+            self.band_rect = geom.band_rect;
+            self.dpi_scale = geom.scale;
+            self.buttons_only_patch = geom.buttons_only_patch;
+            self.chrome.on_maximized_changed(geom.maximized);
             self.chrome.capabilities = Self::query_capabilities(self.target_hwnd);
 
-            let w = (rect.right - rect.left).max(1) as u32;
-            let h = (rect.bottom - rect.top).max(1) as u32;
+            let w = (geom.band_rect.right - geom.band_rect.left).max(1) as u32;
+            let h = (geom.band_rect.bottom - geom.band_rect.top).max(1) as u32;
             self.tl_layout = TrafficLightsLayout::compute_centered_in_band(
                 ChromeRect::new(0.0, 0.0, w as f32, h as f32),
                 self.side(),
                 12.0,
-                scale,
+                geom.scale,
                 TrafficLightMetrics::MACOS_STANDARD,
             );
 
-            self.paint_band(w, h, rect.left, rect.top, maximized)?;
+            self.paint_band(w, h, geom.band_rect.left, geom.band_rect.top, geom.maximized)?;
 
             let _ = unsafe {
                 SetWindowPos(
                     self.band_hwnd,
                     None,
-                    rect.left,
-                    rect.top,
+                    geom.band_rect.left,
+                    geom.band_rect.top,
                     w as i32,
                     h as i32,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )
             };
             let _ = unsafe { ShowWindow(self.band_hwnd, SW_SHOWNA) };
+            self.band_visible = true;
             Ok(())
         }
 
@@ -613,20 +990,13 @@ mod win_hook {
             if need_realloc {
                 self.dib = BandDib::new(w, h);
             }
-            let dark = self.resolved_dark_mode();
+
             let scale = self.dpi_scale;
-            let focused = self.chrome.focused;
+            let (bg_argb, text_colorref, is_dark_bg) = self.resolve_native_colors();
+            // Concentric corner radius inside Windows 11's 1px native outer rounded border (7px inner).
+            let corner_r = if maximized { 0.0 } else { (7.0 * scale).round() };
 
-            let (bg_argb, hairline_argb, text_colorref) = match (dark, focused) {
-                (true, true) => (0xFF_202026, 0x20_FFFFFF, COLORREF(0x00_EFEFF5)),
-                (true, false) => (0xFF_26262C, 0x16_FFFFFF, COLORREF(0x00_9B9BA6)),
-                (false, true) => (0xFF_F3F4F8, 0x1A_000000, COLORREF(0x00_1D1D22)),
-                (false, false) => (0xFF_EAEBF0, 0x14_000000, COLORREF(0x00_727580)),
-            };
-            let corner_r = if maximized { 0.0 } else { (8.0 * scale).round() };
-
-            // Ensure cached GDI font matches current DPI
-            let desired_font_px = -((12.5 * scale.clamp(0.75, 4.0)).round() as i32);
+            let desired_font_px = -((12.0 * scale.clamp(0.75, 4.0)).round() as i32);
             let need_font = match self.font {
                 Some(ref f) => f.px_height != desired_font_px,
                 None => true,
@@ -639,16 +1009,20 @@ mod win_hook {
             let mem_dc = dib.mem_dc;
             {
                 let pixels = dib.pixels_mut().ok_or(())?;
-                fill_rounded_top_bar_bgra(
+                // Zero artificial bottom hairline (`0x00_000000`) so the titlebar melts seamlessly
+                // into the application's menu bar / client surface.
+                fill_top_bar_bgra_corners(
                     pixels,
                     w as usize,
                     h as usize,
                     corner_r,
+                    !self.buttons_only_patch,
+                    true,
                     bg_argb,
-                    hairline_argb,
+                    0,
                 );
 
-                let palette = TrafficLightPalette::for_mode(if dark {
+                let palette = TrafficLightPalette::for_mode(if is_dark_bg {
                     ChromeThemeMode::Dark
                 } else {
                     ChromeThemeMode::Light
@@ -665,25 +1039,52 @@ mod win_hook {
                 );
             }
 
-            // Draw centered window title inside the safe opaque interior strip between traffic lights
-            // and symmetric right margin, then restore alpha = 0xFF on pixels touched by GDI.
-            let title_margin = (86.0 * scale).round() as i32;
-            let text_left = title_margin.min((w as i32) / 3);
-            let text_right = (w as i32 - title_margin).max(text_left);
-            let text_top = 2i32.min(h as i32);
-            let text_bottom = (h as i32 - 2).max(text_top);
+            // In full-titlebar mode (macOS Left traffic lights), preserve the app's own small icon
+            // and full title text seamlessly right after the traffic light cluster.
+            if !self.buttons_only_patch {
+                let mut cursor_x = (self.tl_layout.group_rect.right() + (10.0 * scale).round()) as i32;
+                let right_pad = (12.0 * scale).round() as i32;
+                let text_right = (w as i32 - right_pad).max(cursor_x);
 
-            if text_right - text_left > 24 && text_bottom - text_top > 8 {
-                let len = unsafe { GetWindowTextLengthW(self.target_hwnd) };
-                if len > 0 {
-                    let cap = (len as usize).min(256);
-                    let mut buf = vec![0u16; cap + 1];
-                    let copied = unsafe { GetWindowTextW(self.target_hwnd, &mut buf) };
-                    if copied > 0 {
-                        let text_slice = buf.get_mut(..(copied as usize));
-                        if let Some(slice) = text_slice {
+                // 1. App's native small icon (`16 DIP`, vertically centered)
+                let icon_sz = (16.0 * scale).round().clamp(12.0, 32.0) as i32;
+                if let Some(hicon) = self.cached_icon
+                    && !hicon.is_invalid()
+                    && cursor_x + icon_sz + 8 < text_right
+                {
+                    let iy = ((h as i32 - icon_sz) / 2).max(1);
+                    let _ = unsafe {
+                        DrawIconEx(mem_dc, cursor_x, iy, hicon, icon_sz, icon_sz, 0, None, DI_NORMAL)
+                    };
+                    // Restore opaque alpha in the icon rect (classic GDI icon blits can zero alpha).
+                    if let Some(pixels) = dib.pixels_mut() {
+                        restore_opaque_alpha_rect(
+                            pixels,
+                            w as usize,
+                            h as usize,
+                            cursor_x,
+                            iy,
+                            cursor_x + icon_sz,
+                            iy + icon_sz,
+                        );
+                    }
+                    cursor_x += icon_sz + (7.0 * scale).round() as i32;
+                }
+
+                // 2. App's full title text in native Windows 11 Segoe UI 9pt
+                let text_top = 1i32.min(h as i32);
+                let text_bottom = (h as i32 - 1).max(text_top);
+                if text_right - cursor_x > 20 && text_bottom - text_top > 8 {
+                    let len = unsafe { GetWindowTextLengthW(self.target_hwnd) };
+                    if len > 0 {
+                        let cap = (len as usize).min(256);
+                        let mut buf = vec![0u16; cap + 1];
+                        let copied = unsafe { GetWindowTextW(self.target_hwnd, &mut buf) };
+                        if copied > 0
+                            && let Some(slice) = buf.get_mut(..(copied as usize))
+                        {
                             let mut text_rc = RECT {
-                                left: text_left,
+                                left: cursor_x,
                                 top: text_top,
                                 right: text_right,
                                 bottom: text_bottom,
@@ -700,7 +1101,7 @@ mod win_hook {
                                     mem_dc,
                                     slice,
                                     &mut text_rc,
-                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                                 );
                                 if let Some(prev) = old_font
                                     && !prev.is_invalid()
@@ -709,22 +1110,16 @@ mod win_hook {
                                 }
                             }
 
-                            // Restore opaque alpha byte (`0xFF`) in the interior text rect because
-                            // GDI `DrawTextW` clears alpha to `0x00` on rendered glyphs.
                             if let Some(pixels) = dib.pixels_mut() {
-                                let stride = w as usize;
-                                let x0 = (text_left.max(0) as usize).min(stride);
-                                let x1 = (text_right.max(0) as usize).min(stride);
-                                let y0 = (text_top.max(0) as usize).min(h as usize);
-                                let y1 = (text_bottom.max(0) as usize).min(h as usize);
-                                for y in y0..y1 {
-                                    let row_start = y * stride;
-                                    if let Some(row) = pixels.get_mut(row_start + x0..row_start + x1) {
-                                        for px in row {
-                                            *px |= 0xFF00_0000;
-                                        }
-                                    }
-                                }
+                                restore_opaque_alpha_rect(
+                                    pixels,
+                                    w as usize,
+                                    h as usize,
+                                    cursor_x,
+                                    text_top,
+                                    text_right,
+                                    text_bottom,
+                                );
                             }
                         }
                     }
@@ -785,6 +1180,32 @@ mod win_hook {
         }
     }
 
+    fn restore_opaque_alpha_rect(
+        pixels: &mut [u32],
+        stride: usize,
+        height: usize,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let rx0 = (x0.max(0) as usize).min(stride);
+        let rx1 = (x1.max(0) as usize).min(stride);
+        let ry0 = (y0.max(0) as usize).min(height);
+        let ry1 = (y1.max(0) as usize).min(height);
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+        for y in ry0..ry1 {
+            let row_start = y * stride;
+            if let Some(row) = pixels.get_mut(row_start + rx0..row_start + rx1) {
+                for px in row {
+                    *px |= 0xFF00_0000;
+                }
+            }
+        }
+    }
+
     fn ensure_band_class_registered() -> bool {
         let mut self_mod = HMODULE::default();
         let _ = unsafe {
@@ -838,7 +1259,6 @@ mod win_hook {
         if target.is_invalid() || !unsafe { IsWindow(Some(target)) }.as_bool() {
             return;
         }
-        // Prevent double-attach on the same HWND
         if let Ok(list) = active_hwnd_registry().lock()
             && list.contains(&(target.0 as isize))
         {
@@ -880,19 +1300,27 @@ mod win_hook {
         };
 
         let caps = DecoratedWindowState::query_capabilities(target);
+        let mut chrome = WindowChromeState::new(caps);
+        chrome.focused = unsafe { GetForegroundWindow() } == target;
+
         let state = Box::new(RefCell::new(DecoratedWindowState {
             target_hwnd: target,
             band_hwnd,
             host_notify_hwnd: host_notify,
             flags,
-            chrome: WindowChromeState::new(caps),
+            chrome,
             tl_layout: TrafficLightsLayout::default(),
             raster_cache: TrafficLightRasterCache::new(),
             dib: None,
             font: None,
+            cached_icon: None,
+            sampled_active_bg: None,
+            sampled_inactive_bg: None,
             band_rect: RECT::default(),
             dpi_scale: 1.0,
+            buttons_only_patch: false,
             tracking_leave: false,
+            band_visible: false,
             detaching: false,
         }));
         let state_ptr = Box::into_raw(state);
@@ -921,7 +1349,6 @@ mod win_hook {
 
         register_active_hwnd(target, host_pid);
 
-        // Initial paint; if anything fails, immediately trip circuit-breaker and restore native frame.
         let init_ok = unsafe { &*state_ptr }
             .try_borrow_mut()
             .ok()
@@ -952,19 +1379,15 @@ mod win_hook {
             (st.band_hwnd, st.host_notify_hwnd)
         };
 
-        // 1. Detach Comctl32 subclass first (order-independent & safe for other subclasses).
         let _ = unsafe { RemoveWindowSubclass(target, Some(chrome_subclass_proc), SUBCLASS_ID) };
 
-        // 2. Clear Band userdata and destroy the owned band window.
         if !band_hwnd.is_invalid() && unsafe { IsWindow(Some(band_hwnd)) }.as_bool() {
             unsafe { SetWindowLongPtrW(band_hwnd, GWLP_USERDATA, 0) };
             let _ = unsafe { DestroyWindow(band_hwnd) };
         }
 
-        // 3. Free state allocation.
         unsafe { drop(Box::from_raw(state_ptr)) };
 
-        // 4. Ask Windows to repaint the intact native frame immediately.
         if !target.is_invalid() && unsafe { IsWindow(Some(target)) }.as_bool() {
             let _ = unsafe {
                 RedrawWindow(
@@ -976,7 +1399,6 @@ mod win_hook {
             };
         }
 
-        // 5. Notify host (fault quarantine vs normal detach) and decrement active refcount.
         if let Some(code) = fault_code {
             post_host_fault(host_notify, target, code);
         } else {
@@ -995,7 +1417,6 @@ mod win_hook {
     ) -> LRESULT {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             if code >= 0 && lparam.0 != 0 {
-                // SAFETY: Valid `CWPSTRUCT` pointer supplied by Windows `WH_CALLWNDPROC`.
                 let cwp = unsafe { &*(lparam.0 as *const CWPSTRUCT) };
                 if cwp.message == msgs().attach {
                     let host_pid = (cwp.wParam.0 & 0xFFFF_FFFF) as u32;
@@ -1005,7 +1426,6 @@ mod win_hook {
                 }
             }
         }));
-        // SAFETY: Always chains to the next hook in the thread chain.
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
@@ -1052,7 +1472,6 @@ mod win_hook {
             return LRESULT(0);
         }
 
-        // Forward to original window procedure first for layout/state messages so metrics are fresh.
         let def_res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
 
         let handled = catch_unwind(AssertUnwindSafe(|| {
@@ -1061,8 +1480,7 @@ mod win_hook {
             }
             let cell = unsafe { &*state_ptr };
             match msg {
-                WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_SETTEXT | WM_DPICHANGED
-                | WM_THEMECHANGED => {
+                WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_SETTEXT | WM_DPICHANGED => {
                     if let Ok(mut st) = cell.try_borrow_mut()
                         && !st.detaching
                         && st.sync_and_paint().is_err()
@@ -1071,15 +1489,49 @@ mod win_hook {
                         detach_window_cleanly(hwnd, state_ptr, Some(FAULT_RENDER_FAILED));
                     }
                 }
+                WM_SETICON => {
+                    if let Ok(mut st) = cell.try_borrow_mut()
+                        && !st.detaching
+                    {
+                        st.cached_icon = None;
+                        if st.sync_and_paint().is_err() {
+                            drop(st);
+                            detach_window_cleanly(hwnd, state_ptr, Some(FAULT_RENDER_FAILED));
+                        }
+                    }
+                }
+                WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE
+                | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                    if let Ok(mut st) = cell.try_borrow_mut()
+                        && !st.detaching
+                    {
+                        // Re-sample native titlebar color cleanly after an in-app or OS theme change.
+                        let _ = unsafe { ShowWindow(st.band_hwnd, SW_HIDE) };
+                        st.band_visible = false;
+                        st.sampled_active_bg = None;
+                        st.sampled_inactive_bg = None;
+                        if st.sync_and_paint().is_err() {
+                            drop(st);
+                            detach_window_cleanly(hwnd, state_ptr, Some(FAULT_RENDER_FAILED));
+                        }
+                    }
+                }
                 WM_NCACTIVATE => {
                     let active = wparam.0 != 0;
                     if let Ok(mut st) = cell.try_borrow_mut()
                         && !st.detaching
-                        && st.chrome.on_focus_changed(active)
-                        && st.sync_and_paint().is_err()
                     {
-                        drop(st);
-                        detach_window_cleanly(hwnd, state_ptr, Some(FAULT_RENDER_FAILED));
+                        let changed = st.chrome.on_focus_changed(active);
+                        // If we haven't captured the active native color yet (e.g. window was
+                        // unfocused/occluded at attach time), capture it once now that it's on top.
+                        if active && st.sampled_active_bg.is_none() {
+                            let _ = unsafe { ShowWindow(st.band_hwnd, SW_HIDE) };
+                            st.band_visible = false;
+                        }
+                        if (changed || !st.band_visible) && st.sync_and_paint().is_err() {
+                            drop(st);
+                            detach_window_cleanly(hwnd, state_ptr, Some(FAULT_RENDER_FAILED));
+                        }
                     }
                 }
                 _ => {}
@@ -1126,7 +1578,6 @@ mod win_hook {
 
             match msg {
                 WM_NCHITTEST => {
-                    // Pass top resize edge straight through to the underlying native window frame!
                     if !st.chrome.maximized && st.chrome.capabilities.resizable {
                         let sy = hi_i16(lparam.0);
                         let local_y = sy - st.band_rect.top as f32;
@@ -1194,7 +1645,6 @@ mod win_hook {
                             let _ = st.paint_band(w, h, sx, sy, max);
                         }
                     } else {
-                        // Native Windows drag & Aero Snap forwarding!
                         let target = st.target_hwnd;
                         let mut pt = POINT::default();
                         let _ = unsafe { GetCursorPos(&mut pt) };
@@ -1283,7 +1733,6 @@ mod win_hook {
         match result {
             Ok(lr) => lr,
             Err(_) => {
-                // Retrieve target HWND safely if possible and trip circuit-breaker.
                 let target = unsafe { &*state_ptr }
                     .try_borrow()
                     .map(|s| s.target_hwnd)

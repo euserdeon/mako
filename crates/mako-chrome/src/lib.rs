@@ -18,7 +18,7 @@ pub mod state;
 pub use layout::{ChromeLayout, ChromeStyle, ResizeEdge, TrafficLightsLayout};
 pub use raster::{
     TrafficGlyphKind, TrafficLightRasterCache, blend_premul_over, fill_rounded_top_bar_bgra,
-    render_traffic_lights, straight_to_premul,
+    fill_top_bar_bgra_corners, render_traffic_lights, straight_to_premul,
 };
 pub use spec::{
     ChromeClipRect, ChromeRect, ChromeThemeMode, TrafficLightButtonColors, TrafficLightKind,
