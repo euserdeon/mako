@@ -180,6 +180,8 @@ pub(crate) struct PendingWgcSession {
     token: i64,
     ready: Arc<AtomicBool>,
     pub(crate) started_at: Instant,
+    /// The newest frame seen while waiting for a capture to settle.
+    held: std::cell::RefCell<Option<Direct3D11CaptureFrame>>,
 }
 
 impl PendingWgcSession {
@@ -189,7 +191,7 @@ impl PendingWgcSession {
         wake: &Arc<WakeEvent>,
     ) -> windows::core::Result<Self> {
         let item = create_capture_item_for_window(hwnd)?;
-        Self::start_for_item(winrt_device, &item, wake)
+        Self::start_for_item(winrt_device, &item, 1, wake)
     }
 
     pub(crate) fn start_for_visual(
@@ -198,12 +200,14 @@ impl PendingWgcSession {
         wake: &Arc<WakeEvent>,
     ) -> windows::core::Result<Self> {
         let item = GraphicsCaptureItem::CreateFromVisual(visual)?;
-        Self::start_for_item(winrt_device, &item, wake)
+        // Two buffers: one frame can be held while it settles and a newer one still arrives.
+        Self::start_for_item(winrt_device, &item, 2, wake)
     }
 
     fn start_for_item(
         winrt_device: &IDirect3DDevice,
         item: &GraphicsCaptureItem,
+        buffers: i32,
         wake: &Arc<WakeEvent>,
     ) -> windows::core::Result<Self> {
         let size = item.Size()?;
@@ -213,7 +217,7 @@ impl PendingWgcSession {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            1,
+            buffers,
             size,
         )?;
         let session = pool.CreateCaptureSession(item)?;
@@ -238,6 +242,7 @@ impl PendingWgcSession {
             token,
             ready,
             started_at: Instant::now(),
+            held: std::cell::RefCell::new(None),
         })
     }
 
@@ -251,11 +256,30 @@ impl PendingWgcSession {
         }
         self.pool.TryGetNextFrame().ok()
     }
+
+    /// The newest frame once `settle` has passed since the capture started: a desktop capture's
+    /// first frames after its window list changes show bare wallpaper where windows are. The
+    /// newest early frame is kept, since a still screen sends no more.
+    pub(crate) fn take_settled_frame(&self, settle: Duration) -> Option<Direct3D11CaptureFrame> {
+        let mut held = self.held.borrow_mut();
+        while let Some(frame) = self.try_take_frame() {
+            if let Some(old) = held.replace(frame) {
+                let _ = old.Close();
+            }
+        }
+        if self.started_at.elapsed() < settle {
+            return None;
+        }
+        held.take()
+    }
 }
 
 impl Drop for PendingWgcSession {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.token);
+        if let Some(frame) = self.held.get_mut().take() {
+            let _ = frame.Close();
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }

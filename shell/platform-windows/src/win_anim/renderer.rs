@@ -635,6 +635,15 @@ impl OverlayRenderer {
         self.anims.iter().flatten().any(|a| a.hwnd == hwnd)
     }
 
+    /// Swaps in a newer picture of what is behind an animating window.
+    pub(crate) fn set_backdrop_for(&mut self, hwnd: isize, kind: AnimKind, tex: GpuTexture) {
+        for anim in self.anims.iter_mut().flatten() {
+            if anim.hwnd == hwnd && anim.kind == kind {
+                anim.backdrop_tex = Some(tex.clone());
+            }
+        }
+    }
+
     pub(crate) fn has_active_kind_for(&self, hwnd: isize, kind: AnimKind) -> bool {
         self.anims
             .iter()

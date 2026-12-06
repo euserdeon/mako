@@ -182,17 +182,17 @@ MeshOut mesh_vs(MeshIn inp) {
         // restore, the time reverse, fades in as it leaves the icon).
         anim_alpha *= 1.0 - smoothstep(GENIE_MELT_FROM, 1.0, p);
     } else if (mode < 2.5) {
-        // Mode 2: Top-to-Bottom Proportional Scale Open (pivot at top-center, zero aspect distortion).
+        // Mode 2: open, as a macOS window ordering in: it grows from a little smaller about its
+        // own centre while it fades in, both easing out (the time reverse of mode 3's close).
         float e = 1.0 - pow(1.0 - progress, 3.2);
         float sc = lerp(0.90, 1.0, e);
-        float y_off = (1.0 - e) * (-8.0);
         float cx = src_rect.x + src_rect.z * 0.5;
-        float top_y = src_rect.y + y_off;
+        float cy = src_rect.y + src_rect.w * 0.5;
 
         float x = cx + (u - 0.5) * src_rect.z * sc;
-        float y = top_y + v * src_rect.w * sc;
+        float y = cy + (v - 0.5) * src_rect.w * sc;
         world = float2(x, y);
-        anim_alpha *= smoothstep(0.0, 0.35, progress);
+        anim_alpha *= smoothstep(0.0, 0.45, progress);
     } else if (mode < 3.5) {
         // Mode 3: close, as a macOS window ordering out: it shrinks a little toward its own
         // centre while it fades, both easing out from the first frame (no hold, no pop).

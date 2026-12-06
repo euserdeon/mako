@@ -634,6 +634,13 @@ enum CapturePurpose {
         shown_at: Instant,
         deadline: Instant,
     },
+    /// The same capture kept running while the window opens, so what is behind it stays live
+    /// (a video, an app redrawing) instead of freezing under the growing window.
+    OpenLiveBackdrop {
+        hwnd: isize,
+        monitor_bounds: ScreenRect,
+        until: Instant,
+    },
 }
 
 struct InFlightCapture {
@@ -1104,7 +1111,10 @@ fn worker_main(
 /// How long after a vblank the worker wakes to draw the next frame: past the vblank, with
 /// most of the refresh left for the GPU and DWM.
 /// How long a window that just appeared waits for the screen behind it before it is left alone.
-const OPEN_BACKDROP_TIMEOUT: Duration = Duration::from_millis(120);
+const OPEN_BACKDROP_TIMEOUT: Duration = Duration::from_millis(200);
+/// A desktop capture's first frames after its window list changes show bare wallpaper where
+/// windows are; the full frame follows within about this long (see `dwm_capture.rs`).
+const BACKDROP_SETTLE: Duration = Duration::from_millis(70);
 /// How long the worker waits for a just-appeared window's own first frame.
 const OPEN_WINDOW_CAPTURE_WAIT: Duration = Duration::from_millis(40);
 
@@ -1161,9 +1171,17 @@ fn wait_next_cycle(
         }
         for cap in in_flight {
             let due = match &cap.purpose {
+                CapturePurpose::BackdropOnly { deadline, .. }
+                | CapturePurpose::OpenAwaitBackdrop { deadline, .. } => {
+                    // Wake when the capture has settled, to take the frame it holds.
+                    let settled = cap.win_session.as_ref().map(|s| s.started_at + BACKDROP_SETTLE);
+                    match settled {
+                        Some(at) if at > now => at.min(*deadline),
+                        _ => *deadline,
+                    }
+                }
                 CapturePurpose::MaximizeAwaitBackdrop { deadline, .. }
-                | CapturePurpose::BackdropOnly { deadline, .. }
-                | CapturePurpose::OpenAwaitBackdrop { deadline, .. }
+                | CapturePurpose::OpenLiveBackdrop { until: deadline, .. }
                 | CapturePurpose::LiveSecondary { deadline, .. } => *deadline,
                 CapturePurpose::DockMinimize { .. } | CapturePurpose::DockClose { .. } => {
                     now + Duration::from_millis(8)
@@ -1733,7 +1751,7 @@ fn handle_hook_event(
                         purpose: CapturePurpose::BackdropOnly {
                             monitor_bounds: monitor,
                             excluded_hwnd: Some(raw),
-                            deadline: Instant::now() + Duration::from_millis(100),
+                            deadline: Instant::now() + BACKDROP_SETTLE + Duration::from_millis(100),
                         },
                     });
                 }
@@ -2246,6 +2264,7 @@ fn poll_in_flight_captures(
     let mut idx = 0;
     while idx < in_flight.len() {
         let mut done = false;
+        let mut becomes: Option<CapturePurpose> = None;
         let cap = &mut in_flight[idx];
 
         match &mut cap.purpose {
@@ -2255,7 +2274,7 @@ fn poll_in_flight_captures(
                 deadline,
             } => {
                 if let Some(session) = &cap.win_session
-                    && let Some(frame) = session.try_take_frame()
+                    && let Some(frame) = session.take_settled_frame(BACKDROP_SETTLE)
                 {
                     if let Some(bc) = backdrop_cap.as_mut() {
                         let _ = bc.finish_capture(
@@ -2512,23 +2531,49 @@ fn poll_in_flight_captures(
                 deadline,
             } => {
                 if let Some(session) = &cap.win_session
-                    && let Some(frame) = session.try_take_frame()
+                    && let Some(frame) = session.take_settled_frame(BACKDROP_SETTLE)
                 {
                     if let Some(bc) = backdrop_cap.as_mut()
                         && let Some(btex) =
                             bc.finish_capture(&device, &context, &frame, *monitor_bounds, Some(*hwnd))
                     {
                         deferred_open.push((*hwnd, *ext_rc, *monitor_bounds, btex, *shown_at));
+                        becomes = Some(CapturePurpose::OpenLiveBackdrop {
+                            hwnd: *hwnd,
+                            monitor_bounds: *monitor_bounds,
+                            until: now + AnimKind::ScaleOpen.duration() + OPEN_BACKDROP_TIMEOUT,
+                        });
+                    } else {
+                        done = true;
                     }
-                    done = true;
                 } else if now >= *deadline {
                     capture_log(&format!("genie: open hwnd={:#x} skipped: no backdrop in time", *hwnd));
                     done = true;
                 }
             }
+            CapturePurpose::OpenLiveBackdrop {
+                hwnd,
+                monitor_bounds,
+                until,
+            } => {
+                let opening = renderer.has_active_kind_for(*hwnd, AnimKind::ScaleOpen);
+                if !opening || now >= *until {
+                    done = true;
+                } else if let Some(session) = &cap.win_session
+                    && let Some(frame) = session.try_take_frame()
+                    && let Some(bc) = backdrop_cap.as_mut()
+                    && let Some(btex) =
+                        bc.finish_capture(&device, &context, &frame, *monitor_bounds, Some(*hwnd))
+                {
+                    renderer.set_backdrop_for(*hwnd, AnimKind::ScaleOpen, btex);
+                }
+            }
         }
 
-        if done {
+        if let Some(purpose) = becomes {
+            cap.purpose = purpose;
+            idx += 1;
+        } else if done {
             in_flight.swap_remove(idx);
         } else {
             idx += 1;
@@ -2542,6 +2587,10 @@ fn poll_in_flight_captures(
         if start_open_animation(raw, ext_rc, monitor, btex, shown_at, in_flight, cache, cached_hwnds, renderer) {
             *force_immediate_frame = true;
             schedule_live_secondary_capture(raw, ext_rc, winrt_device, wake, in_flight);
+        } else {
+            in_flight.retain(
+                |c| !matches!(c.purpose, CapturePurpose::OpenLiveBackdrop { hwnd, .. } if hwnd == raw),
+            );
         }
     }
 }
