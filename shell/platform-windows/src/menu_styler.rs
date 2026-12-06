@@ -35,14 +35,15 @@ impl MenuPalette {
         match mode {
             DockThemeMode::Light | DockThemeMode::DynamicLight => Self {
                 text: ColorRgb::from_xrgb(0x0A0C10),
-                destructive_icon: ColorRgb::from_xrgb(0xD70015),
+                // macOS menus draw every symbol in the label color, destructive ones included.
+                destructive_icon: ColorRgb::from_xrgb(0x0A0C10),
                 tint: [0.96, 0.985, 1.0, 0.08],
                 tone_curve: BackdropToneCurve {
                     amplitude: 0.48,
                     exponent: 0.85,
                     offset: 0.52,
                 },
-                fallback_opacity: 0.58,
+                fallback_opacity: 0.68,
                 accent: SELECTION_BLUE,
             },
             DockThemeMode::Dark | DockThemeMode::DynamicDark => Self {

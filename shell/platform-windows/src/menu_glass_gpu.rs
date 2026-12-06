@@ -771,16 +771,18 @@ mod tests {
                     corner_caustic.0,
                     upper_left.0
                 );
+                // The interior is near-white paper (macOS's light menu material), so the rim and
+                // corner peaks have less room above it: the same order, with smaller margins.
                 assert!(
-                    top_rim > r + 20,
+                    top_rim > r + 15,
                     "outer rim ({top_rim}) should gleam brighter than interior ({r})"
                 );
                 assert!(
-                    top_left_corner > top_rim + 20 && top_left_corner >= 245,
+                    top_left_corner > top_rim + 10 && top_left_corner >= 245,
                     "top-left corner ({top_left_corner}) should peak crisply above straight rim ({top_rim})"
                 );
                 assert!(
-                    bottom_right_corner > top_rim + 15 && bottom_right_corner >= 240,
+                    bottom_right_corner > top_rim + 8 && bottom_right_corner >= 240,
                     "bottom-right opposite corner ({bottom_right_corner}) should also peak crisply above straight rim ({top_rim})"
                 );
                 assert!(
@@ -819,9 +821,11 @@ mod tests {
             c20.1,
             c20.2
         );
+        // macOS's light menu stays light paper over dark content, yet still lets the backdrop
+        // through: the card follows it, by a little.
         assert!(
-            c60.0 >= c20.0 + 25 && c40.0 > c20.0 + 10,
-            "translucency must stay responsive across #20->#40->#60 (got #20->{:02X}, #40->{:02X}, #60->{:02X})",
+            c20.0 >= 0xC0 && c60.0 >= c20.0 + 8 && c40.0 > c20.0 + 3,
+            "light glass must stay light and still follow #20->#40->#60 (got #20->{:02X}, #40->{:02X}, #60->{:02X})",
             c20.0,
             c40.0,
             c60.0

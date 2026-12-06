@@ -195,7 +195,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
 
             // 9-tap Gaussian-weighted frosted blur in the readable interior, tightening smoothly
             // toward the Dock's crystal clarity as the droplet emerges or re-absorbs.
-            float base_blur = lerp(dark ? 2.8 : 3.2, dark ? 3.8 : 4.2, standard_menu);
+            float base_blur = lerp(dark ? 2.8 : 3.8, dark ? 3.8 : 4.6, standard_menu);
             float blur = lerp(base_blur, 0.50, edge2) * dpi * lerp(0.45, 1.0, frost_mix) * geometry.z;
             float2 d_in = float2(0.48, 0.48) * blur;
             float3 middle = sample_desktop(center);
@@ -262,10 +262,20 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 // One continuous frost gradient from crystal-clear Dock glass (`0.12`) up into
                 // the luminous ice-crystal menu card — richer frosted white on standard Finder
                 // menus so Light Mode never looks washed-out or raw transparent over white lists.
+                // macOS's light menu material reads as near-white paper over any backdrop: the
+                // readable interior is densely frosted, while the curved bevel stays clearer so
+                // the refraction and the glass's thickness still show at the edge.
                 float3 ice_frost = tint.rgb * float3(0.988, 0.996, 1.0);
-                float dock_frost = lerp(0.465, 0.36, edge2 * edge);
-                float finder_frost = lerp(0.62, 0.50, edge2 * edge);
+                float dock_frost = lerp(0.64, 0.50, edge2 * edge);
+                float finder_frost = lerp(0.72, 0.58, edge2 * edge);
+                // Dark backdrops (a dark app, a dark wallpaper) get extra frost so the card stays
+                // light instead of dimming to gray behind the black labels.
+                // Colorful backdrops keep their vibrancy: only neutral ones are lifted.
+                float chroma = max(vivid.r, max(vivid.g, vivid.b)) - min(vivid.r, min(vivid.g, vivid.b));
+                float dark_backdrop = (1.0 - smoothstep(0.35, 0.85, luma_srgb))
+                    * (1.0 - smoothstep(0.08, 0.30, chroma));
                 float frost = saturate(lerp(0.12, lerp(dock_frost, finder_frost, standard_menu), frost_mix)
+                    + 0.13 * dark_backdrop * (1.0 - 0.5 * edge2) * frost_mix
                     + (tint_delta * 0.86 - adaptive * tint.a * 0.45) * frost_mix);
                 color = lerp(lifted, ice_frost, frost);
 
@@ -287,7 +297,9 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                     * (0.50 + 0.50 * saturate(-normal.y * 0.65 - normal.x * 0.35 + 0.35));
                 float3 studio_tint = float3(0.975, 0.992, 1.0);
                 float3 ice_edge_tint = float3(0.91, 0.968, 1.0);
-                float studio_light = (0.055 + 0.145 * studio_sweep + 0.105 * crescent + counter_bounce)
+                // The denser frost leaves less room above it, so the softbox sweep is stronger to
+                // keep the same top-left-to-bottom-right depth cue.
+                float studio_light = (0.05 + 0.27 * studio_sweep + 0.14 * crescent + counter_bounce)
                     * lerp(0.35, 1.0, frost_mix);
                 color = lerp(color, studio_tint, saturate(studio_light * material.y));
                 color = lerp(color, ice_edge_tint, saturate(fresnel_bevel * lerp(0.65, 1.0, frost_mix) * material.y));
@@ -305,16 +317,16 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float rim_t = saturate(1.0 - depth / (dark ? 1.50 : 1.55));
         float rim_wire = pow(rim_t, 0.78);
         float corner_peak = diag4 * (0.50 + 0.50 * corner) * opp_balance;
-        float outer_gloss = (dark ? 1.0 : 1.32) * ((dark ? 0.26 : 0.42) + corner_peak) * rim_wire;
+        float outer_gloss = (dark ? 1.0 : 1.32) * ((dark ? 0.26 : 0.46) + corner_peak) * rim_wire;
 
         float caustic_t = saturate(1.0 - abs(depth - 5.6) / 4.4);
         float caustic_bell = caustic_t * caustic_t * (3.0 - 2.0 * caustic_t);
         float caustic_focus = (0.16 + 0.84 * diag2) * (0.34 + 0.66 * corner) * opp_balance;
         // Fade inner caustic smoothly with `frost_mix` so narrow necks/pearls stay clean crystal.
-        float inner_caustic = (dark ? 0.16 : 0.30) * caustic_bell * caustic_focus
+        float inner_caustic = (dark ? 0.16 : 0.56) * caustic_bell * caustic_focus
             * smoothstep(0.35, 0.90, frost_mix);
 
-        float3 caustic_tint = dark ? float3(0.94, 0.97, 1.0) : float3(0.93, 0.978, 1.0);
+        float3 caustic_tint = dark ? float3(0.94, 0.97, 1.0) : float3(0.985, 0.994, 1.0);
         float3 rim_tint = dark ? float3(1.0, 1.0, 1.0) : float3(0.985, 0.996, 1.0);
         color = lerp(color, caustic_tint, saturate(inner_caustic * material.y));
         color = lerp(color, rim_tint, saturate(outer_gloss * material.y));
