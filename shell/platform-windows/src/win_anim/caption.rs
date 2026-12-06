@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::WorkerCmd;
 use crate::dwm_capture::WakeEvent;
+use crate::probe_dwm_visual::capture_log;
 
 const HTCLIENT: isize = 1;
 const HTCAPTION: isize = 2;
@@ -42,6 +43,8 @@ const ACK_WAIT: Duration = Duration::from_millis(90);
 const MAX_BUTTON_PX: i32 = 140;
 /// How far in from the window's left edge Mac-style buttons are looked for.
 const LEFT_BUTTONS_SCAN_PX: i32 = 180;
+/// How far the release may drift up or down from the press and still count as a click.
+const RELEASE_SLOP_PX: i32 = 12;
 /// Most time spent asking an app where its buttons are, per click.
 const PROBE_BUDGET: Duration = Duration::from_millis(20);
 
@@ -57,7 +60,17 @@ pub(super) type Ack = Arc<(Mutex<bool>, Condvar)>;
 struct HookState {
     queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
     wake: Arc<WakeEvent>,
-    armed: Option<(isize, CaptionButton)>,
+    armed: Option<Armed>,
+}
+
+/// The button the mouse went down on.
+#[derive(Clone, Copy)]
+struct Armed {
+    hwnd: isize,
+    button: CaptionButton,
+    /// Where an app's self-drawn button is: `(left, right, press y)`. The release is checked
+    /// against it, because right after the press the app is busy and too slow to ask again.
+    zone: Option<(i32, i32, i32)>,
 }
 
 thread_local! {
@@ -135,37 +148,57 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 }
 
 fn on_button(msg: u32, pt: POINT) {
-    // A release matters only after a press on a button: skip the probing otherwise.
-    if msg == WM_LBUTTONUP
-        && STATE.with(|s| s.borrow().as_ref().is_none_or(|st| st.armed.is_none()))
-    {
+    if msg == WM_LBUTTONUP {
+        on_release(pt);
         return;
     }
     let under = caption_under(pt);
-    let target = under.and_then(|c| c.button.map(|b| (c.hwnd, b)));
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         let Some(state) = state.as_mut() else {
             return;
         };
-        if msg == WM_LBUTTONDOWN {
-            state.armed = target;
-            // Any press near the caption buttons refreshes the window's snapshot, so a minimize
-            // or close that follows animates the window as it looks now.
-            if let Some(c) = under {
-                push(
-                    state,
-                    WorkerCmd::CaptionArm {
-                        hwnd: c.hwnd,
-                        hit: c.hit,
-                        button: c.button,
-                    },
-                );
-            }
-            return;
+        state.armed = under.and_then(|c| {
+            c.button.map(|button| Armed {
+                hwnd: c.hwnd,
+                button,
+                zone: c.zone.map(|(l, r)| (l, r, pt.y)),
+            })
+        });
+        // Any press near the caption buttons refreshes the window's snapshot, so a minimize
+        // or close that follows animates the window as it looks now.
+        if let Some(c) = under {
+            push(
+                state,
+                WorkerCmd::CaptionArm {
+                    hwnd: c.hwnd,
+                    hit: c.hit,
+                    button: c.button,
+                },
+            );
         }
-        let armed = state.armed.take();
-        let Some((hwnd, button)) = target.filter(|t| Some(*t) == armed) else {
+    });
+}
+
+/// The mouse came up: if it is still on the button it went down on, the app is about to act
+/// on it, so the worker puts the animation's first frame up now (the hook holds the release
+/// until it is on screen, at most `ACK_WAIT`).
+fn on_release(pt: POINT) {
+    let Some(armed) = STATE.with(|s| s.borrow_mut().as_mut().and_then(|st| st.armed.take())) else {
+        return;
+    };
+    let still_on = released_on(armed, pt);
+    capture_log(&format!(
+        "genie: caption release hwnd={:#x} button={:?} on_button={still_on}",
+        armed.hwnd, armed.button
+    ));
+    if !still_on {
+        return;
+    }
+    let (hwnd, button) = (armed.hwnd, armed.button);
+    STATE.with(|s| {
+        let state = s.borrow();
+        let Some(state) = state.as_ref() else {
             return;
         };
         let ack: Ack = Arc::new((Mutex::new(false), Condvar::new()));
@@ -184,6 +217,31 @@ fn on_button(msg: u32, pt: POINT) {
     });
 }
 
+/// Whether the release at `pt` is on the armed button. A self-drawn button is checked against
+/// where it was found on the press, with no call into the app; a button the window reports
+/// itself takes one hit test.
+fn released_on(armed: Armed, pt: POINT) -> bool {
+    // SAFETY: Read-only window queries; the hit test is a bounded `SendMessageTimeoutW`.
+    unsafe {
+        let child = WindowFromPoint(pt);
+        if child.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(child, GA_ROOT);
+        if root.0 as isize != armed.hwnd {
+            return false;
+        }
+        if let Some((left, right, y)) = armed.zone {
+            return pt.x >= left && pt.x < right && (pt.y - y).abs() <= RELEASE_SLOP_PX;
+        }
+        let want = match armed.button {
+            CaptionButton::Minimize => HTMINBUTTON,
+            CaptionButton::Close => HTCLOSE,
+        };
+        hit_test(root, pt) == Some(want)
+    }
+}
+
 fn push(state: &HookState, cmd: WorkerCmd) {
     if let Ok(mut q) = state.queue.lock() {
         q.push_back(cmd);
@@ -199,6 +257,8 @@ struct CaptionHit {
     hit: isize,
     /// The minimize or close button under the cursor, if any.
     button: Option<CaptionButton>,
+    /// The x range of that button when the app draws it itself (found by probing its row).
+    zone: Option<(i32, i32)>,
 }
 
 /// Asks `root` what is at `pt` (`WM_NCHITTEST`, bounded and hang-aware).
@@ -273,17 +333,27 @@ fn caption_under(pt: POINT) -> Option<CaptionHit> {
         }
         let hwnd = root.0 as isize;
         let hit = hit_test(root, pt)?;
-        let button = match hit {
-            HTMINBUTTON => Some(CaptionButton::Minimize),
-            HTCLOSE => Some(CaptionButton::Close),
+        let (button, zone) = match hit {
+            HTMINBUTTON => (Some(CaptionButton::Minimize), None),
+            HTCLOSE => (Some(CaptionButton::Close), None),
             HTCLIENT if pt.x <= frame.left + LEFT_BUTTONS_SCAN_PX => {
-                left_button_islands(root, pt, frame.left)
+                match left_button_islands(root, pt, frame.left) {
+                    Some((b, l, r)) => (Some(b), Some((l, r))),
+                    None => (None, None),
+                }
             }
-            HTCLIENT | HTCAPTION => left_of_maximize_button(root, pt)
-                .then_some(CaptionButton::Minimize),
-            _ => None,
+            HTCLIENT | HTCAPTION => match left_of_maximize_button(root, pt) {
+                Some(zone) => (Some(CaptionButton::Minimize), Some(zone)),
+                None => (None, None),
+            },
+            _ => (None, None),
         };
-        Some(CaptionHit { hwnd, hit, button })
+        Some(CaptionHit {
+            hwnd,
+            hit,
+            button,
+            zone,
+        })
     }
 }
 
@@ -316,14 +386,19 @@ unsafe fn row_runs(root: HWND, y: i32, x0: i32, x1: i32) -> Option<Vec<(i32, i32
 /// else in the row. They are close, minimize and maximize, in that order.
 ///
 /// SAFETY: `root` is a window handle; every probe is a bounded `SendMessageTimeoutW`.
-unsafe fn left_button_islands(root: HWND, pt: POINT, left: i32) -> Option<CaptionButton> {
+unsafe fn left_button_islands(
+    root: HWND,
+    pt: POINT,
+    left: i32,
+) -> Option<(CaptionButton, i32, i32)> {
     // SAFETY: See the function contract.
     let runs = unsafe { row_runs(root, pt.y, left, left + LEFT_BUTTONS_SCAN_PX) }?;
     islands_button(&runs, pt.x)
 }
 
-/// See [`left_button_islands`]: which of three leading button islands `x` is on.
-fn islands_button(runs: &[(i32, i32, isize)], x: i32) -> Option<CaptionButton> {
+/// See [`left_button_islands`]: which of three leading button islands `x` is on, and where
+/// that island starts and ends.
+fn islands_button(runs: &[(i32, i32, isize)], x: i32) -> Option<(CaptionButton, i32, i32)> {
     let mut islands = Vec::new();
     for (i, &(start, end, hit)) in runs.iter().enumerate() {
         if hit != HTCLIENT {
@@ -340,18 +415,19 @@ fn islands_button(runs: &[(i32, i32, isize)], x: i32) -> Option<CaptionButton> {
         return None;
     }
     let k = islands.iter().position(|&(s, e)| x >= s && x < e)?;
+    let (start, end) = islands[k];
     match k {
-        0 => Some(CaptionButton::Close),
-        1 => Some(CaptionButton::Minimize),
+        0 => Some((CaptionButton::Close, start, end)),
+        1 => Some((CaptionButton::Minimize, start, end)),
         _ => None,
     }
 }
 
-/// Whether `pt` sits in the button-sized slot just left of the window's maximize button,
-/// found by asking the window along the row to the right of `pt`.
+/// The x range of the button-sized slot just left of the window's maximize button, if `pt` is
+/// in it, found by asking the window along the row to the right of `pt`.
 ///
 /// SAFETY: `root` is a window handle; every probe is a bounded `SendMessageTimeoutW`.
-unsafe fn left_of_maximize_button(root: HWND, pt: POINT) -> bool {
+unsafe fn left_of_maximize_button(root: HWND, pt: POINT) -> Option<(i32, i32)> {
     const STEP: i32 = 2;
     // A slow app never holds the mouse up for long: give up past this budget.
     let budget = Instant::now() + PROBE_BUDGET;
@@ -372,20 +448,18 @@ unsafe fn left_of_maximize_button(root: HWND, pt: POINT) -> bool {
                 break;
             }
             Some(HTCLIENT | HTCAPTION) => {}
-            _ => return false,
+            _ => return None,
         }
         x += STEP;
     }
-    let Some(start) = start else {
-        return false;
-    };
+    let start = start?;
     // Its width; the minimize button left of it is the same size.
     let mut end = start;
     while end < start + MAX_BUTTON_PX && at(end + STEP) == Some(HTMAXBUTTON) {
         end += STEP;
     }
     let width = end + STEP - start;
-    width >= 16 && start - pt.x <= width
+    (width >= 16 && start - pt.x <= width).then_some((start - width, start))
 }
 
 pub(super) fn signal(ack: &Ack) {
@@ -413,8 +487,8 @@ mod tests {
             (64, 74, HTCAPTION),
             (74, 180, HTCLIENT),
         ];
-        assert_eq!(islands_button(&runs, 17), Some(CaptionButton::Close));
-        assert_eq!(islands_button(&runs, 38), Some(CaptionButton::Minimize));
+        assert_eq!(islands_button(&runs, 17), Some((CaptionButton::Close, 12, 24)));
+        assert_eq!(islands_button(&runs, 38), Some((CaptionButton::Minimize, 32, 44)));
         assert_eq!(islands_button(&runs, 58), None, "maximize is left alone");
         assert_eq!(islands_button(&runs, 28), None, "caption between the buttons");
         assert_eq!(islands_button(&runs, 100), None, "the tab strip");
