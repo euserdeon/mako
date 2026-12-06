@@ -1663,6 +1663,16 @@ mod windows_finder {
             self.controller.is_window_drag_area(local_x, local_y)
         }
 
+        fn window_button_at(&self, x: f32, y: f32) -> Option<platform_windows::WindowButtonKind> {
+            use finder_ui::TrafficLightKind as T;
+            use platform_windows::WindowButtonKind as K;
+            self.controller.window_button_at(x, y).map(|kind| match kind {
+                T::Close => K::Close,
+                T::Minimize => K::Minimize,
+                T::Maximize => K::Maximize,
+            })
+        }
+
         fn cursor_shape(&self) -> WinCursor {
             match self.controller.cursor_shape {
                 CursorShape::Arrow => WinCursor::Arrow,

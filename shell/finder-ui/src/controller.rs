@@ -241,6 +241,9 @@ pub struct FinderController {
     pub miller_scroll_x: SmoothScroller,
     pub hovered: FinderHitTarget,
     pub traffic_lights_hovered: bool,
+    /// The window button the left button went down on: it acts on release over the same
+    /// button, as on macOS (and the shell animates it before the window goes).
+    pressed_light: Option<TrafficLightKind>,
     pub cursor_shape: CursorShape,
     pub marquee_rect: Option<RectF>,
     /// Smooth continuous animation phase (radians) for loading/connecting spinners.
@@ -266,6 +269,7 @@ impl FinderController {
             miller_scroll_x: SmoothScroller::new(),
             hovered: FinderHitTarget::None,
             traffic_lights_hovered: false,
+            pressed_light: None,
             cursor_shape: CursorShape::Arrow,
             marquee_rect: None,
             spinner_phase: 0.0,
@@ -391,6 +395,14 @@ impl FinderController {
     }
 
     /// Returns `true` when `(x, y)` sits in empty draggable toolbar space (Win32 `HTCAPTION`).
+    /// The window button (traffic light) at `(x, y)`, if any.
+    pub fn window_button_at(&self, x: f32, y: f32) -> Option<TrafficLightKind> {
+        match hit_test(&self.layout, x, y) {
+            FinderHitTarget::TrafficLight(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
     pub fn is_window_drag_area(&self, x: f32, y: f32) -> bool {
         matches!(hit_test(&self.layout, x, y), FinderHitTarget::ToolbarDragArea)
     }
@@ -647,14 +659,8 @@ impl FinderController {
                     self.mark_dirty(DirtyRegion::FULL);
                 }
             }
-            FinderHitTarget::TrafficLight(TrafficLightKind::Close) => {
-                effects.push(FinderEffect::CloseWindow);
-            }
-            FinderHitTarget::TrafficLight(TrafficLightKind::Minimize) => {
-                effects.push(FinderEffect::MinimizeWindow);
-            }
-            FinderHitTarget::TrafficLight(TrafficLightKind::Maximize) => {
-                effects.push(FinderEffect::ToggleMaximizeWindow);
+            FinderHitTarget::TrafficLight(kind) => {
+                self.pressed_light = Some(kind);
             }
             FinderHitTarget::SidebarResizeHandle => {
                 self.resize_drag = Some(ResizeDrag::Sidebar {
@@ -927,6 +933,16 @@ impl FinderController {
         effects: &mut Vec<FinderEffect>,
     ) {
         if button != MouseButton::Left {
+            return;
+        }
+        if let Some(kind) = self.pressed_light.take() {
+            if hit_test(&self.layout, x, y) == FinderHitTarget::TrafficLight(kind) {
+                effects.push(match kind {
+                    TrafficLightKind::Close => FinderEffect::CloseWindow,
+                    TrafficLightKind::Minimize => FinderEffect::MinimizeWindow,
+                    TrafficLightKind::Maximize => FinderEffect::ToggleMaximizeWindow,
+                });
+            }
             return;
         }
         if self.resize_drag.take().is_some() {
@@ -1998,6 +2014,24 @@ mod tests {
             Some(104 * 1024 * 1024 * 1024),
         );
         FinderController::new(model, 1280.0, 800.0, 1.0)
+    }
+
+    #[test]
+    fn traffic_lights_act_on_release_over_the_same_light() {
+        let mut ctrl = sample_controller();
+        let min = ctrl.layout.traffic_lights.minimize;
+        let (x, y) = (min.center_x(), min.center_y());
+        let none = Modifiers::default();
+        let down = ctrl.handle_input(UiInput::PointerDown { x, y, button: MouseButton::Left, mods: none });
+        assert!(!down.contains(&FinderEffect::MinimizeWindow), "nothing happens on press");
+        let up = ctrl.handle_input(UiInput::PointerUp { x, y, button: MouseButton::Left, mods: none });
+        assert!(up.contains(&FinderEffect::MinimizeWindow));
+
+        // Dragged off the light before letting go: cancelled, as on macOS.
+        let _ = ctrl.handle_input(UiInput::PointerDown { x, y, button: MouseButton::Left, mods: none });
+        let off = ctrl.handle_input(UiInput::PointerUp { x: x + 200.0, y: y + 200.0, button: MouseButton::Left, mods: none });
+        assert!(!off.contains(&FinderEffect::MinimizeWindow));
+        assert_eq!(ctrl.window_button_at(x, y), Some(TrafficLightKind::Minimize));
     }
 
     #[test]

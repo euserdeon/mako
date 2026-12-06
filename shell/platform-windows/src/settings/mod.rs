@@ -667,6 +667,14 @@ impl FinderWindowHandler for SettingsApp {
             && !self.layout.nav_pill.contains(x, y)
     }
 
+    fn window_button_at(&self, x: f32, y: f32) -> Option<crate::WindowButtonKind> {
+        self.layout.window_button(x, y).map(|button| match button {
+            WindowButton::Close => crate::WindowButtonKind::Close,
+            WindowButton::Minimize => crate::WindowButtonKind::Minimize,
+            WindowButton::Maximize => crate::WindowButtonKind::Maximize,
+        })
+    }
+
     fn cursor_shape(&self) -> WinCursor {
         WinCursor::Arrow
     }

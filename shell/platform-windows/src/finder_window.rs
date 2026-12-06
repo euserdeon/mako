@@ -151,9 +151,36 @@ pub struct FinderMenuSpec {
     pub active_tags_mask: u8,
 }
 
+/// A window button drawn by one of Mako's own apps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowButtonKind {
+    Close = 1,
+    Minimize = 2,
+    Maximize = 3,
+}
+
+/// The registered message the shell sends a Mako app window to ask which window button is at
+/// a screen point (`lparam` packs it like `WM_NCHITTEST`); the answer is a [`WindowButtonKind`]
+/// as a number, or 0. The apps draw their own traffic lights inside the client area, so
+/// Windows itself has no idea they are buttons.
+pub(crate) fn window_button_query_message() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: Registers (or looks up) a process-independent message id.
+    *ID.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!(
+            "MakoWindowButtonAt"
+        ))
+    })
+}
+
 /// Callback handler implemented by `finder-bin` to drive `FinderWindow` without `unsafe`.
 pub trait FinderWindowHandler {
     fn is_drag_area(&self, local_x: f32, local_y: f32) -> bool;
+    /// The window button the app draws at client point `(x, y)`, if any: the shell asks (see
+    /// [`window_button_query_message`]) so it can animate a minimize or close before it happens.
+    fn window_button_at(&self, _x: f32, _y: f32) -> Option<WindowButtonKind> {
+        None
+    }
     fn cursor_shape(&self) -> WinCursor;
     fn on_event(&mut self, window: &mut FinderWindow, event: FinderWindowEvent);
 }
@@ -1305,6 +1332,16 @@ unsafe extern "system" fn finder_wnd_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     let ctx = &mut *context;
+
+    if msg != 0 && msg == window_button_query_message() {
+        let mut client = POINT {
+            x: signed_lo_word(lparam.0),
+            y: signed_hi_word(lparam.0),
+        };
+        let _ = unsafe { ScreenToClient(hwnd, &mut client) };
+        let kind = ctx.handler.window_button_at(client.x as f32, client.y as f32);
+        return LRESULT(kind.map_or(0, |k| k as isize));
+    }
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),

@@ -26,13 +26,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_NCHITTEST, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WindowFromPoint,
-    GWL_STYLE, GetWindowLongW, WS_MINIMIZEBOX,
+    GWL_STYLE, GetClassNameW, GetWindowLongW, WS_MINIMIZEBOX,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DOWN, VK_F4, VK_LWIN, VK_RWIN};
 
 use super::WorkerCmd;
 use crate::dwm_capture::WakeEvent;
+use crate::finder_window::{WindowButtonKind, window_button_query_message};
 use crate::probe_dwm_visual::capture_log;
 
 const HTCLIENT: isize = 1;
@@ -445,9 +446,20 @@ unsafe fn classify(root: HWND, pt: POINT) -> Option<CaptionHit> {
             return None;
         }
         let hwnd = root.0 as isize;
-        let hit = hit_test(root, pt)?;
         let dpi = GetDpiForWindow(root);
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        // Mako's own apps (Finder, Settings) draw their traffic lights in the client area and
+        // say which is where when asked.
+        if let Some(button) = mako_app_button(root, pt) {
+            let pad = (10.0 * scale).round() as i32;
+            return Some(CaptionHit {
+                hwnd,
+                hit: HTCLIENT,
+                button,
+                zone: button.map(|_| (pt.x - pad, pt.y - pad, pt.x + pad + 1, pt.y + pad + 1)),
+            });
+        }
+        let hit = hit_test(root, pt)?;
         let row = |(l, r): (i32, i32)| (l, pt.y - RELEASE_SLOP_PX, r, pt.y + RELEASE_SLOP_PX + 1);
         let (button, mut zone) = match hit {
             HTMINBUTTON => (Some(CaptionButton::Minimize), None),
@@ -491,6 +503,43 @@ unsafe fn classify(root: HWND, pt: POINT) -> Option<CaptionHit> {
             zone,
         })
     }
+}
+
+/// For a window of Mako's own apps: `Some(button)` (`None` when `pt` is on no minimize or
+/// close button). `None` for any other window.
+///
+/// SAFETY: `root` is a window handle; the query is a bounded `SendMessageTimeoutW`.
+unsafe fn mako_app_button(root: HWND, pt: POINT) -> Option<Option<CaptionButton>> {
+    let mut class = [0u16; 32];
+    // SAFETY: Valid buffer for the class name.
+    let len = unsafe { GetClassNameW(root, &mut class) }.max(0) as usize;
+    let name = String::from_utf16_lossy(&class[..len]);
+    if name != "MakoFinderWindow" && name != "MakoSettingsWindow" {
+        return None;
+    }
+    let msg = window_button_query_message();
+    let mut answer = 0usize;
+    let lparam = LPARAM(((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize));
+    // SAFETY: Bounded, hang-aware query of a Mako app window.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            root,
+            msg,
+            WPARAM(0),
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            25,
+            Some(&mut answer),
+        )
+    };
+    if sent.0 == 0 {
+        return Some(None);
+    }
+    Some(match answer {
+        a if a == WindowButtonKind::Close as usize => Some(CaptionButton::Close),
+        a if a == WindowButtonKind::Minimize as usize => Some(CaptionButton::Minimize),
+        _ => None,
+    })
 }
 
 /// The top-right corner where a window's own buttons are, at `scale`: as tall as a caption,

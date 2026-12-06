@@ -84,7 +84,7 @@ pub use finder_ipc::{DockIpcServer, FinderIpcServer, SettingsIpcServer};
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
-    FinderWindowHandler, WinCursor, WinModifiers, vk as finder_vk, windows_apps_use_dark_theme,
+    FinderWindowHandler, WinCursor, WindowButtonKind, WinModifiers, vk as finder_vk, windows_apps_use_dark_theme,
 };
 #[cfg(windows)]
 pub use glass_menu::{
