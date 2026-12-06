@@ -344,9 +344,11 @@ enum WorkerCmd {
         hwnd: isize,
         on_close: Box<dyn FnOnce() + Send>,
     },
-    /// The mouse went down on a window's minimize button: refresh its snapshot.
+    /// The mouse went down near a window's caption buttons: refresh its snapshot.
     CaptionArm {
         hwnd: isize,
+        hit: isize,
+        minimize: bool,
     },
     /// The mouse came up on that button: show the genie's first frame now, before the app
     /// minimizes, and hold it there until it does.
@@ -757,7 +759,14 @@ fn worker_main(
                         &mut force_immediate_frame,
                     );
                 }
-                WorkerCmd::CaptionArm { hwnd: raw } => {
+                WorkerCmd::CaptionArm {
+                    hwnd: raw,
+                    hit,
+                    minimize,
+                } => {
+                    capture_log(&format!(
+                        "genie: caption press hwnd={raw:#x} hit={hit} minimize={minimize}"
+                    ));
                     if settings.genie_active()
                         && registry
                             .refresh_if_eligible(HWND(raw as *mut c_void))

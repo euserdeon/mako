@@ -69,9 +69,8 @@ pub struct IconSlotLayout {
     /// `Some(app_id)` for an app that just closed and is shrinking out of the row; its
     /// `item_index` is `usize::MAX` and it never takes clicks.
     pub leaving: Option<String>,
-    /// How much darker the icon is drawn (0 = normal): set while the mouse button is held
-    /// down on it.
-    pub shade: f32,
+    /// How far a press has pulled each edge of `rect` in; clicks still use the full icon.
+    pub press_inset: f32,
 }
 
 impl IconSlotLayout {
@@ -132,10 +131,10 @@ struct ItemSpringState {
     appear_delay: f32,
     /// Whether the app has a window, which ends a launch bounce.
     running: bool,
-    /// The mouse button is down on this icon: it is drawn darkened.
+    /// The mouse button is down on this icon: it shrinks.
     pressed: bool,
-    /// How dark the icon is drawn, 0 (normal) to `PRESS_SHADE` (held down).
-    shade: f32,
+    /// How far the press has shrunk the icon, 0 (rest) to 1 (fully pressed).
+    press: f32,
     /// Seconds into the launch bounce, while the app is starting.
     bounce: Option<f32>,
 }
@@ -151,7 +150,7 @@ impl ItemSpringState {
             appear_delay: 0.0,
             running: item.is_running(),
             pressed: false,
-            shade: 0.0,
+            press: 0.0,
             bounce: None,
         }
     }
@@ -162,7 +161,8 @@ impl ItemSpringState {
             || !self.appear.is_settled()
             || self.appear_delay > 0.0
             || self.bounce.is_some()
-            || (self.shade > 0.0 && !self.pressed)
+            || (self.pressed && self.press < 1.0)
+            || (!self.pressed && self.press > 0.0)
     }
 
     /// Height of the launch bounce above the shelf, as a fraction of the icon size.
@@ -186,11 +186,11 @@ impl ItemSpringState {
         } else {
             self.appear.step(dt, APPEAR_SPRING);
         }
-        // Pressing darkens at once; letting go lifts the shade quickly.
+        // Pressing shrinks the icon quickly; letting go grows it back a little slower.
         if self.pressed {
-            self.shade = PRESS_SHADE;
-        } else if self.shade > 0.0 {
-            self.shade = (self.shade - dt * PRESS_SHADE / SHADE_FADE).max(0.0);
+            self.press = (self.press + dt / PRESS_IN).min(1.0);
+        } else if self.press > 0.0 {
+            self.press = (self.press - dt / PRESS_OUT).max(0.0);
         }
         if let Some(t) = self.bounce {
             let next = t + dt;
@@ -214,11 +214,12 @@ struct LeavingItem {
     after: Option<String>,
 }
 
-/// Click, as in the macOS Dock: the icon is drawn darker while the button is held, and
-/// clicking an app that is already running moves nothing.
-pub const PRESS_SHADE: f32 = 0.42;
-/// Seconds for the shade to lift after the button is released.
-const SHADE_FADE: f32 = 0.12;
+/// Click: the icon shrinks around its centre while the button is held and grows back when it
+/// is released. Fully pressed it is drawn at `1 - PRESS_SHRINK` of its size.
+pub const PRESS_SHRINK: f32 = 0.16;
+/// Seconds to shrink on press, and to grow back on release.
+const PRESS_IN: f32 = 0.07;
+const PRESS_OUT: f32 = 0.14;
 /// Launching an app that is not running: the icon bounces on the shelf until the app has a
 /// window. One bounce takes `BOUNCE_PERIOD` seconds and reaches `BOUNCE_HEIGHT` icons up.
 const BOUNCE_PERIOD: f32 = 0.64;
@@ -328,13 +329,10 @@ impl DockUiState {
         self.tooltip_alpha = Spring1D::new(0.0);
     }
 
-    /// Marks item `index` as held down (drawn darker), or no item with `None`.
+    /// Marks item `index` as held down (it shrinks), or no item with `None`.
     pub fn set_pressed(&mut self, index: Option<usize>) {
         for (i, st) in self.springs.iter_mut().enumerate() {
             st.pressed = Some(i) == index;
-            if st.pressed {
-                st.shade = PRESS_SHADE;
-            }
         }
     }
 
@@ -646,8 +644,16 @@ impl DockUiState {
             // The launch bounce lifts the whole icon, rigidly; its dot stays on the shelf.
             let bounce = st.bounce_height() * theme.base_icon_size;
             let icon_y = baseline_y - icon - st.lift_y.value - bounce;
-            let rect = RectF::new(cur_x + (size - icon) * 0.5, icon_y, icon, icon);
-            let shade = st.shade.clamp(0.0, PRESS_SHADE);
+            let full = RectF::new(cur_x + (size - icon) * 0.5, icon_y, icon, icon);
+            // The press shrinks the icon around its centre, eased at both ends.
+            let pk = st.press.clamp(0.0, 1.0);
+            let pressed = icon * (1.0 - PRESS_SHRINK * pk * pk * (3.0 - 2.0 * pk));
+            let rect = RectF::new(
+                full.x + (icon - pressed) * 0.5,
+                full.y + (icon - pressed) * 0.5,
+                pressed,
+                pressed,
+            );
 
             scene.icons.push(match entry {
                 Entry::Item(i) => IconSlotLayout {
@@ -658,7 +664,7 @@ impl DockUiState {
                     is_focused: items[i].is_focused,
                     dot_center: (rect.center_x(), dot_y),
                     leaving: None,
-                    shade,
+                    press_inset: (icon - pressed) * 0.5,
                 },
                 Entry::Gone(g) => IconSlotLayout {
                     item_index: usize::MAX,
@@ -668,7 +674,7 @@ impl DockUiState {
                     is_focused: false,
                     dot_center: (rect.center_x(), dot_y),
                     leaving: Some(self.leaving[g].state.app_id.clone()),
-                    shade: 0.0,
+                    press_inset: 0.0,
                 },
             });
             cur_x += size + gap_after(k);
@@ -688,11 +694,12 @@ impl DockUiState {
     pub fn hit_test(scene: &DockRenderScene, x: f32, y: f32) -> HitResult {
         for slot in scene.icons.iter().filter(|slot| !slot.is_leaving()) {
             // Extend vertical hit box slightly down to the pill bottom so clicking the dot/margin selects the icon.
+            let m = 3.0 + slot.press_inset;
             let hit_rect = RectF::new(
-                slot.rect.x - 3.0,
-                slot.rect.y - 3.0,
-                slot.rect.width + 6.0,
-                (scene.pill_rect.bottom() - slot.rect.y).max(slot.rect.height) + 3.0,
+                slot.rect.x - m,
+                slot.rect.y - m,
+                slot.rect.width + 2.0 * m,
+                (scene.pill_rect.bottom() - slot.rect.y).max(slot.rect.height) + m,
             );
             if hit_rect.contains(x, y) {
                 return HitResult::Item(slot.item_index);
@@ -872,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn pressing_darkens_the_icon_in_place_and_release_lifts_it() {
+    fn pressing_shrinks_the_icon_and_release_grows_it_back() {
         let model = DockModel::from_config(&DockConfig::default_windows_pins());
         let theme = DockTheme::light();
         let size = DockUiState::required_canvas_size(model.items().len(), model.has_separator(), &theme, 1920);
@@ -880,23 +887,25 @@ mod tests {
         settle(&mut ui, &model, &theme, size, 120);
         let rest = scene(&ui, &model, &theme, size);
 
-        // Held down: darker at once, nothing moves, and the Dock stays idle.
+        // Held down: the icon shrinks around its centre within a few frames, then holds still.
         ui.set_pressed(Some(1));
+        assert!(ui.is_animating());
+        settle(&mut ui, &model, &theme, size, 30);
         let held = scene(&ui, &model, &theme, size);
-        assert!((held.icons[1].shade - PRESS_SHADE).abs() < 1e-6);
-        assert_eq!(held.icons[0].shade, 0.0);
-        settle(&mut ui, &model, &theme, size, 60);
-        let still = scene(&ui, &model, &theme, size);
-        for (a, b) in still.icons.iter().zip(&rest.icons) {
-            assert_eq!(a.rect, b.rect, "a press never moves an icon");
-        }
+        let (a, b) = (held.icons[1].rect, rest.icons[1].rect);
+        assert!((a.width - b.width * (1.0 - PRESS_SHRINK)).abs() < 0.01);
+        assert!((a.center_x() - b.center_x()).abs() < 0.01 && (a.center_y() - b.center_y()).abs() < 0.01);
+        assert_eq!(held.icons[0].rect, rest.icons[0].rect, "only the pressed icon changes");
         assert!(!ui.is_animating(), "holding the button costs nothing");
+        // A release near the edge of the full icon still lands on it.
+        let edge = (b.x + 1.0, b.center_y());
+        assert_eq!(DockUiState::hit_test(&held, edge.0, edge.1), HitResult::Item(1));
 
-        // Released: the shade lifts within a few frames and the Dock goes idle again.
+        // Released: it grows back to full size and the Dock goes idle again.
         ui.set_pressed(None);
         assert!(ui.is_animating());
         settle(&mut ui, &model, &theme, size, 30);
-        assert_eq!(scene(&ui, &model, &theme, size).icons[1].shade, 0.0);
+        assert_eq!(scene(&ui, &model, &theme, size).icons[1].rect, b);
         assert!(!ui.is_animating());
     }
 
