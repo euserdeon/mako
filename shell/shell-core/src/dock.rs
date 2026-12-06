@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::appearance::{AccentColor, Appearance, GlassMode, GlassProfile, InterfaceTheme};
+use crate::appearance::{
+    AccentColor, Appearance, GlassMode, GlassProfile, InterfaceTheme, WindowAnimationSettings,
+};
 use crate::error::CoreError;
 use crate::policy::should_show_in_dock;
 use crate::theme::DockThemeMode;
@@ -38,6 +40,8 @@ pub struct DockConfig {
     pub liquid_glass: Option<GlassProfile>,
     #[serde(default)]
     pub accent_color: AccentColor,
+    #[serde(default)]
+    pub window_animations: WindowAnimationSettings,
     #[serde(default = "default_icon_size")]
     pub icon_size: f32,
     #[serde(default = "default_max_magnification")]
@@ -106,6 +110,7 @@ impl DockConfig {
             system_appearance: Some(InterfaceTheme::Auto),
             liquid_glass: Some(GlassProfile::default()),
             accent_color: AccentColor::default(),
+            window_animations: WindowAnimationSettings::default(),
             icon_size: default_icon_size(),
             max_magnification: default_max_magnification(),
             reserve_appbar: false,
@@ -125,17 +130,28 @@ impl DockConfig {
             appearance: Option<serde_json::Value>,
         }
 
-        let ConfigWithLegacy { mut config, appearance } = serde_json::from_str(raw)?;
+        let ConfigWithLegacy {
+            mut config,
+            appearance,
+        } = serde_json::from_str(raw)?;
         let mut migrated = false;
         if let Some(old) = appearance
             && config.liquid_glass.is_none()
             && old.is_object()
         {
             let mut appearance = config.appearance();
-            let read_number = |key| old.get(key).and_then(serde_json::Value::as_f64).map(|x| x as f32);
-            appearance.glass.blur_radius = read_number("blur").map(|blur| appearance.glass.blur(config.theme) * blur);
+            let read_number = |key| {
+                old.get(key)
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|x| x as f32)
+            };
+            appearance.glass.blur_radius =
+                read_number("blur").map(|blur| appearance.glass.blur(config.theme) * blur);
             appearance.glass.refraction_strength = read_number("depth").unwrap_or(1.0);
-            if let Some(accent) = old.get("accent").and_then(|value| AccentColor::deserialize(value).ok()) {
+            if let Some(accent) = old
+                .get("accent")
+                .and_then(|value| AccentColor::deserialize(value).ok())
+            {
                 appearance.glass.tint_color = accent;
                 appearance.accent = accent;
             }
@@ -149,14 +165,22 @@ impl DockConfig {
     pub fn appearance(&self) -> Appearance {
         Appearance {
             interface: self.system_appearance.unwrap_or_else(|| {
-                if self.theme.is_dark() { InterfaceTheme::Dark } else { InterfaceTheme::Light }
+                if self.theme.is_dark() {
+                    InterfaceTheme::Dark
+                } else {
+                    InterfaceTheme::Light
+                }
             }),
             accent: self.accent_color,
-            glass: self.liquid_glass.unwrap_or(GlassProfile {
-                style: GlassMode::fixed(self.theme),
-                tint_level: self.tint_level,
-                ..GlassProfile::default()
-            }).sanitize(),
+            glass: self
+                .liquid_glass
+                .unwrap_or(GlassProfile {
+                    style: GlassMode::fixed(self.theme),
+                    tint_level: self.tint_level,
+                    ..GlassProfile::default()
+                })
+                .sanitize(),
+            animations: self.window_animations,
         }
     }
 
@@ -164,6 +188,7 @@ impl DockConfig {
         self.system_appearance = Some(appearance.interface);
         self.liquid_glass = Some(appearance.glass);
         self.accent_color = appearance.accent;
+        self.window_animations = appearance.animations;
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
     }
@@ -223,12 +248,17 @@ impl DockConfig {
         let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
         let temp = path.with_file_name(format!(".dock-{}-{id}.tmp", std::process::id()));
         let write = || -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
             let result = file.write_all(json.as_bytes());
             drop(file);
-            result.and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| {
-                let _ = std::fs::remove_file(&temp);
-            })
+            result
+                .and_then(|()| std::fs::rename(&temp, path))
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&temp);
+                })
         };
         write().map_err(|source| CoreError::ConfigIo {
             path: path.display().to_string(),
@@ -484,6 +514,7 @@ impl DockModel {
             system_appearance: None,
             liquid_glass: None,
             accent_color: AccentColor::default(),
+            window_animations: WindowAnimationSettings::default(),
             icon_size,
             max_magnification,
             reserve_appbar,
@@ -501,11 +532,15 @@ mod tests {
         let config = DockConfig::from_json_str(
             r#"{"theme":"light","system_appearance":"dark","liquid_glass":{"style":"dynamic_light","blur_radius":2.5}}"#,
         ).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&config.to_json_pretty().unwrap()).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&config.to_json_pretty().unwrap()).unwrap();
         assert_eq!(json["system_appearance"], "dark");
         assert_eq!(json["liquid_glass"]["style"], "dynamic_light");
         assert_eq!(json["liquid_glass"]["blur_radius"], 2.5);
-        assert_eq!(config.appearance().glass_mode(true), DockThemeMode::DynamicLight);
+        assert_eq!(
+            config.appearance().glass_mode(true),
+            DockThemeMode::DynamicLight
+        );
         assert_eq!(config.appearance().interface, InterfaceTheme::Dark);
     }
 
@@ -513,7 +548,8 @@ mod tests {
     fn match_system_does_not_follow_the_settings_interface_override() {
         let config = DockConfig::from_json_str(
             r#"{"system_appearance":"dark","liquid_glass":{"style":"match_system"}}"#,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(config.appearance().interface.dark(false));
         assert_eq!(config.appearance().glass_mode(false), DockThemeMode::Light);
         assert_eq!(config.appearance().glass_mode(true), DockThemeMode::Dark);
@@ -546,6 +582,27 @@ mod tests {
         .unwrap();
         assert_eq!(old.appearance().glass.refraction_strength, 0.75);
         assert_eq!(old.appearance().glass.blur_radius, None);
+    }
+
+    #[test]
+    fn legacy_config_defaults_window_animations_enabled_and_roundtrips_toggles() {
+        let legacy = DockConfig::from_json_str(r#"{"theme":"light"}"#).expect("legacy parse");
+        assert_eq!(legacy.window_animations, WindowAnimationSettings::default());
+        assert!(legacy.appearance().animations.genie_active());
+        assert!(legacy.appearance().animations.top_scale_active());
+
+        let mut custom = legacy;
+        let mut appearance = custom.appearance();
+        appearance.animations = WindowAnimationSettings {
+            enabled: false,
+            genie_minimize: true,
+            top_scale_transitions: false,
+        };
+        custom.set_appearance(appearance, DockThemeMode::Light);
+        let reparsed =
+            DockConfig::from_json_str(&custom.to_json_pretty().unwrap()).expect("reparse");
+        assert_eq!(reparsed.window_animations, appearance.animations);
+        assert!(!reparsed.appearance().animations.any_active());
     }
 
     #[test]

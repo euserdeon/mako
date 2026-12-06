@@ -805,6 +805,11 @@ impl LayeredDockWindow {
 
     /// Hands the foreground back to the pre-press app if this click activated the Dock and then
     /// resolved to nothing.
+    /// Raw HWND of the topmost Dock visual surface (keeps the animation overlay right behind it).
+    pub fn dock_hwnd_raw(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
     pub fn focus_return(&self) -> FocusReturn {
         self.focus_return
     }

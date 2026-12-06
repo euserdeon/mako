@@ -13,6 +13,9 @@ pub(super) enum Control {
     Preset(GlassPreset),
     Reset,
     Slider(GlassParameter),
+    ToggleAnimations,
+    ToggleGenie,
+    ToggleTopScale,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,7 @@ pub(super) enum CardKind {
     Theme,
     GlassOptions,
     Material,
+    WindowAnimations,
 }
 
 #[derive(Clone)]
@@ -49,6 +53,15 @@ pub(super) struct TileChoice {
 #[derive(Clone, Copy)]
 pub(super) struct SliderRow {
     pub parameter: GlassParameter,
+    pub rect: RectF,
+    pub divider: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ToggleRow {
+    pub control: Control,
+    pub label: &'static str,
+    pub subtitle: &'static str,
     pub rect: RectF,
     pub divider: bool,
 }
@@ -91,6 +104,7 @@ pub(super) struct Layout {
     pub preset_track: RectF,
     pub colors: Vec<ColorRow>,
     pub sliders: Vec<SliderRow>,
+    pub toggles: Vec<ToggleRow>,
     pub controls: Vec<(Control, RectF)>,
     pub scroll: f32,
     pub max_scroll: f32,
@@ -409,6 +423,44 @@ impl Layout {
             RectF::new(content_x, material_top, card_w, y - material_top),
         ));
 
+        y += 16.0;
+        sections.push(("Window Animations", RectF::new(content_x, y, card_w, 16.0)));
+        y += 22.0;
+        let anim_top = y;
+        let mut toggles = Vec::with_capacity(3);
+        let toggle_specs = [
+            (
+                Control::ToggleAnimations,
+                "Window animations",
+                "Hardware-accelerated GPU transitions while Mako Shell is open",
+            ),
+            (
+                Control::ToggleGenie,
+                "Genie effect",
+                "Liquid funnel when minimizing and restoring from the Dock",
+            ),
+            (
+                Control::ToggleTopScale,
+                "Top-to-bottom scale",
+                "Top-anchored scale for opening, closing, and maximizing apps",
+            ),
+        ];
+        for (index, (control, label, subtitle)) in toggle_specs.into_iter().enumerate() {
+            toggles.push(ToggleRow {
+                control,
+                label,
+                subtitle,
+                rect: RectF::new(inner_x, y, inner_w, 40.0),
+                divider: index > 0,
+            });
+            y += 40.0;
+        }
+        y += 6.0;
+        cards.push((
+            CardKind::WindowAnimations,
+            RectF::new(content_x, anim_top, card_w, y - anim_top),
+        ));
+
         let max_scroll = (y + 18.0 - h).max(0.0);
         let scroll = scroll.clamp(0.0, max_scroll);
         let map = |rect: RectF| {
@@ -446,8 +498,11 @@ impl Layout {
         for row in &mut sliders {
             row.rect = map(row.rect);
         }
+        for row in &mut toggles {
+            row.rect = map(row.rect);
+        }
 
-        let mut controls = Vec::with_capacity(39);
+        let mut controls = Vec::with_capacity(42);
         for choice in &interface {
             controls.push((choice.control, choice_hit_rect(*choice)));
         }
@@ -463,6 +518,7 @@ impl Layout {
         for row in &colors {
             controls.extend(row.swatches.iter().copied());
         }
+        controls.extend(toggles.iter().map(|row| (row.control, row.rect)));
         controls.sort_unstable_by_key(|(_, rect)| (rect.y as i32, rect.x as i32));
 
         Self {
@@ -489,6 +545,7 @@ impl Layout {
             preset_track,
             colors,
             sliders,
+            toggles,
             controls,
             scroll,
             max_scroll,
@@ -707,7 +764,8 @@ mod tests {
             assert_eq!(layout.presets.len(), 5);
             assert_eq!(layout.sliders.len(), 8);
             assert_eq!(layout.colors.len(), 2);
-            assert_eq!(layout.controls.len(), 39);
+            assert_eq!(layout.toggles.len(), 3);
+            assert_eq!(layout.controls.len(), 42);
         }
     }
 }

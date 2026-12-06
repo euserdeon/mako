@@ -366,8 +366,22 @@ impl KnobPhysics {
             left -= h;
             // Swell: snappy with one small overshoot. Stretch: nearly critically damped, so
             // it leans into the drag and settles without jiggling.
-            spring(&mut self.morph, &mut self.morph_velocity, target, 420.0, 0.62, h);
-            spring(&mut self.stretch, &mut self.stretch_velocity, stretch_goal, 320.0, 0.8, h);
+            spring(
+                &mut self.morph,
+                &mut self.morph_velocity,
+                target,
+                420.0,
+                0.62,
+                h,
+            );
+            spring(
+                &mut self.stretch,
+                &mut self.stretch_velocity,
+                stretch_goal,
+                320.0,
+                0.8,
+                h,
+            );
         }
         if !self.is_moving() {
             self.morph = target;
@@ -482,6 +496,16 @@ impl SettingsApp {
             Control::Preset(value) => appearance.glass = value.apply(appearance.glass),
             Control::Reset => appearance.glass = GlassProfile::default(),
             Control::Slider(_) => {}
+            Control::ToggleAnimations => {
+                appearance.animations.enabled = !appearance.animations.enabled;
+            }
+            Control::ToggleGenie => {
+                appearance.animations.genie_minimize = !appearance.animations.genie_minimize;
+            }
+            Control::ToggleTopScale => {
+                appearance.animations.top_scale_transitions =
+                    !appearance.animations.top_scale_transitions;
+            }
         });
     }
 

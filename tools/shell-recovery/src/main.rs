@@ -1,13 +1,13 @@
 //! Standalone emergency recovery utility & crash-safe watchdog for Mako Shell (ADR D7).
 //!
 //! Zero dependencies on any shell crate:
-//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s), work area and window shadows,
-//!   and relaunches `explorer.exe` if not running.
-//! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-workarea l,t,r,b]`): sleeps at
-//!   0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores the
-//!   Windows taskbar & work area the moment `mako-shell.exe` exits — even on a forced crash or
-//!   Task Manager termination. With `--restore-shadows` it instead turns Windows' window
-//!   shadows back on (Mako Shell switches them off for the session).
+//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s), work area &
+//!   window animations, and relaunches `explorer.exe` if not running.
+//! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-taskbar] [--restore-workarea l,t,r,b] [--restore-min-animate 0|1]`):
+//!   sleeps at 0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores
+//!   only the requested system state the moment `mako-shell.exe` exits — even on a forced crash or
+//!   Task Manager termination.
+//!   `--restore-shadows` turns Windows' window shadows back on (Mako Shell switches them off).
 
 #[cfg(not(windows))]
 fn main() {
@@ -30,8 +30,9 @@ fn main() {
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SPI_SETDROPSHADOW,
-        SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow, SystemParametersInfoW, WM_CLOSE,
+        ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SPI_SETANIMATION,
+        SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow,
+        SystemParametersInfoW, WM_CLOSE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -106,7 +107,7 @@ fn main() {
             }
         };
 
-        // SAFETY: `rc` is a valid `RECT` matching `SPI_SETWORKAREA`.
+        // SAFETY: `rc` is a valid `RECT` pointer matching `SPI_SETWORKAREA`.
         let _ = unsafe {
             SystemParametersInfoW(
                 SPI_SETWORKAREA,
@@ -130,6 +131,22 @@ fn main() {
         };
     }
 
+    fn restore_min_animate(min_animate: i32) {
+        let mut info = ANIMATIONINFO {
+            cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+            iMinAnimate: min_animate,
+        };
+        // SAFETY: `info` is initialized with its exact `cbSize` for `SPI_SETANIMATION`.
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_SETANIMATION,
+                info.cbSize,
+                Some((&mut info as *mut ANIMATIONINFO).cast::<c_void>()),
+                SPIF_SENDCHANGE,
+            )
+        };
+    }
+
     fn parse_rect(s: &str) -> Option<RECT> {
         let parts: Vec<i32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
         if parts.len() == 4 {
@@ -145,8 +162,10 @@ fn main() {
     }
 
     let mut watch_pid: Option<u32> = None;
+    let mut restore_taskbar_flag = false;
     let mut workarea_rect: Option<RECT> = None;
     let mut restore_shadows = false;
+    let mut restore_min_animate_val: Option<i32> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -154,14 +173,22 @@ fn main() {
                 watch_pid = args.next().and_then(|v| v.parse::<u32>().ok());
             }
             "--restore-shadows" => restore_shadows = true,
+            "--restore-taskbar" => {
+                restore_taskbar_flag = true;
+            }
             "--restore-workarea" => {
                 workarea_rect = args.next().and_then(|v| parse_rect(&v));
+            }
+            "--restore-min-animate" => {
+                restore_min_animate_val = args.next().and_then(|v| v.parse::<i32>().ok());
             }
             _ => {}
         }
     }
 
     // Kernel-wait crash failsafe mode (0% CPU & minimal RAM until `mako-shell.exe` terminates).
+    // Every restoration action is strictly opt-in so taskbar/workarea are never modified when
+    // `replace_taskbar == false`, and a user's `iMinAnimate == 0` preference is never clobbered.
     if let Some(pid) = watch_pid {
         // SAFETY: Trims unused startup pages before blocking in `WaitForSingleObject`.
         unsafe {
@@ -175,12 +202,17 @@ fn main() {
                 WaitForSingleObject(proc_h.0, INFINITE);
             }
         }
-        if restore_shadows {
-            // Shadow-only watcher: the taskbar has its own watcher when it was replaced.
-            restore_window_shadows();
-        } else {
+        if restore_taskbar_flag {
             show_all_taskbars();
-            restore_work_area(workarea_rect);
+        }
+        if let Some(rc) = workarea_rect {
+            restore_work_area(Some(rc));
+        }
+        if let Some(min_anim) = restore_min_animate_val {
+            restore_min_animate(min_anim);
+        }
+        if restore_shadows {
+            restore_window_shadows();
         }
         return;
     }
@@ -239,10 +271,11 @@ fn main() {
         }
     }
 
-    // 3. Ensure all Windows taskbar windows & desktop work area are restored.
+    // 3. Ensure all Windows taskbar windows, desktop work area & window animations are restored.
     show_all_taskbars();
     restore_work_area(workarea_rect);
     restore_window_shadows();
+    restore_min_animate(restore_min_animate_val.unwrap_or(1));
 
     // 4. Relaunch `explorer.exe` if it is not currently running.
     let explorer_pids = find_pids_by_name("explorer.exe");
@@ -252,7 +285,7 @@ fn main() {
     }
 
     println!(
-        "Mako Shell recovery complete (terminated {} leftover mako-shell process(es), taskbar & work area restored).",
+        "Mako Shell recovery complete (terminated {} leftover mako-shell process(es), taskbar, work area & animations restored).",
         remaining.len()
     );
 }
