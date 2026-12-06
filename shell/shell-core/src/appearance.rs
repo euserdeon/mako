@@ -387,11 +387,51 @@ impl GlassPreset {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+/// User-configurable GPU window transition animations controlled from `Settings -> Appearance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowAnimationSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub genie_minimize: bool,
+    #[serde(default = "default_true")]
+    pub top_scale_transitions: bool,
+}
+
+impl Default for WindowAnimationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            genie_minimize: true,
+            top_scale_transitions: true,
+        }
+    }
+}
+
+impl WindowAnimationSettings {
+    pub const fn genie_active(self) -> bool {
+        self.enabled && self.genie_minimize
+    }
+
+    pub const fn top_scale_active(self) -> bool {
+        self.enabled && self.top_scale_transitions
+    }
+
+    pub const fn any_active(self) -> bool {
+        self.enabled && (self.genie_minimize || self.top_scale_transitions)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Appearance {
     pub interface: InterfaceTheme,
     pub accent: AccentColor,
     pub glass: GlassProfile,
+    pub animations: WindowAnimationSettings,
 }
 
 impl Appearance {

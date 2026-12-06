@@ -15,9 +15,9 @@ mod dock_glass;
 #[cfg(windows)]
 mod dock_launch_log;
 #[cfg(windows)]
-mod dwm_capture;
-#[cfg(windows)]
 pub mod dpi;
+#[cfg(windows)]
+mod dwm_capture;
 #[cfg(windows)]
 pub mod finder_fonts;
 #[cfg(windows)]
@@ -45,8 +45,6 @@ mod settings;
 #[cfg(windows)]
 mod settings_shadow;
 #[cfg(windows)]
-mod window_shadows;
-#[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
 pub mod taskbar;
@@ -55,7 +53,11 @@ pub mod tracker;
 #[cfg(windows)]
 pub mod wallpaper;
 #[cfg(windows)]
+pub mod win_anim;
+#[cfg(windows)]
 pub mod window;
+#[cfg(windows)]
+mod window_shadows;
 
 #[cfg(windows)]
 pub use appbar::Win32AppBarHost;
@@ -74,7 +76,9 @@ pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_worki
 #[cfg(windows)]
 pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
-pub use finder_fs::{Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
+pub use finder_fs::{
+    Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs,
+};
 #[cfg(windows)]
 pub use finder_ipc::{DockIpcServer, FinderIpcServer, SettingsIpcServer};
 #[cfg(windows)]
@@ -102,20 +106,23 @@ pub use settings::{default_dock_config_path, run_settings_app};
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
-pub use window_shadows::WindowShadowGuard;
-#[cfg(windows)]
 pub use taskbar::{
     TaskbarEnforceHandle, TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled,
+    shutdown_recovery_watchdog,
 };
 #[cfg(windows)]
 pub use tracker::{
-    AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window,
-    spawn_launch_app, spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_settings,
+    AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
+    spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_settings,
 };
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;
+#[cfg(windows)]
+pub use win_anim::{DockIconTargets, WindowAnimator};
 #[cfg(windows)]
 pub use window::{
     ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,
     FocusReturn, LayeredDockWindow,
 };
+#[cfg(windows)]
+pub use window_shadows::WindowShadowGuard;

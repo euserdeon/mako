@@ -1,14 +1,14 @@
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use shell_core::{MonitorMetrics, ScreenRect};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible,
@@ -81,7 +81,6 @@ impl TaskbarEnforceHandle {
 pub struct TaskbarReplacementGuard {
     active: Arc<Mutex<bool>>,
     original_work_area: Option<ScreenRect>,
-    watcher_spawned: bool,
 }
 
 impl Default for TaskbarReplacementGuard {
@@ -95,7 +94,6 @@ impl TaskbarReplacementGuard {
         Self {
             active: Arc::new(Mutex::new(false)),
             original_work_area: None,
-            watcher_spawned: false,
         }
     }
 
@@ -108,7 +106,7 @@ impl TaskbarReplacementGuard {
     }
 
     /// Hides the Windows taskbar(s), reclaims full screen work area for maximized windows,
-    /// and spawns a 0%-CPU kernel-wait `shell-recovery.exe --watch-pid` failsafe.
+    /// and ensures the unified 0%-CPU kernel-wait `shell-recovery.exe --watch-pid` failsafe is active.
     pub fn activate(&mut self, monitor: MonitorMetrics) {
         if self.original_work_area.is_none() && !monitor.work_area.is_empty() {
             self.original_work_area = Some(monitor.work_area);
@@ -120,9 +118,7 @@ impl TaskbarReplacementGuard {
             *active = true;
         }
 
-        if !self.watcher_spawned {
-            self.watcher_spawned = spawn_recovery_watcher(self.original_work_area);
-        }
+        update_recovery_taskbar(true, self.original_work_area);
     }
 
     /// Gently re-hides `Shell_TrayWnd` if Windows popped it back up (e.g. after Start Menu closed),
@@ -144,6 +140,8 @@ impl TaskbarReplacementGuard {
         if let Some(orig) = self.original_work_area {
             set_work_area(orig);
         }
+        drop(active);
+        update_recovery_taskbar(false, None);
     }
 }
 
@@ -180,7 +178,12 @@ fn set_all_taskbars_visible_impl(visible: bool, async_show: bool) {
     for _ in 0..16 {
         // SAFETY: Iterates sibling top-level secondary taskbar windows.
         let Ok(next) = (unsafe {
-            FindWindowExW(None, Some(prev), w!("Shell_SecondaryTrayWnd"), PCWSTR::null())
+            FindWindowExW(
+                None,
+                Some(prev),
+                w!("Shell_SecondaryTrayWnd"),
+                PCWSTR::null(),
+            )
         }) else {
             break;
         };
@@ -221,36 +224,143 @@ fn set_work_area(rect: ScreenRect) {
     };
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RecoveryPlan {
+    restore_taskbar: bool,
+    restore_workarea: Option<ScreenRect>,
+    restore_min_animate: Option<i32>,
+}
+
+impl RecoveryPlan {
+    const fn needs_watchdog(self) -> bool {
+        self.restore_taskbar
+            || self.restore_workarea.is_some()
+            || self.restore_min_animate.is_some()
+    }
+}
+
+#[derive(Default)]
+struct RecoveryWatchdog {
+    plan: RecoveryPlan,
+    child: Option<Child>,
+}
+
+impl RecoveryWatchdog {
+    fn sync(&mut self) {
+        // Reap exited child if any.
+        if let Some(child) = &mut self.child
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            self.child = None;
+        }
+        if !self.plan.needs_watchdog() {
+            if let Some(mut old) = self.child.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            return;
+        }
+        // Spawn-before-kill so there is never an unprotected gap while toggling settings.
+        let replacement = spawn_recovery_watcher(self.plan);
+        if let Some(new_child) = replacement {
+            let old = self.child.replace(new_child);
+            if let Some(mut old) = old {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+        }
+    }
+}
+
+fn recovery_watchdog() -> &'static Mutex<RecoveryWatchdog> {
+    static WATCHDOG: OnceLock<Mutex<RecoveryWatchdog>> = OnceLock::new();
+    WATCHDOG.get_or_init(|| Mutex::new(RecoveryWatchdog::default()))
+}
+
+pub(crate) fn update_recovery_taskbar(active: bool, original_work_area: Option<ScreenRect>) {
+    let Ok(mut guard) = recovery_watchdog().lock() else {
+        return;
+    };
+    let next = RecoveryPlan {
+        restore_taskbar: active,
+        restore_workarea: if active { original_work_area } else { None },
+        ..guard.plan
+    };
+    if next != guard.plan || (next.needs_watchdog() && guard.child.is_none()) {
+        guard.plan = next;
+        guard.sync();
+    }
+}
+
+pub(crate) fn update_recovery_min_animate(restore_min_animate: Option<i32>) {
+    let Ok(mut guard) = recovery_watchdog().lock() else {
+        return;
+    };
+    let next = RecoveryPlan {
+        restore_min_animate,
+        ..guard.plan
+    };
+    if next != guard.plan || (next.needs_watchdog() && guard.child.is_none()) {
+        guard.plan = next;
+        guard.sync();
+    }
+}
+
+/// Terminates any standing `shell-recovery.exe` watchdog after clean synchronous restoration
+/// during normal shutdown so exit does not trigger duplicate `WM_SETTINGCHANGE` broadcasts.
+pub fn shutdown_recovery_watchdog() {
+    let Ok(mut guard) = recovery_watchdog().lock() else {
+        return;
+    };
+    guard.plan = RecoveryPlan::default();
+    guard.sync();
+}
+
 /// Spawns sibling `shell-recovery.exe --watch-pid <pid>` sleeping on the kernel process handle
-/// (`0%` CPU) so even a forced crash or Task Manager kill immediately restores the Windows taskbar.
-fn spawn_recovery_watcher(original_work_area: Option<ScreenRect>) -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let Some(dir) = exe.parent() else {
-        return false;
-    };
+/// (`0%` CPU) with strictly opt-in restoration flags.
+fn spawn_recovery_watcher(plan: RecoveryPlan) -> Option<Child> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
     let recovery = dir.join("shell-recovery.exe");
     if !recovery.exists() {
-        return false;
+        return None;
     }
 
     let mut cmd = Command::new(recovery);
     cmd.arg("--watch-pid").arg(std::process::id().to_string());
-    if let Some(wa) = original_work_area {
-        cmd.arg("--restore-workarea")
-            .arg(format!("{},{},{},{}", wa.x, wa.y, wa.right(), wa.bottom()));
+    if plan.restore_taskbar {
+        cmd.arg("--restore-taskbar");
+    }
+    if let Some(wa) = plan.restore_workarea {
+        cmd.arg("--restore-workarea").arg(format!(
+            "{},{},{},{}",
+            wa.x,
+            wa.y,
+            wa.right(),
+            wa.bottom()
+        ));
+    }
+    if let Some(min_anim) = plan.restore_min_animate {
+        cmd.arg("--restore-min-animate").arg(min_anim.to_string());
     }
     cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().is_ok()
+    cmd.spawn().ok()
 }
 
 /// Returns `true` if `MakoShell` is registered in the current user's Windows startup Run key.
 pub fn is_autostart_enabled() -> bool {
     let mut hkey = HKEY::default();
     // SAFETY: Read-only registry open on current user's `Run` key.
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_QUERY_VALUE, &mut hkey) }
-        .is_err()
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    }
+    .is_err()
     {
         return false;
     }
@@ -266,12 +376,20 @@ pub fn is_autostart_enabled() -> bool {
 pub fn set_autostart_enabled(enabled: bool) -> Result<(), PortError> {
     let mut hkey = HKEY::default();
     // SAFETY: Opens per-user `Run` key (requires zero Administrator privileges).
-    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_SET_VALUE, &mut hkey) }
-        .ok()
-        .map_err(|e| PortError::OsError {
-            op: "RegOpenKeyExW(HKCU\\...\\Run)",
-            message: e.to_string(),
-        })?;
+    unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    }
+    .ok()
+    .map_err(|e| PortError::OsError {
+        op: "RegOpenKeyExW(HKCU\\...\\Run)",
+        message: e.to_string(),
+    })?;
     let key = OwnedRegKey(hkey);
 
     if enabled {

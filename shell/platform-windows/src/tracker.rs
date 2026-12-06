@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use shell_ipc::{
 };
 use shell_ports::{AppLauncher, PortError, WindowTracker};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -32,10 +32,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE,
     GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    OBJID_WINDOW, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow,
-    ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    OBJID_WINDOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNORMAL, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -272,6 +273,11 @@ pub fn spawn_notify_settings(appearance: Appearance) {
         });
 }
 
+/// Handoff states shared between `activate_window` and the `WindowAnimator` Genie restore.
+pub(crate) const RESTORE_SIGNAL_PENDING: u8 = 0;
+pub(crate) const RESTORE_SIGNAL_READY: u8 = 1;
+pub(crate) const RESTORE_SIGNAL_ABORTED: u8 = 2;
+
 /// Win32 implementation of `WindowTracker` and `AppLauncher`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32WindowTracker;
@@ -297,6 +303,65 @@ impl Win32WindowTracker {
         if let Err(err) = worker {
             trace.record(format_args!("activation worker spawn failed: {err}"));
         }
+    }
+
+    /// Dock click on a minimized app whose Genie restore is playing: restores and activates it
+    /// on a worker, then tells the animation whether the real window is up (`READY`) or not.
+    pub(crate) fn focus_from_dock_with_signal(
+        &self,
+        id: WindowId,
+        trace: DockLaunchTrace,
+        restore_signal: Arc<AtomicU8>,
+    ) {
+        grant_foreground_for_click();
+        let signal = Arc::clone(&restore_signal);
+        let worker = std::thread::Builder::new()
+            .name("mako-dock-activate".into())
+            .spawn(move || {
+                if !activate_window(id, Some(trace)) {
+                    signal.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+                    return;
+                }
+                // Let the restored app handle its show/activate messages and paint, and wait one
+                // DWM composition pass, before the Genie overlay retires: no one-frame blink.
+                let hwnd = HWND(id.0 as *mut c_void);
+                // SAFETY: Bounded, hang-aware no-op round trip and a compositor sync.
+                unsafe {
+                    let _ = SendMessageTimeoutW(
+                        hwnd,
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        120,
+                        None,
+                    );
+                    let _ = DwmFlush();
+                }
+                signal.store(RESTORE_SIGNAL_READY, Ordering::Release);
+            });
+        if let Err(err) = worker {
+            trace.record(format_args!("activation worker spawn failed: {err}"));
+            restore_signal.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+        }
+    }
+
+    pub fn is_window_minimized(&self, id: WindowId) -> bool {
+        let hwnd = HWND(id.0 as *mut c_void);
+        if hwnd.is_invalid() {
+            return false;
+        }
+        // SAFETY: Read-only iconic state check.
+        unsafe { IsIconic(hwnd) }.as_bool()
+    }
+
+    pub fn minimize_window_async(&self, id: WindowId) {
+        let hwnd = HWND(id.0 as *mut c_void);
+        if hwnd.is_invalid() {
+            return;
+        }
+        // SAFETY: Non-blocking async minimize so a hung target app never stalls the Dock UI thread.
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
     }
 }
 

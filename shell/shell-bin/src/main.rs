@@ -16,8 +16,8 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 mod windows_app {
-    use std::path::PathBuf;
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, SyncSender};
     use std::sync::{Arc, OnceLock};
@@ -25,12 +25,13 @@ mod windows_app {
 
     use anyhow::Context;
     use platform_windows::{
-        AsyncWindowTracker, ContextMenuAction, ContextMenuState, DockIpcServer, DockLaunchTrace,
-        DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay,
-        LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard, WindowShadowGuard, Win32AppBarHost,
-        Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
-        enable_per_monitor_v2, is_active_window, is_autostart_enabled, primary_monitor_metrics,
-        run_probe_dwm_visual, set_autostart_enabled, spawn_launch_app, spawn_notify_settings,
+        AsyncWindowTracker, ContextMenuAction, ContextMenuState, DockIconTargets, DockIpcServer,
+        DockLaunchTrace, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon,
+        GpuDockOverlay, LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard,
+        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
+        WinEventHookGuard, WindowAnimator, WindowShadowGuard, enable_per_monitor_v2,
+        is_active_window, is_autostart_enabled, primary_monitor_metrics, run_probe_dwm_visual,
+        set_autostart_enabled, shutdown_recovery_watchdog, spawn_launch_app, spawn_notify_settings,
         spawn_open_or_launch_finder, spawn_open_settings, windows_apps_use_dark_theme,
     };
     use shell_core::{
@@ -307,6 +308,8 @@ mod windows_app {
         ui: DockUiState,
         scene: DockRenderScene,
         tracker: Win32WindowTracker,
+        icon_targets: DockIconTargets,
+        window_animator: WindowAnimator,
         icons: Win32IconProvider,
         icon_keys: Vec<String>,
         icon_key_hashes: Vec<u64>,
@@ -478,10 +481,53 @@ mod windows_app {
             if self.settings_save_after.is_some() {
                 self.save_config();
             }
+            self.window_animator.shutdown();
             self.win_hooks = None;
             self.window_sync = None;
             self.taskbar.restore();
+            shutdown_recovery_watchdog();
             window.request_quit();
+        }
+
+        fn icon_screen_rect(&self, idx: usize) -> ScreenRect {
+            if let Some(slot) = self.scene.icons.get(idx) {
+                ScreenRect::new(
+                    self.window_rect.x + slot.rect.x.round() as i32,
+                    self.window_rect.y + slot.rect.y.round() as i32,
+                    slot.rect.width.round().max(1.0) as i32,
+                    slot.rect.height.round().max(1.0) as i32,
+                )
+            } else {
+                let pill = self.scene.pill_rect;
+                let size = self.theme.base_icon_size.round().max(32.0) as i32;
+                ScreenRect::new(
+                    self.window_rect.x + pill.center_x().round() as i32 - size / 2,
+                    self.window_rect.y + pill.center_y().round() as i32 - size / 2,
+                    size,
+                    size,
+                )
+            }
+        }
+
+        fn sync_icon_targets(&self) {
+            let mut by_window = HashMap::with_capacity(self.model.items().len() * 2);
+            let mut by_app = HashMap::with_capacity(self.model.items().len());
+            for (idx, item) in self.model.items().iter().enumerate() {
+                let rect = self.icon_screen_rect(idx);
+                by_app.insert(item.app_id.to_ascii_lowercase(), rect);
+                for &win_id in &item.windows {
+                    by_window.insert(win_id, rect);
+                }
+            }
+            let pill = self.scene.pill_rect;
+            let size = self.theme.base_icon_size.round().max(32.0) as i32;
+            let pill_center = ScreenRect::new(
+                self.window_rect.x + pill.center_x().round() as i32 - size / 2,
+                self.window_rect.y + pill.center_y().round() as i32 - size / 2,
+                size,
+                size,
+            );
+            self.icon_targets.update(by_window, by_app, pill_center);
         }
 
         fn install_gpu_hit_region(&mut self, window: &mut LayeredDockWindow, force_tight: bool) {
@@ -538,7 +584,10 @@ mod windows_app {
             if !self.leaving_icons.is_empty() {
                 let scene = &self.scene;
                 self.leaving_icons.retain(|app_id, _| {
-                    scene.icons.iter().any(|slot| slot.leaving.as_deref() == Some(app_id))
+                    scene
+                        .icons
+                        .iter()
+                        .any(|slot| slot.leaving.as_deref() == Some(app_id))
                 });
             }
 
@@ -605,6 +654,9 @@ mod windows_app {
                     diag_log(&format!("present failed: {err}"));
                 }
                 self.install_gpu_hit_region(window, false);
+                if !self.is_hovering && !self.is_animating {
+                    self.sync_icon_targets();
+                }
                 return;
             }
 
@@ -617,13 +669,16 @@ mod windows_app {
             TidalGlassDockRenderer::render_gpu_layers(
                 &self.scene,
                 &self.theme,
-                self.scene.icons.iter().map(|slot| match slot.leaving.as_deref() {
-                    Some(app_id) => self.leaving_icons.get(app_id).map(|(_, bmp, _)| bmp),
-                    None => self
-                        .icon_keys
-                        .get(slot.item_index)
-                        .and_then(|key| self.icons.get_cached(key)),
-                }),
+                self.scene
+                    .icons
+                    .iter()
+                    .map(|slot| match slot.leaving.as_deref() {
+                        Some(app_id) => self.leaving_icons.get(app_id).map(|(_, bmp, _)| bmp),
+                        None => self
+                            .icon_keys
+                            .get(slot.item_index)
+                            .and_then(|key| self.icons.get_cached(key)),
+                    }),
                 &mut self.hit_mask,
                 &mut self.frame_buf,
             );
@@ -656,6 +711,9 @@ mod windows_app {
                 hit_w.max(16),
                 (hit_bottom - hit_y).max(16),
             ));
+            if !self.is_hovering && !self.is_animating {
+                self.sync_icon_targets();
+            }
         }
 
         fn wake_animation(&mut self, window: &mut LayeredDockWindow) {
@@ -695,6 +753,7 @@ mod windows_app {
             let previous_mode = self.theme.mode;
             if self.appearance != appearance {
                 self.appearance = appearance;
+                self.window_animator.apply_settings(appearance.animations);
                 self.settings_save_after = Some(Instant::now() + Duration::from_millis(180));
             }
             let theme = DockTheme::from_mode(next_mode)
@@ -895,9 +954,28 @@ mod windows_app {
                         let is_finder = Self::is_finder(item);
                         let focus_return = window.focus_return();
                         let finder_window = item.primary_window();
+                        let icon_rect = self.icon_screen_rect(idx);
                         self.ui.trigger_bounce(idx);
                         self.wake_animation(window);
                         if is_finder {
+                            if let Some(win_id) = finder_window {
+                                if self.tracker.is_window_minimized(win_id) {
+                                    if self
+                                        .window_animator
+                                        .try_start_dock_restore(win_id, icon_rect, trace)
+                                    {
+                                        return;
+                                    }
+                                } else if is_active_window(win_id) {
+                                    let tracker = self.tracker;
+                                    self.window_animator.start_dock_minimize(
+                                        win_id,
+                                        icon_rect,
+                                        Box::new(move || tracker.minimize_window_async(win_id)),
+                                    );
+                                    return;
+                                }
+                            }
                             let initial_dir = self
                                 .model
                                 .items()
@@ -949,10 +1027,34 @@ mod windows_app {
                                     spawn_launch_app(exec, args, trace, focus_return);
                                 }
                                 DockCommand::FocusOrToggleWindow(win_id) => {
-                                    self.tracker.focus_from_dock(win_id, trace);
+                                    // Genie: a minimized app pours back out of its icon, and
+                                    // the active app is sucked into it; otherwise plain focus.
+                                    if self.tracker.is_window_minimized(win_id) {
+                                        if !self
+                                            .window_animator
+                                            .try_start_dock_restore(win_id, icon_rect, trace)
+                                        {
+                                            self.tracker.focus_from_dock(win_id, trace);
+                                        }
+                                    } else if is_active_window(win_id) {
+                                        let tracker = self.tracker;
+                                        self.window_animator.start_dock_minimize(
+                                            win_id,
+                                            icon_rect,
+                                            Box::new(move || tracker.minimize_window_async(win_id)),
+                                        );
+                                    } else {
+                                        self.tracker.focus_from_dock(win_id, trace);
+                                    }
                                 }
                                 DockCommand::CloseWindow(win_id) => {
-                                    let _ = self.tracker.close_window(win_id);
+                                    let tracker = self.tracker;
+                                    self.window_animator.notify_dock_close(
+                                        win_id,
+                                        Box::new(move || {
+                                            let _ = tracker.close_window(win_id);
+                                        }),
+                                    );
                                 }
                                 DockCommand::PinChanged => self.save_config(),
                                 DockCommand::ExitShell => self.shutdown_before_exit(window),
@@ -1062,7 +1164,13 @@ mod windows_app {
                                 && let Some(win_id) =
                                     self.model.items().get(idx).and_then(|i| i.primary_window())
                             {
-                                let _ = self.tracker.close_window(win_id);
+                                let tracker = self.tracker;
+                                self.window_animator.notify_dock_close(
+                                    win_id,
+                                    Box::new(move || {
+                                        let _ = tracker.close_window(win_id);
+                                    }),
+                                );
                             }
                         }
                         ContextMenuAction::ToggleReplaceTaskbar => {
@@ -1284,6 +1392,10 @@ mod windows_app {
         let mut icons = Win32IconProvider::new();
         icons.attach_async_loader(window.hwnd());
 
+        let icon_targets = DockIconTargets::new();
+        let mut window_animator = WindowAnimator::new(window.dock_hwnd_raw(), icon_targets.clone());
+        window_animator.apply_settings(appearance.animations);
+
         let mut app = DockApp {
             shell_pid,
             config_path,
@@ -1299,6 +1411,8 @@ mod windows_app {
             ui,
             scene: initial_scene,
             tracker,
+            icon_targets,
+            window_animator,
             icons,
             icon_keys: Vec::with_capacity(16),
             icon_key_hashes: Vec::with_capacity(16),
@@ -1346,6 +1460,7 @@ mod windows_app {
         // 8. Present initial Dock frame (keep hot render pages resident — no working-set eviction
         //    so the very first hover & right-click are 100% page-fault free!) and enter event loop.
         app.render_and_present(&mut window);
+        app.sync_icon_targets();
         diag_log(&format!(
             "started: monitor={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} gpu_icons={}",
             app.monitor.screen_rect,
