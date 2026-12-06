@@ -1,0 +1,843 @@
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::{Language, LanguagePreference, ui_strings};
+use crate::window::{IconBitmap, WindowId};
+
+/// Controls visibility of the battery indicator in the top menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryDisplayMode {
+    /// Automatically show only on laptops / devices with a battery.
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// Persistent configuration for the Mako top menu bar, embedded inside `dock.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuBarConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Show the menu bar on all connected monitors (secondary monitors subtly dimmed until focused).
+    #[serde(default = "default_true")]
+    pub multi_monitor: bool,
+    #[serde(default)]
+    pub show_battery: BatteryDisplayMode,
+    #[serde(default)]
+    pub show_battery_percentage: bool,
+    /// `None` = follow Windows regional 12h/24h format, `Some(true)` = 24h, `Some(false)` = 12h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_24h: Option<bool>,
+    #[serde(default)]
+    pub language: LanguagePreference,
+    #[serde(default = "default_true")]
+    pub auto_hide_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub search_hotkey_enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for MenuBarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            multi_monitor: true,
+            show_battery: BatteryDisplayMode::Auto,
+            show_battery_percentage: false,
+            clock_24h: None,
+            language: LanguagePreference::Auto,
+            auto_hide_fullscreen: true,
+            search_hotkey_enabled: true,
+        }
+    }
+}
+
+/// Left-side menus on the top menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopBarMenuKind {
+    Mako,
+    App,
+    File,
+    Edit,
+    View,
+    Go,
+    Window,
+    Help,
+}
+
+impl TopBarMenuKind {
+    pub const ALL: [Self; 8] = [
+        Self::Mako,
+        Self::App,
+        Self::File,
+        Self::Edit,
+        Self::View,
+        Self::Go,
+        Self::Window,
+        Self::Help,
+    ];
+}
+
+/// Right-side system status and control items (left to right).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopBarSystemItem {
+    Battery,
+    Network,
+    Search,
+    ControlCenter,
+    Clock,
+}
+
+impl TopBarSystemItem {
+    pub const ALL: [Self; 5] = [
+        Self::Battery,
+        Self::Network,
+        Self::Search,
+        Self::ControlCenter,
+        Self::Clock,
+    ];
+}
+
+/// Unique identifier for any interactive trigger on the top menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopBarItemId {
+    Left(TopBarMenuKind),
+    Right(TopBarSystemItem),
+}
+
+/// A window belonging to the currently active application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAppWindow {
+    pub id: WindowId,
+    pub title: String,
+    pub is_focused: bool,
+    pub is_minimized: bool,
+}
+
+/// Snapshot of the currently focused application shown in the top menu bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAppInfo {
+    pub app_id: String,
+    pub display_name: String,
+    pub exe_path: String,
+    pub hwnd: Option<WindowId>,
+    pub pid: u32,
+    pub is_finder_or_desktop: bool,
+    pub windows: Vec<ActiveAppWindow>,
+}
+
+impl Default for ActiveAppInfo {
+    fn default() -> Self {
+        Self::finder_desktop()
+    }
+}
+
+impl ActiveAppInfo {
+    pub fn finder_desktop() -> Self {
+        Self {
+            app_id: "mako-finder".to_string(),
+            display_name: "Finder".to_string(),
+            exe_path: "mako-finder.exe".to_string(),
+            hwnd: None,
+            pid: 0,
+            is_finder_or_desktop: true,
+            windows: Vec::new(),
+        }
+    }
+}
+
+/// Windows power plan / energy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PowerMode {
+    PowerSaver,
+    #[default]
+    Balanced,
+    HighPerformance,
+}
+
+/// Live system battery status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryStatus {
+    pub present: bool,
+    pub percent: u8,
+    pub ac_online: bool,
+    pub charging: bool,
+    pub remaining_secs: Option<u32>,
+    pub power_mode: PowerMode,
+}
+
+impl Default for BatteryStatus {
+    fn default() -> Self {
+        Self {
+            present: false,
+            percent: 100,
+            ac_online: true,
+            charging: false,
+            remaining_secs: None,
+            power_mode: PowerMode::Balanced,
+        }
+    }
+}
+
+impl BatteryStatus {
+    pub const fn is_critical(&self) -> bool {
+        self.present && !self.ac_online && self.percent <= 15
+    }
+
+    pub const fn should_show(&self, mode: BatteryDisplayMode) -> bool {
+        match mode {
+            BatteryDisplayMode::Auto => self.present,
+            BatteryDisplayMode::Always => true,
+            BatteryDisplayMode::Never => false,
+        }
+    }
+}
+
+/// Network transport state reflected in the top menu bar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NetworkKind {
+    Wifi { ssid: String, signal_pct: u8 },
+    Ethernet,
+    #[default]
+    Disconnected,
+}
+
+/// A discovered nearby Wi-Fi network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal_pct: u8,
+    pub secured: bool,
+    pub connected: bool,
+}
+
+/// Live network state for the Wi-Fi / Network icon and panel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkStatus {
+    pub kind: NetworkKind,
+    pub wifi_enabled: bool,
+    pub wifi_supported: bool,
+    pub available_networks: Vec<WifiNetwork>,
+}
+
+/// Active audio output endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Live media session metadata (SMTC / Now Playing).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaPlaybackState {
+    pub active: bool,
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub thumbnail: Option<IconBitmap>,
+}
+
+/// Aggregated state for the Control Center glass panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlCenterState {
+    pub wifi_enabled: bool,
+    pub wifi_label: String,
+    pub bluetooth_available: bool,
+    pub bluetooth_enabled: bool,
+    pub dnd_enabled: bool,
+    pub brightness: Option<u8>,
+    pub volume: u8,
+    pub muted: bool,
+    pub audio_devices: Vec<AudioDevice>,
+    pub media: MediaPlaybackState,
+}
+
+impl Default for ControlCenterState {
+    fn default() -> Self {
+        Self {
+            wifi_enabled: false,
+            wifi_label: String::new(),
+            bluetooth_available: false,
+            bluetooth_enabled: false,
+            dnd_enabled: false,
+            brightness: None,
+            volume: 50,
+            muted: false,
+            audio_devices: Vec::new(),
+            media: MediaPlaybackState::default(),
+        }
+    }
+}
+
+/// Formats the compact top-bar clock string (`Qua 1 Abr  09:41` or `Wed Apr 1  9:41 AM`).
+pub fn format_menu_bar_clock(
+    month: u8,
+    day: u8,
+    weekday_sun0: u8,
+    hour24: u8,
+    minute: u8,
+    lang: Language,
+    use_24h: bool,
+) -> String {
+    let s = ui_strings(lang);
+    let wd = s.weekdays_short[(weekday_sun0 as usize) % 7];
+    let mo = s.months_short[(month.saturating_sub(1) as usize) % 12];
+    let time_part = if use_24h {
+        format!("{hour24:02}:{minute:02}")
+    } else {
+        let suffix = if hour24 < 12 { "AM" } else { "PM" };
+        let h12 = match hour24 % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{h12}:{minute:02} {suffix}")
+    };
+    match lang {
+        Language::PtBr => format!("{wd} {day} {mo}  {time_part}"),
+        Language::EnUs => format!("{wd} {mo} {day}  {time_part}"),
+    }
+}
+
+/// Formats a full localized date heading for the Calendar popover (e.g. `Quarta-feira, 1 de Abril`).
+pub fn format_calendar_heading(
+    month: u8,
+    day: u8,
+    weekday_sun0: u8,
+    lang: Language,
+) -> String {
+    let s = ui_strings(lang);
+    let wd = s.weekdays_full[(weekday_sun0 as usize) % 7];
+    let mo = s.months_full[(month.saturating_sub(1) as usize) % 12];
+    match lang {
+        Language::PtBr => format!("{wd}, {day} de {mo}"),
+        Language::EnUs => format!("{wd}, {mo} {day}"),
+    }
+}
+
+/// Formats estimated remaining battery time (e.g. `"3h 42min"`).
+pub fn format_remaining_time(secs: u32) -> String {
+    let total_mins = secs / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else {
+        format!("{mins} min")
+    }
+}
+
+/// Pure Gregorian calendar math for the monthly mini-calendar grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarCell {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub in_current_month: bool,
+    pub is_today: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarMonth {
+    pub year: i32,
+    pub month: u8,
+    pub cells: [CalendarCell; 42],
+}
+
+impl CalendarMonth {
+    pub const fn is_leap_year(year: i32) -> bool {
+        (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    }
+
+    pub const fn days_in_month(year: i32, month: u8) -> u8 {
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if Self::is_leap_year(year) {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 30,
+        }
+    }
+
+    /// Sakamoto's algorithm: returns `0 = Sunday .. 6 = Saturday`.
+    pub const fn weekday_sun0(year: i32, month: u8, day: u8) -> u8 {
+        const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+        let y = if month < 3 { year - 1 } else { year };
+        let m = if month >= 1 && month <= 12 {
+            month as usize - 1
+        } else {
+            0
+        };
+        let wd = (y + y / 4 - y / 100 + y / 400 + OFFSETS[m] + day as i32) % 7;
+        let normalized = if wd < 0 { wd + 7 } else { wd };
+        normalized as u8
+    }
+
+    pub const fn prev_month(year: i32, month: u8) -> (i32, u8) {
+        if month <= 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        }
+    }
+
+    pub const fn next_month(year: i32, month: u8) -> (i32, u8) {
+        if month >= 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        }
+    }
+
+    pub fn build(year: i32, month: u8, today: (i32, u8, u8)) -> Self {
+        let month = month.clamp(1, 12);
+        let first_wd = Self::weekday_sun0(year, month, 1) as usize;
+        let days_this = Self::days_in_month(year, month);
+        let (prev_y, prev_m) = Self::prev_month(year, month);
+        let days_prev = Self::days_in_month(prev_y, prev_m);
+        let (next_y, next_m) = Self::next_month(year, month);
+
+        let mut cells = [CalendarCell {
+            year,
+            month,
+            day: 1,
+            in_current_month: false,
+            is_today: false,
+        }; 42];
+
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let (cy, cm, cd, in_curr) = if i < first_wd {
+                let d = days_prev - (first_wd - 1 - i) as u8;
+                (prev_y, prev_m, d, false)
+            } else if i < first_wd + days_this as usize {
+                let d = (i - first_wd + 1) as u8;
+                (year, month, d, true)
+            } else {
+                let d = (i - first_wd - days_this as usize + 1) as u8;
+                (next_y, next_m, d, false)
+            };
+            *cell = CalendarCell {
+                year: cy,
+                month: cm,
+                day: cd,
+                in_current_month: in_curr,
+                is_today: (cy, cm, cd) == today,
+            };
+        }
+
+        Self { year, month, cells }
+    }
+}
+
+/// Spotlight universal search item category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightItemKind {
+    Calculator,
+    App,
+    Folder,
+    RecentFile,
+}
+
+/// Single searchable/launchable entry in Mako Universal Search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotlightItem {
+    pub kind: SpotlightItemKind,
+    pub title: String,
+    pub subtitle: String,
+    pub target: String,
+}
+
+/// Case-insensitive fuzzy match scorer for Spotlight search (`None` = no match).
+pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    let q: Vec<char> = query
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let cand_lower = candidate.to_lowercase();
+    let cand_chars: Vec<char> = cand_lower.chars().collect();
+
+    if cand_lower == query.trim().to_lowercase() {
+        return Some(10_000);
+    }
+    if cand_lower.starts_with(&query.trim().to_lowercase()) {
+        return Some(6_000 - cand_chars.len() as i32);
+    }
+    if let Some(pos) = cand_lower.find(&query.trim().to_lowercase()) {
+        let word_bonus = if pos == 0
+            || matches!(
+                cand_lower.as_bytes().get(pos.saturating_sub(1)),
+                Some(b' ' | b'-' | b'_' | b'\\')
+            ) {
+            1_200
+        } else {
+            0
+        };
+        return Some(3_000 + word_bonus - pos as i32 * 10 - cand_chars.len() as i32);
+    }
+
+    // Subsequence fuzzy match with consecutive & word-boundary bonuses.
+    let mut qi = 0;
+    let mut score = 500i32;
+    let mut prev_match: Option<usize> = None;
+    for (ci, &ch) in cand_chars.iter().enumerate() {
+        if ch == q[qi] {
+            if let Some(pm) = prev_match {
+                if ci == pm + 1 {
+                    score += 80;
+                } else {
+                    score -= ((ci - pm) as i32).min(40);
+                }
+            }
+            if ci == 0 || matches!(cand_chars[ci - 1], ' ' | '-' | '_' | '\\' | '/') {
+                score += 60;
+            }
+            prev_match = Some(ci);
+            qi += 1;
+            if qi == q.len() {
+                return Some(score - cand_chars.len() as i32);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates safe arithmetic expressions for Spotlight quick calculations.
+///
+/// Supports `+`, `-`, `*`, `x`, `×`, `/`, `÷`, `%`, `^`, parentheses, unary `+`/`-`,
+/// `sqrt(...)`, `pi`, `e`, and natural percentage phrasing like `15% de 240` or `15% of 240`.
+pub fn evaluate_calculator_expr(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+
+    // Require at least one digit and either an operator, parentheses, or math function so
+    // plain numbers or app names like "7-Zip" aren't spuriously hijacked as calculations.
+    let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
+    if !has_digit {
+        return None;
+    }
+
+    // Normalize friendly percentage forms: "15% de 240" or "15% of 240" -> "(15/100)*240".
+    let lower = trimmed.to_lowercase();
+    let normalized = if let Some(idx) = lower.find("% de ").or_else(|| lower.find("% of ")) {
+        let lhs = trimmed[..idx].trim();
+        let rhs = trimmed[idx + 5..].trim();
+        format!("(({lhs})/100)*({rhs})")
+    } else {
+        trimmed
+            .replace(['×', '·'], "*")
+            .replace('÷', "/")
+            .replace(',', ".")
+    };
+
+    let tokens = tokenize_calc(&normalized)?;
+    // Require at least one operator/function to count as an active expression.
+    let has_op = tokens.iter().any(|t| {
+        matches!(
+            t,
+            CalcToken::Plus
+                | CalcToken::Minus
+                | CalcToken::Star
+                | CalcToken::Slash
+                | CalcToken::Percent
+                | CalcToken::Caret
+                | CalcToken::Sqrt
+        )
+    });
+    if !has_op {
+        return None;
+    }
+
+    let mut parser = CalcParser {
+        tokens: &tokens,
+        pos: 0,
+    };
+    let val = parser.parse_expr()?;
+    if parser.pos != tokens.len() || !val.is_finite() {
+        return None;
+    }
+
+    Some(format_calc_number(val))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CalcToken {
+    Num(f64),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    LParen,
+    RParen,
+    Sqrt,
+}
+
+fn tokenize_calc(s: &str) -> Option<Vec<CalcToken>> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_digit() || b == b'.' {
+            let start = i;
+            let mut dots = 0;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                if bytes[i] == b'.' {
+                    dots += 1;
+                }
+                i += 1;
+            }
+            if dots > 1 {
+                return None;
+            }
+            let num: f64 = s[start..i].parse().ok()?;
+            out.push(CalcToken::Num(num));
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word = s[start..i].to_ascii_lowercase();
+            match word.as_str() {
+                "sqrt" => out.push(CalcToken::Sqrt),
+                "pi" => out.push(CalcToken::Num(std::f64::consts::PI)),
+                "e" => out.push(CalcToken::Num(std::f64::consts::E)),
+                "x" => out.push(CalcToken::Star),
+                _ => return None,
+            }
+            continue;
+        }
+        match b {
+            b'+' => out.push(CalcToken::Plus),
+            b'-' => out.push(CalcToken::Minus),
+            b'*' => out.push(CalcToken::Star),
+            b'/' => out.push(CalcToken::Slash),
+            b'%' => out.push(CalcToken::Percent),
+            b'^' => out.push(CalcToken::Caret),
+            b'(' => out.push(CalcToken::LParen),
+            b')' => out.push(CalcToken::RParen),
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+struct CalcParser<'a> {
+    tokens: &'a [CalcToken],
+    pos: usize,
+}
+
+impl CalcParser<'_> {
+    fn peek(&self) -> Option<CalcToken> {
+        self.tokens.get(self.pos).copied()
+    }
+
+    fn parse_expr(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_term()?;
+        while let Some(tok) = self.peek() {
+            match tok {
+                CalcToken::Plus => {
+                    self.pos += 1;
+                    lhs += self.parse_term()?;
+                }
+                CalcToken::Minus => {
+                    self.pos += 1;
+                    lhs -= self.parse_term()?;
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_power()?;
+        while let Some(tok) = self.peek() {
+            match tok {
+                CalcToken::Star => {
+                    self.pos += 1;
+                    lhs *= self.parse_power()?;
+                }
+                CalcToken::Slash => {
+                    self.pos += 1;
+                    let rhs = self.parse_power()?;
+                    if rhs.abs() < f64::EPSILON {
+                        return None;
+                    }
+                    lhs /= rhs;
+                }
+                CalcToken::Percent => {
+                    self.pos += 1;
+                    // Trailing `%` scales by 0.01 unless followed by a rhs number for modulo.
+                    if matches!(
+                        self.peek(),
+                        Some(CalcToken::Num(_) | CalcToken::LParen | CalcToken::Sqrt)
+                    ) {
+                        let rhs = self.parse_power()?;
+                        if rhs.abs() < f64::EPSILON {
+                            return None;
+                        }
+                        lhs %= rhs;
+                    } else {
+                        lhs *= 0.01;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_power(&mut self) -> Option<f64> {
+        let base = self.parse_unary()?;
+        if matches!(self.peek(), Some(CalcToken::Caret)) {
+            self.pos += 1;
+            let exp = self.parse_power()?;
+            Some(base.powf(exp))
+        } else {
+            Some(base)
+        }
+    }
+
+    fn parse_unary(&mut self) -> Option<f64> {
+        match self.peek()? {
+            CalcToken::Plus => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            CalcToken::Minus => {
+                self.pos += 1;
+                Some(-self.parse_unary()?)
+            }
+            CalcToken::Sqrt => {
+                self.pos += 1;
+                let v = self.parse_primary()?;
+                if v < 0.0 { None } else { Some(v.sqrt()) }
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<f64> {
+        match self.peek()? {
+            CalcToken::Num(n) => {
+                self.pos += 1;
+                Some(n)
+            }
+            CalcToken::LParen => {
+                self.pos += 1;
+                let inner = self.parse_expr()?;
+                if matches!(self.peek(), Some(CalcToken::RParen)) {
+                    self.pos += 1;
+                    Some(inner)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn format_calc_number(val: f64) -> String {
+    let rounded = val.round();
+    if (val - rounded).abs() < 1e-9 && val.abs() < 1e15 {
+        format!("{}", rounded as i64)
+    } else {
+        let s = format!("{val:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_formats_localized_date_and_time() {
+        assert_eq!(
+            format_menu_bar_clock(4, 1, 3, 9, 41, Language::PtBr, true),
+            "Qua 1 Abr  09:41"
+        );
+        assert_eq!(
+            format_menu_bar_clock(4, 1, 3, 9, 41, Language::EnUs, false),
+            "Wed Apr 1  9:41 AM"
+        );
+        assert_eq!(
+            format_menu_bar_clock(12, 25, 5, 14, 5, Language::EnUs, false),
+            "Fri Dec 25  2:05 PM"
+        );
+    }
+
+    #[test]
+    fn calendar_month_handles_leap_years_and_today() {
+        assert!(CalendarMonth::is_leap_year(2024));
+        assert!(!CalendarMonth::is_leap_year(2026));
+        assert_eq!(CalendarMonth::days_in_month(2024, 2), 29);
+        assert_eq!(CalendarMonth::days_in_month(2026, 2), 28);
+        // 2026-04-01 is Wednesday (3)
+        assert_eq!(CalendarMonth::weekday_sun0(2026, 4, 1), 3);
+
+        let cal = CalendarMonth::build(2026, 4, (2026, 4, 1));
+        assert_eq!(cal.cells[3].day, 1);
+        assert!(cal.cells[3].in_current_month);
+        assert!(cal.cells[3].is_today);
+        assert!(!cal.cells[2].in_current_month);
+        assert_eq!(cal.cells[2].day, 31); // March 31
+    }
+
+    #[test]
+    fn calculator_evaluates_expressions_and_ignores_app_names() {
+        assert_eq!(evaluate_calculator_expr("24 * 18"), Some("432".to_string()));
+        assert_eq!(
+            evaluate_calculator_expr("(150 + 30) / 4"),
+            Some("45".to_string())
+        );
+        assert_eq!(evaluate_calculator_expr("2^10"), Some("1024".to_string()));
+        assert_eq!(
+            evaluate_calculator_expr("15% de 240"),
+            Some("36".to_string())
+        );
+        assert_eq!(
+            evaluate_calculator_expr("sqrt(81) + 1"),
+            Some("10".to_string())
+        );
+        assert_eq!(evaluate_calculator_expr("7-Zip"), None);
+        assert_eq!(evaluate_calculator_expr("Finder"), None);
+        assert_eq!(evaluate_calculator_expr("10 / 0"), None);
+    }
+
+    #[test]
+    fn fuzzy_matcher_ranks_prefix_higher_than_subsequence() {
+        let exact = fuzzy_score("finder", "Finder").unwrap();
+        let prefix = fuzzy_score("fin", "Finder").unwrap();
+        let subseq = fuzzy_score("fdr", "Finder").unwrap();
+        assert!(exact > prefix);
+        assert!(prefix > subseq);
+        assert!(fuzzy_score("xyz", "Finder").is_none());
+    }
+}

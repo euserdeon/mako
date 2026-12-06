@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::menu_bar::MenuBarConfig;
 use crate::policy::should_show_in_dock;
 use crate::theme::DockThemeMode;
 use crate::window::{WindowId, WindowInfo, display_name_from_exe, normalize_app_id};
@@ -37,10 +38,12 @@ pub struct DockConfig {
     pub reserve_appbar: bool,
     #[serde(default = "default_replace_taskbar")]
     pub replace_taskbar: bool,
+    #[serde(default)]
+    pub menu_bar: MenuBarConfig,
 }
 
 const fn default_config_version() -> u32 {
-    4
+    5
 }
 
 const fn default_icon_size() -> f32 {
@@ -98,6 +101,7 @@ impl DockConfig {
             max_magnification: default_max_magnification(),
             reserve_appbar: false,
             replace_taskbar: default_replace_taskbar(),
+            menu_bar: MenuBarConfig::default(),
         }
     }
 
@@ -117,14 +121,15 @@ impl DockConfig {
                 source,
             })?;
             let mut cfg = Self::from_json_str(&text)?;
-            if cfg.version < 4 {
+            if cfg.version < 5 {
                 if cfg.version < 2 && (cfg.max_magnification - 1.45).abs() < 0.02 {
                     cfg.max_magnification = default_max_magnification();
                 }
                 if cfg.version < 3 {
                     cfg.replace_taskbar = true;
                 }
-                if let Some(first) = cfg.pinned.first_mut()
+                if cfg.version < 4
+                    && let Some(first) = cfg.pinned.first_mut()
                     && first.id.eq_ignore_ascii_case("explorer")
                 {
                     *first = PinnedApp {
@@ -408,6 +413,7 @@ impl DockModel {
             max_magnification,
             reserve_appbar,
             replace_taskbar,
+            menu_bar: MenuBarConfig::default(),
         }
     }
 }

@@ -33,13 +33,19 @@ pub enum IpcThemeMode {
     Light,
 }
 
-/// Messages sent from the Dock (or secondary Finder instances) to the primary Finder process.
+/// Messages sent from the Dock / Top Menu Bar (or secondary Finder instances) to the primary Finder process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DockMessage {
     OpenAt { path: PathBuf },
     ThemeChanged { mode: IpcThemeMode },
     FocusWindow,
+    NewFolder,
+    SetViewMode { mode: String },
+    ToggleHiddenFiles,
+    Refresh,
+    OpenThisPc,
+    OpenRecents,
     Ping,
 }
 
@@ -193,6 +199,14 @@ mod tests {
                 mode: IpcThemeMode::Light,
             },
             DockMessage::FocusWindow,
+            DockMessage::NewFolder,
+            DockMessage::SetViewMode {
+                mode: "columns".to_string(),
+            },
+            DockMessage::ToggleHiddenFiles,
+            DockMessage::Refresh,
+            DockMessage::OpenThisPc,
+            DockMessage::OpenRecents,
             DockMessage::Ping,
         ];
         for msg in cases {

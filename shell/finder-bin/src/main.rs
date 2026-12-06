@@ -1673,6 +1673,44 @@ mod windows_finder {
                     DockMessage::FocusWindow => {
                         window.focus_and_restore();
                     }
+                    DockMessage::NewFolder => {
+                        if let Some(parent) = self.controller.current_writable_dir() {
+                            ipc_effects.push(FinderEffect::CreateFolder { parent });
+                        }
+                        window.focus_and_restore();
+                    }
+                    DockMessage::SetViewMode { mode } => {
+                        let next_view = match mode.as_str() {
+                            "icons" => finder_core::ViewMode::Icons,
+                            "columns" => finder_core::ViewMode::Columns,
+                            _ => finder_core::ViewMode::List,
+                        };
+                        self.controller.model.config.view_mode = next_view;
+                        self.controller.recompute_layout();
+                        self.controller.mark_dirty(DirtyRegion::FULL);
+                        ipc_effects.push(FinderEffect::SaveConfig);
+                        window.focus_and_restore();
+                    }
+                    DockMessage::ToggleHiddenFiles => {
+                        self.controller.model.config.show_hidden =
+                            !self.controller.model.config.show_hidden;
+                        ipc_effects.push(FinderEffect::SaveConfig);
+                        self.controller.reload_active_tab(&mut ipc_effects);
+                        window.focus_and_restore();
+                    }
+                    DockMessage::Refresh => {
+                        self.controller.reload_active_tab(&mut ipc_effects);
+                    }
+                    DockMessage::OpenThisPc => {
+                        self.controller
+                            .navigate_to(FinderLocation::ThisPc, &mut ipc_effects);
+                        window.focus_and_restore();
+                    }
+                    DockMessage::OpenRecents => {
+                        self.controller
+                            .navigate_to(FinderLocation::Recents, &mut ipc_effects);
+                        window.focus_and_restore();
+                    }
                     DockMessage::Ping => {}
                 }
             }
