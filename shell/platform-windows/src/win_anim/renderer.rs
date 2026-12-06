@@ -109,7 +109,7 @@ impl AnimKind {
             // The macOS Dock runs both directions of the genie on the same 500 ms linear clock.
             Self::GenieMinimize | Self::GenieRestore => Duration::from_millis(500),
             Self::ScaleOpen => Duration::from_millis(280),
-            Self::ScaleClose => Duration::from_millis(230),
+            Self::ScaleClose => Duration::from_millis(200),
             Self::ScaleMaximize | Self::ScaleUnmaximize => Duration::from_millis(300),
         }
     }
@@ -141,8 +141,9 @@ pub(crate) struct ActiveAnimation {
     pub(crate) provisional_close_until: Option<Instant>,
     /// `true` when `worker_main` still needs to finalize `registry`/`cache` on close completion.
     pub(crate) needs_close_cleanup: bool,
-    /// Caption-button genie: hold at frame 0 until the window minimizes, drop it at this time.
-    pub(crate) hold_until_minimized: Option<Instant>,
+    /// Started from a caption button: hold at frame 0 until the window minimizes (genie) or
+    /// goes away (close); drop the animation at this time if it never does.
+    pub(crate) hold_until: Option<Instant>,
 }
 
 /// Lifecycle side-effects emitted by `OverlayRenderer::render_frame` back to `worker_main` (B4).
@@ -866,9 +867,12 @@ impl OverlayRenderer {
                 if now < until {
                     let hwnd = HWND(anim.hwnd as *mut c_void);
                     // SAFETY: Read-only visibility/cloaked check during provisional close window.
-                    let reappeared_or_cloaked = unsafe { IsWindow(Some(hwnd)) }.as_bool()
-                        && (unsafe { IsWindowVisible(hwnd) }.as_bool() || is_window_cloaked(hwnd));
-                    if reappeared_or_cloaked {
+                    // Only a window that is visible again cancels the close: apps that cloak
+                    // while closing are still going away.
+                    let reappeared = unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                        && !is_window_cloaked(hwnd);
+                    if reappeared {
                         *slot = None;
                         continue;
                     }
@@ -877,17 +881,25 @@ impl OverlayRenderer {
                 }
             }
 
-            // 1b'. A caption-button genie waits on frame 0 until the window really minimizes.
-            if let Some(deadline) = anim.hold_until_minimized {
-                // SAFETY: Read-only state query.
-                if unsafe { IsIconic(HWND(anim.hwnd as *mut c_void)) }.as_bool() {
-                    anim.hold_until_minimized = None;
+            // 1b'. A caption-button animation waits on frame 0 until the window really goes.
+            if let Some(deadline) = anim.hold_until {
+                let hwnd = HWND(anim.hwnd as *mut c_void);
+                // SAFETY: Read-only state queries.
+                let released = if anim.kind == AnimKind::ScaleClose {
+                    !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+                        || is_window_cloaked(hwnd)
+                } else {
+                    unsafe { IsIconic(hwnd) }.as_bool()
+                };
+                if released {
+                    anim.hold_until = None;
                     anim.started = true;
                     anim.started_at = now;
                 } else if now >= deadline {
                     genie_log(&format!(
-                        "genie: caption minimize hwnd={:#x} dropped: window never minimized",
-                        anim.hwnd
+                        "genie: caption {:?} hwnd={:#x} dropped: the window stayed",
+                        anim.kind, anim.hwnd
                     ));
                     *slot = None;
                     continue;
@@ -1363,7 +1375,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
-            hold_until_minimized: None,
+            hold_until: None,
         };
         let started_at = renderer.present_frame_zero_and_flush(anim);
         let flush_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1404,7 +1416,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
-            hold_until_minimized: None,
+            hold_until: None,
         });
         let _ = renderer.render_frame(now);
         assert!(renderer.visible);
@@ -1436,7 +1448,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
-            hold_until_minimized: None,
+            hold_until: None,
         });
         assert!(renderer.promote_provisional_close(0x9ABC));
         // Frame 0 anchors `started_at = now`; subsequent frame at `now + 500ms` retires it.
@@ -1471,7 +1483,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
-            hold_until_minimized: None,
+            hold_until: None,
         });
         let _ = renderer.render_frame(now);
         let report = renderer.render_frame(now + Duration::from_millis(500));

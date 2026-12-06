@@ -183,17 +183,17 @@ MeshOut mesh_vs(MeshIn inp) {
         world = float2(x, y);
         anim_alpha *= smoothstep(0.0, 0.35, progress);
     } else if (mode < 3.5) {
-        // Mode 3: Top-to-Bottom Proportional Scale Close (pivot at top-center).
-        float e = pow(progress, 2.2);
-        float sc = lerp(1.0, 0.90, e);
-        float y_off = e * (-6.0);
+        // Mode 3: close, as a macOS window ordering out: it shrinks a little toward its own
+        // centre while it fades, both easing out from the first frame (no hold, no pop).
+        float e = 1.0 - (1.0 - progress) * (1.0 - progress);
+        float sc = lerp(1.0, 0.93, e);
         float cx = src_rect.x + src_rect.z * 0.5;
-        float top_y = src_rect.y + y_off;
+        float cy = src_rect.y + src_rect.w * 0.5;
 
         float x = cx + (u - 0.5) * src_rect.z * sc;
-        float y = top_y + v * src_rect.w * sc;
+        float y = cy + (v - 0.5) * src_rect.w * sc;
         world = float2(x, y);
-        anim_alpha *= (1.0 - smoothstep(0.15, 1.0, progress));
+        anim_alpha *= 1.0 - e;
     } else {
         // Mode 4: Top-to-Bottom Scale Maximize / Unmaximize.
         // Top, left and right follow Apple quartic ease-out; bottom unfolds slightly behind.
