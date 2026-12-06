@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/euserdeon/mako/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories instead of opening a public issue.
+  - name: Documentation & Troubleshooting
+    url: https://github.com/euserdeon/mako/blob/main/docs/troubleshooting.md
+    about: Check the recovery steps and troubleshooting guide before opening a bug report.
