@@ -46,6 +46,7 @@ pub mod probe_dwm_visual;
 mod settings;
 #[cfg(windows)]
 mod settings_shadow;
+#[cfg(windows)]
 mod settings_window;
 #[cfg(windows)]
 pub mod single_instance;
