@@ -60,11 +60,10 @@ const GRID_INDICES: usize = GRID_DIVS * GRID_DIVS * 6;
 pub(crate) const IDLE_SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_ANIMS: usize = 4;
 
-/// Trigger real `restore_minimized` at `progress = 0.75` where `p = (1 - 0.75)^2.5 = 0.031`
-/// and `t_bend = smootherstep(0.031 / 0.42) = 0.003` (< 3 px, virtually 100% covered by the
-/// overlay), giving ~115 ms head start so Chromium/Electron/Firefox can commit their first
-/// DirectComposition frame BEFORE `progress = 1.0`.
-const RESTORE_TRIGGER_PROGRESS: f32 = 0.75;
+/// Restore the real window once the reversed genie is within ~25 ms of the full window
+/// (`p = 0.05`: the sides are bent by a few px at most), so it never peeks out around the funnel.
+/// The overlay then holds the final full-window frame until the app has painted.
+const RESTORE_TRIGGER_PROGRESS: f32 = 0.95;
 /// Time-based post-confirmation hold (after `SetForegroundWindow` + `WM_NULL` + `DwmFlush`) so
 /// 60/120/240 Hz and async multi-process Chromium/Electron GPU surfaces never flash blank (B4).
 const RESTORE_MIN_POST_CONFIRM_HOLD: Duration = Duration::from_millis(80);
@@ -107,8 +106,8 @@ impl AnimKind {
 
     pub(crate) const fn duration(self) -> Duration {
         match self {
-            Self::GenieMinimize => Duration::from_millis(480),
-            Self::GenieRestore => Duration::from_millis(460),
+            // The macOS Dock runs both directions of the genie on the same 500 ms linear clock.
+            Self::GenieMinimize | Self::GenieRestore => Duration::from_millis(500),
             Self::ScaleOpen => Duration::from_millis(280),
             Self::ScaleClose => Duration::from_millis(230),
             Self::ScaleMaximize | Self::ScaleUnmaximize => Duration::from_millis(300),
@@ -184,6 +183,39 @@ const _: () = assert!(size_of::<AnimParamsCb>() == 128);
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Presents since the last finished animation, for the diagnostics log.
+static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where the Dock genie lands, the way the macOS Dock places it: a square tile as tall as the
+/// icon slot, centred on it, holding a thumbnail of the window at the window's own aspect ratio
+/// in a 120/128 box, pulled in by a 1–3 px inset. Returns `[x, y, w, h]`.
+pub(crate) fn mac_genie_target(icon: ScreenRect, window: ScreenRect) -> [f32; 4] {
+    let side = icon.height.max(1) as f32;
+    let tile_x = icon.x as f32 + (icon.width.max(1) as f32 - side) * 0.5;
+    let tile_y = icon.y as f32;
+    let inset = if side > 127.0 {
+        3.0
+    } else if side > 47.0 {
+        2.0
+    } else {
+        1.0
+    };
+    let (ww, wh) = (window.width.max(1) as f32, window.height.max(1) as f32);
+    let (bx0, by0, bx1, by1) = if ww >= wh {
+        let hh = 120.0 * wh / ww;
+        (4.0, 64.0 - hh * 0.5, 124.0, 64.0 + hh * 0.5)
+    } else {
+        let bw = 120.0 * ww / wh;
+        (64.0 - bw * 0.5, 4.0, 64.0 + bw * 0.5, 124.0)
+    };
+    let k = side / 128.0;
+    let x0 = tile_x + bx0 * k + inset;
+    let y0 = tile_y + by0 * k - inset;
+    let x1 = tile_x + bx1 * k - inset;
+    let y1 = tile_y + by1 * k + inset;
+    [x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0)]
 }
 
 /// Computes the exact Dock icon spout entry Y coordinate for the 2-stage Apple Genie funnel.
@@ -379,12 +411,16 @@ impl GpuAnimPipeline {
                 anim.src_rect.width.max(1) as f32,
                 anim.src_rect.height.max(1) as f32,
             ],
-            dst_rect: [
-                anim.dst_rect.x as f32,
-                anim.dst_rect.y as f32,
-                anim.dst_rect.width.max(1) as f32,
-                anim.dst_rect.height.max(1) as f32,
-            ],
+            dst_rect: if matches!(anim.kind, AnimKind::GenieMinimize | AnimKind::GenieRestore) {
+                mac_genie_target(anim.dst_rect, anim.src_rect)
+            } else {
+                [
+                    anim.dst_rect.x as f32,
+                    anim.dst_rect.y as f32,
+                    anim.dst_rect.width.max(1) as f32,
+                    anim.dst_rect.height.max(1) as f32,
+                ]
+            },
             uv_bounds: [
                 half_u,
                 half_v,
@@ -881,11 +917,23 @@ impl OverlayRenderer {
                         if let Some(cb) = anim.on_restore.take() {
                             cb();
                         }
+                        crate::probe_dwm_visual::capture_log(&format!(
+                            "genie: restore hwnd={:#x} done after {} presents (confirmed={})",
+                            anim.hwnd,
+                            PRESENTS.swap(0, Ordering::Relaxed),
+                            anim.restore_confirmed_at.is_some()
+                        ));
                         *slot = None;
                         continue;
                     }
                 }
             } else if progress >= 1.0 {
+                crate::probe_dwm_visual::capture_log(&format!(
+                    "genie: {:?} hwnd={:#x} done after {} presents",
+                    anim.kind,
+                    anim.hwnd,
+                    PRESENTS.swap(0, Ordering::Relaxed)
+                ));
                 if anim.kind == AnimKind::ScaleClose && anim.needs_close_cleanup {
                     report.completed_closes.push(anim.hwnd);
                 }
@@ -959,9 +1007,11 @@ impl OverlayRenderer {
         drop(backbuffer);
 
         if surface.present_gpu().is_err() {
+            crate::probe_dwm_visual::capture_log("genie: present failed");
             self.recover_from_surface_error();
             return report;
         }
+        PRESENTS.fetch_add(1, Ordering::Relaxed);
 
         if need_show {
             self.show_overlay_in_z_order(bounds);
