@@ -1,0 +1,1092 @@
+//! Reusable native borderless Win32 application window host for Mako apps (`MakoAppWindow`).
+//!
+//! Provides standardized macOS-style window framing without code duplication across Finder,
+//! future Settings, and any upcoming Mako native apps:
+//! - `WS_OVERLAPPEDWINDOW` with `WM_NCCALCSIZE -> 0` (preserving DWM shadows, `DWMWCP_ROUND`
+//!   rounded corners, Aero Snap, and maximized invisible-border inset)
+//! - `WM_NCHITTEST` wired directly to `mako_chrome::ChromeHitTarget` (8-edge resize + `HTCAPTION`)
+//! - Live Windows 11 DirectComposition Tidal Glass `HostBackdrop` with automatic dirty-rect GDI
+//!   `DIBSection` + `BitBlt` fallback
+//! - Coalesced hardware-VSync animation pacer (`DwmVsyncPacer`) and thread-safe wake handle
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mako_chrome::{ChromeHitTarget, ResizeEdge, WindowCapabilities};
+use shell_core::ScreenRect;
+use shell_ports::PortError;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP,
+    HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    ScreenToClient, SelectObject, ValidateRect,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
+    IDC_SIZEWE, IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+};
+use windows::core::{BOOL, PCWSTR};
+
+use crate::comp_backdrop::HostBackdrop;
+use crate::dcomp::DCompContext;
+use crate::dpi::primary_monitor_metrics;
+use crate::ole_drag::OleInitGuard;
+use crate::tracker::to_wide_null;
+use crate::window::DwmVsyncPacer;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_APP_WINDOW_WAKE: u32 = 0x8000 + 24;
+const WM_APP_WINDOW_VSYNC: u32 = 0x8000 + 25;
+const SMOKE_TIMER_ID: usize = 2;
+
+/// Native modifier flags passed with Mako app window input events.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WinModifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// Desired mouse cursor shape set on `WM_SETCURSOR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WinCursor {
+    #[default]
+    Arrow,
+    ResizeEw,
+    Text,
+}
+
+/// Configuration for creating a standardized borderless `MakoAppWindow`.
+#[derive(Debug, Clone)]
+pub struct AppWindowConfig {
+    pub class_name: String,
+    pub title: String,
+    pub initial_rect: ScreenRect,
+    pub min_size: (i32, i32),
+    pub dark_mode: bool,
+    pub enable_glass_backdrop: bool,
+    pub accept_drops: bool,
+    pub capabilities: WindowCapabilities,
+}
+
+impl Default for AppWindowConfig {
+    fn default() -> Self {
+        Self {
+            class_name: "MakoAppWindow".to_string(),
+            title: "Mako".to_string(),
+            initial_rect: ScreenRect::new(160, 120, 960, 640),
+            min_size: (480, 320),
+            dark_mode: true,
+            enable_glass_backdrop: true,
+            accept_drops: false,
+            capabilities: WindowCapabilities::STANDARD,
+        }
+    }
+}
+
+/// High-level events dispatched by `MakoAppWindow`.
+#[derive(Debug, Clone)]
+pub enum AppWindowEvent {
+    MouseMove {
+        x: f32,
+        y: f32,
+        mods: WinModifiers,
+    },
+    MouseLeave,
+    MouseDown {
+        x: f32,
+        y: f32,
+        button: u8,
+        mods: WinModifiers,
+    },
+    MouseUp {
+        x: f32,
+        y: f32,
+        button: u8,
+        mods: WinModifiers,
+    },
+    DoubleClick {
+        x: f32,
+        y: f32,
+        mods: WinModifiers,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        mods: WinModifiers,
+    },
+    KeyDown {
+        vk: u16,
+        mods: WinModifiers,
+    },
+    Char(char),
+    Resized {
+        width: u32,
+        height: u32,
+        dpi_scale: f32,
+        maximized: bool,
+    },
+    FocusChanged(bool),
+    ExternalDrop(Vec<PathBuf>),
+    WorkerWake,
+    AnimationTick,
+    SmokeTimeout,
+    PaintRequested,
+    CloseRequested,
+}
+
+/// Continuation invoked after a deferred modal task completes (with `wnd_proc` borrow released).
+pub type ModalContinuation = Box<dyn FnOnce(&mut MakoAppWindow, &mut dyn AppWindowHandler)>;
+
+/// Deferred modal task executed outside `DispatchMessageW` so `app_wnd_proc` stays re-entrant.
+pub type ModalTask = Box<dyn FnOnce() -> Option<ModalContinuation>>;
+
+/// Safe callback handler implemented by Mako app binaries (`finder-bin`, future `settings-bin`).
+pub trait AppWindowHandler {
+    fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget;
+    fn cursor_shape(&self) -> WinCursor;
+    fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent);
+    /// Optional hook to dequeue modal operations (context menus, OLE drag-out) outside `DispatchMessageW`.
+    fn take_deferred_modal(&mut self, _window: &mut MakoAppWindow) -> Option<ModalTask> {
+        None
+    }
+}
+
+/// Thread-safe handle allowing background worker threads to wake the Win32 `GetMessageW` loop.
+#[derive(Debug, Clone, Copy)]
+pub struct AppWakeHandle(isize);
+
+impl AppWakeHandle {
+    pub fn wake(self) {
+        if self.0 != 0 {
+            let hwnd = HWND(self.0 as *mut c_void);
+            // SAFETY: `PostMessageW` is thread-safe and delivers `WM_APP_WINDOW_WAKE` asynchronously.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_WINDOW_WAKE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+struct WindowDib {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    width: u32,
+    height: u32,
+}
+
+impl WindowDib {
+    fn new(width: u32, height: u32) -> Result<Self, PortError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        // SAFETY: Creates a screen-compatible memory DC.
+        let mem_dc = unsafe { CreateCompatibleDC(None) };
+        if mem_dc.is_invalid() {
+            return Err(PortError::OsError {
+                op: "CreateCompatibleDC",
+                message: "returned null HDC".to_string(),
+            });
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw_bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Allocates a reusable 32-bit top-down BGRA DIB section.
+        let bitmap =
+            unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0) }
+                .map_err(|e| {
+                    let _ = unsafe { DeleteDC(mem_dc) };
+                    PortError::OsError {
+                        op: "CreateDIBSection",
+                        message: e.to_string(),
+                    }
+                })?;
+        if raw_bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(mem_dc);
+            }
+            return Err(PortError::OsError {
+                op: "CreateDIBSection",
+                message: "null pixel pointer".to_string(),
+            });
+        }
+        // SAFETY: Selects our DIB into `mem_dc`; restored on Drop.
+        let old_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
+        Ok(Self {
+            mem_dc,
+            bitmap,
+            old_obj,
+            bits: raw_bits.cast::<u32>(),
+            width: w,
+            height: h,
+        })
+    }
+
+    fn copy_rect(&mut self, src: &[u32], src_w: usize, rect: ScreenRect) {
+        let x0 = rect.x.max(0) as usize;
+        let y0 = rect.y.max(0) as usize;
+        let x1 = (rect.right().min(self.width as i32)).max(0) as usize;
+        let y1 = (rect.bottom().min(self.height as i32)).max(0) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let dw = self.width as usize;
+        // SAFETY: `self.bits` covers `self.width * self.height` valid `u32` elements.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, dw * (self.height as usize)) };
+        let span = x1 - x0;
+        for y in y0..y1 {
+            let s_off = y * src_w + x0;
+            let d_off = y * dw + x0;
+            if s_off + span <= src.len() && d_off + span <= dst.len() {
+                dst[d_off..d_off + span].copy_from_slice(&src[s_off..s_off + span]);
+            }
+        }
+    }
+}
+
+impl Drop for WindowDib {
+    fn drop(&mut self) {
+        // SAFETY: Releases GDI bitmap and DC cleanly.
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            }
+        }
+    }
+}
+
+/// Standardized native borderless Win32 window host for Mako desktop applications.
+pub struct MakoAppWindow {
+    hwnd: HWND,
+    min_size: (i32, i32),
+    dib: Option<WindowDib>,
+    host_backdrop: Option<HostBackdrop>,
+    backdrop_mask: Vec<u32>,
+    backdrop_mask_ready: bool,
+    dcomp_ctx: Option<Arc<DCompContext>>,
+    vsync_pacer: DwmVsyncPacer,
+    anim_active: bool,
+    tracking_leave: bool,
+    _ole: Option<OleInitGuard>,
+}
+
+impl MakoAppWindow {
+    pub fn create(config: &AppWindowConfig) -> Result<Self, PortError> {
+        let ole = OleInitGuard::init();
+
+        // SAFETY: Fetches module instance handle.
+        let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| PortError::OsError {
+            op: "GetModuleHandleW",
+            message: e.to_string(),
+        })?;
+
+        let wide_class = to_wide_null(&config.class_name);
+        // SAFETY: Loads standard arrow cursor.
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(app_wnd_proc),
+            hInstance: hmodule.into(),
+            hCursor: cursor,
+            lpszClassName: PCWSTR(wide_class.as_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: Registers the app window class once (benign if already registered).
+        let _ = unsafe { RegisterClassExW(&wc) };
+
+        let mut style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        if config.capabilities.resizable {
+            style |= WS_THICKFRAME;
+        }
+        if config.capabilities.minimizable {
+            style |= WS_MINIMIZEBOX;
+        }
+        if config.capabilities.maximizable {
+            style |= WS_MAXIMIZEBOX;
+        }
+
+        let wide_title = to_wide_null(&config.title);
+        let min_w = config.min_size.0.max(240);
+        let min_h = config.min_size.1.max(160);
+        let create_hwnd = |ex_style, win_style: WINDOW_STYLE| {
+            // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
+            unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    PCWSTR(wide_class.as_ptr()),
+                    PCWSTR(wide_title.as_ptr()),
+                    win_style,
+                    config.initial_rect.x,
+                    config.initial_rect.y,
+                    config.initial_rect.width.max(min_w),
+                    config.initial_rect.height.max(min_h),
+                    None,
+                    None,
+                    Some(hmodule.into()),
+                    None,
+                )
+            }
+            .map_err(|e| PortError::OsError {
+                op: "CreateWindowExW",
+                message: e.to_string(),
+            })
+        };
+
+        // Prefer real DirectComposition Tidal Glass (`WS_EX_NOREDIRECTIONBITMAP` + `HostBackdrop`);
+        // gracefully fall back to a classic GDI `BitBlt` window if unavailable or disabled.
+        let dcomp_ctx = if config.enable_glass_backdrop {
+            DCompContext::new().map(Arc::new)
+        } else {
+            None
+        };
+        let (hwnd, host_backdrop) = if let Some(ref ctx) = dcomp_ctx
+            && let Ok(dxgi) = ctx.dxgi_device()
+            && let Ok(glass_hwnd) = create_hwnd(WS_EX_NOREDIRECTIONBITMAP, style)
+        {
+            let mut client_rc = RECT::default();
+            let _ = unsafe { GetClientRect(glass_hwnd, &mut client_rc) };
+            let cw = (client_rc.right - client_rc.left).max(1);
+            let ch = (client_rc.bottom - client_rc.top).max(1);
+            match HostBackdrop::new_finder(
+                glass_hwnd,
+                ScreenRect::new(0, 0, cw, ch),
+                &dxgi,
+                config.dark_mode,
+            ) {
+                Ok(backdrop) => (glass_hwnd, Some(backdrop)),
+                Err(_) => {
+                    // SAFETY: Tears down unused `WS_EX_NOREDIRECTIONBITMAP` HWND before GDI fallback.
+                    let _ = unsafe { DestroyWindow(glass_hwnd) };
+                    (create_hwnd(Default::default(), style)?, None)
+                }
+            }
+        } else {
+            (create_hwnd(Default::default(), style)?, None)
+        };
+
+        // Enable Windows 11 rounded corners + immersive dark/light shadow framing.
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        // SAFETY: Optional DWM attributes; safely ignored on older Windows 10 builds.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+                std::mem::size_of_val(&corner_pref) as u32,
+            )
+        };
+        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC);
+        let mut win = Self {
+            hwnd,
+            min_size: (min_w, min_h),
+            dib: None,
+            host_backdrop,
+            backdrop_mask: Vec::new(),
+            backdrop_mask_ready: false,
+            dcomp_ctx,
+            vsync_pacer,
+            anim_active: false,
+            tracking_leave: false,
+            _ole: ole,
+        };
+        win.set_dark_mode(config.dark_mode);
+        if config.accept_drops {
+            // SAFETY: Registers HWND for Explorer drag-and-drop.
+            unsafe { DragAcceptFiles(hwnd, true) };
+        }
+        // Force Win32 to recompute non-client area via `WM_NCCALCSIZE` (removes native titlebar).
+        // SAFETY: Standard Win32 frame refresh call.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        // SAFETY: Displays and activates the app window.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        Ok(win)
+    }
+
+    pub(crate) fn ensure_dcomp_ctx(&mut self) -> Option<Arc<DCompContext>> {
+        if self.dcomp_ctx.is_none() {
+            self.dcomp_ctx = DCompContext::new().map(Arc::new);
+        }
+        self.dcomp_ctx.clone()
+    }
+
+    pub fn wake_handle(&self) -> AppWakeHandle {
+        AppWakeHandle(self.hwnd.0 as isize)
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        // SAFETY: Read-only Win32 query.
+        unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
+    pub fn client_size_and_dpi(&self) -> (u32, u32, f32) {
+        let mut rc = RECT::default();
+        // SAFETY: Queries current client dimensions.
+        let _ = unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+        // SAFETY: Queries per-window DPI.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        (w, h, scale)
+    }
+
+    pub fn window_rect(&self) -> ScreenRect {
+        let mut rc = RECT::default();
+        // SAFETY: Queries outer window screen rect for config persistence.
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
+        ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    pub fn monitor_rect(&self) -> ScreenRect {
+        // SAFETY: Queries monitor bounds containing this window.
+        let hmon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+            let r = mi.rcMonitor;
+            return ScreenRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
+        primary_monitor_metrics().screen_rect
+    }
+
+    pub fn client_to_screen(&self, local_x: f32, local_y: f32) -> (i32, i32) {
+        let mut pt = POINT {
+            x: local_x.round() as i32,
+            y: local_y.round() as i32,
+        };
+        // SAFETY: Maps exact client coordinates to screen space (accurate even when maximized).
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut pt) };
+        (pt.x, pt.y)
+    }
+
+    pub fn set_title(&self, title: &str) {
+        let wide = to_wide_null(title);
+        // SAFETY: Updates window caption shown in Alt+Tab / Dock.
+        let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) };
+    }
+
+    pub fn has_glass_backdrop(&self) -> bool {
+        self.host_backdrop.is_some()
+    }
+
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        let flag = BOOL::from(dark);
+        // SAFETY: Sets DWM immersive dark mode attribute for crisp window shadow & menus.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&flag as *const BOOL).cast::<c_void>(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        };
+        if let Some(ref mut hb) = self.host_backdrop {
+            let _ = hb.set_finder_theme(dark);
+        }
+    }
+
+    pub fn minimize(&self) {
+        // SAFETY: Standard Win32 minimize.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+    }
+
+    pub fn focus_and_restore(&self) {
+        // SAFETY: Restores minimized window and brings it to foreground.
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn toggle_maximize(&self) {
+        // SAFETY: Toggles between maximized and restored window states.
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    pub fn release_capture(&self) {
+        // SAFETY: Releases any active Win32 mouse capture before launching modal popups or OLE drag.
+        let _ = unsafe { ReleaseCapture() };
+    }
+
+    pub fn request_close(&self) {
+        // SAFETY: Posts quit message to end the blocking `GetMessageW` loop cleanly.
+        unsafe { PostQuitMessage(0) };
+    }
+
+    pub fn set_animating(&mut self, active: bool) {
+        if active == self.anim_active {
+            return;
+        }
+        self.anim_active = active;
+        self.vsync_pacer.set_active(active);
+    }
+
+    pub fn start_smoke_timer(&self, ms: u32) {
+        // SAFETY: One-shot smoke test exit timer.
+        let _ = unsafe { SetTimer(Some(self.hwnd), SMOKE_TIMER_ID, ms.max(50), None) };
+    }
+
+    /// Presents `dirty_rects` from `pixels` (`width x height` top-down premultiplied BGRA) via
+    /// live DirectComposition `HostBackdrop` when active, or partial GDI `BitBlt` otherwise.
+    pub fn present_rects(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u32],
+        dirty_rects: &[ScreenRect],
+    ) -> Result<(), PortError> {
+        if width == 0 || height == 0 || dirty_rects.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mut hb) = self.host_backdrop {
+            let rect = ScreenRect::new(0, 0, width as i32, height as i32);
+            return hb
+                .present_overlay_solid_mask(
+                    rect,
+                    pixels,
+                    &mut self.backdrop_mask,
+                    &mut self.backdrop_mask_ready,
+                )
+                .map_err(|e| PortError::OsError {
+                    op: "HostBackdrop::present",
+                    message: e.to_string(),
+                });
+        }
+        let needs_alloc = match self.dib {
+            Some(ref d) => d.width != width || d.height != height,
+            None => true,
+        };
+        if needs_alloc {
+            self.dib = Some(WindowDib::new(width, height)?);
+        }
+        let dib = self.dib.as_mut().expect("DIB allocated");
+
+        // SAFETY: Acquires window client DC for immediate `BitBlt`, released right after.
+        let hdc = unsafe { GetDC(Some(self.hwnd)) };
+        if hdc.is_invalid() {
+            return Err(PortError::OsError {
+                op: "GetDC",
+                message: "null HDC".to_string(),
+            });
+        }
+        for &r in dirty_rects {
+            if r.is_empty() {
+                continue;
+            }
+            dib.copy_rect(pixels, width as usize, r);
+            // SAFETY: Blits only the dirty rectangle from our offscreen DIBSection.
+            let _ = unsafe {
+                BitBlt(
+                    hdc,
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    Some(dib.mem_dc),
+                    r.x,
+                    r.y,
+                    SRCCOPY,
+                )
+            };
+        }
+        // SAFETY: Releases DC acquired from `GetDC`.
+        let _ = unsafe { ReleaseDC(Some(self.hwnd), hdc) };
+        Ok(())
+    }
+
+    /// Runs the blocking event-driven Win32 message loop (`0%` CPU while idle).
+    pub fn run_event_loop<H: AppWindowHandler>(&mut self, handler: &mut H) {
+        let hwnd = self.hwnd;
+        let ctx = RefCell::new(DynLoopContext {
+            window: self,
+            handler,
+        });
+        let ptr = (&raw const ctx) as isize;
+
+        // SAFETY: Stores stack-pinned `RefCell<DynLoopContext>` in `GWLP_USERDATA` for this loop.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+
+        let mut msg = MSG::default();
+        // SAFETY: Blocking event-driven Win32 loop.
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let modal_task = {
+                let mut guard = ctx.borrow_mut();
+                let DynLoopContext { window, handler } = &mut *guard;
+                handler.take_deferred_modal(window)
+            };
+            if let Some(task) = modal_task
+                && let Some(cont) = task()
+            {
+                let mut guard = ctx.borrow_mut();
+                let DynLoopContext { window, handler } = &mut *guard;
+                cont(window, *handler);
+            }
+        }
+
+        // SAFETY: Clears `GWLP_USERDATA` before `ctx` leaves the stack.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+    }
+}
+
+impl Drop for MakoAppWindow {
+    fn drop(&mut self) {
+        self.set_animating(false);
+        // Drop DirectComposition / WinRT backdrop targets BEFORE destroying the HWND.
+        self.host_backdrop = None;
+        self.dcomp_ctx = None;
+        if !self.hwnd.is_invalid() {
+            // SAFETY: Destroys our owned Win32 window.
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+}
+
+#[repr(C)]
+struct DynLoopContext<'a> {
+    window: &'a mut MakoAppWindow,
+    handler: &'a mut dyn AppWindowHandler,
+}
+
+fn current_modifiers() -> WinModifiers {
+    // SAFETY: `GetKeyState` is a pure read-only Win32 keyboard query.
+    unsafe {
+        WinModifiers {
+            ctrl: (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+            shift: (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
+            alt: (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+        }
+    }
+}
+
+#[inline]
+fn signed_lo_word(v: isize) -> i32 {
+    (v as i16) as i32
+}
+
+#[inline]
+fn signed_hi_word(v: isize) -> i32 {
+    ((v >> 16) as i16) as i32
+}
+
+fn map_chrome_hit_to_ht(hit: ChromeHitTarget) -> isize {
+    match hit {
+        ChromeHitTarget::Resize(ResizeEdge::TopLeft) => HTTOPLEFT as isize,
+        ChromeHitTarget::Resize(ResizeEdge::TopRight) => HTTOPRIGHT as isize,
+        ChromeHitTarget::Resize(ResizeEdge::BottomLeft) => HTBOTTOMLEFT as isize,
+        ChromeHitTarget::Resize(ResizeEdge::BottomRight) => HTBOTTOMRIGHT as isize,
+        ChromeHitTarget::Resize(ResizeEdge::Left) => HTLEFT as isize,
+        ChromeHitTarget::Resize(ResizeEdge::Right) => HTRIGHT as isize,
+        ChromeHitTarget::Resize(ResizeEdge::Top) => HTTOP as isize,
+        ChromeHitTarget::Resize(ResizeEdge::Bottom) => HTBOTTOM as isize,
+        ChromeHitTarget::DragArea => HTCAPTION as isize,
+        ChromeHitTarget::TrafficLight(_) | ChromeHitTarget::Client | ChromeHitTarget::None => {
+            HTCLIENT as isize
+        }
+    }
+}
+
+/// Maps Win32 virtual key codes to a compact cross-module constant representation.
+pub mod vk {
+    use super::*;
+    pub const UP: u16 = VK_UP.0;
+    pub const DOWN: u16 = VK_DOWN.0;
+    pub const LEFT: u16 = VK_LEFT.0;
+    pub const RIGHT: u16 = VK_RIGHT.0;
+    pub const HOME: u16 = VK_HOME.0;
+    pub const END: u16 = VK_END.0;
+    pub const PAGE_UP: u16 = VK_PRIOR.0;
+    pub const PAGE_DOWN: u16 = VK_NEXT.0;
+    pub const ENTER: u16 = VK_RETURN.0;
+    pub const ESCAPE: u16 = VK_ESCAPE.0;
+    pub const BACKSPACE: u16 = VK_BACK.0;
+    pub const DELETE: u16 = VK_DELETE.0;
+    pub const SPACE: u16 = VK_SPACE.0;
+    pub const TAB: u16 = VK_TAB.0;
+    pub const F2: u16 = VK_F2.0;
+    pub const F5: u16 = VK_F5.0;
+    pub const OEM_PLUS: u16 = VK_OEM_PLUS.0;
+    pub const OEM_MINUS: u16 = VK_OEM_MINUS.0;
+    pub const ADD: u16 = VK_ADD.0;
+    pub const SUBTRACT: u16 = VK_SUBTRACT.0;
+    pub const NUMPAD0: u16 = VK_NUMPAD0.0;
+}
+
+unsafe extern "system" fn app_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Remove standard non-client titlebar while keeping DWM shadow, rounded corners & Aero Snap!
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        if unsafe { IsZoomed(hwnd).as_bool() } && lparam.0 != 0 {
+            // Inset maximized client rect by invisible sizing border so edges never clip off-screen.
+            let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+            let pad = unsafe { GetSystemMetrics(SM_CXPADDEDBORDER) };
+            let bx = unsafe { GetSystemMetrics(SM_CXFRAME) } + pad;
+            let by = unsafe { GetSystemMetrics(SM_CYFRAME) } + pad;
+            params.rgrc[0].left += bx;
+            params.rgrc[0].top += by;
+            params.rgrc[0].right -= bx;
+            params.rgrc[0].bottom -= by;
+        }
+        return LRESULT(0);
+    }
+
+    // SAFETY: Retrieves our `RefCell<DynLoopContext>` pointer stored during `run_event_loop`.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
+            let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            mmi.ptMinTrackSize.x = 480;
+            mmi.ptMinTrackSize.y = 320;
+            return LRESULT(0);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let cell = unsafe { &*(raw as *const RefCell<DynLoopContext<'_>>) };
+    let Ok(mut context) = cell.try_borrow_mut() else {
+        // Synchronous Win32 notifications can re-enter `app_wnd_proc`; defer wake & VSync
+        // messages so the coalesced `DwmVsyncPacer` pending flag is NEVER stranded at `true`!
+        if matches!(msg, WM_APP_WINDOW_WAKE | WM_APP_WINDOW_VSYNC) {
+            let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    let ctx = &mut *context;
+
+    match msg {
+        WM_GETMINMAXINFO if lparam.0 != 0 => {
+            let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            mmi.ptMinTrackSize.x = (ctx.window.min_size.0 as f32 * scale).round() as i32;
+            mmi.ptMinTrackSize.y = (ctx.window.min_size.1 as f32 * scale).round() as i32;
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => {
+            let sx = signed_lo_word(lparam.0);
+            let sy = signed_hi_word(lparam.0);
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let hit = ctx.handler.chrome_hit_test(pt.x as f32, pt.y as f32);
+            LRESULT(map_chrome_hit_to_ht(hit))
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let idc = match ctx.handler.cursor_shape() {
+                    WinCursor::Arrow => IDC_ARROW,
+                    WinCursor::ResizeEw => IDC_SIZEWE,
+                    WinCursor::Text => IDC_IBEAM,
+                };
+                if let Ok(cur) = unsafe { LoadCursorW(None, idc) } {
+                    unsafe { SetCursor(Some(cur)) };
+                }
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_PAINT => {
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            ctx.handler
+                .on_event(ctx.window, AppWindowEvent::PaintRequested);
+            LRESULT(0)
+        }
+        WM_SIZE | WM_DPICHANGED => {
+            let (w, h, dpi) = ctx.window.client_size_and_dpi();
+            let maximized = ctx.window.is_maximized();
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::Resized {
+                    width: w,
+                    height: h,
+                    dpi_scale: dpi,
+                    maximized,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(ref mut hb) = ctx.window.host_backdrop {
+                let _ = hb.refresh_transparency();
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) != 0;
+            ctx.handler
+                .on_event(ctx.window, AppWindowEvent::FocusChanged(active));
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !ctx.window.tracking_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                    ctx.window.tracking_leave = true;
+                }
+            }
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::MouseMove {
+                    x,
+                    y,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            ctx.window.tracking_leave = false;
+            ctx.handler
+                .on_event(ctx.window, AppWindowEvent::MouseLeave);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let button = match msg {
+                WM_LBUTTONDOWN => {
+                    // SAFETY: Capture mouse while left button is held so drag gestures and
+                    // traffic light release-to-confirm clicks work reliably outside the window.
+                    unsafe { SetCapture(hwnd) };
+                    0
+                }
+                WM_RBUTTONDOWN => 1,
+                _ => 2,
+            };
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::MouseDown {
+                    x,
+                    y,
+                    button,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => LRESULT(0),
+        WM_LBUTTONUP => {
+            // SAFETY: Releases capture acquired in `WM_LBUTTONDOWN`.
+            let _ = unsafe { ReleaseCapture() };
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::MouseUp {
+                    x,
+                    y,
+                    button: 0,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::DoubleClick {
+                    x,
+                    y,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_XBUTTONDOWN => {
+            let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let button = if xbtn == 1 { 3 } else { 4 };
+            let x = signed_lo_word(lparam.0) as f32;
+            let y = signed_hi_word(lparam.0) as f32;
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::MouseDown {
+                    x,
+                    y,
+                    button,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(1)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let fw_keys = (wparam.0 & 0xFFFF) as u32;
+            let mut mods = current_modifiers();
+            mods.ctrl |= (fw_keys & 0x0008) != 0;
+            mods.shift |= (fw_keys & 0x0004) != 0;
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let (dx, dy) = if msg == WM_MOUSEWHEEL {
+                (0.0, delta)
+            } else {
+                (delta, 0.0)
+            };
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::Wheel {
+                    x: pt.x as f32,
+                    y: pt.y as f32,
+                    delta_x: dx,
+                    delta_y: dy,
+                    mods,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::KeyDown {
+                    vk: (wparam.0 & 0xFFFF) as u16,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                ctx.handler.on_event(ctx.window, AppWindowEvent::Char(ch));
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+                if len > 0 {
+                    let mut buf = vec![0u16; len + 1];
+                    let written = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..written])));
+                }
+            }
+            unsafe { DragFinish(hdrop) };
+            if !paths.is_empty() {
+                ctx.handler
+                    .on_event(ctx.window, AppWindowEvent::ExternalDrop(paths));
+            }
+            LRESULT(0)
+        }
+        WM_APP_WINDOW_WAKE => {
+            ctx.handler
+                .on_event(ctx.window, AppWindowEvent::WorkerWake);
+            LRESULT(0)
+        }
+        WM_APP_WINDOW_VSYNC => {
+            ctx.window.vsync_pacer.clear_pending();
+            if ctx.window.anim_active {
+                ctx.handler
+                    .on_event(ctx.window, AppWindowEvent::AnimationTick);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == SMOKE_TIMER_ID {
+                let _ = unsafe { KillTimer(Some(hwnd), SMOKE_TIMER_ID) };
+                ctx.handler
+                    .on_event(ctx.window, AppWindowEvent::SmokeTimeout);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = unsafe { GetWindowPlacement(hwnd, &mut Default::default()) };
+            ctx.handler
+                .on_event(ctx.window, AppWindowEvent::CloseRequested);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}

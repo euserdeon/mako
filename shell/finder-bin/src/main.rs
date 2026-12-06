@@ -37,14 +37,15 @@ mod windows_finder {
         frame_pdf_thumbnail,
     };
     use finder_ui::{
-        ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers,
-        MouseButton, UiInput, controller::CursorShape, visible_index_range,
+        ChromeHitTarget, ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode,
+        Modifiers, MouseButton, UiInput, controller::CursorShape, visible_index_range,
     };
     use platform_windows::{
         FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow,
-        FinderWindowEvent, FinderWindowHandler, SingleInstanceGuard, Win32DirWatcher,
-        Win32FileIconProvider, Win32Filesystem, Win32FontSource, WinCursor, WinModifiers,
-        enable_per_monitor_v2, finder_vk, local_utc_offset_secs, primary_monitor_metrics,
+        FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
+        SingleInstanceGuard, Win32DirWatcher, Win32FileIconProvider, Win32Filesystem,
+        Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2, finder_vk,
+        local_utc_offset_secs, primary_monitor_metrics,
     };
     use shell_core::{DockConfig, DockThemeMode, IconBitmap, ScreenRect};
     use shell_ipc::{
@@ -818,7 +819,7 @@ mod windows_finder {
     }
 
     impl FinderApp {
-        fn save_config(&mut self, window: &FinderWindow) {
+        fn save_config(&mut self, window: &MakoAppWindow) {
             self.controller.model.config.window_rect = Some(window.window_rect());
             let _ = self.controller.model.config.save(&self.config_path);
         }
@@ -1045,7 +1046,7 @@ mod windows_finder {
             }
         }
 
-        fn dispatch_effects(&mut self, window: &mut FinderWindow, effects: Vec<FinderEffect>) {
+        fn dispatch_effects(&mut self, window: &mut FinderWindowCtx<'_>, effects: Vec<FinderEffect>) {
             for eff in effects {
                 match eff {
                     FinderEffect::LoadLocation { tab_id, location } => {
@@ -1206,7 +1207,7 @@ mod windows_finder {
 
         fn queue_context_menu(
             &mut self,
-            window: &mut FinderWindow,
+            window: &mut FinderWindowCtx<'_>,
             kind: ContextMenuKind,
             wx: f32,
             wy: f32,
@@ -1254,7 +1255,7 @@ mod windows_finder {
             }
         }
 
-        fn handle_context_menu_action(&mut self, window: &mut FinderWindow, action: FinderMenuAction) {
+        fn handle_context_menu_action(&mut self, window: &mut FinderWindowCtx<'_>, action: FinderMenuAction) {
             let target_paths = std::mem::take(&mut self.pending_menu_targets);
             let mut effects = Vec::new();
             match action {
@@ -1385,7 +1386,7 @@ mod windows_finder {
             self.render_if_dirty(window);
         }
 
-        fn drain_worker_messages(&mut self, window: &mut FinderWindow) {
+        fn drain_worker_messages(&mut self, window: &mut FinderWindowCtx<'_>) {
             let mut reload_effects = Vec::new();
             let mut streamed_tab_needs_sort: Option<(u64, bool)> = None;
             while let Ok(msg) = self.worker_rx.try_recv() {
@@ -1681,7 +1682,7 @@ mod windows_finder {
             }
         }
 
-        fn ensure_animation_timer(&mut self, window: &mut FinderWindow) {
+        fn ensure_animation_timer(&mut self, window: &mut MakoAppWindow) {
             let needs = self.controller.is_animating();
             if needs != self.animating {
                 if needs {
@@ -1692,7 +1693,7 @@ mod windows_finder {
             }
         }
 
-        fn render_if_dirty(&mut self, window: &mut FinderWindow) {
+        fn render_if_dirty(&mut self, window: &mut MakoAppWindow) {
             self.flush_layout_perf();
             let dirty = self.controller.take_dirty();
             if dirty.is_empty() || self.width == 0 || self.height == 0 {
@@ -1725,8 +1726,8 @@ mod windows_finder {
     }
 
     impl FinderWindowHandler for FinderApp {
-        fn is_drag_area(&self, local_x: f32, local_y: f32) -> bool {
-            self.controller.is_window_drag_area(local_x, local_y)
+        fn chrome_hit_test(&self, local_x: f32, local_y: f32) -> ChromeHitTarget {
+            self.controller.chrome_hit_test(local_x, local_y)
         }
 
         fn cursor_shape(&self) -> WinCursor {
@@ -1737,7 +1738,7 @@ mod windows_finder {
             }
         }
 
-        fn on_event(&mut self, window: &mut FinderWindow, event: FinderWindowEvent) {
+        fn on_event(&mut self, window: &mut FinderWindowCtx<'_>, event: FinderWindowEvent) {
             match event {
                 FinderWindowEvent::WorkerWake => {
                     let t_wake = perf::is_enabled().then(Instant::now);
@@ -1779,9 +1780,11 @@ mod windows_finder {
                     width,
                     height,
                     dpi_scale,
+                    maximized,
                 } => {
                     self.width = width as usize;
                     self.height = height as usize;
+                    self.controller.set_maximized(maximized);
                     let effects = self.controller.handle_input(UiInput::Resized {
                         width: width as f32,
                         height: height as f32,

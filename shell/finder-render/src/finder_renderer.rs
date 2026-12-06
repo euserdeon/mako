@@ -8,6 +8,7 @@ use finder_core::{
     format_macos_date, format_status_bar,
 };
 use finder_ui::{DirtyRegion, FinderController, FinderHitTarget};
+use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights};
 use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
@@ -30,6 +31,7 @@ pub struct FinderRenderContext<'a> {
 pub struct FinderRenderer {
     pub text: TextEngine,
     pub icons: MacIconAtlas,
+    pub traffic_cache: TrafficLightRasterCache,
 }
 
 impl Default for FinderRenderer {
@@ -43,6 +45,7 @@ impl FinderRenderer {
         Self {
             text: TextEngine::from_system_fonts(fonts),
             icons: MacIconAtlas::new(),
+            traffic_cache: TrafficLightRasterCache::new(),
         }
     }
 
@@ -192,36 +195,23 @@ impl FinderRenderer {
             theme.sidebar_border_bottom,
         );
 
-        // macOS Traffic Lights
-        // NOTE: HOOK FUTURO — substituir botões nativos do Windows (close/min/max) via
-        // `WM_NCPAINT` + `DwmExtendFrameIntoClientArea` mapeando para o glifo macOS-style do shell
-        // (compartilhado entre Finder, Dock e futuras janelas; ver `NOTES.md` na raiz do repo).
-        let tl = &layout.traffic_lights;
-        let focused = model.window_focused;
-        let show_glyphs = ctrl.traffic_lights_hovered;
-        // Clamp within `MacIconAtlas::toolbar_mask` bounds (`10..=32`) and read the actual
-        // mask dimension back so `blit_alpha_mask` never suffers a row-stride mismatch at 100% DPI.
-        let glyph_sz = (tl.close.width * 0.85).round().clamp(10.0, 32.0) as u32;
-        for (rect, color, gkind) in [
-            (tl.close, theme.traffic_close, ToolbarIconKind::TrafficClose),
-            (tl.minimize, theme.traffic_minimize, ToolbarIconKind::TrafficMinimize),
-            (tl.maximize, theme.traffic_maximize, ToolbarIconKind::TrafficMaximize),
-        ] {
-            let fill = if focused || show_glyphs {
-                color
-            } else {
-                theme.traffic_unfocused
-            };
-            let r = rect.width * 0.5;
-            canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
-            if show_glyphs {
-                let mask = self.icons.toolbar_mask(gkind, glyph_sz);
-                let mask_side = mask.len().isqrt();
-                let gx = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
-                let gy = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;
-                canvas.blit_alpha_mask(mask, mask_side, mask_side, gx, gy, theme.traffic_glyph);
-            }
-        }
+        // Standardized macOS Traffic Lights rendered directly by `mako-chrome`
+        let clip = ChromeClipRect {
+            x0: canvas.clip.x0,
+            y0: canvas.clip.y0,
+            x1: canvas.clip.x1,
+            y1: canvas.clip.y1,
+        };
+        render_traffic_lights(
+            canvas.pixels,
+            canvas.width,
+            canvas.height,
+            clip,
+            &layout.traffic_lights,
+            &ctrl.chrome,
+            &theme.traffic_lights,
+            &mut self.traffic_cache,
+        );
 
         // Scrollable Sidebar Sections (Favorites, OneDrive, Locations, Tags)
         let active_loc = &model.active_tab().location;

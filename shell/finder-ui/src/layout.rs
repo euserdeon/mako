@@ -1,6 +1,8 @@
 //! Responsive pixel-accurate macOS Tahoe Finder layout and viewport virtualization.
 
 use finder_core::{FinderModel, SortColumn, ViewMode};
+pub use mako_chrome::TrafficLightsLayout;
+use mako_chrome::{ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics, WindowCapabilities};
 use shell_ui::RectF;
 
 /// Returns `(start_inclusive, end_exclusive)` visible item indices for a virtualized uniform list.
@@ -20,14 +22,6 @@ pub fn visible_index_range(
     let start = first.saturating_sub(overscan).min(total);
     let end = (first + count + overscan).min(total);
     (start, end)
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TrafficLightsLayout {
-    pub group_rect: RectF,
-    pub close: RectF,
-    pub minimize: RectF,
-    pub maximize: RectF,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +123,7 @@ pub struct FinderLayout {
     pub sidebar_resize_handle: RectF,
     pub sidebar_scroll_viewport: RectF,
     pub sidebar_content_height: f32,
+    pub chrome: ChromeLayout,
     pub traffic_lights: TrafficLightsLayout,
     pub sidebar_sections: Vec<SidebarSectionLayout>,
 
@@ -195,24 +190,33 @@ impl FinderLayout {
             sidebar_rect.height,
         );
 
-        // Traffic lights nestled in the top-left of the floating sidebar
-        let tl_r = (6.0 * s).round();
-        let tl_d = tl_r * 2.0;
-        let tl_y = sidebar_rect.y + (16.0 * s).round();
-        let tl_x0 = sidebar_rect.x + (15.0 * s).round();
-        let tl_gap = (20.0 * s).round();
-        let close = RectF::new(tl_x0, tl_y, tl_d, tl_d);
-        let minimize = RectF::new(tl_x0 + tl_gap, tl_y, tl_d, tl_d);
-        let maximize = RectF::new(tl_x0 + tl_gap * 2.0, tl_y, tl_d, tl_d);
-        let traffic_lights = TrafficLightsLayout {
-            group_rect: RectF::new(tl_x0 - 4.0 * s, tl_y - 4.0 * s, tl_gap * 2.0 + tl_d + 8.0 * s, tl_d + 8.0 * s),
-            close,
-            minimize,
-            maximize,
-        };
+        // Traffic lights & standardized chrome nestled in the top-left of the floating sidebar.
+        let main_x_preview = sidebar_rect.right() + (8.0 * s).round();
+        let main_w_preview = (w - main_x_preview).max(200.0);
+        let toolbar_h_preview = (52.0 * s).round();
+        let chrome = ChromeLayout::compute(
+            w,
+            h,
+            s,
+            ChromeStyle::SidebarIntegrated {
+                sidebar_rect: ChromeRect::new(
+                    sidebar_rect.x,
+                    sidebar_rect.y,
+                    sidebar_rect.width,
+                    sidebar_rect.height,
+                ),
+                inset_x_dip: 15.0,
+                inset_y_dip: 16.0,
+                titlebar_rect: ChromeRect::new(main_x_preview, 0.0, main_w_preview, toolbar_h_preview),
+            },
+            WindowCapabilities::STANDARD,
+            false,
+            TrafficLightMetrics::MACOS_STANDARD,
+        );
+        let traffic_lights = chrome.traffic_lights;
 
         // Sidebar scrollable sections
-        let sb_top = tl_y + tl_d + (14.0 * s).round();
+        let sb_top = traffic_lights.close.bottom() + (14.0 * s).round();
         let sidebar_scroll_viewport = RectF::new(
             sidebar_rect.x,
             sb_top,
@@ -683,6 +687,7 @@ impl FinderLayout {
             sidebar_resize_handle,
             sidebar_scroll_viewport,
             sidebar_content_height,
+            chrome,
             traffic_lights,
             sidebar_sections,
             toolbar,

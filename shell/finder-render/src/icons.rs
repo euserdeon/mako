@@ -26,9 +26,6 @@ pub enum ToolbarIconKind {
     ChevronUp,
     ChevronDown,
     ChevronRight,
-    TrafficClose,
-    TrafficMinimize,
-    TrafficMaximize,
 }
 
 /// Visual category for procedural macOS-style file icons inside `MacIconAtlas`.
@@ -1282,15 +1279,12 @@ fn render_toolbar_glyph(kind: ToolbarIconKind, size: u32) -> Vec<u8> {
                     let handle = sdf_segment(nx, ny, 0.22, 0.22, 0.68, 0.68) - stroke * 1.1;
                     lens.min(handle)
                 }
-                ToolbarIconKind::CloseSmall | ToolbarIconKind::TrafficClose => {
+                ToolbarIconKind::CloseSmall => {
                     sdf_segment(nx, ny, -0.44, -0.44, 0.44, 0.44)
                         .min(sdf_segment(nx, ny, 0.44, -0.44, -0.44, 0.44))
                         - stroke * 1.1
                 }
-                ToolbarIconKind::TrafficMinimize => {
-                    sdf_segment(nx, ny, -0.48, 0.0, 0.48, 0.0) - stroke * 1.15
-                }
-                ToolbarIconKind::PlusSmall | ToolbarIconKind::TrafficMaximize => {
+                ToolbarIconKind::PlusSmall => {
                     sdf_segment(nx, ny, -0.46, 0.0, 0.46, 0.0)
                         .min(sdf_segment(nx, ny, 0.0, -0.46, 0.0, 0.46))
                         - stroke * 1.1

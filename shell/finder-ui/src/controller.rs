@@ -10,9 +10,10 @@ use finder_core::{
     DragState, DriveConnectionState, DropTarget, FileEntry, FinderLocation, FinderModel,
     QuickLookContent, QuickLookState, RenameState, TagColor, ViewMode,
 };
+use mako_chrome::{ChromeAction, ChromeHitTarget, WindowCapabilities, WindowChromeState};
 use shell_ui::RectF;
 
-use crate::hit_test::{FinderHitTarget, TrafficLightKind, hit_test};
+use crate::hit_test::{FinderHitTarget, hit_test};
 use crate::layout::FinderLayout;
 use crate::scroll::SmoothScroller;
 
@@ -241,7 +242,7 @@ pub struct FinderController {
     pub content_scroll: SmoothScroller,
     pub miller_scroll_x: SmoothScroller,
     pub hovered: FinderHitTarget,
-    pub traffic_lights_hovered: bool,
+    pub chrome: WindowChromeState,
     pub cursor_shape: CursorShape,
     pub marquee_rect: Option<RectF>,
     /// Smooth continuous animation phase (radians) for loading/connecting spinners.
@@ -266,7 +267,7 @@ impl FinderController {
             content_scroll: SmoothScroller::new(),
             miller_scroll_x: SmoothScroller::new(),
             hovered: FinderHitTarget::None,
-            traffic_lights_hovered: false,
+            chrome: WindowChromeState::new(WindowCapabilities::STANDARD),
             cursor_shape: CursorShape::Arrow,
             marquee_rect: None,
             spinner_phase: 0.0,
@@ -377,6 +378,7 @@ impl FinderController {
             self.layout_samples_us
                 .push(start.elapsed().as_micros() as u64);
         }
+        self.layout.chrome.maximized = self.chrome.maximized;
         self.sidebar_scroll.set_bounds(
             self.layout.sidebar_content_height,
             self.layout.sidebar_scroll_viewport.height,
@@ -391,9 +393,30 @@ impl FinderController {
         );
     }
 
+    /// Updates window maximized state so resize borders and the green traffic light glyph stay in sync.
+    pub fn set_maximized(&mut self, maximized: bool) {
+        if self.chrome.on_maximized_changed(maximized) {
+            self.layout.chrome.maximized = maximized;
+            self.mark_dirty(DirtyRegion::SIDEBAR);
+        }
+    }
+
+    /// Standardized chrome hit-test for Win32 `WM_NCHITTEST` (8-edge resize, traffic lights, drag area).
+    pub fn chrome_hit_test(&self, x: f32, y: f32) -> ChromeHitTarget {
+        if let Some(edge) = self.layout.chrome.hit_test_resize_edge(x, y) {
+            return ChromeHitTarget::Resize(edge);
+        }
+        match hit_test(&self.layout, x, y) {
+            FinderHitTarget::ToolbarDragArea => ChromeHitTarget::DragArea,
+            FinderHitTarget::TrafficLight(kind) => ChromeHitTarget::TrafficLight(kind),
+            FinderHitTarget::None => ChromeHitTarget::None,
+            _ => ChromeHitTarget::Client,
+        }
+    }
+
     /// Returns `true` when `(x, y)` sits in empty draggable toolbar space (Win32 `HTCAPTION`).
     pub fn is_window_drag_area(&self, x: f32, y: f32) -> bool {
-        matches!(hit_test(&self.layout, x, y), FinderHitTarget::ToolbarDragArea)
+        matches!(self.chrome_hit_test(x, y), ChromeHitTarget::DragArea)
     }
 
     pub fn handle_input(&mut self, input: UiInput) -> Vec<FinderEffect> {
@@ -411,15 +434,16 @@ impl FinderController {
                 self.mark_dirty(DirtyRegion::FULL);
             }
             UiInput::FocusChanged(focused) => {
-                if self.model.window_focused != focused {
+                let chrome_dirty = self.chrome.on_focus_changed(focused);
+                if self.model.window_focused != focused || chrome_dirty {
                     self.model.window_focused = focused;
                     self.mark_dirty(DirtyRegion::FULL);
                 }
             }
             UiInput::PointerLeave => {
-                if self.hovered != FinderHitTarget::None || self.traffic_lights_hovered {
+                let chrome_dirty = self.chrome.on_pointer_leave();
+                if self.hovered != FinderHitTarget::None || chrome_dirty {
                     self.hovered = FinderHitTarget::None;
-                    self.traffic_lights_hovered = false;
                     self.cursor_shape = CursorShape::Arrow;
                     self.mark_dirty(DirtyRegion::SIDEBAR.union(DirtyRegion::TOOLBAR).union(DirtyRegion::CONTENT));
                 }
@@ -561,9 +585,10 @@ impl FinderController {
             return;
         }
 
-        // 4. Normal hover state & cursor shape
+        // 4. Normal hover state, chrome state machine & cursor shape
         let next_hover = hit_test(&self.layout, x, y);
-        let next_tl = self.layout.traffic_lights.group_rect.contains(x, y);
+        let chrome_dirty = self.chrome.on_pointer_move(&self.layout.traffic_lights, x, y)
+            | self.chrome.on_alt_changed(mods.alt);
         self.cursor_shape = match next_hover {
             FinderHitTarget::SidebarResizeHandle
             | FinderHitTarget::ListColumnDivider(_)
@@ -572,15 +597,14 @@ impl FinderController {
             _ => CursorShape::Arrow,
         };
 
-        if next_hover != self.hovered || next_tl != self.traffic_lights_hovered {
+        if next_hover != self.hovered || chrome_dirty {
             let dirty = region_for_hit(self.hovered).union(region_for_hit(next_hover));
-            let dirty = if next_tl != self.traffic_lights_hovered {
+            let dirty = if chrome_dirty {
                 dirty.union(DirtyRegion::SIDEBAR)
             } else {
                 dirty
             };
             self.hovered = next_hover;
-            self.traffic_lights_hovered = next_tl;
             self.mark_dirty(dirty);
         }
     }
@@ -648,14 +672,10 @@ impl FinderController {
                     self.mark_dirty(DirtyRegion::FULL);
                 }
             }
-            FinderHitTarget::TrafficLight(TrafficLightKind::Close) => {
-                effects.push(FinderEffect::CloseWindow);
-            }
-            FinderHitTarget::TrafficLight(TrafficLightKind::Minimize) => {
-                effects.push(FinderEffect::MinimizeWindow);
-            }
-            FinderHitTarget::TrafficLight(TrafficLightKind::Maximize) => {
-                effects.push(FinderEffect::ToggleMaximizeWindow);
+            FinderHitTarget::TrafficLight(_) => {
+                if self.chrome.on_pointer_down(&self.layout.traffic_lights, x, y) {
+                    self.mark_dirty(DirtyRegion::SIDEBAR);
+                }
             }
             FinderHitTarget::SidebarResizeHandle => {
                 self.resize_drag = Some(ResizeDrag::Sidebar {
@@ -928,6 +948,22 @@ impl FinderController {
         effects: &mut Vec<FinderEffect>,
     ) {
         if button != MouseButton::Left {
+            return;
+        }
+        if self.chrome.is_capturing() {
+            let upd = self.chrome.on_pointer_up(&self.layout.traffic_lights, x, y);
+            if upd.dirty {
+                self.mark_dirty(DirtyRegion::SIDEBAR);
+            }
+            if let Some(action) = upd.action {
+                match action {
+                    ChromeAction::Close => effects.push(FinderEffect::CloseWindow),
+                    ChromeAction::Minimize => effects.push(FinderEffect::MinimizeWindow),
+                    ChromeAction::ToggleMaximize => {
+                        effects.push(FinderEffect::ToggleMaximizeWindow);
+                    }
+                }
+            }
             return;
         }
         if self.resize_drag.take().is_some() {
@@ -2167,7 +2203,7 @@ mod tests {
         let close_tl = ctrl.layout.traffic_lights.close;
         assert_eq!(
             hit_test(&ctrl.layout, close_tl.center_x(), close_tl.center_y()),
-            FinderHitTarget::TrafficLight(TrafficLightKind::Close)
+            FinderHitTarget::TrafficLight(crate::hit_test::TrafficLightKind::Close)
         );
         let row1 = ctrl.layout.list_rows[1].pill_rect;
         assert_eq!(
@@ -2252,5 +2288,62 @@ mod tests {
             FinderEffect::StartExternalDrag { paths, copy_mode: true }
             if paths == &[PathBuf::from(r"C:\Users\Deon\readme.md")]
         )));
+    }
+
+    #[test]
+    fn standardized_traffic_lights_confirm_on_release_and_chrome_hit_test_handles_resize() {
+        let mut ctrl = sample_controller();
+        let close = ctrl.layout.traffic_lights.close;
+
+        // 8-edge resize border works when unmaximized, disabled when maximized
+        assert_eq!(
+            ctrl.chrome_hit_test(1.0, 1.0),
+            ChromeHitTarget::Resize(mako_chrome::ResizeEdge::TopLeft)
+        );
+        ctrl.set_maximized(true);
+        assert!(!matches!(
+            ctrl.chrome_hit_test(1.0, 1.0),
+            ChromeHitTarget::Resize(_)
+        ));
+        ctrl.set_maximized(false);
+
+        // Press on Close captures without closing prematurely
+        let down = ctrl.handle_input(UiInput::PointerDown {
+            x: close.center_x(),
+            y: close.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(down.is_empty());
+        assert!(ctrl.chrome.is_capturing());
+
+        // Dragging away and releasing cancels Close
+        let _ = ctrl.handle_input(UiInput::PointerMove {
+            x: 300.0,
+            y: 300.0,
+            mods: Modifiers::default(),
+        });
+        let cancel = ctrl.handle_input(UiInput::PointerUp {
+            x: 300.0,
+            y: 300.0,
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(cancel.is_empty());
+
+        // Press + release inside Close emits CloseWindow
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: close.center_x(),
+            y: close.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        let confirm = ctrl.handle_input(UiInput::PointerUp {
+            x: close.center_x(),
+            y: close.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(confirm.contains(&FinderEffect::CloseWindow));
     }
 }

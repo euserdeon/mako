@@ -3,6 +3,8 @@
 //! All `unsafe` OS interop is isolated within this crate behind RAII guards and `shell-ports` traits.
 
 #[cfg(windows)]
+pub mod app_window;
+#[cfg(windows)]
 pub mod appbar;
 #[cfg(windows)]
 mod comp_backdrop;
@@ -50,6 +52,11 @@ pub mod wallpaper;
 pub mod window;
 
 #[cfg(windows)]
+pub use app_window::{
+    AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow,
+    ModalContinuation, ModalTask, WinCursor, WinModifiers, vk as app_vk,
+};
+#[cfg(windows)]
 pub use appbar::Win32AppBarHost;
 #[cfg(windows)]
 pub use comp_backdrop::HostBackdrop;
@@ -69,8 +76,8 @@ pub use finder_fs::{Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, loc
 pub use finder_ipc::{DockIpcServer, FinderIpcServer};
 #[cfg(windows)]
 pub use finder_window::{
-    FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
-    FinderWindowHandler, WinCursor, WinModifiers, vk as finder_vk,
+    FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowCtx,
+    FinderWindowEvent, FinderWindowHandler, vk as finder_vk,
 };
 #[cfg(windows)]
 pub use glass_menu::{
