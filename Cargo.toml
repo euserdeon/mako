@@ -17,6 +17,8 @@ members = [
     "shell/finder-bin",
     "tools/shell-recovery",
     "decorator/decorator-policy",
+    "decorator/mako-decorator-hook",
+    "decorator/mako-decorator-host",
 ]
 
 [workspace.package]
@@ -50,6 +52,12 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Dedicated release profile for `mako_decorator_hook.dll`: preserves `catch_unwind` fault
+# isolation so an unexpected Rust panic can NEVER abort a third-party host application.
+[profile.release-dll]
+inherits = "release"
+panic = "unwind"
 
 [profile.bench]
 opt-level = 3
