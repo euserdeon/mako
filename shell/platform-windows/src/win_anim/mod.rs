@@ -34,7 +34,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ANIMATIONINFO, DispatchMessageW, GetForegroundWindow, IsIconic, IsWindow, MSG,
+    ANIMATIONINFO, DispatchMessageW, GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
     SPI_GETANIMATION, SPI_SETANIMATION, SPIF_SENDCHANGE, SystemParametersInfoW, TranslateMessage,
 };
@@ -625,6 +625,15 @@ enum CapturePurpose {
         excluded_hwnd: Option<isize>,
         deadline: Instant,
     },
+    /// A new app window just appeared: waits for what is behind it (the screen without it), so
+    /// the window can be hidden behind that and grown in with `ScaleOpen`.
+    OpenAwaitBackdrop {
+        hwnd: isize,
+        ext_rc: ScreenRect,
+        monitor_bounds: ScreenRect,
+        shown_at: Instant,
+        deadline: Instant,
+    },
 }
 
 struct InFlightCapture {
@@ -1094,6 +1103,11 @@ fn worker_main(
 
 /// How long after a vblank the worker wakes to draw the next frame: past the vblank, with
 /// most of the refresh left for the GPU and DWM.
+/// How long a window that just appeared waits for the screen behind it before it is left alone.
+const OPEN_BACKDROP_TIMEOUT: Duration = Duration::from_millis(120);
+/// How long the worker waits for a just-appeared window's own first frame.
+const OPEN_WINDOW_CAPTURE_WAIT: Duration = Duration::from_millis(40);
+
 const VBLANK_WAKE_MARGIN: Duration = Duration::from_micros(700);
 
 fn pump_messages() {
@@ -1149,6 +1163,7 @@ fn wait_next_cycle(
             let due = match &cap.purpose {
                 CapturePurpose::MaximizeAwaitBackdrop { deadline, .. }
                 | CapturePurpose::BackdropOnly { deadline, .. }
+                | CapturePurpose::OpenAwaitBackdrop { deadline, .. }
                 | CapturePurpose::LiveSecondary { deadline, .. } => *deadline,
                 CapturePurpose::DockMinimize { .. } | CapturePurpose::DockClose { .. } => {
                     now + Duration::from_millis(8)
@@ -1817,11 +1832,29 @@ fn handle_hook_event(
             if is_fullscreen_or_game(hwnd, meta.extended_bounds, monitor) {
                 return;
             }
-            // Opção 3A (anti-flicker): Never overlay an external window after `EVENT_OBJECT_SHOW`
-            // (WGC takes 23-47 ms after DWM already presented the real window at 100%, which would
-            // flash the real window -> invisible -> re-appear). Only cache its texture for fast
-            // Genie Minimize / Scale Close / Scale Maximize later.
+            // Capture the window, and the screen behind it, at once. Windows tells us only after the
+            // window is on screen, so it shows for the frames these captures take; then it is
+            // covered by what is behind it and grows in (see `OpenAwaitBackdrop`).
             schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+            if settings.top_scale_active()
+                && let Some(bc) = backdrop_cap.as_mut()
+            {
+                let excluded = [hwnd, renderer.overlay_hwnd()];
+                if let Some(session) = bc.start_capture(winrt_device, monitor, &excluded, wake) {
+                    renderer.prewarm_surface(monitor);
+                    let now = Instant::now();
+                    in_flight.push(InFlightCapture {
+                        win_session: Some(session),
+                        purpose: CapturePurpose::OpenAwaitBackdrop {
+                            hwnd: raw,
+                            ext_rc: meta.extended_bounds,
+                            monitor_bounds: monitor,
+                            shown_at: now,
+                            deadline: now + OPEN_BACKDROP_TIMEOUT,
+                        },
+                    });
+                }
+            }
         }
         HookEvent::Cloaked(raw) => {
             let _ = renderer.cancel_provisional_close(raw);
@@ -2208,6 +2241,7 @@ fn poll_in_flight_captures(
     let device = renderer.dcomp().device().clone();
     let context = renderer.dcomp().immediate_context().clone();
     let mut deferred_secondary: Vec<(isize, ScreenRect)> = Vec::new();
+    let mut deferred_open: Vec<(isize, ScreenRect, ScreenRect, GpuTexture, Instant)> = Vec::new();
 
     let mut idx = 0;
     while idx < in_flight.len() {
@@ -2470,6 +2504,28 @@ fn poll_in_flight_captures(
                     done = true;
                 }
             }
+            CapturePurpose::OpenAwaitBackdrop {
+                hwnd,
+                ext_rc,
+                monitor_bounds,
+                shown_at,
+                deadline,
+            } => {
+                if let Some(session) = &cap.win_session
+                    && let Some(frame) = session.try_take_frame()
+                {
+                    if let Some(bc) = backdrop_cap.as_mut()
+                        && let Some(btex) =
+                            bc.finish_capture(&device, &context, &frame, *monitor_bounds, Some(*hwnd))
+                    {
+                        deferred_open.push((*hwnd, *ext_rc, *monitor_bounds, btex, *shown_at));
+                    }
+                    done = true;
+                } else if now >= *deadline {
+                    capture_log(&format!("genie: open hwnd={:#x} skipped: no backdrop in time", *hwnd));
+                    done = true;
+                }
+            }
         }
 
         if done {
@@ -2482,6 +2538,77 @@ fn poll_in_flight_captures(
     for (raw, new_rc) in deferred_secondary {
         schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
     }
+    for (raw, ext_rc, monitor, btex, shown_at) in deferred_open {
+        if start_open_animation(raw, ext_rc, monitor, btex, shown_at, in_flight, cache, cached_hwnds, renderer) {
+            *force_immediate_frame = true;
+            schedule_live_secondary_capture(raw, ext_rc, winrt_device, wake, in_flight);
+        }
+    }
+}
+
+/// Covers a window that just appeared with what is behind it and grows it in from there (the
+/// macOS open). Needs the window's own first frame, captured since it appeared, at the size it
+/// still has; otherwise the window is left as it is.
+#[allow(clippy::too_many_arguments)]
+fn start_open_animation(
+    raw: isize,
+    ext_rc: ScreenRect,
+    monitor: ScreenRect,
+    backdrop: GpuTexture,
+    shown_at: Instant,
+    in_flight: &mut Vec<InFlightCapture>,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    finish_cache_refresh_now(raw, OPEN_WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+    let hwnd = HWND(raw as *mut c_void);
+    // SAFETY: Read-only window state queries.
+    let on_screen = unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        && !unsafe { IsIconic(hwnd) }.as_bool()
+        && !is_window_cloaked(hwnd);
+    let still = extended_frame_bounds(hwnd) == Some(ext_rc);
+    let snap = cache
+        .peek(raw)
+        .filter(|s| s.captured_at >= shown_at && s.extended_bounds == ext_rc);
+    let (Some(snap), true, true) = (snap, on_screen, still) else {
+        capture_log(&format!(
+            "genie: open hwnd={raw:#x} skipped: on_screen={on_screen} still={still}"
+        ));
+        return false;
+    };
+    let texture = snap.texture.clone();
+    renderer.push_animation(ActiveAnimation {
+        hwnd: raw,
+        kind: AnimKind::ScaleOpen,
+        started: false,
+        started_at: Instant::now(),
+        duration: AnimKind::ScaleOpen.duration(),
+        monitor_bounds: monitor,
+        src_rect: ext_rc,
+        dst_rect: ext_rc,
+        primary_tex: texture,
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_tex: Some(backdrop),
+        backdrop_rect: ext_rc,
+        activation: None,
+        on_restore: None,
+        restore_fired: false,
+        restore_signal: None,
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_deadline: None,
+        provisional_close_until: None,
+        needs_close_cleanup: false,
+        hold: None,
+    });
+    capture_log(&format!(
+        "genie: open hwnd={raw:#x} covered {} ms after it appeared",
+        shown_at.elapsed().as_millis()
+    ));
+    true
 }
 
 fn sync_cached_hwnd_set(cached_hwnds: &Arc<RwLock<HashSet<isize>>>, cache: &SnapshotCache) {

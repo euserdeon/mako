@@ -86,7 +86,6 @@ pub(super) fn union_screen_rects(a: ScreenRect, b: ScreenRect) -> ScreenRect {
 pub(crate) enum AnimKind {
     GenieMinimize,
     GenieRestore,
-    #[allow(dead_code)]
     ScaleOpen,
     ScaleClose,
     ScaleMaximize,
