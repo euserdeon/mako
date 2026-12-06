@@ -10,6 +10,7 @@
 //! - Dedicated `mako-win-anim` STA thread owning its own `DCompContext` + `WGC` + `SetWinEventHook`.
 
 mod caption;
+mod watchdog;
 #[cfg(test)]
 mod genie_geometry;
 mod capture;
@@ -656,6 +657,7 @@ fn worker_main(
         capture_log("genie: worker exit: overlay renderer unavailable");
         return;
     };
+    let watchdog = watchdog::Watchdog::start(renderer.overlay_hwnd());
     let Ok(dxgi_dev) = renderer.dcomp().dxgi_device() else {
         capture_log("genie: worker exit: no DXGI device");
         return;
@@ -703,6 +705,15 @@ fn worker_main(
     }
 
     while running {
+        watchdog.busy();
+        if watchdog.take_fired() {
+            // The worker was stuck and its overlay was hidden: whatever it was showing is stale.
+            capture_log("genie: worker resumed after a stall, animations cleared");
+            renderer.cancel_all();
+            next_frame_at = None;
+            force_immediate_frame = false;
+        }
+
         // 1. Pump Win32 messages (delivers `SetWinEventHook` callbacks & overlay messages).
         pump_messages();
 
@@ -1047,6 +1058,7 @@ fn worker_main(
         }
 
         // 8. Exact kernel wait waking immediately on messages/WGC/commands OR exact `HighResTimer` tick.
+        watchdog.idle();
         wait_next_cycle(
             &wake,
             pace_timer.as_ref(),

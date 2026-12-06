@@ -321,9 +321,10 @@ impl LiveWindowCapture {
                     newest = Some(frame);
                 }
                 if let Some(frame) = newest {
-                    if let Ok(mut held) = latest_cb.lock()
-                        && let Some(old) = held.replace(frame)
-                    {
+                    // Never call into WinRT while holding the lock: the worker takes it too, and
+                    // the pool's own lock is held around this callback.
+                    let old = latest_cb.lock().ok().and_then(|mut held| held.replace(frame));
+                    if let Some(old) = old {
                         let _ = old.Close();
                     }
                     // Wake the worker once per change, not once per frame.
@@ -368,35 +369,46 @@ impl LiveWindowCapture {
     ) -> Option<GpuTexture> {
         self.dirty.store(false, Ordering::Release);
         self.copied_at = Some(Instant::now());
-        let held = self.latest.lock().ok()?;
-        let frame = held.as_ref()?;
-        let content = frame.ContentSize().ok()?;
-        if content != self.pool_size {
-            // The window was resized: grow or shrink the buffers so the next frame is whole.
-            if content.Width > 0 && content.Height > 0 {
-                let recreated = self
-                    .pool
-                    .Recreate(winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content);
-                if recreated.is_ok() {
+        // Take the frame out and let go of the lock before touching it: the frame callback
+        // takes the same lock while the pool holds its own, so calling the pool (or anything
+        // that waits on it) with the lock held can deadlock this thread.
+        let frame = self.latest.lock().ok().and_then(|mut held| held.take())?;
+        let copied = (|| {
+            let content = frame.ContentSize().ok()?;
+            if content != self.pool_size {
+                return Some(Err(content));
+            }
+            if content.Width != win_rc.width || content.Height != win_rc.height {
+                // Mid-resize: the next frame will match.
+                return None;
+            }
+            copy_window_frame_to_gpu(device, context, &frame, win_rc, ext_rc).ok().map(Ok)
+        })();
+        let _ = frame.Close();
+        match copied? {
+            Ok(texture) => Some(texture),
+            Err(content) => {
+                // The window was resized: resize the buffers so the next frame is whole.
+                if content.Width > 0
+                    && content.Height > 0
+                    && self
+                        .pool
+                        .Recreate(winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)
+                        .is_ok()
+                {
                     self.pool_size = content;
                 }
+                None
             }
-            return None;
         }
-        if content.Width != win_rc.width || content.Height != win_rc.height {
-            // Mid-resize: the next frame will match.
-            return None;
-        }
-        copy_window_frame_to_gpu(device, context, frame, win_rc, ext_rc).ok()
     }
 }
 
 impl Drop for LiveWindowCapture {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.token);
-        if let Ok(mut held) = self.latest.lock()
-            && let Some(frame) = held.take()
-        {
+        let held = self.latest.lock().ok().and_then(|mut held| held.take());
+        if let Some(frame) = held {
             let _ = frame.Close();
         }
         let _ = self.session.Close();
