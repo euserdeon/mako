@@ -67,8 +67,6 @@ const NON_MINIMIZED_TTL: Duration = Duration::from_secs(120);
 pub(crate) struct GpuTexture {
     pub(crate) _texture: ID3D11Texture2D,
     pub(crate) srv: ID3D11ShaderResourceView,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
     pub(crate) bytes: usize,
 }
 
@@ -585,8 +583,6 @@ pub(crate) fn copy_window_frame_to_gpu(
         Ok(GpuTexture {
             _texture: dst_tex,
             srv,
-            width: out_w,
-            height: out_h,
             // Full mip chain adds ~33% VRAM over base level.
             bytes: ((out_w as usize) * (out_h as usize) * 16) / 3,
         })
@@ -949,8 +945,6 @@ impl BackdropCapturer {
             let gpu_tex = GpuTexture {
                 _texture: out_tex,
                 srv: out_srv,
-                width: w,
-                height: h,
                 bytes: (w as usize) * (h as usize) * 4,
             };
             self.cached_backdrop = Some((monitor_bounds, excluded_hwnd, gpu_tex.clone(), Instant::now()));

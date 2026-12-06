@@ -14,7 +14,7 @@ cbuffer AnimParams : register(b0) {
     float4 viewport;      // x = overlay_x, y = overlay_y, z = overlay_w, w = overlay_h
     float4 src_rect;      // x, y, w, h in physical screen px
     float4 dst_rect;      // x, y, w, h in physical screen px
-    float4 uv_bounds;     // u_min, v_min, u_max, v_max (half-texel clamped)
+    float4 uv_bounds;     // u_min, v_min, u_max, v_max of the texture the mesh spans
     float4 params0;       // x = progress [0..1], y = mode, z = master_alpha, w = entry_y
     float4 params1;       // x = crossfade_mix, y = has_second_tex, z = reserved, w = reserved
     float4 backdrop_rect; // x, y, w, h of backdrop patch in physical screen px
@@ -240,9 +240,11 @@ float4 mesh_ps(MeshOut i) : SV_Target {
         color = lerp(c0, c1, saturate(params1.x));
     }
 
-    // Analytical boundary anti-aliasing (zero MSAA overhead).
+    // Analytical boundary anti-aliasing (zero MSAA overhead): the share of this pixel inside the
+    // mesh. A pixel whose centre sits half a pixel in from an edge is fully covered, so a window
+    // drawn at its own size keeps a solid outer ring (a smoothstep there faded it to ~40%).
     float2 fw = max(fwidth(i.edge_uv), float2(1e-4, 1e-4));
-    float2 edge = smoothstep(0.0, fw * 1.15, i.edge_uv) * smoothstep(0.0, fw * 1.15, 1.0 - i.edge_uv);
+    float2 edge = saturate(i.edge_uv / fw + 0.5) * saturate((1.0 - i.edge_uv) / fw + 0.5);
     float edge_aa = edge.x * edge.y;
 
     // Gentle optical melt right at the Dock icon lip (only once spout reaches entry_y).

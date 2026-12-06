@@ -456,8 +456,10 @@ impl GpuAnimPipeline {
         let h = overlay_bounds.height.max(1) as f32;
         let entry_y = compute_genie_entry_y(anim.dst_rect);
 
-        let half_u = 0.5 / anim.primary_tex.width.max(1) as f32;
-        let half_v = 0.5 / anim.primary_tex.height.max(1) as f32;
+        // The mesh spans the whole texture, edge to edge. Pulling the UVs in by half a texel
+        // (as a clamp guard) shifts every sample by up to half a texel toward the centre, which
+        // blurs a window drawn at its own size more and more toward its edges; the sampler
+        // already clamps, so the edges need no guard.
         let crossfade_mix = if anim.secondary_tex.is_some() {
             if let Some(attached_at) = anim.secondary_attached_at {
                 let dt = now.saturating_duration_since(attached_at).as_secs_f32();
@@ -487,12 +489,7 @@ impl GpuAnimPipeline {
                     anim.dst_rect.height.max(1) as f32,
                 ]
             },
-            uv_bounds: [
-                half_u,
-                half_v,
-                (1.0 - half_u).max(half_u),
-                (1.0 - half_v).max(half_v),
-            ],
+            uv_bounds: [0.0, 0.0, 1.0, 1.0],
             params0: [progress.clamp(0.0, 1.0), anim.kind.shader_mode(), 1.0, entry_y],
             params1: [
                 crossfade_mix,
@@ -1419,8 +1416,6 @@ mod tests {
         let gpu_tex = GpuTexture {
             _texture: tex,
             srv: wp.srv,
-            width: 64,
-            height: 64,
             bytes: 64 * 64 * 4,
         };
 
@@ -1563,6 +1558,160 @@ mod tests {
         assert_eq!(report.completed_closes, vec![0xBEEF]);
         assert!(!renderer.has_active());
         assert!(!renderer.visible);
+    }
+
+    /// The last restore frame sits exactly on the real window, so it must be the capture pixel
+    /// for pixel: any resampling or edge fade shows as a soft frame the moment the window
+    /// takes over.
+    #[test]
+    fn the_last_restore_frame_is_the_capture_pixel_for_pixel() {
+        use crate::dwm_capture::create_immutable_bgra_srv;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+            ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::core::Interface;
+
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+
+        // A one-pixel checkerboard: any sub-pixel resampling turns it grey.
+        let (tw, th) = (64u32, 40u32);
+        let pattern: Vec<u32> = (0..tw * th)
+            .map(|i| {
+                if (i % tw + i / tw) % 2 == 0 {
+                    0xFFFF_FFFF
+                } else {
+                    0xFF10_2030
+                }
+            })
+            .collect();
+        let wp = create_immutable_bgra_srv(device, tw, th, &pattern).expect("pattern texture");
+        // SAFETY: Valid SRV created above from a 2D texture.
+        let tex: ID3D11Texture2D = unsafe { wp.srv.GetResource() }
+            .expect("srv resource")
+            .cast()
+            .expect("texture2d cast");
+        let primary = GpuTexture {
+            _texture: tex,
+            srv: wp.srv,
+            bytes: (tw * th * 4) as usize,
+        };
+
+        let overlay = ScreenRect::new(0, 0, 96, 96);
+        let window = ScreenRect::new(16, 12, tw as i32, th as i32);
+        let now = Instant::now();
+        let anim = ActiveAnimation {
+            hwnd: 0x1234,
+            kind: AnimKind::GenieRestore,
+            started: true,
+            started_at: now,
+            duration: AnimKind::GenieRestore.duration(),
+            monitor_bounds: overlay,
+            src_rect: window,
+            dst_rect: ScreenRect::new(36, 80, 16, 16),
+            primary_tex: primary,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: None,
+            backdrop_rect: ScreenRect::default(),
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+
+        let target_desc = D3D11_TEXTURE2D_DESC {
+            Width: overlay.width as u32,
+            Height: overlay.height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..target_desc
+        };
+        // SAFETY: Test-owned textures on a live device; the mapped rows are read within bounds.
+        let pixels = unsafe {
+            let mut target = None;
+            device
+                .CreateTexture2D(&target_desc, None, Some(&mut target))
+                .expect("target");
+            let target = target.unwrap();
+            let mut rtv = None;
+            device
+                .CreateRenderTargetView(&target, None, Some(&mut rtv))
+                .expect("rtv");
+            let rtv = rtv.unwrap();
+            context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            pipeline.draw_animation(&context, &rtv, overlay, &anim, 1.0, now);
+
+            let mut staging = None;
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .expect("staging");
+            let staging = staging.unwrap();
+            context.CopyResource(&staging, &target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map");
+            let mut out = vec![0u32; (overlay.width * overlay.height) as usize];
+            for y in 0..overlay.height as usize {
+                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(
+                    row.cast::<u32>(),
+                    out.as_mut_ptr().add(y * overlay.width as usize),
+                    overlay.width as usize,
+                );
+            }
+            context.Unmap(&staging, 0);
+            out
+        };
+
+        let mut wrong = Vec::new();
+        for y in 0..th as i32 {
+            for x in 0..tw as i32 {
+                let got = pixels[((window.y + y) * overlay.width + window.x + x) as usize];
+                let want = pattern[(y as u32 * tw + x as u32) as usize];
+                if got != want {
+                    wrong.push((x, y, format!("{got:08X}"), format!("{want:08X}")));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} pixels differ from the capture, first: {:?}",
+            wrong.len(),
+            tw * th,
+            &wrong[..wrong.len().min(6)]
+        );
     }
 }
 
