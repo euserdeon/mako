@@ -97,6 +97,20 @@ const IGNORED_CLASS_NAMES: &[&str] = &[
 
 /// Pure eligibility predicate used before expensive DWM / `OpenProcess` calls.
 /// Preserves the `WS_EX_APPWINDOW` override from `shell-core/src/policy.rs:90-95`.
+/// A topmost window with no window chrome: a desktop pet, an overlay, a floating widget (an
+/// Electron app hides these from the Windows taskbar through `ITaskbarList`, which only the
+/// taskbar sees, so their styles are all the Dock has to go on).
+pub(crate) fn is_floating_widget(style: u32, ex_style: u32) -> bool {
+    if ex_style & WS_EX_TOPMOST.0 == 0 {
+        return false;
+    }
+    let frame_mask =
+        WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0;
+    let chrome_mask = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0;
+    let bare_popup = (style & WS_POPUP.0) != 0 && (style & frame_mask) == 0;
+    bare_popup || (style & chrome_mask) == 0
+}
+
 pub(crate) fn should_skip_before_expensive_queries(
     class_name: &str,
     is_app_window: bool,
@@ -968,10 +982,7 @@ fn inspect_window_cached(
     let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
     let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
     let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
-    let frame_mask =
-        WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0;
-    let is_bare_popup =
-        (style & WS_POPUP.0) != 0 && (style & frame_mask) == 0 && (ex_style & WS_EX_TOPMOST.0) != 0;
+    let is_bare_popup = is_floating_widget(style, ex_style);
 
     let mut class_buf = [0u16; 128];
     // SAFETY: Fixed stack buffer passed with its exact length.
@@ -1086,6 +1097,21 @@ pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chromeless_topmost_widgets_are_not_dock_apps() {
+        use super::is_floating_widget;
+        // Clawd on Desk's pet window: topmost, a minimize box, no caption, frame or system menu.
+        assert!(is_floating_widget(0x1402_0000, 0x0020_0008));
+        // A topmost bare popup.
+        assert!(is_floating_widget(0x9400_0000, 0x0000_0008));
+        // Clawd's settings window: a captioned, resizable window.
+        assert!(!is_floating_widget(0x16cf_0000, 0x0020_0100));
+        // An always-on-top app window keeps its frame.
+        assert!(!is_floating_widget(0x16cf_0000, 0x0000_0008));
+        // A chromeless window that is not topmost (a custom-drawn app) is left to other checks.
+        assert!(!is_floating_widget(0x1402_0000, 0x0020_0000));
+    }
+
     use super::*;
 
     #[test]
