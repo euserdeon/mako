@@ -2,6 +2,7 @@
 name = "decorator-policy"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license.workspace = true
 description = "Pure platform-agnostic 7-layer safety policy, denylist/allowlist, quarantine ledger, and configuration for the optional Mako Win32 third-party titlebar decorator."
 

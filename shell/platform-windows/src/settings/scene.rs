@@ -1523,7 +1523,7 @@ fn lake_preview() -> IconBitmap {
         15.0,
         u32::MAX,
     );
-    for (pixel, bgr) in pixels.iter_mut().zip(PHOTO.chunks_exact(3)) {
+    for (pixel, bgr) in pixels.iter_mut().zip(PHOTO.as_chunks::<3>().0) {
         let alpha = *pixel >> 24;
         let premultiply = |c| (u32::from(c) * alpha + 127) / 255;
         *pixel = (alpha << 24)

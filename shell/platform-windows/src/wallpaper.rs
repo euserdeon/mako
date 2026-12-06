@@ -667,7 +667,7 @@ fn decode_image_file_bgra(
             let raw = copy_pbgra(&final_src, dst_w, dst_h)?;
             if dst_x == 0 && dst_y == 0 && dst_w == target_w && dst_h == target_h {
                 let mut pixels_bgra = Vec::with_capacity((target_w as usize) * (target_h as usize));
-                for c in raw.chunks_exact(4) {
+                for c in raw.as_chunks::<4>().0 {
                     pixels_bgra.push(blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra));
                 }
                 Ok(DecodedWallpaper {
@@ -684,7 +684,7 @@ fn decode_image_file_bgra(
                         ..(dst_y as usize + y) * target_w as usize
                             + dst_x as usize
                             + dst_w as usize];
-                    for (dst_px, c) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    for (dst_px, c) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
                         *dst_px = blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra);
                     }
                 }
@@ -707,7 +707,7 @@ fn decode_image_file_bgra(
                     ..(dst_y as usize + y) * target_w as usize
                         + dst_x as usize
                         + crop.w as usize];
-                for (dst_px, c) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                for (dst_px, c) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
                     *dst_px = blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra);
                 }
             }
@@ -727,7 +727,7 @@ fn decode_image_file_bgra(
             let pbgra_src = to_pbgra(&clipped)?;
             let raw = copy_pbgra(&pbgra_src, tile_w, tile_h)?;
             let mut tile = Vec::with_capacity((tile_w as usize) * (tile_h as usize));
-            for c in raw.chunks_exact(4) {
+            for c in raw.as_chunks::<4>().0 {
                 tile.push(blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra));
             }
             let tw = tile_w as usize;

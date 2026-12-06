@@ -44,6 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: rustsec/audit-check@v2
+      # Runs the audit directly: `rustsec/audit-check` posts a check run, which the read-only
+      # token (and every Dependabot PR) is not allowed to do.
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+
+      - name: cargo audit
+        run: cargo audit

@@ -2,6 +2,7 @@
 name = "tidal-glass"
 version = "0.1.0"
 edition = "2024"
+publish = false
 license.workspace = true
 description = "Ultra-lightweight native Rust Liquid Glass component (Tidal Glass) for a macOS-inspired Windows shell."
 

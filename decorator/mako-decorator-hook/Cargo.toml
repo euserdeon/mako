@@ -2,6 +2,7 @@
 name = "mako-decorator-hook"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license.workspace = true
 description = "Isolated, panic-free Win32 titlebar decorator cdylib rendering standardized mako-chrome traffic lights via SetWindowSubclass and a frame-locked layered band."
 

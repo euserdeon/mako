@@ -240,7 +240,7 @@ fn run_ffmpeg_loop(
             break;
         }
         // `bgr0` bytes [B, G, R, 0] in little-endian u32 == `0x00RRGGBB` directly.
-        for (dst, chunk) in back_pixels.iter_mut().zip(raw.chunks_exact(4)) {
+        for (dst, chunk) in back_pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
             *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]);
         }
         if let Ok(mut g) = shared.lock() {
@@ -323,7 +323,7 @@ fn load_image_windows_fallback(
         match cmd.output() {
             Ok(out) if out.status.success() && out.stdout.len() >= width * height * 4 => {
                 let mut pixels = vec![0u32; width * height];
-                for (dst, chunk) in pixels.iter_mut().zip(out.stdout.chunks_exact(4)) {
+                for (dst, chunk) in pixels.iter_mut().zip(out.stdout.as_chunks::<4>().0) {
                     *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]);
                 }
                 if let Ok(mut g) = shared.lock() {
