@@ -139,5 +139,8 @@ pub use window_shadows::WindowShadowGuard;
 
 /// Writes one diagnostic line to `%APPDATA%\MakoShell\capture.log`.
 pub fn shell_diag(line: &str) {
+    #[cfg(windows)]
     probe_dwm_visual::capture_log(line);
+    #[cfg(not(windows))]
+    let _ = line;
 }
