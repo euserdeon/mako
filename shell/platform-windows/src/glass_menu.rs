@@ -1871,7 +1871,7 @@ fn build_menu_runtime(
             let menu_tint = if theme.mode.is_dark() {
                 [0.105, 0.112, 0.132, 0.48]
             } else {
-                [0.97, 0.982, 0.996, 0.44]
+                [0.97, 0.982, 0.996, 0.58]
             };
             if let Ok(backdrop) = ctx.dxgi_device().and_then(|dxgi| {
                 HostBackdrop::new_menu(

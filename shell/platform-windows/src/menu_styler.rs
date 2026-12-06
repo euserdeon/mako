@@ -38,10 +38,12 @@ impl MenuPalette {
                 // macOS menus draw every symbol in the label color, destructive ones included.
                 destructive_icon: ColorRgb::from_xrgb(0x0A0C10),
                 tint: [0.96, 0.985, 1.0, 0.08],
+                // Backdrop brightness squeezed into the top of the range, so the frosted card
+                // stays near-white paper over dark apps (macOS's light menu material).
                 tone_curve: BackdropToneCurve {
-                    amplitude: 0.48,
+                    amplitude: 0.34,
                     exponent: 0.85,
-                    offset: 0.52,
+                    offset: 0.66,
                 },
                 fallback_opacity: 0.68,
                 accent: SELECTION_BLUE,
