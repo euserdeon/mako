@@ -11,6 +11,8 @@
 
 mod caption;
 mod capture;
+#[cfg(test)]
+mod genie_geometry;
 mod hooks;
 mod renderer;
 

@@ -83,6 +83,10 @@ MeshOut mesh_vs(MeshIn inp) {
         // anchored at `base`, which first narrows to the target width (`e1`) while its leading
         // edge travels toward the Dock (`e2`). The far edge is held at the target's near edge, and
         // past it the window sits at the target width. Texture rows map linearly onto the span.
+        // The leading edge only ever travels toward the Dock (never backs away first): a window
+        // whose far part already sits behind the Dock keeps its leading edge on the travel clock,
+        // and the part past the target is gathered back onto it with the narrowing instead.
+        // Keep in step with the CPU port in `genie_geometry.rs`.
         float p = (mode < 0.5) ? progress : 1.0 - progress;
 
         float wx = src_rect.x;
@@ -131,22 +135,26 @@ MeshOut mesh_vs(MeshIn inp) {
 
         float Lx = L0 * e1;
         float Rx = R0 * e1;
-        float base = e1 * D + S0;
-        float len = trunc(A + 0.5);
+        // The neck runs from the window's leading edge to the target's near edge; the leading
+        // edge travels exactly that far, on `e2` alone, so it moves monotonically toward the Dock.
+        float base = S0;
+        float At = E - S0;
+        if (abs(At) < 5.0) {
+            At = down ? 5.0 : -5.0;
+        }
+        float len = trunc(At + 0.5);
         if (abs(len) < 1.0) {
             len = down ? 1.0 : -1.0;
         }
-        float lead = base + A * e2;
+        float lead = base + At * e2;
         float trail = K + lead;
-        float trail_c = trail;
-        if (e2 > 0.0) {
-            bool keep = down ? (trail < E) : (E < trail);
-            if (!keep) {
-                trail_c = E;
-            }
-        }
-        bool has_head = gap < abs(A * e2);
-        float head = down ? min(trail, F) : max(trail, F);
+        float trail_c = down ? min(trail, E) : max(trail, E);
+        bool has_head = down ? (trail > E) : (trail < E);
+        // The far edge stops at the target's far edge. Where the window already reaches past it
+        // (behind the Dock), that stop starts at the window's own far edge and closes in on `e1`.
+        float B0 = S0 + K;
+        float cap = lerp(down ? max(B0, F) : min(B0, F), F, e1);
+        float head = down ? min(trail, cap) : max(trail, cap);
         float last = has_head ? head : trail_c;
 
         // Grid rows run top to bottom of the window texture.
@@ -170,6 +178,9 @@ MeshOut mesh_vs(MeshIn inp) {
         world = float2(lerp(x_left, x_right, u), y);
         tex_uv = float2(u, v);
         lip_amount = 0.0;
+        // Melt into the icon over the last stretch instead of vanishing at full opacity (restore
+        // runs on `1 - progress`, so it fades in over its first stretch).
+        anim_alpha *= 1.0 - smoothstep(0.85, 1.0, p);
     } else if (mode < 2.5) {
         // Mode 2: Top-to-Bottom Proportional Scale Open (pivot at top-center, zero aspect distortion).
         float e = 1.0 - pow(1.0 - progress, 3.2);
