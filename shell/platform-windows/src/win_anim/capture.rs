@@ -17,7 +17,8 @@ use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
-    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, ID3D11Device,
     ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
@@ -30,7 +31,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, GetMonitorInfoW,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -585,6 +589,104 @@ pub(crate) fn copy_window_frame_to_gpu(
             srv,
             // Full mip chain adds ~33% VRAM over base level.
             bytes: ((out_w as usize) * (out_h as usize) * 16) / 3,
+        })
+    }
+}
+
+/// Copies what the screen shows in `rect` right now (as DWM composed it; windows excluded from
+/// capture, like the overlay, are left out) into an opaque texture.
+pub(crate) fn screen_crop_to_gpu(device: &ID3D11Device, rect: ScreenRect) -> Option<GpuTexture> {
+    if rect.width <= 0 || rect.height <= 0 {
+        return None;
+    }
+    let (w, h) = (rect.width, rect.height);
+    let mut pixels = vec![0u32; (w as usize) * (h as usize)];
+    // SAFETY: Screen DC copy into a private bitmap, read back into `pixels` (exactly `w * h`
+    // 32-bit top-down rows); every GDI handle is released below.
+    let copied = unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let mut rows = 0;
+        if !mem.is_invalid() && !bmp.is_invalid() {
+            let old = SelectObject(mem, bmp.into());
+            let blitted = BitBlt(mem, 0, 0, w, h, Some(screen), rect.x, rect.y, SRCCOPY).is_ok();
+            SelectObject(mem, old);
+            if blitted {
+                let mut info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                rows = GetDIBits(
+                    screen,
+                    bmp,
+                    0,
+                    h as u32,
+                    Some(pixels.as_mut_ptr().cast()),
+                    &mut info,
+                    DIB_RGB_COLORS,
+                );
+            }
+        }
+        if !bmp.is_invalid() {
+            let _ = DeleteObject(bmp.into());
+        }
+        if !mem.is_invalid() {
+            let _ = DeleteDC(mem);
+        }
+        ReleaseDC(None, screen);
+        rows == h
+    };
+    if !copied {
+        return None;
+    }
+    // GDI leaves alpha undefined.
+    for px in &mut pixels {
+        *px |= 0xFF00_0000;
+    }
+
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w as u32,
+        Height: h as u32,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: (w as u32) * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    let mut srv = None;
+    // SAFETY: `pixels` outlives `CreateTexture2D`, with an exact `w * 4` row pitch.
+    unsafe {
+        device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).ok()?;
+        let tex = tex?;
+        device.CreateShaderResourceView(&tex, None, Some(&mut srv)).ok()?;
+        Some(GpuTexture {
+            _texture: tex,
+            srv: srv?,
+            bytes: pixels.len() * 4,
         })
     }
 }

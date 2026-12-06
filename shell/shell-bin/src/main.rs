@@ -1081,7 +1081,10 @@ mod windows_app {
                                             icon_rect,
                                             Box::new(move || tracker.minimize_window_async(win_id)),
                                         );
-                                    } else {
+                                    } else if !self
+                                        .window_animator
+                                        .try_start_dock_activate(win_id, trace)
+                                    {
                                         self.tracker.focus_from_dock(win_id, trace);
                                     }
                                 }

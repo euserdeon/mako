@@ -34,9 +34,11 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ANIMATIONINFO, DispatchMessageW, GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, MSG,
+    ANIMATIONINFO, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
     SPI_GETANIMATION, SPI_SETANIMATION, SPIF_SENDCHANGE, SystemParametersInfoW, TranslateMessage,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::PCWSTR;
 
@@ -51,11 +53,12 @@ use capture::{
     BackdropCapturer, CachedSnapshot, GpuTexture, LiveWindowCapture, PendingWgcSession, SnapshotCache,
     copy_window_frame_to_gpu, create_winrt_d3d_device, extended_frame_bounds,
     is_fullscreen_or_game, is_window_cloaked, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
+    screen_crop_to_gpu,
 };
 use hooks::{AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events};
 use renderer::{
     ActivationToken, ActiveAnimation, AnimKind, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
-    MAX_OVERLAY_WIDTH, OverlayRenderer, union_screen_rects,
+    MAX_OVERLAY_WIDTH, OverlayRenderer, activate_start_rect, union_screen_rects,
 };
 
 const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(120);
@@ -355,6 +358,14 @@ enum WorkerCmd {
         hwnd: isize,
         on_close: Box<dyn FnOnce() + Send>,
     },
+    /// Bring a window that sits behind others forward with `ScaleActivate`: `on_activate`
+    /// activates it (reporting through `restore_signal`), under the overlay when the animation
+    /// runs, or right away when it does not apply.
+    Activate {
+        hwnd: isize,
+        restore_signal: Arc<AtomicU8>,
+        on_activate: Box<dyn FnOnce() + Send>,
+    },
     /// The mouse went down near a window's caption buttons: refresh its snapshot.
     CaptionArm {
         hwnd: isize,
@@ -538,6 +549,30 @@ impl WindowAnimator {
             return;
         }
         on_close();
+    }
+
+    /// Dock click on a running app whose window is neither minimized nor active. When the window
+    /// is not maximized and other apps cover part of it, it comes forward with `ScaleActivate`;
+    /// otherwise it is activated as usual. Returns `true` if the animator took the activation.
+    ///
+    /// Mako's own app switcher can bring windows forward through the same `WorkerCmd::Activate`.
+    pub fn try_start_dock_activate(&self, win_id: WindowId, trace: DockLaunchTrace) -> bool {
+        if !self.settings.top_scale_active() {
+            return false;
+        }
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        let restore_signal = Arc::new(AtomicU8::new(RESTORE_SIGNAL_PENDING));
+        let signal = Arc::clone(&restore_signal);
+        worker.send(WorkerCmd::Activate {
+            hwnd: win_id.0 as isize,
+            restore_signal,
+            on_activate: Box::new(move || {
+                Win32WindowTracker.focus_from_dock_with_signal(win_id, trace, signal);
+            }),
+        });
+        true
     }
 
     /// Synchronously shuts down the worker and restores `SPI_SETANIMATION` before process exit.
@@ -871,6 +906,27 @@ fn worker_main(
                         force_immediate_frame = false;
                     }
                     caption::signal(&ack);
+                }
+                WorkerCmd::Activate {
+                    hwnd: raw,
+                    restore_signal,
+                    on_activate,
+                } => {
+                    if let Some(at) = activate_window(
+                        raw,
+                        restore_signal,
+                        on_activate,
+                        &winrt_device,
+                        &wake,
+                        &mut registry,
+                        &mut in_flight,
+                        &mut cache,
+                        &cached_hwnds,
+                        &mut renderer,
+                    ) {
+                        next_frame_at = Some(at + frame_period);
+                        force_immediate_frame = false;
+                    }
                 }
                 WorkerCmd::DockPreCaptureClose {
                     hwnd: raw,
@@ -2671,6 +2727,181 @@ fn start_open_animation(
     true
 }
 
+/// How long an activation waits for the window's own fresh frame.
+const ACTIVATE_WINDOW_CAPTURE_WAIT: Duration = Duration::from_millis(50);
+/// Smallest window that animates when brought forward.
+const ACTIVATE_MIN_SIZE: (i32, i32) = (120, 80);
+
+/// A window that comes forward with `ScaleActivate`.
+struct ActivationTarget {
+    ext_rc: ScreenRect,
+    monitor: ScreenRect,
+    maximized: bool,
+}
+
+/// Brings a window that sits behind others forward, as the WacOS `focar` did: a fresh frame of
+/// the window and a copy of the screen where it is (taken before it moves) go on the overlay,
+/// frame 0 (just the screen copy) is put on screen, and only then is the window activated under
+/// it; the window then grows in over the copy. When the animation does not apply, the window is
+/// simply activated. Returns when frame 0 was presented.
+#[allow(clippy::too_many_arguments)]
+fn activate_window(
+    raw: isize,
+    restore_signal: Arc<AtomicU8>,
+    on_activate: Box<dyn FnOnce() + Send>,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    in_flight: &mut Vec<InFlightCapture>,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &mut OverlayRenderer,
+) -> Option<Instant> {
+    let requested_at = Instant::now();
+    let hwnd = HWND(raw as *mut c_void);
+    let Some(target) = activation_target(hwnd, registry) else {
+        on_activate();
+        return None;
+    };
+    // A window still coming forward is already in front: drop its animation before copying
+    // the screen (the overlay itself is never in the copy).
+    renderer.cancel_activations();
+    renderer.prewarm_surface(target.monitor);
+    schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+    finish_cache_refresh_now(raw, ACTIVATE_WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+
+    // SAFETY: Read-only window state queries.
+    let unchanged = unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetForegroundWindow() != hwnd
+    } && extended_frame_bounds(hwnd) == Some(target.ext_rc);
+    let snap = cache
+        .peek(raw)
+        .filter(|s| s.captured_at >= requested_at && s.extended_bounds == target.ext_rc)
+        .map(|s| s.texture.clone());
+    let (Some(window_tex), true) = (snap, unchanged) else {
+        capture_log(&format!("genie: activate hwnd={raw:#x} plain: window changed or not captured"));
+        on_activate();
+        return None;
+    };
+    // The screen as it is where the window is, before it moves. What sits above the overlay
+    // (the Dock) is in it too, drawn again at the same place under itself; leaving it out would
+    // show the real window there before it has repainted (occluded apps drop their content).
+    let Some(screen_tex) = screen_crop_to_gpu(renderer.dcomp().device(), target.ext_rc) else {
+        capture_log(&format!("genie: activate hwnd={raw:#x} plain: no screen copy"));
+        on_activate();
+        return None;
+    };
+
+    let started_at = renderer.present_frame_zero_and_flush(ActiveAnimation {
+        hwnd: raw,
+        kind: AnimKind::ScaleActivate,
+        started: false,
+        started_at: requested_at,
+        duration: AnimKind::ScaleActivate.duration(),
+        monitor_bounds: target.monitor,
+        src_rect: target.ext_rc,
+        dst_rect: activate_start_rect(target.ext_rc, target.maximized),
+        primary_tex: window_tex,
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_tex: Some(screen_tex),
+        backdrop_rect: target.ext_rc,
+        activation: None,
+        on_restore: None,
+        // Activated right below, once frame 0 is on screen; the overlay then waits for it.
+        restore_fired: true,
+        restore_signal: Some(restore_signal),
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_deadline: None,
+        provisional_close_until: None,
+        needs_close_cleanup: false,
+        hold: None,
+    });
+    on_activate();
+    capture_log(&format!(
+        "genie: activate hwnd={raw:#x} covered {} ms after the click (frame zero {})",
+        requested_at.elapsed().as_millis(),
+        if started_at.is_some() { "presented" } else { "NOT presented" }
+    ));
+    started_at
+}
+
+/// The window's bounds and monitor when bringing it forward should animate: an app window that
+/// is on screen, not already in front, and partly covered by another app.
+fn activation_target(hwnd: HWND, registry: &mut KnownWindowRegistry) -> Option<ActivationTarget> {
+    registry.refresh_if_eligible(hwnd)?;
+    // SAFETY: Read-only window state queries.
+    let (shown, ex_style, maximized) = unsafe {
+        (
+            IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && GetForegroundWindow() != hwnd,
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            IsZoomed(hwnd).as_bool(),
+        )
+    };
+    if !shown || ex_style & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) != 0 || is_window_cloaked(hwnd) {
+        return None;
+    }
+    let ext_rc = extended_frame_bounds(hwnd)?;
+    if ext_rc.width < ACTIVATE_MIN_SIZE.0 || ext_rc.height < ACTIVATE_MIN_SIZE.1 {
+        return None;
+    }
+    let monitor = monitor_bounds_for_hwnd(hwnd);
+    if is_fullscreen_or_game(hwnd, ext_rc, monitor) || !covered_by_app_window(hwnd, ext_rc, registry) {
+        return None;
+    }
+    Some(ActivationTarget {
+        ext_rc,
+        monitor,
+        maximized,
+    })
+}
+
+/// Whether an app window stacked above `hwnd` (always-on-top ones aside) covers a noticeable
+/// part of it.
+fn covered_by_app_window(hwnd: HWND, ext_rc: ScreenRect, registry: &mut KnownWindowRegistry) -> bool {
+    let area = i64::from(ext_rc.width) * i64::from(ext_rc.height);
+    let noticeable = (area / 50).max(48 * 48);
+    // SAFETY: Read-only z-order walk.
+    let mut above = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
+    for _ in 0..512 {
+        let Some(other) = above.filter(|w| !w.is_invalid()) else {
+            return false;
+        };
+        // SAFETY: Read-only window state queries.
+        let candidate = unsafe {
+            IsWindowVisible(other).as_bool()
+                && !IsIconic(other).as_bool()
+                && (GetWindowLongPtrW(other, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0
+        } && !is_window_cloaked(other);
+        if candidate
+            && registry.refresh_if_eligible(other).is_some()
+            && let Some(rc) = extended_frame_bounds(other)
+            && overlap_area(ext_rc, rc) >= noticeable
+        {
+            return true;
+        }
+        // SAFETY: Read-only z-order walk.
+        above = unsafe { GetWindow(other, GW_HWNDPREV) }.ok();
+    }
+    false
+}
+
+fn overlap_area(a: ScreenRect, b: ScreenRect) -> i64 {
+    let w = a.right().min(b.right()) - a.x.max(b.x);
+    let h = a.bottom().min(b.bottom()) - a.y.max(b.y);
+    if w <= 0 || h <= 0 {
+        0
+    } else {
+        i64::from(w) * i64::from(h)
+    }
+}
+
 fn sync_cached_hwnd_set(cached_hwnds: &Arc<RwLock<HashSet<isize>>>, cache: &SnapshotCache) {
     if let Ok(mut set) = cached_hwnds.write() {
         set.clear();
@@ -2681,6 +2912,20 @@ fn sync_cached_hwnd_set(cached_hwnds: &Arc<RwLock<HashSet<isize>>>, cache: &Snap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_counts_as_covered_only_by_a_real_overlap() {
+        let window = ScreenRect::new(100, 100, 800, 600);
+        // Side by side, touching: nothing covers it.
+        assert_eq!(overlap_area(window, ScreenRect::new(900, 100, 400, 600)), 0);
+        // Another app over its right half.
+        assert_eq!(overlap_area(window, ScreenRect::new(500, 0, 800, 1000)), 400 * 600);
+        // A window entirely inside it.
+        assert_eq!(overlap_area(window, ScreenRect::new(200, 200, 50, 40)), 50 * 40);
+        // Symmetric.
+        let other = ScreenRect::new(-50, 650, 300, 300);
+        assert_eq!(overlap_area(window, other), overlap_area(other, window));
+    }
 
     #[test]
     fn multi_monitor_genie_spans_both_monitors_into_real_dock_icon() {

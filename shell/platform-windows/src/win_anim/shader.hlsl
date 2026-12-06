@@ -5,6 +5,7 @@
 //   mode 2.0: Apple Top-to-Bottom Proportional Scale Open
 //   mode 3.0: Apple Top-to-Bottom Proportional Scale Close
 //   mode 4.0: Apple Top-to-Bottom Scale Maximize / Unmaximize (live cross-morph)
+//   mode 5.0: Activate (a window behind others brought forward: grows in about its bottom)
 
 static const float PI = 3.14159265359;
 // Genie progress from which the window fades into the Dock icon.
@@ -31,7 +32,9 @@ struct BackdropOut {
     float2 uv  : TEXCOORD0;
 };
 
-// Pass 1: 4-vertex triangle strip covering `backdrop_rect` (used only for Open / Maximize).
+// Pass 1: 4-vertex triangle strip covering `backdrop_rect` (Open / Maximize / Activate).
+// `extra.z > 0.5`: the backdrop texture covers `backdrop_rect` alone (Activate's screen copy);
+// otherwise it covers the whole overlay. Either way it is drawn opaque.
 BackdropOut backdrop_vs(uint vid : SV_VertexID) {
     float2 corner = float2((vid & 1u) ? 1.0 : 0.0, (vid & 2u) ? 1.0 : 0.0);
     float2 world = backdrop_rect.xy + corner * backdrop_rect.zw;
@@ -39,7 +42,7 @@ BackdropOut backdrop_vs(uint vid : SV_VertexID) {
 
     BackdropOut o;
     o.pos = float4(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
-    o.uv = saturate(rel);
+    o.uv = extra.z > 0.5 ? corner : saturate(rel);
     return o;
 }
 
@@ -205,6 +208,14 @@ MeshOut mesh_vs(MeshIn inp) {
         float y = cy + (v - 0.5) * src_rect.w * sc;
         world = float2(x, y);
         anim_alpha *= 1.0 - e;
+    } else if (mode > 4.5) {
+        // Mode 5: activate. Over the screen as it was, the window grows from `dst_rect` (a
+        // little smaller, anchored near its bottom) to its own bounds `src_rect`, easing out,
+        // while it fades in over the whole animation exactly as a close (mode 3) fades out.
+        float e = 1.0 - pow(1.0 - progress, 3.4);
+        float4 r = lerp(dst_rect, src_rect, e);
+        world = r.xy + float2(u, v) * r.zw;
+        anim_alpha *= 1.0 - (1.0 - progress) * (1.0 - progress);
     } else {
         // Mode 4: Top-to-Bottom Scale Maximize / Unmaximize.
         // Top, left and right follow Apple quartic ease-out; bottom unfolds slightly behind.

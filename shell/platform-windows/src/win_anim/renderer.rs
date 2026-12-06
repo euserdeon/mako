@@ -97,9 +97,19 @@ pub(crate) enum AnimKind {
     ScaleClose,
     ScaleMaximize,
     ScaleUnmaximize,
+    /// A window behind others brought forward (Dock click; later Mako's own app switcher): over
+    /// a copy of the screen where it is, taken before it comes forward, it grows from a little
+    /// smaller (`dst_rect`, near its bottom) to its own bounds (`src_rect`) while it fades in.
+    /// The real window is activated under the overlay once frame 0 is on screen.
+    ScaleActivate,
 }
 
 impl AnimKind {
+    /// Kinds that end by handing the screen back to a window activated under the overlay.
+    pub(crate) const fn hands_off_to_window(self) -> bool {
+        matches!(self, Self::GenieRestore | Self::ScaleActivate)
+    }
+
     pub(crate) const fn shader_mode(self) -> f32 {
         match self {
             Self::GenieMinimize => 0.0,
@@ -107,6 +117,7 @@ impl AnimKind {
             Self::ScaleOpen => 2.0,
             Self::ScaleClose => 3.0,
             Self::ScaleMaximize | Self::ScaleUnmaximize => 4.0,
+            Self::ScaleActivate => 5.0,
         }
     }
 
@@ -117,6 +128,8 @@ impl AnimKind {
             Self::ScaleOpen => Duration::from_millis(280),
             Self::ScaleClose => Duration::from_millis(200),
             Self::ScaleMaximize | Self::ScaleUnmaximize => Duration::from_millis(300),
+            // As long as a close, whose fade it mirrors.
+            Self::ScaleActivate => Duration::from_millis(200),
         }
     }
 }
@@ -259,6 +272,51 @@ struct AnimParamsCb {
 }
 
 const _: () = assert!(size_of::<AnimParamsCb>() == 128);
+
+/// Scale an activation starts from: a maximized window moves less, as on macOS.
+const ACTIVATE_START_SCALE: f32 = 0.935;
+const ACTIVATE_START_SCALE_MAXIMIZED: f32 = 0.955;
+/// Where the activation's scale is anchored, from the top: near the bottom edge, so the window
+/// rises a little as it grows.
+const ACTIVATE_ANCHOR_Y: f32 = 0.88;
+/// Ease-out exponent of the activation (as in shader mode 5).
+#[cfg(test)]
+const ACTIVATE_EASE_POW: f32 = 3.4;
+
+/// The rect an activation starts from (frame 0): the window scaled down about its bottom.
+pub(crate) fn activate_start_rect(window: ScreenRect, maximized: bool) -> ScreenRect {
+    let s0 = if maximized {
+        ACTIVATE_START_SCALE_MAXIMIZED
+    } else {
+        ACTIVATE_START_SCALE
+    };
+    let (w, h) = (window.width as f32, window.height as f32);
+    let side = (w * (1.0 - s0) * 0.5).round() as i32;
+    ScreenRect::new(
+        window.x + side,
+        window.y + (h * (1.0 - s0) * ACTIVATE_ANCHOR_Y).round() as i32,
+        window.width - 2 * side,
+        (h * s0).round() as i32,
+    )
+}
+
+/// What shader mode 5 draws at `progress`: the window's rect (x, y, w, h) and its opacity.
+#[cfg(test)]
+fn activate_frame(progress: f32, start: ScreenRect, end: ScreenRect) -> ([f32; 4], f32) {
+    let p = progress.clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - p).powf(ACTIVATE_EASE_POW);
+    let lerp = |a: i32, b: i32| a as f32 + (b - a) as f32 * e;
+    (
+        [
+            lerp(start.x, end.x),
+            lerp(start.y, end.y),
+            lerp(start.width, end.width),
+            lerp(start.height, end.height),
+        ],
+        // Fades in over the whole animation, as a close fades out (shader mode 3).
+        1.0 - (1.0 - p) * (1.0 - p),
+    )
+}
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -527,7 +585,14 @@ impl GpuAnimPipeline {
                 anim.backdrop_rect.width.max(0) as f32,
                 anim.backdrop_rect.height.max(0) as f32,
             ],
-            extra: [1.0 / w, 1.0 / h, 0.0, 0.0],
+            // z: the backdrop texture covers `backdrop_rect` alone (an activation's screen copy)
+            // instead of the whole overlay.
+            extra: [
+                1.0 / w,
+                1.0 / h,
+                if anim.kind == AnimKind::ScaleActivate { 1.0 } else { 0.0 },
+                0.0,
+            ],
         };
 
         let vp = D3D11_VIEWPORT {
@@ -695,6 +760,22 @@ impl OverlayRenderer {
                     && a.kind == AnimKind::ScaleClose
                     && a.provisional_close_until.is_some()
             }) {
+                *slot = None;
+                cancelled = true;
+            }
+        }
+        if cancelled && !self.has_active() {
+            self.hide_overlay();
+        }
+        cancelled
+    }
+
+    /// Drops every `ScaleActivate` in progress (a newer activation replaces it; its window was
+    /// already activated). Returns whether any was dropped.
+    pub(crate) fn cancel_activations(&mut self) -> bool {
+        let mut cancelled = false;
+        for slot in &mut self.anims {
+            if slot.as_ref().is_some_and(|a| a.kind == AnimKind::ScaleActivate) {
                 *slot = None;
                 cancelled = true;
             }
@@ -1016,14 +1097,16 @@ impl OverlayRenderer {
                 (elapsed.as_secs_f32() / anim.duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
             progresses[idx] = progress;
 
-            // 1d. Genie Restore handoff state machine (B4).
-            if anim.kind == AnimKind::GenieRestore {
+            // 1d. Genie Restore / activation handoff state machine (B4).
+            if anim.kind.hands_off_to_window() {
                 if !anim.restore_fired && progress >= RESTORE_TRIGGER_PROGRESS {
                     anim.restore_fired = true;
                     if let Some(cb) = anim.on_restore.take() {
                         cb();
                     }
-                    report.fired_restores.push(anim.hwnd);
+                    if anim.kind == AnimKind::GenieRestore {
+                        report.fired_restores.push(anim.hwnd);
+                    }
                 }
 
                 // Poll `RestoreSignal` on EVERY frame once `restore_fired` (already during 0.85..1.0!).
@@ -1041,7 +1124,9 @@ impl OverlayRenderer {
                             && extended_frame_bounds(hwnd).is_some();
                         if live_visible {
                             anim.restore_confirmed_at = Some(now);
-                            report.confirmed_restores.push(anim.hwnd);
+                            if anim.kind == AnimKind::GenieRestore {
+                                report.confirmed_restores.push(anim.hwnd);
+                            }
                         }
                     }
                 }
@@ -1066,7 +1151,8 @@ impl OverlayRenderer {
                             cb();
                         }
                         genie_log(&format!(
-                            "genie: restore hwnd={:#x} done after {} presents (confirmed={})",
+                            "genie: {:?} hwnd={:#x} done after {} presents (confirmed={})",
+                            anim.kind,
                             anim.hwnd,
                             PRESENTS.swap(0, Ordering::Relaxed),
                             anim.restore_confirmed_at.is_some()
@@ -1146,7 +1232,7 @@ impl OverlayRenderer {
                 progresses[idx],
                 now,
             );
-            if anim.kind == AnimKind::GenieRestore && anim.restore_confirmed_at.is_some() {
+            if anim.kind.hands_off_to_window() && anim.restore_confirmed_at.is_some() {
                 anim.restore_confirmed_frames = anim.restore_confirmed_frames.saturating_add(1);
             }
         }
@@ -1369,6 +1455,51 @@ fn create_overlay_window() -> Option<HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_activation_is_short_and_hands_off_to_the_window() {
+        let kind = AnimKind::ScaleActivate;
+        assert!(kind.hands_off_to_window());
+        assert!(AnimKind::GenieRestore.hands_off_to_window());
+        assert!(!AnimKind::ScaleOpen.hands_off_to_window());
+        // Same length as a close, whose fade it mirrors.
+        assert_eq!(kind.duration(), AnimKind::ScaleClose.duration());
+        assert_eq!(kind.shader_mode(), 5.0);
+    }
+
+    #[test]
+    fn an_activation_grows_from_near_its_bottom_into_the_window() {
+        let window = ScreenRect::new(200, 100, 1000, 800);
+        let start = activate_start_rect(window, false);
+        assert!(start.width < window.width && start.height < window.height);
+        // Centered across, anchored near the bottom: it rises less at the bottom than it drops
+        // at the top.
+        assert_eq!(start.x - window.x, window.right() - start.right());
+        let top_gap = start.y - window.y;
+        let bottom_gap = window.bottom() - start.bottom();
+        assert!(top_gap > 4 * bottom_gap, "top {top_gap} bottom {bottom_gap}");
+
+        // Frame 0 shows only the screen copy; the last frame is the window exactly.
+        let (rect0, alpha0) = activate_frame(0.0, start, window);
+        assert_eq!(alpha0, 0.0);
+        assert_eq!(rect0, [start.x as f32, start.y as f32, start.width as f32, start.height as f32]);
+        let (rect1, alpha1) = activate_frame(1.0, start, window);
+        assert_eq!(alpha1, 1.0);
+        assert_eq!(
+            rect1,
+            [window.x as f32, window.y as f32, window.width as f32, window.height as f32]
+        );
+        // The fade runs the whole animation, as a close's does: 3/4 opaque at halfway.
+        assert_eq!(activate_frame(0.5, start, window).1, 0.75);
+        // Most of the growth happens early (ease-out).
+        let (mid, _) = activate_frame(0.3, start, window);
+        let grown = (mid[2] - start.width as f32) / (window.width - start.width) as f32;
+        assert!(grown > 0.6, "{grown}");
+
+        // A maximized window moves less.
+        let maxed = activate_start_rect(window, true);
+        assert!(maxed.width > start.width);
+    }
 
     #[test]
     fn win_anim_shaders_compile_headless() {
