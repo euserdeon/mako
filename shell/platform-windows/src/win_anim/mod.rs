@@ -64,6 +64,8 @@ const RESTORE_MAXIMIZE_SUPPRESS_TTL: Duration = Duration::from_millis(900);
 const PROVISIONAL_CLOSE_WINDOW: Duration = Duration::from_millis(40);
 /// How long a caption-button genie waits on frame 0 for the window to actually minimize.
 const CAPTION_MINIMIZE_HOLD: Duration = Duration::from_millis(400);
+/// How long a caption-button close waits on frame 0 for the window to go away.
+const CAPTION_CLOSE_HOLD: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
 struct IconTargetMap {
@@ -348,12 +350,13 @@ enum WorkerCmd {
     CaptionArm {
         hwnd: isize,
         hit: isize,
-        minimize: bool,
+        button: Option<caption::CaptionButton>,
     },
-    /// The mouse came up on that button: show the genie's first frame now, before the app
-    /// minimizes, and hold it there until it does.
-    CaptionMinimize {
+    /// The mouse came up on that minimize or close button: show the animation's first frame
+    /// now, before the app acts, and hold it there until the window is gone.
+    CaptionRelease {
         hwnd: isize,
+        button: caption::CaptionButton,
         ack: caption::Ack,
     },
     Shutdown,
@@ -762,12 +765,12 @@ fn worker_main(
                 WorkerCmd::CaptionArm {
                     hwnd: raw,
                     hit,
-                    minimize,
+                    button,
                 } => {
                     capture_log(&format!(
-                        "genie: caption press hwnd={raw:#x} hit={hit} minimize={minimize}"
+                        "genie: caption press hwnd={raw:#x} hit={hit} button={button:?}"
                     ));
-                    if settings.genie_active()
+                    if (settings.genie_active() || settings.top_scale_active())
                         && registry
                             .refresh_if_eligible(HWND(raw as *mut c_void))
                             .is_some()
@@ -775,8 +778,16 @@ fn worker_main(
                         schedule_cache_refresh(raw, &winrt_device, &wake, &mut registry, &mut in_flight);
                     }
                 }
-                WorkerCmd::CaptionMinimize { hwnd: raw, ack } => {
-                    if settings.genie_active() {
+                WorkerCmd::CaptionRelease {
+                    hwnd: raw,
+                    button,
+                    ack,
+                } => {
+                    let wanted = match button {
+                        caption::CaptionButton::Minimize => settings.genie_active(),
+                        caption::CaptionButton::Close => settings.top_scale_active(),
+                    };
+                    if wanted {
                         // The genie must show the window as it is now, not an old snapshot:
                         // finish the capture taken on the button press, or take one now.
                         let fresh = cache
@@ -794,7 +805,12 @@ fn worker_main(
                             &renderer,
                         );
                     }
-                    if settings.genie_active()
+                    if button == caption::CaptionButton::Close {
+                        if wanted && start_caption_close(raw, &mut registry, &mut cache, &mut renderer) {
+                            next_frame_at = Some(Instant::now() + frame_period);
+                            force_immediate_frame = false;
+                        }
+                    } else if wanted
                         && start_caption_minimize(
                             raw,
                             &targets,
@@ -911,7 +927,7 @@ fn worker_main(
                 restore_deadline: None,
                 provisional_close_until: Some(now + PROVISIONAL_CLOSE_WINDOW),
                 needs_close_cleanup: true,
-                hold_until_minimized: None,
+                hold_until: None,
             });
             force_immediate_frame = true;
         }
@@ -1163,7 +1179,7 @@ fn launch_dock_minimize(
         restore_deadline: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
-        hold_until_minimized: None,
+        hold_until: None,
     });
     capture_log(&format!(
         "genie: minimize hwnd={raw:#x} frame zero {}",
@@ -1316,7 +1332,7 @@ fn finish_cache_refresh_now(
         thread::sleep(Duration::from_millis(1));
     };
     let Some(frame) = frame else {
-        capture_log(&format!("genie: caption minimize hwnd={raw:#x} capture not ready"));
+        capture_log(&format!("genie: caption hwnd={raw:#x} capture not ready"));
         return;
     };
     let device = renderer.dcomp().device().clone();
@@ -1389,10 +1405,70 @@ fn start_caption_minimize(
         restore_deadline: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
-        hold_until_minimized: Some(now + CAPTION_MINIMIZE_HOLD),
+        hold_until: Some(now + CAPTION_MINIMIZE_HOLD),
     });
     capture_log(&format!(
         "genie: caption minimize hwnd={raw:#x} frame zero {}",
+        if presented.is_some() { "presented" } else { "NOT presented" }
+    ));
+    presented.is_some()
+}
+
+/// Puts the close animation's first frame (the window as it is) over a window whose close
+/// button was just released, held until the window hides, cloaks or is destroyed (or dropped
+/// if it stays, e.g. behind a "close all tabs?" prompt).
+fn start_caption_close(
+    raw: isize,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    let hwnd = HWND(raw as *mut c_void);
+    let _ = registry.refresh_if_eligible(hwnd);
+    if renderer.has_active_for(raw) {
+        return false;
+    }
+    let Some(snap) = cache.get(raw) else {
+        capture_log(&format!("genie: caption close hwnd={raw:#x} skipped: no snapshot"));
+        return false;
+    };
+    let Some(src) = extended_frame_bounds(hwnd).filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    if src != snap.extended_bounds
+        || snap.captured_at.elapsed() > CAPTION_SNAPSHOT_FRESH + CAPTION_CAPTURE_WAIT
+    {
+        capture_log(&format!("genie: caption close hwnd={raw:#x} skipped: stale snapshot"));
+        return false;
+    }
+    let now = Instant::now();
+    let presented = renderer.present_frame_zero_and_flush(ActiveAnimation {
+        hwnd: raw,
+        kind: AnimKind::ScaleClose,
+        started: false,
+        started_at: now,
+        duration: AnimKind::ScaleClose.duration(),
+        monitor_bounds: monitor_bounds_for_rect(src),
+        src_rect: src,
+        dst_rect: src,
+        primary_tex: snap.texture,
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_tex: None,
+        backdrop_rect: ScreenRect::default(),
+        activation: None,
+        on_restore: None,
+        restore_fired: false,
+        restore_signal: None,
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_deadline: None,
+        provisional_close_until: None,
+        needs_close_cleanup: true,
+        hold_until: Some(now + CAPTION_CLOSE_HOLD),
+    });
+    capture_log(&format!(
+        "genie: caption close hwnd={raw:#x} frame zero {}",
         if presented.is_some() { "presented" } else { "NOT presented" }
     ));
     presented.is_some()
@@ -1452,7 +1528,7 @@ fn handle_dock_restore(
         restore_deadline: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
-        hold_until_minimized: None,
+        hold_until: None,
     });
     *force_immediate_frame = true;
 }
@@ -1635,7 +1711,7 @@ fn handle_hook_event(
                 restore_deadline: None,
                 provisional_close_until: None,
                 needs_close_cleanup: false,
-                hold_until_minimized: None,
+                hold_until: None,
             });
             *force_immediate_frame = true;
         }
@@ -1736,7 +1812,7 @@ fn handle_hook_event(
                 restore_deadline: None,
                 provisional_close_until: None,
                 needs_close_cleanup: false,
-                hold_until_minimized: None,
+                hold_until: None,
             });
             *force_immediate_frame = true;
         }
@@ -1807,7 +1883,7 @@ fn handle_hook_event(
                     restore_deadline: None,
                     provisional_close_until: None,
                     needs_close_cleanup: false,
-                    hold_until_minimized: None,
+                    hold_until: None,
                 });
                 *force_immediate_frame = true;
                 schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
@@ -1846,7 +1922,7 @@ fn handle_hook_event(
                     restore_deadline: None,
                     provisional_close_until: None,
                     needs_close_cleanup: false,
-                    hold_until_minimized: None,
+                    hold_until: None,
                 });
                 *force_immediate_frame = true;
                 schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
@@ -2202,7 +2278,7 @@ fn poll_in_flight_captures(
                             restore_deadline: None,
                             provisional_close_until: None,
                             needs_close_cleanup: false,
-                            hold_until_minimized: None,
+                            hold_until: None,
                         });
                         *force_immediate_frame = true;
                         deferred_secondary.push((*hwnd, *new_rc));
