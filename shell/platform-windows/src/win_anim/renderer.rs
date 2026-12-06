@@ -185,6 +185,13 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Writes a genie diagnostic line to `capture.log` (never from unit tests).
+fn genie_log(line: &str) {
+    if !cfg!(test) {
+        crate::probe_dwm_visual::capture_log(line);
+    }
+}
+
 /// Presents since the last finished animation, for the diagnostics log.
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -917,7 +924,7 @@ impl OverlayRenderer {
                         if let Some(cb) = anim.on_restore.take() {
                             cb();
                         }
-                        crate::probe_dwm_visual::capture_log(&format!(
+                        genie_log(&format!(
                             "genie: restore hwnd={:#x} done after {} presents (confirmed={})",
                             anim.hwnd,
                             PRESENTS.swap(0, Ordering::Relaxed),
@@ -928,7 +935,7 @@ impl OverlayRenderer {
                     }
                 }
             } else if progress >= 1.0 {
-                crate::probe_dwm_visual::capture_log(&format!(
+                genie_log(&format!(
                     "genie: {:?} hwnd={:#x} done after {} presents",
                     anim.kind,
                     anim.hwnd,
@@ -1007,7 +1014,7 @@ impl OverlayRenderer {
         drop(backbuffer);
 
         if surface.present_gpu().is_err() {
-            crate::probe_dwm_visual::capture_log("genie: present failed");
+            genie_log("genie: present failed");
             self.recover_from_surface_error();
             return report;
         }
