@@ -1,0 +1,92 @@
+name: Bug Report
+description: Report a crash, visual glitch, or unexpected behavior in Mako.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please check [docs/troubleshooting.md](https://github.com/euserdeon/mako/blob/main/docs/troubleshooting.md) first, and include your Windows build and display setup so we can reproduce the issue quickly.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      description: Which part of Mako is affected?
+      options:
+        - Dock (`mako-shell.exe`)
+        - Finder (`mako-finder.exe`)
+        - Tidal Glass Renderer (`tidal-glass`)
+        - Recovery / Taskbar Guard (`shell-recovery.exe`)
+        - Dock <-> Finder IPC (`shell-ipc`)
+        - Build / CI / Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+      placeholder: Describe what went wrong and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps needed to reproduce the issue.
+      value: |
+        1. Launch `mako-shell.exe` / `mako-finder.exe` with flags: ...
+        2. Perform action: ...
+        3. Observe: ...
+    validations:
+      required: true
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version & Build
+      description: Run `winver` or `[System.Environment]::OSVersion.Version` in PowerShell.
+      placeholder: "e.g., Windows 11 24H2 (Build 26100.3476)"
+    validations:
+      required: true
+
+  - type: input
+    id: mako_version
+    attributes:
+      label: Mako Version or Commit SHA
+      description: Release tag or output of `git rev-parse --short HEAD`.
+      placeholder: "e.g., v0.1.0 or 0f9de75"
+    validations:
+      required: true
+
+  - type: input
+    id: display_setup
+    attributes:
+      label: Display & GPU Setup
+      description: Monitor count, resolution(s), DPI scale(s), refresh rate, and GPU.
+      placeholder: "e.g., Dual monitor (2560x1440 @ 125% 144Hz + 1920x1080 @ 100%), RTX 3060 / Intel UHD"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Screenshots, or Config
+      description: |
+        If relevant, attach screenshots or excerpts from `%LOCALAPPDATA%\MakoShell\mako-shell.log`, `%LOCALAPPDATA%\MakoShell\sentinel.log`, or `%APPDATA%\MakoShell\dock.json` / `finder.json` (redact any personal paths if needed).
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I searched existing issues to make sure this is not a duplicate.
+          required: true
+        - label: If this caused taskbar/work-area issues, I verified whether `shell-recovery.exe` or `Ctrl+Alt+Shift+F11` restored the desktop.
+          required: false

@@ -1,0 +1,57 @@
+name: Feature Request
+description: Propose a new feature, UX improvement, or capability for Mako.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Mako is designed to stay lightweight, native, and responsive on modest Windows hardware (no Electron, WebView, or heavy GPU frameworks). Keeping that goal in mind helps us evaluate proposals effectively.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component
+      options:
+        - Dock (`mako-shell.exe`)
+        - Finder (`mako-finder.exe`)
+        - Tidal Glass Renderer (`tidal-glass`)
+        - Recovery / Safety (`shell-recovery.exe`)
+        - Platform / Linux Wayland (`platform-linux`)
+        - Configuration / CLI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or pain point does this solve?
+      placeholder: "I'm trying to... and currently Mako does not..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, UI interaction, or API you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: performance
+    attributes:
+      label: Performance & Footprint Considerations
+      description: Any expected impact on idle CPU, memory, binary size, or 120 Hz rendering budget? (Optional)
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Other approaches or workarounds you considered. (Optional)
+    validations:
+      required: false
