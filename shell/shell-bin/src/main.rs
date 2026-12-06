@@ -491,7 +491,14 @@ mod windows_app {
         }
 
         fn icon_screen_rect(&self, idx: usize) -> ScreenRect {
-            if let Some(slot) = self.scene.icons.get(idx) {
+            // By item, not by position: while an icon shrinks out of the row the scene holds an
+            // extra slot for it, so scene positions and model indices disagree.
+            if let Some(slot) = self
+                .scene
+                .icons
+                .iter()
+                .find(|slot| slot.item_index == idx && slot.leaving.is_none())
+            {
                 ScreenRect::new(
                     self.window_rect.x + slot.rect.x.round() as i32,
                     self.window_rect.y + slot.rect.y.round() as i32,
@@ -920,6 +927,12 @@ mod windows_app {
                     if !still_moving {
                         self.is_animating = false;
                         window.set_animating(false);
+                        // The frame just presented was still an animating one, so it skipped the
+                        // genie targets: publish the settled layout now (an app that just opened
+                        // or closed moved the icons).
+                        if !self.is_hovering {
+                            self.sync_icon_targets();
+                        }
                         if window.has_gpu_glass() {
                             self.install_gpu_hit_region(window, true);
                             // Drain any unread live backdrop frame that arrived while animating so

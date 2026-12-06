@@ -68,6 +68,13 @@ const RESTORE_TRIGGER_PROGRESS: f32 = 0.95;
 /// 60/120/240 Hz and async multi-process Chromium/Electron GPU surfaces never flash blank (B4).
 const RESTORE_MIN_POST_CONFIRM_HOLD: Duration = Duration::from_millis(80);
 const RESTORE_MIN_POST_CONFIRM_FRAMES: u8 = 3;
+/// Once the restored window shows under the overlay it renders again, so a fresh frame of it is
+/// captured and crossfaded in over this long: the genie used the frame from the minimize (with
+/// the caption buttons still lit from the click), and the window would snap to its live look.
+const RESTORE_LIVE_CROSSFADE: Duration = Duration::from_millis(110);
+/// How long after the window shows the overlay waits for that fresh frame before handing off
+/// without it.
+const RESTORE_LIVE_WAIT: Duration = Duration::from_millis(140);
 /// Hard safety cap after `progress >= 1.0` so a hung app can never freeze the overlay.
 const RESTORE_HANDOFF_SAFETY_TIMEOUT: Duration = Duration::from_millis(360);
 const GPU_EVENT_SYNC_TIMEOUT: Duration = Duration::from_millis(2);
@@ -203,7 +210,24 @@ pub(crate) fn hold_outcome(
 #[derive(Default)]
 pub(crate) struct RenderFrameReport {
     pub(crate) fired_restores: Vec<isize>,
+    /// Restored windows that just showed under the overlay: capture a fresh frame of each.
+    pub(crate) confirmed_restores: Vec<isize>,
     pub(crate) completed_closes: Vec<isize>,
+}
+
+/// Whether the fresh frame of a restored window has finished fading in, or waiting for it has
+/// run out: `attached_at` is when it arrived.
+fn restore_live_frame_settled(
+    now: Instant,
+    confirmed_at: Option<Instant>,
+    attached_at: Option<Instant>,
+) -> bool {
+    match (confirmed_at, attached_at) {
+        (_, Some(at)) => now.saturating_duration_since(at) >= RESTORE_LIVE_CROSSFADE,
+        (Some(at), None) => now.saturating_duration_since(at) >= RESTORE_LIVE_WAIT,
+        // Not shown yet: only the safety deadline can end it.
+        (None, None) => true,
+    }
 }
 
 /// Pure decision helper for Genie Restore handoff completion (unit-tested deterministically).
@@ -697,7 +721,10 @@ impl OverlayRenderer {
     pub(crate) fn attach_secondary_tex(&mut self, hwnd: isize, tex: GpuTexture, now: Instant) {
         for anim in self.anims.iter_mut().flatten() {
             if anim.hwnd == hwnd
-                && matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize)
+                && matches!(
+                    anim.kind,
+                    AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize | AnimKind::GenieRestore
+                )
                 && anim.secondary_tex.is_none()
             {
                 anim.secondary_tex = Some(tex);
@@ -1014,6 +1041,7 @@ impl OverlayRenderer {
                             && extended_frame_bounds(hwnd).is_some();
                         if live_visible {
                             anim.restore_confirmed_at = Some(now);
+                            report.confirmed_restores.push(anim.hwnd);
                         }
                     }
                 }
@@ -1022,12 +1050,18 @@ impl OverlayRenderer {
                     let deadline = *anim
                         .restore_deadline
                         .get_or_insert(now + RESTORE_HANDOFF_SAFETY_TIMEOUT);
+                    let live_settled = restore_live_frame_settled(
+                        now,
+                        anim.restore_confirmed_at,
+                        anim.secondary_attached_at,
+                    );
                     if should_retire_genie_restore(
                         now,
                         anim.restore_confirmed_at,
                         anim.restore_confirmed_frames,
                         deadline,
-                    ) {
+                    ) && (live_settled || now >= deadline)
+                    {
                         if let Some(cb) = anim.on_restore.take() {
                             cb();
                         }
@@ -1364,6 +1398,21 @@ mod tests {
         };
         let pipeline = GpuAnimPipeline::new(dcomp.device());
         assert!(pipeline.is_ok(), "pipeline failed: {:?}", pipeline.err());
+    }
+
+    #[test]
+    fn a_restore_waits_for_the_fresh_frame_to_fade_in_but_not_forever() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // Not shown yet: the live frame does not hold anything up.
+        assert!(restore_live_frame_settled(t0, None, None));
+        // Shown, no fresh frame yet: wait, then give up.
+        assert!(!restore_live_frame_settled(t0 + ms(60), Some(t0), None));
+        assert!(restore_live_frame_settled(t0 + RESTORE_LIVE_WAIT, Some(t0), None));
+        // A fresh frame arrived: hold until its crossfade is done, even past the wait.
+        let at = t0 + ms(130);
+        assert!(!restore_live_frame_settled(t0 + ms(180), Some(t0), Some(at)));
+        assert!(restore_live_frame_settled(at + RESTORE_LIVE_CROSSFADE, Some(t0), Some(at)));
     }
 
     #[test]

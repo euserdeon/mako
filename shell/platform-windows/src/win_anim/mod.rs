@@ -1044,6 +1044,13 @@ fn worker_main(
                 for raw in report.fired_restores {
                     recently_restored.insert(raw, render_now);
                 }
+                // The restored window renders again under the overlay: fetch its live look to
+                // fade in before the handoff (the genie showed the frame from the minimize).
+                for raw in report.confirmed_restores {
+                    if let Some(ext) = extended_frame_bounds(HWND(raw as *mut c_void)) {
+                        schedule_live_secondary_capture(raw, ext, &winrt_device, &wake, &mut in_flight);
+                    }
+                }
                 for raw in report.completed_closes {
                     registry.finalize_closed(raw, render_now);
                     let _ = cache.remove(raw);
