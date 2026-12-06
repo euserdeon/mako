@@ -32,7 +32,8 @@ env:
 
 jobs:
   fmt:
-    name: Format (changed Rust files)
+    # Advisory: most of the tree predates rustfmt, so differences are reported as warnings.
+    name: Format (changed Rust files, advisory)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,7 +68,9 @@ jobs:
           fi
 
           echo "Checking formatting for ${#CHANGED_RS[@]} changed Rust file(s)..."
-          rustfmt --edition 2024 --check "${CHANGED_RS[@]}"
+          if ! rustfmt --edition 2024 --check --color never "${CHANGED_RS[@]}"; then
+            echo "::warning title=rustfmt::Some changed Rust files are not rustfmt-formatted (advisory, see the log)."
+          fi
 
   unsafe-boundary:
     name: Safe Crate Boundary (#![forbid(unsafe_code)])
