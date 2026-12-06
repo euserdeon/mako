@@ -1110,6 +1110,9 @@ fn worker_main(
 
 /// How long after a vblank the worker wakes to draw the next frame: past the vblank, with
 /// most of the refresh left for the GPU and DWM.
+/// Whether other apps' windows get the open animation (see `HookEvent::Show`).
+const ANIMATE_FOREIGN_OPEN: bool = false;
+
 /// How long a window that just appeared waits for the screen behind it before it is left alone.
 const OPEN_BACKDROP_TIMEOUT: Duration = Duration::from_millis(200);
 /// A desktop capture's first frames after its window list changes show bare wallpaper where
@@ -1850,11 +1853,12 @@ fn handle_hook_event(
             if is_fullscreen_or_game(hwnd, meta.extended_bounds, monitor) {
                 return;
             }
-            // Capture the window, and the screen behind it, at once. Windows tells us only after the
-            // window is on screen, so it shows for the frames these captures take; then it is
-            // covered by what is behind it and grows in (see `OpenAwaitBackdrop`).
             schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
-            if settings.top_scale_active()
+            // Windows reports a new window only once it is on screen, so an open animation from
+            // here shows the window, hides it, then grows it in. Off until it can be done without
+            // that flash (only from inside the app, which Mako does not do to other apps).
+            if ANIMATE_FOREIGN_OPEN
+                && settings.top_scale_active()
                 && let Some(bc) = backdrop_cap.as_mut()
             {
                 let excluded = [hwnd, renderer.overlay_hwnd()];
