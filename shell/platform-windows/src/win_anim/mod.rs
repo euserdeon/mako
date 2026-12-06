@@ -9,6 +9,7 @@
 //!   (decoupled from Win32 message wakeups -> zero premature double-presents and zero 24 ms stalls).
 //! - Dedicated `mako-win-anim` STA thread owning its own `DCompContext` + `WGC` + `SetWinEventHook`.
 
+mod caption;
 mod capture;
 mod hooks;
 mod renderer;
@@ -59,6 +60,8 @@ const MAXIMIZE_BACKDROP_TIMEOUT: Duration = Duration::from_millis(90);
 const DOCK_MINIMIZE_DEDUP_TTL: Duration = Duration::from_millis(550);
 const RESTORE_MAXIMIZE_SUPPRESS_TTL: Duration = Duration::from_millis(900);
 const PROVISIONAL_CLOSE_WINDOW: Duration = Duration::from_millis(40);
+/// How long a caption-button genie waits on frame 0 for the window to actually minimize.
+const CAPTION_MINIMIZE_HOLD: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 struct IconTargetMap {
@@ -306,6 +309,16 @@ enum WorkerCmd {
     DockPreCaptureClose {
         hwnd: isize,
         on_close: Box<dyn FnOnce() + Send>,
+    },
+    /// The mouse went down on a window's minimize button: refresh its snapshot.
+    CaptionArm {
+        hwnd: isize,
+    },
+    /// The mouse came up on that button: show the genie's first frame now, before the app
+    /// minimizes, and hold it there until it does.
+    CaptionMinimize {
+        hwnd: isize,
+        ack: caption::Ack,
     },
     Shutdown,
 }
@@ -602,6 +615,7 @@ fn worker_main(
         Arc::clone(&wake),
     );
     let mut hooks = AnimWinEventHooks::install();
+    let _caption = caption::CaptionWatch::start(Arc::clone(&queue), Arc::clone(&wake));
     capture_log("genie: worker ready");
     let mut registry = KnownWindowRegistry::new(std::process::id());
     let mut cache = SnapshotCache::default();
@@ -709,6 +723,31 @@ fn worker_main(
                         &mut force_immediate_frame,
                     );
                 }
+                WorkerCmd::CaptionArm { hwnd: raw } => {
+                    if settings.genie_active()
+                        && registry
+                            .refresh_if_eligible(HWND(raw as *mut c_void))
+                            .is_some()
+                    {
+                        schedule_cache_refresh(raw, &winrt_device, &wake, &mut registry, &mut in_flight);
+                    }
+                }
+                WorkerCmd::CaptionMinimize { hwnd: raw, ack } => {
+                    if settings.genie_active()
+                        && start_caption_minimize(
+                            raw,
+                            &targets,
+                            &mut registry,
+                            &mut cache,
+                            &mut renderer,
+                        )
+                    {
+                        recently_dock_minimized.insert(raw, Instant::now());
+                        next_frame_at = Some(Instant::now() + frame_period);
+                        force_immediate_frame = false;
+                    }
+                    caption::signal(&ack);
+                }
                 WorkerCmd::DockPreCaptureClose {
                     hwnd: raw,
                     on_close,
@@ -811,6 +850,7 @@ fn worker_main(
                 restore_deadline: None,
                 provisional_close_until: Some(now + PROVISIONAL_CLOSE_WINDOW),
                 needs_close_cleanup: true,
+                hold_until_minimized: None,
             });
             force_immediate_frame = true;
         }
@@ -1071,6 +1111,7 @@ fn launch_dock_minimize(
         restore_deadline: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
+        hold_until_minimized: None,
     });
     capture_log(&format!(
         "genie: minimize hwnd={raw:#x} frame zero {}",
@@ -1185,6 +1226,66 @@ fn handle_dock_minimize(
     }
 }
 
+/// Puts the first genie frame over a window whose minimize button was just released, held at
+/// progress 0 until the window actually minimizes (or dropped if it never does).
+fn start_caption_minimize(
+    raw: isize,
+    targets: &DockIconTargets,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    let hwnd = HWND(raw as *mut c_void);
+    let _ = registry.refresh_if_eligible(hwnd);
+    let Some(snap) = cache.get(raw) else {
+        capture_log(&format!("genie: caption minimize hwnd={raw:#x} skipped: no snapshot"));
+        return false;
+    };
+    let Some(src) = extended_frame_bounds(hwnd).filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    if src != snap.extended_bounds {
+        capture_log(&format!("genie: caption minimize hwnd={raw:#x} skipped: stale snapshot"));
+        return false;
+    }
+    let app_id = registry.get(raw).map(|m| m.app_id.clone());
+    let Some(raw_dst) = targets.rect_for_window(WindowId(raw as u64), app_id.as_deref()) else {
+        return false;
+    };
+    let (overlay_bounds, dst) = compute_genie_surface_and_target(src, raw_dst);
+    let now = Instant::now();
+    let presented = renderer.present_frame_zero_and_flush(ActiveAnimation {
+        hwnd: raw,
+        kind: AnimKind::GenieMinimize,
+        started: false,
+        started_at: now,
+        duration: AnimKind::GenieMinimize.duration(),
+        monitor_bounds: overlay_bounds,
+        src_rect: src,
+        dst_rect: dst,
+        primary_tex: snap.texture,
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_tex: None,
+        backdrop_rect: ScreenRect::default(),
+        activation: None,
+        on_restore: None,
+        restore_fired: false,
+        restore_signal: None,
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_deadline: None,
+        provisional_close_until: None,
+        needs_close_cleanup: false,
+        hold_until_minimized: Some(now + CAPTION_MINIMIZE_HOLD),
+    });
+    capture_log(&format!(
+        "genie: caption minimize hwnd={raw:#x} frame zero {}",
+        if presented.is_some() { "presented" } else { "NOT presented" }
+    ));
+    presented.is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_dock_restore(
     raw: isize,
@@ -1207,8 +1308,10 @@ fn handle_dock_restore(
         on_restore();
         return;
     }
+    // SAFETY: Read-only state query.
+    let still_minimized = unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool();
     capture_log(&format!(
-        "genie: restore hwnd={raw:#x} window={:?} icon={icon_rect:?}",
+        "genie: restore hwnd={raw:#x} window={:?} icon={icon_rect:?} still_minimized={still_minimized}",
         snap.extended_bounds
     ));
     cache.mark_minimized(raw, false);
@@ -1237,6 +1340,7 @@ fn handle_dock_restore(
         restore_deadline: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
+        hold_until_minimized: None,
     });
     *force_immediate_frame = true;
 }
@@ -1419,6 +1523,7 @@ fn handle_hook_event(
                 restore_deadline: None,
                 provisional_close_until: None,
                 needs_close_cleanup: false,
+                hold_until_minimized: None,
             });
             *force_immediate_frame = true;
         }
@@ -1519,6 +1624,7 @@ fn handle_hook_event(
                 restore_deadline: None,
                 provisional_close_until: None,
                 needs_close_cleanup: false,
+                hold_until_minimized: None,
             });
             *force_immediate_frame = true;
         }
@@ -1589,6 +1695,7 @@ fn handle_hook_event(
                     restore_deadline: None,
                     provisional_close_until: None,
                     needs_close_cleanup: false,
+                    hold_until_minimized: None,
                 });
                 *force_immediate_frame = true;
                 schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
@@ -1627,6 +1734,7 @@ fn handle_hook_event(
                     restore_deadline: None,
                     provisional_close_until: None,
                     needs_close_cleanup: false,
+                    hold_until_minimized: None,
                 });
                 *force_immediate_frame = true;
                 schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
@@ -1982,6 +2090,7 @@ fn poll_in_flight_captures(
                             restore_deadline: None,
                             provisional_close_until: None,
                             needs_close_cleanup: false,
+                            hold_until_minimized: None,
                         });
                         *force_immediate_frame = true;
                         deferred_secondary.push((*hwnd, *new_rc));

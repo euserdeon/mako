@@ -141,6 +141,8 @@ pub(crate) struct ActiveAnimation {
     pub(crate) provisional_close_until: Option<Instant>,
     /// `true` when `worker_main` still needs to finalize `registry`/`cache` on close completion.
     pub(crate) needs_close_cleanup: bool,
+    /// Caption-button genie: hold at frame 0 until the window minimizes, drop it at this time.
+    pub(crate) hold_until_minimized: Option<Instant>,
 }
 
 /// Lifecycle side-effects emitted by `OverlayRenderer::render_frame` back to `worker_main` (B4).
@@ -872,6 +874,26 @@ impl OverlayRenderer {
                 }
             }
 
+            // 1b'. A caption-button genie waits on frame 0 until the window really minimizes.
+            if let Some(deadline) = anim.hold_until_minimized {
+                // SAFETY: Read-only state query.
+                if unsafe { IsIconic(HWND(anim.hwnd as *mut c_void)) }.as_bool() {
+                    anim.hold_until_minimized = None;
+                    anim.started = true;
+                    anim.started_at = now;
+                } else if now >= deadline {
+                    genie_log(&format!(
+                        "genie: caption minimize hwnd={:#x} dropped: window never minimized",
+                        anim.hwnd
+                    ));
+                    *slot = None;
+                    continue;
+                } else {
+                    anim.started = true;
+                    anim.started_at = now;
+                }
+            }
+
             // 1c. Anchor `started_at = now` on the very first actually drawn frame (Frame 0 = 0.0).
             if !anim.started {
                 anim.started = true;
@@ -1338,6 +1360,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
+            hold_until_minimized: None,
         };
         let started_at = renderer.present_frame_zero_and_flush(anim);
         let flush_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1378,6 +1401,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
+            hold_until_minimized: None,
         });
         let _ = renderer.render_frame(now);
         assert!(renderer.visible);
@@ -1409,6 +1433,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
+            hold_until_minimized: None,
         });
         assert!(renderer.promote_provisional_close(0x9ABC));
         // Frame 0 anchors `started_at = now`; subsequent frame at `now + 500ms` retires it.
@@ -1443,6 +1468,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
+            hold_until_minimized: None,
         });
         let _ = renderer.render_frame(now);
         let report = renderer.render_frame(now + Duration::from_millis(500));
