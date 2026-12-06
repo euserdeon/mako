@@ -25,6 +25,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitFo
 use windows::core::PCWSTR;
 
 use crate::finder_window::FinderWakeHandle;
+use crate::settings_window::SettingsWakeHandle;
 use crate::tracker::to_wide_null;
 use crate::window::DockWakeHandle;
 
@@ -246,14 +247,14 @@ pub struct SettingsIpcServer {
 }
 
 impl SettingsIpcServer {
-    pub fn start(tx: Sender<SettingsMessage>, wake: FinderWakeHandle) -> Option<Self> {
+    pub fn start(tx: Sender<SettingsMessage>, wake: SettingsWakeHandle) -> Option<Self> {
         Self::start_on_pipe(default_settings_pipe_name(), tx, wake)
     }
 
     pub fn start_on_pipe(
         pipe_name: String,
         tx: Sender<SettingsMessage>,
-        wake: FinderWakeHandle,
+        wake: SettingsWakeHandle,
     ) -> Option<Self> {
         let server = PipeServer::start("mako-settings-ipc", pipe_name, move |line, _| {
             if let Ok(msg) = decode_line::<SettingsMessage>(line) {

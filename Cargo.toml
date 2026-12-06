@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/mako-chrome",
     "crates/tidal-glass",
     "shell/shell-core",
     "shell/shell-ipc",
@@ -16,6 +17,9 @@ members = [
     "shell/finder-bin",
     "shell/settings-bin",
     "tools/shell-recovery",
+    "decorator/decorator-policy",
+    "decorator/mako-decorator-hook",
+    "decorator/mako-decorator-host",
 ]
 
 [workspace.package]
@@ -29,6 +33,7 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 fontdue = "0.9"
+mako-chrome = { path = "crates/mako-chrome" }
 tidal-glass = { path = "crates/tidal-glass", default-features = false }
 shell-core = { path = "shell/shell-core" }
 shell-ipc = { path = "shell/shell-ipc" }
@@ -40,6 +45,7 @@ finder-ui = { path = "shell/finder-ui" }
 finder-render = { path = "shell/finder-render" }
 platform-windows = { path = "shell/platform-windows" }
 platform-linux = { path = "shell/platform-linux" }
+decorator-policy = { path = "decorator/decorator-policy" }
 
 [profile.release]
 opt-level = 3
@@ -47,6 +53,12 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Dedicated release profile for `mako_decorator_hook.dll`: preserves `catch_unwind` fault
+# isolation so an unexpected Rust panic can NEVER abort a third-party host application.
+[profile.release-dll]
+inherits = "release"
+panic = "unwind"
 
 [profile.bench]
 opt-level = 3

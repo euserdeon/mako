@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mako-chrome.workspace = true
 shell-core.workspace = true
 shell-ipc.workspace = true
 shell-ports.workspace = true

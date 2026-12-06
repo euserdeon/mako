@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use finder_core::FinderTheme;
 use finder_render::{
-    chrome::draw_traffic_lights,
     icons::{MacIconAtlas, ToolbarIconKind},
     primitives::{Canvas, ClipRect as RenderClip},
     text::{FontFace, TextEngine},
@@ -10,6 +9,10 @@ use finder_render::{
 use shell_core::{
     AccentColor, Appearance, GlassMode, GlassParameter, GlassProfile, IconBitmap, InterfaceTheme,
     ScreenRect,
+};
+use mako_chrome::{
+    ChromeClipRect, TrafficLightRasterCache, WindowCapabilities, WindowChromeState,
+    render_traffic_lights,
 };
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
@@ -47,6 +50,7 @@ pub(super) struct SliderMotion {
 pub(super) struct Scene {
     text: TextEngine,
     icons: MacIconAtlas,
+    traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(SidebarGlyph, u32), Vec<u8>>,
     lake: IconBitmap,
 }
@@ -91,6 +95,7 @@ impl Scene {
         Self {
             text: TextEngine::from_system_fonts(fonts),
             icons: MacIconAtlas::new(),
+            traffic_cache: TrafficLightRasterCache::new(),
             glyphs: HashMap::new(),
             lake: lake_preview(),
         }
@@ -170,13 +175,24 @@ impl Scene {
         );
 
         self.icons.ensure_scale(s);
-        draw_traffic_lights(
-            canvas,
-            &mut self.icons,
+        let mut chrome = WindowChromeState::new(WindowCapabilities::STANDARD);
+        chrome.focused = view.focused;
+        chrome.group_hovered = view.lights_hovered;
+        let clip = ChromeClipRect {
+            x0: canvas.clip.x0,
+            y0: canvas.clip.y0,
+            x1: canvas.clip.x1,
+            y1: canvas.clip.y1,
+        };
+        render_traffic_lights(
+            canvas.pixels,
+            canvas.width,
+            canvas.height,
+            clip,
             &layout.lights,
-            finder,
-            view.focused,
-            view.lights_hovered,
+            &chrome,
+            &finder.traffic_lights,
+            &mut self.traffic_cache,
         );
         self.draw_search(canvas, layout, palette, s);
         self.draw_profile(canvas, layout, palette, s);
@@ -2138,7 +2154,10 @@ mod tests {
                     },
                     "the Appearance row is on the same card as the preview and tint"
                 );
-                assert_eq!(color, 0xFF_FF5F57);
+                // `mako-chrome` shades the close light with a glass gradient: opaque and red.
+                let [b, g, r, a] = color.to_le_bytes();
+                assert_eq!(a, 255);
+                assert!(r > 0xE0 && g < 0x90 && b < 0x90, "close light {color:#010x}");
                 assert_eq!(pixel(layout.pane.center_x(), 11.0) >> 24, 255);
                 let active = layout
                     .sidebar_rows

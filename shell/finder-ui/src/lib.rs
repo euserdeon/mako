@@ -17,4 +17,5 @@ pub use layout::{
     MillerInspectorLayout, QuickLookLayout, SidebarItemLayout, SidebarSectionLayout, TabItemLayout,
     ToolbarLayout, TrafficLightsLayout, visible_index_range,
 };
+pub use mako_chrome::{ChromeHitTarget, ChromeLayout, WindowChromeState};
 pub use scroll::SmoothScroller;

@@ -1,16 +1,9 @@
 //! Precision hit-testing from window-local pointer coordinates to `FinderHitTarget`.
 
 use finder_core::SortColumn;
+pub use mako_chrome::TrafficLightKind;
 
 use crate::layout::FinderLayout;
-
-/// macOS window control traffic lights in the top-left of the floating sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrafficLightKind {
-    Close,
-    Minimize,
-    Maximize,
-}
 
 /// Interactive element located beneath a pointer coordinate `(x, y)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,15 +60,9 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         return FinderHitTarget::QuickLookScrim;
     }
 
-    // 2. Traffic lights
-    if layout.traffic_lights.close.contains(x, y) {
-        return FinderHitTarget::TrafficLight(TrafficLightKind::Close);
-    }
-    if layout.traffic_lights.minimize.contains(x, y) {
-        return FinderHitTarget::TrafficLight(TrafficLightKind::Minimize);
-    }
-    if layout.traffic_lights.maximize.contains(x, y) {
-        return FinderHitTarget::TrafficLight(TrafficLightKind::Maximize);
+    // 2. Traffic lights (delegated to shared `mako-chrome` geometry)
+    if let Some(kind) = layout.traffic_lights.hit_button(x, y) {
+        return FinderHitTarget::TrafficLight(kind);
     }
 
     // 3. Sidebar resize divider

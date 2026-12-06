@@ -33,7 +33,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_DOWN, VK_
 
 use super::WorkerCmd;
 use crate::dwm_capture::WakeEvent;
-use crate::finder_window::{WindowButtonKind, window_button_query_message};
+use crate::app_window::{WindowButtonKind, window_button_query_message};
 use crate::probe_dwm_visual::capture_log;
 
 const HTCLIENT: isize = 1;

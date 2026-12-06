@@ -1,4 +1,4 @@
-use finder_ui::TrafficLightsLayout;
+use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::{AccentColor, GlassMode, GlassParameter, GlassPreset, InterfaceTheme};
 use shell_ui::RectF;
 
@@ -162,7 +162,13 @@ impl Layout {
             RectF::new(8.0, 8.0, column_width - 16.0, (h - 16.0).max(0.0)),
             scale,
         );
-        let lights = TrafficLightsLayout::in_sidebar(sidebar, scale);
+        let lights = TrafficLightsLayout::compute_at(
+            sidebar.x + (15.0 * scale).round(),
+            sidebar.y + (16.0 * scale).round(),
+            scale,
+            TrafficLightMetrics::MACOS_STANDARD,
+            TrafficLightSide::Left,
+        );
         let pad = 14.0 * scale;
         // Tahoe: a full-width capsule tucked right under the traffic lights.
         let search_pad = 10.0 * scale;

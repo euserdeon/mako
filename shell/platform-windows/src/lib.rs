@@ -3,6 +3,8 @@
 //! All `unsafe` OS interop is isolated within this crate behind RAII guards and `shell-ports` traits.
 
 #[cfg(windows)]
+pub mod app_window;
+#[cfg(windows)]
 pub mod appbar;
 #[cfg(windows)]
 mod comp_backdrop;
@@ -44,6 +46,7 @@ pub mod probe_dwm_visual;
 mod settings;
 #[cfg(windows)]
 mod settings_shadow;
+mod settings_window;
 #[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
@@ -59,6 +62,12 @@ pub mod window;
 #[cfg(windows)]
 mod window_shadows;
 
+#[cfg(windows)]
+pub use app_window::{
+    AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow,
+    ModalContinuation, ModalTask, WinCursor, WinModifiers, WindowButtonKind, vk as app_vk,
+    windows_apps_use_dark_theme,
+};
 #[cfg(windows)]
 pub use appbar::Win32AppBarHost;
 #[cfg(windows)]
@@ -83,8 +92,8 @@ pub use finder_fs::{
 pub use finder_ipc::{DockIpcServer, FinderIpcServer, SettingsIpcServer};
 #[cfg(windows)]
 pub use finder_window::{
-    FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
-    FinderWindowHandler, WinCursor, WindowButtonKind, WinModifiers, vk as finder_vk, windows_apps_use_dark_theme,
+    FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowCtx,
+    FinderWindowEvent, FinderWindowHandler, vk as finder_vk,
 };
 #[cfg(windows)]
 pub use glass_menu::{

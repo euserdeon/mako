@@ -30,8 +30,8 @@ fn main() {
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SPI_SETANIMATION,
-        SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow,
+        ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, HWND_MESSAGE, PostMessageW,
+        SPI_SETANIMATION, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow,
         SystemParametersInfoW, WM_CLOSE,
     };
     use windows::core::{PCWSTR, w};
@@ -250,7 +250,7 @@ fn main() {
         pids
     }
 
-    // 1. Ask `MakoShellDockWindow` to close gracefully first.
+    // 1. Ask `MakoShellDockWindow` and optional `MakoDecoratorHostWindow` to close gracefully first.
     // SAFETY: Read-only window lookup and async `WM_CLOSE` post.
     if let Ok(dock_hwnd) = unsafe { FindWindowW(w!("MakoShellDockWindow"), PCWSTR::null()) }
         && !dock_hwnd.is_invalid()
@@ -259,14 +259,34 @@ fn main() {
         let _ = unsafe { PostMessageW(Some(dock_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         std::thread::sleep(Duration::from_millis(250));
     }
+    if let Ok(dec_hwnd) = unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            w!("MakoDecoratorHostWindow"),
+            PCWSTR::null(),
+        )
+    } && !dec_hwnd.is_invalid()
+    {
+        let _ = unsafe { PostMessageW(Some(dec_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        std::thread::sleep(Duration::from_millis(250));
+    }
 
-    // 2. Terminate any remaining `mako-shell.exe` processes.
+    // 2. Terminate any remaining `mako-shell.exe` or `mako-decorator.exe` processes.
+    // (Terminating `mako-decorator.exe` triggers the DLL's host-exit watchdog to auto-detach!)
     let remaining = find_pids_by_name("mako-shell.exe");
     for pid in &remaining {
         // SAFETY: Terminates hung `mako-shell.exe` instance during emergency recovery.
         if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
             let proc_h = OwnedHandle(proc_h);
             // SAFETY: Valid process handle with `PROCESS_TERMINATE` right.
+            let _ = unsafe { TerminateProcess(proc_h.0, 0) };
+        }
+    }
+    let remaining_dec = find_pids_by_name("mako-decorator.exe");
+    for pid in &remaining_dec {
+        if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
+            let proc_h = OwnedHandle(proc_h);
             let _ = unsafe { TerminateProcess(proc_h.0, 0) };
         }
     }

@@ -1,4 +1,4 @@
-//! Mako Settings: its own process (`mako-settings.exe`) hosted by the Finder window and
+//! Mako Settings: its own process (`mako-settings.exe`) hosted by its own window and
 //! compositor. Edits stream live to the Dock over `\\.\pipe\mako-dock-<user>`; the Dock
 //! applies and persists them. When the Dock is not running, Settings saves `dock.json`.
 
@@ -21,10 +21,11 @@ use shell_ports::{BackdropProvider, FontSourcePort, PortError};
 
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;
-use crate::finder_window::FinderWakeHandle;
-use crate::finder_window::{
-    FinderWindow, FinderWindowEvent, FinderWindowHandler, WinCursor, vk,
-    windows_apps_use_dark_theme,
+use crate::app_window::vk;
+use crate::settings_window::SettingsWakeHandle;
+use crate::app_window::windows_apps_use_dark_theme;
+use crate::settings_window::{
+    SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
 };
 use crate::primary_monitor_metrics;
 use crate::wallpaper::Win32WallpaperBackdrop;
@@ -166,7 +167,7 @@ fn save_appearance(config_path: &Path, appearance: Appearance) {
 struct WallpaperProbe(Arc<Mutex<Option<Win32WallpaperBackdrop>>>);
 
 impl WallpaperProbe {
-    fn load(&self, wake: FinderWakeHandle) {
+    fn load(&self, wake: SettingsWakeHandle) {
         let slot = self.0.clone();
         let _ = thread::Builder::new()
             .name("mako-settings-wallpaper".into())
@@ -217,7 +218,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         height,
     );
     let os_dark = windows_apps_use_dark_theme();
-    let mut window = FinderWindow::create_settings(rect, appearance.interface.dark(os_dark), true)?;
+    let mut window = SettingsWindow::create_settings(rect, appearance.interface.dark(os_dark), true)?;
     let (tx, rx) = mpsc::channel();
     let size = window.client_size_and_dpi();
     let mut app = SettingsApp {
@@ -258,7 +259,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         // A lost compositor surface needs a new HWND to restore the normal redirection bitmap.
         let rect = window.window_rect();
         drop(window);
-        window = FinderWindow::create_settings(rect, app.host_dark, false)?;
+        window = SettingsWindow::create_settings(rect, app.host_dark, false)?;
         app.present_failures = 0;
         app.damage = Damage::Full;
     }
@@ -455,7 +456,7 @@ impl SettingsApp {
     }
 
     /// Re-reads how bright the wallpaper is behind the sidebar.
-    fn sample_wallpaper(&mut self, window: &FinderWindow) {
+    fn sample_wallpaper(&mut self, window: &SettingsWindow) {
         let frame = window.window_rect();
         let column = ScreenRect::new(
             frame.x,
@@ -470,7 +471,7 @@ impl SettingsApp {
         }
     }
 
-    fn handle_inbox(&mut self, window: &FinderWindow) {
+    fn handle_inbox(&mut self, window: &SettingsWindow) {
         self.sample_wallpaper(window);
         while let Ok(message) = self.inbox.try_recv() {
             match message {
@@ -581,7 +582,7 @@ impl SettingsApp {
         self.damage.mark(Damage::Pane);
     }
 
-    fn close(&mut self, window: &FinderWindow) {
+    fn close(&mut self, window: &SettingsWindow) {
         self.closing = true;
         self.drag = None;
         self.pressed = None;
@@ -589,7 +590,7 @@ impl SettingsApp {
         window.request_close();
     }
 
-    fn paint(&mut self, window: &mut FinderWindow) {
+    fn paint(&mut self, window: &mut SettingsWindow) {
         let size = window.client_size_and_dpi();
         if self.size != size {
             self.size = size;
@@ -660,7 +661,7 @@ impl SettingsApp {
     }
 }
 
-impl FinderWindowHandler for SettingsApp {
+impl SettingsWindowHandler for SettingsApp {
     fn is_drag_area(&self, x: f32, y: f32) -> bool {
         x >= self.layout.sidebar.right()
             && y < self.layout.viewport.y
@@ -679,9 +680,9 @@ impl FinderWindowHandler for SettingsApp {
         WinCursor::Arrow
     }
 
-    fn on_event(&mut self, window: &mut FinderWindow, event: FinderWindowEvent) {
+    fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
         match event {
-            FinderWindowEvent::MouseMove { x, y, .. } => {
+            SettingsWindowEvent::MouseMove { x, y, .. } => {
                 let hover = self.layout.hit(x, y);
                 if self.view.hovered != hover {
                     self.view.hovered = hover;
@@ -696,7 +697,7 @@ impl FinderWindowHandler for SettingsApp {
                     self.drag_to(drag, x);
                 }
             }
-            FinderWindowEvent::MouseLeave => {
+            SettingsWindowEvent::MouseLeave => {
                 if self.view.hovered.take().is_some() {
                     self.damage.mark(Damage::Pane);
                 }
@@ -704,7 +705,7 @@ impl FinderWindowHandler for SettingsApp {
                     self.damage.mark(Damage::Lights);
                 }
             }
-            FinderWindowEvent::MouseDown {
+            SettingsWindowEvent::MouseDown {
                 x, y, button: 0, ..
             } => {
                 self.pressed = self.layout.hit(x, y);
@@ -731,7 +732,7 @@ impl FinderWindowHandler for SettingsApp {
                     }
                 }
             }
-            FinderWindowEvent::MouseUp {
+            SettingsWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => {
                 if let Some(drag) = self.drag.take() {
@@ -755,17 +756,17 @@ impl FinderWindowHandler for SettingsApp {
                 self.pressed = None;
                 self.pressed_window_button = None;
             }
-            FinderWindowEvent::CaptureLost => {
+            SettingsWindowEvent::CaptureLost => {
                 self.drag = None;
                 self.pressed = None;
                 self.pressed_window_button = None;
             }
-            FinderWindowEvent::Wheel { x, y, delta_y, .. }
+            SettingsWindowEvent::Wheel { x, y, delta_y, .. }
                 if self.layout.viewport.contains(x, y) && self.drag.is_none() =>
             {
                 self.scroll_by(-delta_y * 54.0);
             }
-            FinderWindowEvent::KeyDown { vk, mods } => match vk {
+            SettingsWindowEvent::KeyDown { vk, mods } => match vk {
                 vk::TAB => self.select_next_control(mods.shift),
                 vk::PAGE_UP => {
                     self.scroll_by(-self.layout.viewport.height / self.layout.scale * 0.85)
@@ -790,13 +791,13 @@ impl FinderWindowHandler for SettingsApp {
                 }
                 _ => {}
             },
-            FinderWindowEvent::SystemThemeChanged(dark) => {
+            SettingsWindowEvent::SystemThemeChanged(dark) => {
                 self.view.os_dark = dark;
                 self.damage = Damage::Full;
             }
-            FinderWindowEvent::MoveFinished => self.sample_wallpaper(window),
-            FinderWindowEvent::WallpaperChanged => self.wallpaper.load(window.wake_handle()),
-            FinderWindowEvent::FocusChanged(focused) => {
+            SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
+            SettingsWindowEvent::WallpaperChanged => self.wallpaper.load(window.wake_handle()),
+            SettingsWindowEvent::FocusChanged(focused) => {
                 if !focused {
                     window.release_pointer();
                     self.drag = None;
@@ -810,18 +811,18 @@ impl FinderWindowHandler for SettingsApp {
                     Damage::Lights
                 });
             }
-            FinderWindowEvent::PaintRequested => {
+            SettingsWindowEvent::PaintRequested => {
                 self.damage = Damage::Full;
             }
-            FinderWindowEvent::Resized { .. } => {
+            SettingsWindowEvent::Resized { .. } => {
                 if !window.has_glass_backdrop() {
                     self.present_failures = 0;
                 }
                 self.damage = Damage::Full;
             }
-            FinderWindowEvent::AnimationTick => self.paint(window),
-            FinderWindowEvent::WorkerWake => self.handle_inbox(window),
-            FinderWindowEvent::CloseRequested => self.close(window),
+            SettingsWindowEvent::AnimationTick => self.paint(window),
+            SettingsWindowEvent::WorkerWake => self.handle_inbox(window),
+            SettingsWindowEvent::CloseRequested => self.close(window),
             _ => {}
         }
         window.set_animating(self.needs_frame(window.is_minimized()));
