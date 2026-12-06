@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::tracker::to_wide_null;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -32,12 +33,19 @@ impl Drop for OwnedRegKey {
     }
 }
 
-/// Crash-safe RAII controller that hides the Windows taskbar while Mako Shell is active
-/// and guarantees restoration on normal exit, logoff, or process crash/termination.
+#[derive(Debug, Clone, Copy)]
+struct SavedMonitorArea {
+    screen_rect: ScreenRect,
+    original_work_area: ScreenRect,
+}
+
+/// Crash-safe RAII controller that manages Windows taskbar hiding AND per-monitor top menu bar
+/// work-area reservation, guaranteeing full desktop restoration on normal exit, logoff, or crash.
 #[derive(Default)]
 pub struct TaskbarReplacementGuard {
     active: bool,
-    original_work_area: Option<ScreenRect>,
+    top_bar_reserved: bool,
+    saved_monitors: Vec<SavedMonitorArea>,
     watcher_spawned: bool,
 }
 
@@ -50,19 +58,110 @@ impl TaskbarReplacementGuard {
         self.active
     }
 
+    fn capture_original_areas_if_needed(&mut self) {
+        if !self.saved_monitors.is_empty() {
+            return;
+        }
+        let monitors = all_monitors_metrics();
+        for m in monitors {
+            if !m.metrics.work_area.is_empty() {
+                self.saved_monitors.push(SavedMonitorArea {
+                    screen_rect: m.metrics.screen_rect,
+                    original_work_area: m.metrics.work_area,
+                });
+            }
+        }
+    }
+
+    fn ensure_watcher_spawned(&mut self) {
+        if !self.watcher_spawned {
+            let origs: Vec<ScreenRect> = self
+                .saved_monitors
+                .iter()
+                .map(|m| m.original_work_area)
+                .collect();
+            self.watcher_spawned = spawn_recovery_watcher(&origs);
+        }
+    }
+
     /// Hides the Windows taskbar(s), reclaims full screen work area for maximized windows,
     /// and spawns a 0%-CPU kernel-wait `shell-recovery.exe --watch-pid` failsafe.
     pub fn activate(&mut self, monitor: MonitorMetrics) {
-        if self.original_work_area.is_none() && !monitor.work_area.is_empty() {
-            self.original_work_area = Some(monitor.work_area);
+        self.capture_original_areas_if_needed();
+        if self.saved_monitors.is_empty() && !monitor.work_area.is_empty() {
+            self.saved_monitors.push(SavedMonitorArea {
+                screen_rect: monitor.screen_rect,
+                original_work_area: monitor.work_area,
+            });
         }
 
         set_all_taskbars_visible(false);
         set_work_area(monitor.screen_rect);
         self.active = true;
+        self.ensure_watcher_spawned();
+    }
 
-        if !self.watcher_spawned {
-            self.watcher_spawned = spawn_recovery_watcher(self.original_work_area);
+    /// Applies coordinated desktop work-area reservation for both taskbar replacement and the
+    /// Mako top menu bar across all connected monitors so maximized windows dock cleanly right
+    /// below the top bar and never clip their titlebars or caption buttons.
+    pub fn apply_desktop_work_areas(
+        &mut self,
+        monitors: &[MonitorEntry],
+        replace_taskbar: bool,
+        top_bar_enabled: bool,
+        top_bar_multi_monitor: bool,
+        bar_height_dip: f32,
+    ) {
+        self.capture_original_areas_if_needed();
+        // Record any newly plugged-in monitors we haven't seen yet.
+        for m in monitors {
+            if !self
+                .saved_monitors
+                .iter()
+                .any(|s| s.screen_rect == m.metrics.screen_rect)
+                && !m.metrics.work_area.is_empty()
+            {
+                self.saved_monitors.push(SavedMonitorArea {
+                    screen_rect: m.metrics.screen_rect,
+                    original_work_area: m.metrics.work_area,
+                });
+            }
+        }
+
+        if replace_taskbar {
+            set_all_taskbars_visible(false);
+            self.active = true;
+        } else if self.active {
+            set_all_taskbars_visible(true);
+            self.active = false;
+        }
+
+        self.top_bar_reserved = top_bar_enabled;
+
+        for m in monitors {
+            let sr = m.metrics.screen_rect;
+            let orig_wa = self
+                .saved_monitors
+                .iter()
+                .find(|s| s.screen_rect == sr)
+                .map(|s| s.original_work_area)
+                .unwrap_or(m.metrics.work_area);
+
+            let base = if replace_taskbar { sr } else { orig_wa };
+            let has_bar = top_bar_enabled && (m.is_primary || top_bar_multi_monitor);
+            let desired = if has_bar {
+                let bar_h = (bar_height_dip * m.metrics.dpi_scale).round() as i32;
+                let top = base.y.max(sr.y + bar_h);
+                let height = (base.bottom() - top).max(120);
+                ScreenRect::new(base.x, top, base.width, height)
+            } else {
+                base
+            };
+            set_work_area(desired);
+        }
+
+        if replace_taskbar || top_bar_enabled {
+            self.ensure_watcher_spawned();
         }
     }
 
@@ -98,16 +197,19 @@ impl TaskbarReplacementGuard {
         }
     }
 
-    /// Immediately restores the Windows taskbar and original desktop work area.
+    /// Immediately restores the Windows taskbar and original desktop work areas on all monitors.
     pub fn restore(&mut self) {
-        if !self.active {
+        if !self.active && !self.top_bar_reserved {
             return;
         }
-        set_all_taskbars_visible(true);
-        if let Some(orig) = self.original_work_area {
-            set_work_area(orig);
+        if self.active {
+            set_all_taskbars_visible(true);
+            self.active = false;
         }
-        self.active = false;
+        for saved in &self.saved_monitors {
+            set_work_area(saved.original_work_area);
+        }
+        self.top_bar_reserved = false;
     }
 }
 
@@ -169,8 +271,9 @@ fn set_work_area(rect: ScreenRect) {
 }
 
 /// Spawns sibling `shell-recovery.exe --watch-pid <pid>` sleeping on the kernel process handle
-/// (`0%` CPU) so even a forced crash or Task Manager kill immediately restores the Windows taskbar.
-fn spawn_recovery_watcher(original_work_area: Option<ScreenRect>) -> bool {
+/// (`0%` CPU) so even a forced crash or Task Manager kill immediately restores the Windows taskbar
+/// and every monitor's original work area.
+fn spawn_recovery_watcher(original_work_areas: &[ScreenRect]) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -184,9 +287,13 @@ fn spawn_recovery_watcher(original_work_area: Option<ScreenRect>) -> bool {
 
     let mut cmd = Command::new(recovery);
     cmd.arg("--watch-pid").arg(std::process::id().to_string());
-    if let Some(wa) = original_work_area {
-        cmd.arg("--restore-workarea")
-            .arg(format!("{},{},{},{}", wa.x, wa.y, wa.right(), wa.bottom()));
+    if !original_work_areas.is_empty() {
+        let encoded = original_work_areas
+            .iter()
+            .map(|wa| format!("{},{},{},{}", wa.x, wa.y, wa.right(), wa.bottom()))
+            .collect::<Vec<_>>()
+            .join(";");
+        cmd.arg("--restore-workarea").arg(encoded);
     }
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.spawn().is_ok()

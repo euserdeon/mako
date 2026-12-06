@@ -1,0 +1,1564 @@
+//! Real Windows OS backends for the Mako top menu bar:
+//! - Local clock & minute-boundary timing
+//! - Battery status & Windows power plans (`GetSystemPowerStatus`, `powercfg`)
+//! - Wi-Fi / Ethernet status, nearby network discovery & connection (`wlanapi`, `iphlpapi`, WinRT `Radio`)
+//! - Core Audio volume, mute, and active output device listing (`IMMDeviceEnumerator`, `IAudioEndpointVolume`)
+//! - Monitor DDC/CI brightness (`dxva2`)
+//! - Bluetooth radio & Focus / Do Not Disturb state
+//! - Now Playing media controls (WinRT `GlobalSystemMediaTransportControlsSessionManager`)
+//! - Active app tracking, top-edge touching / fullscreen probe, window tiling & shortcuts
+//! - System info, power actions, clipboard copy, and Spotlight search index
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use shell_core::{
+    ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryStatus, ControlCenterState, Language,
+    MediaPlaybackState, NetworkKind, NetworkStatus, PinnedApp, PowerMode, ScreenRect,
+    SpotlightItem, SpotlightItemKind, WifiNetwork, WindowId, WindowInfo, display_name_from_exe,
+    normalize_app_id, should_show_in_dock, ui_strings,
+};
+use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+};
+use windows::Win32::Devices::Display::{
+    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::WiFi::{
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
+    WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
+    WlanOpenHandle, WlanQueryInterface, wlan_interface_state_connected,
+    wlan_intf_opcode_current_connection,
+};
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RegCloseKey,
+    RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::{
+    GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU,
+    VK_N, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WS_CAPTION, WS_THICKFRAME,
+};
+use windows::core::{BOOL, GUID, PCWSTR, w};
+
+use crate::dpi::{MonitorEntry, all_monitors_metrics};
+use crate::tracker::to_wide_null;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CF_UNICODETEXT: u32 = 13;
+const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+const IF_OPER_STATUS_UP: i32 = 1;
+
+// `PKEY_Device_FriendlyName`: `{a45c254e-df1c-4efd-8020-67d146a850e0}`, pid 14
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
+    pid: 14,
+};
+
+const GUID_POWER_SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+const GUID_BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+const GUID_HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+/// Local wall-clock snapshot from Win32 `GetLocalTime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalClockNow {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub weekday_sun0: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub millisecond: u16,
+}
+
+impl LocalClockNow {
+    pub fn now() -> Self {
+        // SAFETY: `GetLocalTime` returns a plain value struct.
+        let st = unsafe { GetLocalTime() };
+        Self {
+            year: i32::from(st.wYear),
+            month: st.wMonth as u8,
+            day: st.wDay as u8,
+            weekday_sun0: st.wDayOfWeek as u8,
+            hour: st.wHour as u8,
+            minute: st.wMinute as u8,
+            second: st.wSecond as u8,
+            millisecond: st.wMilliseconds,
+        }
+    }
+
+    /// Exact milliseconds until the next `:00` minute rollover (+35 ms margin so timer never fires early).
+    pub fn ms_until_next_minute(&self) -> u32 {
+        let elapsed_ms = u32::from(self.second) * 1000 + u32::from(self.millisecond);
+        60_000u32.saturating_sub(elapsed_ms).saturating_add(35).clamp(250, 60_500)
+    }
+}
+
+/// System metadata shown in the *About Mako* Liquid Glass card.
+#[derive(Debug, Clone)]
+pub struct SystemInfoSnapshot {
+    pub version: &'static str,
+    pub os_name: String,
+    pub cpu_summary: String,
+    pub ram_summary: String,
+    pub display_summary: String,
+    pub render_backend: String,
+}
+
+pub fn query_system_info(display_rect: ScreenRect, dpi_scale: f32, gpu_active: bool) -> SystemInfoSnapshot {
+    let cores = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4);
+
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` matches `MEMORYSTATUSEX`.
+    let ram_gb = if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+        (mem.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64
+    } else {
+        0
+    };
+
+    let os_name = query_windows_product_name().unwrap_or_else(|| "Windows 11".to_string());
+    let scale_pct = (dpi_scale * 100.0).round() as u32;
+
+    SystemInfoSnapshot {
+        version: env!("CARGO_PKG_VERSION"),
+        os_name,
+        cpu_summary: format!("{cores} logical cores (x86_64)"),
+        ram_summary: if ram_gb > 0 {
+            format!("{ram_gb} GB RAM")
+        } else {
+            "—".to_string()
+        },
+        display_summary: format!("{} × {} ({scale_pct}%)", display_rect.width, display_rect.height),
+        render_backend: if gpu_active {
+            "TidalGlass GPU (DirectComposition / D3D11)".to_string()
+        } else {
+            "TidalGlass CPU (Layered Surface)".to_string()
+        },
+    }
+}
+
+fn query_windows_product_name() -> Option<String> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let mut hkey = HKEY::default();
+    // SAFETY: Read-only query on CurrentVersion registry key.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let read_str = |name: PCWSTR| -> Option<String> {
+        let mut len: u32 = 0;
+        if unsafe { RegQueryValueExW(hkey, name, None, None, None, Some(&mut len)) }.is_err()
+            || len < 2
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize) / 2 + 1];
+        if unsafe {
+            RegQueryValueExW(
+                hkey,
+                name,
+                None,
+                None,
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut len),
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..nul]))
+    };
+    let build = read_str(w!("CurrentBuildNumber")).unwrap_or_default();
+    let display = read_str(w!("DisplayVersion")).unwrap_or_default();
+    let build_num: u32 = build.parse().unwrap_or(0);
+    let win_ver = if build_num >= 22000 {
+        "Windows 11"
+    } else {
+        "Windows 10"
+    };
+    // SAFETY: Closes opened key handle.
+    let _ = unsafe { RegCloseKey(hkey) };
+    if !display.is_empty() && !build.is_empty() {
+        Some(format!("{win_ver} {display} (Build {build})"))
+    } else {
+        Some(win_ver.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Battery & Power Mode
+// ---------------------------------------------------------------------------
+
+pub fn query_battery_status() -> BatteryStatus {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    // SAFETY: Valid stack struct for `GetSystemPowerStatus`.
+    if unsafe { GetSystemPowerStatus(&mut sps) }.is_err() {
+        return BatteryStatus::default();
+    }
+    // Bit 7 (128) = No system battery; 255 = unknown status.
+    let present = (sps.BatteryFlag & 128) == 0 && sps.BatteryFlag != 255 && sps.BatteryLifePercent <= 100;
+    let percent = if present {
+        sps.BatteryLifePercent.min(100)
+    } else {
+        100
+    };
+    let ac_online = sps.ACLineStatus == 1;
+    let charging = present && ((sps.BatteryFlag & 8) != 0 || (ac_online && percent < 100));
+    let remaining_secs = if present && !ac_online && sps.BatteryLifeTime != u32::MAX && sps.BatteryLifeTime > 0 {
+        Some(sps.BatteryLifeTime)
+    } else {
+        None
+    };
+
+    BatteryStatus {
+        present,
+        percent,
+        ac_online,
+        charging,
+        remaining_secs,
+        power_mode: query_active_power_mode(),
+    }
+}
+
+pub fn query_active_power_mode() -> PowerMode {
+    let Ok(out) = Command::new("powercfg")
+        .args(["/getactivescheme"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return PowerMode::Balanced;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    if stdout.contains(GUID_POWER_SAVER) {
+        PowerMode::PowerSaver
+    } else if stdout.contains(GUID_HIGH_PERF) {
+        PowerMode::HighPerformance
+    } else {
+        PowerMode::Balanced
+    }
+}
+
+pub fn set_power_mode(mode: PowerMode) {
+    let guid = match mode {
+        PowerMode::PowerSaver => GUID_POWER_SAVER,
+        PowerMode::Balanced => GUID_BALANCED,
+        PowerMode::HighPerformance => GUID_HIGH_PERF,
+    };
+    let _ = Command::new("powercfg")
+        .args(["/setactive", guid])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+// ---------------------------------------------------------------------------
+// Wi-Fi / Network
+// ---------------------------------------------------------------------------
+
+pub fn query_network_status(include_nearby: bool) -> NetworkStatus {
+    let mut status = NetworkStatus::default();
+
+    // 1. Try Windows Native Wi-Fi API (`wlanapi.dll`).
+    let mut negotiated_ver = 0u32;
+    let mut client = HANDLE::default();
+    // SAFETY: Opens read-only WLAN handle; closed cleanly via `WlanCloseHandle` below.
+    let open_rc = unsafe { WlanOpenHandle(2, None, &mut negotiated_ver, &mut client) };
+    if open_rc == 0 && !client.is_invalid() {
+        let mut iface_list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        // SAFETY: Valid WLAN client handle.
+        if unsafe { WlanEnumInterfaces(client, None, &mut iface_list_ptr) } == 0
+            && !iface_list_ptr.is_null()
+        {
+            // SAFETY: Pointer returned by `WlanEnumInterfaces` with `dwNumberOfItems` entries.
+            let num_ifaces = unsafe { (*iface_list_ptr).dwNumberOfItems } as usize;
+            if num_ifaces > 0 {
+                status.wifi_supported = true;
+                let ifaces_ptr = unsafe { (*iface_list_ptr).InterfaceInfo.as_ptr() };
+                for i in 0..num_ifaces {
+                    let iface = unsafe { &*ifaces_ptr.add(i) };
+                    let guid = iface.InterfaceGuid;
+
+                    // Query active connection if connected.
+                    if iface.isState == wlan_interface_state_connected {
+                        status.wifi_enabled = true;
+                        let mut data_size = 0u32;
+                        let mut data_ptr: *mut c_void = std::ptr::null_mut();
+                        // SAFETY: Queries current WLAN connection attributes.
+                        if unsafe {
+                            WlanQueryInterface(
+                                client,
+                                &guid,
+                                wlan_intf_opcode_current_connection,
+                                None,
+                                &mut data_size,
+                                &mut data_ptr,
+                                None,
+                            )
+                        } == 0
+                            && !data_ptr.is_null()
+                            && data_size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                        {
+                            let conn = unsafe { &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES) };
+                            let ssid_len = (conn.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize)
+                                .min(conn.wlanAssociationAttributes.dot11Ssid.ucSSID.len());
+                            let ssid = String::from_utf8_lossy(
+                                &conn.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len],
+                            )
+                            .trim()
+                            .to_string();
+                            let signal_pct =
+                                conn.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
+                            status.kind = NetworkKind::Wifi { ssid, signal_pct };
+                            // SAFETY: Buffer allocated by `WlanQueryInterface`.
+                            unsafe { WlanFreeMemory(data_ptr) };
+                        }
+                    }
+
+                    // Enumerate nearby available networks if requested for the popover.
+                    if include_nearby {
+                        let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+                        if unsafe {
+                            WlanGetAvailableNetworkList(client, &guid, 0, None, &mut net_list_ptr)
+                        } == 0
+                            && !net_list_ptr.is_null()
+                        {
+                            status.wifi_enabled = true;
+                            let count = unsafe { (*net_list_ptr).dwNumberOfItems } as usize;
+                            let nets_ptr = unsafe { (*net_list_ptr).Network.as_ptr() };
+                            let mut seen = HashSet::new();
+                            for j in 0..count {
+                                let net = unsafe { &*nets_ptr.add(j) };
+                                let len = (net.dot11Ssid.uSSIDLength as usize)
+                                    .min(net.dot11Ssid.ucSSID.len());
+                                if len == 0 {
+                                    continue;
+                                }
+                                let ssid = String::from_utf8_lossy(&net.dot11Ssid.ucSSID[..len])
+                                    .trim()
+                                    .to_string();
+                                if ssid.is_empty() || !seen.insert(ssid.clone()) {
+                                    continue;
+                                }
+                                let connected = (net.dwFlags & 1) != 0; // WLAN_AVAILABLE_NETWORK_CONNECTED
+                                status.available_networks.push(WifiNetwork {
+                                    ssid,
+                                    signal_pct: net.wlanSignalQuality.min(100) as u8,
+                                    secured: net.bSecurityEnabled.as_bool(),
+                                    connected,
+                                });
+                            }
+                            // SAFETY: Buffer allocated by `WlanGetAvailableNetworkList`.
+                            unsafe { WlanFreeMemory(net_list_ptr.cast()) };
+                        }
+                    }
+                }
+            }
+            // SAFETY: Buffer allocated by `WlanEnumInterfaces`.
+            unsafe { WlanFreeMemory(iface_list_ptr.cast()) };
+        }
+        // SAFETY: Closes WLAN client handle.
+        let _ = unsafe { WlanCloseHandle(client, None) };
+    }
+
+    // Sort nearby Wi-Fi networks: connected first, then strongest signal.
+    status
+        .available_networks
+        .sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal_pct.cmp(&a.signal_pct)));
+    status.available_networks.truncate(10);
+
+    // Also query WinRT Wi-Fi radio state if WLAN didn't already confirm enabled.
+    if !status.wifi_enabled
+        && let Some((avail, on)) = query_radio_state(RadioKind::WiFi)
+    {
+        status.wifi_supported = status.wifi_supported || avail;
+        status.wifi_enabled = on;
+    }
+
+    // 2. If not connected over Wi-Fi, check active wired Ethernet adapters.
+    if matches!(status.kind, NetworkKind::Disconnected) && has_active_ethernet() {
+        status.kind = NetworkKind::Ethernet;
+    }
+
+    status
+}
+
+fn has_active_ethernet() -> bool {
+    let mut buf_len = 16 * 1024u32;
+    let mut buf = vec![0u8; buf_len as usize];
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    // SAFETY: Queries active network adapters into our owned heap buffer.
+    let mut rc = unsafe {
+        GetAdaptersAddresses(
+            0, // AF_UNSPEC
+            flags,
+            None,
+            Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+            &mut buf_len,
+        )
+    };
+    if rc == 111 {
+        // ERROR_BUFFER_OVERFLOW
+        buf.resize(buf_len as usize, 0);
+        rc = unsafe {
+            GetAdaptersAddresses(
+                0,
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut buf_len,
+            )
+        };
+    }
+    if rc != 0 {
+        return false;
+    }
+    let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !ptr.is_null() {
+        // SAFETY: Linked list entries reside inside `buf`.
+        let adapter = unsafe { &*ptr };
+        if adapter.IfType == IF_TYPE_ETHERNET_CSMACD && adapter.OperStatus.0 == IF_OPER_STATUS_UP {
+            // Skip virtual/loopback adapters with no unicast address.
+            if !adapter.FirstUnicastAddress.is_null() {
+                return true;
+            }
+        }
+        ptr = adapter.Next;
+    }
+    false
+}
+
+pub fn connect_wifi_network(ssid: &str) {
+    let ssid_owned = ssid.to_string();
+    let _ = std::thread::Builder::new()
+        .name("mako-wifi-connect".to_string())
+        .spawn(move || {
+            let arg = format!("name={ssid_owned}");
+            let _ = Command::new("netsh")
+                .args(["wlan", "connect", &arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        });
+}
+
+// ---------------------------------------------------------------------------
+// WinRT Radios (Wi-Fi & Bluetooth toggles)
+// ---------------------------------------------------------------------------
+
+fn query_radio_state(kind: RadioKind) -> Option<(bool, bool)> {
+    let op = Radio::GetRadiosAsync().ok()?;
+    let radios = op.join().ok()?;
+    for radio in radios {
+        if radio.Kind().ok() == Some(kind) {
+            let on = radio.State().ok() == Some(RadioState::On);
+            return Some((true, on));
+        }
+    }
+    Some((false, false))
+}
+
+pub fn set_wifi_enabled(enabled: bool) {
+    let _ = std::thread::Builder::new()
+        .name("mako-wifi-radio".to_string())
+        .spawn(move || {
+            if let Ok(op) = Radio::GetRadiosAsync()
+                && let Ok(radios) = op.join()
+            {
+                for radio in radios {
+                    if radio.Kind().ok() == Some(RadioKind::WiFi) {
+                        let target = if enabled {
+                            RadioState::On
+                        } else {
+                            RadioState::Off
+                        };
+                        if let Ok(set_op) = radio.SetStateAsync(target) {
+                            let _ = set_op.join();
+                        }
+                    }
+                }
+            }
+        });
+}
+
+pub fn query_bluetooth_state() -> (bool, bool) {
+    query_radio_state(RadioKind::Bluetooth).unwrap_or((false, false))
+}
+
+pub fn set_bluetooth_enabled(enabled: bool) {
+    let _ = std::thread::Builder::new()
+        .name("mako-bt-radio".to_string())
+        .spawn(move || {
+            if let Ok(op) = Radio::GetRadiosAsync()
+                && let Ok(radios) = op.join()
+            {
+                for radio in radios {
+                    if radio.Kind().ok() == Some(RadioKind::Bluetooth) {
+                        let target = if enabled {
+                            RadioState::On
+                        } else {
+                            RadioState::Off
+                        };
+                        if let Ok(set_op) = radio.SetStateAsync(target) {
+                            let _ = set_op.join();
+                        }
+                    }
+                }
+            }
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Focus / Do Not Disturb (Windows Notifications ToastEnabled)
+// ---------------------------------------------------------------------------
+
+const NOTIF_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\PushNotifications");
+const TOAST_VALUE: PCWSTR = w!("ToastEnabled");
+
+pub fn query_dnd_enabled() -> bool {
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, NOTIF_SUBKEY, Some(0), KEY_QUERY_VALUE, &mut hkey) }
+        .is_err()
+    {
+        return false;
+    }
+    let mut val: u32 = 1;
+    let mut len: u32 = 4;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            TOAST_VALUE,
+            None,
+            None,
+            Some((&mut val as *mut u32).cast::<u8>()),
+            Some(&mut len),
+        )
+    }
+    .is_ok();
+    let _ = unsafe { RegCloseKey(hkey) };
+    ok && val == 0
+}
+
+pub fn set_dnd_enabled(dnd_on: bool) {
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            NOTIF_SUBKEY,
+            None,
+            None,
+            Default::default(),
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+    let toast_enabled: u32 = if dnd_on { 0 } else { 1 };
+    let bytes = toast_enabled.to_le_bytes();
+    let _ = unsafe { RegSetValueExW(hkey, TOAST_VALUE, Some(0), REG_DWORD, Some(&bytes)) };
+    let _ = unsafe { RegCloseKey(hkey) };
+}
+
+// ---------------------------------------------------------------------------
+// Core Audio Volume, Mute & Output Devices
+// ---------------------------------------------------------------------------
+
+fn ensure_com_init() {
+    // SAFETY: Idempotent per-thread COM initialization.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+}
+
+pub fn query_audio_state() -> (u8, bool, Vec<AudioDevice>) {
+    ensure_com_init();
+    // SAFETY: Standard Core Audio `MMDeviceEnumerator` COM activation.
+    let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+        (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+    else {
+        return (50, false, Vec::new());
+    };
+
+    let mut volume_pct = 50u8;
+    let mut muted = false;
+    let mut default_id = String::new();
+
+    if let Ok(default_dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
+        if let Ok(id_pwstr) = unsafe { default_dev.GetId() } {
+            default_id = unsafe { id_pwstr.to_string().unwrap_or_default() };
+        }
+        if let Ok(ep_vol) = unsafe { default_dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
+        {
+            if let Ok(scalar) = unsafe { ep_vol.GetMasterVolumeLevelScalar() } {
+                volume_pct = (scalar.clamp(0.0, 1.0) * 100.0).round() as u8;
+            }
+            if let Ok(m) = unsafe { ep_vol.GetMute() } {
+                muted = m.as_bool();
+            }
+        }
+    }
+
+    let mut devices = Vec::new();
+    if let Ok(collection) = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+        && let Ok(count) = unsafe { collection.GetCount() }
+    {
+        for i in 0..count.min(8) {
+            if let Ok(dev) = unsafe { collection.Item(i) } {
+                let id = unsafe { dev.GetId().ok().and_then(|p| p.to_string().ok()) }
+                    .unwrap_or_default();
+                let mut name = String::new();
+                if let Ok(store) = unsafe { dev.OpenPropertyStore(STGM_READ) }
+                    && let Ok(mut pv) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }
+                {
+                    name = pv.to_string();
+                    let _ = unsafe { PropVariantClear(&mut pv) };
+                }
+                if name.is_empty() {
+                    name = format!("Audio Output {}", i + 1);
+                }
+                devices.push(AudioDevice {
+                    is_default: !default_id.is_empty() && id == default_id,
+                    id,
+                    name,
+                });
+            }
+        }
+    }
+
+    (volume_pct, muted, devices)
+}
+
+pub fn set_master_volume(percent: u8) {
+    ensure_com_init();
+    let scalar = (f32::from(percent.min(100)) / 100.0).clamp(0.0, 1.0);
+    if let Ok(enumerator) =
+        unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        && let Ok(dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        && let Ok(ep_vol) = unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
+    {
+        let _ = unsafe { ep_vol.SetMasterVolumeLevelScalar(scalar, std::ptr::null()) };
+        if percent > 0 {
+            let _ = unsafe { ep_vol.SetMute(false, std::ptr::null()) };
+        }
+    }
+}
+
+pub fn set_master_mute(muted: bool) {
+    ensure_com_init();
+    if let Ok(enumerator) =
+        unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        && let Ok(dev) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        && let Ok(ep_vol) = unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
+    {
+        let _ = unsafe { ep_vol.SetMute(muted, std::ptr::null()) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screen Brightness (DDC/CI Physical Monitor API)
+// ---------------------------------------------------------------------------
+
+pub fn query_monitor_brightness(hmon_raw: isize) -> Option<u8> {
+    if hmon_raw == 0 {
+        return None;
+    }
+    let hmon = HMONITOR(hmon_raw as *mut c_void);
+    let mut count = 0u32;
+    // SAFETY: Queries physical monitor count for `hmon`.
+    if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) }.is_err() || count == 0 {
+        return None;
+    }
+    let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
+    if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons) }.is_err() {
+        return None;
+    }
+    let mut min_b = 0u32;
+    let mut cur_b = 0u32;
+    let mut max_b = 0u32;
+    let ok = unsafe { GetMonitorBrightness(mons[0].hPhysicalMonitor, &mut min_b, &mut cur_b, &mut max_b) } != 0;
+    let _ = unsafe { DestroyPhysicalMonitors(&mons) };
+    if ok && max_b > min_b {
+        let pct = ((cur_b.saturating_sub(min_b)) as f32 / (max_b - min_b) as f32 * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        Some(pct)
+    } else {
+        None
+    }
+}
+
+pub fn set_monitor_brightness(hmon_raw: isize, percent: u8) {
+    if hmon_raw == 0 {
+        return;
+    }
+    let pct = percent.min(100);
+    let _ = std::thread::Builder::new()
+        .name("mako-brightness".to_string())
+        .spawn(move || {
+            let hmon = HMONITOR(hmon_raw as *mut c_void);
+            let mut count = 0u32;
+            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) }.is_err()
+                || count == 0
+            {
+                return;
+            }
+            let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
+            if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons) }.is_err() {
+                return;
+            }
+            let mut min_b = 0u32;
+            let mut cur_b = 0u32;
+            let mut max_b = 0u32;
+            if unsafe {
+                GetMonitorBrightness(mons[0].hPhysicalMonitor, &mut min_b, &mut cur_b, &mut max_b)
+            } != 0
+                && max_b > min_b
+            {
+                let target =
+                    min_b + ((max_b - min_b) as f32 * (f32::from(pct) / 100.0)).round() as u32;
+                let _ = unsafe { SetMonitorBrightness(mons[0].hPhysicalMonitor, target) };
+            }
+            let _ = unsafe { DestroyPhysicalMonitors(&mons) };
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Now Playing Media (WinRT SMTC)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaCommand {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+pub fn query_media_playback() -> MediaPlaybackState {
+    let Ok(mgr_op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
+        return MediaPlaybackState::default();
+    };
+    let Ok(mgr) = mgr_op.join() else {
+        return MediaPlaybackState::default();
+    };
+    let Ok(session) = mgr.GetCurrentSession() else {
+        return MediaPlaybackState::default();
+    };
+    let playing = session
+        .GetPlaybackInfo()
+        .ok()
+        .and_then(|info| info.PlaybackStatus().ok())
+        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+
+    let (title, artist) = session
+        .TryGetMediaPropertiesAsync()
+        .ok()
+        .and_then(|op| op.join().ok())
+        .map(|props| {
+            let t = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
+            let a = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
+            (t, a)
+        })
+        .unwrap_or_default();
+
+    let active = !title.trim().is_empty() || playing;
+    MediaPlaybackState {
+        active,
+        playing,
+        title,
+        artist,
+        thumbnail: None,
+    }
+}
+
+pub fn send_media_command(cmd: MediaCommand) {
+    let _ = std::thread::Builder::new()
+        .name("mako-media-cmd".to_string())
+        .spawn(move || {
+            let handled = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                .ok()
+                .and_then(|op| op.join().ok())
+                .and_then(|mgr| mgr.GetCurrentSession().ok())
+                .and_then(|session| {
+                    let op = match cmd {
+                        MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().ok()?,
+                        MediaCommand::Next => session.TrySkipNextAsync().ok()?,
+                        MediaCommand::Previous => session.TrySkipPreviousAsync().ok()?,
+                    };
+                    op.join().ok()
+                })
+                .unwrap_or(false);
+
+            if !handled {
+                let vk = match cmd {
+                    MediaCommand::PlayPause => VK_MEDIA_PLAY_PAUSE.0,
+                    MediaCommand::Next => VK_MEDIA_NEXT_TRACK.0,
+                    MediaCommand::Previous => VK_MEDIA_PREV_TRACK.0,
+                };
+                send_key_combo(vk, false, false, false, false);
+            }
+        });
+}
+
+/// Collects a full live snapshot for the Control Center panel.
+pub fn query_control_center_state(hmon_raw: isize, lang: Language) -> ControlCenterState {
+    let s = ui_strings(lang);
+    let net = query_network_status(false);
+    let wifi_label = match &net.kind {
+        NetworkKind::Wifi { ssid, .. } if !ssid.is_empty() => ssid.clone(),
+        NetworkKind::Ethernet => s.ethernet_connected.to_string(),
+        _ if net.wifi_enabled => s.on_label.to_string(),
+        _ => s.off_label.to_string(),
+    };
+    let (bt_avail, bt_on) = query_bluetooth_state();
+    let dnd = query_dnd_enabled();
+    let brightness = query_monitor_brightness(hmon_raw);
+    let (volume, muted, audio_devices) = query_audio_state();
+    let media = query_media_playback();
+
+    ControlCenterState {
+        wifi_enabled: net.wifi_enabled || matches!(net.kind, NetworkKind::Wifi { .. }),
+        wifi_label,
+        bluetooth_available: bt_avail,
+        bluetooth_enabled: bt_on,
+        dnd_enabled: dnd,
+        brightness,
+        volume,
+        muted,
+        audio_devices,
+        media,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active App Resolution, Window Probing & Management
+// ---------------------------------------------------------------------------
+
+/// Per-monitor window geometry probe for contextual frost & fullscreen auto-hide.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorWindowContext {
+    pub top_window_touching: bool,
+    pub fullscreen_active: bool,
+    pub has_focused_window: bool,
+}
+
+pub fn probe_monitors_window_context(
+    monitors: &[MonitorEntry],
+    bar_height_dip: f32,
+    shell_pid: u32,
+) -> Vec<MonitorWindowContext> {
+    let mut out = vec![MonitorWindowContext::default(); monitors.len()];
+    // SAFETY: Read-only query of foreground HWND.
+    let fg = unsafe { GetForegroundWindow() };
+
+    struct ProbeCtx<'a> {
+        monitors: &'a [MonitorEntry],
+        bar_height_dip: f32,
+        shell_pid: u32,
+        fg: HWND,
+        out: &'a mut [MonitorWindowContext],
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut ProbeCtx<'_>) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == ctx.shell_pid {
+            return BOOL(1);
+        }
+
+        // Ignore cloaked UWP/virtual-desktop windows.
+        let mut cloaked = 0u32;
+        if unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+
+        // Ignore Windows desktop shells & taskbars.
+        let mut cls_buf = [0u16; 64];
+        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) }.max(0) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "EdgeUiInputTopWndClass"
+                | "ApplicationManager_ImmersiveShellWindow"
+        ) {
+            return BOOL(1);
+        }
+
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+            return BOOL(1);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w < 120 || h < 80 {
+            return BOOL(1);
+        }
+
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let Some(idx) = ctx
+            .monitors
+            .iter()
+            .position(|m| m.hmon_raw == hmon.0 as isize)
+        else {
+            return BOOL(1);
+        };
+        let mon = ctx.monitors[idx];
+        let sr = mon.metrics.screen_rect;
+        let bar_h = (ctx.bar_height_dip * mon.metrics.dpi_scale).round() as i32;
+        let is_fg = hwnd == ctx.fg;
+        if is_fg {
+            ctx.out[idx].has_focused_window = true;
+        }
+
+        // Fullscreen check: foreground window fills the entire monitor and isn't a standard framed window.
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        let has_frame = (style & WS_THICKFRAME.0) != 0;
+        let covers_screen = rc.left <= sr.x + 2
+            && rc.top <= sr.y + 2
+            && rc.right >= sr.right() - 2
+            && rc.bottom >= sr.bottom() - 2;
+        if is_fg && covers_screen && (!has_caption || !has_frame) {
+            ctx.out[idx].fullscreen_active = true;
+        }
+
+        // Top-touching check: maximized window or window whose top touches near/under the top bar.
+        let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+        let top_touches = rc.top <= sr.y + bar_h + 10 && rc.bottom > sr.y + bar_h + 40;
+        if (zoomed || top_touches) && w >= sr.width / 4 {
+            ctx.out[idx].top_window_touching = true;
+        }
+
+        BOOL(1)
+    }
+
+    let mut ctx = ProbeCtx {
+        monitors,
+        bar_height_dip,
+        shell_pid,
+        fg,
+        out: &mut out,
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut ctx as *mut ProbeCtx<'_>) as isize),
+        )
+    };
+    out
+}
+
+/// Resolves the currently active application shown in the top menu bar, remembering the last
+/// non-Mako window when Mako's own menu bar or popup temporarily receives interaction.
+pub fn resolve_active_app(
+    windows: &[WindowInfo],
+    last_known_hwnd: Option<WindowId>,
+    shell_pid: u32,
+) -> ActiveAppInfo {
+    let eligible: Vec<&WindowInfo> = windows
+        .iter()
+        .filter(|w| should_show_in_dock(w, shell_pid))
+        .collect();
+
+    // Check if desktop (`Progman` / `WorkerW`) is explicitly foreground right now.
+    let fg = unsafe { GetForegroundWindow() };
+    let mut fg_is_shell_or_own = false;
+    if !fg.is_invalid() {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        if pid == shell_pid {
+            fg_is_shell_or_own = true;
+        } else {
+            let mut cls_buf = [0u16; 64];
+            let len = unsafe { GetClassNameW(fg, &mut cls_buf) }.max(0) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..len]);
+            if matches!(cls.as_str(), "Progman" | "WorkerW") {
+                return build_finder_active_info(&eligible);
+            }
+        }
+    }
+
+    // Prefer currently focused eligible window; if our own shell is focused, retain `last_known_hwnd`.
+    let focused_win = eligible
+        .iter()
+        .copied()
+        .find(|w| w.is_focused)
+        .or_else(|| {
+            if fg_is_shell_or_own {
+                last_known_hwnd.and_then(|id| eligible.iter().copied().find(|w| w.id == id))
+            } else {
+                None
+            }
+        });
+
+    let Some(win) = focused_win else {
+        return build_finder_active_info(&eligible);
+    };
+
+    let app_id = if !win.app_id.trim().is_empty() {
+        win.app_id.to_ascii_lowercase()
+    } else {
+        normalize_app_id(&win.exe_path, &win.title)
+    };
+    let is_finder = app_id.eq_ignore_ascii_case("mako-finder");
+    let display_name = if is_finder {
+        "Finder".to_string()
+    } else {
+        display_name_from_exe(&win.exe_path, &win.title)
+    };
+
+    let app_windows: Vec<ActiveAppWindow> = eligible
+        .iter()
+        .filter(|w| {
+            let id = if !w.app_id.trim().is_empty() {
+                w.app_id.to_ascii_lowercase()
+            } else {
+                normalize_app_id(&w.exe_path, &w.title)
+            };
+            id == app_id
+        })
+        .map(|w| ActiveAppWindow {
+            id: w.id,
+            title: if w.title.trim().is_empty() {
+                display_name.clone()
+            } else {
+                w.title.clone()
+            },
+            is_focused: w.id == win.id,
+            is_minimized: w.is_minimized,
+        })
+        .collect();
+
+    ActiveAppInfo {
+        app_id,
+        display_name,
+        exe_path: win.exe_path.clone(),
+        hwnd: Some(win.id),
+        pid: win.pid,
+        is_finder_or_desktop: is_finder,
+        windows: app_windows,
+    }
+}
+
+fn build_finder_active_info(eligible: &[&WindowInfo]) -> ActiveAppInfo {
+    let finder_windows: Vec<ActiveAppWindow> = eligible
+        .iter()
+        .filter(|w| w.app_id.eq_ignore_ascii_case("mako-finder"))
+        .map(|w| ActiveAppWindow {
+            id: w.id,
+            title: if w.title.trim().is_empty() {
+                "Finder".to_string()
+            } else {
+                w.title.clone()
+            },
+            is_focused: w.is_focused,
+            is_minimized: w.is_minimized,
+        })
+        .collect();
+    let hwnd = finder_windows.first().map(|w| w.id);
+    ActiveAppInfo {
+        app_id: "mako-finder".to_string(),
+        display_name: "Finder".to_string(),
+        exe_path: "mako-finder.exe".to_string(),
+        hwnd,
+        pid: 0,
+        is_finder_or_desktop: true,
+        windows: finder_windows,
+    }
+}
+
+fn hwnd_from_id(id: WindowId) -> Option<HWND> {
+    if id.0 == 0 {
+        return None;
+    }
+    let h = HWND(id.0 as usize as *mut c_void);
+    if unsafe { IsWindow(Some(h)) }.as_bool() {
+        Some(h)
+    } else {
+        None
+    }
+}
+
+pub fn focus_window_id(id: WindowId) {
+    if let Some(h) = hwnd_from_id(id) {
+        if unsafe { IsIconic(h) }.as_bool() {
+            let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+        }
+        let _ = unsafe { SetForegroundWindow(h) };
+    }
+}
+
+pub fn minimize_window_id(id: WindowId) {
+    if let Some(h) = hwnd_from_id(id) {
+        let _ = unsafe { ShowWindow(h, SW_MINIMIZE) };
+    }
+}
+
+pub fn toggle_maximize_window_id(id: WindowId) {
+    if let Some(h) = hwnd_from_id(id) {
+        let cmd = if unsafe { IsZoomed(h) }.as_bool() {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        let _ = unsafe { ShowWindow(h, cmd) };
+        let _ = unsafe { SetForegroundWindow(h) };
+    }
+}
+
+pub fn hide_app_windows(ids: &[WindowId]) {
+    for &id in ids {
+        minimize_window_id(id);
+    }
+}
+
+pub fn hide_other_apps(windows: &[WindowInfo], keep_app_id: &str, shell_pid: u32) {
+    for w in windows {
+        if !should_show_in_dock(w, shell_pid) || w.is_minimized {
+            continue;
+        }
+        let id = if !w.app_id.trim().is_empty() {
+            w.app_id.to_ascii_lowercase()
+        } else {
+            normalize_app_id(&w.exe_path, &w.title)
+        };
+        if !id.eq_ignore_ascii_case(keep_app_id) {
+            minimize_window_id(w.id);
+        }
+    }
+}
+
+pub fn show_all_windows(windows: &[WindowInfo], shell_pid: u32) {
+    for w in windows {
+        if !should_show_in_dock(w, shell_pid) {
+            continue;
+        }
+        if w.is_minimized
+            && let Some(h) = hwnd_from_id(w.id)
+        {
+            let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+        }
+    }
+}
+
+pub fn bring_app_windows_to_front(ids: &[WindowId]) {
+    for &id in ids {
+        focus_window_id(id);
+    }
+}
+
+pub fn quit_app_windows(ids: &[WindowId]) {
+    for &id in ids {
+        if let Some(h) = hwnd_from_id(id) {
+            let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+pub fn force_terminate_pid(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    // SAFETY: User-initiated Force Quit on a selected application process.
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }) else {
+        return false;
+    };
+    let ok = unsafe { TerminateProcess(handle, 1) }.is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+    ok
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSnapMode {
+    LeftHalf,
+    RightHalf,
+    Center,
+}
+
+pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
+    let Some(h) = hwnd_from_id(id) else {
+        return;
+    };
+    let hmon = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+    let monitors = all_monitors_metrics();
+    let wa = monitors
+        .iter()
+        .find(|m| m.hmon_raw == hmon.0 as isize)
+        .or_else(|| monitors.first())
+        .map(|m| m.metrics.work_area)
+        .unwrap_or_else(|| ScreenRect::new(0, 28, 1920, 1052));
+
+    if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
+        let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+    }
+
+    let (x, y, w, hh) = match mode {
+        WindowSnapMode::LeftHalf => (wa.x, wa.y, wa.width / 2, wa.height),
+        WindowSnapMode::RightHalf => (wa.x + wa.width / 2, wa.y, wa.width - wa.width / 2, wa.height),
+        WindowSnapMode::Center => {
+            let cw = ((wa.width as f32) * 0.72).round() as i32;
+            let ch = ((wa.height as f32) * 0.78).round() as i32;
+            (wa.x + (wa.width - cw) / 2, wa.y + (wa.height - ch) / 2, cw, ch)
+        }
+    };
+    let _ = unsafe { SetWindowPos(h, None, x, y, w.max(320), hh.max(240), SWP_NOZORDER | SWP_NOACTIVATE) };
+    let _ = unsafe { SetForegroundWindow(h) };
+}
+
+/// Restores focus to `target` (if any) and dispatches a reliable keyboard shortcut via `SendInput`.
+pub fn send_shortcut_to_window(
+    target: Option<WindowId>,
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) {
+    if let Some(id) = target {
+        focus_window_id(id);
+    }
+    let _ = std::thread::Builder::new()
+        .name("mako-shortcut".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            send_key_combo(vk, ctrl, shift, alt, false);
+        });
+}
+
+pub fn trigger_windows_notification_center() {
+    let _ = std::thread::Builder::new()
+        .name("mako-notif-center".to_string())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            send_key_combo(VK_N.0, false, false, false, true);
+        });
+}
+
+fn send_key_combo(vk: u16, ctrl: bool, shift: bool, alt: bool, win: bool) {
+    let mk = |key: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(key),
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                ..Default::default()
+            },
+        },
+    };
+    let mut seq = Vec::with_capacity(10);
+    if win {
+        seq.push(mk(VK_LWIN.0, false));
+    }
+    if ctrl {
+        seq.push(mk(VK_CONTROL.0, false));
+    }
+    if shift {
+        seq.push(mk(VK_SHIFT.0, false));
+    }
+    if alt {
+        seq.push(mk(VK_MENU.0, false));
+    }
+    seq.push(mk(vk, false));
+    seq.push(mk(vk, true));
+    if alt {
+        seq.push(mk(VK_MENU.0, true));
+    }
+    if shift {
+        seq.push(mk(VK_SHIFT.0, true));
+    }
+    if ctrl {
+        seq.push(mk(VK_CONTROL.0, true));
+    }
+    if win {
+        seq.push(mk(VK_LWIN.0, true));
+    }
+    // SAFETY: Contiguous `INPUT` slice matching `size_of::<INPUT>()`.
+    unsafe {
+        let _ = SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Power Actions, Settings Launch & Clipboard
+// ---------------------------------------------------------------------------
+
+pub fn lock_workstation() {
+    // SAFETY: Standard Win32 screen lock.
+    let _ = unsafe { LockWorkStation() };
+}
+
+pub fn sleep_system() {
+    // SAFETY: Requests standard S3/Modern Standby suspend (not hibernate, not forced).
+    let _ = unsafe { SetSuspendState(0, 0, 0) };
+}
+
+pub fn restart_system() {
+    let _ = Command::new("shutdown")
+        .args(["/r", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn shutdown_system() {
+    let _ = Command::new("shutdown")
+        .args(["/s", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn open_shell_target(target: &str) {
+    let wide = to_wide_null(target);
+    // SAFETY: Standard `ShellExecuteW` open verb on user-requested URI, app, or file path.
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let wide = to_wide_null(text);
+    let byte_len = wide.len() * 2;
+    // SAFETY: Standard Win32 clipboard sequence owning `HGLOBAL` until transferred to OS.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem);
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr.cast::<u8>(), byte_len);
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
+        } else {
+            let _: HGLOBAL = hmem;
+        }
+        let _ = CloseClipboard();
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Spotlight Universal Search Index (Apps, User Folders, Recent Files)
+// ---------------------------------------------------------------------------
+
+pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<SpotlightItem> {
+    let s = ui_strings(lang);
+    let mut items: Vec<SpotlightItem> = Vec::with_capacity(128);
+    let mut seen_titles: HashSet<String> = HashSet::new();
+
+    // 1. Pinned Dock apps first (fast & always relevant).
+    for pin in pinned {
+        let key = pin.name.to_ascii_lowercase();
+        if seen_titles.insert(key) {
+            items.push(SpotlightItem {
+                kind: SpotlightItemKind::App,
+                title: pin.name.clone(),
+                subtitle: s.search_apps.to_string(),
+                target: pin.exec.clone(),
+            });
+        }
+    }
+
+    // 2. Known user folders (open directly in Mako Finder!).
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let home_path = PathBuf::from(&home);
+        let folders = [
+            (s.go_home, home_path.clone()),
+            (s.go_desktop, home_path.join("Desktop")),
+            (s.go_documents, home_path.join("Documents")),
+            (s.go_downloads, home_path.join("Downloads")),
+            (s.go_pictures, home_path.join("Pictures")),
+            (s.go_music, home_path.join("Music")),
+        ];
+        for (label, path) in folders {
+            if path.exists() {
+                items.push(SpotlightItem {
+                    kind: SpotlightItemKind::Folder,
+                    title: label.to_string(),
+                    subtitle: path.display().to_string(),
+                    target: path.display().to_string(),
+                });
+            }
+        }
+    }
+
+    // 3. Installed Start Menu applications (`.lnk` shortcuts, depth <= 3, capped at 260 entries).
+    let mut start_roots = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        start_roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        start_roots.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    for root in start_roots {
+        collect_shortcuts(&root, 0, &mut seen_titles, &mut items, s.search_apps, 260);
+    }
+
+    // 4. Recent files (`%APPDATA%\Microsoft\Windows\Recent`).
+    if let Ok(ad) = std::env::var("APPDATA") {
+        let recent_dir = PathBuf::from(ad).join(r"Microsoft\Windows\Recent");
+        if let Ok(entries) = std::fs::read_dir(&recent_dir) {
+            let mut recent_files: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+            for entry in entries.flatten().take(120) {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                    && let Some(stem) = path.file_stem().and_then(|n| n.to_str())
+                {
+                    let modified = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    recent_files.push((modified, stem.to_string(), path));
+                }
+            }
+            recent_files.sort_by_key(|b| std::cmp::Reverse(b.0));
+            for (_, name, path) in recent_files.into_iter().take(36) {
+                items.push(SpotlightItem {
+                    kind: SpotlightItemKind::RecentFile,
+                    title: name,
+                    subtitle: s.search_recent.to_string(),
+                    target: path.display().to_string(),
+                });
+            }
+        }
+    }
+
+    items
+}
+
+fn collect_shortcuts(
+    dir: &Path,
+    depth: u32,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<SpotlightItem>,
+    subtitle: &str,
+    max_total: usize,
+) {
+    if depth > 3 || out.len() >= max_total {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= max_total {
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_shortcuts(&path, depth + 1, seen, out, subtitle, max_total);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            && let Some(stem) = path.file_stem().and_then(|n| n.to_str())
+        {
+            let lower = stem.to_ascii_lowercase();
+            if lower.contains("uninstall") || lower.contains("desinstalar") || lower.contains("readme")
+            {
+                continue;
+            }
+            if seen.insert(lower) {
+                out.push(SpotlightItem {
+                    kind: SpotlightItemKind::App,
+                    title: stem.to_string(),
+                    subtitle: subtitle.to_string(),
+                    target: path.display().to_string(),
+                });
+            }
+        }
+    }
+}
