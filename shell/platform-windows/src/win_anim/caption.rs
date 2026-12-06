@@ -11,9 +11,9 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -27,9 +27,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::WorkerCmd;
 use crate::dwm_capture::WakeEvent;
 
+const HTCLIENT: isize = 1;
+const HTCAPTION: isize = 2;
 const HTMINBUTTON: isize = 8;
-/// Longest the hook holds the mouse release while the first genie frame goes up.
-const ACK_WAIT: Duration = Duration::from_millis(45);
+const HTMAXBUTTON: isize = 9;
+/// Longest the hook holds the mouse release while a fresh capture is taken and the first
+/// genie frame goes up (well under the system's low-level hook timeout).
+const ACK_WAIT: Duration = Duration::from_millis(90);
+/// Widest caption button searched for when an app draws its own (Firefox: 46 px at 100%).
+const MAX_BUTTON_PX: i32 = 140;
+/// Most time spent asking an app where its maximize button is, per click.
+const PROBE_BUDGET: Duration = Duration::from_millis(20);
 
 pub(super) type Ack = Arc<(Mutex<bool>, Condvar)>;
 
@@ -114,7 +122,14 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 }
 
 fn on_button(msg: u32, pt: POINT) {
-    let target = minimize_button_under(pt);
+    // A release matters only after a press on a minimize button: skip the probing otherwise.
+    if msg == WM_LBUTTONUP
+        && STATE.with(|s| s.borrow().as_ref().is_none_or(|st| st.armed.is_none()))
+    {
+        return;
+    }
+    let under = caption_under(pt);
+    let target = under.filter(|c| c.minimize).map(|c| c.hwnd);
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         let Some(state) = state.as_mut() else {
@@ -122,8 +137,10 @@ fn on_button(msg: u32, pt: POINT) {
         };
         if msg == WM_LBUTTONDOWN {
             state.armed = target;
-            if let Some(hwnd) = target {
-                push(state, WorkerCmd::CaptionArm { hwnd });
+            // Any press in the caption buttons' corner refreshes the window's snapshot, so a
+            // minimize that follows animates the window as it looks now.
+            if let Some(c) = under {
+                push(state, WorkerCmd::CaptionArm { hwnd: c.hwnd });
             }
             return;
         }
@@ -153,10 +170,41 @@ fn push(state: &HookState, cmd: WorkerCmd) {
     state.wake.signal();
 }
 
-/// The top-level window whose minimize button is under `pt`, if any. Asks the window itself
-/// (`WM_NCHITTEST`, bounded and hang-aware) only when `pt` is near its caption buttons.
-fn minimize_button_under(pt: POINT) -> Option<isize> {
-    // SAFETY: Read-only window queries; the hit test is a bounded `SendMessageTimeoutW`.
+/// A press near the caption buttons of a top-level window.
+#[derive(Clone, Copy)]
+struct CaptionHit {
+    hwnd: isize,
+    /// It is on the window's minimize button.
+    minimize: bool,
+}
+
+/// Asks `root` what is at `pt` (`WM_NCHITTEST`, bounded and hang-aware).
+///
+/// SAFETY: `root` is a window handle; the call is a bounded `SendMessageTimeoutW`.
+unsafe fn hit_test(root: HWND, pt: POINT) -> Option<isize> {
+    let mut hit = 0usize;
+    let lparam = LPARAM(((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize));
+    // SAFETY: See the function contract.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            root,
+            WM_NCHITTEST,
+            WPARAM(0),
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            25,
+            Some(&mut hit),
+        )
+    };
+    (sent.0 != 0).then_some(hit as isize)
+}
+
+/// The top-level window whose caption buttons are near `pt`, if any, and whether `pt` is on
+/// its minimize button. Only windows that say so are asked: `HTMINBUTTON` from the window, or,
+/// for apps that draw their own buttons and only report the maximize button (Firefox), a
+/// button-sized slot just left of that maximize button.
+fn caption_under(pt: POINT) -> Option<CaptionHit> {
+    // SAFETY: Read-only window queries; hit tests are bounded `SendMessageTimeoutW` calls.
     unsafe {
         let child = WindowFromPoint(pt);
         if child.is_invalid() {
@@ -174,7 +222,7 @@ fn minimize_button_under(pt: POINT) -> Option<isize> {
         let mut win = RECT::default();
         GetWindowRect(root, &mut win).ok()?;
         let mut buttons = RECT::default();
-        let near = if DwmGetWindowAttribute(
+        let near_dwm = DwmGetWindowAttribute(
             root,
             DWMWA_CAPTION_BUTTON_BOUNDS,
             (&mut buttons as *mut RECT).cast::<c_void>(),
@@ -182,30 +230,61 @@ fn minimize_button_under(pt: POINT) -> Option<isize> {
         )
         .is_ok()
             && buttons.right > buttons.left
-        {
-            pt.x >= win.left + buttons.left - 12
-                && pt.x <= win.left + buttons.right + 12
-                && pt.y >= win.top + buttons.top - 8
-                && pt.y <= win.top + buttons.bottom + 12
-        } else {
-            pt.y <= win.top + 64 && pt.x >= win.right - 320
-        };
-        if !near {
+            && pt.x >= win.left + buttons.left - 12
+            && pt.x <= win.left + buttons.right + 12
+            && pt.y >= win.top + buttons.top - 8
+            && pt.y <= win.top + buttons.bottom + 12;
+        let near_corner = pt.y <= win.top + 88 && pt.x >= win.right - 420;
+        if !near_dwm && !near_corner {
             return None;
         }
-        let mut hit = 0usize;
-        let lparam = LPARAM(((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize));
-        let sent = SendMessageTimeoutW(
-            root,
-            WM_NCHITTEST,
-            WPARAM(0),
-            lparam,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            25,
-            Some(&mut hit),
-        );
-        (sent.0 != 0 && hit as isize == HTMINBUTTON).then_some(root.0 as isize)
+        let hwnd = root.0 as isize;
+        let hit = hit_test(root, pt)?;
+        let minimize = hit == HTMINBUTTON
+            || ((hit == HTCLIENT || hit == HTCAPTION) && left_of_maximize_button(root, pt));
+        Some(CaptionHit { hwnd, minimize })
     }
+}
+
+/// Whether `pt` sits in the button-sized slot just left of the window's maximize button,
+/// found by asking the window along the row to the right of `pt`.
+///
+/// SAFETY: `root` is a window handle; every probe is a bounded `SendMessageTimeoutW`.
+unsafe fn left_of_maximize_button(root: HWND, pt: POINT) -> bool {
+    const STEP: i32 = 2;
+    // A slow app never holds the mouse up for long: give up past this budget.
+    let budget = Instant::now() + PROBE_BUDGET;
+    let at = |x: i32| {
+        if Instant::now() >= budget {
+            return None;
+        }
+        // SAFETY: See the function contract.
+        unsafe { hit_test(root, POINT { x, y: pt.y }) }
+    };
+    // Start of the maximize button, within one button's width to the right.
+    let mut start = None;
+    let mut x = pt.x + STEP;
+    while x <= pt.x + MAX_BUTTON_PX {
+        match at(x) {
+            Some(HTMAXBUTTON) => {
+                start = Some(x);
+                break;
+            }
+            Some(HTCLIENT | HTCAPTION) => {}
+            _ => return false,
+        }
+        x += STEP;
+    }
+    let Some(start) = start else {
+        return false;
+    };
+    // Its width; the minimize button left of it is the same size.
+    let mut end = start;
+    while end < start + MAX_BUTTON_PX && at(end + STEP) == Some(HTMAXBUTTON) {
+        end += STEP;
+    }
+    let width = end + STEP - start;
+    width >= 16 && start - pt.x <= width
 }
 
 pub(super) fn signal(ack: &Ack) {

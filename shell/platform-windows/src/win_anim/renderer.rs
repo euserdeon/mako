@@ -189,7 +189,10 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 /// Writes a genie diagnostic line to `capture.log` (never from unit tests).
 fn genie_log(line: &str) {
-    if !cfg!(test) {
+    // Tests print it instead of writing to the user's log.
+    if cfg!(test) {
+        eprintln!("{line}");
+    } else {
         crate::probe_dwm_visual::capture_log(line);
     }
 }
