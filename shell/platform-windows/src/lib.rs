@@ -27,11 +27,19 @@ pub mod finder_window;
 #[cfg(windows)]
 pub mod glass_menu;
 #[cfg(windows)]
+pub mod glass_panels;
+#[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
 pub mod icons;
 #[cfg(windows)]
 pub mod live_backdrop;
+#[cfg(windows)]
+pub mod menu_bar_controller;
+#[cfg(windows)]
+pub mod menu_bar_icons;
+#[cfg(windows)]
+pub mod menu_bar_window;
 #[cfg(windows)]
 pub mod menu_styler;
 #[cfg(windows)]
@@ -40,6 +48,8 @@ pub mod ole_drag;
 pub mod probe_dwm_visual;
 #[cfg(windows)]
 pub mod single_instance;
+#[cfg(windows)]
+pub mod system_status;
 #[cfg(windows)]
 pub mod taskbar;
 #[cfg(windows)]
@@ -60,7 +70,10 @@ pub use dock_capture::CaptureSource;
 #[cfg(windows)]
 pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
 #[cfg(windows)]
-pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_working_set};
+pub use dpi::{
+    MonitorEntry, all_monitors_metrics, enable_per_monitor_v2, primary_monitor_metrics,
+    system_prefers_24h_clock, system_ui_language, trim_process_working_set,
+};
 #[cfg(windows)]
 pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
@@ -74,21 +87,37 @@ pub use finder_window::{
 };
 #[cfg(windows)]
 pub use glass_menu::{
-    AnchorPlacement, GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, show_glass_context_menu,
-    show_glass_menu,
+    AnchorPlacement, GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, GlassMenuOutcome,
+    show_glass_context_menu, show_glass_menu, show_glass_menu_with_scrub,
 };
 #[cfg(windows)]
-pub use hotkey::{EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard};
+pub use glass_panels::{PanelOutcome, PreferencesDraft};
+#[cfg(windows)]
+pub use hotkey::{
+    EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard, SPOTLIGHT_HOTKEY_ID, SpotlightHotkeyGuard,
+};
 #[cfg(windows)]
 pub use icons::Win32IconProvider;
 #[cfg(windows)]
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
+#[cfg(windows)]
+pub use menu_bar_controller::{
+    TopBarEffect, TopBarSessionContext, run_preferences_modal, run_spotlight_dialog,
+    run_top_bar_item_session,
+};
+#[cfg(windows)]
+pub use menu_bar_window::{BarScrubTarget, MonitorMenuBar, TopMenuBarHost};
 #[cfg(windows)]
 pub use menu_styler::Win32MenuStylerGuard;
 #[cfg(windows)]
 pub use probe_dwm_visual::run_probe_dwm_visual;
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
+#[cfg(windows)]
+pub use system_status::{
+    open_shell_target, probe_monitors_window_context, query_battery_status, query_network_status,
+    resolve_active_app,
+};
 #[cfg(windows)]
 pub use taskbar::{TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled};
 #[cfg(windows)]

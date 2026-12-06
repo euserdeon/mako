@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use shell_core::{DockTheme, ScreenRect};
+use shell_core::{DockTheme, Language, ScreenRect, ui_strings};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -43,14 +43,20 @@ use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
 use crate::dock_capture::CaptureSource;
 use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu_with_capture};
-use crate::hotkey::EMERGENCY_HOTKEY_ID;
+use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
+use crate::menu_bar_window::{
+    MENUBAR_EV_CLICK, MENUBAR_EV_LEAVE, MENUBAR_EV_LIVE_FRAME, MENUBAR_EV_MOVE,
+    WM_APP_MENUBAR_EVENT,
+};
 use crate::tracker::WM_APP_WINDOWS_DIRTY;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
 pub const WM_APP_DOCK_IPC: u32 = 0x8000 + 32;
 const HEARTBEAT_TIMER_ID: usize = 2;
+const CLOCK_TIMER_ID: usize = 3;
+const MENUBAR_STATUS_TIMER_ID: usize = 4;
 
 /// Thread-safe handle allowing background IPC threads to wake the Dock UI loop.
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +92,25 @@ pub enum DockWindowEvent {
     IpcWake,
     DisplayOrWallpaperChanged,
     EmergencyExitHotkey,
+    SpotlightHotkey,
+    ClockMinuteTick,
+    MenuBarStatusTick,
+    MenuBarMouseMove {
+        monitor_idx: usize,
+        local_x: f32,
+        local_y: f32,
+    },
+    MenuBarMouseLeave {
+        monitor_idx: usize,
+    },
+    MenuBarClick {
+        monitor_idx: usize,
+        local_x: f32,
+        local_y: f32,
+    },
+    MenuBarLiveFrame {
+        monitor_idx: usize,
+    },
     CloseRequested,
 }
 
@@ -95,6 +120,8 @@ pub enum ContextMenuAction {
     PinItem,
     UnpinItem,
     CloseWindow,
+    OpenPreferences,
+    ToggleMenuBar,
     ToggleTheme,
     ToggleReplaceTaskbar,
     ToggleAutostart,
@@ -107,6 +134,8 @@ pub struct ContextMenuState {
     pub item_state: Option<(bool, bool)>,
     pub replace_taskbar: bool,
     pub autostart_enabled: bool,
+    pub menu_bar_enabled: bool,
+    pub lang: Language,
 }
 
 struct PendingContextMenu {
@@ -123,6 +152,8 @@ struct PendingContextMenu {
 pub trait DockWindowHandler {
     fn hit_test_interactive(&self, local_x: f32, local_y: f32) -> bool;
     fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent);
+    /// Invoked outside `DispatchMessageW` whenever a deferred modal top-bar popup/dialog is queued.
+    fn on_deferred_top_bar(&mut self, _window: &mut LayeredDockWindow) {}
 }
 
 /// Reusable 32-bit top-down DIBSection backing `UpdateLayeredWindow` (zero per-frame allocs).
@@ -543,6 +574,7 @@ pub struct LayeredDockWindow {
     tracking_mouse_leave: bool,
     pending_context_menu: Option<PendingContextMenu>,
     context_menu_open: bool,
+    pending_top_bar_modal: bool,
 }
 
 impl LayeredDockWindow {
@@ -707,11 +739,42 @@ impl LayeredDockWindow {
             tracking_mouse_leave: false,
             pending_context_menu: None,
             context_menu_open: false,
+            pending_top_bar_modal: false,
         })
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn dcomp_ctx(&self) -> Option<&Rc<DCompContext>> {
+        self.dcomp_ctx.as_ref()
+    }
+
+    pub fn capture_source(&self) -> Option<CaptureSource> {
+        self.gpu_glass.as_deref().and_then(GpuDockGlass::capture_source)
+    }
+
+    pub fn schedule_clock_timer(&self, ms: u32) {
+        // SAFETY: Arms exact minute-rollover timer on our own Dock HWND.
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), CLOCK_TIMER_ID, ms.max(250), None);
+        }
+    }
+
+    pub fn set_menubar_status_timer(&self, enabled: bool) {
+        // SAFETY: Low-frequency 15-second timer for battery/network status (0% idle CPU).
+        unsafe {
+            if enabled {
+                let _ = SetTimer(Some(self.hwnd), MENUBAR_STATUS_TIMER_ID, 15_000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), MENUBAR_STATUS_TIMER_ID);
+            }
+        }
+    }
+
+    pub fn queue_top_bar_modal(&mut self) {
+        self.pending_top_bar_modal = true;
     }
 
     pub fn ipc_wake_handle(&self) -> DockWakeHandle {
@@ -1075,6 +1138,15 @@ impl LayeredDockWindow {
                     handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
                 }
             }
+            let run_top_bar = {
+                let mut context = ctx.borrow_mut();
+                std::mem::take(&mut context.window.pending_top_bar_modal)
+            };
+            if run_top_bar {
+                let mut context = ctx.borrow_mut();
+                let WndProcContext { window, handler } = &mut *context;
+                handler.on_deferred_top_bar(window);
+            }
         }
 
         // SAFETY: The HWNDs remain alive while userdata is cleared.
@@ -1103,13 +1175,16 @@ impl PendingContextMenu {
         const CMD_REPLACE_TASKBAR: u32 = 1005;
         const CMD_AUTOSTART: u32 = 1006;
         const CMD_EXIT: u32 = 1007;
+        const CMD_PREFS: u32 = 1008;
+        const CMD_MENUBAR: u32 = 1009;
+        let s = ui_strings(state.lang);
 
-        let mut entries = Vec::with_capacity(10);
+        let mut entries = Vec::with_capacity(12);
         if let Some((is_pinned, is_running)) = state.item_state {
             if is_pinned {
                 entries.push(GlassMenuEntry::Item {
                     id: CMD_UNPIN,
-                    label: "Remove from Dock".to_string(),
+                    label: s.dock_menu_unpin.to_string(),
                     icon: GlassMenuIcon::Unpin,
                     shortcut_text: None,
                     checked: false,
@@ -1118,7 +1193,7 @@ impl PendingContextMenu {
             } else {
                 entries.push(GlassMenuEntry::Item {
                     id: CMD_PIN,
-                    label: "Pin to Dock".to_string(),
+                    label: s.dock_menu_pin.to_string(),
                     icon: GlassMenuIcon::Pin,
                     shortcut_text: None,
                     checked: false,
@@ -1128,7 +1203,7 @@ impl PendingContextMenu {
             if is_running {
                 entries.push(GlassMenuEntry::Item {
                     id: CMD_CLOSE,
-                    label: "Close Window".to_string(),
+                    label: s.dock_menu_close.to_string(),
                     icon: GlassMenuIcon::Close,
                     shortcut_text: None,
                     checked: false,
@@ -1139,8 +1214,24 @@ impl PendingContextMenu {
         }
 
         entries.push(GlassMenuEntry::Item {
+            id: CMD_PREFS,
+            label: s.dock_menu_preferences.to_string(),
+            icon: GlassMenuIcon::Settings,
+            shortcut_text: None,
+            checked: false,
+            destructive: false,
+        });
+        entries.push(GlassMenuEntry::Item {
+            id: CMD_MENUBAR,
+            label: s.dock_menu_top_bar.to_string(),
+            icon: GlassMenuIcon::Taskbar,
+            shortcut_text: None,
+            checked: state.menu_bar_enabled,
+            destructive: false,
+        });
+        entries.push(GlassMenuEntry::Item {
             id: CMD_REPLACE_TASKBAR,
-            label: "Replace Taskbar".to_string(),
+            label: s.dock_menu_replace_taskbar.to_string(),
             icon: GlassMenuIcon::Taskbar,
             shortcut_text: None,
             checked: state.replace_taskbar,
@@ -1148,7 +1239,7 @@ impl PendingContextMenu {
         });
         entries.push(GlassMenuEntry::Item {
             id: CMD_AUTOSTART,
-            label: "Start at Login".to_string(),
+            label: s.dock_menu_autostart.to_string(),
             icon: GlassMenuIcon::Autostart,
             shortcut_text: None,
             checked: state.autostart_enabled,
@@ -1156,7 +1247,7 @@ impl PendingContextMenu {
         });
         entries.push(GlassMenuEntry::Item {
             id: CMD_THEME,
-            label: "Appearance".to_string(),
+            label: s.appearance.to_string(),
             icon: GlassMenuIcon::Appearance,
             shortcut_text: None,
             checked: false,
@@ -1165,7 +1256,7 @@ impl PendingContextMenu {
         entries.push(GlassMenuEntry::Separator);
         entries.push(GlassMenuEntry::Item {
             id: CMD_EXIT,
-            label: "Quit Mako".to_string(),
+            label: s.dock_menu_quit.to_string(),
             icon: GlassMenuIcon::Quit,
             shortcut_text: None,
             checked: false,
@@ -1185,6 +1276,8 @@ impl PendingContextMenu {
             CMD_PIN => Some(ContextMenuAction::PinItem),
             CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
             CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
+            CMD_PREFS => Some(ContextMenuAction::OpenPreferences),
+            CMD_MENUBAR => Some(ContextMenuAction::ToggleMenuBar),
             CMD_THEME => Some(ContextMenuAction::ToggleTheme),
             CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
             CMD_AUTOSTART => Some(ContextMenuAction::ToggleAutostart),
@@ -1209,6 +1302,8 @@ impl Drop for LayeredDockWindow {
             // SAFETY: Stops timers and destroys the owned Win32 window.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), HEARTBEAT_TIMER_ID);
+                let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER_ID);
+                let _ = KillTimer(Some(self.hwnd), MENUBAR_STATUS_TIMER_ID);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -1348,6 +1443,46 @@ unsafe extern "system" fn dock_wnd_proc(
             if wparam.0 == HEARTBEAT_TIMER_ID {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::HeartbeatTick);
+            } else if wparam.0 == CLOCK_TIMER_ID {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::ClockMinuteTick);
+            } else if wparam.0 == MENUBAR_STATUS_TIMER_ID {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::MenuBarStatusTick);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_MENUBAR_EVENT => {
+            let monitor_idx = (wparam.0 >> 16) & 0xFFFF;
+            let ev_kind = wparam.0 & 0xFFFF;
+            let lx = (lparam.0 & 0xFFFF) as i16 as f32;
+            let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            match ev_kind {
+                MENUBAR_EV_MOVE => ctx.handler.on_event(
+                    ctx.window,
+                    DockWindowEvent::MenuBarMouseMove {
+                        monitor_idx,
+                        local_x: lx,
+                        local_y: ly,
+                    },
+                ),
+                MENUBAR_EV_LEAVE => ctx.handler.on_event(
+                    ctx.window,
+                    DockWindowEvent::MenuBarMouseLeave { monitor_idx },
+                ),
+                MENUBAR_EV_CLICK => ctx.handler.on_event(
+                    ctx.window,
+                    DockWindowEvent::MenuBarClick {
+                        monitor_idx,
+                        local_x: lx,
+                        local_y: ly,
+                    },
+                ),
+                MENUBAR_EV_LIVE_FRAME => ctx.handler.on_event(
+                    ctx.window,
+                    DockWindowEvent::MenuBarLiveFrame { monitor_idx },
+                ),
+                _ => {}
             }
             return LRESULT(0);
         }
@@ -1385,6 +1520,9 @@ unsafe extern "system" fn dock_wnd_proc(
             if wparam.0 as i32 == EMERGENCY_HOTKEY_ID {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::EmergencyExitHotkey);
+            } else if wparam.0 as i32 == SPOTLIGHT_HOTKEY_ID {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::SpotlightHotkey);
             }
             return LRESULT(0);
         }

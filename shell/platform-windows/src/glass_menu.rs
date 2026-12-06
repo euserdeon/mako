@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use shell_core::{DockTheme, DockThemeMode, ScreenRect};
+use shell_core::{DockTheme, DockThemeMode, ScreenRect, TopBarItemId};
 use tidal_glass::math::{ColorRgb, Spring1D, SpringParams, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{
     GlassShape, blend_premul_over, pack_premul_argb, render_squircle_mask_band,
@@ -54,8 +54,17 @@ use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::{MenuPalette, SELECTION_BLUE, SELECTION_OPACITY};
 
 #[path = "menu_glass_gpu.rs"]
-mod gpu;
+pub(crate) mod gpu;
 use gpu::{MenuMaterial, MenuShader};
+
+/// Outcome of a top-bar Liquid Glass popup menu supporting horizontal menu scrubbing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlassMenuOutcome {
+    Selected(u32),
+    ScrubTo(TopBarItemId),
+    NavigateHorizontal(i32),
+    Dismissed,
+}
 
 pub(crate) fn prewarm_shader() {
     gpu::prewarm();
@@ -597,6 +606,10 @@ struct GlassMenuRuntime {
     submenu_kb_focus: bool,
     pending_submenu_open: Option<(usize, Instant)>,
     pending_submenu_close_at: Option<Instant>,
+    scrub_targets: Vec<crate::menu_bar_window::BarScrubTarget>,
+    scrub_current: Option<TopBarItemId>,
+    scrub_switch: Option<TopBarItemId>,
+    nav_horizontal: Option<i32>,
     done: Arc<AtomicBool>,
 }
 
@@ -1710,6 +1723,9 @@ fn build_menu_runtime(
                     (14.0 * scale).round() as i32
                 }
                 AnchorPlacement::Above | AnchorPlacement::Below => (4.0 * scale).round() as i32,
+                AnchorPlacement::BelowLeft | AnchorPlacement::BelowRight => {
+                    (4.0 * scale).round() as i32
+                }
                 AnchorPlacement::Left | AnchorPlacement::Right => (4.0 * scale).round() as i32,
                 AnchorPlacement::Cursor => (2.0 * scale).round() as i32,
             };
@@ -1963,6 +1979,10 @@ fn build_menu_runtime(
         submenu_kb_focus: false,
         pending_submenu_open: None,
         pending_submenu_close_at: None,
+        scrub_targets: Vec::new(),
+        scrub_current: None,
+        scrub_switch: None,
+        nav_horizontal: None,
         done: done_flag,
     });
 
@@ -2005,8 +2025,37 @@ pub fn show_glass_menu(
     entries: &[GlassMenuEntry],
     backdrop: GlassBackdropContext<'_>,
 ) -> Option<u32> {
+    match show_glass_menu_with_scrub(
+        anchor,
+        monitor_rect,
+        placement,
+        theme,
+        dpi_scale,
+        entries,
+        backdrop,
+        &[],
+        None,
+    ) {
+        GlassMenuOutcome::Selected(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Shows a Tidal Glass dropdown menu with live top-bar horizontal menu scrubbing & keyboard switching.
+#[allow(clippy::too_many_arguments)]
+pub fn show_glass_menu_with_scrub(
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    placement: AnchorPlacement,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    entries: &[GlassMenuEntry],
+    backdrop: GlassBackdropContext<'_>,
+    scrub_targets: &[crate::menu_bar_window::BarScrubTarget],
+    scrub_current: Option<TopBarItemId>,
+) -> GlassMenuOutcome {
     if entries.is_empty() {
-        return None;
+        return GlassMenuOutcome::Dismissed;
     }
     let dcomp_ctx = backdrop.dcomp_ctx;
     let capture_source = backdrop.capture_source;
@@ -2018,7 +2067,7 @@ pub fn show_glass_menu(
     let frame_period_us = frame_period.as_micros().max(1000) as u32;
     let done_flag = Arc::new(AtomicBool::new(false));
 
-    let (runtime, dcomp_waitable) = build_menu_runtime(
+    let Some((mut runtime, dcomp_waitable)) = build_menu_runtime(
         MenuPlacementMode::Anchor { anchor, placement },
         monitor_rect,
         theme,
@@ -2030,7 +2079,11 @@ pub fn show_glass_menu(
         false,
         frame_period_us,
         Arc::clone(&done_flag),
-    )?;
+    ) else {
+        return GlassMenuOutcome::Dismissed;
+    };
+    runtime.scrub_targets = scrub_targets.to_vec();
+    runtime.scrub_current = scrub_current;
     let hwnd = runtime.hwnd;
 
     let rt_ptr = Box::into_raw(runtime);
@@ -2482,10 +2535,18 @@ pub fn show_glass_menu(
         let mut reclaimed = Box::from_raw(rt_ptr);
         reclaimed.destroy_child_submenu_now();
         reclaimed.log_telemetry();
-        let selected = reclaimed.selected_id;
+        let outcome = if let Some(target) = reclaimed.scrub_switch {
+            GlassMenuOutcome::ScrubTo(target)
+        } else if let Some(delta) = reclaimed.nav_horizontal {
+            GlassMenuOutcome::NavigateHorizontal(delta)
+        } else if let Some(id) = reclaimed.selected_id {
+            GlassMenuOutcome::Selected(id)
+        } else {
+            GlassMenuOutcome::Dismissed
+        };
         drop(reclaimed);
         let _ = DestroyWindow(hwnd);
-        selected
+        outcome
     }
 }
 
@@ -2526,6 +2587,20 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let sx = rt.window_rect.x + lx;
             let sy = rt.window_rect.y + ly;
+
+            // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
+            //    immediately without requiring an extra click.
+            if !rt.scrub_targets.is_empty() {
+                for target in &rt.scrub_targets {
+                    if target.screen_rect.contains(sx, sy) {
+                        if rt.scrub_current != Some(target.item_id) {
+                            rt.scrub_switch = Some(target.item_id);
+                            rt.done.store(true, Ordering::Release);
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
 
             // 1. Route hover into an open cascading submenu first while keeping parent owner lit.
             if let Some(child) = rt.active_submenu.as_mut()
@@ -2595,6 +2670,20 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let sx = rt.window_rect.x + lx;
             let sy = rt.window_rect.y + ly;
 
+            // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
+            //    immediately without requiring an extra click.
+            if !rt.scrub_targets.is_empty() {
+                for target in &rt.scrub_targets {
+                    if target.screen_rect.contains(sx, sy) {
+                        if rt.scrub_current != Some(target.item_id) {
+                            rt.scrub_switch = Some(target.item_id);
+                            rt.done.store(true, Ordering::Release);
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
+
             if let Some(child) = rt.active_submenu.as_mut()
                 && !child.closing
             {
@@ -2633,6 +2722,20 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let sx = rt.window_rect.x + lx;
             let sy = rt.window_rect.y + ly;
+
+            // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
+            //    immediately without requiring an extra click.
+            if !rt.scrub_targets.is_empty() {
+                for target in &rt.scrub_targets {
+                    if target.screen_rect.contains(sx, sy) {
+                        if rt.scrub_current != Some(target.item_id) {
+                            rt.scrub_switch = Some(target.item_id);
+                            rt.done.store(true, Ordering::Release);
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
 
             if let Some(child) = rt.active_submenu.as_mut()
                 && !child.closing
@@ -2697,6 +2800,20 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let sx = rt.window_rect.x + lx;
             let sy = rt.window_rect.y + ly;
+
+            // 0. Top-bar horizontal menu scrubbing: gliding onto another menu bar item switches
+            //    immediately without requiring an extra click.
+            if !rt.scrub_targets.is_empty() {
+                for target in &rt.scrub_targets {
+                    if target.screen_rect.contains(sx, sy) {
+                        if rt.scrub_current != Some(target.item_id) {
+                            rt.scrub_switch = Some(target.item_id);
+                            rt.done.store(true, Ordering::Release);
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
             let inside_child = rt.active_submenu.as_ref().is_some_and(|c| {
                 !c.closing && c.is_inside_capsule(sx - c.window_rect.x, sy - c.window_rect.y)
             });
@@ -2732,6 +2849,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     }
                     rt.submenu_kb_focus = false;
                     rt.pending_submenu_open = None;
+                } else if !rt.scrub_targets.is_empty() {
+                    rt.nav_horizontal = Some(-1);
+                    rt.done.store(true, Ordering::Release);
                 }
             } else if vk == VK_RIGHT.0 {
                 if let Some(idx) = rt.hovered_row
@@ -2751,6 +2871,9 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                     } else {
                         rt.pending_submenu_open = Some((idx, Instant::now()));
                     }
+                } else if !rt.scrub_targets.is_empty() {
+                    rt.nav_horizontal = Some(1);
+                    rt.done.store(true, Ordering::Release);
                 }
             } else if vk == VK_DOWN.0 {
                 if rt.submenu_kb_focus
@@ -3322,6 +3445,203 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                     let h = dist_to_segment(lx, ly, -r * 0.62, 0.0, r * 0.62, 0.0) - stroke;
                     let v = dist_to_segment(lx, ly, 0.0, -r * 0.62, 0.0, r * 0.62) - stroke;
                     h.min(v)
+                }
+                GlassMenuIcon::Settings => {
+                    let outer = ((lx * lx + ly * ly).sqrt() - r * 0.72).abs() - stroke;
+                    let inner = ((lx * lx + ly * ly).sqrt() - r * 0.28).abs() - stroke;
+                    let tooth_v = dist_to_segment(lx, ly, 0.0, -r * 0.92, 0.0, -r * 0.72)
+                        .min(dist_to_segment(lx, ly, 0.0, r * 0.72, 0.0, r * 0.92))
+                        - stroke;
+                    let tooth_h = dist_to_segment(lx, ly, -r * 0.92, 0.0, -r * 0.72, 0.0)
+                        .min(dist_to_segment(lx, ly, r * 0.72, 0.0, r * 0.92, 0.0))
+                        - stroke;
+                    outer.min(inner).min(tooth_v).min(tooth_h)
+                }
+                GlassMenuIcon::ForceQuit => {
+                    let ring = ((lx * lx + ly * ly).sqrt() - r * 0.82).abs() - stroke;
+                    let bar = dist_to_segment(lx, ly, 0.0, -r * 0.44, 0.0, r * 0.14) - stroke;
+                    let dot = (lx * lx + (ly - r * 0.44).powi(2)).sqrt() - stroke * 1.15;
+                    ring.min(bar).min(dot)
+                }
+                GlassMenuIcon::Sleep => {
+                    let d1 = (lx * lx + ly * ly).sqrt() - r * 0.78;
+                    let d2 = ((lx - r * 0.34).powi(2) + (ly + r * 0.20).powi(2)).sqrt() - r * 0.64;
+                    d1.max(-d2)
+                }
+                GlassMenuIcon::Restart | GlassMenuIcon::Refresh => {
+                    let rad = (lx * lx + ly * ly).sqrt();
+                    let arc = if lx > r * 0.15 && ly < -r * 0.15 {
+                        1e3
+                    } else {
+                        (rad - r * 0.72).abs() - stroke
+                    };
+                    let a1 = dist_to_segment(lx, ly, r * 0.15, -r * 0.72, r * 0.54, -r * 0.72) - stroke;
+                    let a2 = dist_to_segment(lx, ly, r * 0.54, -r * 0.72, r * 0.44, -r * 0.34) - stroke;
+                    arc.min(a1).min(a2)
+                }
+                GlassMenuIcon::Shutdown => {
+                    let rad = (lx * lx + ly * ly).sqrt();
+                    let arc = if ly < -r * 0.30 && lx.abs() < r * 0.35 {
+                        1e3
+                    } else {
+                        (rad - r * 0.76).abs() - stroke
+                    };
+                    let stem = dist_to_segment(lx, ly, 0.0, -r * 0.88, 0.0, -r * 0.05) - stroke;
+                    arc.min(stem)
+                }
+                GlassMenuIcon::Lock => {
+                    let (body, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly - r * 0.24),
+                        Vec2::new(r * 0.64, r * 0.48),
+                        r * 0.18,
+                        3.0,
+                    );
+                    let shackle_r = ((lx * lx + (ly + r * 0.28).powi(2)).sqrt() - r * 0.38).abs() - stroke;
+                    let shackle = if ly > -r * 0.24 { 1e3 } else { shackle_r };
+                    (body.abs() - stroke).min(shackle)
+                }
+                GlassMenuIcon::Hide | GlassMenuIcon::Minimize => {
+                    dist_to_segment(lx, ly, -r * 0.66, r * 0.22, r * 0.66, r * 0.22) - stroke
+                }
+                GlassMenuIcon::ShowAll | GlassMenuIcon::Maximize => {
+                    let (frame, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.76, r * 0.62),
+                        r * 0.18,
+                        3.0,
+                    );
+                    frame.abs() - stroke
+                }
+                GlassMenuIcon::Undo => {
+                    let h = dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, r * 0.42, -r * 0.18) - stroke;
+                    let a1 = dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, -r * 0.24, -r * 0.56) - stroke;
+                    let a2 = dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, -r * 0.24, r * 0.20) - stroke;
+                    let v = dist_to_segment(lx, ly, r * 0.42, -r * 0.18, r * 0.42, r * 0.52) - stroke;
+                    h.min(a1).min(a2).min(v)
+                }
+                GlassMenuIcon::Redo => {
+                    let h = dist_to_segment(lx, ly, -r * 0.42, -r * 0.18, r * 0.62, -r * 0.18) - stroke;
+                    let a1 = dist_to_segment(lx, ly, r * 0.62, -r * 0.18, r * 0.24, -r * 0.56) - stroke;
+                    let a2 = dist_to_segment(lx, ly, r * 0.62, -r * 0.18, r * 0.24, r * 0.20) - stroke;
+                    let v = dist_to_segment(lx, ly, -r * 0.42, -r * 0.18, -r * 0.42, r * 0.52) - stroke;
+                    h.min(a1).min(a2).min(v)
+                }
+                GlassMenuIcon::SelectAll => {
+                    let (b, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.74, r * 0.74),
+                        r * 0.18,
+                        3.0,
+                    );
+                    let (inner, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.36, r * 0.36),
+                        r * 0.08,
+                        2.0,
+                    );
+                    (b.abs() - stroke).min(inner)
+                }
+                GlassMenuIcon::Search => {
+                    let ring = (((lx + r * 0.18).powi(2) + (ly + r * 0.18).powi(2)).sqrt() - r * 0.54).abs() - stroke;
+                    let handle = dist_to_segment(lx, ly, r * 0.22, r * 0.22, r * 0.78, r * 0.78) - stroke;
+                    ring.min(handle)
+                }
+                GlassMenuIcon::Home => {
+                    let r1 = dist_to_segment(lx, ly, -r * 0.76, -r * 0.05, 0.0, -r * 0.76) - stroke;
+                    let r2 = dist_to_segment(lx, ly, 0.0, -r * 0.76, r * 0.76, -r * 0.05) - stroke;
+                    let l = dist_to_segment(lx, ly, -r * 0.52, -r * 0.16, -r * 0.52, r * 0.72) - stroke;
+                    let ri = dist_to_segment(lx, ly, r * 0.52, -r * 0.16, r * 0.52, r * 0.72) - stroke;
+                    let bot = dist_to_segment(lx, ly, -r * 0.52, r * 0.72, r * 0.52, r * 0.72) - stroke;
+                    r1.min(r2).min(l).min(ri).min(bot)
+                }
+                GlassMenuIcon::Desktop | GlassMenuIcon::Computer => {
+                    let (scr, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly - r * 0.12),
+                        Vec2::new(r * 0.84, r * 0.54),
+                        r * 0.16,
+                        3.0,
+                    );
+                    let stand = dist_to_segment(lx, ly, 0.0, r * 0.42, 0.0, r * 0.78) - stroke;
+                    let base = dist_to_segment(lx, ly, -r * 0.40, r * 0.78, r * 0.40, r * 0.78) - stroke;
+                    (scr.abs() - stroke).min(stand).min(base)
+                }
+                GlassMenuIcon::Downloads => {
+                    let stem = dist_to_segment(lx, ly, 0.0, -r * 0.76, 0.0, r * 0.34) - stroke;
+                    let a1 = dist_to_segment(lx, ly, -r * 0.38, -r * 0.02, 0.0, r * 0.36) - stroke;
+                    let a2 = dist_to_segment(lx, ly, r * 0.38, -r * 0.02, 0.0, r * 0.36) - stroke;
+                    let tray = dist_to_segment(lx, ly, -r * 0.68, r * 0.74, r * 0.68, r * 0.74) - stroke;
+                    stem.min(a1).min(a2).min(tray)
+                }
+                GlassMenuIcon::TileLeft => {
+                    let (f, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.84, r * 0.64),
+                        r * 0.18,
+                        3.0,
+                    );
+                    let (left, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx + r * 0.38, ly),
+                        Vec2::new(r * 0.30, r * 0.44),
+                        r * 0.08,
+                        2.0,
+                    );
+                    (f.abs() - stroke).min(left)
+                }
+                GlassMenuIcon::TileRight => {
+                    let (f, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.84, r * 0.64),
+                        r * 0.18,
+                        3.0,
+                    );
+                    let (right, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx - r * 0.38, ly),
+                        Vec2::new(r * 0.30, r * 0.44),
+                        r * 0.08,
+                        2.0,
+                    );
+                    (f.abs() - stroke).min(right)
+                }
+                GlassMenuIcon::Center => {
+                    let (f, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.84, r * 0.64),
+                        r * 0.18,
+                        3.0,
+                    );
+                    let (mid, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.34, r * 0.32),
+                        r * 0.08,
+                        2.0,
+                    );
+                    (f.abs() - stroke).min(mid)
+                }
+                GlassMenuIcon::Help => {
+                    let ring = ((lx * lx + ly * ly).sqrt() - r * 0.84).abs() - stroke;
+                    let top = dist_to_segment(lx, ly, -r * 0.22, -r * 0.36, r * 0.22, -r * 0.36) - stroke;
+                    let mid = dist_to_segment(lx, ly, r * 0.22, -r * 0.36, 0.0, r * 0.05) - stroke;
+                    let dot = (lx * lx + (ly - r * 0.42).powi(2)).sqrt() - stroke * 1.1;
+                    ring.min(top).min(mid).min(dot)
+                }
+                GlassMenuIcon::ViewIcons => {
+                    let d1 = sdf_rounded_squircle_with_grad(Vec2::new(lx + r * 0.40, ly + r * 0.40), Vec2::new(r * 0.26, r * 0.26), r * 0.08, 2.0).0;
+                    let d2 = sdf_rounded_squircle_with_grad(Vec2::new(lx - r * 0.40, ly + r * 0.40), Vec2::new(r * 0.26, r * 0.26), r * 0.08, 2.0).0;
+                    let d3 = sdf_rounded_squircle_with_grad(Vec2::new(lx + r * 0.40, ly - r * 0.40), Vec2::new(r * 0.26, r * 0.26), r * 0.08, 2.0).0;
+                    let d4 = sdf_rounded_squircle_with_grad(Vec2::new(lx - r * 0.40, ly - r * 0.40), Vec2::new(r * 0.26, r * 0.26), r * 0.08, 2.0).0;
+                    d1.min(d2).min(d3).min(d4)
+                }
+                GlassMenuIcon::ViewList => {
+                    let l1 = dist_to_segment(lx, ly, -r * 0.68, -r * 0.44, r * 0.68, -r * 0.44) - stroke;
+                    let l2 = dist_to_segment(lx, ly, -r * 0.68, 0.0, r * 0.68, 0.0) - stroke;
+                    let l3 = dist_to_segment(lx, ly, -r * 0.68, r * 0.44, r * 0.68, r * 0.44) - stroke;
+                    l1.min(l2).min(l3)
+                }
+                GlassMenuIcon::ViewColumns => {
+                    let (f, _) = sdf_rounded_squircle_with_grad(Vec2::new(lx, ly), Vec2::new(r * 0.84, r * 0.66), r * 0.16, 3.0);
+                    let c1 = dist_to_segment(lx, ly, -r * 0.26, -r * 0.60, -r * 0.26, r * 0.60) - stroke;
+                    let c2 = dist_to_segment(lx, ly, r * 0.26, -r * 0.60, r * 0.26, r * 0.60) - stroke;
+                    (f.abs() - stroke).min(c1).min(c2)
                 }
             };
             let cov = (0.5 - d).clamp(0.0, 1.0);

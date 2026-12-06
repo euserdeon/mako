@@ -1,0 +1,701 @@
+//! High-DPI analytical SDF & supersampled vector icons for the Mako top menu bar,
+//! including the bespoke minimalist monochrome Mako Shark silhouette, Battery, Wi-Fi/Ethernet,
+//! Search Loupe, Control Center stacked toggles, and Control Center panel glyphs.
+
+use shell_core::{BatteryStatus, NetworkKind};
+
+/// Premultiplied BGRA pixel helper (`0xAARRGGBB`).
+#[inline]
+pub fn premul_argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    if a == 0 {
+        return 0;
+    }
+    let af = f32::from(a) / 255.0;
+    let pr = (f32::from(r) * af + 0.5) as u32;
+    let pg = (f32::from(g) * af + 0.5) as u32;
+    let pb = (f32::from(b) * af + 0.5) as u32;
+    (u32::from(a) << 24) | (pr << 16) | (pg << 8) | pb
+}
+
+/// Blends premultiplied `src` over premultiplied `dst` in-place.
+#[inline]
+pub fn blend_over(dst: &mut u32, src: u32) {
+    let sa = (src >> 24) & 0xFF;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        *dst = src;
+        return;
+    }
+    let inv = 255 - sa;
+    let da = (*dst >> 24) & 0xFF;
+    let dr = (*dst >> 16) & 0xFF;
+    let dg = (*dst >> 8) & 0xFF;
+    let db = *dst & 0xFF;
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+
+    let oa = (sa + (da * inv + 127) / 255).min(255);
+    let or = (sr + (dr * inv + 127) / 255).min(255);
+    let og = (sg + (dg * inv + 127) / 255).min(255);
+    let ob = (sb + (db * inv + 127) / 255).min(255);
+    *dst = (oa << 24) | (or << 16) | (og << 8) | ob;
+}
+
+/// Draws a single antialiased alpha pixel at `(px, py)` with optional subtle dark micro-shadow.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn plot_ink_pixel(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    px: i32,
+    py: i32,
+    cov: f32,
+    rgb: (u8, u8, u8),
+    alpha_scale: f32,
+) {
+    if cov <= 0.002 || px < 0 || py < 0 || px >= bw as i32 || py >= bh as i32 {
+        return;
+    }
+    let a = (cov * alpha_scale * 255.0).round().clamp(0.0, 255.0) as u8;
+    if a == 0 {
+        return;
+    }
+    let idx = py as usize * bw + px as usize;
+    blend_over(&mut buf[idx], premul_argb(rgb.0, rgb.1, rgb.2, a));
+}
+
+#[inline]
+pub fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = px.abs() - bx + r;
+    let qy = py.abs() - by + r;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    ox.hypot(oy) + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+pub fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+#[inline]
+fn cov_from_sd(d: f32) -> f32 {
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Bespoke Minimalist Monochrome Mako Shark Silhouette (4x4 supersampled)
+// ---------------------------------------------------------------------------
+
+/// Normalized `[0..1] x [0..1]` sleek shortfin Mako shark profile silhouette polygon.
+/// Facing right with streamlined pointed snout, iconic tall swept dorsal fin, pectoral fin,
+/// and powerful crescent lunate tail fin — balanced to read like a crisp monochrome emblem
+/// at 14–16 DIP height on the left edge of the menu bar.
+const MAKO_SHARK_POLY: &[(f32, f32)] = &[
+    // Pointed streamlined snout tip (right)
+    (0.98, 0.49),
+    // Upper snout & forehead curve
+    (0.91, 0.43),
+    (0.81, 0.39),
+    (0.69, 0.37),
+    // Tall swept Mako dorsal fin (rising back and curving to a sharp tip)
+    (0.61, 0.34),
+    (0.51, 0.14),
+    (0.45, 0.11),
+    (0.49, 0.27),
+    (0.47, 0.36),
+    // Streamlined dorsal ridge to tail peduncle
+    (0.35, 0.39),
+    (0.24, 0.43),
+    // Tiny second dorsal accent
+    (0.21, 0.39),
+    (0.18, 0.43),
+    // Upper crescent lunate tail lobe
+    (0.12, 0.33),
+    (0.03, 0.17),
+    (0.01, 0.19),
+    (0.06, 0.38),
+    // Tail notch
+    (0.09, 0.48),
+    // Lower crescent tail lobe
+    (0.05, 0.62),
+    (0.02, 0.76),
+    (0.05, 0.77),
+    (0.14, 0.60),
+    // Ventral taper
+    (0.24, 0.56),
+    (0.36, 0.58),
+    // Swept Mako pectoral fin (angled downward & back)
+    (0.46, 0.60),
+    (0.39, 0.84),
+    (0.45, 0.86),
+    (0.58, 0.68),
+    (0.66, 0.61),
+    // Lower jaw & sleek chin curve back to snout
+    (0.78, 0.58),
+    (0.89, 0.55),
+];
+
+fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let crosses = (yi > y) != (yj > y);
+        if crosses {
+            let x_int = (xj - xi) * (y - yi) / (yj - yi) + xi;
+            if x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Draws the crisp monochrome Mako Shark silhouette centered inside `(x, y, w, h)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mako_shark_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let min_x = (x.floor() as i32 - 1).max(0);
+    let max_x = ((x + w).ceil() as i32 + 1).min(bw as i32 - 1);
+    let min_y = (y.floor() as i32 - 1).max(0);
+    let max_y = ((y + h).ceil() as i32 + 2).min(bh as i32 - 1);
+    let inv_w = 1.0 / w.max(1.0);
+    let inv_h = 1.0 / h.max(1.0);
+
+    // 4x4 stratified supersampling gives silky razor-sharp curves at every DPI.
+    const OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let mut hits = 0u32;
+            for &oy in &OFFSETS {
+                let ny = (py as f32 + oy - y) * inv_h;
+                if !(0.0..=1.0).contains(&ny) {
+                    continue;
+                }
+                for &ox in &OFFSETS {
+                    let nx = (px as f32 + ox - x) * inv_w;
+                    if (0.0..=1.0).contains(&nx) && point_in_polygon(nx, ny, MAKO_SHARK_POLY) {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                let cov = hits as f32 / 16.0;
+                if shadow_alpha > 0.01 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha_scale);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Minimalist Horizontal Battery Icon (live fill + charging bolt + critical tint)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_battery_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    x: f32,
+    y: f32,
+    scale: f32,
+    status: BatteryStatus,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let body_w = 21.0 * scale;
+    let body_h = 11.2 * scale;
+    let body_r = 3.1 * scale;
+    let stroke = (1.25 * scale).max(1.0);
+    let nub_w = 1.9 * scale;
+    let nub_h = 4.2 * scale;
+    let cx = x + body_w * 0.5;
+    let cy = y + body_h * 0.5;
+
+    let min_x = (x.floor() as i32 - 2).max(0);
+    let max_x = ((x + body_w + nub_w + 2.0 * scale).ceil() as i32 + 1).min(bw as i32 - 1);
+    let min_y = (y.floor() as i32 - 2).max(0);
+    let max_y = ((y + body_h).ceil() as i32 + 2).min(bh as i32 - 1);
+
+    let fill_pad = stroke + 1.15 * scale;
+    let inner_w = (body_w - fill_pad * 2.0).max(2.0);
+    let inner_h = (body_h - fill_pad * 2.0).max(2.0);
+    let fill_frac = (f32::from(status.percent) / 100.0).clamp(0.06, 1.0);
+    let fill_w = inner_w * fill_frac;
+    let fill_left = x + fill_pad;
+    let fill_cx = fill_left + fill_w * 0.5;
+    let fill_r = (body_r - fill_pad * 0.65).max(1.0 * scale);
+
+    let fill_rgb = if status.charging {
+        (52, 212, 98) // crisp Apple-style green charge fill
+    } else if status.is_critical() {
+        (255, 69, 58) // clear critical red
+    } else if status.present && !status.ac_online && status.percent <= 20 {
+        (255, 179, 25) // warm low-battery amber
+    } else {
+        ink_rgb
+    };
+
+    let nub_cx = x + body_w + 0.9 * scale + nub_w * 0.5;
+    let nub_r = 0.85 * scale;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+
+            // Outer rounded shell outline
+            let d_outer = sd_rounded_box(fx - cx, fy - cy, body_w * 0.5, body_h * 0.5, body_r);
+            let d_ring = d_outer.abs() - stroke * 0.5;
+            let outline_cov = cov_from_sd(d_ring);
+
+            // Right positive terminal nub
+            let d_nub = sd_rounded_box(fx - nub_cx, fy - cy, nub_w * 0.5, nub_h * 0.5, nub_r);
+            let nub_cov = cov_from_sd(d_nub) * 0.72;
+
+            // Inner charge fill bar
+            let d_fill = sd_rounded_box(fx - fill_cx, fy - cy, fill_w * 0.5, inner_h * 0.5, fill_r);
+            let fill_cov = cov_from_sd(d_fill);
+
+            let shell_cov = (outline_cov * 0.78).max(nub_cov);
+            if shadow_alpha > 0.01 && (shell_cov > 0.01 || fill_cov > 0.01) {
+                let sc = shell_cov.max(fill_cov);
+                plot_ink_pixel(buf, bw, bh, px, py + 1, sc, (0, 0, 0), shadow_alpha * alpha_scale);
+            }
+            if shell_cov > 0.01 {
+                plot_ink_pixel(buf, bw, bh, px, py, shell_cov, ink_rgb, alpha_scale);
+            }
+            if fill_cov > 0.01 {
+                plot_ink_pixel(buf, bw, bh, px, py, fill_cov, fill_rgb, alpha_scale);
+            }
+
+            // Crisp charging lightning bolt overlaid in the center when plugged in
+            if status.charging {
+                let bx = (fx - cx) / scale;
+                let by = (fy - cy) / scale;
+                let d1 = sd_segment(bx, by, 1.3, -3.6, -1.6, 0.2);
+                let d2 = sd_segment(bx, by, -1.6, 0.2, 0.8, 0.2);
+                let d3 = sd_segment(bx, by, 0.8, 0.2, -1.3, 3.6);
+                let bolt_d = d1.min(d2).min(d3) * scale - 0.75 * scale;
+                let bolt_cov = cov_from_sd(bolt_d);
+                if bolt_cov > 0.01 {
+                    let bolt_rgb = (255, 255, 255);
+                    plot_ink_pixel(buf, bw, bh, px, py, bolt_cov, bolt_rgb, alpha_scale);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Wi-Fi Signal Arcs / Ethernet / Disconnected Icon
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_network_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    kind: &NetworkKind,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    match kind {
+        NetworkKind::Ethernet => {
+            draw_ethernet_icon(buf, bw, bh, cx, cy, scale, ink_rgb, alpha_scale, shadow_alpha);
+        }
+        NetworkKind::Wifi { signal_pct, .. } => {
+            draw_wifi_arcs(
+                buf,
+                bw,
+                bh,
+                cx,
+                cy,
+                scale,
+                *signal_pct,
+                false,
+                ink_rgb,
+                alpha_scale,
+                shadow_alpha,
+            );
+        }
+        NetworkKind::Disconnected => {
+            draw_wifi_arcs(
+                buf,
+                bw,
+                bh,
+                cx,
+                cy,
+                scale,
+                0,
+                true,
+                ink_rgb,
+                alpha_scale,
+                shadow_alpha,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_wifi_arcs(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    signal_pct: u8,
+    offline_slash: bool,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let origin_y = cy + 4.8 * scale;
+    let r_outer = 10.6 * scale;
+    let min_x = (cx - r_outer - 2.0).floor() as i32;
+    let max_x = (cx + r_outer + 2.0).ceil() as i32;
+    let min_y = (origin_y - r_outer - 3.0).floor() as i32;
+    let max_y = (origin_y + 3.0 * scale).ceil() as i32;
+
+    let thick = 1.45 * scale;
+    let radii = [3.6 * scale, 6.8 * scale, 10.0 * scale];
+    let bars_lit = if offline_slash {
+        0u8
+    } else if signal_pct >= 67 {
+        3
+    } else if signal_pct >= 34 {
+        2
+    } else {
+        1
+    };
+
+    for py in min_y.max(0)..=max_y.min(bh as i32 - 1) {
+        for px in min_x.max(0)..=max_x.min(bw as i32 - 1) {
+            let dx = (px as f32 + 0.5) - cx;
+            let dy = (py as f32 + 0.5) - origin_y;
+            let dist = dx.hypot(dy);
+            let mut best_a = 0.0f32;
+
+            // Center dot
+            let dot_d = dist - 1.35 * scale;
+            let dot_cov = cov_from_sd(dot_d);
+            if dot_cov > 0.01 {
+                let op = if offline_slash { 0.38 } else { 1.0 };
+                best_a = best_a.max(dot_cov * op);
+            }
+
+            // Three concentric upward arcs within +/- 44 deg from straight up (-Y)
+            if dy < 0.0 {
+                let angle = dx.abs().atan2(-dy);
+                let max_ang = 0.78f32; // ~44.7 degrees
+                for (idx, &r) in radii.iter().enumerate() {
+                    // Rounded arc cap distance
+                    let d = if angle <= max_ang {
+                        (dist - r).abs() - thick * 0.5
+                    } else {
+                        let ex = r * max_ang.sin();
+                        let ey = -r * max_ang.cos();
+                        (dx.abs() - ex).hypot(dy - ey) - thick * 0.5
+                    };
+                    let cov = cov_from_sd(d);
+                    if cov > 0.01 {
+                        let lit = (idx as u8) < bars_lit;
+                        let op = if offline_slash {
+                            0.34
+                        } else if lit {
+                            1.0
+                        } else {
+                            0.32
+                        };
+                        best_a = best_a.max(cov * op);
+                    }
+                }
+            }
+
+            if offline_slash {
+                let d_slash = sd_segment(
+                    px as f32 + 0.5,
+                    py as f32 + 0.5,
+                    cx - 6.0 * scale,
+                    cy - 5.2 * scale,
+                    cx + 6.0 * scale,
+                    cy + 5.2 * scale,
+                ) - 0.75 * scale;
+                best_a = best_a.max(cov_from_sd(d_slash) * 0.88);
+            }
+
+            if best_a > 0.01 {
+                if shadow_alpha > 0.01 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, best_a, (0, 0, 0), shadow_alpha * alpha_scale);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, best_a, ink_rgb, alpha_scale);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ethernet_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let half_w = 7.2 * scale;
+    let half_h = 5.4 * scale;
+    let stroke = (1.3 * scale).max(1.0);
+    let min_x = (cx - half_w - 2.0).floor() as i32;
+    let max_x = (cx + half_w + 2.0).ceil() as i32;
+    let min_y = (cy - half_h - 2.0).floor() as i32;
+    let max_y = (cy + half_h + 2.0).ceil() as i32;
+
+    for py in min_y.max(0)..=max_y.min(bh as i32 - 1) {
+        for px in min_x.max(0)..=max_x.min(bw as i32 - 1) {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let d_box = sd_rounded_box(fx - cx, fy - cy, half_w, half_h, 2.2 * scale).abs() - stroke * 0.5;
+            let mut cov = cov_from_sd(d_box);
+            // Three little pin ticks inside the top of the RJ45 jack
+            for pin in [-2.6f32, 0.0, 2.6] {
+                let d_pin = sd_segment(
+                    fx,
+                    fy,
+                    cx + pin * scale,
+                    cy - half_h + 1.0 * scale,
+                    cx + pin * scale,
+                    cy - 0.8 * scale,
+                ) - 0.65 * scale;
+                cov = cov.max(cov_from_sd(d_pin));
+            }
+            // Bottom notch connector
+            let d_notch = sd_rounded_box(fx - cx, fy - (cy + 2.8 * scale), 2.5 * scale, 1.4 * scale, 0.6 * scale);
+            cov = cov.max(cov_from_sd(d_notch));
+            if cov > 0.01 {
+                if shadow_alpha > 0.01 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Search Loupe Icon
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_search_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let lx = cx - 1.3 * scale;
+    let ly = cy - 1.3 * scale;
+    let r = 4.6 * scale;
+    let stroke = (1.45 * scale).max(1.1);
+    let min_x = (cx - 8.0 * scale).floor() as i32;
+    let max_x = (cx + 8.0 * scale).ceil() as i32;
+    let min_y = (cy - 8.0 * scale).floor() as i32;
+    let max_y = (cy + 8.0 * scale).ceil() as i32;
+
+    let h0x = lx + r * 0.72;
+    let h0y = ly + r * 0.72;
+    let h1x = lx + (r + 4.3 * scale) * 0.72;
+    let h1y = ly + (r + 4.3 * scale) * 0.72;
+
+    for py in min_y.max(0)..=max_y.min(bh as i32 - 1) {
+        for px in min_x.max(0)..=max_x.min(bw as i32 - 1) {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let d_ring = ((fx - lx).hypot(fy - ly) - r).abs() - stroke * 0.5;
+            let d_handle = sd_segment(fx, fy, h0x, h0y, h1x, h1y) - stroke * 0.52;
+            let cov = cov_from_sd(d_ring.min(d_handle));
+            if cov > 0.01 {
+                if shadow_alpha > 0.01 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Control Center Icon (Two Stacked Minimalist Toggle Pills)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_control_center_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let pill_hw = 6.8 * scale;
+    let pill_hh = 2.85 * scale;
+    let stroke = (1.15 * scale).max(1.0);
+    let top_y = cy - 3.55 * scale;
+    let bot_y = cy + 3.55 * scale;
+    let knob_r = 2.05 * scale;
+    let knob_off = pill_hw - pill_hh;
+
+    let min_x = (cx - pill_hw - 2.0).floor() as i32;
+    let max_x = (cx + pill_hw + 2.0).ceil() as i32;
+    let min_y = (top_y - pill_hh - 2.0).floor() as i32;
+    let max_y = (bot_y + pill_hh + 2.0).ceil() as i32;
+
+    for py in min_y.max(0)..=max_y.min(bh as i32 - 1) {
+        for px in min_x.max(0)..=max_x.min(bw as i32 - 1) {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+
+            // Top pill: outlined track + solid left knob
+            let d_top_track =
+                sd_rounded_box(fx - cx, fy - top_y, pill_hw, pill_hh, pill_hh).abs() - stroke * 0.5;
+            let d_top_knob = (fx - (cx - knob_off)).hypot(fy - top_y) - knob_r;
+            let top_cov = cov_from_sd(d_top_track).max(cov_from_sd(d_top_knob));
+
+            // Bottom pill: filled subtle track with crisp solid right knob
+            let d_bot_outer = sd_rounded_box(fx - cx, fy - bot_y, pill_hw, pill_hh, pill_hh);
+            let d_bot_track = d_bot_outer.abs() - stroke * 0.5;
+            let d_bot_knob = (fx - (cx + knob_off)).hypot(fy - bot_y) - knob_r;
+            let bot_fill = cov_from_sd(d_bot_outer) * 0.34;
+            let bot_cov = cov_from_sd(d_bot_track)
+                .max(cov_from_sd(d_bot_knob))
+                .max(bot_fill);
+
+            let cov = top_cov.max(bot_cov);
+            if cov > 0.01 {
+                if shadow_alpha > 0.01 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_bar_vector_icons_rasterize_cleanly_across_dpis() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let bw = (64.0 * scale) as usize;
+            let bh = (40.0 * scale) as usize;
+            let mut buf = vec![0u32; bw * bh];
+
+            draw_mako_shark_icon(
+                &mut buf,
+                bw,
+                bh,
+                8.0 * scale,
+                6.0 * scale,
+                18.0 * scale,
+                15.0 * scale,
+                (255, 255, 255),
+                1.0,
+                0.25,
+            );
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "shark icon empty at {scale}x");
+
+            buf.fill(0);
+            draw_battery_icon(
+                &mut buf,
+                bw,
+                bh,
+                8.0 * scale,
+                8.0 * scale,
+                scale,
+                BatteryStatus {
+                    present: true,
+                    percent: 72,
+                    ac_online: true,
+                    charging: true,
+                    remaining_secs: None,
+                    power_mode: shell_core::PowerMode::Balanced,
+                },
+                (255, 255, 255),
+                1.0,
+                0.2,
+            );
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "battery icon empty at {scale}x");
+
+            buf.fill(0);
+            draw_network_icon(
+                &mut buf,
+                bw,
+                bh,
+                20.0 * scale,
+                16.0 * scale,
+                scale,
+                &NetworkKind::Wifi {
+                    ssid: "Mako".to_string(),
+                    signal_pct: 85,
+                },
+                (255, 255, 255),
+                1.0,
+                0.2,
+            );
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "wifi icon empty at {scale}x");
+
+            buf.fill(0);
+            draw_search_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "search icon empty at {scale}x");
+
+            buf.fill(0);
+            draw_control_center_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "control center icon empty at {scale}x");
+        }
+    }
+}
