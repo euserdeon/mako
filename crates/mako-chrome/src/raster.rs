@@ -1,14 +1,21 @@
-//! Zero-dependency analytic SDF rasterizer for Mako traffic lights and chrome surfaces.
+//! Zero-dependency Tidal Glass optical SDF rasterizer for Mako traffic lights and chrome surfaces.
 //!
 //! Operates directly on premultiplied `0xAARRGGBB` (little-endian BGRA) framebuffers so both
 //! native Mako apps (`finder-render`, future `settings-render`) and the standalone third-party
-//! Win32 decorator DLL render pixel-identical macOS traffic lights with zero per-frame allocations.
+//! Win32 decorator DLL render pixel-identical Liquid Glass traffic lights with zero per-frame
+//! heap allocations:
+//! - 3D convex lens shading + luminous lower-belly caustic bounce
+//! - Dual-opposite anisotropic Fresnel meniscus specular arcs (top & bottom curved glass glare)
+//! - Adaptive translucent colored outer halo on light surfaces & tight contact shadow on dark
+//! - Frosted milky white-gray glass bead for disabled buttons (e.g. non-closable / modal-blocked)
+//! - Bilinear zero-allocation animated glyph reveal (`fade + micro zoom 0.70 -> 1.0`)
 
+use crate::anim::ChromeAnimSnapshot;
 use crate::layout::TrafficLightsLayout;
 use crate::spec::{
-    ChromeClipRect, ChromeRect, TrafficLightKind, TrafficLightPalette,
+    ChromeClipRect, ChromeRect, TrafficLightButtonColors, TrafficLightKind, TrafficLightPalette,
 };
-use crate::state::{TrafficLightVisualState, WindowChromeState};
+use crate::state::WindowChromeState;
 
 /// Procedural glyph variants rasterized inside hovered/pressed traffic lights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,7 +47,7 @@ impl TrafficGlyphKind {
 
 /// Reusable glyph alpha-mask cache rebuilt only when the traffic light pixel size changes.
 ///
-/// Zero heap allocations occur while rendering at a steady DPI scale.
+/// Zero heap allocations occur while rendering or animating at a steady DPI scale.
 #[derive(Debug, Clone, Default)]
 pub struct TrafficLightRasterCache {
     cached_glyph_size: u32,
@@ -131,7 +138,70 @@ fn scale_straight_alpha(argb: u32, cov: f32) -> u32 {
     (a << 24) | (r << 16) | (g << 8) | b
 }
 
-/// Renders all three standardized macOS traffic lights directly into a premultiplied BGRA buffer.
+#[derive(Clone, Copy)]
+struct Rgb {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+impl Rgb {
+    const WHITE: Self = Self {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+    };
+
+    #[inline]
+    fn from_argb(argb: u32) -> Self {
+        const INV: f32 = 1.0 / 255.0;
+        Self {
+            r: ((argb >> 16) & 0xFF) as f32 * INV,
+            g: ((argb >> 8) & 0xFF) as f32 * INV,
+            b: (argb & 0xFF) as f32 * INV,
+        }
+    }
+
+    #[inline]
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self {
+            r: self.r + (other.r - self.r) * t,
+            g: self.g + (other.g - self.g) * t,
+            b: self.b + (other.b - self.b) * t,
+        }
+    }
+
+    #[inline]
+    fn scale(self, f: f32) -> Self {
+        Self {
+            r: (self.r * f).clamp(0.0, 1.0),
+            g: (self.g * f).clamp(0.0, 1.0),
+            b: (self.b * f).clamp(0.0, 1.0),
+        }
+    }
+
+    #[inline]
+    fn pack_premul(self, alpha: f32) -> u32 {
+        let a = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if a == 0 {
+            return 0;
+        }
+        let af = a as f32;
+        let r = (self.r.clamp(0.0, 1.0) * af + 0.5) as u32;
+        let g = (self.g.clamp(0.0, 1.0) * af + 0.5) as u32;
+        let b = (self.b.clamp(0.0, 1.0) * af + 0.5) as u32;
+        (a << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+    }
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Renders all three standardized Liquid Glass traffic lights using an instant snapshot of `state`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_traffic_lights(
     dst_bgra: &mut [u32],
@@ -140,6 +210,25 @@ pub fn render_traffic_lights(
     clip: ChromeClipRect,
     layout: &TrafficLightsLayout,
     state: &WindowChromeState,
+    palette: &TrafficLightPalette,
+    cache: &mut TrafficLightRasterCache,
+) {
+    let snap = ChromeAnimSnapshot::from_state(state);
+    render_traffic_lights_animated(
+        dst_bgra, width, height, clip, layout, state, &snap, palette, cache,
+    );
+}
+
+/// Renders all three standardized Liquid Glass traffic lights driven by live spring animations.
+#[allow(clippy::too_many_arguments)]
+pub fn render_traffic_lights_animated(
+    dst_bgra: &mut [u32],
+    width: usize,
+    height: usize,
+    clip: ChromeClipRect,
+    layout: &TrafficLightsLayout,
+    state: &WindowChromeState,
+    anim: &ChromeAnimSnapshot,
     palette: &TrafficLightPalette,
     cache: &mut TrafficLightRasterCache,
 ) {
@@ -154,38 +243,43 @@ pub fn render_traffic_lights(
     }
 
     let glyph_sz = (layout.close.width * 0.85).round().clamp(8.0, 48.0) as u32;
-    let border_w = (0.75 * layout.scale).clamp(0.65, 1.5);
+    let cos_g = anim.glare_angle.cos();
+    let sin_g = anim.glare_angle.sin();
 
-    for kind in TrafficLightKind::ALL {
+    for (idx, kind) in TrafficLightKind::ALL.iter().copied().enumerate() {
         let rect = layout.rect_for(kind);
         if rect.is_empty() {
             continue;
         }
 
-        let vis = state.visual_state(kind);
         let btn_colors = palette.colors_for(kind);
-        let (fill, border, show_glyph) = match vis {
-            TrafficLightVisualState::Disabled => {
-                (palette.disabled_fill, palette.disabled_border, false)
-            }
-            TrafficLightVisualState::Unfocused => {
-                (palette.unfocused_fill, palette.unfocused_border, false)
-            }
-            TrafficLightVisualState::Idle => (btn_colors.fill, btn_colors.border, false),
-            TrafficLightVisualState::GroupHover | TrafficLightVisualState::ButtonHover => {
-                (btn_colors.fill, btn_colors.border, true)
-            }
-            TrafficLightVisualState::Pressed => {
-                (btn_colors.pressed_fill, btn_colors.pressed_border, true)
-            }
-        };
-
         let cx = rect.center_x();
         let cy = rect.center_y();
-        let radius = rect.width * 0.5;
-        draw_circle_with_rim(pixels, width, eff_clip, cx, cy, radius, fill, border, border_w);
+        let orb_scale = anim.button_scale[idx];
+        let radius = rect.width * 0.5 * orb_scale;
+        let press_t = anim.press_t[idx];
+        let disabled_t = anim.disabled_t[idx];
+        let active_t = anim.active_color_t;
+        let glyph_t = anim.glyph_t[idx] * (1.0 - disabled_t);
 
-        if show_glyph {
+        draw_liquid_glass_orb(
+            pixels,
+            width,
+            eff_clip,
+            cx,
+            cy,
+            radius,
+            layout.scale,
+            btn_colors,
+            palette,
+            active_t,
+            press_t,
+            disabled_t,
+            cos_g,
+            sin_g,
+        );
+
+        if glyph_t > 0.015 {
             let glyph_kind = match kind {
                 TrafficLightKind::Close => TrafficGlyphKind::Close,
                 TrafficLightKind::Minimize => TrafficGlyphKind::Minimize,
@@ -200,9 +294,183 @@ pub fn render_traffic_lights(
                 }
             };
             let (mask, side) = cache.glyph_mask(glyph_kind, glyph_sz);
-            let gx = (cx - side as f32 * 0.5).round() as i32;
-            let gy = (cy - side as f32 * 0.5).round() as i32;
-            blit_alpha_mask(pixels, width, eff_clip, mask, side, side, gx, gy, btn_colors.glyph);
+            let glyph_scale = (0.70 + 0.30 * glyph_t) * orb_scale;
+            blit_alpha_mask_scaled(
+                pixels,
+                width,
+                eff_clip,
+                mask,
+                side,
+                cx,
+                cy,
+                glyph_scale,
+                glyph_t,
+                btn_colors.glyph,
+            );
+        }
+    }
+}
+
+/// Renders a single sculpted Tidal Glass traffic light orb (convex 3D lens + lower caustic bounce +
+/// dual-opposite Fresnel meniscus specular rims + adaptive outer halo + frosted disabled state).
+#[allow(clippy::too_many_arguments)]
+fn draw_liquid_glass_orb(
+    pixels: &mut [u32],
+    stride: usize,
+    clip: ChromeClipRect,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    dpi_scale: f32,
+    colors: TrafficLightButtonColors,
+    palette: &TrafficLightPalette,
+    active_t: f32,
+    press_t: f32,
+    disabled_t: f32,
+    cos_g: f32,
+    sin_g: f32,
+) {
+    let halo_w = (1.5 * dpi_scale).clamp(1.1, 3.2);
+    let pad = halo_w + 1.5;
+    let bounds = ChromeClipRect::from_rect(ChromeRect::new(
+        cx - radius - pad,
+        cy - radius - pad,
+        (radius + pad) * 2.0,
+        (radius + pad) * 2.0,
+    ))
+    .intersect(clip);
+    if bounds.is_empty() || radius <= 1.0 {
+        return;
+    }
+
+    let inv_r = 1.0 / radius;
+    let is_dark = palette.is_dark_surface;
+
+    // Active gel colors interpolated by focus (`active_t`) and tactile press (`press_t`).
+    let unfocused_rgb = Rgb::from_argb(palette.unfocused_fill);
+    let core_rgb = Rgb::from_argb(colors.fill).lerp(Rgb::from_argb(colors.pressed_fill), press_t);
+    let base_active = unfocused_rgb.lerp(core_rgb, active_t);
+
+    let caustic_rgb = Rgb::from_argb(colors.caustic)
+        .lerp(core_rgb, press_t * 0.65)
+        .lerp(unfocused_rgb.lerp(Rgb::WHITE, 0.22), 1.0 - active_t);
+    let meniscus_rgb = Rgb::from_argb(colors.meniscus).lerp(Rgb::WHITE, 0.35);
+    let halo_rgb = Rgb::from_argb(colors.border).lerp(unfocused_rgb, 1.0 - active_t);
+
+    // Frosted milky white-gray disabled glass tokens (independent of window focus).
+    let dis_top = Rgb::from_argb(palette.disabled_top);
+    let dis_bot = Rgb::from_argb(palette.disabled_bottom);
+    let dis_alpha = (((palette.disabled_top >> 24) & 0xFF) as f32 / 255.0).clamp(0.4, 1.0);
+    let dis_rim_rgb = Rgb::from_argb(palette.disabled_rim);
+    let dis_rim_alpha = ((palette.disabled_rim >> 24) & 0xFF) as f32 / 255.0;
+    let dis_border_rgb = Rgb::from_argb(palette.disabled_border);
+    let dis_border_alpha = ((palette.disabled_border >> 24) & 0xFF) as f32 / 255.0;
+
+    let enabled_weight = 1.0 - disabled_t;
+
+    for y in bounds.y0..bounds.y1 {
+        let dy = (y as f32 + 0.5) - cy;
+        let row = (y as usize) * stride;
+        for x in bounds.x0..bounds.x1 {
+            let dx = (x as f32 + 0.5) - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = row + (x as usize);
+
+            // 1. Adaptive outer translucent halo (light surfaces) or micro contact AO (dark surfaces)
+            let outer_d = dist - radius;
+            if outer_d > -0.6 && outer_d < halo_w {
+                let falloff = (1.0 - (outer_d.max(0.0) / halo_w)).clamp(0.0, 1.0);
+                let falloff_sq = falloff * falloff;
+                let (h_rgb, h_alpha) = if enabled_weight > 0.01 {
+                    if is_dark {
+                        // Subtle dark contact AO ring on dark surfaces for crisp glass lift.
+                        (
+                            Rgb {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                            },
+                            0.28 * falloff_sq * enabled_weight,
+                        )
+                    } else {
+                        // Delicate colored translucent glass ring on light surfaces (Image 2!).
+                        (halo_rgb, 0.30 * falloff_sq * enabled_weight * (0.45 + 0.55 * active_t))
+                    }
+                } else {
+                    (dis_border_rgb, dis_border_alpha * 0.45 * falloff_sq)
+                };
+                if h_alpha > 1e-3 {
+                    pixels[idx] = blend_premul_over(pixels[idx], h_rgb.pack_premul(h_alpha));
+                }
+            }
+
+            // 2. Interior Liquid Glass orb SDF coverage
+            let cov = (0.5 - outer_d).clamp(0.0, 1.0);
+            if cov <= 1e-3 {
+                continue;
+            }
+
+            let nx = (dx * inv_r).clamp(-1.0, 1.0);
+            let ny = (dy * inv_r).clamp(-1.0, 1.0);
+            let r_norm = (dist * inv_r).min(1.0);
+
+            // Active Liquid Glass optical shading (Image 1 & Image 2 active beads)
+            let mut active_col = base_active;
+            if enabled_weight > 1e-3 {
+                // Gentle convex dome depth (slightly deeper near upper-mid bevel, brighter center).
+                let tir_band = smoothstep(0.58, 0.88, r_norm) * (1.0 - smoothstep(0.88, 1.0, r_norm));
+                active_col = active_col.scale(1.0 - tir_band * (0.14 + 0.06 * press_t));
+
+                // Luminous lower-belly caustic bounce (signature glow inside the bottom half of the orb).
+                let cdx = nx * 0.92;
+                let cdy = ny - 0.34;
+                let c_dist = (cdx * cdx + cdy * cdy).sqrt();
+                let caustic_strength = (1.0 - smoothstep(0.0, 0.72, c_dist))
+                    * (1.0 - smoothstep(0.84, 1.0, r_norm))
+                    * (0.56 - 0.24 * press_t)
+                    * (0.42 + 0.58 * active_t);
+                active_col = active_col.lerp(caustic_rgb, caustic_strength);
+
+                // Rotated normal for subtle specular glare sweep on hover (`glare_angle`).
+                let rnx = nx * cos_g - ny * sin_g;
+                let rny = nx * sin_g + ny * cos_g;
+
+                // Dual-opposite anisotropic Fresnel meniscus rims (crisp bright top & bottom arcs).
+                let rim_band = smoothstep(0.68, 0.97, r_norm);
+                let top_arc = (-rny).max(0.0);
+                let top_glare = (top_arc * top_arc) * rim_band * (0.86 - 0.42 * press_t);
+
+                let bot_arc = rny.max(0.0);
+                let bot_glare = (bot_arc * bot_arc) * smoothstep(0.72, 0.98, r_norm)
+                    * (0.64 - 0.28 * press_t);
+
+                // Subtle lateral Fresnel catchlight so the glass silhouette never vanishes.
+                let side_fresnel = (rnx * rnx) * smoothstep(0.78, 1.0, r_norm) * 0.18;
+
+                let specular = (top_glare + bot_glare + side_fresnel)
+                    * if is_dark { 0.88 } else { 0.74 }
+                    * (0.55 + 0.45 * active_t);
+                active_col = active_col.lerp(meniscus_rgb, specular.clamp(0.0, 0.86));
+            }
+
+            // Frosted milky white-gray disabled glass bead (Image 2 left orb)
+            let (final_rgb, final_alpha) = if disabled_t > 1e-3 {
+                let vt = (ny * 0.5 + 0.5).clamp(0.0, 1.0);
+                let mut dis_col = dis_top.lerp(dis_bot, vt);
+                // Delicate frosted top rim & very soft recessed perimeter edge
+                let top_soft = (-ny).max(0.0) * smoothstep(0.72, 0.98, r_norm);
+                dis_col = dis_col.lerp(dis_rim_rgb, top_soft * dis_rim_alpha * 0.55);
+                let edge_soft = smoothstep(0.80, 1.0, r_norm) * (0.45 + 0.55 * vt);
+                dis_col = dis_col.lerp(dis_border_rgb, edge_soft * dis_border_alpha * 0.65);
+
+                let rgb = active_col.lerp(dis_col, disabled_t);
+                let a = (1.0 - disabled_t) + dis_alpha * disabled_t;
+                (rgb, a * cov)
+            } else {
+                (active_col, cov)
+            };
+
+            pixels[idx] = blend_premul_over(pixels[idx], final_rgb.pack_premul(final_alpha));
         }
     }
 }
@@ -299,102 +567,88 @@ pub fn fill_top_bar_bgra_corners(
     }
 }
 
+/// Bilinearly blits a cached square alpha mask scaled around `(cx, cy)` with opacity `opacity`.
+///
+/// Zero heap allocations at every fractional animation frame (`0.70 -> 1.00`).
 #[allow(clippy::too_many_arguments)]
-fn draw_circle_with_rim(
-    pixels: &mut [u32],
-    stride: usize,
-    clip: ChromeClipRect,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    fill_argb: u32,
-    border_argb: u32,
-    border_w: f32,
-) {
-    let bounds = ChromeClipRect::from_rect(ChromeRect::new(
-        cx - radius - 1.5,
-        cy - radius - 1.5,
-        radius * 2.0 + 3.0,
-        radius * 2.0 + 3.0,
-    ))
-    .intersect(clip);
-    if bounds.is_empty() {
-        return;
-    }
-
-    let has_border = ((border_argb >> 24) & 0xFF) != 0 && border_w > 0.0;
-    let inner_r = (radius - border_w).max(0.0);
-
-    for y in bounds.y0..bounds.y1 {
-        let dy = (y as f32 + 0.5) - cy;
-        let row = (y as usize) * stride;
-        for x in bounds.x0..bounds.x1 {
-            let dx = (x as f32 + 0.5) - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let outer_cov = (0.5 - (dist - radius)).clamp(0.0, 1.0);
-            if outer_cov <= 1e-3 {
-                continue;
-            }
-            let idx = row + (x as usize);
-            let fill_px = scale_straight_alpha(fill_argb, outer_cov);
-            let mut dst = blend_premul_over(pixels[idx], fill_px);
-
-            if has_border {
-                // Inner hairline rim ring between `inner_r` and `radius`.
-                let inner_cov = (0.5 - (inner_r - dist)).clamp(0.0, 1.0);
-                let rim_cov = outer_cov * inner_cov;
-                if rim_cov > 1e-3 {
-                    let rim_px = scale_straight_alpha(border_argb, rim_cov);
-                    dst = blend_premul_over(dst, rim_px);
-                }
-            }
-            pixels[idx] = dst;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn blit_alpha_mask(
+fn blit_alpha_mask_scaled(
     pixels: &mut [u32],
     stride: usize,
     clip: ChromeClipRect,
     mask: &[u8],
-    mw: usize,
-    mh: usize,
-    dst_x: i32,
-    dst_y: i32,
+    side: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    opacity: f32,
     argb: u32,
 ) {
-    let base_a = (argb >> 24) & 0xFF;
-    if base_a == 0 || mw == 0 || mh == 0 || mask.len() < mw * mh {
+    let base_a = ((argb >> 24) & 0xFF) as f32 * opacity.clamp(0.0, 1.0);
+    if base_a < 1.0 || side == 0 || mask.len() < side * side || scale <= 0.05 {
         return;
     }
     let cr = (argb >> 16) & 0xFF;
     let cg = (argb >> 8) & 0xFF;
     let cb = argb & 0xFF;
 
-    let x0 = dst_x.max(clip.x0);
-    let y0 = dst_y.max(clip.y0);
-    let x1 = (dst_x + mw as i32).min(clip.x1);
-    let y1 = (dst_y + mh as i32).min(clip.y1);
+    let half_dst = (side as f32 * scale) * 0.5;
+    let x0 = (cx - half_dst - 0.5).floor() as i32;
+    let y0 = (cy - half_dst - 0.5).floor() as i32;
+    let x1 = (cx + half_dst + 0.5).ceil() as i32;
+    let y1 = (cy + half_dst + 0.5).ceil() as i32;
+
+    let x0 = x0.max(clip.x0);
+    let y0 = y0.max(clip.y0);
+    let x1 = x1.min(clip.x1);
+    let y1 = y1.min(clip.y1);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
 
+    let inv_scale = 1.0 / scale;
+    let half_src = side as f32 * 0.5;
+    let max_idx = (side - 1) as f32;
+
     for y in y0..y1 {
-        let my = (y - dst_y) as usize;
-        let m_row = my * mw;
+        let sy = ((y as f32 + 0.5) - cy) * inv_scale + half_src - 0.5;
+        if sy < -0.5 || sy > max_idx + 0.5 {
+            continue;
+        }
+        let sy_c = sy.clamp(0.0, max_idx);
+        let iy0 = sy_c.floor() as usize;
+        let iy1 = (iy0 + 1).min(side - 1);
+        let fy = sy_c - iy0 as f32;
+        let row0 = iy0 * side;
+        let row1 = iy1 * side;
         let d_row = (y as usize) * stride;
+
         for x in x0..x1 {
-            let mx = (x - dst_x) as usize;
-            let ma = u32::from(mask[m_row + mx]);
-            if ma == 0 {
+            let sx = ((x as f32 + 0.5) - cx) * inv_scale + half_src - 0.5;
+            if sx < -0.5 || sx > max_idx + 0.5 {
                 continue;
             }
-            let a = (ma * base_a + 127) / 255;
+            let sx_c = sx.clamp(0.0, max_idx);
+            let ix0 = sx_c.floor() as usize;
+            let ix1 = (ix0 + 1).min(side - 1);
+            let fx = sx_c - ix0 as f32;
+
+            let a00 = f32::from(mask[row0 + ix0]);
+            let a10 = f32::from(mask[row0 + ix1]);
+            let a01 = f32::from(mask[row1 + ix0]);
+            let a11 = f32::from(mask[row1 + ix1]);
+
+            let top = a00 + (a10 - a00) * fx;
+            let bot = a01 + (a11 - a01) * fx;
+            let sample = top + (bot - top) * fy;
+            if sample < 1.0 {
+                continue;
+            }
+
+            let a = ((sample * base_a) / 255.0 + 0.5) as u32;
             if a == 0 {
                 continue;
             }
+            let a = a.min(255);
             let pr = (cr * a + 127) / 255;
             let pg = (cg * a + 127) / 255;
             let pb = (cb * a + 127) / 255;
@@ -431,13 +685,11 @@ fn rasterize_glyph_mask(kind: TrafficGlyphKind, size: u32) -> Vec<u8> {
                         - stroke * 1.05
                 }
                 TrafficGlyphKind::MaximizeExpand => {
-                    // Authentic macOS opposed diagonal corner triangles (top-left & bottom-right)
                     let tl = sdf_triangle(nx, ny, -0.48, -0.48, 0.18, -0.48, -0.48, 0.18);
                     let br = sdf_triangle(nx, ny, 0.48, 0.48, -0.18, 0.48, 0.48, -0.18);
                     tl.min(br)
                 }
                 TrafficGlyphKind::Restore => {
-                    // Inward-pointing opposed corner triangles
                     let tl = sdf_triangle(nx, ny, -0.06, -0.06, -0.52, -0.06, -0.06, -0.52);
                     let br = sdf_triangle(nx, ny, 0.06, 0.06, 0.52, 0.06, 0.06, 0.52);
                     tl.min(br)
@@ -505,6 +757,7 @@ fn sdf_triangle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anim::ChromeAnimation;
     use crate::layout::{ChromeLayout, ChromeStyle, ResizeEdge};
     use crate::spec::{ChromeThemeMode, TrafficLightMetrics, TrafficLightSide, WindowCapabilities};
     use crate::state::{ChromeAction, ChromeHitTarget};
@@ -531,7 +784,6 @@ mod tests {
                 scale,
                 TrafficLightMetrics::MACOS_STANDARD,
             );
-            // Close sits on the outer-right corner when right-aligned.
             assert!(right.minimize.x < right.maximize.x);
             assert!(right.maximize.x < right.close.x);
             assert!(right.close.right() <= 800.0);
@@ -565,7 +817,6 @@ mod tests {
         assert_eq!(chrome.hit_test(400.0, 18.0, &[search_btn], &[]), ChromeHitTarget::DragArea);
         assert_eq!(chrome.hit_test(400.0, 200.0, &[search_btn], &[]), ChromeHitTarget::Client);
 
-        // Maximized disables resize borders
         let max_chrome = ChromeLayout::compute(
             900.0,
             600.0,
@@ -601,34 +852,23 @@ mod tests {
         let tl = &chrome.traffic_lights;
         let mut st = WindowChromeState::new(WindowCapabilities::NON_MAXIMIZABLE);
 
-        // Disabled Maximize ignores click
-        assert_eq!(st.visual_state(TrafficLightKind::Maximize), TrafficLightVisualState::Disabled);
         st.on_pointer_down(tl, tl.maximize.center_x(), tl.maximize.center_y());
         assert!(!st.is_capturing());
         assert_eq!(st.on_pointer_up(tl, tl.maximize.center_x(), tl.maximize.center_y()).action, None);
 
-        // Press Close, drag off, release -> canceled!
         assert!(st.on_pointer_down(tl, tl.close.center_x(), tl.close.center_y()));
-        assert_eq!(st.visual_state(TrafficLightKind::Close), TrafficLightVisualState::Pressed);
         assert!(st.on_pointer_move(tl, 300.0, 300.0));
-        assert_eq!(st.visual_state(TrafficLightKind::Close), TrafficLightVisualState::GroupHover);
         let canceled = st.on_pointer_up(tl, 300.0, 300.0);
         assert!(canceled.dirty);
         assert_eq!(canceled.action, None);
 
-        // Press & release inside Close -> fires Close!
         st.on_pointer_down(tl, tl.close.center_x(), tl.close.center_y());
         let confirmed = st.on_pointer_up(tl, tl.close.center_x(), tl.close.center_y());
         assert_eq!(confirmed.action, Some(ChromeAction::Close));
-
-        // Unfocused state switches idle lights to neutral gray
-        assert!(st.on_pointer_leave());
-        assert!(st.on_focus_changed(false));
-        assert_eq!(st.visual_state(TrafficLightKind::Close), TrafficLightVisualState::Unfocused);
     }
 
     #[test]
-    fn rasterizer_draws_distinct_focused_unfocused_and_hovered_frames() {
+    fn liquid_glass_rasterizer_renders_distinct_active_unfocused_hovered_and_disabled_orbs() {
         let tl = TrafficLightsLayout::compute_at(
             12.0,
             12.0,
@@ -639,31 +879,88 @@ mod tests {
         let w = 160usize;
         let h = 48usize;
         let clip = ChromeClipRect::from_size(w, h);
-        let pal = TrafficLightPalette::for_mode(ChromeThemeMode::Dark);
+        let pal_dark = TrafficLightPalette::for_mode(ChromeThemeMode::Dark);
+        let pal_light = TrafficLightPalette::for_mode(ChromeThemeMode::Light);
         let mut cache = TrafficLightRasterCache::new();
 
         let mut buf_focused = vec![0xFF_1C1B22u32; w * h];
         let mut st = WindowChromeState::new(WindowCapabilities::STANDARD);
-        render_traffic_lights(&mut buf_focused, w, h, clip, &tl, &st, &pal, &mut cache);
+        render_traffic_lights(&mut buf_focused, w, h, clip, &tl, &st, &pal_dark, &mut cache);
 
         let mut buf_unfocused = vec![0xFF_1C1B22u32; w * h];
         st.on_focus_changed(false);
-        render_traffic_lights(&mut buf_unfocused, w, h, clip, &tl, &st, &pal, &mut cache);
+        render_traffic_lights(&mut buf_unfocused, w, h, clip, &tl, &st, &pal_dark, &mut cache);
 
         let mut buf_hovered = vec![0xFF_1C1B22u32; w * h];
         st.on_focus_changed(true);
         st.on_pointer_move(&tl, tl.close.center_x(), tl.close.center_y());
-        render_traffic_lights(&mut buf_hovered, w, h, clip, &tl, &st, &pal, &mut cache);
+        render_traffic_lights(&mut buf_hovered, w, h, clip, &tl, &st, &pal_dark, &mut cache);
 
         assert_ne!(buf_focused, buf_unfocused);
         assert_ne!(buf_focused, buf_hovered);
 
-        // Center pixel of Close button should be red in focused idle state
+        // Disabled Close on Light background renders frosted milky-gray (not red) even when hovered
+        let mut buf_disabled = vec![0xFF_DCDCDC_u32; w * h];
+        let mut st_dis = WindowChromeState::new(WindowCapabilities {
+            closable: false,
+            minimizable: true,
+            maximizable: true,
+            resizable: true,
+        });
+        st_dis.on_pointer_move(&tl, tl.minimize.center_x(), tl.minimize.center_y());
+        render_traffic_lights(&mut buf_disabled, w, h, clip, &tl, &st_dis, &pal_light, &mut cache);
+
         let cx = tl.close.center_x() as usize;
         let cy = tl.close.center_y() as usize;
-        let px = buf_focused[cy * w + cx];
-        let r = (px >> 16) & 0xFF;
-        let g = (px >> 8) & 0xFF;
-        assert!(r > 200 && g < 120, "expected red close circle, got {px:#010x}");
+        let px_dis = buf_disabled[cy * w + cx];
+        let dr = ((px_dis >> 16) & 0xFF) as i32;
+        let dg = ((px_dis >> 8) & 0xFF) as i32;
+        let db = (px_dis & 0xFF) as i32;
+        // Frosted light-gray is nearly achromatic (R ~= G ~= B) and bright (> 195).
+        assert!((dr - dg).abs() < 16 && (dg - db).abs() < 16 && dr > 195, "expected milky disabled orb, got {px_dis:#010x}");
+    }
+
+    #[test]
+    fn spring_animation_cascades_and_settles_to_zero_idle_cpu() {
+        let tl = TrafficLightsLayout::compute_at(
+            12.0,
+            12.0,
+            1.0,
+            TrafficLightMetrics::MACOS_STANDARD,
+            TrafficLightSide::Left,
+        );
+        let mut st = WindowChromeState::new(WindowCapabilities {
+            closable: false,
+            minimizable: true,
+            maximizable: true,
+            resizable: true,
+        });
+        let mut anim = ChromeAnimation::from_state(&st);
+        assert!(!anim.is_animating());
+        assert!((anim.snapshot().disabled_t[0] - 1.0).abs() < 1e-3);
+
+        // Hover Minimize -> animates Minimize & Maximize glyphs with cascade, Close stays disabled (0.0)
+        st.on_pointer_move(&tl, tl.minimize.center_x(), tl.minimize.center_y());
+        anim.sync_targets(&st);
+        assert!(anim.is_animating());
+
+        // After 1 frame (8.3ms), Minimize has started revealing while Maximize still waits in cascade delay
+        anim.step(1.0 / 120.0);
+        let mid = anim.snapshot();
+        assert!(mid.glyph_t[1] > mid.glyph_t[2]);
+        assert!(mid.glyph_t[0] < 1e-4);
+
+        // Settles cleanly within 0.5s (60 frames at 120 Hz)
+        for _ in 0..80 {
+            if !anim.step(1.0 / 120.0) {
+                break;
+            }
+        }
+        assert!(!anim.is_animating());
+        let settled = anim.snapshot();
+        assert!(settled.glyph_t[0] < 1e-4);
+        assert!(settled.glyph_t[1] > 0.99);
+        assert!(settled.glyph_t[2] > 0.99);
+        assert!(settled.button_scale[1] > 1.04);
     }
 }

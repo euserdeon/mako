@@ -10,15 +10,18 @@
 //! Zero OS dependencies so every Mako native app (`mako-finder`, future `mako-settings`, etc.)
 //! and the optional third-party Win32 titlebar decorator DLL share pixel-identical traffic lights.
 
+pub mod anim;
 pub mod layout;
 pub mod raster;
 pub mod spec;
 pub mod state;
 
+pub use anim::{ChromeAnimSnapshot, ChromeAnimation, ChromeSpring};
 pub use layout::{ChromeLayout, ChromeStyle, ResizeEdge, TrafficLightsLayout};
 pub use raster::{
     TrafficGlyphKind, TrafficLightRasterCache, blend_premul_over, fill_rounded_top_bar_bgra,
-    fill_top_bar_bgra_corners, render_traffic_lights, straight_to_premul,
+    fill_top_bar_bgra_corners, render_traffic_lights, render_traffic_lights_animated,
+    straight_to_premul,
 };
 pub use spec::{
     ChromeClipRect, ChromeRect, ChromeThemeMode, TrafficLightButtonColors, TrafficLightKind,

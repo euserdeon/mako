@@ -1797,6 +1797,7 @@ mod windows_finder {
                 FinderWindowEvent::FocusChanged(focused) => {
                     let effects = self.controller.handle_input(UiInput::FocusChanged(focused));
                     self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::MouseMove { x, y, mods } => {
@@ -1806,11 +1807,13 @@ mod windows_finder {
                         mods: to_mods(mods),
                     });
                     self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::MouseLeave => {
                     let effects = self.controller.handle_input(UiInput::PointerLeave);
                     self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::MouseDown { x, y, button, mods } => {
@@ -1844,6 +1847,7 @@ mod windows_finder {
                         mods: to_mods(mods),
                     });
                     self.dispatch_effects(window, effects);
+                    self.ensure_animation_timer(window);
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::DoubleClick { x, y, mods } => {

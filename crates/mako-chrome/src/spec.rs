@@ -132,26 +132,38 @@ pub enum TrafficLightSide {
     Right,
 }
 
-/// Straight-alpha `0xAARRGGBB` color set for a single traffic light button.
+/// Straight-alpha `0xAARRGGBB` optical color set for a single Liquid Glass traffic light orb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrafficLightButtonColors {
+    /// Rich gel-glass core fill (`0xFF_RRGGBB`).
     pub fill: u32,
+    /// Luminous lower-belly caustic bounce glow (`0xFF_RRGGBB`).
+    pub caustic: u32,
+    /// Tinted meniscus specular highlight (`0xFF_RRGGBB`).
+    pub meniscus: u32,
+    /// Subtle colored halo/border tint (`0xAA_RRGGBB`).
     pub border: u32,
+    /// Compressed core fill while pressed (`0xFF_RRGGBB`).
     pub pressed_fill: u32,
     pub pressed_border: u32,
     pub glyph: u32,
 }
 
-/// Complete color palette for Mako traffic lights in Light or Dark mode.
+/// Complete Liquid Glass color palette for Mako traffic lights in Light or Dark mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrafficLightPalette {
+    pub is_dark_surface: bool,
     pub close: TrafficLightButtonColors,
     pub minimize: TrafficLightButtonColors,
     pub maximize: TrafficLightButtonColors,
     pub unfocused_fill: u32,
     pub unfocused_border: u32,
-    pub disabled_fill: u32,
+    /// Frosted milky/white-gray disabled top tone (for non-closable / modal-blocked windows).
+    pub disabled_top: u32,
+    /// Frosted milky/white-gray disabled bottom tone.
+    pub disabled_bottom: u32,
     pub disabled_border: u32,
+    pub disabled_rim: u32,
 }
 
 impl TrafficLightPalette {
@@ -163,65 +175,84 @@ impl TrafficLightPalette {
         }
     }
 
-    /// Reference-matched macOS Tahoe Dark palette.
+    /// Reference-matched macOS Tahoe Liquid Glass Dark palette.
     pub const fn dark() -> Self {
         Self {
+            is_dark_surface: true,
             close: TrafficLightButtonColors {
-                fill: 0xFF_FF5F57,
-                border: 0x50_E0443E,
-                pressed_fill: 0xFF_C9443D,
+                fill: 0xFF_FA4E46,
+                caustic: 0xFF_FF8A7E,
+                meniscus: 0xFF_FFE2DE,
+                border: 0x58_FF6B63,
+                pressed_fill: 0xFF_C43B35,
                 pressed_border: 0x60_A1322C,
-                glyph: 0xD4_4D0000,
+                glyph: 0xDC_4A0000,
             },
             minimize: TrafficLightButtonColors {
-                fill: 0xFF_FEBC2E,
-                border: 0x50_DEA123,
-                pressed_fill: 0xFF_C7911F,
+                fill: 0xFF_FBB418,
+                caustic: 0xFF_FFE468,
+                meniscus: 0xFF_FFF4C8,
+                border: 0x58_FFC845,
+                pressed_fill: 0xFF_C48B16,
                 pressed_border: 0x60_9F7216,
-                glyph: 0xD4_6E3B00,
+                glyph: 0xDC_6B3800,
             },
             maximize: TrafficLightButtonColors {
-                fill: 0xFF_28C840,
-                border: 0x50_1AAB29,
-                pressed_fill: 0xFF_1E9A31,
+                fill: 0xFF_20C43A,
+                caustic: 0xFF_7AFF7E,
+                meniscus: 0xFF_DCFFE0,
+                border: 0x58_42E05A,
+                pressed_fill: 0xFF_18942B,
                 pressed_border: 0x60_157824,
-                glyph: 0xD4_004D00,
+                glyph: 0xDC_004A00,
             },
-            unfocused_fill: 0xFF_4B4B52,
-            unfocused_border: 0x30_FFFFFF,
-            disabled_fill: 0x66_4B4B52,
-            disabled_border: 0x24_FFFFFF,
+            unfocused_fill: 0xFF_4F5058,
+            unfocused_border: 0x38_FFFFFF,
+            disabled_top: 0xD0_686B74,
+            disabled_bottom: 0xC8_4D5058,
+            disabled_border: 0x32_FFFFFF,
+            disabled_rim: 0x42_FFFFFF,
         }
     }
 
-    /// Reference-matched macOS Tahoe Light palette.
+    /// Reference-matched macOS Tahoe Liquid Glass Light palette (with milky frosted disabled orb).
     pub const fn light() -> Self {
         Self {
+            is_dark_surface: false,
             close: TrafficLightButtonColors {
-                fill: 0xFF_FF5F57,
-                border: 0x48_E0443E,
-                pressed_fill: 0xFF_D64740,
+                fill: 0xFF_FA524A,
+                caustic: 0xFF_FF8F84,
+                meniscus: 0xFF_FFE6E2,
+                border: 0x50_FF6259,
+                pressed_fill: 0xFF_CE4039,
                 pressed_border: 0x58_AE342E,
-                glyph: 0xD8_4D0000,
+                glyph: 0xDC_4D0000,
             },
             minimize: TrafficLightButtonColors {
-                fill: 0xFF_FEBC2E,
-                border: 0x48_DEA123,
-                pressed_fill: 0xFF_D49B1E,
+                fill: 0xFF_FBB81E,
+                caustic: 0xFF_FFE674,
+                meniscus: 0xFF_FFF6D2,
+                border: 0x50_F5B82E,
+                pressed_fill: 0xFF_CE931A,
                 pressed_border: 0x58_A87914,
-                glyph: 0xD8_6E3B00,
+                glyph: 0xDC_6E3B00,
             },
             maximize: TrafficLightButtonColors {
-                fill: 0xFF_28C840,
-                border: 0x48_1AAB29,
-                pressed_fill: 0xFF_1EA632,
+                fill: 0xFF_24C83E,
+                caustic: 0xFF_86FF8A,
+                meniscus: 0xFF_E0FFE4,
+                border: 0x50_3CD854,
+                pressed_fill: 0xFF_1C9C30,
                 pressed_border: 0x58_168226,
-                glyph: 0xD8_004D00,
+                glyph: 0xDC_004D00,
             },
-            unfocused_fill: 0xFF_D0D2D8,
+            unfocused_fill: 0xFF_CACCD4,
             unfocused_border: 0x26_000000,
-            disabled_fill: 0x70_D0D2D8,
-            disabled_border: 0x1C_000000,
+            // Milky frosted light-gray orb matching the disabled reference image on light surfaces.
+            disabled_top: 0xEC_EAECEF,
+            disabled_bottom: 0xE6_D7D9DF,
+            disabled_border: 0x22_000000,
+            disabled_rim: 0x88_FFFFFF,
         }
     }
 

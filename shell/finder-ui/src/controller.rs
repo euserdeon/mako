@@ -10,7 +10,9 @@ use finder_core::{
     DragState, DriveConnectionState, DropTarget, FileEntry, FinderLocation, FinderModel,
     QuickLookContent, QuickLookState, RenameState, TagColor, ViewMode,
 };
-use mako_chrome::{ChromeAction, ChromeHitTarget, WindowCapabilities, WindowChromeState};
+use mako_chrome::{
+    ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
+};
 use shell_ui::RectF;
 
 use crate::hit_test::{FinderHitTarget, hit_test};
@@ -27,7 +29,8 @@ impl DirtyRegion {
     pub const TOOLBAR: Self = Self(1 << 1);
     pub const CONTENT: Self = Self(1 << 2);
     pub const STATUS: Self = Self(1 << 3);
-    pub const FULL: Self = Self(0x0F);
+    pub const TRAFFIC_LIGHTS: Self = Self(1 << 4);
+    pub const FULL: Self = Self(0x1F);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -243,6 +246,7 @@ pub struct FinderController {
     pub miller_scroll_x: SmoothScroller,
     pub hovered: FinderHitTarget,
     pub chrome: WindowChromeState,
+    pub chrome_anim: ChromeAnimation,
     pub cursor_shape: CursorShape,
     pub marquee_rect: Option<RectF>,
     /// Smooth continuous animation phase (radians) for loading/connecting spinners.
@@ -268,6 +272,9 @@ impl FinderController {
             miller_scroll_x: SmoothScroller::new(),
             hovered: FinderHitTarget::None,
             chrome: WindowChromeState::new(WindowCapabilities::STANDARD),
+            chrome_anim: ChromeAnimation::from_state(&WindowChromeState::new(
+                WindowCapabilities::STANDARD,
+            )),
             cursor_shape: CursorShape::Arrow,
             marquee_rect: None,
             spinner_phase: 0.0,
@@ -307,24 +314,33 @@ impl FinderController {
         self.sidebar_scroll.is_animating()
             || self.content_scroll.is_animating()
             || self.miller_scroll_x.is_animating()
+            || self.chrome_anim.is_animating()
             || self.model.active_tab().is_loading
             || self.model.any_drive_connecting()
     }
 
-    /// Advances smooth scroll springs, scrollbar fades, and connecting spinners.
+    /// Advances smooth scroll springs, Liquid Glass traffic light springs, and connecting spinners.
     pub fn step_animations(&mut self, dt: f32) -> bool {
         let mut moving = false;
+        let mut layout_dirty = false;
         if self.sidebar_scroll.step(dt) {
             moving = true;
+            layout_dirty = true;
             self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
         }
         if self.content_scroll.step(dt) {
             moving = true;
+            layout_dirty = true;
             self.dirty = self.dirty.union(DirtyRegion::CONTENT);
         }
         if self.miller_scroll_x.step(dt) {
             moving = true;
+            layout_dirty = true;
             self.dirty = self.dirty.union(DirtyRegion::CONTENT);
+        }
+        if self.chrome_anim.step(dt) {
+            moving = true;
+            self.dirty = self.dirty.union(DirtyRegion::TRAFFIC_LIGHTS);
         }
         let tab_loading = self.model.active_tab().is_loading;
         let drive_connecting = self.model.any_drive_connecting();
@@ -338,7 +354,7 @@ impl FinderController {
                 self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
             }
         }
-        if moving {
+        if layout_dirty {
             self.recompute_layout();
         }
         moving
@@ -397,7 +413,8 @@ impl FinderController {
     pub fn set_maximized(&mut self, maximized: bool) {
         if self.chrome.on_maximized_changed(maximized) {
             self.layout.chrome.maximized = maximized;
-            self.mark_dirty(DirtyRegion::SIDEBAR);
+            self.chrome_anim.sync_targets(&self.chrome);
+            self.mark_dirty(DirtyRegion::TRAFFIC_LIGHTS);
         }
     }
 
@@ -435,6 +452,9 @@ impl FinderController {
             }
             UiInput::FocusChanged(focused) => {
                 let chrome_dirty = self.chrome.on_focus_changed(focused);
+                if chrome_dirty {
+                    self.chrome_anim.sync_targets(&self.chrome);
+                }
                 if self.model.window_focused != focused || chrome_dirty {
                     self.model.window_focused = focused;
                     self.mark_dirty(DirtyRegion::FULL);
@@ -442,6 +462,9 @@ impl FinderController {
             }
             UiInput::PointerLeave => {
                 let chrome_dirty = self.chrome.on_pointer_leave();
+                if chrome_dirty {
+                    self.chrome_anim.sync_targets(&self.chrome);
+                }
                 if self.hovered != FinderHitTarget::None || chrome_dirty {
                     self.hovered = FinderHitTarget::None;
                     self.cursor_shape = CursorShape::Arrow;
@@ -589,6 +612,9 @@ impl FinderController {
         let next_hover = hit_test(&self.layout, x, y);
         let chrome_dirty = self.chrome.on_pointer_move(&self.layout.traffic_lights, x, y)
             | self.chrome.on_alt_changed(mods.alt);
+        if chrome_dirty {
+            self.chrome_anim.sync_targets(&self.chrome);
+        }
         self.cursor_shape = match next_hover {
             FinderHitTarget::SidebarResizeHandle
             | FinderHitTarget::ListColumnDivider(_)
@@ -600,7 +626,7 @@ impl FinderController {
         if next_hover != self.hovered || chrome_dirty {
             let dirty = region_for_hit(self.hovered).union(region_for_hit(next_hover));
             let dirty = if chrome_dirty {
-                dirty.union(DirtyRegion::SIDEBAR)
+                dirty.union(DirtyRegion::TRAFFIC_LIGHTS)
             } else {
                 dirty
             };
@@ -674,7 +700,8 @@ impl FinderController {
             }
             FinderHitTarget::TrafficLight(_) => {
                 if self.chrome.on_pointer_down(&self.layout.traffic_lights, x, y) {
-                    self.mark_dirty(DirtyRegion::SIDEBAR);
+                    self.chrome_anim.sync_targets(&self.chrome);
+                    self.mark_dirty(DirtyRegion::TRAFFIC_LIGHTS);
                 }
             }
             FinderHitTarget::SidebarResizeHandle => {
@@ -953,7 +980,8 @@ impl FinderController {
         if self.chrome.is_capturing() {
             let upd = self.chrome.on_pointer_up(&self.layout.traffic_lights, x, y);
             if upd.dirty {
-                self.mark_dirty(DirtyRegion::SIDEBAR);
+                self.chrome_anim.sync_targets(&self.chrome);
+                self.mark_dirty(DirtyRegion::TRAFFIC_LIGHTS);
             }
             if let Some(action) = upd.action {
                 match action {
@@ -1962,11 +1990,11 @@ fn rects_intersect(a: RectF, b: RectF) -> bool {
 
 fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
     match hit {
-        FinderHitTarget::None => DirtyRegion::NONE,
-        FinderHitTarget::TrafficLight(_)
-        | FinderHitTarget::SidebarResizeHandle
-        | FinderHitTarget::SidebarItem { .. }
-        | FinderHitTarget::SidebarBackground => DirtyRegion::SIDEBAR,
+        FinderHitTarget::None | FinderHitTarget::SidebarBackground => DirtyRegion::NONE,
+        FinderHitTarget::TrafficLight(_) => DirtyRegion::TRAFFIC_LIGHTS,
+        FinderHitTarget::SidebarResizeHandle | FinderHitTarget::SidebarItem { .. } => {
+            DirtyRegion::SIDEBAR
+        }
         FinderHitTarget::ToolbarBack
         | FinderHitTarget::ToolbarForward
         | FinderHitTarget::ToolbarViewIcons

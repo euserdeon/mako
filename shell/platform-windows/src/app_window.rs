@@ -614,6 +614,7 @@ impl MakoAppWindow {
                 .present_overlay_solid_mask(
                     rect,
                     pixels,
+                    dirty_rects,
                     &mut self.backdrop_mask,
                     &mut self.backdrop_mask_ready,
                 )

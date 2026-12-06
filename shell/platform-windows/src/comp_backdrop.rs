@@ -397,12 +397,16 @@ impl HostBackdrop {
         Ok(())
     }
 
-    /// Presents a premultiplied-BGRA foreground `overlay` over a full-window opaque backdrop mask,
-    /// re-uploading the mask surface only on first frame or window resize (zero steady-state allocs).
+    /// Presents dirty rectangles from a premultiplied-BGRA foreground `overlay` over a full-window
+    /// opaque backdrop mask, re-uploading the mask surface only on first frame or window resize.
+    ///
+    /// Uses partial `BeginDraw(Some(&dirty_rect))` uploads whenever a small region (such as traffic
+    /// light hover animation) changed instead of re-uploading the entire multi-megabyte framebuffer.
     pub(crate) fn present_overlay_solid_mask(
         &mut self,
         rect: ScreenRect,
         overlay: &[u32],
+        dirty_rects: &[ScreenRect],
         mask_scratch: &mut Vec<u32>,
         mask_ready: &mut bool,
     ) -> Result<()> {
@@ -419,6 +423,7 @@ impl HostBackdrop {
             self.size = size;
             *mask_ready = false;
         }
+        let need_full_overlay = resized || !*mask_ready || dirty_rects.is_empty();
         if !*mask_ready {
             if mask_scratch.len() != total {
                 mask_scratch.resize(total, 0xFFFF_FFFF);
@@ -428,7 +433,19 @@ impl HostBackdrop {
             self.mask_surface.upload(size, mask_scratch)?;
             *mask_ready = true;
         }
-        self.overlay_surface.upload(size, overlay)?;
+        if need_full_overlay
+            || dirty_rects
+                .iter()
+                .any(|r| r.width >= size.Width && r.height >= size.Height)
+        {
+            self.overlay_surface.upload(size, overlay)?;
+        } else {
+            for &dr in dirty_rects {
+                if !dr.is_empty() {
+                    self.overlay_surface.upload_rect(size, overlay, dr)?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -471,20 +488,49 @@ impl DrawingSurface {
     }
 
     fn upload(&self, size: SizeInt32, pixels: &[u32]) -> Result<()> {
+        self.upload_rect(
+            size,
+            pixels,
+            ScreenRect::new(0, 0, size.Width, size.Height),
+        )
+    }
+
+    fn upload_rect(&self, full_size: SizeInt32, pixels: &[u32], dirty: ScreenRect) -> Result<()> {
+        let x0 = dirty.x.clamp(0, full_size.Width);
+        let y0 = dirty.y.clamp(0, full_size.Height);
+        let x1 = dirty.right().clamp(0, full_size.Width);
+        let y1 = dirty.bottom().clamp(0, full_size.Height);
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(());
+        }
+        let is_full = x0 == 0 && y0 == 0 && x1 == full_size.Width && y1 == full_size.Height;
+        let update_rc = windows::Win32::Foundation::RECT {
+            left: x0,
+            top: y0,
+            right: x1,
+            bottom: y1,
+        };
         let mut offset = POINT::default();
-        // SAFETY: BeginDraw returns a texture for this update, valid until the matching EndDraw.
-        let surface = unsafe { self.interop.BeginDraw::<IDXGISurface>(None, &mut offset) }
-            .map_err(|error| draw_error("BeginDraw", error))?;
+        // SAFETY: BeginDraw returns a texture for this update rect, valid until matching EndDraw.
+        let surface = unsafe {
+            self.interop.BeginDraw::<IDXGISurface>(
+                if is_full { None } else { Some(&raw const update_rc) },
+                &mut offset,
+            )
+        }
+        .map_err(|error| draw_error("BeginDraw", error))?;
         let copy = (|| {
             let left =
                 u32::try_from(offset.x).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
             let top =
                 u32::try_from(offset.y).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
+            let dw = (x1 - x0) as u32;
+            let dh = (y1 - y0) as u32;
             let region = D3D11_BOX {
                 left,
                 top,
-                right: left + size.Width as u32,
-                bottom: top + size.Height as u32,
+                right: left + dw,
+                bottom: top + dh,
                 front: 0,
                 back: 1,
             };
@@ -509,12 +555,17 @@ impl DrawingSurface {
                 };
                 let device = texture.GetDevice()?;
                 let context = device.GetImmediateContext()?;
-                let pitch = (size.Width as u32).checked_mul(4).ok_or(E_INVALIDARG)?;
+                let stride = full_size.Width as usize;
+                let pitch = (full_size.Width as u32).checked_mul(4).ok_or(E_INVALIDARG)?;
+                let start_idx = (y0 as usize) * stride + (x0 as usize);
+                if start_idx >= pixels.len() {
+                    return Err(E_INVALIDARG.into());
+                }
                 context.UpdateSubresource(
                     &texture,
                     subresource,
                     Some(&region),
-                    pixels.as_ptr().cast(),
+                    pixels.as_ptr().add(start_idx).cast(),
                     pitch,
                     0,
                 );

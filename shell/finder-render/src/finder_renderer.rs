@@ -8,7 +8,7 @@ use finder_core::{
     format_macos_date, format_status_bar,
 };
 use finder_ui::{DirtyRegion, FinderController, FinderHitTarget};
-use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights};
+use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
@@ -121,6 +121,53 @@ impl FinderRenderer {
             }
             self.render_sidebar(&mut sub, ctx);
             push_clip_rect(&mut present_rects, clip);
+        } else if effective_dirty.contains(DirtyRegion::TRAFFIC_LIGHTS) {
+            // Fast micro-repaint strictly for the ~84x28 traffic light cluster: avoids redrawing
+            // the entire floating sidebar shadow, rounded card, icons, and labels at 120 Hz.
+            let pad = (5.0 * s).ceil();
+            let grp = layout.traffic_lights.group_rect;
+            let r = RectF::new(
+                (grp.x - pad).max(layout.sidebar_rect.x + 2.0 * s),
+                (grp.y - pad).max(layout.sidebar_rect.y + 2.0 * s),
+                grp.width + pad * 2.0,
+                grp.height + pad * 2.0,
+            );
+            let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
+            if !clip.is_empty() {
+                let sidebar_fill = if ctx.glass_backdrop {
+                    match theme.mode {
+                        finder_core::FinderThemeMode::Dark => 0x54_24242C,
+                        finder_core::FinderThemeMode::Light => 0x6E_FFFFFF,
+                    }
+                } else {
+                    theme.sidebar_bg
+                };
+                let premul_bg = mako_chrome::straight_to_premul(sidebar_fill);
+                let sub = canvas.with_clip(clip);
+                for y in clip.y0..clip.y1 {
+                    let row = (y as usize) * sub.width;
+                    sub.pixels[row + clip.x0 as usize..row + clip.x1 as usize].fill(premul_bg);
+                }
+                let tl_clip = ChromeClipRect {
+                    x0: clip.x0,
+                    y0: clip.y0,
+                    x1: clip.x1,
+                    y1: clip.y1,
+                };
+                let anim_snap = ctrl.chrome_anim.snapshot();
+                render_traffic_lights_animated(
+                    sub.pixels,
+                    sub.width,
+                    sub.height,
+                    tl_clip,
+                    &layout.traffic_lights,
+                    &ctrl.chrome,
+                    &anim_snap,
+                    &theme.traffic_lights,
+                    &mut self.traffic_cache,
+                );
+                push_clip_rect(&mut present_rects, clip);
+            }
         }
 
         if effective_dirty.contains(DirtyRegion::TOOLBAR) {
@@ -202,13 +249,15 @@ impl FinderRenderer {
             x1: canvas.clip.x1,
             y1: canvas.clip.y1,
         };
-        render_traffic_lights(
+        let anim_snap = ctrl.chrome_anim.snapshot();
+        render_traffic_lights_animated(
             canvas.pixels,
             canvas.width,
             canvas.height,
             clip,
             &layout.traffic_lights,
             &ctrl.chrome,
+            &anim_snap,
             &theme.traffic_lights,
             &mut self.traffic_cache,
         );
