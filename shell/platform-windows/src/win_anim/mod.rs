@@ -47,9 +47,9 @@ use crate::taskbar::update_recovery_min_animate;
 use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
 
 use capture::{
-    BackdropCapturer, CachedSnapshot, GpuTexture, PendingWgcSession, SnapshotCache,
+    BackdropCapturer, CachedSnapshot, GpuTexture, LiveWindowCapture, PendingWgcSession, SnapshotCache,
     copy_window_frame_to_gpu, create_winrt_d3d_device, extended_frame_bounds,
-    is_fullscreen_or_game, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
+    is_fullscreen_or_game, is_window_cloaked, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
 };
 use hooks::{AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events};
 use renderer::{
@@ -681,6 +681,7 @@ fn worker_main(
     let mut batch_hides: Vec<isize> = Vec::with_capacity(8);
     let mut in_flight: Vec<InFlightCapture> = Vec::with_capacity(6);
     let mut deferred_fg_capture: Option<(isize, Instant)> = None;
+    let mut live: Option<LiveWindowCapture> = None;
     let mut recently_dock_minimized: HashMap<isize, Instant> = HashMap::new();
     let mut recently_restored: HashMap<isize, Instant> = HashMap::new();
     let mut active_fg_hwnd: isize = 0;
@@ -811,6 +812,7 @@ fn worker_main(
                         &mut cache,
                         &cached_hwnds,
                         &mut in_flight,
+                        live.as_mut().filter(|cap| cap.hwnd == raw),
                         &mut renderer,
                     ) {
                         next_frame_at = Some(Instant::now() + frame_period);
@@ -835,6 +837,7 @@ fn worker_main(
                         &mut cache,
                         &cached_hwnds,
                         &mut in_flight,
+                        live.as_mut().filter(|cap| cap.hwnd == raw),
                         &mut renderer,
                     ) {
                         next_frame_at = Some(Instant::now() + frame_period);
@@ -869,6 +872,13 @@ fn worker_main(
         hook_events.clear();
         batch_hides.clear();
         drain_hook_events(&mut hook_events);
+        // An app minimizing, hiding or closing its window on its own: save what the live capture
+        // last saw of it before anything reads the snapshot.
+        if let Some(cap) = live.as_mut()
+            && hook_events.iter().any(|ev| ends_window_frames(ev, cap.hwnd))
+        {
+            copy_live_frame(cap, &winrt_device, &mut cache, &cached_hwnds, &renderer);
+        }
         for ev in hook_events.drain(..) {
             handle_hook_event(
                 ev,
@@ -963,6 +973,19 @@ fn worker_main(
             );
         }
 
+        // 5b. Keep the live capture on the foreground window and its snapshot fresh.
+        tend_live_capture(
+            &mut live,
+            active_fg_hwnd,
+            settings,
+            &winrt_device,
+            &wake,
+            &mut registry,
+            &mut cache,
+            &cached_hwnds,
+            &renderer,
+        );
+
         // 6. Complete any ready or timed-out one-shot WGC captures.
         poll_in_flight_captures(
             now,
@@ -1031,8 +1054,10 @@ fn worker_main(
             &renderer,
             &in_flight,
             deferred_fg_capture,
+            live.as_ref().and_then(LiveWindowCapture::due),
         );
     }
+    drop(live);
 
     // Drain any pending callbacks on shutdown so windows aren't left un-restored/un-minimized.
     for mut cap in in_flight.drain(..) {
@@ -1077,6 +1102,7 @@ fn wait_next_cycle(
     renderer: &OverlayRenderer,
     in_flight: &[InFlightCapture],
     deferred_fg: Option<(isize, Instant)>,
+    live_due: Option<Instant>,
 ) {
     let mut handles = [HANDLE::default(); 2];
     let mut count = 0usize;
@@ -1103,6 +1129,9 @@ fn wait_next_cycle(
         let mut next_due: Option<Instant> = renderer.idle_release_deadline();
         if let Some((_, fg_due)) = deferred_fg {
             next_due = Some(next_due.map_or(fg_due, |a| a.min(fg_due)));
+        }
+        if let Some(due) = live_due {
+            next_due = Some(next_due.map_or(due, |a| a.min(due)));
         }
         for cap in in_flight {
             let due = match &cap.purpose {
@@ -1388,6 +1417,7 @@ fn caption_hold(
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
     in_flight: &mut Vec<InFlightCapture>,
+    live: Option<&mut LiveWindowCapture>,
     renderer: &mut OverlayRenderer,
 ) -> bool {
     use caption::CaptionButton;
@@ -1396,13 +1426,23 @@ fn caption_hold(
     if !minimize && !close {
         return false;
     }
-    let fresh = cache
-        .peek(raw)
-        .is_some_and(|s| s.captured_at.elapsed() <= CAPTION_SNAPSHOT_FRESH);
+    // A live capture already holds the window's newest frame (it gets one on every change).
+    let live_ready = live.as_ref().is_some_and(|cap| cap.copied_at.is_some());
+    let fresh = live_ready
+        || cache
+            .peek(raw)
+            .is_some_and(|s| s.captured_at.elapsed() <= CAPTION_SNAPSHOT_FRESH);
     if !fresh {
         schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
     }
     finish_cache_refresh_now(raw, capture_wait, in_flight, cache, cached_hwnds, renderer);
+    if let Some(cap) = live {
+        let hwnd = HWND(raw as *mut c_void);
+        if let (Some(win_rc), Some(ext_rc)) = (raw_window_rect(hwnd), extended_frame_bounds(hwnd)) {
+            cap.last_rects = Some((win_rc, ext_rc));
+        }
+        copy_live_frame(cap, winrt_device, cache, cached_hwnds, renderer);
+    }
     let (watch, hold_for) = match button {
         Some(CaptionButton::Minimize) => (HoldWatch::Minimize, CAPTION_MINIMIZE_HOLD),
         Some(CaptionButton::Close) => (HoldWatch::Close, CAPTION_CLOSE_HOLD),
@@ -1993,6 +2033,110 @@ fn schedule_live_secondary_capture(
                 deadline: Instant::now() + Duration::from_millis(160),
             },
         });
+    }
+}
+
+/// Whether `ev` is the window `raw` leaving the screen (minimized, hidden or destroyed): its
+/// live capture gets no more frames after it.
+fn ends_window_frames(ev: &HookEvent, raw: isize) -> bool {
+    matches!(
+        *ev,
+        HookEvent::MinimizeStart(h) | HookEvent::Hide(h) | HookEvent::Cloaked(h) | HookEvent::Destroy(h)
+            if h == raw
+    )
+}
+
+/// Points the live capture at the foreground window (or stops it when there is none worth
+/// watching), and copies its newest frame into the snapshot cache when one is due.
+#[allow(clippy::too_many_arguments)]
+fn tend_live_capture(
+    live: &mut Option<LiveWindowCapture>,
+    active_fg_hwnd: isize,
+    settings: WindowAnimationSettings,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &OverlayRenderer,
+) {
+    let wanted = (settings.genie_active() || settings.top_scale_active()) && active_fg_hwnd != 0;
+    let fg = HWND(active_fg_hwnd as *mut c_void);
+    // SAFETY: Read-only window state queries.
+    let on_screen = wanted
+        && unsafe { IsWindow(Some(fg)) }.as_bool()
+        && !unsafe { IsIconic(fg) }.as_bool()
+        && !is_window_cloaked(fg);
+    if live.as_ref().is_some_and(|cap| !on_screen || cap.hwnd != active_fg_hwnd) {
+        *live = None;
+    }
+    if !on_screen {
+        return;
+    }
+    if live.is_none() {
+        let Some(meta) = registry.refresh_if_eligible(fg).cloned() else {
+            return;
+        };
+        if meta.is_minimized || is_fullscreen_or_game(fg, meta.extended_bounds, monitor_bounds_for_hwnd(fg)) {
+            return;
+        }
+        match LiveWindowCapture::start(winrt_device, fg, wake) {
+            Ok(cap) => *live = Some(cap),
+            Err(_) => return,
+        }
+    }
+    let Some(cap) = live.as_mut() else {
+        return;
+    };
+    let Some(due) = cap.due() else {
+        return;
+    };
+    // The window changed: note where it is now, for a copy made once it has left the screen.
+    let (Some(win_rc), Some(ext_rc)) = (raw_window_rect(fg), extended_frame_bounds(fg)) else {
+        return;
+    };
+    cap.last_rects = Some((win_rc, ext_rc));
+    if Instant::now() < due || renderer.has_active_for(cap.hwnd) {
+        return;
+    }
+    // A window that went fullscreen (a game, a video) is not worth copying many times a second.
+    if is_fullscreen_or_game(fg, ext_rc, monitor_bounds_for_hwnd(fg)) {
+        *live = None;
+        return;
+    }
+    copy_live_frame(cap, winrt_device, cache, cached_hwnds, renderer);
+}
+
+/// Copies the live capture's newest frame into the snapshot cache, if the window changed since
+/// the last copy and the frame shows it whole at its current size.
+fn copy_live_frame(
+    cap: &mut LiveWindowCapture,
+    winrt_device: &IDirect3DDevice,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &OverlayRenderer,
+) {
+    if cap.due().is_none() {
+        return;
+    }
+    let Some((win_rc, ext_rc)) = cap.last_rects else {
+        return;
+    };
+    let device = renderer.dcomp().device().clone();
+    let context = renderer.dcomp().immediate_context().clone();
+    if let Some(tex) = cap.copy_latest(winrt_device, &device, &context, win_rc, ext_rc) {
+        let now = Instant::now();
+        cache.insert(
+            cap.hwnd,
+            CachedSnapshot {
+                texture: tex,
+                extended_bounds: ext_rc,
+                is_minimized: false,
+                captured_at: now,
+                last_used_at: now,
+            },
+        );
+        sync_cached_hwnd_set(cached_hwnds, cache);
     }
 }
 

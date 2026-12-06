@@ -10,6 +10,7 @@ use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
@@ -255,6 +256,149 @@ impl PendingWgcSession {
 impl Drop for PendingWgcSession {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+/// A capture of the foreground window kept running, so a minimize or close the app does on
+/// its own (no click or shortcut the shell could see coming) still animates the window as it
+/// looked a moment ago. Each new frame replaces the one held before (nothing is copied, the
+/// frame just returns to the pool); the worker copies the held frame into the snapshot cache
+/// at most every `LIVE_SNAPSHOT_INTERVAL`, and only when the window has changed. A window that
+/// does not change delivers no frames, so this costs nothing while the desktop is still.
+pub(crate) struct LiveWindowCapture {
+    pub(crate) hwnd: isize,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    token: i64,
+    latest: Arc<std::sync::Mutex<Option<Direct3D11CaptureFrame>>>,
+    dirty: Arc<AtomicBool>,
+    pool_size: SizeInt32,
+    /// When the held frame was last copied into the cache.
+    pub(crate) copied_at: Option<Instant>,
+    /// The window's rect and visible frame, read while it was last on screen (a window that is
+    /// minimizing or closing no longer has them).
+    pub(crate) last_rects: Option<(ScreenRect, ScreenRect)>,
+}
+
+/// Longest gap between two copies of the live foreground frame into the snapshot cache.
+pub(crate) const LIVE_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(300);
+
+impl LiveWindowCapture {
+    pub(crate) fn start(
+        winrt_device: &IDirect3DDevice,
+        hwnd: HWND,
+        wake: &Arc<WakeEvent>,
+    ) -> windows::core::Result<Self> {
+        let item = create_capture_item_for_window(hwnd)?;
+        let size = item.Size()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err(E_FAIL.into());
+        }
+        // Two buffers: one held here, one for the compositor to draw the next frame into.
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )?;
+        let session = pool.CreateCaptureSession(&item)?;
+        session.SetIsBorderRequired(false)?;
+        let _ = session.SetIsCursorCaptureEnabled(false);
+
+        let latest = Arc::new(std::sync::Mutex::new(None));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let (latest_cb, dirty_cb, wake_cb) = (Arc::clone(&latest), Arc::clone(&dirty), Arc::clone(wake));
+        let token = pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
+            move |pool, _| {
+                let Some(pool) = pool.as_ref() else {
+                    return Ok(());
+                };
+                // Keep only the newest frame; the one it replaces goes back to the pool.
+                let mut newest = None;
+                while let Ok(frame) = pool.TryGetNextFrame() {
+                    newest = Some(frame);
+                }
+                if let Some(frame) = newest {
+                    if let Ok(mut held) = latest_cb.lock()
+                        && let Some(old) = held.replace(frame)
+                    {
+                        let _ = old.Close();
+                    }
+                    // Wake the worker once per change, not once per frame.
+                    if !dirty_cb.swap(true, Ordering::AcqRel) {
+                        wake_cb.signal();
+                    }
+                }
+                Ok(())
+            },
+        ))?;
+        session.StartCapture()?;
+        Ok(Self {
+            hwnd: hwnd.0 as isize,
+            pool,
+            session,
+            token,
+            latest,
+            dirty,
+            pool_size: size,
+            copied_at: None,
+            last_rects: None,
+        })
+    }
+
+    /// When the held frame should next be copied, if the window has changed since the last copy.
+    pub(crate) fn due(&self) -> Option<Instant> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.copied_at.map_or_else(Instant::now, |at| at + LIVE_SNAPSHOT_INTERVAL))
+    }
+
+    /// Copies the held frame into a new GPU texture (cropped to the visible frame), if it shows
+    /// the window whole at its current size `win_rc`. Clears the changed flag either way.
+    pub(crate) fn copy_latest(
+        &mut self,
+        winrt_device: &IDirect3DDevice,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        win_rc: ScreenRect,
+        ext_rc: ScreenRect,
+    ) -> Option<GpuTexture> {
+        self.dirty.store(false, Ordering::Release);
+        self.copied_at = Some(Instant::now());
+        let held = self.latest.lock().ok()?;
+        let frame = held.as_ref()?;
+        let content = frame.ContentSize().ok()?;
+        if content != self.pool_size {
+            // The window was resized: grow or shrink the buffers so the next frame is whole.
+            if content.Width > 0 && content.Height > 0 {
+                let recreated = self
+                    .pool
+                    .Recreate(winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content);
+                if recreated.is_ok() {
+                    self.pool_size = content;
+                }
+            }
+            return None;
+        }
+        if content.Width != win_rc.width || content.Height != win_rc.height {
+            // Mid-resize: the next frame will match.
+            return None;
+        }
+        copy_window_frame_to_gpu(device, context, frame, win_rc, ext_rc).ok()
+    }
+}
+
+impl Drop for LiveWindowCapture {
+    fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.token);
+        if let Ok(mut held) = self.latest.lock()
+            && let Some(frame) = held.take()
+        {
+            let _ = frame.Close();
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
