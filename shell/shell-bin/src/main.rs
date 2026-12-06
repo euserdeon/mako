@@ -31,7 +31,8 @@ mod windows_app {
         Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
         WinEventHookGuard, WindowAnimator, WindowShadowGuard, enable_per_monitor_v2,
         is_active_window, is_autostart_enabled, primary_monitor_metrics, run_probe_dwm_visual,
-        set_autostart_enabled, shutdown_recovery_watchdog, spawn_launch_app, spawn_notify_settings,
+        set_autostart_enabled, shell_diag, shutdown_recovery_watchdog, spawn_launch_app,
+        spawn_notify_settings,
         spawn_open_or_launch_finder, spawn_open_settings, windows_apps_use_dark_theme,
     };
     use shell_core::{
@@ -634,6 +635,7 @@ mod windows_app {
                             bitmap,
                             rect: [slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height],
                             dot,
+                            shade: slot.shade,
                         }
                     })
                     .collect();
@@ -935,6 +937,18 @@ mod windows_app {
                         diag_log(&error.to_string());
                     }
                 }
+                DockWindowEvent::LeftPress(lx, ly) => {
+                    // macOS: the held-down icon is drawn darker, at once, and nothing moves.
+                    if let HitResult::Item(idx) = DockUiState::hit_test(&self.scene, lx, ly) {
+                        self.ui.set_pressed(Some(idx));
+                        self.wake_animation(window);
+                        self.render_and_present(window);
+                    }
+                }
+                DockWindowEvent::LeftRelease => {
+                    self.ui.set_pressed(None);
+                    self.wake_animation(window);
+                }
                 DockWindowEvent::LeftClick(lx, ly) => {
                     let trace = DockLaunchTrace::begin();
                     let hit = DockUiState::hit_test(&self.scene, lx, ly);
@@ -952,12 +966,16 @@ mod windows_app {
                             item.app_id, item.exec
                         ));
                         let is_finder = Self::is_finder(item);
+                        let app_id = item.app_id.clone();
                         let focus_return = window.focus_return();
                         let finder_window = item.primary_window();
                         let icon_rect = self.icon_screen_rect(idx);
-                        self.ui.trigger_bounce(idx);
-                        self.wake_animation(window);
                         if is_finder {
+                            if finder_window.is_none() {
+                                // Not running yet: bounce until its window is up.
+                                self.ui.start_launch_bounce(idx);
+                                self.wake_animation(window);
+                            }
                             if let Some(win_id) = finder_window {
                                 if self.tracker.is_window_minimized(win_id) {
                                     if self
@@ -1024,19 +1042,27 @@ mod windows_app {
                         if let Some(cmd) = self.model.click_action(idx) {
                             match cmd {
                                 DockCommand::LaunchApp { exec, args } => {
+                                    self.ui.start_launch_bounce(idx);
+                                    self.wake_animation(window);
                                     spawn_launch_app(exec, args, trace, focus_return);
                                 }
                                 DockCommand::FocusOrToggleWindow(win_id) => {
+                                    let minimized = self.tracker.is_window_minimized(win_id);
+                                    let active = !minimized && is_active_window(win_id);
+                                    shell_diag(&format!(
+                                        "dock click: app={app_id} win={:#x} minimized={minimized} active={active}",
+                                        win_id.0
+                                    ));
                                     // Genie: a minimized app pours back out of its icon, and
                                     // the active app is sucked into it; otherwise plain focus.
-                                    if self.tracker.is_window_minimized(win_id) {
+                                    if minimized {
                                         if !self
                                             .window_animator
                                             .try_start_dock_restore(win_id, icon_rect, trace)
                                         {
                                             self.tracker.focus_from_dock(win_id, trace);
                                         }
-                                    } else if is_active_window(win_id) {
+                                    } else if active {
                                         let tracker = self.tracker;
                                         self.window_animator.start_dock_minimize(
                                             win_id,

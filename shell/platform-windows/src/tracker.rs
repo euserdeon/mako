@@ -12,7 +12,7 @@ use shell_ipc::{
     send_dock_message, send_settings_message,
 };
 use shell_ports::{AppLauncher, PortError, WindowTracker};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE,
-    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GWL_STYLE, GW_HWNDNEXT, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     OBJID_WINDOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
@@ -318,7 +318,12 @@ impl Win32WindowTracker {
         let worker = std::thread::Builder::new()
             .name("mako-dock-activate".into())
             .spawn(move || {
-                if !activate_window(id, Some(trace)) {
+                let activated = activate_window(id, Some(trace));
+                crate::probe_dwm_visual::capture_log(&format!(
+                    "genie: restore hwnd={:#x} activated={activated}",
+                    id.0
+                ));
+                if !activated {
                     signal.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
                     return;
                 }
@@ -410,7 +415,76 @@ impl AppLauncher for Win32WindowTracker {
 pub fn is_active_window(id: WindowId) -> bool {
     let hwnd = HWND(id.0 as *mut c_void);
     // SAFETY: Read-only window state queries.
-    unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let foreground = GetForegroundWindow();
+        if foreground == hwnd {
+            return true;
+        }
+        // When the Dock itself (or nothing) holds the keyboard, the app the user sees in front
+        // is the active one: a click on its icon must minimize it, not just re-focus it.
+        let mut fg_pid = 0u32;
+        let _ = GetWindowThreadProcessId(foreground, Some(&mut fg_pid));
+        if foreground.is_invalid() || fg_pid == std::process::id() {
+            return front_app_window() == Some(hwnd);
+        }
+        false
+    }
+}
+
+/// The frontmost ordinary app window: visible, not minimized, not topmost, not a tool window,
+/// not cloaked and not one of the shell's own windows.
+fn front_app_window() -> Option<HWND> {
+    let own = std::process::id();
+    // SAFETY: Read-only z-order walk over top-level windows.
+    unsafe {
+        let mut next = GetTopWindow(None).ok();
+        for _ in 0..1024 {
+            let hwnd = next?;
+            if hwnd.is_invalid() {
+                return None;
+            }
+            next = GetWindow(hwnd, GW_HWNDNEXT).ok();
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+                continue;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == own || is_cloaked(hwnd) {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err()
+                || rect.right - rect.left < 2
+                || rect.bottom - rect.top < 2
+            {
+                continue;
+            }
+            return Some(hwnd);
+        }
+        None
+    }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `DWMWA_CLOAKED` writes one u32 into `cloaked`.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
 }
 
 fn minimize_window(id: WindowId, trace: Option<DockLaunchTrace>) {
@@ -444,8 +518,24 @@ fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
         let minimized = IsIconic(hwnd).as_bool();
         if minimized {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            // Let the restore land first: activating a still-iconic window can leave the
+            // keyboard with the Dock once the window pops up.
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while IsIconic(hwnd).as_bool() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
-        let accepted = SetForegroundWindow(hwnd).as_bool();
+        let mut accepted = SetForegroundWindow(hwnd).as_bool();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let mut retried = false;
+        while GetForegroundWindow() != hwnd && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(4));
+            if !retried && Instant::now() + Duration::from_millis(60) >= deadline {
+                retried = true;
+                accepted |= SetForegroundWindow(hwnd).as_bool();
+            }
+        }
+        let accepted = accepted && GetForegroundWindow() == hwnd;
         if let Some(trace) = trace {
             trace.record(format_args!(
                 "activate hwnd={hwnd:?} pid={pid} tid={tid} minimized={minimized} SetForegroundWindow={accepted}"

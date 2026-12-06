@@ -69,6 +69,9 @@ pub struct IconSlotLayout {
     /// `Some(app_id)` for an app that just closed and is shrinking out of the row; its
     /// `item_index` is `usize::MAX` and it never takes clicks.
     pub leaving: Option<String>,
+    /// How much darker the icon is drawn (0 = normal): set while the mouse button is held
+    /// down on it.
+    pub shade: f32,
 }
 
 impl IconSlotLayout {
@@ -127,12 +130,14 @@ struct ItemSpringState {
     appear: Spring1D,
     /// Seconds before the grow-in starts: the new app's own window burst passes first.
     appear_delay: f32,
-    /// Squash (< 0, wide and short) or stretch (> 0, tall and narrow) of the icon.
-    jelly: Spring1D,
-    /// Swell of the click pop around the icon's resting size (0 at rest).
-    pop: Spring1D,
-    /// Seconds of the press squash left before the pop releases.
-    press: f32,
+    /// Whether the app has a window, which ends a launch bounce.
+    running: bool,
+    /// The mouse button is down on this icon: it is drawn darkened.
+    pressed: bool,
+    /// How dark the icon is drawn, 0 (normal) to `PRESS_SHADE` (held down).
+    shade: f32,
+    /// Seconds into the launch bounce, while the app is starting.
+    bounce: Option<f32>,
 }
 
 impl ItemSpringState {
@@ -144,9 +149,10 @@ impl ItemSpringState {
             lift_y: Spring1D::new(0.0),
             appear: Spring1D::new(1.0),
             appear_delay: 0.0,
-            jelly: Spring1D::new(0.0),
-            pop: Spring1D::new(0.0),
-            press: 0.0,
+            running: item.is_running(),
+            pressed: false,
+            shade: 0.0,
+            bounce: None,
         }
     }
 
@@ -154,10 +160,17 @@ impl ItemSpringState {
         !self.scale.is_settled()
             || !self.lift_y.is_settled()
             || !self.appear.is_settled()
-            || !self.jelly.is_settled()
-            || !self.pop.is_settled()
-            || self.press > 0.0
             || self.appear_delay > 0.0
+            || self.bounce.is_some()
+            || (self.shade > 0.0 && !self.pressed)
+    }
+
+    /// Height of the launch bounce above the shelf, as a fraction of the icon size.
+    fn bounce_height(&self) -> f32 {
+        let Some(t) = self.bounce else { return 0.0 };
+        let s = (t / BOUNCE_PERIOD).fract();
+        // A thrown ball: rises decelerating, falls accelerating, lands hard.
+        4.0 * BOUNCE_HEIGHT * s * (1.0 - s)
     }
 
     /// Advances every spring of this icon by `dt`.
@@ -173,23 +186,22 @@ impl ItemSpringState {
         } else {
             self.appear.step(dt, APPEAR_SPRING);
         }
-        // Press and pop are coupled to the jelly, so step them together at a fine rate.
-        let steps = (dt / (1.0 / 240.0)).ceil().max(1.0) as u32;
-        let h = dt / steps as f32;
-        for _ in 0..steps {
-            if self.press > 0.0 {
-                self.press -= h;
-                if self.press <= 0.0 {
-                    // Release: the icon pops, swelling and stretching, then wobbles still.
-                    self.press = 0.0;
-                    self.jelly.set_target(0.0);
-                    self.pop.set_target(0.0);
-                    self.pop.velocity += POP_KICK;
-                    self.jelly.velocity += POP_STRETCH_KICK;
-                }
+        // Pressing darkens at once; letting go lifts the shade quickly.
+        if self.pressed {
+            self.shade = PRESS_SHADE;
+        } else if self.shade > 0.0 {
+            self.shade = (self.shade - dt * PRESS_SHADE / SHADE_FADE).max(0.0);
+        }
+        if let Some(t) = self.bounce {
+            let next = t + dt;
+            let landed = (next / BOUNCE_PERIOD).floor() > (t / BOUNCE_PERIOD).floor();
+            // Once the app is up (or the launch has taken too long) the icon stops the next
+            // time it lands, never in mid-air.
+            if landed && (self.running || next >= BOUNCE_LIMIT) {
+                self.bounce = None;
+            } else {
+                self.bounce = Some(next);
             }
-            self.jelly.step(h, JELLY_SPRING);
-            self.pop.step(h, POP_SPRING);
         }
     }
 }
@@ -202,11 +214,17 @@ struct LeavingItem {
     after: Option<String>,
 }
 
-/// Click: the icon sinks while pressed, then swells around its own centre like a blob of
-/// liquid (~1.25x), overshooting once and settling in one soft dip.
-const PRESS_TIME: f32 = 0.09;
-const POP_KICK: f32 = 9.0;
-const POP_STRETCH_KICK: f32 = 3.0;
+/// Click, as in the macOS Dock: the icon is drawn darker while the button is held, and
+/// clicking an app that is already running moves nothing.
+pub const PRESS_SHADE: f32 = 0.42;
+/// Seconds for the shade to lift after the button is released.
+const SHADE_FADE: f32 = 0.12;
+/// Launching an app that is not running: the icon bounces on the shelf until the app has a
+/// window. One bounce takes `BOUNCE_PERIOD` seconds and reaches `BOUNCE_HEIGHT` icons up.
+const BOUNCE_PERIOD: f32 = 0.64;
+const BOUNCE_HEIGHT: f32 = 0.5;
+/// A launch that never shows a window stops bouncing after this many seconds.
+const BOUNCE_LIMIT: f32 = 10.0;
 /// Grow-in waits for the new app's window to finish appearing (when the system is busiest).
 const APPEAR_DELAY: f32 = 0.14;
 
@@ -221,19 +239,6 @@ const SCALE_SPRING: SpringParams = SpringParams {
 const APPEAR_SPRING: SpringParams = SpringParams {
     stiffness: 240.0,
     damping: 27.0,
-};
-
-/// Squash and stretch (ζ ≈ 0.62): one soft give past rest, then still — no jiggling.
-const JELLY_SPRING: SpringParams = SpringParams {
-    stiffness: 520.0,
-    damping: 28.0,
-};
-
-/// The pop's swell (ζ ≈ 0.6, ω ≈ 15 rad/s): a soft, gooey rise over ~130 ms, one
-/// overshoot and one shallow dip, then still.
-const POP_SPRING: SpringParams = SpringParams {
-    stiffness: 225.0,
-    damping: 18.0,
 };
 
 const PILL_SPRING: SpringParams = SpringParams {
@@ -323,13 +328,24 @@ impl DockUiState {
         self.tooltip_alpha = Spring1D::new(0.0);
     }
 
-    /// The liquid click on item `index`, in place: a quick press squash, then a pop that
-    /// swells and stretches the icon and wobbles back like a drop.
-    pub fn trigger_bounce(&mut self, index: usize) {
-        if let Some(st) = self.springs.get_mut(index) {
-            st.press = PRESS_TIME;
-            st.jelly.set_target(-0.05);
-            st.pop.set_target(-0.12);
+    /// Marks item `index` as held down (drawn darker), or no item with `None`.
+    pub fn set_pressed(&mut self, index: Option<usize>) {
+        for (i, st) in self.springs.iter_mut().enumerate() {
+            st.pressed = Some(i) == index;
+            if st.pressed {
+                st.shade = PRESS_SHADE;
+            }
+        }
+    }
+
+    /// Starts the launch bounce on item `index`: it keeps bouncing until the app has a
+    /// window. A bounce already under way carries on.
+    pub fn start_launch_bounce(&mut self, index: usize) {
+        if let Some(st) = self.springs.get_mut(index)
+            && st.bounce.is_none()
+        {
+            st.running = false;
+            st.bounce = Some(0.0);
         }
     }
 
@@ -627,20 +643,11 @@ impl DockUiState {
                 0.5 + 0.5 * appear.min(1.0) + (appear - 1.0).max(0.0)
             };
             let icon = theme.base_icon_size * st.scale.value * presence;
-            let jelly = st.jelly.value.clamp(-0.3, 0.3);
-            // Squash and stretch keep roughly the same area, anchored on the shelf.
-            let width = icon * (1.0 - jelly * 0.6);
-            let height = icon * (1.0 + jelly);
-            let icon_y = baseline_y - height - st.lift_y.value;
-            let shelf = RectF::new(cur_x + (size - width) * 0.5, icon_y, width, height);
-            // The click pop scales around the icon's own centre.
-            let grow = (1.0 + st.pop.value).max(0.0);
-            let rect = RectF::new(
-                shelf.center_x() - shelf.width * grow * 0.5,
-                shelf.center_y() - shelf.height * grow * 0.5,
-                shelf.width * grow,
-                shelf.height * grow,
-            );
+            // The launch bounce lifts the whole icon, rigidly; its dot stays on the shelf.
+            let bounce = st.bounce_height() * theme.base_icon_size;
+            let icon_y = baseline_y - icon - st.lift_y.value - bounce;
+            let rect = RectF::new(cur_x + (size - icon) * 0.5, icon_y, icon, icon);
+            let shade = st.shade.clamp(0.0, PRESS_SHADE);
 
             scene.icons.push(match entry {
                 Entry::Item(i) => IconSlotLayout {
@@ -651,6 +658,7 @@ impl DockUiState {
                     is_focused: items[i].is_focused,
                     dot_center: (rect.center_x(), dot_y),
                     leaving: None,
+                    shade,
                 },
                 Entry::Gone(g) => IconSlotLayout {
                     item_index: usize::MAX,
@@ -660,6 +668,7 @@ impl DockUiState {
                     is_focused: false,
                     dot_center: (rect.center_x(), dot_y),
                     leaving: Some(self.leaving[g].state.app_id.clone()),
+                    shade: 0.0,
                 },
             });
             cur_x += size + gap_after(k);
@@ -704,6 +713,7 @@ impl DockUiState {
         {
             for (st, it) in self.springs.iter_mut().zip(items) {
                 st.pinned = it.pinned;
+                st.running = it.is_running();
             }
             return;
         }
@@ -725,7 +735,8 @@ impl DockUiState {
             {
                 st.appear_delay = 0.0;
                 st.appear.set_target(0.0);
-                st.press = 0.0;
+                st.pressed = false;
+                st.bounce = None;
                 self.leaving.push(LeavingItem {
                     state: st,
                     after: last_kept.clone(),
@@ -759,6 +770,7 @@ impl DockUiState {
                     st
                 });
                 st.pinned = item.pinned;
+                st.running = item.is_running();
                 st
             })
             .collect();
@@ -860,7 +872,36 @@ mod tests {
     }
 
     #[test]
-    fn click_pops_in_place_with_squash_and_stretch_then_rests() {
+    fn pressing_darkens_the_icon_in_place_and_release_lifts_it() {
+        let model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len(), model.has_separator(), &theme, 1920);
+        let mut ui = DockUiState::new();
+        settle(&mut ui, &model, &theme, size, 120);
+        let rest = scene(&ui, &model, &theme, size);
+
+        // Held down: darker at once, nothing moves, and the Dock stays idle.
+        ui.set_pressed(Some(1));
+        let held = scene(&ui, &model, &theme, size);
+        assert!((held.icons[1].shade - PRESS_SHADE).abs() < 1e-6);
+        assert_eq!(held.icons[0].shade, 0.0);
+        settle(&mut ui, &model, &theme, size, 60);
+        let still = scene(&ui, &model, &theme, size);
+        for (a, b) in still.icons.iter().zip(&rest.icons) {
+            assert_eq!(a.rect, b.rect, "a press never moves an icon");
+        }
+        assert!(!ui.is_animating(), "holding the button costs nothing");
+
+        // Released: the shade lifts within a few frames and the Dock goes idle again.
+        ui.set_pressed(None);
+        assert!(ui.is_animating());
+        settle(&mut ui, &model, &theme, size, 30);
+        assert_eq!(scene(&ui, &model, &theme, size).icons[1].shade, 0.0);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn launching_bounces_rigidly_until_the_app_is_up() {
         let model = DockModel::from_config(&DockConfig::default_windows_pins());
         let theme = DockTheme::light();
         let size = DockUiState::required_canvas_size(model.items().len(), model.has_separator(), &theme, 1920);
@@ -869,47 +910,57 @@ mod tests {
         let rest = scene(&ui, &model, &theme, size);
         let r0 = rest.icons[1].rect;
 
-        ui.trigger_bounce(1);
-        let (mut pressed, mut biggest, mut tallest) = (false, 0.0f32, 0.0f32);
-        for frame in 0..240 {
+        ui.start_launch_bounce(1);
+        let mut peak = 0.0f32;
+        let mut landings = 0;
+        let mut was_up = false;
+        // Three seconds of an app that has not shown a window yet.
+        for _ in 0..360 {
             ui.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
             let now = scene(&ui, &model, &theme, size);
             let r = now.icons[1].rect;
-            if frame < 9 && r.height < r0.height * 0.95 {
-                pressed = true;
-            }
-            biggest = biggest.max(r.width * r.height / (r0.width * r0.height));
-            tallest = tallest.max(r.height / r0.height);
-            // In place: scales around its own centre, never jumps, neighbours never move.
-            assert!((r.center_y() - r0.center_y()).abs() < 1.5, "stays centred vertically");
-            assert!((r.center_x() - r0.center_x()).abs() < 0.5, "stays centred");
+            // Rigid: same size, straight up, neighbours and the dot never move.
+            assert!((r.width - r0.width).abs() < 1e-3 && (r.height - r0.height).abs() < 1e-3);
+            assert!((r.center_x() - r0.center_x()).abs() < 1e-3);
+            assert!(r.y <= r0.y + 1e-3, "never sinks into the shelf");
+            assert_eq!(now.icons[1].dot_center.1, rest.icons[1].dot_center.1);
             assert_eq!(now.icons[0].rect, rest.icons[0].rect);
-        }
-        assert!(pressed, "squashes on press");
-        // Settles without ringing: after the pop, the size crosses its resting size at most
-        // twice (one small dip), never a jiggle.
-        let mut crossings = 0;
-        let mut above: Option<bool> = None;
-        let mut probe = DockUiState::new();
-        settle(&mut probe, &model, &theme, size, 120);
-        probe.trigger_bounce(1);
-        for _ in 0..240 {
-            probe.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
-            let r = scene(&probe, &model, &theme, size).icons[1].rect;
-            let d = r.height - r0.height;
-            if d.abs() > 0.4 {
-                if above.is_some_and(|a| a != (d > 0.0)) {
-                    crossings += 1;
-                }
-                above = Some(d > 0.0);
+            let up = r0.y - r.y;
+            peak = peak.max(up);
+            if was_up && up < 2.0 {
+                landings += 1;
             }
+            was_up = up > 2.0;
         }
-        assert!(crossings <= 2, "no jiggle: {crossings} crossings");
-        assert!(biggest > 1.4, "pops bigger: area x{biggest}");
-        assert!(tallest > 1.2, "swells as it pops: {tallest}");
-        assert!(!ui.is_animating(), "settles back to 0% idle");
-        let end = scene(&ui, &model, &theme, size).icons[1].rect;
-        assert!((end.width - r0.width).abs() < 0.5 && (end.height - r0.height).abs() < 0.5);
+        assert!(ui.is_animating(), "keeps bouncing while the app starts");
+        assert!(landings >= 4, "bounces repeatedly: {landings}");
+        let h = theme.base_icon_size * BOUNCE_HEIGHT;
+        assert!((peak - h).abs() < 1.0, "jumps half an icon: {peak}");
+
+        // Gives up on a launch that never shows a window.
+        settle(&mut ui, &model, &theme, size, 120 * 9);
+        assert!(!ui.is_animating(), "stops after the time limit");
+        assert_eq!(scene(&ui, &model, &theme, size).icons[1].rect, r0, "lands back on the shelf");
+    }
+
+    #[test]
+    fn a_bouncing_app_stops_when_it_lands_once_its_window_is_up() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len() + 1, true, &theme, 1920);
+        let mut ui = DockUiState::new();
+        model.sync_windows(&[notes_window()], 0);
+        settle(&mut ui, &model, &theme, size, 120);
+        let last = model.items().len() - 1;
+        let r0 = scene(&ui, &model, &theme, size).icons[last].rect;
+
+        // The app is already running, so it finishes the bounce it started and stops.
+        ui.start_launch_bounce(last);
+        settle(&mut ui, &model, &theme, size, 40);
+        assert!(scene(&ui, &model, &theme, size).icons[last].rect.y < r0.y - 5.0, "in the air");
+        settle(&mut ui, &model, &theme, size, 60);
+        assert!(!ui.is_animating(), "one bounce, then still");
+        assert_eq!(scene(&ui, &model, &theme, size).icons[last].rect, r0);
     }
 
     #[test]
@@ -996,11 +1047,11 @@ mod motion_dump {
     use super::*;
     use shell_core::{DockConfig, DockModel};
 
-    /// `cargo test -p shell-ui motion_dump -- --ignored --nocapture` prints the clicked icon's
-    /// rect every 1/60 s, for eyeballing the hop as a filmstrip.
+    /// `cargo test -p shell-ui motion_dump -- --ignored --nocapture` prints a launching
+    /// icon's rect every 1/60 s, for eyeballing the bounce as a filmstrip.
     #[test]
     #[ignore]
-    fn print_click_pop_frames() {
+    fn print_launch_bounce_frames() {
         let model = DockModel::from_config(&DockConfig::default_windows_pins());
         let theme = DockTheme::light();
         let size = DockUiState::required_canvas_size(model.items().len(), model.has_separator(), &theme, 1920);
@@ -1008,8 +1059,8 @@ mod motion_dump {
         for _ in 0..120 {
             ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
         }
-        ui.trigger_bounce(1);
-        for _ in 0..45 {
+        ui.start_launch_bounce(1);
+        for _ in 0..90 {
             ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
             let r = ui.build_scene(model.items(), model.pinned_count(), model.has_separator(), &theme, size).icons[1].rect;
             println!("FRAME {:.2} {:.2} {:.2} {:.2}", r.x, r.y, r.width, r.height);

@@ -75,6 +75,11 @@ impl DockWakeHandle {
 pub enum DockWindowEvent {
     MouseMove(f32, f32),
     MouseLeave,
+    /// The left button went down on an icon (canvas-local point): it is drawn held down.
+    LeftPress(f32, f32),
+    /// The press that `LeftPress` started ended, released or cancelled. Comes before any
+    /// `LeftClick` it produces.
+    LeftRelease,
     LeftClick(f32, f32),
     RightClick {
         local_x: f32,
@@ -1620,6 +1625,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 // SAFETY: Captures the mouse on this UI-thread window while the button is down so
                 // a release outside the Dock still cancels the gesture. Capture never activates.
                 let _ = unsafe { SetCapture(hwnd) };
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftPress(lx, ly));
             }
             return LRESULT(0);
         }
@@ -1633,6 +1640,8 @@ unsafe extern "system" fn dock_wnd_proc(
             if press_target.is_some() {
                 // SAFETY: Releases the capture taken on WM_LBUTTONDOWN by this thread.
                 let _ = unsafe { ReleaseCapture() };
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftRelease);
             }
             ctx.window.move_glass_pointer(lx, ly, true);
             if dock_click_outcome(press_target, release_target, synthetic) == ClickOutcome::Emit {
@@ -1645,11 +1654,17 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
-            ctx.window.press_target = None;
+            if ctx.window.press_target.take().is_some() {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftRelease);
+            }
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
-            ctx.window.press_target = None;
+            if ctx.window.press_target.take().is_some() {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftRelease);
+            }
             ctx.window.mouse_down = false;
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
