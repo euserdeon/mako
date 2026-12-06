@@ -51,8 +51,8 @@ use capture::{
 };
 use hooks::{AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events};
 use renderer::{
-    ActivationToken, ActiveAnimation, AnimKind, MAX_OVERLAY_HEIGHT, MAX_OVERLAY_WIDTH,
-    OverlayRenderer, union_screen_rects,
+    ActivationToken, ActiveAnimation, AnimKind, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
+    MAX_OVERLAY_WIDTH, OverlayRenderer, union_screen_rects,
 };
 
 const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(120);
@@ -66,6 +66,12 @@ const PROVISIONAL_CLOSE_WINDOW: Duration = Duration::from_millis(40);
 const CAPTION_MINIMIZE_HOLD: Duration = Duration::from_millis(400);
 /// How long a caption-button close waits on frame 0 for the window to go away.
 const CAPTION_CLOSE_HOLD: Duration = Duration::from_millis(350);
+/// How long a click in the buttons corner of an app that draws its own waits on frame 0: the
+/// click may have been on another of its buttons, and the window is frozen meanwhile.
+const CAPTION_GUESS_HOLD: Duration = Duration::from_millis(150);
+/// Longest a shortcut waits for the foreground window's capture (there was no press to start
+/// it early).
+const KEY_CAPTURE_WAIT: Duration = Duration::from_millis(90);
 
 #[derive(Default)]
 struct IconTargetMap {
@@ -352,9 +358,17 @@ enum WorkerCmd {
         hit: isize,
         button: Option<caption::CaptionButton>,
     },
-    /// The mouse came up on that minimize or close button: show the animation's first frame
-    /// now, before the app acts, and hold it there until the window is gone.
+    /// The mouse came up on that minimize or close button (`None`: somewhere in the buttons
+    /// corner of an app that draws its own): show the animation's first frame now, before the
+    /// app acts, and hold it there until the window minimizes or goes away.
     CaptionRelease {
+        hwnd: isize,
+        button: Option<caption::CaptionButton>,
+        ack: caption::Ack,
+    },
+    /// Alt+F4 (`Close`) or Win+Down (`Minimize`) on the foreground window: the same, with the
+    /// capture taken right now.
+    KeyShortcut {
         hwnd: isize,
         button: caption::CaptionButton,
         ack: caption::Ack,
@@ -783,43 +797,44 @@ fn worker_main(
                     button,
                     ack,
                 } => {
-                    let wanted = match button {
-                        caption::CaptionButton::Minimize => settings.genie_active(),
-                        caption::CaptionButton::Close => settings.top_scale_active(),
-                    };
-                    if wanted {
-                        // The genie must show the window as it is now, not an old snapshot:
-                        // finish the capture taken on the button press, or take one now.
-                        let fresh = cache
-                            .peek(raw)
-                            .is_some_and(|s| s.captured_at.elapsed() <= CAPTION_SNAPSHOT_FRESH);
-                        if !fresh {
-                            schedule_cache_refresh(raw, &winrt_device, &wake, &mut registry, &mut in_flight);
-                        }
-                        finish_cache_refresh_now(
-                            raw,
-                            CAPTION_CAPTURE_WAIT,
-                            &mut in_flight,
-                            &mut cache,
-                            &cached_hwnds,
-                            &renderer,
-                        );
+                    if caption_hold(
+                        raw,
+                        button,
+                        CAPTION_CAPTURE_WAIT,
+                        settings,
+                        &targets,
+                        &winrt_device,
+                        &wake,
+                        &mut registry,
+                        &mut cache,
+                        &cached_hwnds,
+                        &mut in_flight,
+                        &mut renderer,
+                    ) {
+                        next_frame_at = Some(Instant::now() + frame_period);
+                        force_immediate_frame = false;
                     }
-                    if button == caption::CaptionButton::Close {
-                        if wanted && start_caption_close(raw, &mut registry, &mut cache, &mut renderer) {
-                            next_frame_at = Some(Instant::now() + frame_period);
-                            force_immediate_frame = false;
-                        }
-                    } else if wanted
-                        && start_caption_minimize(
-                            raw,
-                            &targets,
-                            &mut registry,
-                            &mut cache,
-                            &mut renderer,
-                        )
-                    {
-                        recently_dock_minimized.insert(raw, Instant::now());
+                    caption::signal(&ack);
+                }
+                WorkerCmd::KeyShortcut {
+                    hwnd: raw,
+                    button,
+                    ack,
+                } => {
+                    if caption_hold(
+                        raw,
+                        Some(button),
+                        KEY_CAPTURE_WAIT,
+                        settings,
+                        &targets,
+                        &winrt_device,
+                        &wake,
+                        &mut registry,
+                        &mut cache,
+                        &cached_hwnds,
+                        &mut in_flight,
+                        &mut renderer,
+                    ) {
                         next_frame_at = Some(Instant::now() + frame_period);
                         force_immediate_frame = false;
                     }
@@ -927,7 +942,7 @@ fn worker_main(
                 restore_deadline: None,
                 provisional_close_until: Some(now + PROVISIONAL_CLOSE_WINDOW),
                 needs_close_cleanup: true,
-                hold_until: None,
+                hold: None,
             });
             force_immediate_frame = true;
         }
@@ -1179,7 +1194,7 @@ fn launch_dock_minimize(
         restore_deadline: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
-        hold_until: None,
+        hold: None,
     });
     capture_log(&format!(
         "genie: minimize hwnd={raw:#x} frame zero {}",
@@ -1354,10 +1369,55 @@ fn finish_cache_refresh_now(
     in_flight.swap_remove(idx);
 }
 
-/// Puts the first genie frame over a window whose minimize button was just released, held at
-/// progress 0 until the window actually minimizes (or dropped if it never does).
-fn start_caption_minimize(
+/// A caption click or shortcut is about to minimize or close `raw`: makes sure its snapshot
+/// shows it as it is now (finishing the capture started on the press, or taking one, waiting
+/// at most `capture_wait`), then holds the animation's first frame over it. `None` is a click
+/// in the buttons corner of an app that draws its own: either may follow, or nothing.
+#[allow(clippy::too_many_arguments)]
+fn caption_hold(
     raw: isize,
+    button: Option<caption::CaptionButton>,
+    capture_wait: Duration,
+    settings: WindowAnimationSettings,
+    targets: &DockIconTargets,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    in_flight: &mut Vec<InFlightCapture>,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    use caption::CaptionButton;
+    let minimize = settings.genie_active() && button != Some(CaptionButton::Close);
+    let close = settings.top_scale_active() && button != Some(CaptionButton::Minimize);
+    if !minimize && !close {
+        return false;
+    }
+    let fresh = cache
+        .peek(raw)
+        .is_some_and(|s| s.captured_at.elapsed() <= CAPTION_SNAPSHOT_FRESH);
+    if !fresh {
+        schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+    }
+    finish_cache_refresh_now(raw, capture_wait, in_flight, cache, cached_hwnds, renderer);
+    let (watch, hold_for) = match button {
+        Some(CaptionButton::Minimize) => (HoldWatch::Minimize, CAPTION_MINIMIZE_HOLD),
+        Some(CaptionButton::Close) => (HoldWatch::Close, CAPTION_CLOSE_HOLD),
+        None => (HoldWatch::Either, CAPTION_GUESS_HOLD),
+    };
+    start_caption_hold(raw, watch, hold_for, minimize, close, targets, registry, cache, renderer)
+}
+
+/// Puts the first frame of the minimize (genie) or close animation over `raw`, held at
+/// progress 0 until the window minimizes or goes away (see `renderer::Hold`).
+#[allow(clippy::too_many_arguments)]
+fn start_caption_hold(
+    raw: isize,
+    watch: HoldWatch,
+    hold_for: Duration,
+    minimize: bool,
+    close: bool,
     targets: &DockIconTargets,
     registry: &mut KnownWindowRegistry,
     cache: &mut SnapshotCache,
@@ -1365,29 +1425,48 @@ fn start_caption_minimize(
 ) -> bool {
     let hwnd = HWND(raw as *mut c_void);
     let _ = registry.refresh_if_eligible(hwnd);
+    if renderer.has_active_for(raw) {
+        return false;
+    }
     let Some(snap) = cache.get(raw) else {
-        capture_log(&format!("genie: caption minimize hwnd={raw:#x} skipped: no snapshot"));
+        capture_log(&format!("genie: caption hold hwnd={raw:#x} skipped: no snapshot"));
         return false;
     };
     let Some(src) = extended_frame_bounds(hwnd).filter(|r| !r.is_empty()) else {
         return false;
     };
-    if src != snap.extended_bounds {
-        capture_log(&format!("genie: caption minimize hwnd={raw:#x} skipped: stale snapshot"));
+    if src != snap.extended_bounds
+        || snap.captured_at.elapsed() > CAPTION_SNAPSHOT_FRESH + KEY_CAPTURE_WAIT
+    {
+        capture_log(&format!("genie: caption hold hwnd={raw:#x} skipped: stale snapshot"));
         return false;
     }
+    // The genie needs the app's Dock icon; without one only a close can be animated.
     let app_id = registry.get(raw).map(|m| m.app_id.clone());
-    let Some(raw_dst) = targets.rect_for_window(WindowId(raw as u64), app_id.as_deref()) else {
-        return false;
+    let genie = if minimize && watch != HoldWatch::Close {
+        targets
+            .rect_for_window(WindowId(raw as u64), app_id.as_deref())
+            .map(|icon| compute_genie_surface_and_target(src, icon))
+    } else {
+        None
     };
-    let (overlay_bounds, dst) = compute_genie_surface_and_target(src, raw_dst);
+    let (kind, watch, overlay_bounds, dst) = match genie {
+        Some((overlay, dst)) => (AnimKind::GenieMinimize, watch, overlay, dst),
+        None if close && watch != HoldWatch::Minimize => (
+            AnimKind::ScaleClose,
+            HoldWatch::Close,
+            monitor_bounds_for_rect(src),
+            src,
+        ),
+        None => return false,
+    };
     let now = Instant::now();
     let presented = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,
-        kind: AnimKind::GenieMinimize,
+        kind,
         started: false,
         started_at: now,
-        duration: AnimKind::GenieMinimize.duration(),
+        duration: kind.duration(),
         monitor_bounds: overlay_bounds,
         src_rect: src,
         dst_rect: dst,
@@ -1404,71 +1483,15 @@ fn start_caption_minimize(
         restore_confirmed_frames: 0,
         restore_deadline: None,
         provisional_close_until: None,
-        needs_close_cleanup: false,
-        hold_until: Some(now + CAPTION_MINIMIZE_HOLD),
+        needs_close_cleanup: kind == AnimKind::ScaleClose,
+        hold: Some(Hold {
+            watch,
+            bounds: src,
+            deadline: now + hold_for,
+        }),
     });
     capture_log(&format!(
-        "genie: caption minimize hwnd={raw:#x} frame zero {}",
-        if presented.is_some() { "presented" } else { "NOT presented" }
-    ));
-    presented.is_some()
-}
-
-/// Puts the close animation's first frame (the window as it is) over a window whose close
-/// button was just released, held until the window hides, cloaks or is destroyed (or dropped
-/// if it stays, e.g. behind a "close all tabs?" prompt).
-fn start_caption_close(
-    raw: isize,
-    registry: &mut KnownWindowRegistry,
-    cache: &mut SnapshotCache,
-    renderer: &mut OverlayRenderer,
-) -> bool {
-    let hwnd = HWND(raw as *mut c_void);
-    let _ = registry.refresh_if_eligible(hwnd);
-    if renderer.has_active_for(raw) {
-        return false;
-    }
-    let Some(snap) = cache.get(raw) else {
-        capture_log(&format!("genie: caption close hwnd={raw:#x} skipped: no snapshot"));
-        return false;
-    };
-    let Some(src) = extended_frame_bounds(hwnd).filter(|r| !r.is_empty()) else {
-        return false;
-    };
-    if src != snap.extended_bounds
-        || snap.captured_at.elapsed() > CAPTION_SNAPSHOT_FRESH + CAPTION_CAPTURE_WAIT
-    {
-        capture_log(&format!("genie: caption close hwnd={raw:#x} skipped: stale snapshot"));
-        return false;
-    }
-    let now = Instant::now();
-    let presented = renderer.present_frame_zero_and_flush(ActiveAnimation {
-        hwnd: raw,
-        kind: AnimKind::ScaleClose,
-        started: false,
-        started_at: now,
-        duration: AnimKind::ScaleClose.duration(),
-        monitor_bounds: monitor_bounds_for_rect(src),
-        src_rect: src,
-        dst_rect: src,
-        primary_tex: snap.texture,
-        secondary_tex: None,
-        secondary_attached_at: None,
-        backdrop_tex: None,
-        backdrop_rect: ScreenRect::default(),
-        activation: None,
-        on_restore: None,
-        restore_fired: false,
-        restore_signal: None,
-        restore_confirmed_at: None,
-        restore_confirmed_frames: 0,
-        restore_deadline: None,
-        provisional_close_until: None,
-        needs_close_cleanup: true,
-        hold_until: Some(now + CAPTION_CLOSE_HOLD),
-    });
-    capture_log(&format!(
-        "genie: caption close hwnd={raw:#x} frame zero {}",
+        "genie: caption hold hwnd={raw:#x} watch={watch:?} frame zero {}",
         if presented.is_some() { "presented" } else { "NOT presented" }
     ));
     presented.is_some()
@@ -1528,7 +1551,7 @@ fn handle_dock_restore(
         restore_deadline: None,
         provisional_close_until: None,
         needs_close_cleanup: false,
-        hold_until: None,
+        hold: None,
     });
     *force_immediate_frame = true;
 }
@@ -1711,7 +1734,7 @@ fn handle_hook_event(
                 restore_deadline: None,
                 provisional_close_until: None,
                 needs_close_cleanup: false,
-                hold_until: None,
+                hold: None,
             });
             *force_immediate_frame = true;
         }
@@ -1812,7 +1835,7 @@ fn handle_hook_event(
                 restore_deadline: None,
                 provisional_close_until: None,
                 needs_close_cleanup: false,
-                hold_until: None,
+                hold: None,
             });
             *force_immediate_frame = true;
         }
@@ -1883,7 +1906,7 @@ fn handle_hook_event(
                     restore_deadline: None,
                     provisional_close_until: None,
                     needs_close_cleanup: false,
-                    hold_until: None,
+                    hold: None,
                 });
                 *force_immediate_frame = true;
                 schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
@@ -1922,7 +1945,7 @@ fn handle_hook_event(
                     restore_deadline: None,
                     provisional_close_until: None,
                     needs_close_cleanup: false,
-                    hold_until: None,
+                    hold: None,
                 });
                 *force_immediate_frame = true;
                 schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
@@ -2278,7 +2301,7 @@ fn poll_in_flight_captures(
                             restore_deadline: None,
                             provisional_close_until: None,
                             needs_close_cleanup: false,
-                            hold_until: None,
+                            hold: None,
                         });
                         *force_immediate_frame = true;
                         deferred_secondary.push((*hwnd, *new_rc));

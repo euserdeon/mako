@@ -141,9 +141,63 @@ pub(crate) struct ActiveAnimation {
     pub(crate) provisional_close_until: Option<Instant>,
     /// `true` when `worker_main` still needs to finalize `registry`/`cache` on close completion.
     pub(crate) needs_close_cleanup: bool,
-    /// Started from a caption button: hold at frame 0 until the window minimizes (genie) or
-    /// goes away (close); drop the animation at this time if it never does.
-    pub(crate) hold_until: Option<Instant>,
+    /// Started from a caption-button click or a shortcut, before the app has acted: frame 0
+    /// (the window as it is) is held over the window until it minimizes or goes away.
+    pub(crate) hold: Option<Hold>,
+}
+
+/// What a held animation waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldWatch {
+    /// A minimize (the animation is the genie).
+    Minimize,
+    /// A close: the window hides, cloaks or is destroyed (the animation is `ScaleClose`).
+    Close,
+    /// Either; the animation starts as the genie and becomes `ScaleClose` if the window closes.
+    Either,
+}
+
+/// Frame 0 held over a window until it acts (see [`ActiveAnimation::hold`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hold {
+    pub(crate) watch: HoldWatch,
+    /// The window's frame when the hold began: if it moves or resizes (maximize, drag) the
+    /// hold is dropped at once so it never covers a change.
+    pub(crate) bounds: ScreenRect,
+    /// Dropped here if the window has done nothing (the click was not a minimize or close).
+    pub(crate) deadline: Instant,
+}
+
+/// What a held window did since the last frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldOutcome {
+    Wait,
+    Minimized,
+    Closed,
+    Drop,
+}
+
+/// Decides a held animation's fate from the window's state.
+pub(crate) fn hold_outcome(
+    hold: &Hold,
+    now: Instant,
+    iconic: bool,
+    gone: bool,
+    bounds: Option<ScreenRect>,
+) -> HoldOutcome {
+    if iconic && hold.watch != HoldWatch::Close {
+        return HoldOutcome::Minimized;
+    }
+    if gone && !iconic && hold.watch != HoldWatch::Minimize {
+        return HoldOutcome::Closed;
+    }
+    // The window did the other thing (it closed while a minimize was awaited, or the
+    // reverse), moved or resized, or did nothing in time: let it go.
+    let moved = bounds.is_some_and(|b| b != hold.bounds);
+    if iconic || gone || moved || now >= hold.deadline {
+        return HoldOutcome::Drop;
+    }
+    HoldOutcome::Wait
 }
 
 /// Lifecycle side-effects emitted by `OverlayRenderer::render_frame` back to `worker_main` (B4).
@@ -882,31 +936,42 @@ impl OverlayRenderer {
             }
 
             // 1b'. A caption-button animation waits on frame 0 until the window really goes.
-            if let Some(deadline) = anim.hold_until {
+            if let Some(hold) = anim.hold {
                 let hwnd = HWND(anim.hwnd as *mut c_void);
                 // SAFETY: Read-only state queries.
-                let released = if anim.kind == AnimKind::ScaleClose {
-                    !unsafe { IsWindow(Some(hwnd)) }.as_bool()
-                        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
-                        || is_window_cloaked(hwnd)
-                } else {
-                    unsafe { IsIconic(hwnd) }.as_bool()
-                };
-                if released {
-                    anim.hold_until = None;
-                    anim.started = true;
-                    anim.started_at = now;
-                } else if now >= deadline {
-                    genie_log(&format!(
-                        "genie: caption {:?} hwnd={:#x} dropped: the window stayed",
-                        anim.kind, anim.hwnd
-                    ));
-                    *slot = None;
-                    continue;
-                } else {
-                    anim.started = true;
-                    anim.started_at = now;
+                let alive = unsafe { IsWindow(Some(hwnd)) }.as_bool();
+                let iconic = alive && unsafe { IsIconic(hwnd) }.as_bool();
+                let gone = !alive
+                    || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    || is_window_cloaked(hwnd);
+                let bounds = if alive { extended_frame_bounds(hwnd) } else { None };
+                let outcome = hold_outcome(&hold, now, iconic, gone, bounds);
+                match outcome {
+                    HoldOutcome::Wait => {}
+                    HoldOutcome::Drop => {
+                        genie_log(&format!(
+                            "genie: caption hold hwnd={:#x} dropped: the window stayed",
+                            anim.hwnd
+                        ));
+                        *slot = None;
+                        continue;
+                    }
+                    HoldOutcome::Minimized | HoldOutcome::Closed => {
+                        if outcome == HoldOutcome::Closed && anim.kind != AnimKind::ScaleClose {
+                            anim.kind = AnimKind::ScaleClose;
+                            anim.duration = AnimKind::ScaleClose.duration();
+                            anim.dst_rect = anim.src_rect;
+                            anim.needs_close_cleanup = true;
+                        }
+                        genie_log(&format!(
+                            "genie: caption hold hwnd={:#x} -> {:?}",
+                            anim.hwnd, anim.kind
+                        ));
+                        anim.hold = None;
+                    }
                 }
+                anim.started = true;
+                anim.started_at = now;
             }
 
             // 1c. Anchor `started_at = now` on the very first actually drawn frame (Frame 0 = 0.0).
@@ -1375,7 +1440,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: None,
             needs_close_cleanup: false,
-            hold_until: None,
+            hold: None,
         };
         let started_at = renderer.present_frame_zero_and_flush(anim);
         let flush_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1416,7 +1481,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
-            hold_until: None,
+            hold: None,
         });
         let _ = renderer.render_frame(now);
         assert!(renderer.visible);
@@ -1448,7 +1513,7 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
-            hold_until: None,
+            hold: None,
         });
         assert!(renderer.promote_provisional_close(0x9ABC));
         // Frame 0 anchors `started_at = now`; subsequent frame at `now + 500ms` retires it.
@@ -1483,12 +1548,51 @@ mod tests {
             restore_deadline: None,
             provisional_close_until: Some(now + Duration::from_millis(40)),
             needs_close_cleanup: true,
-            hold_until: None,
+            hold: None,
         });
         let _ = renderer.render_frame(now);
         let report = renderer.render_frame(now + Duration::from_millis(500));
         assert_eq!(report.completed_closes, vec![0xBEEF]);
         assert!(!renderer.has_active());
         assert!(!renderer.visible);
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    fn hold(watch: HoldWatch, now: Instant) -> Hold {
+        Hold {
+            watch,
+            bounds: ScreenRect::new(10, 20, 800, 600),
+            deadline: now + Duration::from_millis(150),
+        }
+    }
+
+    #[test]
+    fn a_held_frame_follows_what_the_window_does() {
+        let now = Instant::now();
+        let b = Some(ScreenRect::new(10, 20, 800, 600));
+        let either = hold(HoldWatch::Either, now);
+        assert_eq!(hold_outcome(&either, now, false, false, b), HoldOutcome::Wait);
+        assert_eq!(hold_outcome(&either, now, true, false, b), HoldOutcome::Minimized);
+        assert_eq!(hold_outcome(&either, now, false, true, None), HoldOutcome::Closed);
+        // Maximized or dragged: let go at once, the window is changing under the frame.
+        let moved = Some(ScreenRect::new(0, 0, 1920, 1032));
+        assert_eq!(hold_outcome(&either, now, false, false, moved), HoldOutcome::Drop);
+        // Nothing happened: let go at the deadline.
+        let late = now + Duration::from_millis(151);
+        assert_eq!(hold_outcome(&either, late, false, false, b), HoldOutcome::Drop);
+    }
+
+    #[test]
+    fn a_known_button_only_waits_for_its_own_action() {
+        let now = Instant::now();
+        let min = hold(HoldWatch::Minimize, now);
+        assert_eq!(hold_outcome(&min, now, false, true, None), HoldOutcome::Drop);
+        let close = hold(HoldWatch::Close, now);
+        assert_eq!(hold_outcome(&close, now, true, false, None), HoldOutcome::Drop);
+        assert_eq!(hold_outcome(&close, now, false, true, None), HoldOutcome::Closed);
     }
 }
