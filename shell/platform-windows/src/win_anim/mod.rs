@@ -10,6 +10,8 @@
 //! - Dedicated `mako-win-anim` STA thread owning its own `DCompContext` + `WGC` + `SetWinEventHook`.
 
 mod caption;
+#[cfg(test)]
+mod genie_geometry;
 mod capture;
 mod hooks;
 mod renderer;

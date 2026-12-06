@@ -7,6 +7,8 @@
 //   mode 4.0: Apple Top-to-Bottom Scale Maximize / Unmaximize (live cross-morph)
 
 static const float PI = 3.14159265359;
+// Genie progress from which the window fades into the Dock icon.
+static const float GENIE_MELT_FROM = 0.85;
 
 cbuffer AnimParams : register(b0) {
     float4 viewport;      // x = overlay_x, y = overlay_y, z = overlay_w, w = overlay_h
@@ -149,9 +151,15 @@ MeshOut mesh_vs(MeshIn inp) {
         float head = down ? min(trail, F) : max(trail, F);
         float last = has_head ? head : trail_c;
 
+        // The leading edge only ever moves toward the Dock. Apple's math first lifts the whole
+        // window clear of the Dock when it sits behind it (base moves by D), which reads as a
+        // hop; instead the leading edge goes straight to its end on the travel clock, and the
+        // part behind the Dock is gathered in by the trailing edge (which keeps Apple's path).
+        float lead_mono = S0 + (D + A) * e2;
+
         // Grid rows run top to bottom of the window texture.
-        float y_top = down ? lead : last;
-        float y_bot = down ? last : lead;
+        float y_top = down ? lead_mono : last;
+        float y_bot = down ? last : lead_mono;
         float y = lerp(y_top, y_bot, v);
 
         bool in_head = has_head && (down ? (y > trail_c) : (y < trail_c));
@@ -170,6 +178,9 @@ MeshOut mesh_vs(MeshIn inp) {
         world = float2(lerp(x_left, x_right, u), y);
         tex_uv = float2(u, v);
         lip_amount = 0.0;
+        // The last stretch melts into the icon instead of vanishing at full opacity (and a
+        // restore, the time reverse, fades in as it leaves the icon).
+        anim_alpha *= 1.0 - smoothstep(GENIE_MELT_FROM, 1.0, p);
     } else if (mode < 2.5) {
         // Mode 2: Top-to-Bottom Proportional Scale Open (pivot at top-center, zero aspect distortion).
         float e = 1.0 - pow(1.0 - progress, 3.2);
