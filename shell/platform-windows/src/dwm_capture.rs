@@ -1341,9 +1341,56 @@ mod tests {
         }
     }
 
+    /// Top-left corner of the monitor the live test draws on: a secondary monitor when there
+    /// is one, so a fullscreen game or video on the primary cannot cover the test windows.
+    fn test_monitor_origin() -> (i32, i32) {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        };
+        unsafe extern "system" fn collect(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> windows::core::BOOL {
+            // SAFETY: `data` is the `Vec` owned by the caller for the whole enumeration.
+            let found = unsafe { &mut *(data.0 as *mut Vec<(i32, i32, bool)>) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `monitor` comes from the enumeration; `info` is a sized MONITORINFO.
+            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                let primary =
+                    info.dwFlags & windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY != 0;
+                found.push((info.rcMonitor.left, info.rcMonitor.top, primary));
+            }
+            true.into()
+        }
+        let mut found: Vec<(i32, i32, bool)> = Vec::new();
+        // SAFETY: The callback only writes into `found`, which outlives the call.
+        unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&raw mut found as isize));
+        }
+        found
+            .iter()
+            .find(|m| !m.2)
+            .or(found.first())
+            .map_or((0, 0), |m| (m.0, m.1))
+    }
+
     #[test]
     fn dwm_visual_capture_keeps_wda_none_excludes_dock_and_menu_updates_live_and_idles_zero() {
-        let Some(adapter) = adapter_for_rect(ScreenRect::new(0, 0, 320, 240)) else {
+        // Physical pixels everywhere, so the windows and the ROIs agree on any monitor scale.
+        // SAFETY: Only this test thread's DPI context changes; the harness thread ends with it.
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+        let (ox, oy) = test_monitor_origin();
+        let at = |x: i32, y: i32, w: i32, h: i32| ScreenRect::new(ox + x, oy + y, w, h);
+        let Some(adapter) = adapter_for_rect(at(0, 0, 320, 240)) else {
             return;
         };
         let Some((reader_dev, reader_ctx)) = DCompContext::create_hardware(Some(&adapter)) else {
@@ -1393,24 +1440,24 @@ mod tests {
             // Topmost so the user's own windows cannot repaint the ROI during the idle check.
             let bg = make(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                0,
-                0,
+                ox,
+                oy,
                 320,
                 240,
                 0,
             );
             let dock = make(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                60,
-                60,
+                ox + 60,
+                oy + 60,
                 120,
                 80,
                 0x00FF_00FF, // magenta
             );
             let menu = make(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                80,
-                40,
+                ox + 80,
+                oy + 40,
                 100,
                 100,
                 0x0000_FFFF, // yellow
@@ -1440,8 +1487,8 @@ mod tests {
 
         // Subscribe Context Menu (slot 1) BEFORE requesting so both Dock and Menu are excluded.
         let menu_cap = dock_cap.source().subscribe(menu.0).expect("subscribe menu");
-        let dock_roi = ScreenRect::new(60, 60, 120, 80);
-        let menu_roi = ScreenRect::new(80, 40, 100, 100);
+        let dock_roi = at(60, 60, 120, 80);
+        let menu_roi = at(80, 40, 100, 100);
         dock_cap.request(dock_roi, (128, 96));
         menu_cap.request(menu_roi, (128, 128));
 
