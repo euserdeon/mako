@@ -204,8 +204,8 @@ struct LeavingItem {
 
 /// Click: a quick press squash, then a pop that swells ~13% and wobbles back, all in place.
 const PRESS_TIME: f32 = 0.06;
-const POP_KICK: f32 = 5.6;
-const POP_STRETCH_KICK: f32 = 3.6;
+const POP_KICK: f32 = 8.0;
+const POP_STRETCH_KICK: f32 = 5.0;
 /// Grow-in waits for the new app's window to finish appearing (when the system is busiest).
 const APPEAR_DELAY: f32 = 0.14;
 
@@ -222,17 +222,17 @@ const APPEAR_SPRING: SpringParams = SpringParams {
     damping: 27.0,
 };
 
-/// Squash-and-stretch wobble (ζ ≈ 0.31): a couple of soft jiggles, then still.
+/// Squash and stretch (ζ ≈ 0.62): one soft give past rest, then still — no jiggling.
 const JELLY_SPRING: SpringParams = SpringParams {
     stiffness: 520.0,
-    damping: 14.0,
+    damping: 28.0,
 };
 
-/// The pop's swell (ζ ≈ 0.3, ω ≈ 26 rad/s): snaps out in ~60 ms, a bright overshoot and a
-/// quick ring-down.
+/// The pop's swell (ζ ≈ 0.6, ω ≈ 26 rad/s): snaps out in ~60 ms, settles in one small
+/// dip instead of ringing.
 const POP_SPRING: SpringParams = SpringParams {
     stiffness: 700.0,
-    damping: 16.0,
+    damping: 32.0,
 };
 
 const PILL_SPRING: SpringParams = SpringParams {
@@ -877,6 +877,25 @@ mod tests {
             assert_eq!(now.icons[0].rect, rest.icons[0].rect);
         }
         assert!(pressed, "squashes on press");
+        // Settles without ringing: after the pop, the size crosses its resting size at most
+        // twice (one small dip), never a jiggle.
+        let mut crossings = 0;
+        let mut above: Option<bool> = None;
+        let mut probe = DockUiState::new();
+        settle(&mut probe, &model, &theme, size, 120);
+        probe.trigger_bounce(1);
+        for _ in 0..240 {
+            probe.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+            let r = scene(&probe, &model, &theme, size).icons[1].rect;
+            let d = r.height - r0.height;
+            if d.abs() > 0.4 {
+                if above.is_some_and(|a| a != (d > 0.0)) {
+                    crossings += 1;
+                }
+                above = Some(d > 0.0);
+            }
+        }
+        assert!(crossings <= 2, "no jiggle: {crossings} crossings");
         assert!(biggest > 1.15, "pops bigger: area x{biggest}");
         assert!(tallest > 1.1, "stretches as it pops: {tallest}");
         assert!(!ui.is_animating(), "settles back to 0% idle");
