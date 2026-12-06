@@ -122,11 +122,12 @@ MeshOut mesh_vs(MeshIn inp) {
         float shift = (a < n1) ? n1 - a : 0.0;
         float T1 = max(max(a, n1), 1e-3);
         float N = n2 + shift;
-        float t = p * N;
-        float t1 = clamp(t, 0.0, T1);
-        float u2 = clamp(t - shift, 0.0, n2) / n2;
-        float e1 = 0.5 - 0.5 * cos(PI * t1 / T1);
-        float e2 = 0.5 - 0.5 * cos(PI * u2);
+        // One continuous motion: the travel starts while the narrowing is still under way
+        // (Apple's split runs them back to back, and the window visibly stops in between).
+        float k1 = saturate(T1 / N);
+        float s2 = (shift / N) * 0.4;
+        float e1 = 0.5 - 0.5 * cos(PI * saturate(p / max(k1, 1e-3)));
+        float e2 = 0.5 - 0.5 * cos(PI * saturate((p - s2) / (1.0 - s2)));
 
         float Lx = L0 * e1;
         float Rx = R0 * e1;

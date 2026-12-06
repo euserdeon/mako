@@ -24,7 +24,7 @@ cbuffer OverlayQuad : register(b1) {
     float4 quad_canvas; // inv_w, inv_h, mode (0=icon, 1=shadow, 2=dot, 3=separator), pad_px
     float4 quad_rect;   // x, y, width, height in canvas pixels
     float4 quad_color;  // RGBA color (dot/separator) or (texel_dx, texel_dy, shadow_alpha, 0)
-    float4 quad_extra;  // dot: (shadow_offset_y, shadow_radius_add, shadow_alpha, dot_radius); icon: (shade, 0, 0, 0)
+    float4 quad_extra;  // dot: (shadow_offset_y, shadow_radius_add, shadow_alpha, dot_radius)
 };
 
 struct QuadOut {
@@ -60,10 +60,7 @@ float4 dock_quad_pixel(QuadOut i) : SV_Target {
     int mode = (int)(quad_canvas.z + 0.5);
     if (mode == 0) {
         // Hardware trilinear mipmapped premultiplied BGRA icon with transparent border AA.
-        // quad_extra.x darkens it while the mouse button is held down on it (macOS Dock).
-        float4 c = foreground.Sample(icon_sampler, i.uv);
-        c.rgb *= 1.0 - quad_extra.x;
-        return c;
+        return foreground.Sample(icon_sampler, i.uv);
     }
     if (mode == 1) {
         // 5-tap blurred icon silhouette elevation shadow (premultiplied black).

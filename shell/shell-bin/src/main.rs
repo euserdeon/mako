@@ -635,7 +635,6 @@ mod windows_app {
                             bitmap,
                             rect: [slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height],
                             dot,
-                            shade: slot.shade,
                         }
                     })
                     .collect();

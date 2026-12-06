@@ -424,8 +424,6 @@ pub struct GpuDockIcon<'a> {
     pub bitmap: Option<&'a IconBitmap>,
     pub rect: [f32; 4],
     pub dot: Option<([f32; 2], f32, u32)>,
-    /// How much darker to draw the icon, 0 (normal) to 1 (black): the held-down look.
-    pub shade: f32,
 }
 
 /// Complete foreground description (icons, running dots, separator) rendered on the GPU.
@@ -455,7 +453,6 @@ struct DrawnIcon {
     view: Option<ID3D11ShaderResourceView>,
     rect: [f32; 4],
     dot: Option<([f32; 2], f32, u32)>,
-    shade: f32,
 }
 
 struct GpuForeground {
@@ -643,7 +640,6 @@ impl GpuForeground {
                 view,
                 rect: item.rect,
                 dot: item.dot,
-                shade: item.shade.clamp(0.0, 1.0),
             });
         }
 
@@ -720,7 +716,7 @@ impl GpuForeground {
                 canvas_and_mode: [inv_w, inv_h, 0.0, 1.0],
                 rect: icon.rect,
                 color: [0.0; 4],
-                extra: [icon.shade, 0.0, 0.0, 0.0],
+                extra: [0.0; 4],
             };
             draw_quad(&q, Some(srv));
         }
@@ -1226,7 +1222,6 @@ mod tests {
                         bitmap: Some(bmp),
                         rect: [x, y, s, s],
                         dot: (i % 2 == 0).then_some(([x + s * 0.5, 190.0], 2.2, 0xFF_FFFFFF)),
-                        shade: 0.0,
                     }
                 })
                 .collect();

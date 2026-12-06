@@ -14,10 +14,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, GetWindowRect,
+    CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetMessageW,
+    GetWindowRect,
     GetWindowThreadProcessId, HC_ACTION, HHOOK, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_QUIT,
@@ -36,6 +40,9 @@ const HTMAXBUTTON: isize = 9;
 const ACK_WAIT: Duration = Duration::from_millis(90);
 /// Widest caption button searched for when an app draws its own (Firefox: 46 px at 100%).
 const MAX_BUTTON_PX: i32 = 140;
+/// Firefox's own caption buttons at 100% scale: 46 px wide, at most this tall.
+const MOZILLA_BUTTON_W: f32 = 46.0;
+const MOZILLA_BUTTON_H: f32 = 44.0;
 /// Most time spent asking an app where its maximize button is, per click.
 const PROBE_BUDGET: Duration = Duration::from_millis(20);
 
@@ -140,7 +147,14 @@ fn on_button(msg: u32, pt: POINT) {
             // Any press in the caption buttons' corner refreshes the window's snapshot, so a
             // minimize that follows animates the window as it looks now.
             if let Some(c) = under {
-                push(state, WorkerCmd::CaptionArm { hwnd: c.hwnd });
+                push(
+                    state,
+                    WorkerCmd::CaptionArm {
+                        hwnd: c.hwnd,
+                        hit: c.hit,
+                        minimize: c.minimize,
+                    },
+                );
             }
             return;
         }
@@ -174,6 +188,8 @@ fn push(state: &HookState, cmd: WorkerCmd) {
 #[derive(Clone, Copy)]
 struct CaptionHit {
     hwnd: isize,
+    /// What the window said is under the cursor (`WM_NCHITTEST`).
+    hit: isize,
     /// It is on the window's minimize button.
     minimize: bool,
 }
@@ -240,10 +256,55 @@ fn caption_under(pt: POINT) -> Option<CaptionHit> {
         }
         let hwnd = root.0 as isize;
         let hit = hit_test(root, pt)?;
+        let drawn_by_app = hit == HTCLIENT || hit == HTCAPTION;
         let minimize = hit == HTMINBUTTON
-            || ((hit == HTCLIENT || hit == HTCAPTION) && left_of_maximize_button(root, pt));
-        Some(CaptionHit { hwnd, minimize })
+            || (drawn_by_app
+                && match mozilla_minimize_slot(root, pt) {
+                    Some(on_slot) => on_slot,
+                    None => left_of_maximize_button(root, pt),
+                });
+        Some(CaptionHit {
+            hwnd,
+            hit,
+            minimize,
+        })
     }
+}
+
+/// For Firefox and Thunderbird, which draw their own buttons and may not report any of them:
+/// whether `pt` is on the minimize button, the third 46 px slot from the right of the visible
+/// frame's top edge. `None` for other apps.
+///
+/// SAFETY: `root` is a window handle.
+unsafe fn mozilla_minimize_slot(root: HWND, pt: POINT) -> Option<bool> {
+    let mut class = [0u16; 64];
+    // SAFETY: Valid buffer for the class name.
+    let len = unsafe { GetClassNameW(root, &mut class) }.max(0) as usize;
+    if String::from_utf16_lossy(&class[..len]) != "MozillaWindowClass" {
+        return None;
+    }
+    let mut frame = RECT::default();
+    // SAFETY: Read-only DWM query into a RECT-sized buffer.
+    unsafe {
+        DwmGetWindowAttribute(
+            root,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut frame as *mut RECT).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    // SAFETY: Read-only query.
+    let dpi = unsafe { GetDpiForWindow(root) };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    let w = (MOZILLA_BUTTON_W * scale).round() as i32;
+    let h = (MOZILLA_BUTTON_H * scale).round() as i32;
+    Some(
+        pt.y >= frame.top
+            && pt.y < frame.top + h
+            && pt.x >= frame.right - 3 * w
+            && pt.x < frame.right - 2 * w,
+    )
 }
 
 /// Whether `pt` sits in the button-sized slot just left of the window's maximize button,
@@ -294,4 +355,5 @@ pub(super) fn signal(ack: &Ack) {
         cv.notify_all();
     }
 }
+
 
