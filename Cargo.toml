@@ -16,6 +16,7 @@ members = [
     "shell/shell-bin",
     "shell/finder-bin",
     "tools/shell-recovery",
+    "decorator/decorator-policy",
 ]
 
 [workspace.package]
@@ -41,6 +42,7 @@ finder-ui = { path = "shell/finder-ui" }
 finder-render = { path = "shell/finder-render" }
 platform-windows = { path = "shell/platform-windows" }
 platform-linux = { path = "shell/platform-linux" }
+decorator-policy = { path = "decorator/decorator-policy" }
 
 [profile.release]
 opt-level = 3
