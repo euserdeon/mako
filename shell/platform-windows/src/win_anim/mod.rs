@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use shell_core::{ScreenRect, WindowAnimationSettings, WindowId};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
@@ -272,6 +274,38 @@ fn set_min_animate(value: i32) -> bool {
         )
     }
     .is_ok()
+}
+
+/// The next display refresh (vblank) after `now` on the compositor's clock, from DWM's own
+/// timing. Frames are stamped with the time they will actually be on screen and rendered once
+/// per refresh, so the motion advances by exactly the same step every frame.
+fn next_vblank(now: Instant, fallback_period: Duration) -> Instant {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    let mut qpc_now = 0i64;
+    let mut freq = 0i64;
+    // SAFETY: Read-only DWM timing and performance counter queries into owned locals.
+    let ok = unsafe {
+        DwmGetCompositionTimingInfo(HWND::default(), &mut info).is_ok()
+            && QueryPerformanceCounter(&mut qpc_now).is_ok()
+            && QueryPerformanceFrequency(&mut freq).is_ok()
+    };
+    let period = info.qpcRefreshPeriod as i64;
+    if !ok || freq <= 0 || period <= 0 || info.qpcVBlank == 0 {
+        return now + fallback_period;
+    }
+    // DWM's vblank stamp can lie a few refreshes behind or ahead of now (it reports the one
+    // it composes for); only its phase matters: the first vblank after now.
+    let vblank = info.qpcVBlank as i64;
+    let mut ahead = (vblank - qpc_now).rem_euclid(period);
+    // Too close to make it: that frame goes out on the refresh after.
+    if ahead < freq / 666 {
+        ahead += period;
+    }
+    let nanos = (ahead as i128 * 1_000_000_000 / freq as i128).clamp(0, 50_000_000) as u64;
+    now + Duration::from_nanos(nanos)
 }
 
 fn primary_vsync_period() -> Duration {
@@ -733,6 +767,24 @@ fn worker_main(
                     }
                 }
                 WorkerCmd::CaptionMinimize { hwnd: raw, ack } => {
+                    if settings.genie_active() {
+                        // The genie must show the window as it is now, not an old snapshot:
+                        // finish the capture taken on the button press, or take one now.
+                        let fresh = cache
+                            .peek(raw)
+                            .is_some_and(|s| s.captured_at.elapsed() <= CAPTION_SNAPSHOT_FRESH);
+                        if !fresh {
+                            schedule_cache_refresh(raw, &winrt_device, &wake, &mut registry, &mut in_flight);
+                        }
+                        finish_cache_refresh_now(
+                            raw,
+                            CAPTION_CAPTURE_WAIT,
+                            &mut in_flight,
+                            &mut cache,
+                            &cached_hwnds,
+                            &renderer,
+                        );
+                    }
                     if settings.genie_active()
                         && start_caption_minimize(
                             raw,
@@ -892,9 +944,11 @@ fn worker_main(
             let render_now = Instant::now();
             let due = force_immediate_frame || next_frame_at.is_none_or(|t| render_now >= t);
             if due {
-                let forced = force_immediate_frame;
                 force_immediate_frame = false;
-                let report = renderer.render_frame(render_now);
+                // Draw the frame as it should look when it reaches the screen (the coming
+                // vblank), then wake just after that vblank for the following one.
+                let shown_at = next_vblank(render_now, frame_period);
+                let report = renderer.render_frame(shown_at);
                 for raw in report.fired_restores {
                     recently_restored.insert(raw, render_now);
                 }
@@ -904,22 +958,7 @@ fn worker_main(
                     sync_cached_hwnd_set(&cached_hwnds, &cache);
                 }
                 if renderer.has_active() {
-                    let next = if forced {
-                        render_now + frame_period
-                    } else {
-                        match next_frame_at {
-                            Some(prev) => {
-                                let target = prev + frame_period;
-                                if target > render_now {
-                                    target
-                                } else {
-                                    render_now + frame_period
-                                }
-                            }
-                            None => render_now + frame_period,
-                        }
-                    };
-                    next_frame_at = Some(next);
+                    next_frame_at = Some(shown_at + VBLANK_WAKE_MARGIN);
                 } else {
                     next_frame_at = None;
                 }
@@ -973,6 +1012,10 @@ fn worker_main(
     cache.clear();
     sync_cached_hwnd_set(&cached_hwnds, &cache);
 }
+
+/// How long after a vblank the worker wakes to draw the next frame: past the vblank, with
+/// most of the refresh left for the GPU and DWM.
+const VBLANK_WAKE_MARGIN: Duration = Duration::from_micros(700);
 
 fn pump_messages() {
     let mut msg = MSG::default();
@@ -1224,6 +1267,66 @@ fn handle_dock_minimize(
         capture_log(&format!("genie: minimize hwnd={raw:#x} skipped: no snapshot"));
         on_minimize();
     }
+}
+
+/// A snapshot this recent still shows the window as it is when its minimize button is clicked.
+const CAPTION_SNAPSHOT_FRESH: Duration = Duration::from_millis(250);
+/// Longest the caption minimize waits for the window's capture to arrive.
+const CAPTION_CAPTURE_WAIT: Duration = Duration::from_millis(50);
+
+/// Completes the pending snapshot capture of `raw` right now, waiting up to `wait` for its
+/// frame (the capture's frame pool is free-threaded, so it arrives without the message loop).
+fn finish_cache_refresh_now(
+    raw: isize,
+    wait: Duration,
+    in_flight: &mut Vec<InFlightCapture>,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &OverlayRenderer,
+) {
+    let Some(idx) = in_flight
+        .iter()
+        .position(|c| matches!(c.purpose, CapturePurpose::CacheRefresh { hwnd, .. } if hwnd == raw))
+    else {
+        return;
+    };
+    let CapturePurpose::CacheRefresh { win_rc, ext_rc, .. } = in_flight[idx].purpose else {
+        return;
+    };
+    let Some(session) = in_flight[idx].win_session.as_ref() else {
+        return;
+    };
+    let deadline = Instant::now() + wait;
+    let frame = loop {
+        if let Some(frame) = session.try_take_frame() {
+            break Some(frame);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let Some(frame) = frame else {
+        capture_log(&format!("genie: caption minimize hwnd={raw:#x} capture not ready"));
+        return;
+    };
+    let device = renderer.dcomp().device().clone();
+    let context = renderer.dcomp().immediate_context().clone();
+    if let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) {
+        let now = Instant::now();
+        cache.insert(
+            raw,
+            CachedSnapshot {
+                texture: tex,
+                extended_bounds: ext_rc,
+                is_minimized: false,
+                captured_at: now,
+                last_used_at: now,
+            },
+        );
+        sync_cached_hwnd_set(cached_hwnds, cache);
+    }
+    in_flight.swap_remove(idx);
 }
 
 /// Puts the first genie frame over a window whose minimize button was just released, held at
@@ -2285,6 +2388,25 @@ mod smoke {
             file.extend_from_slice(&[0; 24]);
             file.extend_from_slice(&px);
             let _ = std::fs::write(path, file);
+        }
+    }
+}
+
+#[cfg(test)]
+mod vblank_tests {
+    use super::*;
+
+    #[test]
+    fn next_vblank_steps_one_refresh_at_a_time() {
+        let period = primary_vsync_period();
+        let mut last = next_vblank(Instant::now(), period);
+        for _ in 0..5 {
+            std::thread::sleep(last.saturating_duration_since(Instant::now()) + VBLANK_WAKE_MARGIN);
+            let next = next_vblank(Instant::now(), period);
+            let step = next - last;
+            // One refresh later (sleep overshoot may cost one more on a busy machine).
+            assert!(step >= period / 2 && step <= period * 5 / 2, "step {step:?}, period {period:?}");
+            last = next;
         }
     }
 }
