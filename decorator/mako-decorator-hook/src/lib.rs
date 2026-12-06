@@ -34,11 +34,13 @@ mod win_hook {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
 
     use mako_chrome::{
-        ChromeAction, ChromeClipRect, ChromeRect, ChromeThemeMode, TrafficLightMetrics,
-        TrafficLightPalette, TrafficLightRasterCache, TrafficLightSide, TrafficLightsLayout,
-        WindowCapabilities, WindowChromeState, fill_top_bar_bgra_corners, render_traffic_lights,
+        ChromeAction, ChromeAnimation, ChromeClipRect, ChromeRect, ChromeThemeMode,
+        TrafficLightMetrics, TrafficLightPalette, TrafficLightRasterCache, TrafficLightSide,
+        TrafficLightsLayout, WindowCapabilities, WindowChromeState, fill_top_bar_bgra_corners,
+        render_traffic_lights_animated,
     };
     use windows::Win32::Foundation::{
         COLORREF, CloseHandle, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -67,31 +69,34 @@ mod win_hook {
     };
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-        VK_MENU,
+        GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+        TrackMouseEvent, VK_MENU,
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CS_DBLCLKS, CWPSTRUCT, CallNextHookEx, CreateWindowExW, DI_NORMAL, DefWindowProcW,
-        DestroyWindow, DrawIconEx, GA_ROOT, GCLP_HICON, GCLP_HICONSM, GWL_STYLE, GWLP_USERDATA,
-        GetAncestor, GetClassLongPtrW, GetCursorPos, GetForegroundWindow, GetMenuBarInfo,
-        GetSystemMenu, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        HICON, HTCAPTION, HTCLIENT, HTTRANSPARENT, ICON_SMALL, ICON_SMALL2, IDC_ARROW, IsIconic,
-        IsWindow, IsWindowVisible, IsZoomed, LoadCursorW, MENUBARINFO, OBJID_MENU, PostMessageW,
-        RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-        SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYFRAME, SMTO_ABORTIFHUNG, SW_HIDE,
-        SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TrackPopupMenu, ULW_ALPHA, UpdateLayeredWindow, WM_DPICHANGED,
-        WM_GETICON, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE,
-        WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETICON,
-        WM_SETTINGCHANGE, WM_SETTEXT, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED,
+        CS_DBLCLKS, CS_NOCLOSE, CWPSTRUCT, CallNextHookEx, CreateWindowExW, DI_NORMAL,
+        DefWindowProcW, DestroyWindow, DrawIconEx, GA_ROOT, GCL_STYLE, GCLP_HICON, GCLP_HICONSM,
+        GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassLongPtrW, GetCursorPos, GetForegroundWindow,
+        GetLastActivePopup, GetMenuBarInfo, GetMenuState, GetSystemMenu, GetWindowLongPtrW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HICON, HTCAPTION, HTCLIENT,
+        HTTRANSPARENT, ICON_SMALL, ICON_SMALL2, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible,
+        IsZoomed, KillTimer, LoadCursorW, MENUBARINFO, MF_BYCOMMAND, MF_DISABLED, MF_GRAYED,
+        OBJID_MENU, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SC_MAXIMIZE,
+        SC_MINIMIZE, SC_RESTORE, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYFRAME,
+        SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
+        SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+        UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_DPICHANGED, WM_ENABLE, WM_GETICON, WM_INITMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SETTEXT, WM_SIZE,
+        WM_STYLECHANGED, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER,
         WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME, WindowFromPoint,
     };
     use windows::core::{BOOL, PCWSTR, w};
 
     const SUBCLASS_ID: usize = 0x4D41_4B4F; // "MAKO"
+    const ANIM_TIMER_ID: usize = 1;
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
     const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
@@ -571,6 +576,7 @@ mod win_hook {
         host_notify_hwnd: HWND,
         flags: u32,
         chrome: WindowChromeState,
+        chrome_anim: ChromeAnimation,
         tl_layout: TrafficLightsLayout,
         raster_cache: TrafficLightRasterCache,
         dib: Option<BandDib>,
@@ -578,11 +584,15 @@ mod win_hook {
         cached_icon: Option<HICON>,
         sampled_active_bg: Option<u32>,
         sampled_inactive_bg: Option<u32>,
+        cached_bg_argb: u32,
+        cached_is_dark_bg: bool,
         band_rect: RECT,
         dpi_scale: f32,
         buttons_only_patch: bool,
         tracking_leave: bool,
         band_visible: bool,
+        anim_timer_running: bool,
+        last_anim_tick: Option<Instant>,
         detaching: bool,
     }
 
@@ -596,12 +606,62 @@ mod win_hook {
         }
 
         fn query_capabilities(hwnd: HWND) -> WindowCapabilities {
+            // If a modal dialog has disabled this parent window (`EnableWindow(hwnd, FALSE)`),
+            // ALL traffic lights enter the frosted milky-gray disabled state immediately.
+            if !unsafe { IsWindowEnabled(hwnd) }.as_bool() {
+                return WindowCapabilities {
+                    closable: false,
+                    minimizable: false,
+                    maximizable: false,
+                    resizable: false,
+                };
+            }
+
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+            let cls_style = unsafe { GetClassLongPtrW(hwnd, GCL_STYLE) } as u32;
+            let mut closable = (cls_style & CS_NOCLOSE.0) == 0;
+            let mut minimizable = (style & WS_MINIMIZEBOX.0) != 0;
+            let mut maximizable = (style & WS_MAXIMIZEBOX.0) != 0;
+
+            let sys_menu = unsafe { GetSystemMenu(hwnd, false) };
+            if !sys_menu.is_invalid() {
+                let disabled_mask = MF_DISABLED.0 | MF_GRAYED.0;
+                let close_st = unsafe { GetMenuState(sys_menu, SC_CLOSE, MF_BYCOMMAND) };
+                if close_st != u32::MAX && (close_st & disabled_mask) != 0 {
+                    closable = false;
+                }
+                let min_st = unsafe { GetMenuState(sys_menu, SC_MINIMIZE, MF_BYCOMMAND) };
+                if min_st != u32::MAX && (min_st & disabled_mask) != 0 {
+                    minimizable = false;
+                }
+                let max_st = unsafe { GetMenuState(sys_menu, SC_MAXIMIZE, MF_BYCOMMAND) };
+                if max_st != u32::MAX && (max_st & disabled_mask) != 0 {
+                    maximizable = false;
+                }
+            }
+
             WindowCapabilities {
-                closable: true,
-                minimizable: (style & WS_MINIMIZEBOX.0) != 0,
-                maximizable: (style & WS_MAXIMIZEBOX.0) != 0,
+                closable,
+                minimizable,
+                maximizable,
                 resizable: (style & WS_THICKFRAME.0) != 0,
+            }
+        }
+
+        fn sync_chrome_anim(&mut self) {
+            self.chrome_anim.sync_targets(&self.chrome);
+        }
+
+        fn sync_anim_timer(&mut self) {
+            let need = self.band_visible && !self.detaching && self.chrome_anim.is_animating();
+            if need && !self.anim_timer_running {
+                let _ = unsafe { SetTimer(Some(self.band_hwnd), ANIM_TIMER_ID, 8, None) };
+                self.anim_timer_running = true;
+                self.last_anim_tick = Some(Instant::now());
+            } else if !need && self.anim_timer_running {
+                let _ = unsafe { KillTimer(Some(self.band_hwnd), ANIM_TIMER_ID) };
+                self.anim_timer_running = false;
+                self.last_anim_tick = None;
             }
         }
 
@@ -931,6 +991,7 @@ mod win_hook {
             let Some(geom) = self.compute_band_geometry() else {
                 let _ = unsafe { ShowWindow(self.band_hwnd, SW_HIDE) };
                 self.band_visible = false;
+                self.sync_anim_timer();
                 return Ok(());
             };
 
@@ -946,6 +1007,7 @@ mod win_hook {
             self.buttons_only_patch = geom.buttons_only_patch;
             self.chrome.on_maximized_changed(geom.maximized);
             self.chrome.capabilities = Self::query_capabilities(self.target_hwnd);
+            self.chrome_anim.sync_targets(&self.chrome);
 
             let w = (geom.band_rect.right - geom.band_rect.left).max(1) as u32;
             let h = (geom.band_rect.bottom - geom.band_rect.top).max(1) as u32;
@@ -972,6 +1034,7 @@ mod win_hook {
             };
             let _ = unsafe { ShowWindow(self.band_hwnd, SW_SHOWNA) };
             self.band_visible = true;
+            self.sync_anim_timer();
             Ok(())
         }
 
@@ -993,6 +1056,8 @@ mod win_hook {
 
             let scale = self.dpi_scale;
             let (bg_argb, text_colorref, is_dark_bg) = self.resolve_native_colors();
+            self.cached_bg_argb = bg_argb;
+            self.cached_is_dark_bg = is_dark_bg;
             // Concentric corner radius inside Windows 11's 1px native outer rounded border (7px inner).
             let corner_r = if maximized { 0.0 } else { (7.0 * scale).round() };
 
@@ -1027,13 +1092,15 @@ mod win_hook {
                 } else {
                     ChromeThemeMode::Light
                 });
-                render_traffic_lights(
+                let anim_snap = self.chrome_anim.snapshot();
+                render_traffic_lights_animated(
                     pixels,
                     w as usize,
                     h as usize,
                     ChromeClipRect::from_size(w as usize, h as usize),
                     &self.tl_layout,
                     &self.chrome,
+                    &anim_snap,
                     &palette,
                     &mut self.raster_cache,
                 );
@@ -1155,6 +1222,154 @@ mod win_hook {
                 )
             }
             .map_err(|_| ())
+        }
+
+        /// Ultra-fast dirty-rect repaint used exclusively during 120 Hz traffic light hover/press
+        /// animations: zero DWM/Registry queries, zero GDI text/icon redraw, zero heap allocations,
+        /// and partial `UpdateLayeredWindowIndirect` uploading ONLY the `~84x28` traffic light box.
+        fn paint_traffic_lights_only(&mut self) -> Result<(), ()> {
+            let w = (self.band_rect.right - self.band_rect.left).max(1) as u32;
+            let h = (self.band_rect.bottom - self.band_rect.top).max(1) as u32;
+            let needs_full = match self.dib {
+                Some(ref d) => d.width != w || d.height != h,
+                None => true,
+            };
+            if needs_full {
+                return self.paint_band(
+                    w,
+                    h,
+                    self.band_rect.left,
+                    self.band_rect.top,
+                    self.chrome.maximized,
+                );
+            }
+
+            let scale = self.dpi_scale;
+            let pad = (5.0 * scale).ceil();
+            let grp = self.tl_layout.group_rect;
+            let x0 = ((grp.x - pad).floor() as i32).clamp(0, w as i32);
+            let y0 = ((grp.y - pad).floor() as i32).clamp(0, h as i32);
+            let x1 = ((grp.right() + pad).ceil() as i32).clamp(0, w as i32);
+            let y1 = ((grp.bottom() + pad).ceil() as i32).clamp(0, h as i32);
+            if x0 >= x1 || y0 >= y1 {
+                return Ok(());
+            }
+
+            let bg_argb = self.cached_bg_argb;
+            let is_dark_bg = self.cached_is_dark_bg;
+            let corner_r = if self.chrome.maximized {
+                0.0
+            } else {
+                (7.0 * scale).round()
+            };
+            let round_tl = !self.buttons_only_patch;
+            let round_tr = true;
+            let w_f = w as f32;
+            let solid_bg = mako_chrome::straight_to_premul(bg_argb);
+
+            let dib = self.dib.as_mut().ok_or(())?;
+            let mem_dc = dib.mem_dc;
+            {
+                let pixels = dib.pixels_mut().ok_or(())?;
+                let stride = w as usize;
+                let ux0 = x0 as usize;
+                let ux1 = x1 as usize;
+                for y in (y0 as usize)..(y1 as usize) {
+                    let fy = y as f32 + 0.5;
+                    let row_start = y * stride;
+                    let in_corner_band = corner_r > 0.5 && fy < corner_r;
+                    if !in_corner_band {
+                        if let Some(row) = pixels.get_mut(row_start + ux0..row_start + ux1) {
+                            row.fill(solid_bg);
+                        }
+                    } else {
+                        for x in ux0..ux1 {
+                            let fx = x as f32 + 0.5;
+                            let cov = if round_tl && fx < corner_r {
+                                let dx = corner_r - fx;
+                                let dy = corner_r - fy;
+                                (0.5 - ((dx * dx + dy * dy).sqrt() - corner_r)).clamp(0.0, 1.0)
+                            } else if round_tr && fx > w_f - corner_r {
+                                let dx = fx - (w_f - corner_r);
+                                let dy = corner_r - fy;
+                                (0.5 - ((dx * dx + dy * dy).sqrt() - corner_r)).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            if let Some(px) = pixels.get_mut(row_start + x) {
+                                *px = if cov <= 1e-3 {
+                                    0
+                                } else if cov >= 0.999 {
+                                    solid_bg
+                                } else {
+                                    let a = (cov * 255.0 + 0.5) as u32;
+                                    let r = ((((bg_argb >> 16) & 0xFF) * a) + 127) / 255;
+                                    let g = ((((bg_argb >> 8) & 0xFF) * a) + 127) / 255;
+                                    let b = (((bg_argb & 0xFF) * a) + 127) / 255;
+                                    (a << 24) | (r << 16) | (g << 8) | b
+                                };
+                            }
+                        }
+                    }
+                }
+
+                let palette = TrafficLightPalette::for_mode(if is_dark_bg {
+                    ChromeThemeMode::Dark
+                } else {
+                    ChromeThemeMode::Light
+                });
+                let anim_snap = self.chrome_anim.snapshot();
+                render_traffic_lights_animated(
+                    pixels,
+                    stride,
+                    h as usize,
+                    ChromeClipRect { x0, y0, x1, y1 },
+                    &self.tl_layout,
+                    &self.chrome,
+                    &anim_snap,
+                    &palette,
+                    &mut self.raster_cache,
+                );
+            }
+
+            let pt_dst = POINT {
+                x: self.band_rect.left,
+                y: self.band_rect.top,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE {
+                cx: w as i32,
+                cy: h as i32,
+            };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let dirty_rc = RECT {
+                left: x0,
+                top: y0,
+                right: x1,
+                bottom: y1,
+            };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: HDC::default(),
+                pptDst: &raw const pt_dst,
+                psize: &raw const sz,
+                hdcSrc: mem_dc,
+                pptSrc: &raw const pt_src,
+                crKey: COLORREF(0),
+                pblend: &raw const blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &raw const dirty_rc,
+            };
+            if unsafe { UpdateLayeredWindowIndirect(self.band_hwnd, &info) }.as_bool() {
+                Ok(())
+            } else {
+                Err(())
+            }
         }
 
         fn dispatch_action(&self, action: ChromeAction) {
@@ -1302,6 +1517,7 @@ mod win_hook {
         let caps = DecoratedWindowState::query_capabilities(target);
         let mut chrome = WindowChromeState::new(caps);
         chrome.focused = unsafe { GetForegroundWindow() } == target;
+        let chrome_anim = ChromeAnimation::from_state(&chrome);
 
         let state = Box::new(RefCell::new(DecoratedWindowState {
             target_hwnd: target,
@@ -1309,6 +1525,7 @@ mod win_hook {
             host_notify_hwnd: host_notify,
             flags,
             chrome,
+            chrome_anim,
             tl_layout: TrafficLightsLayout::default(),
             raster_cache: TrafficLightRasterCache::new(),
             dib: None,
@@ -1316,11 +1533,15 @@ mod win_hook {
             cached_icon: None,
             sampled_active_bg: None,
             sampled_inactive_bg: None,
+            cached_bg_argb: 0xFF_202020,
+            cached_is_dark_bg: true,
             band_rect: RECT::default(),
             dpi_scale: 1.0,
             buttons_only_patch: false,
             tracking_leave: false,
             band_visible: false,
+            anim_timer_running: false,
+            last_anim_tick: None,
             detaching: false,
         }));
         let state_ptr = Box::into_raw(state);
@@ -1382,6 +1603,7 @@ mod win_hook {
         let _ = unsafe { RemoveWindowSubclass(target, Some(chrome_subclass_proc), SUBCLASS_ID) };
 
         if !band_hwnd.is_invalid() && unsafe { IsWindow(Some(band_hwnd)) }.as_bool() {
+            let _ = unsafe { KillTimer(Some(band_hwnd), ANIM_TIMER_ID) };
             unsafe { SetWindowLongPtrW(band_hwnd, GWLP_USERDATA, 0) };
             let _ = unsafe { DestroyWindow(band_hwnd) };
         }
@@ -1480,7 +1702,8 @@ mod win_hook {
             }
             let cell = unsafe { &*state_ptr };
             match msg {
-                WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_SETTEXT | WM_DPICHANGED => {
+                WM_WINDOWPOSCHANGED | WM_SIZE | WM_MOVE | WM_SETTEXT | WM_DPICHANGED
+                | WM_ENABLE | WM_STYLECHANGED | WM_INITMENU => {
                     if let Ok(mut st) = cell.try_borrow_mut()
                         && !st.detaching
                         && st.sync_and_paint().is_err()
@@ -1522,8 +1745,9 @@ mod win_hook {
                         && !st.detaching
                     {
                         let changed = st.chrome.on_focus_changed(active);
-                        // If we haven't captured the active native color yet (e.g. window was
-                        // unfocused/occluded at attach time), capture it once now that it's on top.
+                        if changed {
+                            st.sync_chrome_anim();
+                        }
                         if active && st.sampled_active_bg.is_none() {
                             let _ = unsafe { ShowWindow(st.band_hwnd, SW_HIDE) };
                             st.band_visible = false;
@@ -1577,6 +1801,20 @@ mod win_hook {
             }
 
             match msg {
+                WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+                    let now = Instant::now();
+                    let dt = st
+                        .last_anim_tick
+                        .map_or(1.0 / 120.0, |prev| (now - prev).as_secs_f32())
+                        .clamp(0.002, 0.05);
+                    st.last_anim_tick = Some(now);
+                    let still = st.chrome_anim.step(dt);
+                    let _ = st.paint_traffic_lights_only();
+                    if !still {
+                        st.sync_anim_timer();
+                    }
+                    LRESULT(0)
+                }
                 WM_NCHITTEST => {
                     if !st.chrome.maximized && st.chrome.capabilities.resizable {
                         let sy = hi_i16(lparam.0);
@@ -1609,40 +1847,50 @@ mod win_hook {
                     let dirty = st.chrome.on_pointer_move(&tl, x, y)
                         | st.chrome.on_alt_changed(alt_held);
                     if dirty {
-                        let w = (st.band_rect.right - st.band_rect.left).max(1) as u32;
-                        let h = (st.band_rect.bottom - st.band_rect.top).max(1) as u32;
-                        let sx = st.band_rect.left;
-                        let sy = st.band_rect.top;
-                        let max = st.chrome.maximized;
-                        let _ = st.paint_band(w, h, sx, sy, max);
+                        st.sync_chrome_anim();
+                        if !st.anim_timer_running {
+                            let _ = st.chrome_anim.step(1.0 / 120.0);
+                            let _ = st.paint_traffic_lights_only();
+                        }
+                        st.sync_anim_timer();
                     }
                     LRESULT(0)
                 }
                 WM_MOUSELEAVE => {
                     st.tracking_leave = false;
                     if st.chrome.on_pointer_leave() {
-                        let w = (st.band_rect.right - st.band_rect.left).max(1) as u32;
-                        let h = (st.band_rect.bottom - st.band_rect.top).max(1) as u32;
-                        let sx = st.band_rect.left;
-                        let sy = st.band_rect.top;
-                        let max = st.chrome.maximized;
-                        let _ = st.paint_band(w, h, sx, sy, max);
+                        st.sync_chrome_anim();
+                        if !st.anim_timer_running {
+                            let _ = st.chrome_anim.step(1.0 / 120.0);
+                            let _ = st.paint_traffic_lights_only();
+                        }
+                        st.sync_anim_timer();
                     }
                     LRESULT(0)
                 }
                 WM_LBUTTONDOWN => {
+                    // When a modal dialog has disabled `target_hwnd`, focus the active modal popup
+                    // instead of interacting with the disabled parent titlebar.
+                    if !unsafe { IsWindowEnabled(st.target_hwnd) }.as_bool() {
+                        let popup = unsafe { GetLastActivePopup(st.target_hwnd) };
+                        drop(st);
+                        if !popup.is_invalid() {
+                            let _ = unsafe { SetForegroundWindow(popup) };
+                        }
+                        return LRESULT(0);
+                    }
                     let x = lo_i16(lparam.0);
                     let y = hi_i16(lparam.0);
                     let tl = st.tl_layout;
-                    if tl.hit_button(x, y).is_some() {
-                        unsafe { SetCapture(hwnd) };
-                        if st.chrome.on_pointer_down(&tl, x, y) {
-                            let w = (st.band_rect.right - st.band_rect.left).max(1) as u32;
-                            let h = (st.band_rect.bottom - st.band_rect.top).max(1) as u32;
-                            let sx = st.band_rect.left;
-                            let sy = st.band_rect.top;
-                            let max = st.chrome.maximized;
-                            let _ = st.paint_band(w, h, sx, sy, max);
+                    if let Some(kind) = tl.hit_button(x, y) {
+                        if st.chrome.capabilities.is_enabled(kind) {
+                            unsafe { SetCapture(hwnd) };
+                            if st.chrome.on_pointer_down(&tl, x, y) {
+                                st.sync_chrome_anim();
+                                let _ = st.chrome_anim.step(1.0 / 120.0);
+                                let _ = st.paint_traffic_lights_only();
+                                st.sync_anim_timer();
+                            }
                         }
                     } else {
                         let target = st.target_hwnd;
@@ -1671,12 +1919,10 @@ mod win_hook {
                     let tl = st.tl_layout;
                     let upd = st.chrome.on_pointer_up(&tl, x, y);
                     if upd.dirty {
-                        let w = (st.band_rect.right - st.band_rect.left).max(1) as u32;
-                        let h = (st.band_rect.bottom - st.band_rect.top).max(1) as u32;
-                        let sx = st.band_rect.left;
-                        let sy = st.band_rect.top;
-                        let max = st.chrome.maximized;
-                        let _ = st.paint_band(w, h, sx, sy, max);
+                        st.sync_chrome_anim();
+                        let _ = st.chrome_anim.step(1.0 / 120.0);
+                        let _ = st.paint_traffic_lights_only();
+                        st.sync_anim_timer();
                     }
                     if let Some(action) = upd.action {
                         st.dispatch_action(action);
@@ -1684,6 +1930,9 @@ mod win_hook {
                     LRESULT(0)
                 }
                 WM_LBUTTONDBLCLK => {
+                    if !unsafe { IsWindowEnabled(st.target_hwnd) }.as_bool() {
+                        return LRESULT(0);
+                    }
                     let x = lo_i16(lparam.0);
                     let y = hi_i16(lparam.0);
                     if st.tl_layout.hit_button(x, y).is_none() && st.chrome.capabilities.maximizable {
@@ -1692,6 +1941,9 @@ mod win_hook {
                     LRESULT(0)
                 }
                 WM_RBUTTONUP => {
+                    if !unsafe { IsWindowEnabled(st.target_hwnd) }.as_bool() {
+                        return LRESULT(0);
+                    }
                     let x = lo_i16(lparam.0);
                     let y = hi_i16(lparam.0);
                     if st.tl_layout.hit_button(x, y).is_none() {
