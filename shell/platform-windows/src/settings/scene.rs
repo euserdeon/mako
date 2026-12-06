@@ -11,8 +11,8 @@ use shell_core::{
     ScreenRect,
 };
 use mako_chrome::{
-    ChromeClipRect, TrafficLightRasterCache, WindowCapabilities, WindowChromeState,
-    render_traffic_lights,
+    ChromeAnimSnapshot, ChromeClipRect, TrafficLightRasterCache, WindowCapabilities,
+    WindowChromeState, render_traffic_lights_animated,
 };
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
@@ -22,13 +22,30 @@ use super::layout::{
     ColorKind, ColorRow, Control, Layout, SidebarRow, SliderRow, TileChoice, ToggleRow,
 };
 
+/// Traffic light state and the spring values it is drawn with, shared with the Finder.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Lights {
+    pub state: WindowChromeState,
+    pub anim: ChromeAnimSnapshot,
+}
+
+impl Default for Lights {
+    fn default() -> Self {
+        let state = WindowChromeState::new(WindowCapabilities::STANDARD);
+        Self {
+            state,
+            anim: ChromeAnimSnapshot::from_state(&state),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct View {
     pub appearance: Appearance,
     pub os_dark: bool,
     pub dock_has_optics: bool,
     pub focused: bool,
-    pub lights_hovered: bool,
+    pub lights: Lights,
     pub hovered: Option<Control>,
     pub keyboard_focus: Option<Control>,
     /// The slider whose knob is (or is settling back from being) liquid.
@@ -175,22 +192,20 @@ impl Scene {
         );
 
         self.icons.ensure_scale(s);
-        let mut chrome = WindowChromeState::new(WindowCapabilities::STANDARD);
-        chrome.focused = view.focused;
-        chrome.group_hovered = view.lights_hovered;
         let clip = ChromeClipRect {
             x0: canvas.clip.x0,
             y0: canvas.clip.y0,
             x1: canvas.clip.x1,
             y1: canvas.clip.y1,
         };
-        render_traffic_lights(
+        render_traffic_lights_animated(
             canvas.pixels,
             canvas.width,
             canvas.height,
             clip,
             &layout.lights,
-            &chrome,
+            &view.lights.state,
+            &view.lights.anim,
             &finder.traffic_lights,
             &mut self.traffic_cache,
         );
@@ -2104,6 +2119,8 @@ mod tests {
                     ..View::default()
                 };
                 view.appearance.interface = interface;
+                view.lights.state.on_focus_changed(true);
+                view.lights.anim = ChromeAnimSnapshot::from_state(&view.lights.state);
                 let mut frame = vec![0; w as usize * h as usize];
                 scene.draw(
                     &mut Canvas::new(&mut frame, w as usize, h as usize),

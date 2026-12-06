@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use finder_render::primitives::Canvas;
+use mako_chrome::{ChromeAction, ChromeAnimation};
 use shell_core::{Appearance, DockConfig, GlassParameter, GlassProfile, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
@@ -31,7 +32,7 @@ use crate::primary_monitor_metrics;
 use crate::wallpaper::Win32WallpaperBackdrop;
 
 use self::layout::{Control, Layout, WindowButton};
-use self::scene::{Scene, SliderMotion, View};
+use self::scene::{Lights, Scene, SliderMotion, View};
 
 const PRESENT_ATTEMPTS: u8 = 3;
 /// Writes to `dock.json` happen this long after the last edit when Settings saves itself.
@@ -239,7 +240,8 @@ pub fn run_settings_app() -> Result<(), PortError> {
         scroll_goal: 0.0,
         drag: None,
         pressed: None,
-        pressed_window_button: None,
+        lights_anim: ChromeAnimation::from_state(&Lights::default().state),
+        lights_tick: None,
         host_dark: appearance.interface.dark(os_dark),
         closing: false,
         knob: KnobPhysics::default(),
@@ -249,7 +251,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
     loop {
         let server = SettingsIpcServer::start(tx.clone(), window.wake_handle());
         window.focus_and_restore();
-        app.view.focused = window.is_active();
+        app.set_focused(window.is_active());
         app.paint(&mut window);
         window.run_event_loop(&mut app);
         drop(server);
@@ -427,7 +429,10 @@ struct SettingsApp {
     scroll_goal: f32,
     drag: Option<Control>,
     pressed: Option<Control>,
-    pressed_window_button: Option<WindowButton>,
+    /// Springs behind the traffic lights (the Finder's hover, press and focus motion).
+    lights_anim: ChromeAnimation,
+    /// When the traffic light springs last stepped, while they move.
+    lights_tick: Option<Instant>,
     host_dark: bool,
     closing: bool,
     /// Spring physics of the liquid slider knob.
@@ -477,7 +482,7 @@ impl SettingsApp {
             match message {
                 SettingsMessage::Focus => {
                     window.focus_and_restore();
-                    self.view.focused = window.is_active();
+                    self.set_focused(window.is_active());
                     self.present_failures = 0;
                     self.damage = Damage::Full;
                 }
@@ -530,8 +535,32 @@ impl SettingsApp {
         self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
     }
 
+    fn set_focused(&mut self, focused: bool) {
+        self.view.focused = focused;
+        let changed = self.view.lights.state.on_focus_changed(focused);
+        self.lights_changed(changed);
+    }
+
+    /// Retargets the traffic light springs after their state changed.
+    fn lights_changed(&mut self, changed: bool) {
+        if changed {
+            self.lights_anim.sync_targets(&self.view.lights.state);
+            self.view.lights.anim = self.lights_anim.snapshot();
+            self.damage.mark(Damage::Lights);
+        }
+    }
+
     /// Advances the knob's springs to now; marks the pane dirty while anything moves.
     fn step_motion(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .lights_tick
+            .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
+        if self.lights_anim.step(dt) {
+            self.view.lights.anim = self.lights_anim.snapshot();
+            self.damage.mark(Damage::Lights);
+        }
+        self.lights_tick = self.lights_anim.is_animating().then_some(now);
         let dragging = match self.drag {
             Some(Control::Slider(parameter)) => Some(parameter),
             _ => None,
@@ -543,7 +572,9 @@ impl SettingsApp {
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
-        !self.closing && !minimized && (self.knob.is_moving() || self.needs_paint())
+        !self.closing
+            && !minimized
+            && (self.knob.is_moving() || self.lights_anim.is_animating() || self.needs_paint())
     }
 
     fn needs_paint(&self) -> bool {
@@ -586,7 +617,6 @@ impl SettingsApp {
         self.closing = true;
         self.drag = None;
         self.pressed = None;
-        self.pressed_window_button = None;
         window.request_close();
     }
 
@@ -682,17 +712,16 @@ impl SettingsWindowHandler for SettingsApp {
 
     fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
         match event {
-            SettingsWindowEvent::MouseMove { x, y, .. } => {
+            SettingsWindowEvent::MouseMove { x, y, mods } => {
                 let hover = self.layout.hit(x, y);
                 if self.view.hovered != hover {
                     self.view.hovered = hover;
                     self.damage.mark(Damage::Pane);
                 }
-                let lights_hovered = self.layout.lights.group_rect.contains(x, y);
-                if self.view.lights_hovered != lights_hovered {
-                    self.view.lights_hovered = lights_hovered;
-                    self.damage.mark(Damage::Lights);
-                }
+                let lights = &mut self.view.lights.state;
+                let changed =
+                    lights.on_pointer_move(&self.layout.lights, x, y) | lights.on_alt_changed(mods.alt);
+                self.lights_changed(changed);
                 if let Some(drag) = self.drag {
                     self.drag_to(drag, x);
                 }
@@ -701,15 +730,15 @@ impl SettingsWindowHandler for SettingsApp {
                 if self.view.hovered.take().is_some() {
                     self.damage.mark(Damage::Pane);
                 }
-                if std::mem::take(&mut self.view.lights_hovered) {
-                    self.damage.mark(Damage::Lights);
-                }
+                let changed = self.view.lights.state.on_pointer_leave();
+                self.lights_changed(changed);
             }
             SettingsWindowEvent::MouseDown {
                 x, y, button: 0, ..
             } => {
                 self.pressed = self.layout.hit(x, y);
-                self.pressed_window_button = self.layout.window_button(x, y);
+                let changed = self.view.lights.state.on_pointer_down(&self.layout.lights, x, y);
+                self.lights_changed(changed);
                 if self.view.keyboard_focus.take().is_some() {
                     self.damage.mark(Damage::Pane);
                 }
@@ -741,25 +770,26 @@ impl SettingsWindowHandler for SettingsApp {
                     && self.layout.hit(x, y) == Some(control)
                 {
                     self.activate(control);
-                } else if let Some(button) = self.pressed_window_button
-                    && self.layout.window_button(x, y) == Some(button)
-                {
-                    match button {
-                        WindowButton::Close => self.close(window),
-                        WindowButton::Minimize => window.minimize(),
-                        WindowButton::Maximize => {
+                } else if self.view.lights.state.is_capturing() {
+                    let update = self.view.lights.state.on_pointer_up(&self.layout.lights, x, y);
+                    self.lights_changed(update.dirty);
+                    match update.action {
+                        Some(ChromeAction::Close) => self.close(window),
+                        Some(ChromeAction::Minimize) => window.minimize(),
+                        Some(ChromeAction::ToggleMaximize) => {
                             window.toggle_maximize();
                             self.damage = Damage::Full;
                         }
+                        _ => {}
                     }
                 }
                 self.pressed = None;
-                self.pressed_window_button = None;
             }
             SettingsWindowEvent::CaptureLost => {
                 self.drag = None;
                 self.pressed = None;
-                self.pressed_window_button = None;
+                let changed = self.view.lights.state.on_pointer_leave();
+                self.lights_changed(changed);
             }
             SettingsWindowEvent::Wheel { x, y, delta_y, .. }
                 if self.layout.viewport.contains(x, y) && self.drag.is_none() =>
@@ -802,14 +832,11 @@ impl SettingsWindowHandler for SettingsApp {
                     window.release_pointer();
                     self.drag = None;
                     self.pressed = None;
-                    self.pressed_window_button = None;
                 }
-                self.view.focused = focused;
-                self.damage.mark(if self.view.keyboard_focus.is_some() {
-                    Damage::Full
-                } else {
-                    Damage::Lights
-                });
+                self.set_focused(focused);
+                if self.view.keyboard_focus.is_some() {
+                    self.damage = Damage::Full;
+                }
             }
             SettingsWindowEvent::PaintRequested => {
                 self.damage = Damage::Full;
