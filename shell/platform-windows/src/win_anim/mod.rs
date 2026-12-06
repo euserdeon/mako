@@ -175,10 +175,16 @@ impl SystemAnimationGuard {
         if self.active {
             return;
         }
-        let orig = query_min_animate().unwrap_or(1);
+        // A previous run that died without restoring left `iMinAnimate = 0` behind; its saved
+        // original is the user's real preference, not the 0 we read now.
+        let live = query_min_animate().unwrap_or(1);
+        let orig = read_saved_min_animate().unwrap_or(live);
         self.original_min_animate = Some(orig);
         if orig != 0 {
-            let _ = set_min_animate(0);
+            save_min_animate(orig);
+            if live != 0 {
+                let _ = set_min_animate(0);
+            }
             update_recovery_min_animate(Some(orig));
         }
         self.active = true;
@@ -194,7 +200,33 @@ impl SystemAnimationGuard {
         {
             let _ = set_min_animate(orig);
         }
+        clear_saved_min_animate();
         update_recovery_min_animate(None);
+    }
+}
+
+fn saved_min_animate_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::Path::new(&base).join("MakoShell").join("min-animate-original"))
+}
+
+fn read_saved_min_animate() -> Option<i32> {
+    let text = std::fs::read_to_string(saved_min_animate_path()?).ok()?;
+    text.trim().parse().ok().filter(|v| *v != 0)
+}
+
+fn save_min_animate(value: i32) {
+    if let Some(path) = saved_min_animate_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, value.to_string());
+    }
+}
+
+fn clear_saved_min_animate() {
+    if let Some(path) = saved_min_animate_path() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
