@@ -300,6 +300,16 @@ impl SettingsApp {
             Control::Preset(value) => appearance.glass = value.apply(appearance.glass),
             Control::Reset => appearance.glass = GlassProfile::default(),
             Control::Slider(_) => {}
+            Control::ToggleAnimations => {
+                appearance.animations.enabled = !appearance.animations.enabled;
+            }
+            Control::ToggleGenie => {
+                appearance.animations.genie_minimize = !appearance.animations.genie_minimize;
+            }
+            Control::ToggleTopScale => {
+                appearance.animations.top_scale_transitions =
+                    !appearance.animations.top_scale_transitions;
+            }
         });
     }
 

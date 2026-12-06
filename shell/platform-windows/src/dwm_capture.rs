@@ -165,9 +165,9 @@ impl StartupLatch {
     }
 }
 
-struct RoGuard;
+pub(crate) struct RoGuard;
 impl RoGuard {
-    fn new() -> windows::core::Result<Self> {
+    pub(crate) fn new() -> windows::core::Result<Self> {
         // SAFETY: Balanced with `RoUninitialize` in `Drop` on this worker STA.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }?;
         Ok(Self)
@@ -180,9 +180,9 @@ impl Drop for RoGuard {
     }
 }
 
-struct DispatcherGuard(Option<DispatcherQueueController>);
+pub(crate) struct DispatcherGuard(Option<DispatcherQueueController>);
 impl DispatcherGuard {
-    fn new() -> windows::core::Result<Self> {
+    pub(crate) fn new() -> windows::core::Result<Self> {
         if DispatcherQueue::GetForCurrentThread().is_ok() {
             return Ok(Self(None));
         }
@@ -351,12 +351,12 @@ fn ensure_vram_copy(
         .map(|c| (c.texture.clone(), c.srv.clone()))
 }
 
-struct WallpaperGpuTexture {
-    size: (u32, u32),
-    srv: ID3D11ShaderResourceView,
+pub(crate) struct WallpaperGpuTexture {
+    pub(crate) size: (u32, u32),
+    pub(crate) srv: ID3D11ShaderResourceView,
 }
 
-fn create_immutable_bgra_srv(
+pub(crate) fn create_immutable_bgra_srv(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -405,14 +405,14 @@ struct CompositeParams {
     params: [u32; 4],
 }
 
-struct WallpaperCompositor {
+pub(crate) struct WallpaperCompositor {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cb: ID3D11Buffer,
 }
 
 impl WallpaperCompositor {
-    fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
         let vs_blob = compile_source(
             WALLPAPER_COMPOSITE_HLSL,
             s!("wallpaper_composite.hlsl"),
@@ -448,7 +448,7 @@ impl WallpaperCompositor {
         })
     }
 
-    fn composite(
+    pub(crate) fn composite(
         &self,
         context: &ID3D11DeviceContext,
         target_rtv: &ID3D11RenderTargetView,
@@ -511,11 +511,11 @@ struct WallpaperRequest {
     debounce: bool,
 }
 
-struct LoadedWallpaper {
-    bounds: ScreenRect,
-    width: u32,
-    height: u32,
-    pixels_bgra: Vec<u32>,
+pub(crate) struct LoadedWallpaper {
+    pub(crate) bounds: ScreenRect,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels_bgra: Vec<u32>,
 }
 
 struct LoaderInner {
@@ -533,12 +533,12 @@ struct WallpaperLoaderShared {
 /// Decouples out-of-proc `IDesktopWallpaper` COM calls and WIC decoding from the
 /// `mako-dock-dwm-wgc` STA worker thread so Explorer restarts or 13+ MB wallpaper decodes
 /// can never stall 120 Hz WGC frame delivery or block `CaptureWorker::drop`.
-struct WallpaperLoader {
+pub(crate) struct WallpaperLoader {
     shared: Arc<WallpaperLoaderShared>,
 }
 
 impl WallpaperLoader {
-    fn start(wake_capture: Arc<WakeEvent>) -> Self {
+    pub(crate) fn start(wake_capture: Arc<WakeEvent>) -> Self {
         let shared = Arc::new(WallpaperLoaderShared {
             inner: Mutex::new(LoaderInner {
                 stop: false,
@@ -556,7 +556,7 @@ impl WallpaperLoader {
         Self { shared }
     }
 
-    fn request(&self, bounds: ScreenRect, epoch: u64, debounce: bool) {
+    pub(crate) fn request(&self, bounds: ScreenRect, epoch: u64, debounce: bool) {
         if let Ok(mut guard) = self.shared.inner.lock() {
             guard.desired = Some(WallpaperRequest {
                 bounds,
@@ -567,7 +567,7 @@ impl WallpaperLoader {
         }
     }
 
-    fn take_ready(&self) -> Option<LoadedWallpaper> {
+    pub(crate) fn take_ready(&self) -> Option<LoadedWallpaper> {
         self.shared.inner.lock().ok()?.ready.take()
     }
 }

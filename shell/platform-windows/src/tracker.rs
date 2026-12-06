@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use shell_core::{WindowId, WindowInfo, normalize_app_id};
 use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
 use shell_ports::{AppLauncher, PortError, WindowTracker};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -29,11 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, OBJID_WINDOW,
-    PM_REMOVE, PeekMessageW, PostMessageW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetForegroundWindow,
-    SetWindowPlacement, TranslateMessage, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    PM_REMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowPlacement, ShowWindowAsync, TranslateMessage, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -247,6 +248,7 @@ pub fn spawn_open_or_launch_finder(
                     existing,
                     Some(trace),
                     activation.as_ref().map(|activation| activation.context()),
+                    None,
                 ) {
                     ActivationResult::Activated => {}
                     ActivationResult::Superseded => {
@@ -310,6 +312,11 @@ pub fn spawn_open_or_launch_finder(
     }
 }
 
+/// Atomic handoff states shared between `activate_window` and `WindowAnimator` Genie Restore (B4).
+pub(crate) const RESTORE_SIGNAL_PENDING: u8 = 0;
+pub(crate) const RESTORE_SIGNAL_READY: u8 = 1;
+pub(crate) const RESTORE_SIGNAL_ABORTED: u8 = 2;
+
 /// Win32 implementation of `WindowTracker` and `AppLauncher`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32WindowTracker;
@@ -321,22 +328,64 @@ impl Win32WindowTracker {
         trace: DockLaunchTrace,
         activation: Option<ActivationContext>,
     ) {
+        self.focus_from_dock_inner(id, trace, activation, None);
+    }
+
+    pub(crate) fn focus_from_dock_with_signal(
+        &self,
+        id: WindowId,
+        trace: DockLaunchTrace,
+        activation: Option<ActivationContext>,
+        restore_signal: Arc<AtomicU8>,
+    ) {
+        self.focus_from_dock_inner(id, trace, activation, Some(restore_signal));
+    }
+
+    fn focus_from_dock_inner(
+        &self,
+        id: WindowId,
+        trace: DockLaunchTrace,
+        activation: Option<ActivationContext>,
+        restore_signal: Option<Arc<AtomicU8>>,
+    ) {
         // Minimized targets must be restored and activated off the 120 Hz UI thread; a hung
         // application or a synchronous ShowWindow must never stall the Dock's message loop.
         let owned = activation.clone();
         let activation = activation.map(SendActivation::new);
+        let signal_worker = restore_signal.clone();
         let worker = std::thread::Builder::new()
             .name("mako-dock-activate".into())
             .spawn(move || {
                 let activation = activation.map(|activation| activation.context());
-                let _ = activate_window(id, Some(trace), activation);
+                let _ = activate_window(id, Some(trace), activation, signal_worker);
             });
         if let Err(err) = worker {
             trace.record(format_args!("activation worker spawn failed: {err}"));
+            if let Some(sig) = restore_signal {
+                sig.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+            }
             if let Some(activation) = owned {
                 activation.restore_if_owned();
             }
         }
+    }
+
+    pub fn is_window_minimized(&self, id: WindowId) -> bool {
+        let hwnd = HWND(id.0 as *mut c_void);
+        if hwnd.is_invalid() {
+            return false;
+        }
+        // SAFETY: Read-only iconic state check.
+        unsafe { IsIconic(hwnd) }.as_bool()
+    }
+
+    pub fn minimize_window_async(&self, id: WindowId) {
+        let hwnd = HWND(id.0 as *mut c_void);
+        if hwnd.is_invalid() {
+            return;
+        }
+        // SAFETY: Non-blocking async minimize so a hung target app never stalls the Dock UI thread.
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
     }
 }
 
@@ -348,7 +397,7 @@ impl WindowTracker for Win32WindowTracker {
     }
 
     fn focus_or_toggle(&self, id: WindowId) -> Result<(), PortError> {
-        match activate_window(id, None, None) {
+        match activate_window(id, None, None, None) {
             ActivationResult::Failed => Err(PortError::OsError {
                 op: "SetForegroundWindow",
                 message: "target did not become foreground".to_string(),
@@ -389,13 +438,23 @@ fn restore_minimized(hwnd: HWND) -> bool {
     if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_err() {
         return false;
     }
-    placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    // Preserve maximized state when unminimizing a previously maximized window:
+    // `SetWindowPlacement` with `SW_SHOWNOACTIVATE` ignores `WPF_RESTORETOMAXIMIZED` and would
+    // shrink maximized apps back into their small `rcNormalPosition` rectangle.
+    let restore_maximized = (placement.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
+    placement.showCmd = if restore_maximized {
+        SW_SHOWMAXIMIZED.0 as u32
+    } else {
+        SW_SHOWNOACTIVATE.0 as u32
+    };
     // SAFETY: Valid placement with the target's own normal rectangle.
     if unsafe { SetWindowPlacement(hwnd, &placement) }.is_err() {
         return false;
     }
     let mut message = MSG::default();
-    for _ in 0..20 {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut spin = 0u32;
+    while Instant::now() < deadline {
         // SAFETY: Read-only window state query on the worker.
         if !unsafe { IsIconic(hwnd) }.as_bool() {
             return true;
@@ -409,9 +468,14 @@ fn restore_minimized(hwnd: HWND) -> bool {
                 DispatchMessageW(&message);
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        if spin < 8 {
+            spin += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
-    false
+    !unsafe { IsIconic(hwnd) }.as_bool()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +489,7 @@ fn activate_window(
     id: WindowId,
     trace: Option<DockLaunchTrace>,
     activation: Option<ActivationContext>,
+    restore_signal: Option<Arc<AtomicU8>>,
 ) -> ActivationResult {
     let hwnd = HWND(id.0 as *mut c_void);
     let mut pid: u32 = 0;
@@ -440,6 +505,9 @@ fn activate_window(
                     error.code().0
                 ));
             }
+            if let Some(sig) = &restore_signal {
+                sig.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+            }
             if let Some(activation) = &activation {
                 activation.restore_if_owned();
             }
@@ -447,6 +515,9 @@ fn activate_window(
         }
         if let Some(activation) = &activation {
             if activation.latest.load(Ordering::Acquire) != activation.id {
+                if let Some(sig) = &restore_signal {
+                    sig.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+                }
                 if let Some(trace) = trace {
                     trace.record(format_args!(
                         "activation superseded hwnd={hwnd:?} gesture={}",
@@ -457,6 +528,9 @@ fn activate_window(
             }
             let foreground = GetForegroundWindow();
             if foreground != hwnd && foreground != activation.input && !foreground.is_invalid() {
+                if let Some(sig) = &restore_signal {
+                    sig.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+                }
                 if let Some(trace) = trace {
                     trace.record(format_args!(
                         "activation superseded hwnd={hwnd:?} foreground={foreground:?}"
@@ -467,6 +541,9 @@ fn activate_window(
         }
         let minimized = IsIconic(hwnd).as_bool();
         if minimized && !restore_minimized(hwnd) {
+            if let Some(sig) = &restore_signal {
+                sig.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+            }
             if let Some(trace) = trace {
                 trace.record(format_args!(
                     "restore timed out hwnd={hwnd:?}; returning focus"
@@ -480,10 +557,16 @@ fn activate_window(
         if let Some(activation) = &activation {
             // Re-validate after the asynchronous restore window.
             if activation.latest.load(Ordering::Acquire) != activation.id {
+                if let Some(sig) = &restore_signal {
+                    sig.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+                }
                 return ActivationResult::Superseded;
             }
             let foreground = GetForegroundWindow();
             if foreground != hwnd && foreground != activation.input && !foreground.is_invalid() {
+                if let Some(sig) = &restore_signal {
+                    sig.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+                }
                 if let Some(trace) = trace {
                     trace.record(format_args!(
                         "activation superseded after restore hwnd={hwnd:?} foreground={foreground:?}"
@@ -498,16 +581,40 @@ fn activate_window(
         if let Some(activation) = &activation
             && activation.latest.load(Ordering::Acquire) != activation.id
         {
+            if let Some(sig) = &restore_signal {
+                sig.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
+            }
             return ActivationResult::Superseded;
         }
         let requested = SetForegroundWindow(hwnd).as_bool();
         let mut activated = GetForegroundWindow() == hwnd;
-        for _ in 0..12 {
-            if activated {
-                break;
+        let fg_deadline = Instant::now() + Duration::from_millis(80);
+        let mut spin = 0u32;
+        while !activated && Instant::now() < fg_deadline {
+            if spin < 8 {
+                spin += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
             activated = GetForegroundWindow() == hwnd;
+        }
+        if let Some(sig) = &restore_signal {
+            // Ensure the restored window's UI thread has processed `WM_WINDOWPOSCHANGED`,
+            // `WM_SHOWWINDOW`, `WM_ACTIVATE`, and initial repaint messages, and wait for one
+            // DWM composition pass BEFORE signaling the Genie overlay to retire (eliminates
+            // the 1-frame invisible blink on Chromium/Electron/Firefox/GPU-composited apps).
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                120,
+                None,
+            );
+            let _ = DwmFlush();
+            sig.store(RESTORE_SIGNAL_READY, Ordering::Release);
         }
         if let Some(trace) = trace {
             trace.record(format_args!(

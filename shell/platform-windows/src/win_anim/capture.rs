@@ -1,0 +1,870 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use shell_core::ScreenRect;
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
+    ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    IDCompositionDesktopDevice, IDCompositionDevice, IDCompositionDevice2, IDCompositionVisual,
+    IDCompositionVisual2,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmUnregisterThumbnail,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, GetMonitorInfoW,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::RoGetActivationFactory;
+use windows::Win32::UI::Shell::{
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
+    IsZoomed, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_THICKFRAME,
+};
+use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
+
+use crate::dwm_capture::{
+    WakeEvent, WallpaperCompositor, WallpaperGpuTexture, WallpaperLoader,
+    create_immutable_bgra_srv,
+};
+use crate::probe_dwm_visual::{
+    DwmPrivateApi, create_interop_compositor, dwm_visual_capture_supported,
+};
+use crate::wallpaper::current_desktop_bg_bgra;
+
+/// Hard VRAM cap for the cached window snapshots (~64 MB).
+const SNAPSHOT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Background non-minimized snapshots expire after 120 seconds (active foreground and minimized
+/// windows are never expired by TTL so minimize/maximize/close always have a crisp texture).
+const NON_MINIMIZED_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+pub(crate) struct GpuTexture {
+    pub(crate) _texture: ID3D11Texture2D,
+    pub(crate) srv: ID3D11ShaderResourceView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedSnapshot {
+    pub(crate) texture: GpuTexture,
+    pub(crate) extended_bounds: ScreenRect,
+    pub(crate) is_minimized: bool,
+    pub(crate) captured_at: Instant,
+    pub(crate) last_used_at: Instant,
+}
+
+/// VRAM LRU cache of recently captured window textures with a strict 64 MB budget.
+/// Minimized windows are prioritized for retention so Genie Restore always has a crisp texture.
+#[derive(Default)]
+pub(crate) struct SnapshotCache {
+    entries: HashMap<isize, CachedSnapshot>,
+    total_bytes: usize,
+}
+
+impl SnapshotCache {
+    pub(crate) fn insert(&mut self, hwnd: isize, snapshot: CachedSnapshot) {
+        if let Some(old) = self.entries.remove(&hwnd) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.texture.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(snapshot.texture.bytes);
+        self.entries.insert(hwnd, snapshot);
+        self.enforce_budget(Some(hwnd));
+    }
+
+    pub(crate) fn get(&mut self, hwnd: isize) -> Option<CachedSnapshot> {
+        let entry = self.entries.get_mut(&hwnd)?;
+        entry.last_used_at = Instant::now();
+        Some(entry.clone())
+    }
+
+    pub(crate) fn peek(&self, hwnd: isize) -> Option<&CachedSnapshot> {
+        self.entries.get(&hwnd)
+    }
+
+    pub(crate) fn mark_minimized(&mut self, hwnd: isize, minimized: bool) {
+        if let Some(entry) = self.entries.get_mut(&hwnd) {
+            entry.is_minimized = minimized;
+            entry.last_used_at = Instant::now();
+        }
+    }
+
+    pub(crate) fn remove(&mut self, hwnd: isize) -> Option<CachedSnapshot> {
+        let old = self.entries.remove(&hwnd)?;
+        self.total_bytes = self.total_bytes.saturating_sub(old.texture.bytes);
+        Some(old)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    pub(crate) fn copy_keys_into(&self, out: &mut std::collections::HashSet<isize>) {
+        out.extend(self.entries.keys().copied());
+    }
+
+    pub(crate) fn evict_stale(&mut self, now: Instant, active_fg_hwnd: isize) {
+        let stale: Vec<isize> = self
+            .entries
+            .iter()
+            .filter(|&(&k, s)| {
+                !s.is_minimized
+                    && k != active_fg_hwnd
+                    && now.duration_since(s.last_used_at) > NON_MINIMIZED_TTL
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for key in stale {
+            let _ = self.remove(key);
+        }
+    }
+
+    fn enforce_budget(&mut self, keep: Option<isize>) {
+        while self.total_bytes > SNAPSHOT_CACHE_MAX_BYTES && self.entries.len() > 1 {
+            // Prefer evicting non-minimized entries first; fall back to oldest minimized if needed.
+            let candidate = self
+                .entries
+                .iter()
+                .filter(|(k, _)| Some(**k) != keep)
+                .min_by_key(|(_, s)| (s.is_minimized, s.last_used_at))
+                .map(|(&k, _)| k);
+            let Some(victim) = candidate else {
+                break;
+            };
+            let _ = self.remove(victim);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn _total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+/// Active one-shot WGC capture session running asynchronously until 1 frame arrives.
+///
+/// SAFETY INVARIANT (B4): `FrameArrived` runs on the WinRT threadpool and ONLY sets
+/// `ready: AtomicBool` + signals `WakeEvent`. All D3D11/FramePool calls happen exclusively
+/// on the `mako-win-anim` STA thread.
+pub(crate) struct PendingWgcSession {
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    token: i64,
+    ready: Arc<AtomicBool>,
+    pub(crate) started_at: Instant,
+}
+
+impl PendingWgcSession {
+    pub(crate) fn start_for_window(
+        winrt_device: &IDirect3DDevice,
+        hwnd: HWND,
+        wake: &Arc<WakeEvent>,
+    ) -> windows::core::Result<Self> {
+        let item = create_capture_item_for_window(hwnd)?;
+        Self::start_for_item(winrt_device, &item, wake)
+    }
+
+    pub(crate) fn start_for_visual(
+        winrt_device: &IDirect3DDevice,
+        visual: &Visual,
+        wake: &Arc<WakeEvent>,
+    ) -> windows::core::Result<Self> {
+        let item = GraphicsCaptureItem::CreateFromVisual(visual)?;
+        Self::start_for_item(winrt_device, &item, wake)
+    }
+
+    fn start_for_item(
+        winrt_device: &IDirect3DDevice,
+        item: &GraphicsCaptureItem,
+        wake: &Arc<WakeEvent>,
+    ) -> windows::core::Result<Self> {
+        let size = item.Size()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err(E_FAIL.into());
+        }
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            1,
+            size,
+        )?;
+        let session = pool.CreateCaptureSession(item)?;
+        // Disable yellow WGC capture border on Windows 11; bail if unsupported.
+        session.SetIsBorderRequired(false)?;
+        let _ = session.SetIsCursorCaptureEnabled(false);
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_cb = Arc::clone(&ready);
+        let wake_cb = Arc::clone(wake);
+        let token = pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
+            move |_, _| {
+                ready_cb.store(true, Ordering::Release);
+                wake_cb.signal();
+                Ok(())
+            },
+        ))?;
+        session.StartCapture()?;
+        Ok(Self {
+            pool,
+            session,
+            token,
+            ready,
+            started_at: Instant::now(),
+        })
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_take_frame(&self) -> Option<Direct3D11CaptureFrame> {
+        if !self.is_ready() {
+            return None;
+        }
+        self.pool.TryGetNextFrame().ok()
+    }
+}
+
+impl Drop for PendingWgcSession {
+    fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+/// Public documented `IGraphicsCaptureItemInterop` IID (`Windows.Graphics.Capture.Interop.h`).
+const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: GUID =
+    GUID::from_u128(0x3628_e81b_3cac_4c60_b7f4_23ce_0e0c_3356);
+
+type CreateForWindowFn = unsafe extern "system" fn(
+    this: *mut c_void,
+    window: HWND,
+    riid: *const GUID,
+    result: *mut *mut c_void,
+) -> HRESULT;
+
+fn create_capture_item_for_window(hwnd: HWND) -> windows::core::Result<GraphicsCaptureItem> {
+    let class_id = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureItem");
+    // SAFETY: Standard WinRT activation factory query for `GraphicsCaptureItem`.
+    let factory: IInspectable = unsafe { RoGetActivationFactory(&class_id)? };
+    let mut interop_raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Queries documented `IGraphicsCaptureItemInterop` (`IUnknown`-derived) interface.
+    unsafe { factory.query(&IID_IGRAPHICS_CAPTURE_ITEM_INTEROP, &mut interop_raw) }.ok()?;
+    if interop_raw.is_null() {
+        return Err(E_FAIL.into());
+    }
+    // SAFETY: `IGraphicsCaptureItemInterop` inherits `IUnknown` (slots 0..=2); slot 3 is `CreateForWindow`.
+    let (hr, item_raw) = unsafe {
+        let vtbl = *(interop_raw as *const *const *const c_void);
+        let create_fn: CreateForWindowFn = std::mem::transmute(*vtbl.add(3));
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = create_fn(interop_raw, hwnd, &GraphicsCaptureItem::IID, &mut out);
+        let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        release_fn(interop_raw);
+        (hr, out)
+    };
+    hr.ok()?;
+    if item_raw.is_null() {
+        return Err(E_FAIL.into());
+    }
+    // SAFETY: `CreateForWindow` returned an owning COM reference matching `GraphicsCaptureItem::IID`.
+    Ok(unsafe { GraphicsCaptureItem::from_raw(item_raw) })
+}
+
+/// Computes exact GPU crop box inside the WGC texture to strip any invisible Win11 shadow border
+/// (`GetWindowRect` vs `DWMWA_EXTENDED_FRAME_BOUNDS`) and any `tex_desc > ContentSize` padding.
+pub(crate) fn compute_window_crop_box(
+    tex_w: u32,
+    tex_h: u32,
+    content_w: u32,
+    content_h: u32,
+    win_rc: ScreenRect,
+    ext_rc: ScreenRect,
+) -> Option<D3D11_BOX> {
+    let cw = content_w.min(tex_w);
+    let ch = content_h.min(tex_h);
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+
+    let (crop_l, crop_t, crop_r, crop_b) =
+        if win_rc.width > 0 && ext_rc.width > 0 && cw >= (win_rc.width as u32).saturating_sub(2) {
+            let l = (ext_rc.x - win_rc.x).max(0) as u32;
+            let t = (ext_rc.y - win_rc.y).max(0) as u32;
+            let r = l.saturating_add(ext_rc.width as u32).min(cw);
+            let b = t.saturating_add(ext_rc.height as u32).min(ch);
+            if r > l && b > t {
+                (l, t, r, b)
+            } else {
+                (0, 0, cw, ch)
+            }
+        } else {
+            (0, 0, cw, ch)
+        };
+
+    if crop_r <= crop_l || crop_b <= crop_t {
+        return None;
+    }
+    Some(D3D11_BOX {
+        left: crop_l,
+        top: crop_t,
+        right: crop_r,
+        bottom: crop_b,
+        front: 0,
+        back: 1,
+    })
+}
+
+/// Copies the visible extended-frame sub-rectangle of a WGC frame into an owned GPU texture.
+pub(crate) fn copy_window_frame_to_gpu(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    frame: &Direct3D11CaptureFrame,
+    win_rc: ScreenRect,
+    ext_rc: ScreenRect,
+) -> windows::core::Result<GpuTexture> {
+    let surface = frame.Surface()?;
+    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+    // SAFETY: Extracts the underlying `ID3D11Texture2D` from the live WGC frame surface.
+    let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: Read-only D3D11 texture descriptor query.
+    unsafe { src_tex.GetDesc(&mut desc) };
+
+    let content = frame.ContentSize()?;
+    let crop = compute_window_crop_box(
+        desc.Width,
+        desc.Height,
+        content.Width.max(0) as u32,
+        content.Height.max(0) as u32,
+        win_rc,
+        ext_rc,
+    )
+    .ok_or(E_FAIL)?;
+
+    let out_w = crop.right - crop.left;
+    let out_h = crop.bottom - crop.top;
+    // Allocate a full GPU mip chain (`MipLevels = 0` + `D3D11_RESOURCE_MISC_GENERATE_MIPS`)
+    // so extreme horizontal minification in the Genie funnel neck (e.g. 1920px -> 54px) has
+    // zero text shimmer / Nyquist aliasing (~0.15 ms once on capture).
+    let out_desc = D3D11_TEXTURE2D_DESC {
+        Width: out_w,
+        Height: out_h,
+        MipLevels: 0,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+    };
+
+    let mut dst_tex = None;
+    let mut srv = None;
+    // SAFETY: Creates owned mipmapped GPU texture, copies mip 0 in VRAM, and generates hardware mips.
+    unsafe {
+        device.CreateTexture2D(&out_desc, None, Some(&mut dst_tex))?;
+        let dst_tex = dst_tex.ok_or(E_FAIL)?;
+        context.CopySubresourceRegion(&dst_tex, 0, 0, 0, 0, &src_tex, 0, Some(&crop));
+        device.CreateShaderResourceView(&dst_tex, None, Some(&mut srv))?;
+        let srv = srv.ok_or(E_FAIL)?;
+        context.GenerateMips(&srv);
+        Ok(GpuTexture {
+            _texture: dst_tex,
+            srv,
+            width: out_w,
+            height: out_h,
+            // Full mip chain adds ~33% VRAM over base level.
+            bytes: ((out_w as usize) * (out_h as usize) * 16) / 3,
+        })
+    }
+}
+
+/// Wraps a D3D11 device into a WinRT `IDirect3DDevice` for WGC frame pools.
+pub(crate) fn create_winrt_d3d_device(dxgi: &IDXGIDevice) -> windows::core::Result<IDirect3DDevice> {
+    // SAFETY: Standard WinRT interop wrapping our live `IDXGIDevice`.
+    let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi)? };
+    inspectable.cast()
+}
+
+/// Queries physical `DWMWA_EXTENDED_FRAME_BOUNDS` (falling back to `GetWindowRect`).
+pub(crate) fn extended_frame_bounds(hwnd: HWND) -> Option<ScreenRect> {
+    let mut rect = RECT::default();
+    // SAFETY: Queries standard DWM extended frame bounds for `hwnd`.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if hr.is_err() {
+        // SAFETY: Fallback Win32 rect query.
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(ScreenRect::new(rect.left, rect.top, w, h))
+}
+
+pub(crate) fn raw_window_rect(hwnd: HWND) -> Option<ScreenRect> {
+    let mut rect = RECT::default();
+    // SAFETY: Valid `RECT` out-pointer.
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(ScreenRect::new(rect.left, rect.top, w, h))
+}
+
+pub(crate) fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: Queries read-only `DWMWA_CLOAKED` bitmask.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
+pub(crate) fn monitor_bounds_for_hwnd(hwnd: HWND) -> ScreenRect {
+    // SAFETY: Read-only monitor bounds lookup for `hwnd`.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_bounds_from_hmonitor(hmon)
+}
+
+pub(crate) fn monitor_bounds_for_rect(rect: ScreenRect) -> ScreenRect {
+    let rc = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.right(),
+        bottom: rect.bottom(),
+    };
+    // SAFETY: Read-only monitor bounds lookup for `rc`.
+    let hmon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    monitor_bounds_from_hmonitor(hmon)
+}
+
+fn monitor_bounds_from_hmonitor(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> ScreenRect {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is initialized to exact struct size.
+    if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
+        let r = info.rcMonitor;
+        return ScreenRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    }
+    crate::dpi::primary_monitor_metrics().screen_rect
+}
+
+/// Safe game/fullscreen detector that avoids blocking modern custom-titlebar apps
+/// (Chrome, VS Code, Electron, WinUI3 have `WS_THICKFRAME` / `IsZoomed == true`).
+pub(crate) fn is_fullscreen_or_game(hwnd: HWND, ext_rc: ScreenRect, monitor_rc: ScreenRect) -> bool {
+    // SAFETY: Read-only shell notification state check.
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
+        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
+    {
+        return true;
+    }
+    if ext_rc.x <= monitor_rc.x
+        && ext_rc.y <= monitor_rc.y
+        && ext_rc.right() >= monitor_rc.right()
+        && ext_rc.bottom() >= monitor_rc.bottom()
+    {
+        // SAFETY: Read-only window style queries.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+        if (style & WS_POPUP.0) != 0 && (style & WS_THICKFRAME.0) == 0 && !zoomed {
+            return true;
+        }
+    }
+    false
+}
+
+struct OwnedHostHwnd(HWND);
+impl Drop for OwnedHostHwnd {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Destroys our 1x1 hidden backdrop host HWND on the owning STA thread.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+}
+
+struct OwnedThumbnail(isize);
+impl Drop for OwnedThumbnail {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: Releases DWM shared visual thumbnail handle.
+            let _ = unsafe { DwmUnregisterThumbnail(self.0) };
+        }
+    }
+}
+
+/// Dedicated on-demand excluded-window backdrop capturer (B1) using `DwmpCreateSharedMultiWindowVisual`
+/// and `WallpaperCompositor`. Stays at **0% GPU/CPU in idle** because the WGC session is only opened
+/// for 1 single frame during Open or Maximize transitions and closed immediately afterwards.
+pub(crate) struct BackdropCapturer {
+    api: DwmPrivateApi,
+    _compositor: Compositor,
+    dcomp_dev2: IDCompositionDevice2,
+    _desktop_target: DesktopWindowTarget,
+    capture_root: ContainerVisual,
+    direct_visual: Visual,
+    thumb: OwnedThumbnail,
+    _host_hwnd: OwnedHostHwnd,
+    wallpaper_compositor: WallpaperCompositor,
+    wallpaper_loader: WallpaperLoader,
+    wallpaper_bounds: Option<ScreenRect>,
+    wallpaper_tex: WallpaperGpuTexture,
+    cached_backdrop: Option<(ScreenRect, Option<isize>, GpuTexture, Instant)>,
+}
+
+impl BackdropCapturer {
+    /// Initializes the pre-warmed DWM shared visual host strictly when
+    /// `dwm_visual_capture_supported().0 == true`.
+    pub(crate) fn try_new(
+        device: &ID3D11Device,
+        dxgi: &IDXGIDevice,
+        wake: Arc<WakeEvent>,
+    ) -> Option<Self> {
+        if !dwm_visual_capture_supported().0 {
+            return None;
+        }
+        let api = DwmPrivateApi::load().ok()?;
+        let wallpaper_compositor = WallpaperCompositor::new(device).ok()?;
+        let initial_wallpaper =
+            create_immutable_bgra_srv(device, 1, 1, &[current_desktop_bg_bgra()]).ok()?;
+        let (compositor, dcomp_dev2) = create_interop_compositor(dxgi).ok()?;
+        let dcomp_dev_ptr: *mut c_void = if let Ok(dev) = compositor.cast::<IDCompositionDevice>() {
+            dev.as_raw()
+        } else if let Ok(dev) = compositor.cast::<IDCompositionDesktopDevice>() {
+            dev.as_raw()
+        } else {
+            dcomp_dev2.as_raw()
+        };
+
+        let host_hwnd = create_anim_backdrop_host(&api)?;
+        let mut raw_visual: *mut c_void = std::ptr::null_mut();
+        let mut raw_thumb: isize = 0;
+        // SAFETY: `host_hwnd` lives on this STA thread; `dcomp_dev_ptr` is alive through `compositor`.
+        let hr = unsafe {
+            (api.create_shared_visual)(
+                host_hwnd.0,
+                dcomp_dev_ptr,
+                &mut raw_visual,
+                &mut raw_thumb,
+            )
+        };
+        if hr.is_err() || raw_visual.is_null() {
+            return None;
+        }
+        let thumb = OwnedThumbnail(raw_thumb);
+        // SAFETY: Ordinal 163 returns an owning `IDCompositionVisual2` pointer.
+        let dcomp_visual2: IDCompositionVisual2 =
+            unsafe { IDCompositionVisual2::from_raw(raw_visual) };
+        let direct_visual: Visual = dcomp_visual2.cast().ok()?;
+
+        let capture_root = compositor.CreateContainerVisual().ok()?;
+        if capture_root
+            .Children()
+            .and_then(|c| c.InsertAtTop(&direct_visual))
+            .is_err()
+        {
+            let root_dc: IDCompositionVisual = capture_root.cast().ok()?;
+            let child_dc: IDCompositionVisual = dcomp_visual2.cast().ok()?;
+            // SAFETY: Both visuals belong to the same InteropCompositor device.
+            unsafe { root_dc.AddVisual(&child_dc, false, None) }.ok()?;
+        }
+
+        let desktop_interop: ICompositorDesktopInterop = compositor.cast().ok()?;
+        // SAFETY: Attaches visual root to our 1x1 off-screen host HWND.
+        let desktop_target = unsafe { desktop_interop.CreateDesktopWindowTarget(host_hwnd.0, false) }.ok()?;
+        desktop_target.SetRoot(&capture_root).ok()?;
+        // SAFETY: Commits initial composition tree.
+        let _ = unsafe { dcomp_dev2.Commit() };
+
+        let wallpaper_loader = WallpaperLoader::start(wake);
+        let primary = crate::dpi::primary_monitor_metrics().screen_rect;
+        wallpaper_loader.request(primary, 1, false);
+
+        Some(Self {
+            api,
+            _compositor: compositor,
+            dcomp_dev2,
+            _desktop_target: desktop_target,
+            capture_root,
+            direct_visual,
+            thumb,
+            _host_hwnd: host_hwnd,
+            wallpaper_compositor,
+            wallpaper_loader,
+            wallpaper_bounds: Some(primary),
+            wallpaper_tex: initial_wallpaper,
+            cached_backdrop: None,
+        })
+    }
+
+    pub(crate) fn poll_wallpaper(&mut self, device: &ID3D11Device) {
+        if let Some(loaded) = self.wallpaper_loader.take_ready()
+            && let Ok(tex) =
+                create_immutable_bgra_srv(device, loaded.width, loaded.height, &loaded.pixels_bgra)
+        {
+            self.wallpaper_bounds = Some(loaded.bounds);
+            self.wallpaper_tex = tex;
+        }
+    }
+
+    pub(crate) fn request_wallpaper_for(&mut self, bounds: ScreenRect) {
+        if self.wallpaper_bounds != Some(bounds) {
+            self.wallpaper_bounds = Some(bounds);
+            self.wallpaper_loader.request(bounds, 1, false);
+        }
+    }
+
+    /// Starts a 1-frame excluded-window DWM visual capture for `monitor_bounds`.
+    /// IMPORTANT: Never calls `set_excluded_from_live_preview` on external app HWNDs —
+    /// exclusion is passed strictly through `phwnds_exclude` of `DwmpUpdateSharedMultiWindowVisual`.
+    pub(crate) fn start_capture(
+        &mut self,
+        winrt_device: &IDirect3DDevice,
+        monitor_bounds: ScreenRect,
+        excluded: &[HWND],
+        wake: &Arc<WakeEvent>,
+    ) -> Option<PendingWgcSession> {
+        self.request_wallpaper_for(monitor_bounds);
+        let _ = self.capture_root.SetSize(windows_numerics::Vector2::new(
+            monitor_bounds.width as f32,
+            monitor_bounds.height as f32,
+        ));
+        let _ = self.direct_visual.SetSize(windows_numerics::Vector2::new(
+            monitor_bounds.width as f32,
+            monitor_bounds.height as f32,
+        ));
+
+        let mut rc_source = RECT {
+            left: monitor_bounds.x,
+            top: monitor_bounds.y,
+            right: monitor_bounds.right(),
+            bottom: monitor_bounds.bottom(),
+        };
+        let mut dst_size = SIZE {
+            cx: monitor_bounds.width,
+            cy: monitor_bounds.height,
+        };
+        // SAFETY: Valid thumbnail handle, exclusion list, monitor bounds, dwFlags=1.
+        let hr = unsafe {
+            (self.api.update_shared_visual)(
+                self.thumb.0,
+                std::ptr::null(),
+                0,
+                excluded.as_ptr(),
+                excluded.len() as u32,
+                &raw mut rc_source,
+                &raw mut dst_size,
+                1,
+            )
+        };
+        // SAFETY: Commits exclusion list to DWM before opening the one-shot WGC visual session.
+        let _ = unsafe { self.dcomp_dev2.Commit() };
+        if hr.is_err() {
+            return None;
+        }
+
+        PendingWgcSession::start_for_visual(winrt_device, &self.direct_visual, wake).ok()
+    }
+
+    /// Composites the 1-frame excluded-window visual over the monitor wallpaper in VRAM.
+    pub(crate) fn finish_capture(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        frame: &Direct3D11CaptureFrame,
+        monitor_bounds: ScreenRect,
+        excluded_hwnd: Option<isize>,
+    ) -> Option<GpuTexture> {
+        let surface = frame.Surface().ok()?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
+        // SAFETY: Extracts D3D11 texture from the WGC visual frame.
+        let desktop_tex: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
+        let mut desktop_srv = None;
+        // SAFETY: Creates transient SRV on the WGC frame texture.
+        unsafe { device.CreateShaderResourceView(&desktop_tex, None, Some(&mut desktop_srv)) }.ok()?;
+        let desktop_srv = desktop_srv?;
+
+        let w = monitor_bounds.width.max(1) as u32;
+        let h = monitor_bounds.height.max(1) as u32;
+        let out_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let (mut out_tex, mut out_rtv, mut out_srv) = (None, None, None);
+        // SAFETY: Allocates GPU backdrop surface and runs 1-pass `WallpaperCompositor`.
+        unsafe {
+            device.CreateTexture2D(&out_desc, None, Some(&mut out_tex)).ok()?;
+            let out_tex = out_tex?;
+            device.CreateRenderTargetView(&out_tex, None, Some(&mut out_rtv)).ok()?;
+            device.CreateShaderResourceView(&out_tex, None, Some(&mut out_srv)).ok()?;
+            let out_rtv: ID3D11RenderTargetView = out_rtv?;
+            let out_srv: ID3D11ShaderResourceView = out_srv?;
+            self.wallpaper_compositor
+                .composite(context, &out_rtv, &desktop_srv, &self.wallpaper_tex, (0, 0), (w, h))
+                .ok()?;
+            let gpu_tex = GpuTexture {
+                _texture: out_tex,
+                srv: out_srv,
+                width: w,
+                height: h,
+                bytes: (w as usize) * (h as usize) * 4,
+            };
+            self.cached_backdrop = Some((monitor_bounds, excluded_hwnd, gpu_tex.clone(), Instant::now()));
+            Some(gpu_tex)
+        }
+    }
+
+    pub(crate) fn take_recent_backdrop(
+        &self,
+        monitor_bounds: ScreenRect,
+        excluded_hwnd: Option<isize>,
+        max_age: Duration,
+    ) -> Option<GpuTexture> {
+        let (bounds, cached_excl, tex, at) = self.cached_backdrop.as_ref()?;
+        if *bounds == monitor_bounds && *cached_excl == excluded_hwnd && at.elapsed() <= max_age {
+            Some(tex.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn clear_cached_backdrop(&mut self) {
+        self.cached_backdrop = None;
+    }
+}
+
+unsafe extern "system" fn backdrop_host_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Standard Win32 default message processing.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn create_anim_backdrop_host(api: &DwmPrivateApi) -> Option<OwnedHostHwnd> {
+    let class_name = w!("MakoWinAnimBackdropHost");
+    // SAFETY: Registers a lightweight 1x1 offscreen helper class once.
+    let hinst = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(backdrop_host_wndproc),
+        hInstance: hinst.into(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    // SAFETY: Registration is idempotent if already registered.
+    let _ = unsafe { RegisterClassW(&wc) };
+
+    // SAFETY: Creates a 1x1 invisible click-through host HWND for `DwmpCreateSharedMultiWindowVisual`.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            class_name,
+            w!(""),
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+    }
+    .ok()?;
+    let _ = api.set_excluded_from_live_preview(hwnd, true);
+    Some(OwnedHostHwnd(hwnd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_box_strips_invisible_win11_shadow_margins_and_texture_padding() {
+        let win_rc = ScreenRect::new(93, 100, 1214, 807);
+        let ext_rc = ScreenRect::new(100, 100, 1200, 800);
+        let box_rc = compute_window_crop_box(1280, 832, 1214, 807, win_rc, ext_rc).unwrap();
+        assert_eq!(box_rc.left, 7);
+        assert_eq!(box_rc.top, 0);
+        assert_eq!(box_rc.right, 1207);
+        assert_eq!(box_rc.bottom, 800);
+    }
+
+    #[test]
+    fn crop_box_preserves_full_content_when_wgc_already_matches_extended_bounds() {
+        let win_rc = ScreenRect::new(93, 100, 1214, 807);
+        let ext_rc = ScreenRect::new(100, 100, 1200, 800);
+        let box_rc = compute_window_crop_box(1216, 800, 1200, 800, win_rc, ext_rc).unwrap();
+        assert_eq!(box_rc.left, 0);
+        assert_eq!(box_rc.top, 0);
+        assert_eq!(box_rc.right, 1200);
+        assert_eq!(box_rc.bottom, 800);
+    }
+}

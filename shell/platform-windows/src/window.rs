@@ -847,6 +847,10 @@ impl LayeredDockWindow {
         (!self.previous_foreground.is_invalid()).then_some(self.previous_foreground)
     }
 
+    pub fn previous_foreground_id(&self) -> Option<WindowId> {
+        self.previous_foreground().map(|h| WindowId(h.0 as u64))
+    }
+
     pub fn restore_previous_foreground(&self) {
         if let Some(activation) = &self.activation {
             activation.restore_if_owned();
@@ -877,6 +881,19 @@ impl LayeredDockWindow {
 
     pub fn activation_context(&self) -> Option<ActivationContext> {
         self.activation.clone()
+    }
+
+    /// Extends the activation watchdog deadline during Dock-initiated Genie Restore animations
+    /// so `expire_activation()` does not supersede focus handoff while the funnel plays (B2).
+    pub fn extend_activation_deadline(&mut self, duration: std::time::Duration) {
+        if self.activation.is_some() {
+            self.activation_deadline = Some(Instant::now() + duration);
+        }
+    }
+
+    /// Raw HWND of the topmost Dock visual surface (used to keep the animation overlay right behind it).
+    pub fn dock_hwnd_raw(&self) -> isize {
+        self.hwnd.0 as isize
     }
 
     fn begin_activation(&mut self) {

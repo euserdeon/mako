@@ -11,7 +11,10 @@ pub mod window;
 
 pub mod appearance;
 
-pub use appearance::{AccentColor, Appearance, GlassMode, GlassParameter, GlassPreset, GlassProfile, InterfaceTheme};
+pub use appearance::{
+    AccentColor, Appearance, GlassMode, GlassParameter, GlassPreset, GlassProfile, InterfaceTheme,
+    WindowAnimationSettings,
+};
 pub use dock::{DockCommand, DockConfig, DockItem, DockModel, PinnedApp};
 pub use error::CoreError;
 pub use policy::should_show_in_dock;

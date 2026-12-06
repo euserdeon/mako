@@ -1,0 +1,2025 @@
+//! Ultra-optimized GPU-first window animation engine for Mako2 (v3 anti-flicker):
+//! - **Authentic 2-Stage Apple Genie ("Magic Lamp")** for Dock minimize & restore.
+//! - **Apple Top-to-Bottom Proportional Scale** for closing and maximizing/unmaximizing.
+//!
+//! Architectural guarantees:
+//! - 0 threads, 0 hooks, 0 VRAM, and untouched `SPI_SETANIMATION` when disabled in `Settings -> Appearance`.
+//! - 0.00% CPU & ~0 MB overlay VRAM at rest (overlay `SW_HIDE` + swapchain dropped after 60 s idle).
+//! - Exact display-refresh lock (120/144/240 Hz) via `HighResTimer` + `MsgWaitForMultipleObjectsEx`
+//!   (decoupled from Win32 message wakeups -> zero premature double-presents and zero 24 ms stalls).
+//! - Dedicated `mako-win-anim` STA thread owning its own `DCompContext` + `WGC` + `SetWinEventHook`.
+
+mod capture;
+mod hooks;
+mod renderer;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::AtomicU8;
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use shell_core::{ScreenRect, WindowAnimationSettings, WindowId};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ANIMATIONINFO, DispatchMessageW, GetForegroundWindow, IsIconic, IsWindow, MSG,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    SPI_GETANIMATION, SPI_SETANIMATION, SPIF_SENDCHANGE, SystemParametersInfoW, TranslateMessage,
+};
+use windows::core::PCWSTR;
+
+use crate::DockLaunchTrace;
+use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
+use crate::glass_menu::HighResTimer;
+use crate::taskbar::update_recovery_min_animate;
+use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
+use crate::window::ActivationContext;
+
+use capture::{
+    BackdropCapturer, CachedSnapshot, GpuTexture, PendingWgcSession, SnapshotCache,
+    copy_window_frame_to_gpu, create_winrt_d3d_device, extended_frame_bounds,
+    is_fullscreen_or_game, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
+};
+use hooks::{AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events};
+use renderer::{
+    ActivationToken, ActiveAnimation, AnimKind, MAX_OVERLAY_HEIGHT, MAX_OVERLAY_WIDTH,
+    OverlayRenderer, union_screen_rects,
+};
+
+const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(120);
+const PREWARM_BACKDROP_MAX_AGE: Duration = Duration::from_millis(750);
+const DOCK_MINIMIZE_CAPTURE_TIMEOUT: Duration = Duration::from_millis(120);
+const MAXIMIZE_BACKDROP_TIMEOUT: Duration = Duration::from_millis(90);
+const DOCK_MINIMIZE_DEDUP_TTL: Duration = Duration::from_millis(550);
+const RESTORE_MAXIMIZE_SUPPRESS_TTL: Duration = Duration::from_millis(900);
+const PROVISIONAL_CLOSE_WINDOW: Duration = Duration::from_millis(40);
+
+#[derive(Default)]
+struct IconTargetMap {
+    by_window: HashMap<WindowId, ScreenRect>,
+    by_app: HashMap<String, ScreenRect>,
+    pill_center: ScreenRect,
+}
+
+/// Thread-safe map from live windows / app IDs to physical screen rects of their Dock icons.
+#[derive(Clone, Default)]
+pub struct DockIconTargets(Arc<RwLock<IconTargetMap>>);
+
+impl DockIconTargets {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(
+        &self,
+        by_window: HashMap<WindowId, ScreenRect>,
+        by_app: HashMap<String, ScreenRect>,
+        pill_center: ScreenRect,
+    ) {
+        if let Ok(mut map) = self.0.write() {
+            map.by_window = by_window;
+            map.by_app = by_app;
+            map.pill_center = pill_center;
+        }
+    }
+
+    pub fn rect_for_window(&self, win_id: WindowId, app_id: Option<&str>) -> Option<ScreenRect> {
+        let map = self.0.read().ok()?;
+        if let Some(&rc) = map.by_window.get(&win_id)
+            && !rc.is_empty()
+        {
+            return Some(rc);
+        }
+        if let Some(id) = app_id
+            && let Some(&rc) = map.by_app.get(&id.to_ascii_lowercase())
+            && !rc.is_empty()
+        {
+            return Some(rc);
+        }
+        if !map.pill_center.is_empty() {
+            return Some(map.pill_center);
+        }
+        None
+    }
+}
+
+/// Computes the overlay surface bounds and exact target icon rect for a Genie animation.
+/// When the window lives on a different monitor than the Dock (e.g. secondary display at `x = -1920`
+/// and Dock on primary display at `x = 0..1920`), spans the bounding box of BOTH monitors so the
+/// Genie funnel physically glides across the bezel straight into the real Dock icon!
+/// Falls back to clamping only if the combined virtual span exceeds GPU overlay safety limits
+/// (`7680x4320`).
+fn compute_genie_surface_and_target(
+    src_rect: ScreenRect,
+    raw_dst: ScreenRect,
+) -> (ScreenRect, ScreenRect) {
+    let src_mon = monitor_bounds_for_rect(src_rect);
+    let dst_mon = monitor_bounds_for_rect(raw_dst);
+    resolve_genie_bounds_for_monitors(src_mon, dst_mon, raw_dst)
+}
+
+fn resolve_genie_bounds_for_monitors(
+    src_mon: ScreenRect,
+    dst_mon: ScreenRect,
+    raw_dst: ScreenRect,
+) -> (ScreenRect, ScreenRect) {
+    if src_mon == dst_mon {
+        return (src_mon, raw_dst);
+    }
+    let combined = union_screen_rects(src_mon, dst_mon);
+    if combined.width <= MAX_OVERLAY_WIDTH && combined.height <= MAX_OVERLAY_HEIGHT {
+        (combined, raw_dst)
+    } else {
+        (src_mon, project_target_onto_monitor(raw_dst, src_mon))
+    }
+}
+
+/// Fallback projection onto the window's monitor only when a multi-monitor virtual desktop exceeds
+/// `MAX_OVERLAY_WIDTH x MAX_OVERLAY_HEIGHT`.
+fn project_target_onto_monitor(target: ScreenRect, monitor: ScreenRect) -> ScreenRect {
+    let cx = target.x + target.width / 2;
+    let cy = target.y + target.height / 2;
+    if monitor.contains(cx, cy) {
+        return target;
+    }
+    let w = target.width.clamp(32, 96);
+    let h = target.height.clamp(32, 96);
+    let x = (cx - w / 2).clamp(monitor.x, (monitor.right() - w).max(monitor.x));
+    let y = (cy - h / 2).clamp(monitor.y, (monitor.bottom() - h).max(monitor.y));
+    ScreenRect::new(x, y, w, h)
+}
+
+/// RAII guard suppressing native Windows minimize/maximize/restore animations (`iMinAnimate = 0`)
+/// while Mako window animations are active, restoring the user's exact original value on disable,
+/// normal shutdown, or crash via `shell-recovery.exe --restore-min-animate <orig>` (B8).
+struct SystemAnimationGuard {
+    active: bool,
+    original_min_animate: Option<i32>,
+}
+
+impl SystemAnimationGuard {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            original_min_animate: None,
+        }
+    }
+
+    fn enable(&mut self) {
+        if self.active {
+            return;
+        }
+        let orig = query_min_animate().unwrap_or(1);
+        self.original_min_animate = Some(orig);
+        if orig != 0 {
+            let _ = set_min_animate(0);
+            update_recovery_min_animate(Some(orig));
+        }
+        self.active = true;
+    }
+
+    fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(orig) = self.original_min_animate.take()
+            && orig != 0
+        {
+            let _ = set_min_animate(orig);
+        }
+        update_recovery_min_animate(None);
+    }
+}
+
+impl Drop for SystemAnimationGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn query_min_animate() -> Option<i32> {
+    let mut info = ANIMATIONINFO {
+        cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+        iMinAnimate: 0,
+    };
+    // SAFETY: `info.cbSize` matches `ANIMATIONINFO` for `SPI_GETANIMATION`.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETANIMATION,
+            info.cbSize,
+            Some((&mut info as *mut ANIMATIONINFO).cast::<c_void>()),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()?;
+    Some(info.iMinAnimate)
+}
+
+fn set_min_animate(value: i32) -> bool {
+    let mut info = ANIMATIONINFO {
+        cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+        iMinAnimate: value,
+    };
+    // SAFETY: `info.cbSize` matches `ANIMATIONINFO` for `SPI_SETANIMATION`.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETANIMATION,
+            info.cbSize,
+            Some((&mut info as *mut ANIMATIONINFO).cast::<c_void>()),
+            SPIF_SENDCHANGE,
+        )
+    }
+    .is_ok()
+}
+
+fn primary_vsync_period() -> Duration {
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: Read-only primary display refresh rate query.
+    let hz = if unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) }
+        .as_bool()
+        && mode.dmDisplayFrequency >= 30
+        && mode.dmDisplayFrequency <= 500
+    {
+        mode.dmDisplayFrequency as u64
+    } else {
+        120
+    };
+    Duration::from_nanos(1_000_000_000 / hz)
+}
+
+enum WorkerCmd {
+    UpdateSettings(WindowAnimationSettings),
+    DockMinimize {
+        hwnd: isize,
+        icon_rect: ScreenRect,
+        on_minimize: Box<dyn FnOnce() + Send>,
+    },
+    DockRestore {
+        hwnd: isize,
+        icon_rect: ScreenRect,
+        activation: Option<ActivationToken>,
+        restore_signal: Arc<AtomicU8>,
+        on_restore: Box<dyn FnOnce() + Send>,
+    },
+    DockPreCaptureClose {
+        hwnd: isize,
+        on_close: Box<dyn FnOnce() + Send>,
+    },
+    Shutdown,
+}
+
+struct WorkerHandle {
+    queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
+    wake: Arc<WakeEvent>,
+    cached_hwnds: Arc<RwLock<HashSet<isize>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    fn send(&self, cmd: WorkerCmd) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(cmd);
+        }
+        self.wake.signal();
+    }
+
+    fn shutdown(&mut self) {
+        self.send(WorkerCmd::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Top-level facade owned by `DockApp` coordinating GPU Genie + Top-to-Bottom Scale animations.
+pub struct WindowAnimator {
+    dock_hwnd: isize,
+    targets: DockIconTargets,
+    settings: WindowAnimationSettings,
+    sys_anim_guard: SystemAnimationGuard,
+    worker: Option<WorkerHandle>,
+}
+
+impl WindowAnimator {
+    pub fn new(dock_hwnd: isize, targets: DockIconTargets) -> Self {
+        Self {
+            dock_hwnd,
+            targets,
+            settings: WindowAnimationSettings {
+                enabled: false,
+                genie_minimize: false,
+                top_scale_transitions: false,
+            },
+            sys_anim_guard: SystemAnimationGuard::new(),
+            worker: None,
+        }
+    }
+
+    /// Applies updated `Settings -> Appearance` animation preferences in real time.
+    /// Spawns the `mako-win-anim` thread lazily only when enabled; tears everything down
+    /// cleanly (0 threads, 0 hooks, 0 VRAM, `SPI_SETANIMATION` restored) when disabled.
+    pub fn apply_settings(&mut self, next: WindowAnimationSettings) {
+        if self.settings == next && (next.any_active() == self.worker.is_some()) {
+            return;
+        }
+        self.settings = next;
+        if next.any_active() {
+            self.sys_anim_guard.enable();
+            if let Some(worker) = &self.worker {
+                worker.send(WorkerCmd::UpdateSettings(next));
+            } else {
+                self.worker = spawn_worker(self.dock_hwnd, self.targets.clone(), next);
+            }
+        } else {
+            if let Some(mut worker) = self.worker.take() {
+                worker.shutdown();
+            }
+            self.sys_anim_guard.restore();
+        }
+    }
+
+    /// Returns `true` if Genie animations are currently active and the worker is running.
+    pub fn genie_enabled(&self) -> bool {
+        self.settings.genie_active() && self.worker.is_some()
+    }
+
+    /// Coordinates minimizing a window from the Dock: pre-captures a crisp GPU snapshot BEFORE
+    /// `on_minimize()` executes `SW_MINIMIZE`, then plays Genie Minimize to `icon_rect`.
+    /// Returns `true` if the animator took ownership of invoking `on_minimize`.
+    pub fn start_dock_minimize(
+        &self,
+        win_id: WindowId,
+        icon_rect: ScreenRect,
+        on_minimize: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        if !self.settings.genie_active() {
+            on_minimize();
+            return false;
+        }
+        let Some(worker) = &self.worker else {
+            on_minimize();
+            return false;
+        };
+        worker.send(WorkerCmd::DockMinimize {
+            hwnd: win_id.0 as isize,
+            icon_rect,
+            on_minimize,
+        });
+        true
+    }
+
+    /// Attempts to restore a minimized window from the Dock using Genie Reverse BEFORE revealing
+    /// the real window (`t >= 0.85`), holding the overlay until the window is confirmed visible
+    /// and honoring `ActivationContext` cancellation (B2/B4).
+    /// Returns `true` if Genie Reverse took ownership (caller must extend `activation_deadline`!).
+    pub fn try_start_dock_restore(
+        &self,
+        win_id: WindowId,
+        icon_rect: ScreenRect,
+        activation: Option<ActivationContext>,
+        trace: DockLaunchTrace,
+    ) -> bool {
+        if !self.settings.genie_active() {
+            return false;
+        }
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        let raw = win_id.0 as isize;
+        let has_cached = worker
+            .cached_hwnds
+            .read()
+            .ok()
+            .is_some_and(|set| set.contains(&raw));
+        if !has_cached {
+            return false;
+        }
+        let token = activation.as_ref().map(|a| ActivationToken {
+            latest: Arc::clone(&a.latest),
+            id: a.id,
+        });
+        let send_act = activation.map(SendActivationWrap::new);
+        let restore_signal = Arc::new(AtomicU8::new(RESTORE_SIGNAL_PENDING));
+        let restore_signal_cb = Arc::clone(&restore_signal);
+        let on_restore: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let act = send_act.map(SendActivationWrap::into_inner);
+            Win32WindowTracker.focus_from_dock_with_signal(win_id, trace, act, restore_signal_cb);
+        });
+        worker.send(WorkerCmd::DockRestore {
+            hwnd: raw,
+            icon_rect,
+            activation: token,
+            restore_signal,
+            on_restore,
+        });
+        true
+    }
+
+    /// Pre-captures a window before `WM_CLOSE` from the Dock context menu without prematurely
+    /// animating (safe if the app shows a "Save changes?" prompt).
+    pub fn notify_dock_close(&self, win_id: WindowId, on_close: Box<dyn FnOnce() + Send>) {
+        if self.settings.top_scale_active()
+            && let Some(worker) = &self.worker
+        {
+            worker.send(WorkerCmd::DockPreCaptureClose {
+                hwnd: win_id.0 as isize,
+                on_close,
+            });
+            return;
+        }
+        on_close();
+    }
+
+    /// Synchronously shuts down the worker and restores `SPI_SETANIMATION` before process exit.
+    pub fn shutdown(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.shutdown();
+        }
+        self.sys_anim_guard.restore();
+    }
+}
+
+impl Drop for WindowAnimator {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn spawn_worker(
+    dock_hwnd: isize,
+    targets: DockIconTargets,
+    initial_settings: WindowAnimationSettings,
+) -> Option<WorkerHandle> {
+    let wake = Arc::new(WakeEvent::new().ok()?);
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let cached_hwnds = Arc::new(RwLock::new(HashSet::new()));
+
+    let wake_t = Arc::clone(&wake);
+    let queue_t = Arc::clone(&queue);
+    let cached_t = Arc::clone(&cached_hwnds);
+
+    let thread = thread::Builder::new()
+        .name("mako-win-anim".into())
+        .spawn(move || {
+            worker_main(dock_hwnd, targets, initial_settings, wake_t, queue_t, cached_t);
+        })
+        .ok()?;
+
+    Some(WorkerHandle {
+        queue,
+        wake,
+        cached_hwnds,
+        thread: Some(thread),
+    })
+}
+
+enum CapturePurpose {
+    CacheRefresh {
+        hwnd: isize,
+        win_rc: ScreenRect,
+        ext_rc: ScreenRect,
+    },
+    /// Captures the new post-maximize/unmaximize window texture asynchronously while the morph
+    /// is ALREADY playing at 0 ms delay using `old_tex`, then hot-swaps it for smooth cross-fade.
+    LiveSecondary {
+        hwnd: isize,
+        win_rc: ScreenRect,
+        ext_rc: ScreenRect,
+        deadline: Instant,
+    },
+    DockMinimize {
+        hwnd: isize,
+        win_rc: ScreenRect,
+        ext_rc: ScreenRect,
+        icon_rect: ScreenRect,
+        on_minimize: Option<Box<dyn FnOnce() + Send>>,
+    },
+    DockClose {
+        hwnd: isize,
+        win_rc: ScreenRect,
+        ext_rc: ScreenRect,
+        on_close: Option<Box<dyn FnOnce() + Send>>,
+    },
+    /// Waits ONLY for excluded-window backdrop (when not already pre-warmed via titlebar click),
+    /// then immediately starts ScaleMaximize with `old_tex` + backdrop and hot-swaps `new_tex` live.
+    MaximizeAwaitBackdrop {
+        hwnd: isize,
+        old_rc: ScreenRect,
+        new_rc: ScreenRect,
+        old_tex: GpuTexture,
+        monitor_bounds: ScreenRect,
+        deadline: Instant,
+    },
+    BackdropOnly {
+        monitor_bounds: ScreenRect,
+        excluded_hwnd: Option<isize>,
+        deadline: Instant,
+    },
+}
+
+struct InFlightCapture {
+    win_session: Option<PendingWgcSession>,
+    purpose: CapturePurpose,
+}
+
+fn worker_main(
+    dock_hwnd: isize,
+    targets: DockIconTargets,
+    mut settings: WindowAnimationSettings,
+    wake: Arc<WakeEvent>,
+    queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
+    cached_hwnds: Arc<RwLock<HashSet<isize>>>,
+) {
+    // STRICT LIFO DROP ORDER (B4): `_ro` and `_dq` are declared FIRST so every D3D11/WinRT/DComp
+    // object is dropped cleanly BEFORE `DispatcherQueue` shutdown and `RoUninitialize`.
+    let Ok(_ro) = RoGuard::new() else {
+        return;
+    };
+    let Ok(_dq) = DispatcherGuard::new() else {
+        return;
+    };
+
+    // Slightly elevate animation thread priority (same as `glass_menu.rs`) for jitter-free 120 Hz.
+    // SAFETY: Raises only this dedicated worker thread's priority; 0% CPU when blocked in kernel wait.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+
+    let Some(mut renderer) = OverlayRenderer::new(dock_hwnd) else {
+        return;
+    };
+    let Ok(dxgi_dev) = renderer.dcomp().dxgi_device() else {
+        return;
+    };
+    let Ok(winrt_device) = create_winrt_d3d_device(&dxgi_dev) else {
+        return;
+    };
+    let mut backdrop_cap = BackdropCapturer::try_new(
+        renderer.dcomp().device(),
+        &dxgi_dev,
+        Arc::clone(&wake),
+    );
+    let mut hooks = AnimWinEventHooks::install();
+    let mut registry = KnownWindowRegistry::new(std::process::id());
+    let mut cache = SnapshotCache::default();
+    let pace_timer = HighResTimer::new();
+    let frame_period = primary_vsync_period();
+
+    let mut hook_events: Vec<HookEvent> = Vec::with_capacity(64);
+    let mut batch_hides: Vec<isize> = Vec::with_capacity(8);
+    let mut in_flight: Vec<InFlightCapture> = Vec::with_capacity(6);
+    let mut deferred_fg_capture: Option<(isize, Instant)> = None;
+    let mut recently_dock_minimized: HashMap<isize, Instant> = HashMap::new();
+    let mut recently_restored: HashMap<isize, Instant> = HashMap::new();
+    let mut active_fg_hwnd: isize = 0;
+    let mut next_frame_at: Option<Instant> = None;
+    let mut force_immediate_frame = false;
+    let mut last_stale_evict = Instant::now();
+    let mut running = true;
+
+    // Seed initial foreground window tracking, capture its snapshot, and pre-warm overlay surface (B2).
+    // SAFETY: Read-only foreground HWND lookup.
+    let initial_fg = unsafe { GetForegroundWindow() };
+    if !initial_fg.is_invalid() && registry.refresh_if_eligible(initial_fg).is_some() {
+        hooks.track_foreground(initial_fg);
+        active_fg_hwnd = initial_fg.0 as isize;
+        renderer.prewarm_surface(monitor_bounds_for_hwnd(initial_fg));
+        schedule_cache_refresh(active_fg_hwnd, &winrt_device, &wake, &mut registry, &mut in_flight);
+    } else {
+        renderer.prewarm_surface(crate::dpi::primary_monitor_metrics().screen_rect);
+    }
+
+    while running {
+        // 1. Pump Win32 messages (delivers `SetWinEventHook` callbacks & overlay messages).
+        pump_messages();
+
+        // 2. Poll async wallpaper decode if ready.
+        if let Some(bc) = &mut backdrop_cap {
+            bc.poll_wallpaper(renderer.dcomp().device());
+        }
+
+        // 3. Process commands from `DockApp`.
+        let mut cmds = Vec::new();
+        if let Ok(mut q) = queue.lock() {
+            while let Some(c) = q.pop_front() {
+                cmds.push(c);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                WorkerCmd::Shutdown => {
+                    running = false;
+                    break;
+                }
+                WorkerCmd::UpdateSettings(next) => {
+                    settings = next;
+                    if !settings.any_active() {
+                        renderer.cancel_all();
+                        in_flight.clear();
+                        cache.clear();
+                        sync_cached_hwnd_set(&cached_hwnds, &cache);
+                        next_frame_at = None;
+                        force_immediate_frame = false;
+                    }
+                }
+                WorkerCmd::DockMinimize {
+                    hwnd: raw,
+                    icon_rect,
+                    on_minimize,
+                } => {
+                    recently_dock_minimized.insert(raw, Instant::now());
+                    handle_dock_minimize(
+                        raw,
+                        icon_rect,
+                        on_minimize,
+                        frame_period,
+                        &winrt_device,
+                        &wake,
+                        &mut registry,
+                        &mut cache,
+                        &cached_hwnds,
+                        &mut recently_dock_minimized,
+                        &mut renderer,
+                        &mut in_flight,
+                        &mut next_frame_at,
+                        &mut force_immediate_frame,
+                    );
+                }
+                WorkerCmd::DockRestore {
+                    hwnd: raw,
+                    icon_rect,
+                    activation,
+                    restore_signal,
+                    on_restore,
+                } => {
+                    recently_dock_minimized.remove(&raw);
+                    recently_restored.insert(raw, Instant::now());
+                    handle_dock_restore(
+                        raw,
+                        icon_rect,
+                        activation,
+                        restore_signal,
+                        on_restore,
+                        &mut registry,
+                        &mut cache,
+                        &mut renderer,
+                        &mut force_immediate_frame,
+                    );
+                }
+                WorkerCmd::DockPreCaptureClose {
+                    hwnd: raw,
+                    on_close,
+                } => {
+                    handle_dock_close(
+                        raw,
+                        on_close,
+                        &winrt_device,
+                        &wake,
+                        &mut registry,
+                        &mut cache,
+                        &mut renderer,
+                        &mut in_flight,
+                    );
+                }
+            }
+        }
+        if !running {
+            break;
+        }
+
+        // 4. Drain WinEvent hooks delivered during `pump_messages()`.
+        //    Defer `HookEvent::Hide` to after the batch so same-batch `MinimizeStart`, `Cloaked`,
+        //    `Show`, `Uncloaked`, or `Destroy` update state first.
+        hook_events.clear();
+        batch_hides.clear();
+        drain_hook_events(&mut hook_events);
+        for ev in hook_events.drain(..) {
+            handle_hook_event(
+                ev,
+                settings,
+                &targets,
+                &winrt_device,
+                &wake,
+                &mut hooks,
+                &mut registry,
+                &mut cache,
+                &cached_hwnds,
+                &mut backdrop_cap,
+                &mut renderer,
+                &mut in_flight,
+                &mut deferred_fg_capture,
+                &mut recently_dock_minimized,
+                &mut recently_restored,
+                &mut active_fg_hwnd,
+                &mut batch_hides,
+                &mut force_immediate_frame,
+            );
+        }
+
+        let now = Instant::now();
+
+        // 4b. Process deferred `HookEvent::Hide` at 0 ms as provisional `ScaleClose` (B5).
+        //     `WindowMeta` & `SnapshotCache` stay intact during the 40 ms provisional window so
+        //     false-positive hides (re-show/cloak/virtual desktop) cancel cleanly without losing state.
+        for raw in batch_hides.drain(..) {
+            if !settings.top_scale_active()
+                || renderer.has_active_for(raw)
+                || recently_dock_minimized
+                    .get(&raw)
+                    .is_some_and(|at| at.elapsed() < DOCK_MINIMIZE_DEDUP_TTL)
+            {
+                continue;
+            }
+            let Some(meta) = registry.check_hide_for_provisional_close(raw, now) else {
+                continue;
+            };
+            let Some(snap) = cache.get(raw) else {
+                continue;
+            };
+            let bounds = if !meta.extended_bounds.is_empty() {
+                meta.extended_bounds
+            } else {
+                snap.extended_bounds
+            };
+            if bounds.is_empty() {
+                continue;
+            }
+            let monitor = monitor_bounds_for_rect(bounds);
+            renderer.push_animation(ActiveAnimation {
+                hwnd: raw,
+                kind: AnimKind::ScaleClose,
+                started: false,
+                started_at: now,
+                duration: AnimKind::ScaleClose.duration(),
+                monitor_bounds: monitor,
+                src_rect: bounds,
+                dst_rect: bounds,
+                primary_tex: snap.texture,
+                secondary_tex: None,
+                secondary_attached_at: None,
+                backdrop_tex: None,
+                backdrop_rect: ScreenRect::default(),
+                activation: None,
+                on_restore: None,
+                restore_fired: false,
+                restore_signal: None,
+                restore_confirmed_at: None,
+                restore_confirmed_frames: 0,
+                restore_deadline: None,
+                provisional_close_until: Some(now + PROVISIONAL_CLOSE_WINDOW),
+                needs_close_cleanup: true,
+            });
+            force_immediate_frame = true;
+        }
+
+        // 5. Process deferred foreground snapshot settle (120 ms after focus change).
+        if let Some((raw, due)) = deferred_fg_capture
+            && now >= due
+        {
+            deferred_fg_capture = None;
+            schedule_cache_refresh(
+                raw,
+                &winrt_device,
+                &wake,
+                &mut registry,
+                &mut in_flight,
+            );
+        }
+
+        // 6. Complete any ready or timed-out one-shot WGC captures.
+        poll_in_flight_captures(
+            now,
+            frame_period,
+            &winrt_device,
+            &wake,
+            &mut in_flight,
+            &mut backdrop_cap,
+            &mut cache,
+            &cached_hwnds,
+            &mut registry,
+            &mut recently_dock_minimized,
+            &mut renderer,
+            &mut next_frame_at,
+            &mut force_immediate_frame,
+        );
+
+        // 7. Render active animations strictly locked to `frame_period` (120.0 / 144.0 Hz),
+        //    with immediate Frame 0 kickoff whenever a new animation starts.
+        if renderer.has_active() {
+            let render_now = Instant::now();
+            let due = force_immediate_frame || next_frame_at.is_none_or(|t| render_now >= t);
+            if due {
+                let forced = force_immediate_frame;
+                force_immediate_frame = false;
+                let report = renderer.render_frame(render_now);
+                for raw in report.fired_restores {
+                    recently_restored.insert(raw, render_now);
+                }
+                for raw in report.completed_closes {
+                    registry.finalize_closed(raw, render_now);
+                    let _ = cache.remove(raw);
+                    sync_cached_hwnd_set(&cached_hwnds, &cache);
+                }
+                if renderer.has_active() {
+                    let next = if forced {
+                        render_now + frame_period
+                    } else {
+                        match next_frame_at {
+                            Some(prev) => {
+                                let target = prev + frame_period;
+                                if target > render_now {
+                                    target
+                                } else {
+                                    render_now + frame_period
+                                }
+                            }
+                            None => render_now + frame_period,
+                        }
+                    };
+                    next_frame_at = Some(next);
+                } else {
+                    next_frame_at = None;
+                }
+            }
+        } else {
+            next_frame_at = None;
+            force_immediate_frame = false;
+            renderer.maybe_release_idle_surface(now);
+            if now.duration_since(last_stale_evict) >= Duration::from_secs(5) {
+                cache.evict_stale(now, active_fg_hwnd);
+                sync_cached_hwnd_set(&cached_hwnds, &cache);
+                recently_dock_minimized
+                    .retain(|_, at| now.duration_since(*at) < DOCK_MINIMIZE_DEDUP_TTL);
+                recently_restored
+                    .retain(|_, at| now.duration_since(*at) < RESTORE_MAXIMIZE_SUPPRESS_TTL);
+                if let Some(bc) = &mut backdrop_cap {
+                    bc.clear_cached_backdrop();
+                }
+                last_stale_evict = now;
+            }
+        }
+
+        // 8. Exact kernel wait waking immediately on messages/WGC/commands OR exact `HighResTimer` tick.
+        wait_next_cycle(
+            &wake,
+            pace_timer.as_ref(),
+            next_frame_at,
+            &renderer,
+            &in_flight,
+            deferred_fg_capture,
+        );
+    }
+
+    // Drain any pending callbacks on shutdown so windows aren't left un-restored/un-minimized.
+    for mut cap in in_flight.drain(..) {
+        match &mut cap.purpose {
+            CapturePurpose::DockMinimize { on_minimize, .. } => {
+                if let Some(cb) = on_minimize.take() {
+                    cb();
+                }
+            }
+            CapturePurpose::DockClose { on_close, .. } => {
+                if let Some(cb) = on_close.take() {
+                    cb();
+                }
+            }
+            _ => {}
+        }
+    }
+    renderer.cancel_all();
+    cache.clear();
+    sync_cached_hwnd_set(&cached_hwnds, &cache);
+}
+
+fn pump_messages() {
+    let mut msg = MSG::default();
+    // SAFETY: Standard Win32 STA message pump delivering `SetWinEventHook` and window messages.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn wait_next_cycle(
+    wake: &WakeEvent,
+    pace_timer: Option<&HighResTimer>,
+    next_frame_at: Option<Instant>,
+    renderer: &OverlayRenderer,
+    in_flight: &[InFlightCapture],
+    deferred_fg: Option<(isize, Instant)>,
+) {
+    let mut handles = [HANDLE::default(); 2];
+    let mut count = 0usize;
+    handles[count] = wake.handle();
+    count += 1;
+
+    let now = Instant::now();
+    let timeout_ms: u32 = if let Some(frame_due) = next_frame_at {
+        let remaining = frame_due.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return;
+        }
+        if let Some(timer) = pace_timer
+            && let Some(th) = timer.arm(remaining)
+        {
+            handles[count] = th;
+            count += 1;
+            // Timer wakes us with sub-millisecond precision; fallback timeout is safety cap only.
+            (remaining.as_millis() as u32).saturating_add(4)
+        } else {
+            (remaining.as_millis() as u32).max(1)
+        }
+    } else {
+        let mut next_due: Option<Instant> = renderer.idle_release_deadline();
+        if let Some((_, fg_due)) = deferred_fg {
+            next_due = Some(next_due.map_or(fg_due, |a| a.min(fg_due)));
+        }
+        for cap in in_flight {
+            let due = match &cap.purpose {
+                CapturePurpose::MaximizeAwaitBackdrop { deadline, .. }
+                | CapturePurpose::BackdropOnly { deadline, .. }
+                | CapturePurpose::LiveSecondary { deadline, .. } => *deadline,
+                CapturePurpose::DockMinimize { .. } | CapturePurpose::DockClose { .. } => {
+                    now + Duration::from_millis(8)
+                }
+                CapturePurpose::CacheRefresh { .. } => now + Duration::from_millis(30),
+            };
+            next_due = Some(next_due.map_or(due, |a| a.min(due)));
+        }
+        match next_due {
+            Some(due) => due.saturating_duration_since(now).as_millis().min(60_000) as u32,
+            None => INFINITE,
+        }
+    };
+
+    // SAFETY: Kernel-level wait waking immediately on WinEvent messages, WGC frames, Dock commands, or HighResTimer.
+    unsafe {
+        let _ = MsgWaitForMultipleObjectsEx(
+            Some(&handles[..count]),
+            timeout_ms,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        );
+    }
+}
+
+/// Unified atomic Dock Minimize launch (B7): presents Frame 0, waits for GPU + `DwmFlush()`,
+/// and ONLY THEN invokes `on_minimize()` so the real window never disappears before the overlay
+/// is composited on screen.
+#[allow(clippy::too_many_arguments)]
+fn launch_dock_minimize(
+    raw: isize,
+    ext_rc: ScreenRect,
+    icon_rect: ScreenRect,
+    tex: GpuTexture,
+    insert_fresh_snapshot: bool,
+    on_minimize: Box<dyn FnOnce() + Send>,
+    now: Instant,
+    frame_period: Duration,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    recently_dock_minimized: &mut HashMap<isize, Instant>,
+    renderer: &mut OverlayRenderer,
+    next_frame_at: &mut Option<Instant>,
+    force_immediate_frame: &mut bool,
+) {
+    if insert_fresh_snapshot {
+        cache.insert(
+            raw,
+            CachedSnapshot {
+                texture: tex.clone(),
+                extended_bounds: ext_rc,
+                is_minimized: true,
+                captured_at: now,
+                last_used_at: now,
+            },
+        );
+    } else {
+        cache.mark_minimized(raw, true);
+    }
+    registry.mark_minimized(raw, true);
+    sync_cached_hwnd_set(cached_hwnds, cache);
+    recently_dock_minimized.insert(raw, Instant::now());
+
+    let (overlay_bounds, dst) = compute_genie_surface_and_target(ext_rc, icon_rect);
+    let started_at = renderer.present_frame_zero_and_flush(ActiveAnimation {
+        hwnd: raw,
+        kind: AnimKind::GenieMinimize,
+        started: false,
+        started_at: now,
+        duration: AnimKind::GenieMinimize.duration(),
+        monitor_bounds: overlay_bounds,
+        src_rect: ext_rc,
+        dst_rect: dst,
+        primary_tex: tex,
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_tex: None,
+        backdrop_rect: ScreenRect::default(),
+        activation: None,
+        on_restore: None,
+        restore_fired: false,
+        restore_signal: None,
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_deadline: None,
+        provisional_close_until: None,
+        needs_close_cleanup: false,
+    });
+    on_minimize();
+    if let Some(at) = started_at {
+        *next_frame_at = Some(at + frame_period);
+        *force_immediate_frame = false;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dock_minimize(
+    raw: isize,
+    icon_rect: ScreenRect,
+    on_minimize: Box<dyn FnOnce() + Send>,
+    frame_period: Duration,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    recently_dock_minimized: &mut HashMap<isize, Instant>,
+    renderer: &mut OverlayRenderer,
+    in_flight: &mut Vec<InFlightCapture>,
+    next_frame_at: &mut Option<Instant>,
+    force_immediate_frame: &mut bool,
+) {
+    let hwnd = HWND(raw as *mut c_void);
+    let Some(ext_rc) = extended_frame_bounds(hwnd) else {
+        on_minimize();
+        return;
+    };
+    let monitor = monitor_bounds_for_hwnd(hwnd);
+    if is_fullscreen_or_game(hwnd, ext_rc, monitor) {
+        on_minimize();
+        return;
+    }
+    let (overlay_bounds, _) = compute_genie_surface_and_target(ext_rc, icon_rect);
+    renderer.prewarm_surface(overlay_bounds);
+    let _ = registry.refresh_if_eligible(hwnd);
+
+    // If we already have a crisp snapshot matching the exact bounds (<= 600 ms), start with 0 ms delay!
+    if let Some(snap) = cache.peek(raw).cloned()
+        && snap.captured_at.elapsed() <= Duration::from_millis(600)
+        && snap.extended_bounds == ext_rc
+    {
+        launch_dock_minimize(
+            raw,
+            ext_rc,
+            icon_rect,
+            snap.texture,
+            false,
+            on_minimize,
+            Instant::now(),
+            frame_period,
+            registry,
+            cache,
+            cached_hwnds,
+            recently_dock_minimized,
+            renderer,
+            next_frame_at,
+            force_immediate_frame,
+        );
+        return;
+    }
+
+    let win_rc = raw_window_rect(hwnd).unwrap_or(ext_rc);
+    if let Ok(session) = PendingWgcSession::start_for_window(winrt_device, hwnd, wake) {
+        in_flight.push(InFlightCapture {
+            win_session: Some(session),
+            purpose: CapturePurpose::DockMinimize {
+                hwnd: raw,
+                win_rc,
+                ext_rc,
+                icon_rect,
+                on_minimize: Some(on_minimize),
+            },
+        });
+    } else if let Some(snap) = cache.get(raw) {
+        // Fallback to cached snapshot if WGC creation failed transiently.
+        launch_dock_minimize(
+            raw,
+            ext_rc,
+            icon_rect,
+            snap.texture,
+            false,
+            on_minimize,
+            Instant::now(),
+            frame_period,
+            registry,
+            cache,
+            cached_hwnds,
+            recently_dock_minimized,
+            renderer,
+            next_frame_at,
+            force_immediate_frame,
+        );
+    } else {
+        on_minimize();
+    }
+}
+
+struct SendActivationWrap {
+    latest: Arc<std::sync::atomic::AtomicU64>,
+    id: u64,
+    input: isize,
+    previous: Option<isize>,
+}
+
+impl SendActivationWrap {
+    fn new(ctx: ActivationContext) -> Self {
+        Self {
+            latest: ctx.latest,
+            id: ctx.id,
+            input: ctx.input.0 as isize,
+            previous: ctx.previous.map(|h| h.0 as isize),
+        }
+    }
+
+    fn into_inner(self) -> ActivationContext {
+        ActivationContext {
+            latest: self.latest,
+            id: self.id,
+            input: HWND(self.input as *mut c_void),
+            previous: self.previous.map(|raw| HWND(raw as *mut c_void)),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dock_restore(
+    raw: isize,
+    icon_rect: ScreenRect,
+    activation: Option<ActivationToken>,
+    restore_signal: Arc<AtomicU8>,
+    on_restore: Box<dyn FnOnce() + Send>,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    renderer: &mut OverlayRenderer,
+    force_immediate_frame: &mut bool,
+) {
+    let Some(snap) = cache.get(raw) else {
+        on_restore();
+        return;
+    };
+    if snap.extended_bounds.is_empty() {
+        on_restore();
+        return;
+    }
+    cache.mark_minimized(raw, false);
+    registry.mark_minimized(raw, false);
+    let (overlay_bounds, dst) = compute_genie_surface_and_target(snap.extended_bounds, icon_rect);
+    renderer.push_animation(ActiveAnimation {
+        hwnd: raw,
+        kind: AnimKind::GenieRestore,
+        started: false,
+        started_at: Instant::now(),
+        duration: AnimKind::GenieRestore.duration(),
+        monitor_bounds: overlay_bounds,
+        src_rect: snap.extended_bounds,
+        dst_rect: dst,
+        primary_tex: snap.texture,
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_tex: None,
+        backdrop_rect: ScreenRect::default(),
+        activation,
+        on_restore: Some(on_restore),
+        restore_fired: false,
+        restore_signal: Some(restore_signal),
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_deadline: None,
+        provisional_close_until: None,
+        needs_close_cleanup: false,
+    });
+    *force_immediate_frame = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dock_close(
+    raw: isize,
+    on_close: Box<dyn FnOnce() + Send>,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    renderer: &mut OverlayRenderer,
+    in_flight: &mut Vec<InFlightCapture>,
+) {
+    let hwnd = HWND(raw as *mut c_void);
+    let Some(ext_rc) = extended_frame_bounds(hwnd) else {
+        on_close();
+        return;
+    };
+    renderer.prewarm_surface(monitor_bounds_for_hwnd(hwnd));
+    let _ = registry.refresh_if_eligible(hwnd);
+    if let Some(snap) = cache.peek(raw)
+        && snap.captured_at.elapsed() <= Duration::from_millis(600)
+        && snap.extended_bounds == ext_rc
+    {
+        on_close();
+        return;
+    }
+    let win_rc = raw_window_rect(hwnd).unwrap_or(ext_rc);
+    if let Ok(session) = PendingWgcSession::start_for_window(winrt_device, hwnd, wake) {
+        in_flight.push(InFlightCapture {
+            win_session: Some(session),
+            purpose: CapturePurpose::DockClose {
+                hwnd: raw,
+                win_rc,
+                ext_rc,
+                on_close: Some(on_close),
+            },
+        });
+    } else {
+        on_close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_hook_event(
+    ev: HookEvent,
+    settings: WindowAnimationSettings,
+    targets: &DockIconTargets,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    hooks: &mut AnimWinEventHooks,
+    registry: &mut KnownWindowRegistry,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    backdrop_cap: &mut Option<BackdropCapturer>,
+    renderer: &mut OverlayRenderer,
+    in_flight: &mut Vec<InFlightCapture>,
+    deferred_fg_capture: &mut Option<(isize, Instant)>,
+    recently_dock_minimized: &mut HashMap<isize, Instant>,
+    recently_restored: &mut HashMap<isize, Instant>,
+    active_fg_hwnd: &mut isize,
+    batch_hides: &mut Vec<isize>,
+    force_immediate_frame: &mut bool,
+) {
+    match ev {
+        HookEvent::Foreground(raw) => {
+            let hwnd = HWND(raw as *mut c_void);
+            if registry.refresh_if_eligible(hwnd).is_some() {
+                hooks.track_foreground(hwnd);
+                *active_fg_hwnd = raw;
+                renderer.prewarm_surface(monitor_bounds_for_hwnd(hwnd));
+                *deferred_fg_capture = Some((raw, Instant::now() + FOREGROUND_SETTLE_DELAY));
+            } else {
+                hooks.clear_foreground_hook();
+            }
+        }
+        HookEvent::CaptureStart(raw) => {
+            // NB2: O(1) geometric titlebar filter + 300 ms cooldown — body clicks cost ~0 ns.
+            let hwnd = HWND(raw as *mut c_void);
+            if !registry.should_prewarm_on_capture_start(hwnd) {
+                return;
+            }
+            let Some(ext_rc) = extended_frame_bounds(hwnd) else {
+                return;
+            };
+            let monitor = monitor_bounds_for_hwnd(hwnd);
+            if is_fullscreen_or_game(hwnd, ext_rc, monitor) {
+                return;
+            }
+            renderer.prewarm_surface(monitor);
+            let needs_win = cache
+                .peek(raw)
+                .is_none_or(|s| s.captured_at.elapsed() > Duration::from_millis(350));
+            if needs_win {
+                schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+            }
+            // Pre-warm excluded-window backdrop for 0 ms zero-flash Maximize.
+            if settings.top_scale_active()
+                && let Some(bc) = backdrop_cap.as_mut()
+                && bc
+                    .take_recent_backdrop(monitor, Some(raw), Duration::from_millis(350))
+                    .is_none()
+            {
+                let excluded = [hwnd, renderer.overlay_hwnd()];
+                if let Some(session) = bc.start_capture(winrt_device, monitor, &excluded, wake) {
+                    in_flight.push(InFlightCapture {
+                        win_session: Some(session),
+                        purpose: CapturePurpose::BackdropOnly {
+                            monitor_bounds: monitor,
+                            excluded_hwnd: Some(raw),
+                            deadline: Instant::now() + Duration::from_millis(100),
+                        },
+                    });
+                }
+            }
+        }
+        HookEvent::MoveSizeEnd(raw) => {
+            let hwnd = HWND(raw as *mut c_void);
+            if registry.refresh_if_eligible(hwnd).is_some() {
+                schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+            }
+        }
+        HookEvent::MinimizeStart(raw) => {
+            registry.mark_minimized(raw, true);
+            cache.mark_minimized(raw, true);
+            if !settings.genie_active() {
+                return;
+            }
+            // Deduplicate against Dock-initiated Genie Minimize (in-flight, active, or just fired).
+            // B6: Only suppress if a `GenieMinimize` is already active for `raw`, NOT if a
+            // `ScaleMaximize`/`ScaleUnmaximize` was still finishing.
+            let already_dock_min = renderer.has_active_kind_for(raw, AnimKind::GenieMinimize)
+                || recently_dock_minimized
+                    .get(&raw)
+                    .is_some_and(|at| at.elapsed() < DOCK_MINIMIZE_DEDUP_TTL)
+                || in_flight.iter().any(|c| {
+                    matches!(c.purpose, CapturePurpose::DockMinimize { hwnd, .. } if hwnd == raw)
+                });
+            if already_dock_min {
+                return;
+            }
+            let Some(snap) = cache.get(raw) else {
+                return;
+            };
+            let src = registry
+                .get(raw)
+                .map(|m| m.extended_bounds)
+                .filter(|r| !r.is_empty())
+                .unwrap_or(snap.extended_bounds);
+            if src.is_empty() {
+                return;
+            }
+            let app_id = registry.get(raw).map(|m| m.app_id.as_str());
+            let Some(raw_dst) = targets.rect_for_window(WindowId(raw as u64), app_id) else {
+                return;
+            };
+            let (overlay_bounds, dst) = compute_genie_surface_and_target(src, raw_dst);
+            renderer.push_animation(ActiveAnimation {
+                hwnd: raw,
+                kind: AnimKind::GenieMinimize,
+                started: false,
+                started_at: Instant::now(),
+                duration: AnimKind::GenieMinimize.duration(),
+                monitor_bounds: overlay_bounds,
+                src_rect: src,
+                dst_rect: dst,
+                primary_tex: snap.texture,
+                secondary_tex: None,
+                secondary_attached_at: None,
+                backdrop_tex: None,
+                backdrop_rect: ScreenRect::default(),
+                activation: None,
+                on_restore: None,
+                restore_fired: false,
+                restore_signal: None,
+                restore_confirmed_at: None,
+                restore_confirmed_frames: 0,
+                restore_deadline: None,
+                provisional_close_until: None,
+                needs_close_cleanup: false,
+            });
+            *force_immediate_frame = true;
+        }
+        HookEvent::MinimizeEnd(raw) => {
+            recently_dock_minimized.remove(&raw);
+            recently_restored.insert(raw, Instant::now());
+            registry.mark_minimized(raw, false);
+            cache.mark_minimized(raw, false);
+            let hwnd = HWND(raw as *mut c_void);
+            if registry.refresh_if_eligible(hwnd).is_some() {
+                *deferred_fg_capture = Some((raw, Instant::now() + FOREGROUND_SETTLE_DELAY));
+            }
+        }
+        HookEvent::Show(raw) => {
+            // B8: Cancel any provisional hide-close immediately if the window reappears.
+            let _ = renderer.cancel_provisional_close(raw);
+            let hwnd = HWND(raw as *mut c_void);
+            let was_known = registry.contains(raw);
+            let Some(meta) = registry.refresh_if_eligible(hwnd).cloned() else {
+                return;
+            };
+            if was_known || meta.is_minimized {
+                return;
+            }
+            let monitor = monitor_bounds_for_hwnd(hwnd);
+            if is_fullscreen_or_game(hwnd, meta.extended_bounds, monitor) {
+                return;
+            }
+            // Opção 3A (anti-flicker): Never overlay an external window after `EVENT_OBJECT_SHOW`
+            // (WGC takes 23-47 ms after DWM already presented the real window at 100%, which would
+            // flash the real window -> invisible -> re-appear). Only cache its texture for fast
+            // Genie Minimize / Scale Close / Scale Maximize later.
+            schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+        }
+        HookEvent::Cloaked(raw) => {
+            let _ = renderer.cancel_provisional_close(raw);
+            registry.mark_cloaked(raw);
+        }
+        HookEvent::Uncloaked(raw) => {
+            let _ = renderer.cancel_provisional_close(raw);
+            let hwnd = HWND(raw as *mut c_void);
+            let _ = registry.refresh_if_eligible(hwnd);
+        }
+        HookEvent::Hide(raw) => {
+            batch_hides.push(raw);
+        }
+        HookEvent::Destroy(raw) => {
+            recently_dock_minimized.remove(&raw);
+            // B5: If provisional `ScaleClose` already started at 0 ms on `Hide`, promote it to
+            // permanent and immediately clean up registry/cache without restarting the animation.
+            if renderer.promote_provisional_close(raw) {
+                let _ = registry.take_for_destroy(raw);
+                let _ = cache.remove(raw);
+                sync_cached_hwnd_set(cached_hwnds, cache);
+                return;
+            }
+            let Some(meta) = registry.take_for_destroy(raw) else {
+                let _ = cache.remove(raw);
+                sync_cached_hwnd_set(cached_hwnds, cache);
+                return;
+            };
+            let Some(snap) = cache.remove(raw) else {
+                return;
+            };
+            sync_cached_hwnd_set(cached_hwnds, cache);
+            if !settings.top_scale_active() {
+                return;
+            }
+            let bounds = if !meta.extended_bounds.is_empty() {
+                meta.extended_bounds
+            } else {
+                snap.extended_bounds
+            };
+            if bounds.is_empty() {
+                return;
+            }
+            let monitor = monitor_bounds_for_rect(bounds);
+            renderer.push_animation(ActiveAnimation {
+                hwnd: raw,
+                kind: AnimKind::ScaleClose,
+                started: false,
+                started_at: Instant::now(),
+                duration: AnimKind::ScaleClose.duration(),
+                monitor_bounds: monitor,
+                src_rect: bounds,
+                dst_rect: bounds,
+                primary_tex: snap.texture,
+                secondary_tex: None,
+                secondary_attached_at: None,
+                backdrop_tex: None,
+                backdrop_rect: ScreenRect::default(),
+                activation: None,
+                on_restore: None,
+                restore_fired: false,
+                restore_signal: None,
+                restore_confirmed_at: None,
+                restore_confirmed_frames: 0,
+                restore_deadline: None,
+                provisional_close_until: None,
+                needs_close_cleanup: false,
+            });
+            *force_immediate_frame = true;
+        }
+        HookEvent::MaximizeChanged {
+            hwnd: raw,
+            maximized,
+        } => {
+            if !settings.top_scale_active() {
+                return;
+            }
+            // Suppress spurious maximize transition right after restoring a maximized window from Genie.
+            if renderer.has_active_for(raw)
+                || recently_restored
+                    .get(&raw)
+                    .is_some_and(|at| at.elapsed() < RESTORE_MAXIMIZE_SUPPRESS_TTL)
+            {
+                return;
+            }
+            let hwnd = HWND(raw as *mut c_void);
+            // SAFETY: Verify HWND is still alive and not minimized.
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+                return;
+            }
+            let Some(new_rc) = extended_frame_bounds(hwnd) else {
+                return;
+            };
+            let monitor = monitor_bounds_for_hwnd(hwnd);
+            if is_fullscreen_or_game(hwnd, new_rc, monitor) {
+                return;
+            }
+            let Some(old_snap) = cache.get(raw) else {
+                schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+                return;
+            };
+            let old_rc = old_snap.extended_bounds;
+            if let Some(meta) = registry.get_mut(raw) {
+                meta.extended_bounds = new_rc;
+                meta.is_maximized = maximized;
+            }
+            if old_rc == new_rc || old_rc.is_empty() {
+                return;
+            }
+
+            let now = Instant::now();
+            if !maximized {
+                // UNMAXIMIZE: Real window already shrank inside `old_rc`, so ZERO backdrop needed!
+                // Start morph on Frame 0 (0 ms delay!) with `old_tex` and hot-swap `new_tex` live.
+                renderer.push_animation(ActiveAnimation {
+                    hwnd: raw,
+                    kind: AnimKind::ScaleUnmaximize,
+                    started: false,
+                    started_at: now,
+                    duration: AnimKind::ScaleUnmaximize.duration(),
+                    monitor_bounds: monitor,
+                    src_rect: old_rc,
+                    dst_rect: new_rc,
+                    primary_tex: old_snap.texture,
+                    secondary_tex: None,
+                    secondary_attached_at: None,
+                    backdrop_tex: None,
+                    backdrop_rect: ScreenRect::default(),
+                    activation: None,
+                    on_restore: None,
+                    restore_fired: false,
+                    restore_signal: None,
+                    restore_confirmed_at: None,
+                    restore_confirmed_frames: 0,
+                    restore_deadline: None,
+                    provisional_close_until: None,
+                    needs_close_cleanup: false,
+                });
+                *force_immediate_frame = true;
+                schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
+                return;
+            }
+
+            // MAXIMIZE: Needs excluded-window backdrop patch.
+            let Some(bc) = backdrop_cap.as_mut() else {
+                schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+                return;
+            };
+            if let Some(prewarmed) =
+                bc.take_recent_backdrop(monitor, Some(raw), PREWARM_BACKDROP_MAX_AGE)
+            {
+                // Zero-delay Maximize morph using pre-warmed backdrop from titlebar click!
+                renderer.push_animation(ActiveAnimation {
+                    hwnd: raw,
+                    kind: AnimKind::ScaleMaximize,
+                    started: false,
+                    started_at: now,
+                    duration: AnimKind::ScaleMaximize.duration(),
+                    monitor_bounds: monitor,
+                    src_rect: old_rc,
+                    dst_rect: new_rc,
+                    primary_tex: old_snap.texture,
+                    secondary_tex: None,
+                    secondary_attached_at: None,
+                    backdrop_tex: Some(prewarmed),
+                    backdrop_rect: new_rc,
+                    activation: None,
+                    on_restore: None,
+                    restore_fired: false,
+                    restore_signal: None,
+                    restore_confirmed_at: None,
+                    restore_confirmed_frames: 0,
+                    restore_deadline: None,
+                    provisional_close_until: None,
+                    needs_close_cleanup: false,
+                });
+                *force_immediate_frame = true;
+                schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
+            } else {
+                // Keyboard maximize (`Win+Up`): wait ONLY for 1-frame backdrop (~22ms), then start morph.
+                let excluded = [hwnd, renderer.overlay_hwnd()];
+                if let Some(session) = bc.start_capture(winrt_device, monitor, &excluded, wake) {
+                    in_flight.push(InFlightCapture {
+                        win_session: Some(session),
+                        purpose: CapturePurpose::MaximizeAwaitBackdrop {
+                            hwnd: raw,
+                            old_rc,
+                            new_rc,
+                            old_tex: old_snap.texture,
+                            monitor_bounds: monitor,
+                            deadline: now + MAXIMIZE_BACKDROP_TIMEOUT,
+                        },
+                    });
+                } else {
+                    schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+                }
+            }
+        }
+    }
+}
+
+fn schedule_live_secondary_capture(
+    raw: isize,
+    ext_rc: ScreenRect,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    in_flight: &mut Vec<InFlightCapture>,
+) {
+    let hwnd = HWND(raw as *mut c_void);
+    let win_rc = raw_window_rect(hwnd).unwrap_or(ext_rc);
+    if let Ok(session) = PendingWgcSession::start_for_window(winrt_device, hwnd, wake) {
+        in_flight.push(InFlightCapture {
+            win_session: Some(session),
+            purpose: CapturePurpose::LiveSecondary {
+                hwnd: raw,
+                win_rc,
+                ext_rc,
+                deadline: Instant::now() + Duration::from_millis(160),
+            },
+        });
+    }
+}
+
+fn schedule_cache_refresh(
+    raw: isize,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    in_flight: &mut Vec<InFlightCapture>,
+) {
+    if in_flight
+        .iter()
+        .any(|c| matches!(c.purpose, CapturePurpose::CacheRefresh { hwnd, .. } if hwnd == raw))
+    {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    let Some(meta) = registry.refresh_if_eligible(hwnd).cloned() else {
+        return;
+    };
+    if meta.is_minimized {
+        return;
+    }
+    let monitor = monitor_bounds_for_hwnd(hwnd);
+    if is_fullscreen_or_game(hwnd, meta.extended_bounds, monitor) {
+        return;
+    }
+    let win_rc = raw_window_rect(hwnd).unwrap_or(meta.extended_bounds);
+    if let Ok(session) = PendingWgcSession::start_for_window(winrt_device, hwnd, wake) {
+        in_flight.push(InFlightCapture {
+            win_session: Some(session),
+            purpose: CapturePurpose::CacheRefresh {
+                hwnd: raw,
+                win_rc,
+                ext_rc: meta.extended_bounds,
+            },
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_in_flight_captures(
+    now: Instant,
+    frame_period: Duration,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    in_flight: &mut Vec<InFlightCapture>,
+    backdrop_cap: &mut Option<BackdropCapturer>,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    registry: &mut KnownWindowRegistry,
+    recently_dock_minimized: &mut HashMap<isize, Instant>,
+    renderer: &mut OverlayRenderer,
+    next_frame_at: &mut Option<Instant>,
+    force_immediate_frame: &mut bool,
+) {
+    let device = renderer.dcomp().device().clone();
+    let context = renderer.dcomp().immediate_context().clone();
+    let mut deferred_secondary: Vec<(isize, ScreenRect)> = Vec::new();
+
+    let mut idx = 0;
+    while idx < in_flight.len() {
+        let mut done = false;
+        let cap = &mut in_flight[idx];
+
+        match &mut cap.purpose {
+            CapturePurpose::BackdropOnly {
+                monitor_bounds,
+                excluded_hwnd,
+                deadline,
+            } => {
+                if let Some(session) = &cap.win_session
+                    && let Some(frame) = session.try_take_frame()
+                {
+                    if let Some(bc) = backdrop_cap.as_mut() {
+                        let _ = bc.finish_capture(
+                            &device,
+                            &context,
+                            &frame,
+                            *monitor_bounds,
+                            *excluded_hwnd,
+                        );
+                    }
+                    done = true;
+                } else if now >= *deadline {
+                    done = true;
+                }
+            }
+            CapturePurpose::CacheRefresh {
+                hwnd,
+                win_rc,
+                ext_rc,
+            } => {
+                if let Some(session) = &cap.win_session {
+                    if let Some(frame) = session.try_take_frame() {
+                        if let Ok(tex) =
+                            copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
+                        {
+                            cache.insert(
+                                *hwnd,
+                                CachedSnapshot {
+                                    texture: tex,
+                                    extended_bounds: *ext_rc,
+                                    is_minimized: false,
+                                    captured_at: now,
+                                    last_used_at: now,
+                                },
+                            );
+                            sync_cached_hwnd_set(cached_hwnds, cache);
+                        }
+                        done = true;
+                    } else if now.duration_since(session.started_at) >= Duration::from_millis(180) {
+                        done = true;
+                    }
+                } else {
+                    done = true;
+                }
+            }
+            CapturePurpose::LiveSecondary {
+                hwnd,
+                win_rc,
+                ext_rc,
+                deadline,
+            } => {
+                if let Some(session) = &cap.win_session {
+                    if let Some(frame) = session.try_take_frame() {
+                        if let Ok(tex) =
+                            copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
+                        {
+                            renderer.attach_secondary_tex(*hwnd, tex.clone(), now);
+                            cache.insert(
+                                *hwnd,
+                                CachedSnapshot {
+                                    texture: tex,
+                                    extended_bounds: *ext_rc,
+                                    is_minimized: false,
+                                    captured_at: now,
+                                    last_used_at: now,
+                                },
+                            );
+                            sync_cached_hwnd_set(cached_hwnds, cache);
+                        }
+                        done = true;
+                    } else if now >= *deadline {
+                        done = true;
+                    }
+                } else {
+                    done = true;
+                }
+            }
+            CapturePurpose::DockMinimize {
+                hwnd,
+                win_rc,
+                ext_rc,
+                icon_rect,
+                on_minimize,
+            } => {
+                if let Some(session) = &cap.win_session {
+                    if let Some(frame) = session.try_take_frame() {
+                        let fresh =
+                            copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
+                                .ok();
+                        let (tex_opt, is_fresh) = match fresh {
+                            Some(t) => (Some(t), true),
+                            None => (cache.peek(*hwnd).map(|s| s.texture.clone()), false),
+                        };
+                        if let Some(tex) = tex_opt
+                            && let Some(cb) = on_minimize.take()
+                        {
+                            launch_dock_minimize(
+                                *hwnd,
+                                *ext_rc,
+                                *icon_rect,
+                                tex,
+                                is_fresh,
+                                cb,
+                                now,
+                                frame_period,
+                                registry,
+                                cache,
+                                cached_hwnds,
+                                recently_dock_minimized,
+                                renderer,
+                                next_frame_at,
+                                force_immediate_frame,
+                            );
+                        } else if let Some(cb) = on_minimize.take() {
+                            cb();
+                        }
+                        done = true;
+                    } else if now.duration_since(session.started_at) >= DOCK_MINIMIZE_CAPTURE_TIMEOUT
+                    {
+                        // Timeout fallback: reuse cached texture if available so Genie still plays!
+                        if let Some(snap) = cache.get(*hwnd)
+                            && let Some(cb) = on_minimize.take()
+                        {
+                            launch_dock_minimize(
+                                *hwnd,
+                                *ext_rc,
+                                *icon_rect,
+                                snap.texture,
+                                false,
+                                cb,
+                                now,
+                                frame_period,
+                                registry,
+                                cache,
+                                cached_hwnds,
+                                recently_dock_minimized,
+                                renderer,
+                                next_frame_at,
+                                force_immediate_frame,
+                            );
+                        } else if let Some(cb) = on_minimize.take() {
+                            cb();
+                        }
+                        done = true;
+                    }
+                } else {
+                    if let Some(cb) = on_minimize.take() {
+                        cb();
+                    }
+                    done = true;
+                }
+            }
+            CapturePurpose::DockClose {
+                hwnd,
+                win_rc,
+                ext_rc,
+                on_close,
+            } => {
+                if let Some(session) = &cap.win_session {
+                    if let Some(frame) = session.try_take_frame() {
+                        if let Ok(tex) =
+                            copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
+                        {
+                            cache.insert(
+                                *hwnd,
+                                CachedSnapshot {
+                                    texture: tex,
+                                    extended_bounds: *ext_rc,
+                                    is_minimized: false,
+                                    captured_at: now,
+                                    last_used_at: now,
+                                },
+                            );
+                            sync_cached_hwnd_set(cached_hwnds, cache);
+                        }
+                        if let Some(cb) = on_close.take() {
+                            cb();
+                        }
+                        done = true;
+                    } else if now.duration_since(session.started_at) >= DOCK_MINIMIZE_CAPTURE_TIMEOUT
+                    {
+                        if let Some(cb) = on_close.take() {
+                            cb();
+                        }
+                        done = true;
+                    }
+                } else {
+                    if let Some(cb) = on_close.take() {
+                        cb();
+                    }
+                    done = true;
+                }
+            }
+            CapturePurpose::MaximizeAwaitBackdrop {
+                hwnd,
+                old_rc,
+                new_rc,
+                old_tex,
+                monitor_bounds,
+                deadline,
+            } => {
+                if let Some(session) = &cap.win_session
+                    && let Some(frame) = session.try_take_frame()
+                {
+                    if let Some(bc) = backdrop_cap.as_mut()
+                        && let Some(btex) = bc.finish_capture(
+                            &device,
+                            &context,
+                            &frame,
+                            *monitor_bounds,
+                            Some(*hwnd),
+                        )
+                    {
+                        renderer.push_animation(ActiveAnimation {
+                            hwnd: *hwnd,
+                            kind: AnimKind::ScaleMaximize,
+                            started: false,
+                            started_at: now,
+                            duration: AnimKind::ScaleMaximize.duration(),
+                            monitor_bounds: *monitor_bounds,
+                            src_rect: *old_rc,
+                            dst_rect: *new_rc,
+                            primary_tex: old_tex.clone(),
+                            secondary_tex: None,
+                            secondary_attached_at: None,
+                            backdrop_tex: Some(btex),
+                            backdrop_rect: *new_rc,
+                            activation: None,
+                            on_restore: None,
+                            restore_fired: false,
+                            restore_signal: None,
+                            restore_confirmed_at: None,
+                            restore_confirmed_frames: 0,
+                            restore_deadline: None,
+                            provisional_close_until: None,
+                            needs_close_cleanup: false,
+                        });
+                        *force_immediate_frame = true;
+                        deferred_secondary.push((*hwnd, *new_rc));
+                    }
+                    done = true;
+                } else if now >= *deadline {
+                    deferred_secondary.push((*hwnd, *new_rc));
+                    done = true;
+                }
+            }
+        }
+
+        if done {
+            in_flight.swap_remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+
+    for (raw, new_rc) in deferred_secondary {
+        schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
+    }
+}
+
+fn sync_cached_hwnd_set(cached_hwnds: &Arc<RwLock<HashSet<isize>>>, cache: &SnapshotCache) {
+    if let Ok(mut set) = cached_hwnds.write() {
+        set.clear();
+        cache.copy_keys_into(&mut set);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_monitor_genie_spans_both_monitors_into_real_dock_icon() {
+        let primary_dock_mon = ScreenRect::new(0, 0, 1920, 1080);
+        let left_secondary_mon = ScreenRect::new(-1920, 94, 1920, 1080);
+        let dock_icon = ScreenRect::new(920, 1008, 60, 60);
+
+        // Cross-monitor window -> Dock: overlay spans union (-1920, 0, 3840x1174) and keeps exact Dock icon!
+        let (bounds, dst) =
+            resolve_genie_bounds_for_monitors(left_secondary_mon, primary_dock_mon, dock_icon);
+        assert_eq!(bounds, ScreenRect::new(-1920, 0, 3840, 1174));
+        assert_eq!(dst, dock_icon);
+
+        // Same-monitor window -> Dock: keeps tight single-monitor swapchain.
+        let (same_bounds, same_dst) =
+            resolve_genie_bounds_for_monitors(primary_dock_mon, primary_dock_mon, dock_icon);
+        assert_eq!(same_bounds, primary_dock_mon);
+        assert_eq!(same_dst, dock_icon);
+
+        // Extreme virtual span (> 7680 px wide) falls back safely to monitor edge projection.
+        let far_mon = ScreenRect::new(10_000, 0, 1920, 1080);
+        let (fallback_bounds, fallback_dst) =
+            resolve_genie_bounds_for_monitors(far_mon, primary_dock_mon, dock_icon);
+        assert_eq!(fallback_bounds, far_mon);
+        assert!(far_mon.contains(
+            fallback_dst.x + fallback_dst.width / 2,
+            fallback_dst.y + fallback_dst.height / 2,
+        ));
+    }
+}

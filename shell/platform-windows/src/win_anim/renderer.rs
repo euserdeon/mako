@@ -1,0 +1,1396 @@
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use shell_core::ScreenRect;
+use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
+    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_FILTER_ANISOTROPIC, D3D11_INPUT_ELEMENT_DESC,
+    D3D11_INPUT_PER_VERTEX_DATA, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
+    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout,
+    ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32_FLOAT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HTTRANSPARENT,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST,
+    WNDCLASSW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{PCWSTR, s, w};
+
+use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::dock_glass::{blob_bytes, compile_source};
+use crate::probe_dwm_visual::set_excluded_from_live_preview;
+use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
+
+use super::capture::{GpuTexture, extended_frame_bounds, is_window_cloaked};
+
+/// `Send`-safe cancellation token mirroring `ActivationContext::{latest, id}` (B2).
+#[derive(Clone)]
+pub(crate) struct ActivationToken {
+    pub(crate) latest: Arc<AtomicU64>,
+    pub(crate) id: u64,
+}
+
+const SHADER_HLSL: &str = include_str!("shader.hlsl");
+/// 64×64 static immutable mesh (~33.8 KB VB + ~49 KB IB) for razor-smooth curved Genie silhouettes.
+const GRID_DIVS: usize = 64;
+const GRID_VERTS: usize = (GRID_DIVS + 1) * (GRID_DIVS + 1);
+const GRID_INDICES: usize = GRID_DIVS * GRID_DIVS * 6;
+/// Keep swapchain warm for 60 s of active desktop usage so `Alt+F4` / `Win+Down` / Electron
+/// titlebars never hit cold-start flicker; disabling in Settings still frees VRAM immediately (B2).
+pub(crate) const IDLE_SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_ANIMS: usize = 4;
+
+/// Trigger real `restore_minimized` at `progress = 0.75` where `p = (1 - 0.75)^2.5 = 0.031`
+/// and `t_bend = smootherstep(0.031 / 0.42) = 0.003` (< 3 px, virtually 100% covered by the
+/// overlay), giving ~115 ms head start so Chromium/Electron/Firefox can commit their first
+/// DirectComposition frame BEFORE `progress = 1.0`.
+const RESTORE_TRIGGER_PROGRESS: f32 = 0.75;
+/// Time-based post-confirmation hold (after `SetForegroundWindow` + `WM_NULL` + `DwmFlush`) so
+/// 60/120/240 Hz and async multi-process Chromium/Electron GPU surfaces never flash blank (B4).
+const RESTORE_MIN_POST_CONFIRM_HOLD: Duration = Duration::from_millis(80);
+const RESTORE_MIN_POST_CONFIRM_FRAMES: u8 = 3;
+/// Hard safety cap after `progress >= 1.0` so a hung app can never freeze the overlay.
+const RESTORE_HANDOFF_SAFETY_TIMEOUT: Duration = Duration::from_millis(360);
+const GPU_EVENT_SYNC_TIMEOUT: Duration = Duration::from_millis(2);
+pub(super) const MAX_OVERLAY_WIDTH: i32 = 7680;
+pub(super) const MAX_OVERLAY_HEIGHT: i32 = 4320;
+
+pub(super) fn union_screen_rects(a: ScreenRect, b: ScreenRect) -> ScreenRect {
+    let x1 = a.x.min(b.x);
+    let y1 = a.y.min(b.y);
+    let x2 = a.right().max(b.right());
+    let y2 = a.bottom().max(b.bottom());
+    ScreenRect::new(x1, y1, (x2 - x1).max(1), (y2 - y1).max(1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnimKind {
+    GenieMinimize,
+    GenieRestore,
+    #[allow(dead_code)]
+    ScaleOpen,
+    ScaleClose,
+    ScaleMaximize,
+    ScaleUnmaximize,
+}
+
+impl AnimKind {
+    pub(crate) const fn shader_mode(self) -> f32 {
+        match self {
+            Self::GenieMinimize => 0.0,
+            Self::GenieRestore => 1.0,
+            Self::ScaleOpen => 2.0,
+            Self::ScaleClose => 3.0,
+            Self::ScaleMaximize | Self::ScaleUnmaximize => 4.0,
+        }
+    }
+
+    pub(crate) const fn duration(self) -> Duration {
+        match self {
+            Self::GenieMinimize => Duration::from_millis(480),
+            Self::GenieRestore => Duration::from_millis(460),
+            Self::ScaleOpen => Duration::from_millis(280),
+            Self::ScaleClose => Duration::from_millis(230),
+            Self::ScaleMaximize | Self::ScaleUnmaximize => Duration::from_millis(300),
+        }
+    }
+}
+
+pub(crate) struct ActiveAnimation {
+    pub(crate) hwnd: isize,
+    pub(crate) kind: AnimKind,
+    pub(crate) started: bool,
+    pub(crate) started_at: Instant,
+    pub(crate) duration: Duration,
+    pub(crate) monitor_bounds: ScreenRect,
+    pub(crate) src_rect: ScreenRect,
+    pub(crate) dst_rect: ScreenRect,
+    pub(crate) primary_tex: GpuTexture,
+    pub(crate) secondary_tex: Option<GpuTexture>,
+    pub(crate) secondary_attached_at: Option<Instant>,
+    pub(crate) backdrop_tex: Option<GpuTexture>,
+    pub(crate) backdrop_rect: ScreenRect,
+    /// Optional Genie Restore handoff state machine (B4).
+    pub(crate) activation: Option<ActivationToken>,
+    pub(crate) on_restore: Option<Box<dyn FnOnce() + Send>>,
+    pub(crate) restore_fired: bool,
+    pub(crate) restore_signal: Option<Arc<AtomicU8>>,
+    pub(crate) restore_confirmed_at: Option<Instant>,
+    pub(crate) restore_confirmed_frames: u8,
+    pub(crate) restore_deadline: Option<Instant>,
+    /// Provisional `ScaleClose` window (`40 ms`) for immediate 0 ms `EVENT_OBJECT_HIDE` handling.
+    pub(crate) provisional_close_until: Option<Instant>,
+    /// `true` when `worker_main` still needs to finalize `registry`/`cache` on close completion.
+    pub(crate) needs_close_cleanup: bool,
+}
+
+/// Lifecycle side-effects emitted by `OverlayRenderer::render_frame` back to `worker_main` (B4).
+#[derive(Default)]
+pub(crate) struct RenderFrameReport {
+    pub(crate) fired_restores: Vec<isize>,
+    pub(crate) completed_closes: Vec<isize>,
+}
+
+/// Pure decision helper for Genie Restore handoff completion (unit-tested deterministically).
+fn should_retire_genie_restore(
+    now: Instant,
+    confirmed_at: Option<Instant>,
+    confirmed_frames: u8,
+    deadline: Instant,
+) -> bool {
+    if let Some(at) = confirmed_at {
+        now.saturating_duration_since(at) >= RESTORE_MIN_POST_CONFIRM_HOLD
+            && confirmed_frames >= RESTORE_MIN_POST_CONFIRM_FRAMES
+    } else {
+        now >= deadline
+    }
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct AnimParamsCb {
+    viewport: [f32; 4],
+    src_rect: [f32; 4],
+    dst_rect: [f32; 4],
+    uv_bounds: [f32; 4],
+    params0: [f32; 4],
+    params1: [f32; 4],
+    backdrop_rect: [f32; 4],
+    extra: [f32; 4],
+}
+
+const _: () = assert!(size_of::<AnimParamsCb>() == 128);
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes the exact Dock icon spout entry Y coordinate for the 2-stage Apple Genie funnel.
+pub(crate) fn compute_genie_entry_y(dst: ScreenRect) -> f32 {
+    dst.y as f32 + dst.height.max(1) as f32 * 0.25
+}
+
+/// GPU pipeline shared by both on-screen overlay rendering and headless unit tests.
+pub(crate) struct GpuAnimPipeline {
+    backdrop_vs: ID3D11VertexShader,
+    backdrop_ps: ID3D11PixelShader,
+    mesh_vs: ID3D11VertexShader,
+    mesh_ps: ID3D11PixelShader,
+    input_layout: ID3D11InputLayout,
+    mesh_vb: ID3D11Buffer,
+    mesh_ib: ID3D11Buffer,
+    cb: ID3D11Buffer,
+    blend_premul: ID3D11BlendState,
+    sampler: ID3D11SamplerState,
+    rasterizer: ID3D11RasterizerState,
+}
+
+impl GpuAnimPipeline {
+    pub(crate) fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
+        let bvs_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("backdrop_vs"), s!("vs_4_0"))?;
+        let bps_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("backdrop_ps"), s!("ps_4_0"))?;
+        let mvs_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("mesh_vs"), s!("vs_4_0"))?;
+        let mps_blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), s!("mesh_ps"), s!("ps_4_0"))?;
+
+        let (mut backdrop_vs, mut backdrop_ps, mut mesh_vs, mut mesh_ps) = (None, None, None, None);
+        let mut input_layout = None;
+        let layout_desc = [D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: s!("TEXCOORD"),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        }];
+
+        // Static 64x64 grid allocated once in VRAM (`D3D11_USAGE_IMMUTABLE`).
+        let mut verts = Vec::with_capacity(GRID_VERTS);
+        for iy in 0..=GRID_DIVS {
+            let v = iy as f32 / GRID_DIVS as f32;
+            for ix in 0..=GRID_DIVS {
+                let u = ix as f32 / GRID_DIVS as f32;
+                verts.push([u, v]);
+            }
+        }
+        let mut indices = Vec::with_capacity(GRID_INDICES);
+        let stride = (GRID_DIVS + 1) as u16;
+        for iy in 0..GRID_DIVS as u16 {
+            for ix in 0..GRID_DIVS as u16 {
+                let i0 = iy * stride + ix;
+                let i1 = i0 + 1;
+                let i2 = i0 + stride;
+                let i3 = i2 + 1;
+                indices.extend_from_slice(&[i0, i1, i2, i2, i1, i3]);
+            }
+        }
+
+        let (mut mesh_vb, mut mesh_ib, mut cb) = (None, None, None);
+        let (mut blend_premul, mut sampler, mut rasterizer) = (None, None, None);
+
+        // SAFETY: All descriptors and static vertex/index buffers are valid for device creation.
+        unsafe {
+            device.CreateVertexShader(blob_bytes(&bvs_blob), None, Some(&mut backdrop_vs))?;
+            device.CreatePixelShader(blob_bytes(&bps_blob), None, Some(&mut backdrop_ps))?;
+            device.CreateVertexShader(blob_bytes(&mvs_blob), None, Some(&mut mesh_vs))?;
+            device.CreatePixelShader(blob_bytes(&mps_blob), None, Some(&mut mesh_ps))?;
+            device.CreateInputLayout(&layout_desc, blob_bytes(&mvs_blob), Some(&mut input_layout))?;
+
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: (verts.len() * size_of::<[f32; 2]>()) as u32,
+                    Usage: D3D11_USAGE_IMMUTABLE,
+                    BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                Some(&D3D11_SUBRESOURCE_DATA {
+                    pSysMem: verts.as_ptr().cast(),
+                    ..Default::default()
+                }),
+                Some(&mut mesh_vb),
+            )?;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: (indices.len() * size_of::<u16>()) as u32,
+                    Usage: D3D11_USAGE_IMMUTABLE,
+                    BindFlags: D3D11_BIND_INDEX_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                Some(&D3D11_SUBRESOURCE_DATA {
+                    pSysMem: indices.as_ptr().cast(),
+                    ..Default::default()
+                }),
+                Some(&mut mesh_ib),
+            )?;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: size_of::<AnimParamsCb>() as u32,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut cb),
+            )?;
+
+            // Premultiplied alpha blend state matching `DXGI_ALPHA_MODE_PREMULTIPLIED` (B5).
+            let mut blend_desc = D3D11_BLEND_DESC::default();
+            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            device.CreateBlendState(&blend_desc, Some(&mut blend_premul))?;
+
+            // 8x Anisotropic trilinear mipmap sampler eliminates text shimmer in pinched Genie neck.
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_ANISOTROPIC,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxAnisotropy: 8,
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            device.CreateSamplerState(&samp_desc, Some(&mut sampler))?;
+
+            let rast_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            device.CreateRasterizerState(&rast_desc, Some(&mut rasterizer))?;
+        }
+
+        Ok(Self {
+            backdrop_vs: backdrop_vs.ok_or(E_FAIL)?,
+            backdrop_ps: backdrop_ps.ok_or(E_FAIL)?,
+            mesh_vs: mesh_vs.ok_or(E_FAIL)?,
+            mesh_ps: mesh_ps.ok_or(E_FAIL)?,
+            input_layout: input_layout.ok_or(E_FAIL)?,
+            mesh_vb: mesh_vb.ok_or(E_FAIL)?,
+            mesh_ib: mesh_ib.ok_or(E_FAIL)?,
+            cb: cb.ok_or(E_FAIL)?,
+            blend_premul: blend_premul.ok_or(E_FAIL)?,
+            sampler: sampler.ok_or(E_FAIL)?,
+            rasterizer: rasterizer.ok_or(E_FAIL)?,
+        })
+    }
+
+    pub(crate) fn draw_animation(
+        &self,
+        context: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        overlay_bounds: ScreenRect,
+        anim: &ActiveAnimation,
+        progress: f32,
+        now: Instant,
+    ) {
+        let w = overlay_bounds.width.max(1) as f32;
+        let h = overlay_bounds.height.max(1) as f32;
+        let entry_y = compute_genie_entry_y(anim.dst_rect);
+
+        let half_u = 0.5 / anim.primary_tex.width.max(1) as f32;
+        let half_v = 0.5 / anim.primary_tex.height.max(1) as f32;
+        let crossfade_mix = if anim.secondary_tex.is_some() {
+            if let Some(attached_at) = anim.secondary_attached_at {
+                let dt = now.saturating_duration_since(attached_at).as_secs_f32();
+                smoothstep(0.0, 0.11, dt)
+            } else {
+                smoothstep(0.15, 0.85, progress)
+            }
+        } else {
+            0.0
+        };
+
+        let cb_data = AnimParamsCb {
+            viewport: [overlay_bounds.x as f32, overlay_bounds.y as f32, w, h],
+            src_rect: [
+                anim.src_rect.x as f32,
+                anim.src_rect.y as f32,
+                anim.src_rect.width.max(1) as f32,
+                anim.src_rect.height.max(1) as f32,
+            ],
+            dst_rect: [
+                anim.dst_rect.x as f32,
+                anim.dst_rect.y as f32,
+                anim.dst_rect.width.max(1) as f32,
+                anim.dst_rect.height.max(1) as f32,
+            ],
+            uv_bounds: [
+                half_u,
+                half_v,
+                (1.0 - half_u).max(half_u),
+                (1.0 - half_v).max(half_v),
+            ],
+            params0: [progress.clamp(0.0, 1.0), anim.kind.shader_mode(), 1.0, entry_y],
+            params1: [
+                crossfade_mix,
+                if anim.secondary_tex.is_some() { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+            backdrop_rect: [
+                anim.backdrop_rect.x as f32,
+                anim.backdrop_rect.y as f32,
+                anim.backdrop_rect.width.max(0) as f32,
+                anim.backdrop_rect.height.max(0) as f32,
+            ],
+            extra: [1.0 / w, 1.0 / h, 0.0, 0.0],
+        };
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: w,
+            Height: h,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+
+        // SAFETY: Single-threaded D3D11 context owned by `mako-win-anim`; zero heap allocations.
+        unsafe {
+            context.UpdateSubresource(
+                &self.cb,
+                0,
+                None,
+                (&raw const cb_data).cast::<c_void>(),
+                0,
+                0,
+            );
+            context.RSSetViewports(Some(&[vp]));
+            context.RSSetState(&self.rasterizer);
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            context.OMSetBlendState(&self.blend_premul, None, 0xFFFF_FFFF);
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+
+            // Pass 1 (Maximize only): opaque backdrop patch covering real window behind overlay.
+            if let Some(bg) = &anim.backdrop_tex
+                && !anim.backdrop_rect.is_empty()
+            {
+                context.IASetInputLayout(None);
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                context.VSSetShader(&self.backdrop_vs, None);
+                context.PSSetShader(&self.backdrop_ps, None);
+                context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                context.PSSetShaderResources(2, Some(&[Some(bg.srv.clone())]));
+                context.Draw(4, 0);
+            }
+
+            // Pass 2: 64x64 static mesh draw call for Apple Genie or Top-to-Bottom Scale.
+            let stride = size_of::<[f32; 2]>() as u32;
+            let offset = 0u32;
+            context.IASetInputLayout(&self.input_layout);
+            context.IASetVertexBuffers(
+                0,
+                1,
+                Some(&Some(self.mesh_vb.clone())),
+                Some(&stride),
+                Some(&offset),
+            );
+            context.IASetIndexBuffer(&self.mesh_ib, DXGI_FORMAT_R16_UINT, 0);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.mesh_vs, None);
+            context.PSSetShader(&self.mesh_ps, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.PSSetShaderResources(
+                0,
+                Some(&[
+                    Some(anim.primary_tex.srv.clone()),
+                    anim.secondary_tex.as_ref().map(|t| t.srv.clone()),
+                ]),
+            );
+            context.DrawIndexed(GRID_INDICES as u32, 0, 0);
+
+            context.PSSetShaderResources(0, Some(&[None, None, None]));
+            context.OMSetRenderTargets(None, None);
+        }
+    }
+}
+
+/// Manages the dedicated click-through DirectComposition overlay window and active animations.
+pub(crate) struct OverlayRenderer {
+    dcomp: DCompContext,
+    pipeline: GpuAnimPipeline,
+    gpu_event_query: Option<ID3D11Query>,
+    overlay_hwnd: HWND,
+    dock_hwnd: isize,
+    surface: Option<DCompWindowSurface>,
+    surface_bounds: ScreenRect,
+    visible: bool,
+    idle_since: Option<Instant>,
+    anims: [Option<ActiveAnimation>; MAX_CONCURRENT_ANIMS],
+}
+
+impl OverlayRenderer {
+    pub(crate) fn new(dock_hwnd: isize) -> Option<Self> {
+        let dcomp = DCompContext::new()?;
+        let pipeline = GpuAnimPipeline::new(dcomp.device()).ok()?;
+        let overlay_hwnd = create_overlay_window()?;
+        let mut query = None;
+        let qdesc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        // SAFETY: Allocates one reusable GPU completion event query for `present_frame_zero_and_flush`.
+        let _ = unsafe { dcomp.device().CreateQuery(&qdesc, Some(&mut query)) };
+        Some(Self {
+            dcomp,
+            pipeline,
+            gpu_event_query: query,
+            overlay_hwnd,
+            dock_hwnd,
+            surface: None,
+            surface_bounds: ScreenRect::default(),
+            visible: false,
+            idle_since: None,
+            anims: std::array::from_fn(|_| None),
+        })
+    }
+
+    pub(crate) fn dcomp(&self) -> &DCompContext {
+        &self.dcomp
+    }
+
+    pub(crate) fn overlay_hwnd(&self) -> HWND {
+        self.overlay_hwnd
+    }
+
+    pub(crate) fn has_active(&self) -> bool {
+        self.anims.iter().any(Option::is_some)
+    }
+
+    pub(crate) fn has_active_for(&self, hwnd: isize) -> bool {
+        self.anims.iter().flatten().any(|a| a.hwnd == hwnd)
+    }
+
+    pub(crate) fn has_active_kind_for(&self, hwnd: isize, kind: AnimKind) -> bool {
+        self.anims
+            .iter()
+            .flatten()
+            .any(|a| a.hwnd == hwnd && a.kind == kind)
+    }
+
+    /// B5: Promotes an already-running provisional `ScaleClose` when `EVENT_OBJECT_DESTROY` arrives,
+    /// marking `needs_close_cleanup = false` so `Destroy` cleans `registry`/`cache` once with zero double-pop.
+    pub(crate) fn promote_provisional_close(&mut self, hwnd: isize) -> bool {
+        for anim in self.anims.iter_mut().flatten() {
+            if anim.hwnd == hwnd && anim.kind == AnimKind::ScaleClose {
+                anim.provisional_close_until = None;
+                anim.needs_close_cleanup = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// B8: Cancels a provisional `ScaleClose` (e.g. Virtual Desktop `Cloaked` or re-`Show`)
+    /// and IMMEDIATELY hides the overlay if no other animations remain so no ghost frame freezes.
+    pub(crate) fn cancel_provisional_close(&mut self, hwnd: isize) -> bool {
+        let mut cancelled = false;
+        for slot in &mut self.anims {
+            if slot.as_ref().is_some_and(|a| {
+                a.hwnd == hwnd
+                    && a.kind == AnimKind::ScaleClose
+                    && a.provisional_close_until.is_some()
+            }) {
+                *slot = None;
+                cancelled = true;
+            }
+        }
+        if cancelled && !self.has_active() {
+            self.hide_overlay();
+        }
+        cancelled
+    }
+
+    /// B2: Pre-warms the swapchain offscreen while `SW_HIDE` so `Alt+F4` / `Win+Down` / Electron
+    /// titlebar actions incur zero cold-start latency. Guarded against mutating active surfaces.
+    pub(crate) fn prewarm_surface(&mut self, bounds: ScreenRect) {
+        if self.has_active() || self.visible || bounds.is_empty() {
+            return;
+        }
+        if self.ensure_surface(bounds) {
+            self.idle_since = Some(Instant::now());
+        }
+    }
+
+    /// Hot-swaps `secondary_tex` onto an in-flight Maximize/Unmaximize morph so Frame 0 can
+    /// start with 0 ms delay using `old_tex` and cross-fade seamlessly when `new_tex` arrives.
+    pub(crate) fn attach_secondary_tex(&mut self, hwnd: isize, tex: GpuTexture, now: Instant) {
+        for anim in self.anims.iter_mut().flatten() {
+            if anim.hwnd == hwnd
+                && matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize)
+                && anim.secondary_tex.is_none()
+            {
+                anim.secondary_tex = Some(tex);
+                anim.secondary_attached_at = Some(now);
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn idle_release_deadline(&self) -> Option<Instant> {
+        if !self.has_active() && self.surface.is_some() {
+            self.idle_since.map(|at| at + IDLE_SURFACE_RELEASE_DELAY)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn push_animation(&mut self, anim: ActiveAnimation) {
+        for slot in &mut self.anims {
+            if slot.as_ref().is_some_and(|a| a.hwnd == anim.hwnd) {
+                *slot = Some(anim);
+                self.idle_since = None;
+                return;
+            }
+        }
+        if let Some(slot) = self.anims.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(anim);
+            self.idle_since = None;
+            return;
+        }
+        if let Some(oldest) = self
+            .anims
+            .iter_mut()
+            .min_by_key(|s| s.as_ref().map_or(Instant::now(), |a| a.started_at))
+        {
+            *oldest = Some(anim);
+            self.idle_since = None;
+        }
+    }
+
+    fn active_overlay_bounds(&self) -> Option<ScreenRect> {
+        let mut combined: Option<ScreenRect> = None;
+        for anim in self.anims.iter().flatten() {
+            combined = Some(match combined {
+                None => anim.monitor_bounds,
+                Some(acc) => {
+                    let merged = union_screen_rects(acc, anim.monitor_bounds);
+                    if merged.width <= MAX_OVERLAY_WIDTH && merged.height <= MAX_OVERLAY_HEIGHT {
+                        merged
+                    } else {
+                        acc
+                    }
+                }
+            });
+        }
+        combined
+    }
+
+    /// B7: Renders Frame 0 (`progress = 0.0`), waits for GPU completion (`D3D11_QUERY_EVENT`),
+    /// shows the overlay (`if need_show`), and calls `DwmFlush()` so the overlay is guaranteed
+    /// on screen BEFORE `on_minimize()` hides the real window (mathematically 0 invisible frames).
+    pub(crate) fn present_frame_zero_and_flush(&mut self, mut anim: ActiveAnimation) -> Option<Instant> {
+        let target_hwnd = anim.hwnd;
+        let now = Instant::now();
+        anim.started = true;
+        anim.started_at = now;
+        self.push_animation(anim);
+        let bounds = self.active_overlay_bounds()?;
+        let need_show = !self.visible || self.surface_bounds != bounds;
+
+        if !self.ensure_surface(bounds) {
+            self.recover_from_surface_error();
+            return None;
+        }
+        let Some(surface) = &self.surface else {
+            self.recover_from_surface_error();
+            return None;
+        };
+        let Ok(backbuffer) = surface.backbuffer() else {
+            self.recover_from_surface_error();
+            return None;
+        };
+        let mut rtv = None;
+        // SAFETY: Transient RTV for Frame 0 backbuffer, dropped before `Present`.
+        if unsafe {
+            self.dcomp
+                .device()
+                .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))
+        }
+        .is_err()
+        {
+            self.recover_from_surface_error();
+            return None;
+        }
+        let Some(rtv) = rtv else {
+            self.recover_from_surface_error();
+            return None;
+        };
+
+        let clear = [0.0f32, 0.0, 0.0, 0.0];
+        // SAFETY: Clears backbuffer to transparent premultiplied black.
+        unsafe {
+            self.dcomp
+                .immediate_context()
+                .ClearRenderTargetView(&rtv, &clear);
+        }
+
+        for slot in &mut self.anims {
+            let Some(a) = slot.as_mut() else {
+                continue;
+            };
+            if !a.started {
+                a.started = true;
+                a.started_at = now;
+            }
+            let progress = if a.hwnd == target_hwnd {
+                0.0
+            } else {
+                (now.saturating_duration_since(a.started_at).as_secs_f32()
+                    / a.duration.as_secs_f32().max(0.001))
+                .clamp(0.0, 1.0)
+            };
+            self.pipeline.draw_animation(
+                self.dcomp.immediate_context(),
+                &rtv,
+                self.surface_bounds,
+                a,
+                progress,
+                now,
+            );
+        }
+
+        drop(rtv);
+        drop(backbuffer);
+
+        // Signal GPU event BEFORE `Present`, then wait up to 2 ms for GPU command completion.
+        if let Some(q) = &self.gpu_event_query {
+            // SAFETY: Ends the reusable D3D11 event query on the owning immediate context.
+            unsafe {
+                self.dcomp.immediate_context().End(q);
+            }
+        }
+        if surface.present_gpu().is_err() {
+            self.recover_from_surface_error();
+            return None;
+        }
+        if let Some(q) = &self.gpu_event_query {
+            let sync_deadline = Instant::now() + GPU_EVENT_SYNC_TIMEOUT;
+            let mut gpu_done: u32 = 0;
+            while Instant::now() < sync_deadline {
+                // SAFETY: `D3D11_QUERY_EVENT` writes `BOOL(1)` into `gpu_done` ONLY on `S_OK`
+                // (leaving `gpu_done == 0` on `S_FALSE`, which `windows-rs` also maps to `Ok(())`).
+                let res = unsafe {
+                    self.dcomp.immediate_context().GetData(
+                        q,
+                        Some((&raw mut gpu_done).cast()),
+                        size_of::<u32>() as u32,
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                    )
+                };
+                if res.is_err() || gpu_done != 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        if need_show {
+            self.show_overlay_in_z_order(bounds);
+        }
+        // SAFETY: Wait for DWM to latch Frame 0 onto the compositor before caller hides real window.
+        let _ = unsafe { DwmFlush() };
+
+        let started_at = Instant::now();
+        for a in self.anims.iter_mut().flatten() {
+            if a.hwnd == target_hwnd {
+                a.started = true;
+                a.started_at = started_at;
+            }
+        }
+        Some(started_at)
+    }
+
+    pub(crate) fn cancel_all(&mut self) {
+        for slot in &mut self.anims {
+            if let Some(mut a) = slot.take()
+                && let Some(cb) = a.on_restore.take()
+            {
+                cb();
+            }
+        }
+        self.hide_overlay();
+        self.release_surface();
+    }
+
+    /// 2-pass display-refresh render:
+    ///   Pass 1 evaluates lifecycle/handoff/provisional close and retires finished slots BEFORE draw
+    ///          (preventing redundant draw+Present right before `hide_overlay`).
+    ///   Pass 2 draws remaining slots and presents cleanly.
+    pub(crate) fn render_frame(&mut self, now: Instant) -> RenderFrameReport {
+        let mut report = RenderFrameReport::default();
+        let mut progresses = [0.0f32; MAX_CONCURRENT_ANIMS];
+
+        // Pass 1: Lifecycle evaluation & pre-draw retirement.
+        for (idx, slot) in self.anims.iter_mut().enumerate() {
+            let Some(anim) = slot.as_mut() else {
+                continue;
+            };
+
+            // 1a. Check cancellation on Genie Restore activations or ABORTED signal (B2/B4).
+            let superseded = anim
+                .activation
+                .as_ref()
+                .is_some_and(|act| act.latest.load(Ordering::Acquire) != act.id);
+            let aborted = anim
+                .restore_signal
+                .as_ref()
+                .is_some_and(|sig| sig.load(Ordering::Acquire) == RESTORE_SIGNAL_ABORTED);
+            if superseded || aborted {
+                *slot = None;
+                continue;
+            }
+
+            // 1b. Check provisional `ScaleClose` validity during its 40 ms window.
+            if let Some(until) = anim.provisional_close_until {
+                if now < until {
+                    let hwnd = HWND(anim.hwnd as *mut c_void);
+                    // SAFETY: Read-only visibility/cloaked check during provisional close window.
+                    let reappeared_or_cloaked = unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                        && (unsafe { IsWindowVisible(hwnd) }.as_bool() || is_window_cloaked(hwnd));
+                    if reappeared_or_cloaked {
+                        *slot = None;
+                        continue;
+                    }
+                } else {
+                    anim.provisional_close_until = None;
+                }
+            }
+
+            // 1c. Anchor `started_at = now` on the very first actually drawn frame (Frame 0 = 0.0).
+            if !anim.started {
+                anim.started = true;
+                anim.started_at = now;
+            }
+            let elapsed = now.saturating_duration_since(anim.started_at);
+            let progress =
+                (elapsed.as_secs_f32() / anim.duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
+            progresses[idx] = progress;
+
+            // 1d. Genie Restore handoff state machine (B4).
+            if anim.kind == AnimKind::GenieRestore {
+                if !anim.restore_fired && progress >= RESTORE_TRIGGER_PROGRESS {
+                    anim.restore_fired = true;
+                    if let Some(cb) = anim.on_restore.take() {
+                        cb();
+                    }
+                    report.fired_restores.push(anim.hwnd);
+                }
+
+                // Poll `RestoreSignal` on EVERY frame once `restore_fired` (already during 0.85..1.0!).
+                if anim.restore_fired && anim.restore_confirmed_at.is_none() {
+                    let ready = anim
+                        .restore_signal
+                        .as_ref()
+                        .is_none_or(|sig| sig.load(Ordering::Acquire) == RESTORE_SIGNAL_READY);
+                    if ready {
+                        let hwnd = HWND(anim.hwnd as *mut c_void);
+                        // SAFETY: Read-only visibility & placement confirmation of the restored window.
+                        let live_visible = unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                            && unsafe { !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() }
+                            && !is_window_cloaked(hwnd)
+                            && extended_frame_bounds(hwnd).is_some();
+                        if live_visible {
+                            anim.restore_confirmed_at = Some(now);
+                        }
+                    }
+                }
+
+                if progress >= 1.0 {
+                    let deadline = *anim
+                        .restore_deadline
+                        .get_or_insert(now + RESTORE_HANDOFF_SAFETY_TIMEOUT);
+                    if should_retire_genie_restore(
+                        now,
+                        anim.restore_confirmed_at,
+                        anim.restore_confirmed_frames,
+                        deadline,
+                    ) {
+                        if let Some(cb) = anim.on_restore.take() {
+                            cb();
+                        }
+                        *slot = None;
+                        continue;
+                    }
+                }
+            } else if progress >= 1.0 {
+                if anim.kind == AnimKind::ScaleClose && anim.needs_close_cleanup {
+                    report.completed_closes.push(anim.hwnd);
+                }
+                *slot = None;
+                continue;
+            }
+        }
+
+        let Some(bounds) = self.active_overlay_bounds() else {
+            self.hide_overlay();
+            return report;
+        };
+
+        // Pass 2: Draw & present active slots.
+        let need_show = !self.visible || self.surface_bounds != bounds;
+        if !self.ensure_surface(bounds) {
+            self.recover_from_surface_error();
+            return report;
+        }
+        let Some(surface) = &self.surface else {
+            self.recover_from_surface_error();
+            return report;
+        };
+        let Ok(backbuffer) = surface.backbuffer() else {
+            self.recover_from_surface_error();
+            return report;
+        };
+        let mut rtv = None;
+        // SAFETY: Transient RTV for backbuffer 0, dropped before `Present`.
+        if unsafe {
+            self.dcomp
+                .device()
+                .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))
+        }
+        .is_err()
+        {
+            self.recover_from_surface_error();
+            return report;
+        }
+        let Some(rtv) = rtv else {
+            self.recover_from_surface_error();
+            return report;
+        };
+
+        let clear = [0.0f32, 0.0, 0.0, 0.0];
+        // SAFETY: Clears backbuffer to fully transparent premultiplied black.
+        unsafe {
+            self.dcomp
+                .immediate_context()
+                .ClearRenderTargetView(&rtv, &clear);
+        }
+
+        for (idx, slot) in self.anims.iter_mut().enumerate() {
+            let Some(anim) = slot.as_mut() else {
+                continue;
+            };
+            self.pipeline.draw_animation(
+                self.dcomp.immediate_context(),
+                &rtv,
+                self.surface_bounds,
+                anim,
+                progresses[idx],
+                now,
+            );
+            if anim.kind == AnimKind::GenieRestore && anim.restore_confirmed_at.is_some() {
+                anim.restore_confirmed_frames = anim.restore_confirmed_frames.saturating_add(1);
+            }
+        }
+
+        drop(rtv);
+        drop(backbuffer);
+
+        if surface.present_gpu().is_err() {
+            self.recover_from_surface_error();
+            return report;
+        }
+
+        if need_show {
+            self.show_overlay_in_z_order(bounds);
+        }
+
+        report
+    }
+
+    pub(crate) fn maybe_release_idle_surface(&mut self, now: Instant) {
+        if !self.has_active()
+            && self.surface.is_some()
+            && let Some(since) = self.idle_since
+            && now.duration_since(since) >= IDLE_SURFACE_RELEASE_DELAY
+        {
+            self.release_surface();
+        }
+    }
+
+    fn recover_from_surface_error(&mut self) {
+        for slot in &mut self.anims {
+            if let Some(mut a) = slot.take()
+                && let Some(cb) = a.on_restore.take()
+            {
+                cb();
+            }
+        }
+        self.hide_overlay();
+        self.release_surface();
+    }
+
+    fn ensure_surface(&mut self, bounds: ScreenRect) -> bool {
+        let w = bounds.width.clamp(1, 7680) as u32;
+        let h = bounds.height.clamp(1, 4320) as u32;
+        if let Some(surface) = &mut self.surface
+            && !surface.resize_if_needed(w, h)
+        {
+            self.surface = None;
+        }
+        if self.surface.is_none() {
+            self.surface = self.dcomp.create_surface(self.overlay_hwnd, w, h, false);
+        }
+        if self.surface.is_none() {
+            return false;
+        }
+        self.surface_bounds = bounds;
+        true
+    }
+
+    /// Bulletproof Z-order placement: promotes `overlay_hwnd` into the topmost band FIRST so it
+    /// can never fall behind normal app windows, then tucks it right behind `dock_hwnd` when visible.
+    fn show_overlay_in_z_order(&mut self, bounds: ScreenRect) {
+        // SAFETY: Positions click-through overlay without stealing activation.
+        unsafe {
+            let _ = SetWindowPos(
+                self.overlay_hwnd,
+                Some(HWND_TOPMOST),
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if self.dock_hwnd != 0 {
+                let dock = HWND(self.dock_hwnd as *mut c_void);
+                let dock_is_topmost = IsWindow(Some(dock)).as_bool()
+                    && IsWindowVisible(dock).as_bool()
+                    && (GetWindowLongPtrW(dock, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                if dock_is_topmost {
+                    let _ = SetWindowPos(
+                        self.overlay_hwnd,
+                        Some(dock),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            }
+        }
+        self.visible = true;
+    }
+
+    fn hide_overlay(&mut self) {
+        if self.visible {
+            if let Some(surface) = &self.surface
+                && let Ok(bb) = surface.backbuffer()
+            {
+                let mut rtv = None;
+                // SAFETY: Presents 1 fully transparent frame before hiding so DWM holds no stale pixels.
+                if unsafe {
+                    self.dcomp
+                        .device()
+                        .CreateRenderTargetView(&bb, None, Some(&mut rtv))
+                }
+                .is_ok()
+                    && let Some(rtv) = rtv
+                {
+                    let clear = [0.0f32, 0.0, 0.0, 0.0];
+                    unsafe {
+                        self.dcomp
+                            .immediate_context()
+                            .ClearRenderTargetView(&rtv, &clear);
+                    }
+                    drop(rtv);
+                    drop(bb);
+                    let _ = surface.present_gpu();
+                }
+            }
+            // SAFETY: Hides overlay so MPO and DWM bypass it with 0% overhead at rest.
+            let _ = unsafe { ShowWindow(self.overlay_hwnd, SW_HIDE) };
+            self.visible = false;
+        }
+        if self.idle_since.is_none() {
+            self.idle_since = Some(Instant::now());
+        }
+    }
+
+    fn release_surface(&mut self) {
+        self.surface = None;
+        self.idle_since = None;
+    }
+}
+
+impl Drop for OverlayRenderer {
+    fn drop(&mut self) {
+        self.cancel_all();
+        if !self.overlay_hwnd.is_invalid() {
+            // SAFETY: Destroys overlay HWND owned by the `mako-win-anim` STA thread.
+            let _ = unsafe { DestroyWindow(self.overlay_hwnd) };
+        }
+    }
+}
+
+unsafe extern "system" fn overlay_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    // SAFETY: Standard Win32 default window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Creates a truly click-through DirectComposition overlay window with native DWM transitions
+/// explicitly disabled (`DWMWA_TRANSITIONS_FORCEDISABLED = 1`, B1).
+fn create_overlay_window() -> Option<HWND> {
+    let class_name = w!("MakoWinAnimOverlay");
+    // SAFETY: Standard module handle and idempotent window class registration.
+    let hinst = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(overlay_wndproc),
+        hInstance: hinst.into(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassW(&wc) };
+
+    let ex_style = WS_EX_NOREDIRECTIONBITMAP
+        | WS_EX_LAYERED
+        | WS_EX_TRANSPARENT
+        | WS_EX_NOACTIVATE
+        | WS_EX_TOOLWINDOW
+        | WS_EX_TOPMOST;
+    // SAFETY: Creates hidden, disabled, click-through topmost DirectComposition overlay window.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            class_name,
+            w!(""),
+            WS_POPUP | WS_DISABLED,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+    }
+    .ok()?;
+
+    // SAFETY: Pairing `WS_EX_LAYERED` + `WS_EX_TRANSPARENT` + `SetLayeredWindowAttributes`
+    // is mandatory on Windows 11 for click-through on `WS_EX_NOREDIRECTIONBITMAP` windows (NB1).
+    let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+    // Exclude overlay from all screen captures & DWM live previews so it never pollutes backdrops.
+    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+    let _ = set_excluded_from_live_preview(hwnd, true);
+    // B1: Disable native DWM show/hide fade transitions on the overlay HWND itself!
+    let disable_transitions: i32 = 1;
+    // SAFETY: Valid owned top-level HWND and stack pointer matching `DWMWA_TRANSITIONS_FORCEDISABLED`.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable_transitions).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        )
+    };
+    Some(hwnd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_anim_shaders_compile_headless() {
+        for (entry, profile) in [
+            (s!("backdrop_vs"), s!("vs_4_0")),
+            (s!("backdrop_ps"), s!("ps_4_0")),
+            (s!("mesh_vs"), s!("vs_4_0")),
+            (s!("mesh_ps"), s!("ps_4_0")),
+        ] {
+            let blob = compile_source(SHADER_HLSL, s!("win_anim.hlsl"), entry, profile)
+                .expect("HLSL compile");
+            assert!(!blob_bytes(&blob).is_empty());
+        }
+    }
+
+    #[test]
+    fn genie_entry_y_aligns_with_upper_lip_of_dock_icon() {
+        let dock_icon = ScreenRect::new(920, 1008, 60, 60);
+        let entry_y = compute_genie_entry_y(dock_icon);
+        assert!((entry_y - 1023.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gpu_anim_pipeline_initializes_headless() {
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let pipeline = GpuAnimPipeline::new(dcomp.device());
+        assert!(pipeline.is_ok(), "pipeline failed: {:?}", pipeline.err());
+    }
+
+    #[test]
+    fn genie_restore_handoff_respects_time_frames_and_safety_timeout() {
+        let t0 = Instant::now();
+        let deadline = t0 + RESTORE_HANDOFF_SAFETY_TIMEOUT;
+
+        // Unconfirmed before deadline -> keep holding overlay.
+        assert!(!should_retire_genie_restore(t0 + Duration::from_millis(50), None, 0, deadline));
+        // Unconfirmed at deadline -> safety timeout retires cleanly.
+        assert!(should_retire_genie_restore(deadline, None, 0, deadline));
+
+        // Confirmed early (e.g. t0 - 100ms) -> still requires at least 3 frames.
+        let early_confirm = t0.checked_sub(Duration::from_millis(100)).unwrap_or(t0);
+        assert!(!should_retire_genie_restore(t0, Some(early_confirm), 2, deadline));
+        if t0.saturating_duration_since(early_confirm) >= RESTORE_MIN_POST_CONFIRM_HOLD {
+            assert!(should_retire_genie_restore(t0, Some(early_confirm), 3, deadline));
+        }
+
+        // Confirmed late (at t0) -> holds until BOTH 80 ms AND >= 3 frames (safe at 240 Hz!).
+        assert!(!should_retire_genie_restore(t0 + Duration::from_millis(50), Some(t0), 6, deadline));
+        assert!(should_retire_genie_restore(t0 + Duration::from_millis(82), Some(t0), 3, deadline));
+    }
+
+    #[test]
+    fn overlay_prewarm_frame_zero_flush_and_provisional_close_lifecycle() {
+        use crate::dwm_capture::create_immutable_bgra_srv;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use windows::core::Interface;
+
+        let Some(mut renderer) = OverlayRenderer::new(0) else {
+            return;
+        };
+        assert!(renderer.gpu_event_query.is_some());
+
+        let bounds = ScreenRect::new(0, 0, 320, 240);
+        renderer.prewarm_surface(bounds);
+        assert!(renderer.surface.is_some());
+        assert!(!renderer.visible);
+        assert!(!renderer.has_active());
+
+        let bgra = vec![0xFFFF_FFFFu32; 64 * 64];
+        let wp = create_immutable_bgra_srv(renderer.dcomp().device(), 64, 64, &bgra)
+            .expect("immutable test texture");
+        // SAFETY: Valid SRV created above from a 2D texture.
+        let tex: ID3D11Texture2D = unsafe { wp.srv.GetResource() }
+            .expect("srv resource")
+            .cast()
+            .expect("texture2d cast");
+        let gpu_tex = GpuTexture {
+            _texture: tex,
+            srv: wp.srv,
+            width: 64,
+            height: 64,
+            bytes: 64 * 64 * 4,
+        };
+
+        let t0 = Instant::now();
+        let anim = ActiveAnimation {
+            hwnd: 0x1234,
+            kind: AnimKind::GenieMinimize,
+            started: false,
+            started_at: t0,
+            duration: AnimKind::GenieMinimize.duration(),
+            monitor_bounds: bounds,
+            src_rect: ScreenRect::new(40, 40, 200, 140),
+            dst_rect: ScreenRect::new(130, 210, 40, 30),
+            primary_tex: gpu_tex.clone(),
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: None,
+            backdrop_rect: ScreenRect::default(),
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+        };
+        let started_at = renderer.present_frame_zero_and_flush(anim);
+        let flush_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(started_at.is_some());
+        assert!(renderer.visible);
+        assert!(renderer.has_active_kind_for(0x1234, AnimKind::GenieMinimize));
+        assert!(!renderer.has_active_kind_for(0x1234, AnimKind::ScaleMaximize));
+        assert!(flush_ms < 200.0, "Frame 0 flush took too long: {flush_ms:.2} ms");
+        eprintln!("present_frame_zero_and_flush elapsed={flush_ms:.2}ms");
+
+        // Cancel clears active slots and hides overlay cleanly.
+        renderer.cancel_all();
+        assert!(!renderer.visible);
+        assert!(!renderer.has_active());
+
+        // Provisional ScaleClose cancel hides overlay immediately (B8: zero ghost frame).
+        let now = Instant::now();
+        renderer.push_animation(ActiveAnimation {
+            hwnd: 0x5678,
+            kind: AnimKind::ScaleClose,
+            started: false,
+            started_at: now,
+            duration: AnimKind::ScaleClose.duration(),
+            monitor_bounds: bounds,
+            src_rect: ScreenRect::new(20, 20, 160, 120),
+            dst_rect: ScreenRect::new(20, 20, 160, 120),
+            primary_tex: gpu_tex.clone(),
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: None,
+            backdrop_rect: ScreenRect::default(),
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: Some(now + Duration::from_millis(40)),
+            needs_close_cleanup: true,
+        });
+        let _ = renderer.render_frame(now);
+        assert!(renderer.visible);
+        assert!(renderer.cancel_provisional_close(0x5678));
+        assert!(!renderer.has_active());
+        assert!(!renderer.visible);
+
+        // Provisional ScaleClose promotion keeps animation running and clears `needs_close_cleanup` (B5).
+        renderer.push_animation(ActiveAnimation {
+            hwnd: 0x9ABC,
+            kind: AnimKind::ScaleClose,
+            started: false,
+            started_at: now,
+            duration: AnimKind::ScaleClose.duration(),
+            monitor_bounds: bounds,
+            src_rect: ScreenRect::new(20, 20, 160, 120),
+            dst_rect: ScreenRect::new(20, 20, 160, 120),
+            primary_tex: gpu_tex.clone(),
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: None,
+            backdrop_rect: ScreenRect::default(),
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: Some(now + Duration::from_millis(40)),
+            needs_close_cleanup: true,
+        });
+        assert!(renderer.promote_provisional_close(0x9ABC));
+        // Frame 0 anchors `started_at = now`; subsequent frame at `now + 500ms` retires it.
+        let _ = renderer.render_frame(now);
+        assert!(renderer.has_active());
+        let report = renderer.render_frame(now + Duration::from_millis(500));
+        assert!(report.completed_closes.is_empty());
+        assert!(!renderer.has_active());
+        assert!(!renderer.visible);
+
+        // Unpromoted hide-to-tray provisional ScaleClose emits `completed_closes` on completion.
+        renderer.push_animation(ActiveAnimation {
+            hwnd: 0xBEEF,
+            kind: AnimKind::ScaleClose,
+            started: false,
+            started_at: now,
+            duration: AnimKind::ScaleClose.duration(),
+            monitor_bounds: bounds,
+            src_rect: ScreenRect::new(20, 20, 160, 120),
+            dst_rect: ScreenRect::new(20, 20, 160, 120),
+            primary_tex: gpu_tex,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: None,
+            backdrop_rect: ScreenRect::default(),
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: Some(now + Duration::from_millis(40)),
+            needs_close_cleanup: true,
+        });
+        let _ = renderer.render_frame(now);
+        let report = renderer.render_frame(now + Duration::from_millis(500));
+        assert_eq!(report.completed_closes, vec![0xBEEF]);
+        assert!(!renderer.has_active());
+        assert!(!renderer.visible);
+    }
+}

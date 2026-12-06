@@ -51,6 +51,8 @@ pub mod tracker;
 #[cfg(windows)]
 pub mod wallpaper;
 #[cfg(windows)]
+pub mod win_anim;
+#[cfg(windows)]
 pub mod window;
 
 #[cfg(windows)]
@@ -100,6 +102,7 @@ pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
 pub use taskbar::{
     TaskbarEnforceHandle, TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled,
+    shutdown_recovery_watchdog,
 };
 #[cfg(windows)]
 pub use tracker::{
@@ -108,6 +111,8 @@ pub use tracker::{
 };
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;
+#[cfg(windows)]
+pub use win_anim::{DockIconTargets, WindowAnimator};
 #[cfg(windows)]
 pub use window::{
     ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,

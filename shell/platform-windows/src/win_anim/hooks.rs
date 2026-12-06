@@ -1,0 +1,581 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+
+use shell_core::{ScreenRect, normalize_app_id};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetWindow, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+};
+use windows::core::{BOOL, PWSTR};
+
+use super::capture::{extended_frame_bounds, is_window_cloaked};
+
+const MIN_ANIM_WINDOW_DIM: i32 = 64;
+const CLOSE_DEDUP_TTL: Duration = Duration::from_millis(500);
+const CAPTURESTART_COOLDOWN: Duration = Duration::from_millis(300);
+
+const IGNORED_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "TaskListThumbnailWnd",
+    "MultitaskingViewFrame",
+    "ForegroundStaging",
+    "MakoShellDockWindow",
+    "MakoShellDockInput",
+    "MakoWinAnimOverlay",
+    "MakoWinAnimBackdropHost",
+    "MakoGlassMenu",
+];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HookEvent {
+    Foreground(isize),
+    CaptureStart(isize),
+    MoveSizeEnd(isize),
+    MinimizeStart(isize),
+    MinimizeEnd(isize),
+    Destroy(isize),
+    Show(isize),
+    Hide(isize),
+    Cloaked(isize),
+    Uncloaked(isize),
+    MaximizeChanged { hwnd: isize, maximized: bool },
+}
+
+thread_local! {
+    static HOOK_QUEUE: RefCell<VecDeque<HookEvent>> = const { RefCell::new(VecDeque::new()) };
+}
+
+static FG_HWND: AtomicIsize = AtomicIsize::new(0);
+static FG_WAS_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+
+fn push_hook_event(ev: HookEvent) {
+    HOOK_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.len() < 256 {
+            q.push_back(ev);
+        }
+    });
+}
+
+pub(crate) fn drain_hook_events(out: &mut Vec<HookEvent>) {
+    HOOK_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        while let Some(ev) = q.pop_front() {
+            out.push(ev);
+        }
+    });
+}
+
+unsafe extern "system" fn sparse_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    let ev = match event {
+        EVENT_SYSTEM_FOREGROUND => HookEvent::Foreground(raw),
+        EVENT_SYSTEM_CAPTURESTART => HookEvent::CaptureStart(raw),
+        EVENT_SYSTEM_MOVESIZEEND => HookEvent::MoveSizeEnd(raw),
+        EVENT_SYSTEM_MINIMIZESTART => HookEvent::MinimizeStart(raw),
+        EVENT_SYSTEM_MINIMIZEEND => HookEvent::MinimizeEnd(raw),
+        EVENT_OBJECT_DESTROY => HookEvent::Destroy(raw),
+        EVENT_OBJECT_SHOW => HookEvent::Show(raw),
+        EVENT_OBJECT_HIDE => HookEvent::Hide(raw),
+        EVENT_OBJECT_CLOAKED => HookEvent::Cloaked(raw),
+        EVENT_OBJECT_UNCLOAKED => HookEvent::Uncloaked(raw),
+        _ => return,
+    };
+    push_hook_event(ev);
+}
+
+/// Strictly scoped foreground-only `EVENT_OBJECT_LOCATIONCHANGE` callback (B3).
+/// Rejects non-foreground / cursor / child events in ~5 ns and only wakes on `WS_MAXIMIZE` edge.
+unsafe extern "system" fn fg_location_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_OBJECT_LOCATIONCHANGE || id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    if raw == 0 || raw != FG_HWND.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: Read-only window style query on the live foreground HWND.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let now_max = (style & WS_MAXIMIZE.0) != 0;
+    let prev_max = FG_WAS_MAXIMIZED.swap(now_max, Ordering::AcqRel);
+    if now_max != prev_max {
+        push_hook_event(HookEvent::MaximizeChanged {
+            hwnd: raw,
+            maximized: now_max,
+        });
+    }
+}
+
+/// Manages sparse global hooks + 1 scoped foreground-only `LOCATIONCHANGE` hook (B3 + NB3).
+pub(crate) struct AnimWinEventHooks {
+    sparse_hooks: Vec<HWINEVENTHOOK>,
+    fg_location_hook: Option<HWINEVENTHOOK>,
+    fg_scope: (u32, u32),
+}
+
+impl AnimWinEventHooks {
+    pub(crate) fn install() -> Self {
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTURESTART),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+            (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let mut sparse_hooks = Vec::with_capacity(ranges.len());
+        for (min_ev, max_ev) in ranges {
+            // SAFETY: Out-of-context hook skipping our own PID (`NB3`); pumped by `MsgWaitForMultipleObjectsEx`.
+            let h = unsafe {
+                SetWinEventHook(min_ev, max_ev, None, Some(sparse_win_event_proc), 0, 0, flags)
+            };
+            if !h.is_invalid() {
+                sparse_hooks.push(h);
+            }
+        }
+        Self {
+            sparse_hooks,
+            fg_location_hook: None,
+            fg_scope: (0, 0),
+        }
+    }
+
+    /// Re-scopes the single `EVENT_OBJECT_LOCATIONCHANGE` hook exclusively to `(fg_pid, fg_tid)`
+    /// of the current eligible foreground window (0% idle CPU, zero `OBJID_CURSOR` noise).
+    pub(crate) fn track_foreground(&mut self, hwnd: HWND) {
+        if hwnd.is_invalid() {
+            self.clear_foreground_hook();
+            return;
+        }
+        let mut pid = 0u32;
+        // SAFETY: Read-only thread/process query on a live HWND.
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 || tid == 0 || pid == std::process::id() {
+            self.clear_foreground_hook();
+            return;
+        }
+        // SAFETY: Read-only maximized style query.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        let is_max = (style & WS_MAXIMIZE.0) != 0;
+        FG_HWND.store(hwnd.0 as isize, Ordering::Release);
+        FG_WAS_MAXIMIZED.store(is_max, Ordering::Release);
+
+        if self.fg_scope == (pid, tid) && self.fg_location_hook.is_some() {
+            return;
+        }
+        self.clear_fg_hook_handle();
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        // SAFETY: Scoped strictly to `(pid, tid)` of the single foreground window.
+        let h = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(fg_location_win_event_proc),
+                pid,
+                tid,
+                flags,
+            )
+        };
+        if !h.is_invalid() {
+            self.fg_location_hook = Some(h);
+            self.fg_scope = (pid, tid);
+        }
+    }
+
+    pub(crate) fn clear_foreground_hook(&mut self) {
+        FG_HWND.store(0, Ordering::Release);
+        FG_WAS_MAXIMIZED.store(false, Ordering::Release);
+        self.clear_fg_hook_handle();
+    }
+
+    fn clear_fg_hook_handle(&mut self) {
+        if let Some(h) = self.fg_location_hook.take() {
+            // SAFETY: Unhooks the foreground location hook on the same thread that installed it.
+            let _ = unsafe { UnhookWinEvent(h) };
+        }
+        self.fg_scope = (0, 0);
+    }
+}
+
+impl Drop for AnimWinEventHooks {
+    fn drop(&mut self) {
+        self.clear_foreground_hook();
+        for h in self.sparse_hooks.drain(..) {
+            // SAFETY: Unhooks sparse WinEvent hooks on the owning thread.
+            let _ = unsafe { UnhookWinEvent(h) };
+        }
+        HOOK_QUEUE.with(|q| q.borrow_mut().clear());
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WindowMeta {
+    pub(crate) app_id: String,
+    pub(crate) extended_bounds: ScreenRect,
+    pub(crate) is_minimized: bool,
+    pub(crate) is_maximized: bool,
+    pub(crate) last_cloaked_at: Option<Instant>,
+}
+
+/// Live metadata cache of eligible top-level windows (B7).
+/// Prevents Win32 syscalls on dead HWNDs during `EVENT_OBJECT_DESTROY` and supports
+/// zero-delay provisional `ScaleClose` on `EVENT_OBJECT_HIDE`.
+pub(crate) struct KnownWindowRegistry {
+    shell_pid: u32,
+    windows: HashMap<isize, WindowMeta>,
+    recently_closed: HashMap<isize, Instant>,
+    last_capture_prewarm: Option<Instant>,
+}
+
+impl KnownWindowRegistry {
+    pub(crate) fn new(shell_pid: u32) -> Self {
+        let mut reg = Self {
+            shell_pid,
+            windows: HashMap::new(),
+            recently_closed: HashMap::new(),
+            last_capture_prewarm: None,
+        };
+        reg.seed_from_enum_windows();
+        reg
+    }
+
+    fn seed_from_enum_windows(&mut self) {
+        let mut hwnds: Vec<isize> = Vec::with_capacity(32);
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to our local `Vec<isize>` on the stack.
+            let out = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
+            out.push(hwnd.0 as isize);
+            BOOL(1)
+        }
+        // SAFETY: Standard top-level window enumeration.
+        let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM((&raw mut hwnds) as isize)) };
+        for raw in hwnds {
+            let hwnd = HWND(raw as *mut c_void);
+            self.refresh_if_eligible(hwnd);
+        }
+    }
+
+    pub(crate) fn get(&self, hwnd: isize) -> Option<&WindowMeta> {
+        self.windows.get(&hwnd)
+    }
+
+    pub(crate) fn get_mut(&mut self, hwnd: isize) -> Option<&mut WindowMeta> {
+        self.windows.get_mut(&hwnd)
+    }
+
+    pub(crate) fn contains(&self, hwnd: isize) -> bool {
+        self.windows.contains_key(&hwnd)
+    }
+
+    pub(crate) fn mark_cloaked(&mut self, hwnd: isize) {
+        if let Some(meta) = self.windows.get_mut(&hwnd) {
+            meta.last_cloaked_at = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn mark_minimized(&mut self, hwnd: isize, minimized: bool) {
+        if let Some(meta) = self.windows.get_mut(&hwnd) {
+            meta.is_minimized = minimized;
+        }
+    }
+
+    /// Queries a live window and inserts/updates it if eligible for Mako animations.
+    pub(crate) fn refresh_if_eligible(&mut self, hwnd: HWND) -> Option<&WindowMeta> {
+        let raw = hwnd.0 as isize;
+        if !is_eligible_anim_window(hwnd, self.shell_pid) {
+            return None;
+        }
+        // SAFETY: Read-only state queries on a verified live window.
+        let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        let bounds = if is_minimized {
+            self.windows
+                .get(&raw)
+                .map(|m| m.extended_bounds)
+                .unwrap_or_default()
+        } else {
+            extended_frame_bounds(hwnd)?
+        };
+        if !is_minimized && (bounds.width < MIN_ANIM_WINDOW_DIM || bounds.height < MIN_ANIM_WINDOW_DIM)
+        {
+            return None;
+        }
+        let app_id = self
+            .windows
+            .get(&raw)
+            .map(|m| m.app_id.clone())
+            .unwrap_or_else(|| resolve_window_app_id(hwnd));
+
+        let entry = self.windows.entry(raw).or_insert(WindowMeta {
+            app_id,
+            extended_bounds: bounds,
+            is_minimized,
+            is_maximized,
+            last_cloaked_at: None,
+        });
+        if !bounds.is_empty() && !is_minimized {
+            entry.extended_bounds = bounds;
+        }
+        entry.is_minimized = is_minimized;
+        entry.is_maximized = is_maximized;
+        Some(entry)
+    }
+
+    /// Handles `EVENT_OBJECT_DESTROY` with **ZERO Win32 syscalls on the dead HWND** (B7).
+    pub(crate) fn take_for_destroy(&mut self, hwnd: isize) -> Option<WindowMeta> {
+        let meta = self.windows.remove(&hwnd)?;
+        if meta.is_minimized || self.was_recently_closed(hwnd) {
+            return None;
+        }
+        self.record_closed(hwnd);
+        Some(meta)
+    }
+
+    /// Synchronous 0 ms eligibility check for a provisional `ScaleClose` triggered by `EVENT_OBJECT_HIDE`.
+    /// Does NOT remove `WindowMeta` yet so Virtual Desktop `Cloaked` or late `MinimizeStart` can
+    /// cancel/convert cleanly without losing metadata or cached textures.
+    pub(crate) fn check_hide_for_provisional_close(&mut self, raw: isize, now: Instant) -> Option<WindowMeta> {
+        self.prune_closed(now);
+        if self.was_recently_closed(raw) {
+            return None;
+        }
+        let meta = self.windows.get(&raw)?.clone();
+        if meta.is_minimized {
+            return None;
+        }
+        if let Some(cloaked_at) = meta.last_cloaked_at
+            && now.duration_since(cloaked_at) < Duration::from_millis(200)
+        {
+            return None;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        // SAFETY: Read-only liveness/visibility/cloaked checks on the hiding HWND.
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            && (unsafe { IsWindowVisible(hwnd) }.as_bool()
+                || unsafe { IsIconic(hwnd) }.as_bool()
+                || is_window_cloaked(hwnd))
+        {
+            return None;
+        }
+        Some(meta)
+    }
+
+    /// Finalizes closure when a provisional `ScaleClose` completes (without having seen `Destroy`).
+    pub(crate) fn finalize_closed(&mut self, hwnd: isize, now: Instant) {
+        self.prune_closed(now);
+        let _ = self.windows.remove(&hwnd);
+        self.record_closed(hwnd);
+    }
+
+    /// NB2: O(1) geometric titlebar filter + 300 ms cooldown for `EVENT_SYSTEM_CAPTURESTART`.
+    /// Body clicks (scrolling, text selection, buttons) return `false` in ~0 ns.
+    pub(crate) fn should_prewarm_on_capture_start(&mut self, hwnd: HWND) -> bool {
+        let raw = hwnd.0 as isize;
+        if raw == 0 || raw != FG_HWND.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_capture_prewarm
+            && now.duration_since(prev) < CAPTURESTART_COOLDOWN
+        {
+            return false;
+        }
+        let Some(ext) = extended_frame_bounds(hwnd) else {
+            return false;
+        };
+        let mut pt = POINT::default();
+        // SAFETY: Read-only cursor screen coordinate query.
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return false;
+        }
+        // SAFETY: Read-only per-window DPI query.
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        let titlebar_h = (48.0 * dpi).round() as i32;
+        let in_titlebar =
+            pt.x >= ext.x && pt.x <= ext.right() && pt.y >= ext.y && pt.y <= ext.y + titlebar_h;
+        if in_titlebar {
+            self.last_capture_prewarm = Some(now);
+        }
+        in_titlebar
+    }
+
+    fn was_recently_closed(&self, hwnd: isize) -> bool {
+        self.recently_closed
+            .get(&hwnd)
+            .is_some_and(|at| at.elapsed() < CLOSE_DEDUP_TTL)
+    }
+
+    fn record_closed(&mut self, hwnd: isize) {
+        self.recently_closed.insert(hwnd, Instant::now());
+    }
+
+    fn prune_closed(&mut self, now: Instant) {
+        self.recently_closed
+            .retain(|_, at| now.duration_since(*at) < CLOSE_DEDUP_TTL);
+    }
+}
+
+/// Eligibility check matching Mako Dock rules while ALSO allowing UWP `ApplicationFrameWindow`
+/// apps (Calculator, Windows Settings, Photos) to receive Genie & Scale transitions.
+pub(crate) fn is_eligible_anim_window(hwnd: HWND, shell_pid: u32) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: Standard read-only window property queries.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == shell_pid {
+            return false;
+        }
+        if is_window_cloaked(hwnd) {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let is_app = (ex & WS_EX_APPWINDOW.0) != 0;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 && !is_app {
+            return false;
+        }
+        if (ex & WS_EX_NOACTIVATE.0) != 0 && !is_app {
+            return false;
+        }
+        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        if has_owner && !is_app {
+            return false;
+        }
+        let is_bare_popup = (style & WS_POPUP.0) != 0
+            && (style & (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0))
+                == 0;
+        if is_bare_popup && !is_app {
+            return false;
+        }
+
+        let mut cls_buf = [0u16; 96];
+        let len = GetClassNameW(hwnd, &mut cls_buf).max(0) as usize;
+        let class_name = String::from_utf16_lossy(&cls_buf[..len]);
+        if IGNORED_CLASSES
+            .iter()
+            .any(|ignored| class_name.eq_ignore_ascii_case(ignored))
+        {
+            return false;
+        }
+        if GetWindowTextLengthW(hwnd) == 0 && !class_name.eq_ignore_ascii_case("ApplicationFrameWindow")
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn resolve_window_app_id(hwnd: HWND) -> String {
+    let mut pid = 0u32;
+    // SAFETY: Read-only window PID, executable path, and title lookup.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut title_buf = [0u16; 128];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf).max(0) as usize;
+        let title = String::from_utf16_lossy(&title_buf[..title_len]);
+
+        let mut exe_path = String::new();
+        if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut path_buf = [0u16; 512];
+            let mut size = path_buf.len() as u32;
+            if QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_WIN32,
+                PWSTR(path_buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok()
+            {
+                exe_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(proc_h);
+        }
+
+        let mut app_id = normalize_app_id(&exe_path, &title);
+        if app_id.eq_ignore_ascii_case("applicationframehost") && !title.trim().is_empty() {
+            app_id = title.trim().to_ascii_lowercase();
+        }
+        app_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destroy_uses_registry_without_calling_win32_on_dead_hwnd_and_deduplicates() {
+        let mut reg = KnownWindowRegistry {
+            shell_pid: std::process::id(),
+            windows: HashMap::new(),
+            recently_closed: HashMap::new(),
+            last_capture_prewarm: None,
+        };
+        let fake_dead_hwnd: isize = 0x7FFF_DEAD;
+        reg.windows.insert(
+            fake_dead_hwnd,
+            WindowMeta {
+                app_id: "notepad".into(),
+                extended_bounds: ScreenRect::new(100, 100, 800, 600),
+                is_minimized: false,
+                is_maximized: false,
+                last_cloaked_at: None,
+            },
+        );
+        let first = reg.take_for_destroy(fake_dead_hwnd);
+        assert!(first.is_some());
+        assert_eq!(first.unwrap().app_id, "notepad");
+        // Second duplicate event for the same HWND is suppressed.
+        assert!(reg.take_for_destroy(fake_dead_hwnd).is_none());
+    }
+}

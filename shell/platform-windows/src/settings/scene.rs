@@ -14,7 +14,9 @@ use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
 use super::glyphs::{self, SidebarGlyph};
-use super::layout::{ColorKind, ColorRow, Control, Layout, SidebarRow, SliderRow, TileChoice};
+use super::layout::{
+    ColorKind, ColorRow, Control, Layout, SidebarRow, SliderRow, TileChoice, ToggleRow,
+};
 
 #[derive(Default)]
 pub(super) struct View {
@@ -430,6 +432,15 @@ impl Scene {
             }
             self.draw_slider(&mut content, layout, row, view, palette, s);
         }
+        for row in &layout.toggles {
+            if RenderClip::from_rect_f(row.rect)
+                .intersect(content.clip)
+                .is_empty()
+            {
+                continue;
+            }
+            self.draw_toggle_row(&mut content, row, view, palette, s);
+        }
 
         if layout.max_scroll > 0.0 {
             let height = layout.viewport.height / s;
@@ -840,6 +851,96 @@ impl Scene {
                 draw_color_dot(canvas, cx, cy, radius, color);
             }
         }
+    }
+
+    fn draw_toggle_row(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        row: &ToggleRow,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        if row.divider {
+            canvas.fill_rect(
+                RectF::new(row.rect.x, row.rect.y, row.rect.width, (1.0 * s).round()),
+                palette.separator,
+            );
+        }
+        let anims = view.appearance.animations;
+        let (checked, dimmed) = match row.control {
+            Control::ToggleAnimations => (anims.enabled, false),
+            Control::ToggleGenie => (anims.genie_minimize, !anims.enabled),
+            Control::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
+            _ => return,
+        };
+        let hovered = view.hovered == Some(row.control);
+        let focused = view.focused && view.keyboard_focus == Some(row.control);
+
+        let switch_w = (36.0 * s).round();
+        let switch_h = (20.0 * s).round();
+        let switch_rect = RectF::new(
+            row.rect.right() - switch_w,
+            row.rect.center_y() - switch_h * 0.5,
+            switch_w,
+            switch_h,
+        );
+        let text_w = (switch_rect.x - row.rect.x - 12.0 * s).max(1.0);
+        let title_rect = RectF::new(row.rect.x, row.rect.y + 4.0 * s, text_w, 16.0 * s);
+        let sub_rect = RectF::new(row.rect.x, row.rect.y + 20.0 * s, text_w, 14.0 * s);
+
+        let title_color = if dimmed {
+            with_alpha(palette.primary, 0.45)
+        } else {
+            palette.primary
+        };
+        let sub_color = if dimmed {
+            with_alpha(palette.secondary, 0.42)
+        } else {
+            with_alpha(palette.secondary, 0.82)
+        };
+        self.text.draw_text_in_rect(
+            canvas,
+            row.label,
+            title_rect,
+            FontFace::Regular,
+            (12.0 * s).round(),
+            title_color,
+        );
+        self.text.draw_text_in_rect(
+            canvas,
+            row.subtitle,
+            sub_rect,
+            FontFace::Regular,
+            (9.5 * s).round(),
+            sub_color,
+        );
+
+        let track_color = if checked {
+            let on = palette.blue;
+            if dimmed { with_alpha(on, 0.42) } else { on }
+        } else if hovered {
+            palette.control_hover
+        } else {
+            palette.track
+        };
+        let radius = switch_h * 0.5;
+        canvas.fill_rounded_rect(switch_rect, radius, track_color);
+        if focused {
+            canvas.stroke_rounded_rect_specular(switch_rect, radius, palette.blue, palette.blue);
+        }
+        let knob_r = (switch_h * 0.5 - 2.2 * s).max(4.0);
+        let knob_cx = if checked {
+            switch_rect.right() - radius
+        } else {
+            switch_rect.x + radius
+        };
+        let knob_color = if dimmed {
+            with_alpha(palette.knob, 0.65)
+        } else {
+            palette.knob
+        };
+        canvas.fill_circle(knob_cx, switch_rect.center_y(), knob_r, knob_color);
     }
 
     fn draw_slider(
