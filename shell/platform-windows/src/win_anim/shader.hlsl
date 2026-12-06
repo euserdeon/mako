@@ -78,64 +78,97 @@ MeshOut mesh_vs(MeshIn inp) {
     float lip_amount = 0.0;
 
     if (mode < 1.5) {
-        // Authentic 2-Stage Apple macOS Genie ("Magic Lamp"):
-        //   Stage 1 (p: 0.00 -> 0.42): Top stays pinned & full width; bottom pours down to `entry_y`
-        //                              forming a lush cosine S-curve funnel with vertical tangents.
-        //   Stage 2 (p: 0.24 -> 1.00): Top glides through the stationary S-curve neck while content
-        //                              streams into the Dock icon at 1:1 vertical scale (no squashing!).
-        float p;
-        if (mode < 0.5) {
-            // Minimize: smooth launch, graceful acceleration into the Dock.
-            p = progress;
+        // macOS Dock genie (bottom Dock). One parameter `p` on a linear 500 ms clock; restore is
+        // the exact time reverse of minimize. The window's side edges follow a half-cosine profile
+        // anchored at `base`, which first narrows to the target width (`e1`) while its leading
+        // edge travels toward the Dock (`e2`). The far edge is held at the target's near edge, and
+        // past it the window sits at the target width. Texture rows map linearly onto the span.
+        float p = (mode < 0.5) ? progress : 1.0 - progress;
+
+        float wx = src_rect.x;
+        float wy = src_rect.y;
+        float ww = max(src_rect.z, 1.0);
+        float wh = max(src_rect.w, 1.0);
+        float tx = dst_rect.x;
+        float ty = dst_rect.y;
+        float tw = max(dst_rect.z, 1.0);
+        float th = max(dst_rect.w, 1.0);
+
+        // Travel direction: down when the window starts above the target (the usual case).
+        bool down = wy <= ty;
+        float L0 = tx - wx;
+        float R0 = (tx + tw) - (wx + ww);
+        float K, E, S0, F, D, A;
+        if (down) {
+            K = wh; E = ty; S0 = wy; F = ty + th;
+            D = min(ty - (wy + wh), 0.0);
+            A = (D >= 0.0) ? ty - wy : wh;
         } else {
-            // Restore: energetic emerge from Dock icon, velvety Apple deceleration to rest.
-            p = 1.0 - (1.0 - pow(1.0 - progress, 2.5));
+            K = -wh; E = ty + th; S0 = wy + wh; F = ty;
+            D = max(E - wy, 0.0);
+            A = (D <= 0.0) ? E - S0 : -wh;
+        }
+        if (abs(A) < 5.0) {
+            A = down ? 5.0 : -5.0;
         }
 
-        float src_left = src_rect.x;
-        float src_top = src_rect.y;
-        float src_w = max(src_rect.z, 1.0);
-        float src_h = max(src_rect.w, 1.0);
-        float src_right = src_left + src_w;
-        float src_bot = src_top + src_h;
+        // Split the clock between the narrowing and the travel, from the distances involved.
+        float gap = abs(A - K);
+        float m = max((abs(R0) + abs(L0)) * 0.125, abs(D + D));
+        float n1 = floor(log(abs(m) * 0.5 + 1.0)) * 50.0;
+        float n2 = max(floor(log(abs(A) * 0.5 + 1.0)) * 50.0, 1.0);
+        float xg = saturate(gap / abs(A));
+        float a = (acos(clamp(1.0 - (xg + xg), -1.0, 1.0)) / PI) * n2;
+        float shift = (a < n1) ? n1 - a : 0.0;
+        float T1 = max(max(a, n1), 1e-3);
+        float N = n2 + shift;
+        float t = p * N;
+        float t1 = clamp(t, 0.0, T1);
+        float u2 = clamp(t - shift, 0.0, n2) / n2;
+        float e1 = 0.5 - 0.5 * cos(PI * t1 / T1);
+        float e2 = 0.5 - 0.5 * cos(PI * u2);
 
-        float dst_left = dst_rect.x;
-        float dst_right = dst_rect.x + max(dst_rect.z, 1.0);
-
-        // Stage 1: Pour spout (0.00 -> 0.42).
-        float t_bend = smootherstep(p / 0.42);
-        // Stage 2: Slide through stationary funnel (0.24 -> 1.00).
-        float u_slide = saturate((p - 0.24) / 0.76);
-        float t_slide = u_slide * u_slide * (2.3 - 1.3 * u_slide);
-
-        float y_top = lerp(src_top, entry_y, t_slide);
-        float y_bot = lerp(src_bot, entry_y, t_bend);
-        float raw_span = entry_y - src_top;
-        // Never invert y_top past y_bot near p = 1.0 (supports secondary monitors below Dock too).
-        if (raw_span >= 0.0) {
-            y_top = min(y_top, y_bot);
-        } else {
-            y_bot = max(y_bot, y_top);
+        float Lx = L0 * e1;
+        float Rx = R0 * e1;
+        float base = e1 * D + S0;
+        float len = trunc(A + 0.5);
+        if (abs(len) < 1.0) {
+            len = down ? 1.0 : -1.0;
         }
+        float lead = base + A * e2;
+        float trail = K + lead;
+        float trail_c = trail;
+        if (e2 > 0.0) {
+            bool keep = down ? (trail < E) : (E < trail);
+            if (!keep) {
+                trail_c = E;
+            }
+        }
+        bool has_head = gap < abs(A * e2);
+        float head = down ? min(trail, F) : max(trail, F);
+        float last = has_head ? head : trail_c;
 
+        // Grid rows run top to bottom of the window texture.
+        float y_top = down ? lead : last;
+        float y_bot = down ? last : lead;
         float y = lerp(y_top, y_bot, v);
 
-        // Stream bottom of the window INTO the Dock icon at 1:1 natural scale instead of squashing.
-        float vis_h = abs(y_bot - y_top);
-        float vis_frac = saturate(vis_h / src_h);
-        tex_uv = float2(u, v * vis_frac);
+        bool in_head = has_head && (down ? (y > trail_c) : (y < trail_c));
+        float el_trail = 0.5 - 0.5 * cos(PI * (trail_c - base) / len);
+        float edge_k;
+        if (in_head) {
+            float span = head - trail_c;
+            float f = (abs(span) > 1e-3) ? saturate((y - trail_c) / span) : 1.0;
+            edge_k = lerp(el_trail, 1.0, f);
+        } else {
+            edge_k = 0.5 - 0.5 * cos(PI * (y - base) / len);
+        }
+        float x_left = wx + Lx * edge_k;
+        float x_right = wx + ww + Rx * edge_k;
 
-        // Stationary S-curve horizontal profile with zero-slope tangents at `src_top` and `entry_y`.
-        float s = (abs(raw_span) > 4.0) ? saturate((y - src_top) / raw_span) : v;
-        float bell = pow(0.5 - 0.5 * cos(PI * s), 1.10);
-
-        float left_x = lerp(src_left, dst_left, bell * t_bend);
-        float right_x = lerp(src_right, dst_right, bell * t_bend);
-        float x = lerp(left_x, right_x, u);
-
-        world = float2(x, y);
-        anim_alpha *= (1.0 - smoothstep(0.86, 1.0, p));
-        lip_amount = t_bend;
+        world = float2(lerp(x_left, x_right, u), y);
+        tex_uv = float2(u, v);
+        lip_amount = 0.0;
     } else if (mode < 2.5) {
         // Mode 2: Top-to-Bottom Proportional Scale Open (pivot at top-center, zero aspect distortion).
         float e = 1.0 - pow(1.0 - progress, 3.2);

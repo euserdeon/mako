@@ -37,6 +37,7 @@ use windows::core::PCWSTR;
 use crate::DockLaunchTrace;
 use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
 use crate::glass_menu::HighResTimer;
+use crate::probe_dwm_visual::capture_log;
 use crate::taskbar::update_recovery_min_animate;
 use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
 
@@ -552,12 +553,15 @@ fn worker_main(
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 
     let Some(mut renderer) = OverlayRenderer::new(dock_hwnd) else {
+        capture_log("genie: worker exit: overlay renderer unavailable");
         return;
     };
     let Ok(dxgi_dev) = renderer.dcomp().dxgi_device() else {
+        capture_log("genie: worker exit: no DXGI device");
         return;
     };
     let Ok(winrt_device) = create_winrt_d3d_device(&dxgi_dev) else {
+        capture_log("genie: worker exit: no WinRT D3D device");
         return;
     };
     let mut backdrop_cap = BackdropCapturer::try_new(
@@ -566,6 +570,7 @@ fn worker_main(
         Arc::clone(&wake),
     );
     let mut hooks = AnimWinEventHooks::install();
+    capture_log("genie: worker ready");
     let mut registry = KnownWindowRegistry::new(std::process::id());
     let mut cache = SnapshotCache::default();
     let pace_timer = HighResTimer::new();
@@ -1035,6 +1040,10 @@ fn launch_dock_minimize(
         provisional_close_until: None,
         needs_close_cleanup: false,
     });
+    capture_log(&format!(
+        "genie: minimize hwnd={raw:#x} frame zero {}",
+        if started_at.is_some() { "presented" } else { "NOT presented" }
+    ));
     on_minimize();
     if let Some(at) = started_at {
         *next_frame_at = Some(at + frame_period);
@@ -1061,14 +1070,19 @@ fn handle_dock_minimize(
 ) {
     let hwnd = HWND(raw as *mut c_void);
     let Some(ext_rc) = extended_frame_bounds(hwnd) else {
+        capture_log(&format!("genie: minimize hwnd={raw:#x} skipped: no frame bounds"));
         on_minimize();
         return;
     };
     let monitor = monitor_bounds_for_hwnd(hwnd);
     if is_fullscreen_or_game(hwnd, ext_rc, monitor) {
+        capture_log(&format!("genie: minimize hwnd={raw:#x} skipped: fullscreen"));
         on_minimize();
         return;
     }
+    capture_log(&format!(
+        "genie: minimize hwnd={raw:#x} window={ext_rc:?} icon={icon_rect:?}"
+    ));
     let (overlay_bounds, _) = compute_genie_surface_and_target(ext_rc, icon_rect);
     renderer.prewarm_surface(overlay_bounds);
     let _ = registry.refresh_if_eligible(hwnd);
@@ -1099,7 +1113,11 @@ fn handle_dock_minimize(
     }
 
     let win_rc = raw_window_rect(hwnd).unwrap_or(ext_rc);
-    if let Ok(session) = PendingWgcSession::start_for_window(winrt_device, hwnd, wake) {
+    let session = PendingWgcSession::start_for_window(winrt_device, hwnd, wake);
+    if let Err(err) = &session {
+        capture_log(&format!("genie: minimize hwnd={raw:#x} capture failed: {err:?}"));
+    }
+    if let Ok(session) = session {
         in_flight.push(InFlightCapture {
             win_session: Some(session),
             purpose: CapturePurpose::DockMinimize {
@@ -1130,6 +1148,7 @@ fn handle_dock_minimize(
             force_immediate_frame,
         );
     } else {
+        capture_log(&format!("genie: minimize hwnd={raw:#x} skipped: no snapshot"));
         on_minimize();
     }
 }
@@ -1147,13 +1166,19 @@ fn handle_dock_restore(
     force_immediate_frame: &mut bool,
 ) {
     let Some(snap) = cache.get(raw) else {
+        capture_log(&format!("genie: restore hwnd={raw:#x} skipped: no snapshot"));
         on_restore();
         return;
     };
     if snap.extended_bounds.is_empty() {
+        capture_log(&format!("genie: restore hwnd={raw:#x} skipped: empty bounds"));
         on_restore();
         return;
     }
+    capture_log(&format!(
+        "genie: restore hwnd={raw:#x} window={:?} icon={icon_rect:?}",
+        snap.extended_bounds
+    ));
     cache.mark_minimized(raw, false);
     registry.mark_minimized(raw, false);
     let (overlay_bounds, dst) = compute_genie_surface_and_target(snap.extended_bounds, icon_rect);
@@ -1807,6 +1832,7 @@ fn poll_in_flight_captures(
                         done = true;
                     } else if now.duration_since(session.started_at) >= DOCK_MINIMIZE_CAPTURE_TIMEOUT
                     {
+                        capture_log(&format!("genie: minimize hwnd={hwnd:#x} capture timed out"));
                         // Timeout fallback: reuse cached texture if available so Genie still plays!
                         if let Some(snap) = cache.get(*hwnd)
                             && let Some(cb) = on_minimize.take()
@@ -1986,5 +2012,138 @@ mod tests {
             fallback_dst.x + fallback_dst.width / 2,
             fallback_dst.y + fallback_dst.height / 2,
         ));
+    }
+}
+
+/// Manual end-to-end check of the Dock genie on a throwaway window:
+/// `cargo test -p platform-windows --lib genie_smoke -- --ignored --nocapture`.
+/// It briefly shows a small test window and plays the genie into a fake icon.
+#[cfg(test)]
+mod smoke {
+    use super::*;
+    use std::sync::mpsc;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetMessageW, PostThreadMessageW, SW_MINIMIZE,
+        ShowWindowAsync, WINDOW_EX_STYLE, WM_QUIT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::core::w;
+
+    #[test]
+    #[ignore = "shows a window on screen"]
+    fn genie_smoke() {
+        let (tx, rx) = mpsc::channel();
+        let ui = thread::spawn(move || {
+            // SAFETY: Plain top-level STATIC window owned by this thread, pumped below.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("Mako genie smoke"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    500,
+                    200,
+                    700,
+                    480,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("test window");
+            tx.send((hwnd.0 as isize, unsafe { GetCurrentThreadId() })).unwrap();
+            let mut msg = MSG::default();
+            // SAFETY: Standard message loop for the test window's thread.
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let (raw, tid) = rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(400));
+
+        let mut animator = WindowAnimator::new(0, DockIconTargets::new());
+        animator.apply_settings(WindowAnimationSettings::default());
+        thread::sleep(Duration::from_millis(600));
+        eprintln!("genie enabled: {}", animator.genie_enabled());
+        let icon = ScreenRect::new(930, 1000, 60, 60);
+        let took = animator.start_dock_minimize(
+            WindowId(raw as u64),
+            icon,
+            Box::new(move || {
+                // SAFETY: Async minimize of the test window.
+                let _ = unsafe { ShowWindowAsync(HWND(raw as *mut c_void), SW_MINIMIZE) };
+            }),
+        );
+        eprintln!("animator took minimize: {took}");
+        if let Some(dir) = std::env::var_os("MAKO_GENIE_SHOTS") {
+            let t0 = Instant::now();
+            for i in 0..8 {
+                thread::sleep(Duration::from_millis(60));
+                let ms = t0.elapsed().as_millis();
+                let path = std::path::Path::new(&dir).join(format!("shot_{i}_{ms}ms.bmp"));
+                screen_to_bmp(&path);
+            }
+        }
+        thread::sleep(Duration::from_millis(1500));
+        // SAFETY: Read-only state query.
+        eprintln!("minimized: {}", unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool());
+        animator.shutdown();
+        // SAFETY: Ends the test window's message loop.
+        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, Default::default(), Default::default()) };
+        let _ = ui.join();
+    }
+
+    fn screen_to_bmp(path: &std::path::Path) {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+            ReleaseDC, SRCCOPY, SelectObject,
+        };
+        let (w, h) = (1920i32, 1080i32);
+        // SAFETY: Screen DC copy into a private bitmap, all handles released below.
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(mem, bmp.into());
+            let _ = BitBlt(mem, 0, 0, w, h, Some(screen), 0, 0, SRCCOPY | CAPTUREBLT);
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            let mut file = Vec::with_capacity(px.len() + 54);
+            let size = (54 + px.len()) as u32;
+            file.extend_from_slice(b"BM");
+            file.extend_from_slice(&size.to_le_bytes());
+            file.extend_from_slice(&[0; 4]);
+            file.extend_from_slice(&54u32.to_le_bytes());
+            file.extend_from_slice(&40u32.to_le_bytes());
+            file.extend_from_slice(&w.to_le_bytes());
+            file.extend_from_slice(&(-h).to_le_bytes());
+            file.extend_from_slice(&1u16.to_le_bytes());
+            file.extend_from_slice(&32u16.to_le_bytes());
+            file.extend_from_slice(&[0; 24]);
+            file.extend_from_slice(&px);
+            let _ = std::fs::write(path, file);
+        }
     }
 }
