@@ -30,15 +30,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HTTRANSPARENT,
     HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST,
+    SetWindowPos, ShowWindow, WM_NCHITTEST,
     WNDCLASSW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, s, w};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::dock_capture::CaptureSource;
 use crate::dock_glass::{blob_bytes, compile_source};
-use crate::probe_dwm_visual::set_excluded_from_live_preview;
+use crate::probe_dwm_visual::capture_log;
 use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
 
 use super::capture::{GpuTexture, extended_frame_bounds, is_window_cloaked};
@@ -78,6 +79,9 @@ const RESTORE_LIVE_WAIT: Duration = Duration::from_millis(140);
 /// Hard safety cap after `progress >= 1.0` so a hung app can never freeze the overlay.
 const RESTORE_HANDOFF_SAFETY_TIMEOUT: Duration = Duration::from_millis(360);
 const GPU_EVENT_SYNC_TIMEOUT: Duration = Duration::from_millis(2);
+/// After hiding the overlay, how long until DWM has surely composed a frame without it (a few
+/// vblanks even at 48 Hz). A screen copy taken sooner waits for the compositor first.
+const HIDE_COMPOSED_AFTER: Duration = Duration::from_millis(60);
 pub(super) const MAX_OVERLAY_WIDTH: i32 = 7680;
 pub(super) const MAX_OVERLAY_HEIGHT: i32 = 4320;
 
@@ -87,6 +91,20 @@ pub(super) fn union_screen_rects(a: ScreenRect, b: ScreenRect) -> ScreenRect {
     let x2 = a.right().max(b.right());
     let y2 = a.bottom().max(b.bottom());
     ScreenRect::new(x1, y1, (x2 - x1).max(1), (y2 - y1).max(1))
+}
+
+/// The Dock's glass to keep clear of screen copies. A copy is taken with the overlay off
+/// screen, so it holds the Dock where it was then: while the overlay is up, the glass is kept
+/// everywhere it has been since (a Dock sliding away, or magnifying, leaves no picture of
+/// itself behind). With the overlay down it is just where it is now.
+pub(super) fn held_glass(overlay_up: bool, held: ScreenRect, now: ScreenRect) -> ScreenRect {
+    if !overlay_up || held.is_empty() {
+        return now;
+    }
+    if now.is_empty() {
+        return held;
+    }
+    union_screen_rects(held, now)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +192,9 @@ pub(crate) enum HoldWatch {
     Close,
     /// Either; the animation starts as the genie and becomes `ScaleClose` if the window closes.
     Either,
+    /// An app opened from the Dock: a copy of the screen covers where its window will show,
+    /// until the worker swaps in the window growing in (or the deadline passes).
+    Launch,
 }
 
 /// Frame 0 held over a window until it acts (see [`ActiveAnimation::hold`]).
@@ -204,6 +225,14 @@ pub(crate) fn hold_outcome(
     gone: bool,
     bounds: Option<ScreenRect>,
 ) -> HoldOutcome {
+    if hold.watch == HoldWatch::Launch {
+        // The window it waits for is not on screen yet: only time ends it.
+        return if now >= hold.deadline {
+            HoldOutcome::Drop
+        } else {
+            HoldOutcome::Wait
+        };
+    }
     if iconic && hold.watch != HoldWatch::Close {
         return HoldOutcome::Minimized;
     }
@@ -269,9 +298,14 @@ struct AnimParamsCb {
     params1: [f32; 4],
     backdrop_rect: [f32; 4],
     extra: [f32; 4],
+    /// x, y, w, h (screen px) where the backdrop is not drawn; w = 0: nowhere.
+    hole_rect: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AnimParamsCb>() == 128);
+const _: () = assert!(size_of::<AnimParamsCb>() == 144);
+
+/// Margin kept clear of a screen copy around the Dock's glass (its edge and shadow).
+const SHELL_GLASS_MARGIN: i32 = 6;
 
 /// Scale an activation starts from: a maximized window moves less, as on macOS.
 const ACTIVATE_START_SCALE: f32 = 0.935;
@@ -335,6 +369,27 @@ fn genie_log(line: &str) {
 
 /// Presents since the last finished animation, for the diagnostics log.
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Longest time between two presents since the last finished animation, and when the last one
+/// went out (microseconds since `PRESENT_CLOCK`; 0 = none yet): a stutter shows up in the log.
+static WORST_PRESENT_GAP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESENT_CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn note_present() {
+    let now = PRESENT_CLOCK.get_or_init(Instant::now).elapsed().as_micros().max(1) as u64;
+    let last = LAST_PRESENT_US.swap(now, Ordering::Relaxed);
+    if last != 0 {
+        WORST_PRESENT_GAP_US.fetch_max(now.saturating_sub(last), Ordering::Relaxed);
+    }
+}
+
+/// "N presents, worst gap M ms" for the animation that just ended; starts the next count.
+fn take_present_stats() -> String {
+    let presents = PRESENTS.swap(0, Ordering::Relaxed);
+    let worst = WORST_PRESENT_GAP_US.swap(0, Ordering::Relaxed);
+    LAST_PRESENT_US.store(0, Ordering::Relaxed);
+    format!("{presents} presents, worst gap {:.1} ms", worst as f32 / 1000.0)
+}
 
 /// Where the Dock genie lands, the way the macOS Dock places it: a square tile as tall as the
 /// icon slot, centred on it, holding a thumbnail of the window at the window's own aspect ratio
@@ -384,6 +439,8 @@ pub(crate) struct GpuAnimPipeline {
     blend_premul: ID3D11BlendState,
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
+    /// The Dock's glass on screen, kept clear of screen copies (`hole_rect`).
+    pub(crate) shell_glass: ScreenRect,
 }
 
 impl GpuAnimPipeline {
@@ -522,6 +579,7 @@ impl GpuAnimPipeline {
             blend_premul: blend_premul.ok_or(E_FAIL)?,
             sampler: sampler.ok_or(E_FAIL)?,
             rasterizer: rasterizer.ok_or(E_FAIL)?,
+            shell_glass: ScreenRect::default(),
         })
     }
 
@@ -593,6 +651,20 @@ impl GpuAnimPipeline {
                 if anim.kind == AnimKind::ScaleActivate { 1.0 } else { 0.0 },
                 0.0,
             ],
+            // A screen copy has the Dock in it, which sits above the overlay: drawn there, the
+            // Dock's glass (which sees the overlay) would show a copy of the Dock behind itself.
+            // Left out, it sees what is really behind it.
+            hole_rect: if anim.kind == AnimKind::ScaleActivate && !self.shell_glass.is_empty() {
+                let g = self.shell_glass;
+                [
+                    (g.x - SHELL_GLASS_MARGIN) as f32,
+                    (g.y - SHELL_GLASS_MARGIN) as f32,
+                    (g.width + 2 * SHELL_GLASS_MARGIN) as f32,
+                    (g.height + 2 * SHELL_GLASS_MARGIN) as f32,
+                ]
+            } else {
+                [0.0; 4]
+            },
         };
 
         let vp = D3D11_VIEWPORT {
@@ -629,6 +701,8 @@ impl GpuAnimPipeline {
                 context.VSSetShader(&self.backdrop_vs, None);
                 context.PSSetShader(&self.backdrop_ps, None);
                 context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                // The pixel shader reads `hole_rect`.
+                context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
                 context.PSSetShaderResources(2, Some(&[Some(bg.srv.clone())]));
                 context.Draw(4, 0);
             }
@@ -675,8 +749,27 @@ pub(crate) struct OverlayRenderer {
     surface: Option<DCompWindowSurface>,
     surface_bounds: ScreenRect,
     visible: bool,
+    /// When it was last hidden: a screen copy taken right after could still have it in.
+    hidden_at: Option<Instant>,
     idle_since: Option<Instant>,
     anims: [Option<ActiveAnimation>; MAX_CONCURRENT_ANIMS],
+    /// The capture behind the Dock's glass (`sync_glass_exclusion`).
+    glass_capture: Option<CaptureSource>,
+    /// Whether the overlay is left out of that capture now.
+    glass_excluded: bool,
+}
+
+/// How long a Genie's first frame waits for the Dock's capture to leave the overlay out. The
+/// capture worker commits it within a frame or two; past this the Genie starts regardless.
+const GLASS_EXCLUSION_WAIT: Duration = Duration::from_millis(40);
+
+/// Whether the Dock's glass must not see the overlay: a Genie goes into (or comes out of) the
+/// Dock itself, and seeing it again in the glass behind the icons reads as a glitch. Every other
+/// animation stays visible in the glass, as anything on the desktop is.
+pub(crate) fn hides_from_dock_glass<'a>(kinds: impl IntoIterator<Item = &'a AnimKind>) -> bool {
+    kinds
+        .into_iter()
+        .any(|kind| matches!(kind, AnimKind::GenieMinimize | AnimKind::GenieRestore))
 }
 
 impl OverlayRenderer {
@@ -700,9 +793,37 @@ impl OverlayRenderer {
             surface: None,
             surface_bounds: ScreenRect::default(),
             visible: false,
+            hidden_at: None,
             idle_since: None,
             anims: std::array::from_fn(|_| None),
+            glass_capture: None,
+            glass_excluded: false,
         })
+    }
+
+    /// The capture behind the Dock's glass, if the Dock has one.
+    pub(crate) fn set_glass_capture(&mut self, source: Option<CaptureSource>) {
+        self.glass_capture = source;
+    }
+
+    /// Leaves the overlay out of the Dock's capture while a Genie is on it and puts it back
+    /// after. `wait` bounds how long to wait for the capture to commit leaving it out (a Genie's
+    /// first frame must not reach the glass).
+    fn sync_glass_exclusion(&mut self, wait: Duration) {
+        let want = hides_from_dock_glass(self.anims.iter().flatten().map(|a| &a.kind));
+        if want == self.glass_excluded {
+            return;
+        }
+        let Some(source) = &self.glass_capture else {
+            return;
+        };
+        self.glass_excluded = want;
+        let overlay = [self.overlay_hwnd.0 as isize];
+        let list: &[isize] = if want { &overlay } else { &[] };
+        let committed = source.set_transient_excluded(list, if want { wait } else { Duration::ZERO });
+        if want && !committed {
+            capture_log("win_anim: the Dock's capture did not leave the Genie out in time");
+        }
     }
 
     pub(crate) fn dcomp(&self) -> &DCompContext {
@@ -711,6 +832,12 @@ impl OverlayRenderer {
 
     pub(crate) fn overlay_hwnd(&self) -> HWND {
         self.overlay_hwnd
+    }
+
+    /// Where the Dock's glass is now (see `hole_rect`). While the overlay is up it also keeps
+    /// every place the glass has been since (`held_glass`).
+    pub(crate) fn set_shell_glass(&mut self, glass: ScreenRect) {
+        self.pipeline.shell_glass = held_glass(self.visible, self.pipeline.shell_glass, glass);
     }
 
     pub(crate) fn has_active(&self) -> bool {
@@ -768,6 +895,49 @@ impl OverlayRenderer {
             self.hide_overlay();
         }
         cancelled
+    }
+
+    /// Takes the screen copy held for an app opening from the Dock, leaving the overlay up so
+    /// the caller can put the opening animation in its place without a gap.
+    /// Returns `(hwnd it was put up for, screen copy, where it covers, overlay monitor)`.
+    pub(crate) fn take_launch_cover(&mut self) -> Option<(isize, GpuTexture, ScreenRect, ScreenRect)> {
+        let slot = self.anims.iter_mut().find(|slot| {
+            slot.as_ref()
+                .is_some_and(|a| a.hold.is_some_and(|h| h.watch == HoldWatch::Launch))
+        })?;
+        let anim = slot.take()?;
+        let backdrop = anim.backdrop_tex?;
+        Some((anim.hwnd, backdrop, anim.backdrop_rect, anim.monitor_bounds))
+    }
+
+    /// Whether a launch cover is up.
+    pub(crate) fn has_launch_cover(&self) -> bool {
+        self.anims
+            .iter()
+            .flatten()
+            .any(|a| a.hold.is_some_and(|h| h.watch == HoldWatch::Launch))
+    }
+
+    /// Hides the overlay if nothing is left on it.
+    pub(crate) fn hide_if_idle(&mut self) {
+        if !self.has_active() {
+            self.hide_overlay();
+        }
+    }
+
+    /// Takes the overlay off screen before a GDI copy of the screen, which would otherwise have
+    /// it in (it is not excluded from capture, so the Dock's glass sees animations). Returns
+    /// `false`, leaving it up, while an animation is still on it.
+    pub(crate) fn ready_for_screen_copy(&mut self) -> bool {
+        if self.has_active() {
+            return false;
+        }
+        self.hide_overlay();
+        if self.hidden_at.take().is_some_and(|at| at.elapsed() < HIDE_COMPOSED_AFTER) {
+            // SAFETY: Waits for DWM to compose a frame without the overlay.
+            let _ = unsafe { DwmFlush() };
+        }
+        true
     }
 
     /// Drops every `ScaleActivate` in progress (a newer activation replaces it; its window was
@@ -873,6 +1043,7 @@ impl OverlayRenderer {
         anim.started = true;
         anim.started_at = now;
         self.push_animation(anim);
+        self.sync_glass_exclusion(GLASS_EXCLUSION_WAIT);
         let bounds = self.active_overlay_bounds()?;
         let need_show = !self.visible || self.surface_bounds != bounds;
 
@@ -952,6 +1123,12 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return None;
         }
+        // Frame 0 starts the count: the gap to the first moving frame is part of the motion.
+        PRESENTS.swap(0, Ordering::Relaxed);
+        WORST_PRESENT_GAP_US.store(0, Ordering::Relaxed);
+        LAST_PRESENT_US.store(0, Ordering::Relaxed);
+        PRESENTS.fetch_add(1, Ordering::Relaxed);
+        note_present();
         if let Some(q) = &self.gpu_event_query {
             let sync_deadline = Instant::now() + GPU_EVENT_SYNC_TIMEOUT;
             let mut gpu_done: u32 = 0;
@@ -1062,10 +1239,17 @@ impl OverlayRenderer {
                 match outcome {
                     HoldOutcome::Wait => {}
                     HoldOutcome::Drop => {
-                        genie_log(&format!(
-                            "genie: caption hold hwnd={:#x} dropped: the window stayed",
-                            anim.hwnd
-                        ));
+                        genie_log(&if hold.watch == HoldWatch::Launch {
+                            format!(
+                                "launch: cover for hwnd={:#x} dropped: no window showed in time",
+                                anim.hwnd
+                            )
+                        } else {
+                            format!(
+                                "genie: caption hold hwnd={:#x} dropped: the window stayed",
+                                anim.hwnd
+                            )
+                        });
                         *slot = None;
                         continue;
                     }
@@ -1151,10 +1335,10 @@ impl OverlayRenderer {
                             cb();
                         }
                         genie_log(&format!(
-                            "genie: {:?} hwnd={:#x} done after {} presents (confirmed={})",
+                            "genie: {:?} hwnd={:#x} done after {} (confirmed={})",
                             anim.kind,
                             anim.hwnd,
-                            PRESENTS.swap(0, Ordering::Relaxed),
+                            take_present_stats(),
                             anim.restore_confirmed_at.is_some()
                         ));
                         *slot = None;
@@ -1163,10 +1347,10 @@ impl OverlayRenderer {
                 }
             } else if progress >= 1.0 {
                 genie_log(&format!(
-                    "genie: {:?} hwnd={:#x} done after {} presents",
+                    "genie: {:?} hwnd={:#x} done after {}",
                     anim.kind,
                     anim.hwnd,
-                    PRESENTS.swap(0, Ordering::Relaxed)
+                    take_present_stats()
                 ));
                 if anim.kind == AnimKind::ScaleClose && anim.needs_close_cleanup {
                     report.completed_closes.push(anim.hwnd);
@@ -1180,6 +1364,10 @@ impl OverlayRenderer {
             self.hide_overlay();
             return report;
         };
+
+        // A Genie that just finished while another animation goes on gives the overlay back to
+        // the Dock's glass (one that started without frame 0 takes it out).
+        self.sync_glass_exclusion(Duration::ZERO);
 
         // Pass 2: Draw & present active slots.
         let need_show = !self.visible || self.surface_bounds != bounds;
@@ -1246,6 +1434,7 @@ impl OverlayRenderer {
             return report;
         }
         PRESENTS.fetch_add(1, Ordering::Relaxed);
+        note_present();
 
         if need_show {
             self.show_overlay_in_z_order(bounds);
@@ -1327,6 +1516,7 @@ impl OverlayRenderer {
             }
         }
         self.visible = true;
+        self.hidden_at = None;
     }
 
     fn hide_overlay(&mut self) {
@@ -1358,10 +1548,13 @@ impl OverlayRenderer {
             // SAFETY: Hides overlay so MPO and DWM bypass it with 0% overhead at rest.
             let _ = unsafe { ShowWindow(self.overlay_hwnd, SW_HIDE) };
             self.visible = false;
+            self.hidden_at = Some(Instant::now());
         }
         if self.idle_since.is_none() {
             self.idle_since = Some(Instant::now());
         }
+        // Off screen now: the Dock's glass may see the overlay again.
+        self.sync_glass_exclusion(Duration::ZERO);
     }
 
     fn release_surface(&mut self) {
@@ -1389,6 +1582,9 @@ unsafe extern "system" fn overlay_wndproc(
     if msg == WM_NCHITTEST {
         return LRESULT(HTTRANSPARENT as isize);
     }
+    if super::opening::take_overlay_message(msg, wparam) {
+        return LRESULT(0);
+    }
     // SAFETY: Standard Win32 default window procedure.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
@@ -1396,7 +1592,7 @@ unsafe extern "system" fn overlay_wndproc(
 /// Creates a truly click-through DirectComposition overlay window with native DWM transitions
 /// explicitly disabled (`DWMWA_TRANSITIONS_FORCEDISABLED = 1`, B1).
 fn create_overlay_window() -> Option<HWND> {
-    let class_name = w!("MakoWinAnimOverlay");
+    let class_name = super::opening::OVERLAY_CLASS;
     // SAFETY: Standard module handle and idempotent window class registration.
     let hinst = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
     let wc = WNDCLASSW {
@@ -1435,9 +1631,10 @@ fn create_overlay_window() -> Option<HWND> {
     // SAFETY: Pairing `WS_EX_LAYERED` + `WS_EX_TRANSPARENT` + `SetLayeredWindowAttributes`
     // is mandatory on Windows 11 for click-through on `WS_EX_NOREDIRECTIONBITMAP` windows (NB1).
     let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
-    // Exclude overlay from all screen captures & DWM live previews so it never pollutes backdrops.
-    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
-    let _ = set_excluded_from_live_preview(hwnd, true);
+    // Not excluded from capture: the Dock's and menus' glass must see a window animating behind
+    // them, or it jumps when the animation hands off to the real window. The worker keeps the
+    // overlay out of its own copies instead: `BackdropCapturer` lists it in `phwndsExclude`,
+    // and a GDI screen copy is taken only with the overlay off screen (`ready_for_screen_copy`).
     // B1: Disable native DWM show/hide fade transitions on the overlay HWND itself!
     let disable_transitions: i32 = 1;
     // SAFETY: Valid owned top-level HWND and stack pointer matching `DWMWA_TRANSITIONS_FORCEDISABLED`.
@@ -1455,6 +1652,34 @@ fn create_overlay_window() -> Option<HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_genie_is_hidden_from_the_docks_glass() {
+        assert!(hides_from_dock_glass(&[AnimKind::GenieMinimize]));
+        assert!(hides_from_dock_glass(&[AnimKind::ScaleActivate, AnimKind::GenieRestore]));
+        assert!(!hides_from_dock_glass(&[
+            AnimKind::ScaleActivate,
+            AnimKind::ScaleClose,
+            AnimKind::ScaleMaximize,
+            AnimKind::ScaleUnmaximize,
+        ]));
+        assert!(!hides_from_dock_glass(&[]), "nothing on the overlay");
+    }
+
+    #[test]
+    fn a_dock_sliding_away_under_a_screen_copy_leaves_no_picture_of_itself() {
+        let rest = ScreenRect::new(400, 1000, 1100, 70);
+        let lower = ScreenRect::new(400, 1060, 1100, 70);
+        // Overlay down: just where it is.
+        assert_eq!(held_glass(false, rest, lower), lower);
+        // Overlay up (a copy holds it at rest): where it was and where it is.
+        let held = held_glass(true, rest, lower);
+        assert_eq!(held, ScreenRect::new(400, 1000, 1100, 130));
+        // Slid off: still kept where the copy has it.
+        assert_eq!(held_glass(true, held, ScreenRect::default()), held);
+        // No Dock known yet: whatever it is now.
+        assert_eq!(held_glass(true, ScreenRect::default(), rest), rest);
+    }
 
     #[test]
     fn an_activation_is_short_and_hands_off_to_the_window() {
@@ -1740,22 +1965,166 @@ mod tests {
         assert!(!renderer.visible);
     }
 
+    fn test_texture(device: &ID3D11Device, w: u32, h: u32, pixels: &[u32]) -> GpuTexture {
+        use crate::dwm_capture::create_immutable_bgra_srv;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use windows::core::Interface;
+        let wp = create_immutable_bgra_srv(device, w, h, pixels).expect("test texture");
+        // SAFETY: Valid SRV created above from a 2D texture.
+        let tex: ID3D11Texture2D = unsafe { wp.srv.GetResource() }
+            .expect("srv resource")
+            .cast()
+            .expect("texture2d cast");
+        GpuTexture {
+            _texture: tex,
+            srv: wp.srv,
+            bytes: (w * h * 4) as usize,
+        }
+    }
+
+    /// Draws `anim` at `progress` on a cleared offscreen target the size of `overlay` and reads
+    /// it back, row by row (BGRA as `u32`).
+    fn draw_offscreen(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        pipeline: &GpuAnimPipeline,
+        overlay: ScreenRect,
+        anim: &ActiveAnimation,
+        progress: f32,
+        now: Instant,
+    ) -> Vec<u32> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let target_desc = D3D11_TEXTURE2D_DESC {
+            Width: overlay.width as u32,
+            Height: overlay.height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..target_desc
+        };
+        // SAFETY: Test-owned textures on a live device; the mapped rows are read within bounds.
+        unsafe {
+            let mut target = None;
+            device
+                .CreateTexture2D(&target_desc, None, Some(&mut target))
+                .expect("target");
+            let target = target.unwrap();
+            let mut rtv = None;
+            device
+                .CreateRenderTargetView(&target, None, Some(&mut rtv))
+                .expect("rtv");
+            let rtv = rtv.unwrap();
+            context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            pipeline.draw_animation(context, &rtv, overlay, anim, progress, now);
+
+            let mut staging = None;
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .expect("staging");
+            let staging = staging.unwrap();
+            context.CopyResource(&staging, &target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map");
+            let mut out = vec![0u32; (overlay.width * overlay.height) as usize];
+            for y in 0..overlay.height as usize {
+                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(
+                    row.cast::<u32>(),
+                    out.as_mut_ptr().add(y * overlay.width as usize),
+                    overlay.width as usize,
+                );
+            }
+            context.Unmap(&staging, 0);
+            out
+        }
+    }
+
+    #[test]
+    fn a_screen_copy_is_left_out_under_the_docks_glass() {
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let mut pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+
+        let overlay = ScreenRect::new(100, 200, 96, 96);
+        let screen = test_texture(device, 96, 96, &vec![0xFF40_6080; 96 * 96]);
+        let window = test_texture(device, 8, 8, &[0xFFFF_FFFF; 64]);
+        let now = Instant::now();
+        let anim = ActiveAnimation {
+            hwnd: 0x1234,
+            kind: AnimKind::ScaleActivate,
+            started: true,
+            started_at: now,
+            duration: AnimKind::ScaleActivate.duration(),
+            monitor_bounds: overlay,
+            src_rect: ScreenRect::new(110, 210, 8, 8),
+            dst_rect: ScreenRect::new(110, 210, 8, 8),
+            primary_tex: window,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(screen),
+            backdrop_rect: overlay,
+            activation: None,
+            on_restore: None,
+            restore_fired: true,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+        // The Dock's glass, in screen pixels, along the bottom of the overlay.
+        pipeline.shell_glass = ScreenRect::new(130, 270, 40, 16);
+        // Frame 0: the window is not drawn yet, only the screen copy.
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
+        let at = |x: i32, y: i32| pixels[((y - overlay.y) * overlay.width + (x - overlay.x)) as usize];
+
+        assert_eq!(at(150, 278), 0, "under the glass the real screen shows");
+        assert_eq!(at(130 - SHELL_GLASS_MARGIN, 270 - SHELL_GLASS_MARGIN), 0, "and around its edge");
+        assert_eq!(at(150, 240), 0xFF40_6080, "the copy everywhere else");
+        assert_eq!(at(130 - SHELL_GLASS_MARGIN - 1, 278), 0xFF40_6080, "just outside the margin");
+
+        pipeline.shell_glass = ScreenRect::default();
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
+        assert_eq!(
+            pixels[((278 - overlay.y) * overlay.width + (150 - overlay.x)) as usize],
+            0xFF40_6080,
+            "with no Dock known the copy is whole"
+        );
+    }
+
     /// The last restore frame sits exactly on the real window, so it must be the capture pixel
     /// for pixel: any resampling or edge fade shows as a soft frame the moment the window
     /// takes over.
     #[test]
     fn the_last_restore_frame_is_the_capture_pixel_for_pixel() {
-        use crate::dwm_capture::create_immutable_bgra_srv;
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-            D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-            ID3D11Texture2D,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-        };
-        use windows::core::Interface;
-
         let Some(dcomp) = DCompContext::new() else {
             return;
         };
@@ -1775,17 +2144,7 @@ mod tests {
                 }
             })
             .collect();
-        let wp = create_immutable_bgra_srv(device, tw, th, &pattern).expect("pattern texture");
-        // SAFETY: Valid SRV created above from a 2D texture.
-        let tex: ID3D11Texture2D = unsafe { wp.srv.GetResource() }
-            .expect("srv resource")
-            .cast()
-            .expect("texture2d cast");
-        let primary = GpuTexture {
-            _texture: tex,
-            srv: wp.srv,
-            bytes: (tw * th * 4) as usize,
-        };
+        let primary = test_texture(device, tw, th, &pattern);
 
         let overlay = ScreenRect::new(0, 0, 96, 96);
         let window = ScreenRect::new(16, 12, tw as i32, th as i32);
@@ -1816,64 +2175,7 @@ mod tests {
             hold: None,
         };
 
-        let target_desc = D3D11_TEXTURE2D_DESC {
-            Width: overlay.width as u32,
-            Height: overlay.height as u32,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            ..target_desc
-        };
-        // SAFETY: Test-owned textures on a live device; the mapped rows are read within bounds.
-        let pixels = unsafe {
-            let mut target = None;
-            device
-                .CreateTexture2D(&target_desc, None, Some(&mut target))
-                .expect("target");
-            let target = target.unwrap();
-            let mut rtv = None;
-            device
-                .CreateRenderTargetView(&target, None, Some(&mut rtv))
-                .expect("rtv");
-            let rtv = rtv.unwrap();
-            context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-            pipeline.draw_animation(&context, &rtv, overlay, &anim, 1.0, now);
-
-            let mut staging = None;
-            device
-                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                .expect("staging");
-            let staging = staging.unwrap();
-            context.CopyResource(&staging, &target);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .expect("map");
-            let mut out = vec![0u32; (overlay.width * overlay.height) as usize];
-            for y in 0..overlay.height as usize {
-                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
-                std::ptr::copy_nonoverlapping(
-                    row.cast::<u32>(),
-                    out.as_mut_ptr().add(y * overlay.width as usize),
-                    overlay.width as usize,
-                );
-            }
-            context.Unmap(&staging, 0);
-            out
-        };
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 1.0, now);
 
         let mut wrong = Vec::new();
         for y in 0..th as i32 {
@@ -1905,6 +2207,23 @@ mod hold_tests {
             bounds: ScreenRect::new(10, 20, 800, 600),
             deadline: now + Duration::from_millis(150),
         }
+    }
+
+    #[test]
+    fn a_launch_cover_waits_for_its_hidden_window_until_the_deadline() {
+        let now = Instant::now();
+        let cover = hold(HoldWatch::Launch, now);
+        // The window it waits for is hidden ("gone"), elsewhere, or not even known: it waits.
+        assert_eq!(hold_outcome(&cover, now, false, true, None), HoldOutcome::Wait);
+        assert_eq!(
+            hold_outcome(&cover, now, false, true, Some(ScreenRect::new(0, 0, 50, 50))),
+            HoldOutcome::Wait
+        );
+        assert_eq!(hold_outcome(&cover, now, true, false, None), HoldOutcome::Wait);
+        assert_eq!(
+            hold_outcome(&cover, cover.deadline, false, true, None),
+            HoldOutcome::Drop
+        );
     }
 
     #[test]

@@ -730,6 +730,27 @@ fn wallpaper_loader_loop(shared: &WallpaperLoaderShared) {
 /// only the newest is published when it closes.
 const REFRESH_SETTLE_WINDOW: Duration = Duration::from_millis(100);
 
+/// The windows the shared visual leaves out, each once, in a stable order: the capture's own
+/// host, the fixed extras, the clients and the transient ones. Zero handles are skipped.
+pub(crate) fn exclusion_list(
+    host: isize,
+    extra: &[isize],
+    clients: impl IntoIterator<Item = isize>,
+    transient: &[isize],
+) -> Vec<isize> {
+    let mut list = Vec::with_capacity(4 + extra.len() + transient.len());
+    let all = std::iter::once(host)
+        .chain(extra.iter().copied())
+        .chain(clients)
+        .chain(transient.iter().copied());
+    for raw in all {
+        if raw != 0 && !list.contains(&raw) {
+            list.push(raw);
+        }
+    }
+    list
+}
+
 pub(crate) fn dwm_capture_loop(
     adapter: &IDXGIAdapter,
     shared: &Arc<Shared>,
@@ -875,6 +896,7 @@ pub(crate) fn dwm_capture_loop(
     let wallpaper_loader = WallpaperLoader::start(Arc::clone(wake_event));
     let mut wgc: Option<WgcSession> = None;
     let mut active_excluded: Vec<isize> = Vec::new();
+    let mut active_transient: Vec<isize> = Vec::new();
     let mut active_refresh_epoch: u64 = 0;
     let mut active_wallpaper_epoch: u64 = 0;
     let mut active_wallpaper_bounds: Option<ScreenRect> = None;
@@ -897,7 +919,7 @@ pub(crate) fn dwm_capture_loop(
             }
         }
 
-        let (stop, requests, client_hwnds, refresh_epoch, wallpaper_epoch) = {
+        let (stop, requests, client_hwnds, refresh_epoch, wallpaper_epoch, transient, transient_epoch) = {
             let Ok(state) = shared.state.lock() else {
                 break;
             };
@@ -907,25 +929,22 @@ pub(crate) fn dwm_capture_loop(
                 state.client_hwnds(),
                 state.refresh_epoch,
                 state.wallpaper_epoch,
+                state.transient_excluded.clone(),
+                state.transient_epoch,
             )
         };
         if stop {
             break;
         }
 
-        // Build complete exclusion list: 1x1 host + extra excluded (e.g. Dock input HWND) + active clients (Dock + Menu).
-        let mut desired_excluded: Vec<isize> = Vec::with_capacity(4 + extra_excluded.len());
-        desired_excluded.push(host_hwnd.0.0 as isize);
-        for &raw in extra_excluded {
-            if raw != 0 && !desired_excluded.contains(&raw) {
-                desired_excluded.push(raw);
-            }
-        }
-        for raw in client_hwnds.into_iter().flatten() {
-            if raw != 0 && !desired_excluded.contains(&raw) {
-                desired_excluded.push(raw);
-            }
-        }
+        // Build complete exclusion list: 1x1 host + extra excluded (e.g. Dock input HWND) +
+        // active clients (Dock + Menu) + transient (the animation overlay during a Genie).
+        let desired_excluded = exclusion_list(
+            host_hwnd.0.0 as isize,
+            extra_excluded,
+            client_hwnds.into_iter().flatten(),
+            &transient,
+        );
 
         if let Some(primary) = requests.into_iter().flatten().next()
             && let Some((_, output)) = output_for(adapter, primary.requested)
@@ -984,6 +1003,19 @@ pub(crate) fn dwm_capture_loop(
                 // SAFETY: Commits exclusion list / Z-order visual refresh to DWM.
                 let _ = unsafe { dcomp_dev2.Commit() };
                 if hr.is_ok() {
+                    // A window no longer left out goes back into live previews too (the
+                    // overlay must show in the Dock's glass again after a Genie).
+                    for &raw in &active_transient {
+                        if !desired_excluded.contains(&raw) {
+                            let _ = api.set_excluded_from_live_preview(HWND(raw as *mut c_void), false);
+                        }
+                    }
+                    active_transient.clone_from(&transient);
+                    if let Ok(mut state) = shared.state.lock()
+                        && state.transient_epoch == transient_epoch
+                    {
+                        state.committed_transient_epoch = transient_epoch;
+                    }
                     active_excluded = desired_excluded;
                     active_refresh_epoch = refresh_epoch;
                     let now = Instant::now();
@@ -1215,6 +1247,20 @@ mod tests {
     };
 
     static BG_COLORREF: AtomicU32 = AtomicU32::new(0x00FF_B400); // Cyan #00B4FF
+
+    #[test]
+    fn the_exclusion_list_takes_each_window_once_with_transient_ones_last() {
+        assert_eq!(
+            exclusion_list(1, &[2, 0, 1], [3, 2], &[9, 3, 0]),
+            vec![1, 2, 3, 9],
+            "duplicates and zero handles are dropped"
+        );
+        assert_eq!(
+            exclusion_list(1, &[2], [3], &[]),
+            vec![1, 2, 3],
+            "no transient windows leaves the fixed list as it was"
+        );
+    }
 
     /// Shows a test window instantly: the default DWM fade-in would deliver blended frames.
     unsafe fn show_without_transition(hwnd: HWND) {

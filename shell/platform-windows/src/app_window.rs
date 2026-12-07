@@ -48,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEWE, IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
     PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SWP_NOSIZE, SWP_NOZORDER, IsWindowVisible, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
@@ -539,9 +539,20 @@ impl MakoAppWindow {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             )
         };
-        // SAFETY: Displays and activates the app window.
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        // Shown by `run_event_loop` once its first frame is drawn (`show_opening`).
         Ok(win)
+    }
+
+    /// Shows the window the first time, after its first frame is drawn: asks the shell to
+    /// cover the screen first, so it opens like a window brought forward from the Dock.
+    /// Takes `hwnd`, not `&self`: the window's messages are handled while it waits and shows.
+    fn show_opening(hwnd: HWND) {
+        crate::win_anim::opening::request_cover(hwnd);
+        // SAFETY: Displays and activates the app window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 
     pub(crate) fn ensure_dcomp_ctx(&mut self) -> Option<Arc<DCompContext>> {
@@ -760,6 +771,16 @@ impl MakoAppWindow {
 
         // SAFETY: Stores stack-pinned `RefCell<DynLoopContext>` in `GWLP_USERDATA` for this loop.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
+        // First frame while still hidden, then show it.
+        // SAFETY: Read-only visibility query.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            {
+                let mut guard = ctx.borrow_mut();
+                let DynLoopContext { window, handler } = &mut *guard;
+                handler.on_event(window, AppWindowEvent::PaintRequested);
+            }
+            Self::show_opening(hwnd);
+        }
 
         let mut msg = MSG::default();
         // SAFETY: Blocking event-driven Win32 loop.
@@ -869,6 +890,13 @@ pub mod vk {
     pub const ADD: u16 = VK_ADD.0;
     pub const SUBTRACT: u16 = VK_SUBTRACT.0;
     pub const NUMPAD0: u16 = VK_NUMPAD0.0;
+    /// `[` on US layouts (`VK_OEM_4`).
+    pub const OEM_OPEN_BRACKET: u16 = 0xDB;
+    /// `]` on US layouts (`VK_OEM_6`).
+    pub const OEM_CLOSE_BRACKET: u16 = 0xDD;
+    /// The keyboard's browser Back / Forward keys.
+    pub const BROWSER_BACK: u16 = 0xA6;
+    pub const BROWSER_FORWARD: u16 = 0xA7;
 }
 
 unsafe extern "system" fn app_wnd_proc(

@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::appearance::{
-    AccentColor, Appearance, GlassMode, GlassProfile, InterfaceTheme, WindowAnimationSettings,
+    AccentColor, Appearance, DockPreferences, GlassMode, GlassProfile, InterfaceTheme,
+    WindowAnimationSettings,
 };
+use crate::display::{DockAppsScope, DockDisplays};
+use crate::dock_visibility::DockHideMode;
 use crate::error::CoreError;
 use crate::policy::should_show_in_dock;
 use crate::theme::DockThemeMode;
@@ -50,6 +53,26 @@ pub struct DockConfig {
     pub reserve_appbar: bool,
     #[serde(default = "default_replace_taskbar")]
     pub replace_taskbar: bool,
+    #[serde(default = "default_true")]
+    pub animate_launch: bool,
+    #[serde(default = "default_true")]
+    pub show_indicators: bool,
+    /// `Settings → Desktop & Dock → Automatically hide and show the Dock`.
+    #[serde(default)]
+    pub hide_mode: DockHideMode,
+    /// `Settings → Desktop & Dock → Show Dock on`.
+    #[serde(default)]
+    pub displays: DockDisplays,
+    /// `Settings → Desktop & Dock → Show apps from`.
+    #[serde(default)]
+    pub apps_scope: DockAppsScope,
+    /// `Settings → Desktop & Dock → Delay before showing`, in milliseconds.
+    #[serde(default)]
+    pub reveal_delay_ms: u32,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 const fn default_config_version() -> u32 {
@@ -115,6 +138,12 @@ impl DockConfig {
             max_magnification: default_max_magnification(),
             reserve_appbar: false,
             replace_taskbar: default_replace_taskbar(),
+            animate_launch: true,
+            show_indicators: true,
+            hide_mode: DockHideMode::Never,
+            displays: DockDisplays::Main,
+            apps_scope: DockAppsScope::AllDisplays,
+            reveal_delay_ms: 0,
         }
     }
 
@@ -181,6 +210,17 @@ impl DockConfig {
                 })
                 .sanitize(),
             animations: self.window_animations,
+            dock: DockPreferences {
+                icon_size: self.icon_size,
+                magnification: self.max_magnification,
+                animate_launch: self.animate_launch,
+                show_indicators: self.show_indicators,
+                hide_mode: self.hide_mode,
+                displays: self.displays,
+                apps_scope: self.apps_scope,
+                reveal_delay_ms: self.reveal_delay_ms,
+            }
+            .sanitize(),
         }
     }
 
@@ -189,6 +229,15 @@ impl DockConfig {
         self.liquid_glass = Some(appearance.glass);
         self.accent_color = appearance.accent;
         self.window_animations = appearance.animations;
+        let dock = appearance.dock.sanitize();
+        self.icon_size = dock.icon_size;
+        self.max_magnification = dock.magnification;
+        self.animate_launch = dock.animate_launch;
+        self.show_indicators = dock.show_indicators;
+        self.hide_mode = dock.hide_mode;
+        self.displays = dock.displays;
+        self.apps_scope = dock.apps_scope;
+        self.reveal_delay_ms = dock.reveal_delay_ms;
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
     }
@@ -450,6 +499,27 @@ impl DockModel {
         }
     }
 
+    /// Takes the kept apps another Dock changed (every display's Dock keeps the same ones) and
+    /// lays the row out again over `windows`. Returns whether the row changed.
+    pub fn set_pinned(
+        &mut self,
+        pinned: Vec<PinnedApp>,
+        windows: &[WindowInfo],
+        shell_pid: u32,
+    ) -> bool {
+        if self.pinned == pinned {
+            return false;
+        }
+        for pin in &pinned {
+            self.unpinned_order
+                .retain(|id| !id.eq_ignore_ascii_case(&pin.id));
+        }
+        self.pinned = pinned;
+        let prev = self.items.clone();
+        self.rebuild_items(windows, shell_pid);
+        self.items != prev
+    }
+
     /// Pins an unpinned running item so it persists in `dock.json`.
     pub fn pin_item(&mut self, index: usize) -> bool {
         let Some(item) = self.items.get(index).cloned() else {
@@ -519,6 +589,12 @@ impl DockModel {
             max_magnification,
             reserve_appbar,
             replace_taskbar,
+            animate_launch: true,
+            show_indicators: true,
+            hide_mode: DockHideMode::Never,
+            displays: DockDisplays::Main,
+            apps_scope: DockAppsScope::AllDisplays,
+            reveal_delay_ms: 0,
         }
     }
 }
@@ -526,6 +602,65 @@ impl DockModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_preferences_round_trip_through_dock_json_and_default_on_old_files() {
+        let mut config = DockConfig::default_windows_pins();
+        let mut appearance = config.appearance();
+        appearance.dock = DockPreferences {
+            icon_size: 64.0,
+            magnification: 1.0,
+            animate_launch: false,
+            show_indicators: false,
+            hide_mode: DockHideMode::WhenCovered,
+            displays: DockDisplays::All,
+            apps_scope: DockAppsScope::ThisDisplay,
+            reveal_delay_ms: 250,
+        };
+        config.set_appearance(appearance, config.theme);
+        let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(saved.appearance().dock, appearance.dock);
+        assert_eq!((saved.icon_size, saved.max_magnification), (64.0, 1.0));
+        assert!(!saved.appearance().dock.magnifies());
+
+        // Files written before these options keep the Dock as it was.
+        let old =
+            DockConfig::from_json_str(r#"{"version":4,"icon_size":40.0,"max_magnification":2.0}"#)
+                .unwrap()
+                .appearance()
+                .dock;
+        assert_eq!((old.icon_size, old.magnification), (40.0, 2.0));
+        assert!(old.animate_launch && old.show_indicators);
+        assert_eq!(
+            old.hide_mode,
+            DockHideMode::Never,
+            "the Dock stays, as it always did"
+        );
+        assert_eq!(
+            old.displays,
+            DockDisplays::Main,
+            "one Dock, on the main display"
+        );
+        assert_eq!(old.apps_scope, DockAppsScope::AllDisplays);
+        assert_eq!(old.reveal_delay_ms, 0, "a hidden Dock comes back at once");
+        let json = config.to_json_pretty().unwrap();
+        assert!(json.contains(r#""reveal_delay_ms": 250"#), "{json}");
+        assert!(json.contains(r#""hide_mode": "when_covered""#), "{json}");
+        assert!(json.contains(r#""displays": "all""#), "{json}");
+        assert!(json.contains(r#""apps_scope": "this_display""#), "{json}");
+        let auto = DockConfig::from_json_str(r#"{"hide_mode":"always"}"#).unwrap();
+        assert_eq!(auto.appearance().dock.hide_mode, DockHideMode::Always);
+
+        // Out-of-range values are brought back to what the Dock draws.
+        appearance.dock.icon_size = 500.0;
+        appearance.dock.magnification = f32::NAN;
+        appearance.dock.reveal_delay_ms = 60_000;
+        config.set_appearance(appearance, config.theme);
+        let dock = config.appearance().dock;
+        assert_eq!(dock.icon_size, DockPreferences::MAX_ICON_SIZE);
+        assert!(dock.magnification.is_finite());
+        assert_eq!(dock.reveal_delay_ms, DockPreferences::MAX_REVEAL_DELAY_MS);
+    }
 
     #[test]
     fn serialized_settings_keep_interface_separate_from_glass() {
@@ -681,6 +816,43 @@ mod tests {
         );
         assert!(!model.items()[1].pinned);
         assert_eq!(model.items()[1].display_name, "VS Code");
+    }
+
+    #[test]
+    fn a_dock_takes_the_apps_another_dock_kept() {
+        let wins = vec![
+            mk_win(10, "notepad", r"C:\Windows\System32\notepad.exe", false),
+            mk_win(20, "code", r"C:\Program Files\VS Code\Code.exe", true),
+        ];
+        let cfg = DockConfig {
+            pinned: vec![],
+            ..DockConfig::default_windows_pins()
+        };
+        let mut here = DockModel::from_config(&cfg);
+        let mut there = DockModel::from_config(&cfg);
+        here.sync_windows(&wins, 9999);
+        there.sync_windows(&wins, 9999);
+
+        // Kept in the Dock on the other display...
+        let code = there
+            .items()
+            .iter()
+            .position(|item| item.app_id == "code")
+            .unwrap();
+        assert!(there.pin_item(code));
+        // ...and so in this one too, in the same place.
+        assert!(here.set_pinned(there.pinned().to_vec(), &wins, 9999));
+        assert_eq!(here.items(), there.items());
+        assert!(here.items()[0].pinned && here.items()[0].app_id == "code");
+        assert!(
+            !here.set_pinned(there.pinned().to_vec(), &wins, 9999),
+            "the same apps again change nothing"
+        );
+
+        // Let go of while not running: it leaves the row.
+        assert!(here.set_pinned(Vec::new(), &wins[..1], 9999));
+        assert_eq!(here.items().len(), 1);
+        assert_eq!(here.items()[0].app_id, "notepad");
     }
 
     #[test]

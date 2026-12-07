@@ -3,11 +3,14 @@
 //! Zero dependencies on any shell crate:
 //! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s), work area &
 //!   window animations, and relaunches `explorer.exe` if not running.
-//! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-taskbar] [--restore-workarea l,t,r,b] [--restore-min-animate 0|1]`):
+//! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-taskbar] [--restore-taskbar-state N] [--restore-workarea l,t,r,b] [--restore-min-animate 0|1]`):
 //!   sleeps at 0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores
 //!   only the requested system state the moment `mako-shell.exe` exits — even on a forced crash or
 //!   Task Manager termination.
 //!   `--restore-shadows` turns Windows' window shadows back on (Mako Shell switches them off).
+//!   `--restore-taskbar-state N` puts the taskbar's "automatically hide" back (`ABM_SETSTATE`):
+//!   Mako switches it on so Explorer reserves no strip. The state Mako saved before changing
+//!   it (`%APPDATA%\MakoShell\taskbar-restore.txt`) is put back in interactive mode too.
 
 #[cfg(not(windows))]
 fn main() {
@@ -29,6 +32,7 @@ fn main() {
         GetCurrentProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
+    use windows::Win32::UI::Shell::{ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
     use windows::Win32::UI::WindowsAndMessaging::{
         ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, HWND_MESSAGE, PostMessageW,
         SPI_SETANIMATION, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow,
@@ -75,6 +79,40 @@ fn main() {
             let _ = unsafe { ShowWindow(next, SW_SHOW) };
             prev = next;
         }
+    }
+
+    fn saved_state_path() -> std::path::PathBuf {
+        std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("MakoShell")
+            .join("taskbar-restore.txt")
+    }
+
+    /// The taskbar state Mako Shell saved before changing it (same format as `taskbar.rs`).
+    fn saved_taskbar_state() -> Option<u32> {
+        let text = std::fs::read_to_string(saved_state_path()).ok()?;
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "taskbar-state").then(|| value.trim().parse().ok())?
+        })
+    }
+
+    /// Puts the taskbar's "automatically hide" back and forgets the saved state.
+    fn restore_taskbar_state(state: u32) {
+        // SAFETY: Read-only lookup of Explorer's taskbar.
+        let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.unwrap_or_default();
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: tray,
+            lParam: LPARAM(state as isize),
+            ..Default::default()
+        };
+        // SAFETY: `data.cbSize` is set; `lParam` carries the state to put back.
+        unsafe {
+            SHAppBarMessage(ABM_SETSTATE, &mut data);
+        }
+        let _ = std::fs::remove_file(saved_state_path());
     }
 
     fn restore_work_area(explicit_rect: Option<RECT>) {
@@ -166,6 +204,7 @@ fn main() {
     let mut workarea_rect: Option<RECT> = None;
     let mut restore_shadows = false;
     let mut restore_min_animate_val: Option<i32> = None;
+    let mut taskbar_state: Option<u32> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -175,6 +214,9 @@ fn main() {
             "--restore-shadows" => restore_shadows = true,
             "--restore-taskbar" => {
                 restore_taskbar_flag = true;
+            }
+            "--restore-taskbar-state" => {
+                taskbar_state = args.next().and_then(|v| v.parse::<u32>().ok());
             }
             "--restore-workarea" => {
                 workarea_rect = args.next().and_then(|v| parse_rect(&v));
@@ -201,6 +243,9 @@ fn main() {
             unsafe {
                 WaitForSingleObject(proc_h.0, INFINITE);
             }
+        }
+        if let Some(state) = taskbar_state {
+            restore_taskbar_state(state);
         }
         if restore_taskbar_flag {
             show_all_taskbars();
@@ -292,6 +337,9 @@ fn main() {
     }
 
     // 3. Ensure all Windows taskbar windows, desktop work area & window animations are restored.
+    if let Some(state) = taskbar_state.or_else(saved_taskbar_state) {
+        restore_taskbar_state(state);
+    }
     show_all_taskbars();
     restore_work_area(workarea_rect);
     restore_window_shadows();

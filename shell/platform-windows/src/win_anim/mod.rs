@@ -15,6 +15,8 @@ mod watchdog;
 mod genie_geometry;
 mod capture;
 mod hooks;
+mod launch;
+pub(crate) mod opening;
 mod renderer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -43,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::DockLaunchTrace;
+use crate::dock_capture::CaptureSource;
 use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
 use crate::glass_menu::HighResTimer;
 use crate::probe_dwm_visual::capture_log;
@@ -84,6 +87,44 @@ struct IconTargetMap {
     by_window: HashMap<WindowId, ScreenRect>,
     by_app: HashMap<String, ScreenRect>,
     pill_center: ScreenRect,
+    /// The Dock's glass on screen: a screen copy on the overlay is left out there.
+    glass: ScreenRect,
+    /// The capture behind the Dock's glass, which leaves the overlay out during a Genie.
+    glass_capture: Option<CaptureSource>,
+    /// The Docks on the other displays (with a Dock on every display): a window on one of
+    /// them goes into that Dock's icon.
+    others: Vec<OtherDockTargets>,
+}
+
+/// Where the icons of a Dock on another display are.
+struct OtherDockTargets {
+    /// The display that Dock is on.
+    display: ScreenRect,
+    by_window: HashMap<WindowId, ScreenRect>,
+    by_app: HashMap<String, ScreenRect>,
+    pill_center: ScreenRect,
+}
+
+/// The icon for `win_id` (or its app, or the middle of the Dock) in one Dock's icons.
+fn icon_in(
+    by_window: &HashMap<WindowId, ScreenRect>,
+    by_app: &HashMap<String, ScreenRect>,
+    pill_center: ScreenRect,
+    win_id: WindowId,
+    app_id: Option<&str>,
+) -> Option<ScreenRect> {
+    if let Some(&rc) = by_window.get(&win_id)
+        && !rc.is_empty()
+    {
+        return Some(rc);
+    }
+    if let Some(id) = app_id
+        && let Some(&rc) = by_app.get(&id.to_ascii_lowercase())
+        && !rc.is_empty()
+    {
+        return Some(rc);
+    }
+    (!pill_center.is_empty()).then_some(pill_center)
 }
 
 /// Thread-safe map from live windows / app IDs to physical screen rects of their Dock icons.
@@ -100,31 +141,82 @@ impl DockIconTargets {
         by_window: HashMap<WindowId, ScreenRect>,
         by_app: HashMap<String, ScreenRect>,
         pill_center: ScreenRect,
+        glass: ScreenRect,
     ) {
         if let Ok(mut map) = self.0.write() {
             map.by_window = by_window;
             map.by_app = by_app;
             map.pill_center = pill_center;
+            map.glass = glass;
         }
     }
 
+    /// The Dock's glass moved or changed size (hover, magnification, animation).
+    pub fn set_glass(&self, glass: ScreenRect) {
+        if let Ok(mut map) = self.0.write() {
+            map.glass = glass;
+        }
+    }
+
+    /// Where the Dock's glass is on screen (empty before the Dock has laid out).
+    pub(crate) fn glass(&self) -> ScreenRect {
+        self.0.read().map(|map| map.glass).unwrap_or_default()
+    }
+
+    /// The capture the Dock's glass is drawn from. A Genie leaves the overlay out of it, so the
+    /// Dock does not show the window being sucked into it in its own glass.
+    pub fn set_glass_capture(&self, source: Option<CaptureSource>) {
+        if let Ok(mut map) = self.0.write() {
+            map.glass_capture = source;
+        }
+    }
+
+    pub(crate) fn glass_capture(&self) -> Option<CaptureSource> {
+        self.0.read().ok().and_then(|map| map.glass_capture.clone())
+    }
+
+    /// Where the icons of the Dock on another display (`display`) are now.
+    pub fn update_other(
+        &self,
+        display: ScreenRect,
+        by_window: HashMap<WindowId, ScreenRect>,
+        by_app: HashMap<String, ScreenRect>,
+        pill_center: ScreenRect,
+    ) {
+        if let Ok(mut map) = self.0.write() {
+            let targets = OtherDockTargets {
+                display,
+                by_window,
+                by_app,
+                pill_center,
+            };
+            match map.others.iter_mut().find(|dock| dock.display == display) {
+                Some(dock) => *dock = targets,
+                None => map.others.push(targets),
+            }
+        }
+    }
+
+    /// The Dock on `display` went away: its windows go into the main Dock again.
+    pub fn remove_other(&self, display: ScreenRect) {
+        if let Ok(mut map) = self.0.write() {
+            map.others.retain(|dock| dock.display != display);
+        }
+    }
+
+    /// The icon a window goes into: in the Dock on the window's own display when that display
+    /// has one, else in the main Dock.
     pub fn rect_for_window(&self, win_id: WindowId, app_id: Option<&str>) -> Option<ScreenRect> {
         let map = self.0.read().ok()?;
-        if let Some(&rc) = map.by_window.get(&win_id)
-            && !rc.is_empty()
+        if !map.others.is_empty()
+            && let Some(display) = crate::dpi::display_rect_of_window(win_id)
+            && let Some(dock) = map.others.iter().find(|dock| dock.display == display)
+            && let Some(rc) =
+                icon_in(&dock.by_window, &dock.by_app, dock.pill_center, win_id, app_id)
         {
             return Some(rc);
         }
-        if let Some(id) = app_id
-            && let Some(&rc) = map.by_app.get(&id.to_ascii_lowercase())
-            && !rc.is_empty()
-        {
-            return Some(rc);
-        }
-        if !map.pill_center.is_empty() {
-            return Some(map.pill_center);
-        }
-        None
+        icon_in(&map.by_window, &map.by_app, map.pill_center, win_id, app_id)
     }
 }
 
@@ -405,13 +497,19 @@ impl WorkerHandle {
         self.wake.signal();
     }
 
+    /// Stops the worker, waiting two seconds at most. Called on the Dock's thread: it keeps
+    /// answering what other threads send the Dock meanwhile, or both could wait on each other.
     fn shutdown(&mut self) {
         self.send(WorkerCmd::Shutdown);
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            let deadline = Instant::now() + WORKER_STOP_WAIT;
+            let _ = crate::msg_wait::join_answering_messages(handle, deadline);
         }
     }
 }
+
+/// How long stopping the worker waits for it before leaving it to end on its own.
+const WORKER_STOP_WAIT: Duration = Duration::from_secs(2);
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
@@ -738,6 +836,7 @@ fn worker_main(
     let mut recently_dock_minimized: HashMap<isize, Instant> = HashMap::new();
     let mut recently_restored: HashMap<isize, Instant> = HashMap::new();
     let mut active_fg_hwnd: isize = 0;
+    let mut pending_launch: Option<launch::PendingLaunch> = None;
     let mut next_frame_at: Option<Instant> = None;
     let mut force_immediate_frame = false;
     let mut last_stale_evict = Instant::now();
@@ -949,12 +1048,62 @@ fn worker_main(
             break;
         }
 
+        // The Dock's glass must never see a copy of itself on the overlay (`shell_glass`).
+        renderer.set_shell_glass(targets.glass());
+        // ...nor a Genie going into it (`sync_glass_exclusion`).
+        renderer.set_glass_capture(targets.glass_capture());
+
         // 4. Drain WinEvent hooks delivered during `pump_messages()`.
         //    Defer `HookEvent::Hide` to after the batch so same-batch `MinimizeStart`, `Cloaked`,
         //    `Show`, `Uncloaked`, or `Destroy` update state first.
         hook_events.clear();
         batch_hides.clear();
         drain_hook_events(&mut hook_events);
+        // 4a. A Mako app's window about to show asks for the cover itself (`opening.rs`):
+        //     put it up now, then let the app show the window.
+        for raw in opening::drain_requests() {
+            let covered = cover_opening_mako_window(raw, &settings, &mut pending_launch, &mut renderer);
+            opening::reply(raw, covered);
+            if covered {
+                next_frame_at = Some(Instant::now() + frame_period);
+                force_immediate_frame = false;
+            }
+        }
+        // 4b. That window shows under the cover: grow it in over the cover (see `launch.rs`).
+        if let Some(pending) = pending_launch.as_ref() {
+            let shown = hook_events.iter().position(|ev| {
+                matches!(*ev, HookEvent::Show(raw) if launched_window_shown(raw, pending, &mut registry))
+            });
+            if let Some(i) = shown {
+                let HookEvent::Show(raw) = hook_events.remove(i) else {
+                    unreachable!("matched a Show above");
+                };
+                if show_launched_window(
+                    raw,
+                    pending,
+                    &winrt_device,
+                    &wake,
+                    &mut registry,
+                    &mut in_flight,
+                    &mut cache,
+                    &cached_hwnds,
+                    &mut renderer,
+                ) {
+                    next_frame_at = Some(Instant::now() + frame_period);
+                    force_immediate_frame = false;
+                }
+                pending_launch = None;
+            } else if pending.expired(Instant::now()) {
+                capture_log(&format!(
+                    "launch: gave up awaiting app={} hwnd={:#x} (it did not show)",
+                    pending.app_id, pending.hwnd
+                ));
+                pending_launch = None;
+                if renderer.take_launch_cover().is_some() {
+                    renderer.hide_if_idle();
+                }
+            }
+        }
         // An app minimizing, hiding or closing its window on its own: save what the live capture
         // last saw of it before anything reads the snapshot.
         if let Some(cap) = live.as_mut()
@@ -1043,8 +1192,11 @@ fn worker_main(
         }
 
         // 5. Process deferred foreground snapshot settle (120 ms after focus change).
+        //    Starting a capture session costs this thread tens of milliseconds: never while the
+        //    overlay is animating (bringing a window forward changes the foreground mid-way).
         if let Some((raw, due)) = deferred_fg_capture
             && now >= due
+            && !renderer.has_active()
         {
             deferred_fg_capture = None;
             schedule_cache_refresh(
@@ -1056,7 +1208,8 @@ fn worker_main(
             );
         }
 
-        // 5b. Keep the live capture on the foreground window and its snapshot fresh.
+        // 5b. Keep the live capture on the foreground window and its snapshot fresh (it follows
+        //     a foreground change once the overlay is done, for the same reason).
         tend_live_capture(
             &mut live,
             active_fg_hwnd,
@@ -1511,6 +1664,80 @@ fn finish_cache_refresh_now(
     in_flight.swap_remove(idx);
 }
 
+/// A window's first drawn frame after it showed (see [`capture_shown_window`]).
+struct ShownWindowFrame {
+    texture: Option<GpuTexture>,
+    /// Frames that came before it with nothing drawn in their middle.
+    empty_frames: u32,
+    /// How much of the middle of the last frame looked at is drawn, 0 to 1.
+    coverage: f32,
+}
+
+/// Below this share of drawn pixels in its middle a window frame counts as not drawn yet.
+const DRAWN_COVERAGE: f32 = 0.02;
+
+/// Like [`finish_cache_refresh_now`] for a window that just showed: its first capture can come
+/// before DWM has its content (fully transparent), so frames are taken until one has something
+/// drawn, or `wait` runs out. The drawn frame goes into the cache.
+fn capture_shown_window(
+    raw: isize,
+    wait: Duration,
+    in_flight: &mut Vec<InFlightCapture>,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &OverlayRenderer,
+) -> ShownWindowFrame {
+    let mut out = ShownWindowFrame {
+        texture: None,
+        empty_frames: 0,
+        coverage: 0.0,
+    };
+    let Some(idx) = in_flight
+        .iter()
+        .position(|c| matches!(c.purpose, CapturePurpose::CacheRefresh { hwnd, .. } if hwnd == raw))
+    else {
+        return out;
+    };
+    let CapturePurpose::CacheRefresh { win_rc, ext_rc, .. } = in_flight[idx].purpose else {
+        return out;
+    };
+    let device = renderer.dcomp().device().clone();
+    let context = renderer.dcomp().immediate_context().clone();
+    let deadline = Instant::now() + wait;
+    if let Some(session) = in_flight[idx].win_session.as_ref() {
+        while Instant::now() < deadline {
+            let Some(frame) = session.try_take_frame() else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) else {
+                continue;
+            };
+            out.coverage = capture::frame_coverage(&device, &context, &tex).unwrap_or(1.0);
+            if out.coverage < DRAWN_COVERAGE {
+                out.empty_frames += 1;
+                continue;
+            }
+            let now = Instant::now();
+            cache.insert(
+                raw,
+                CachedSnapshot {
+                    texture: tex.clone(),
+                    extended_bounds: ext_rc,
+                    is_minimized: false,
+                    captured_at: now,
+                    last_used_at: now,
+                },
+            );
+            sync_cached_hwnd_set(cached_hwnds, cache);
+            out.texture = Some(tex);
+            break;
+        }
+    }
+    in_flight.swap_remove(idx);
+    out
+}
+
 /// A caption click or shortcut is about to minimize or close `raw`: makes sure its snapshot
 /// shows it as it is now (finishing the capture started on the press, or taking one, waiting
 /// at most `capture_wait`), then holds the animation's first frame over it. `None` is a click
@@ -1772,6 +1999,7 @@ fn handle_hook_event(
     force_immediate_frame: &mut bool,
 ) {
     match ev {
+        // Handled (or dropped) with the Dock launch it belongs to, before this runs.
         HookEvent::Foreground(raw) => {
             let hwnd = HWND(raw as *mut c_void);
             if registry.refresh_if_eligible(hwnd).is_some() {
@@ -2190,6 +2418,11 @@ fn tend_live_capture(
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
     renderer: &OverlayRenderer,
 ) {
+    // Closing and opening capture sessions stalls this thread for tens of milliseconds: an
+    // animation on screen would drop frames (an activation always moves the foreground).
+    if renderer.has_active() {
+        return;
+    }
     let wanted = (settings.genie_active() || settings.top_scale_active()) && active_fg_hwnd != 0;
     let fg = HWND(active_fg_hwnd as *mut c_void);
     // SAFETY: Read-only window state queries.
@@ -2727,6 +2960,114 @@ fn start_open_animation(
     true
 }
 
+/// A Mako app asked for the cover before showing `raw` (see `opening.rs`). Puts it up and
+/// awaits that window. Returns whether the cover is up.
+fn cover_opening_mako_window(
+    raw: isize,
+    settings: &WindowAnimationSettings,
+    pending_launch: &mut Option<launch::PendingLaunch>,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    let hwnd = HWND(raw as *mut c_void);
+    let refuse = |why: &str| {
+        capture_log(&format!("launch: hwnd={raw:#x} asked for a cover, not covered: {why}"));
+        false
+    };
+    if !settings.top_scale_active() {
+        return refuse("window animations are off");
+    }
+    if !launch::is_opening_mako_window(hwnd, std::process::id()) {
+        return refuse("not a hidden Mako app window");
+    }
+    if renderer.has_launch_cover() {
+        return refuse("another window is being covered");
+    }
+    let pending = launch::PendingLaunch::new(raw, hooks::resolve_window_app_id(hwnd), Instant::now());
+    if !launch::cover(raw, &pending, renderer) {
+        return false;
+    }
+    *pending_launch = Some(pending);
+    true
+}
+
+/// Whether `raw`, just shown, is the covered window (and is now known).
+fn launched_window_shown(
+    raw: isize,
+    pending: &launch::PendingLaunch,
+    registry: &mut KnownWindowRegistry,
+) -> bool {
+    let hwnd = HWND(raw as *mut c_void);
+    // Matched by its process before anything is recorded about it, so other apps' windows
+    // go on to the usual `Show` handling untouched.
+    if raw != pending.hwnd || !hooks::is_eligible_anim_window(hwnd, std::process::id()) {
+        return false;
+    }
+    registry
+        .refresh_if_eligible(hwnd)
+        .is_some_and(|meta| !meta.is_minimized)
+}
+
+/// The covered window is on screen (under the cover, if it is still up): capture
+/// its first frame and grow it in over the cover, or let it be. Returns whether it animates.
+#[allow(clippy::too_many_arguments)]
+fn show_launched_window(
+    raw: isize,
+    pending: &launch::PendingLaunch,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    registry: &mut KnownWindowRegistry,
+    in_flight: &mut Vec<InFlightCapture>,
+    cache: &mut SnapshotCache,
+    cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    let hwnd = HWND(raw as *mut c_void);
+    let shown_at = Instant::now();
+    let cover = renderer.take_launch_cover();
+    let window = extended_frame_bounds(hwnd);
+    let plan = match window {
+        Some(window)
+            if !is_fullscreen_or_game(hwnd, window, monitor_bounds_for_hwnd(hwnd)) =>
+        {
+            launch::plan_show(cover.as_ref().map(|c| c.2), window)
+        }
+        _ => launch::ShowPlan::Plain("fullscreen or no frame bounds"),
+    };
+    schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+    let (launch::ShowPlan::Animate, Some(window), Some((_, screen, cover_rect, monitor))) =
+        (&plan, window, cover)
+    else {
+        if let launch::ShowPlan::Plain(reason) = plan {
+            capture_log(&format!(
+                "launch: app={} hwnd={raw:#x} opened plain: {reason}",
+                pending.app_id
+            ));
+        }
+        renderer.hide_if_idle();
+        return false;
+    };
+    let first = capture_shown_window(raw, launch::WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+    let frame = first
+        .texture
+        .filter(|_| extended_frame_bounds(hwnd) == Some(window));
+    let animated = frame.is_some_and(|tex| {
+        launch::animate(raw, window, tex, (screen, cover_rect, monitor), renderer)
+    });
+    capture_log(&format!(
+        "launch: app={} hwnd={raw:#x} showed {} ms after its ask, {}          (first frame after {} ms, {} empty before it, {:.0}% drawn)",
+        pending.app_id,
+        pending.armed_at.elapsed().as_millis(),
+        if animated { "growing in" } else { "opened plain: no drawn frame in time" },
+        shown_at.elapsed().as_millis(),
+        first.empty_frames,
+        first.coverage * 100.0,
+    ));
+    if !animated {
+        renderer.hide_if_idle();
+    }
+    animated
+}
+
 /// How long an activation waits for the window's own fresh frame.
 const ACTIVATE_WINDOW_CAPTURE_WAIT: Duration = Duration::from_millis(50);
 /// Smallest window that animates when brought forward.
@@ -2764,8 +3105,14 @@ fn activate_window(
         return None;
     };
     // A window still coming forward is already in front: drop its animation before copying
-    // the screen (the overlay itself is never in the copy).
+    // the screen, and take the overlay off it (the Dock's glass sees the overlay, so a screen
+    // copy would too). Something else animating (a minimize) would be frozen into the copy.
     renderer.cancel_activations();
+    if !renderer.ready_for_screen_copy() {
+        capture_log(&format!("genie: activate hwnd={raw:#x} plain: another animation is on screen"));
+        on_activate();
+        return None;
+    }
     renderer.prewarm_surface(target.monitor);
     schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
     finish_cache_refresh_now(raw, ACTIVATE_WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
@@ -2912,6 +3259,36 @@ fn sync_cached_hwnd_set(cached_hwnds: &Arc<RwLock<HashSet<isize>>>, cache: &Snap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_goes_into_its_own_icon_then_its_apps_then_the_dock() {
+        let own = ScreenRect::new(10, 900, 48, 48);
+        let app = ScreenRect::new(70, 900, 48, 48);
+        let middle = ScreenRect::new(500, 900, 48, 48);
+        let by_window = HashMap::from([(WindowId(1), own)]);
+        let by_app = HashMap::from([("code".to_string(), app)]);
+        let icon = |win, app_id| icon_in(&by_window, &by_app, middle, WindowId(win), app_id);
+        assert_eq!(icon(1, Some("code")), Some(own));
+        assert_eq!(icon(2, Some("Code")), Some(app), "app ids match in any case");
+        assert_eq!(icon(2, None), Some(middle));
+        assert_eq!(
+            icon_in(&by_window, &by_app, ScreenRect::default(), WindowId(2), None),
+            None,
+            "a Dock not laid out yet has nowhere to go"
+        );
+    }
+
+    #[test]
+    fn the_docks_on_other_displays_come_and_go() {
+        let targets = DockIconTargets::new();
+        let second = ScreenRect::new(1920, 0, 2560, 1440);
+        let icon = ScreenRect::new(2000, 1380, 48, 48);
+        targets.update_other(second, HashMap::new(), HashMap::new(), icon);
+        targets.update_other(second, HashMap::new(), HashMap::new(), icon);
+        assert_eq!(targets.0.read().unwrap().others.len(), 1, "one entry per display");
+        targets.remove_other(second);
+        assert!(targets.0.read().unwrap().others.is_empty());
+    }
 
     #[test]
     fn a_window_counts_as_covered_only_by_a_real_overlap() {

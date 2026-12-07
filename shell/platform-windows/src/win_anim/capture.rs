@@ -16,9 +16,10 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
-    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, ID3D11Device,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_GENERATE_MIPS,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+    D3D11_USAGE_STAGING, ID3D11Device,
     ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
@@ -527,6 +528,70 @@ pub(crate) fn compute_window_crop_box(
 }
 
 /// Copies the visible extended-frame sub-rectangle of a WGC frame into an owned GPU texture.
+/// Side of the square read back from the middle of a window frame by [`frame_coverage`].
+const COVERAGE_PATCH: u32 = 48;
+
+/// How much of the middle of a captured window frame has anything drawn (alpha above zero),
+/// from 0 to 1. A window's first capture right after it shows can come before DWM has its
+/// content: then it is fully transparent. Reads back a small patch (blocks on the GPU copy).
+pub(crate) fn frame_coverage(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    tex: &GpuTexture,
+) -> Option<f32> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: Read-only D3D11 texture descriptor query.
+    unsafe { tex._texture.GetDesc(&mut desc) };
+    let w = COVERAGE_PATCH.min(desc.Width);
+    let h = COVERAGE_PATCH.min(desc.Height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (left, top) = ((desc.Width - w) / 2, (desc.Height - h) / 2);
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: desc.Format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let patch = D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right: left + w,
+        bottom: top + h,
+        back: 1,
+    };
+    // SAFETY: Copies mip 0's middle into a CPU-readable texture, maps it, reads it, unmaps it.
+    unsafe {
+        let mut staging = None;
+        device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).ok()?;
+        let staging = staging?;
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &tex._texture, 0, Some(&patch));
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+        let mut drawn = 0usize;
+        for row in 0..h as usize {
+            let line = std::slice::from_raw_parts(
+                mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize),
+                w as usize * 4,
+            );
+            drawn += line.chunks_exact(4).filter(|px| px[3] > 0).count();
+        }
+        context.Unmap(&staging, 0);
+        Some(drawn as f32 / (w * h) as f32)
+    }
+}
+
 pub(crate) fn copy_window_frame_to_gpu(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
@@ -753,6 +818,23 @@ pub(crate) fn monitor_bounds_for_hwnd(hwnd: HWND) -> ScreenRect {
     // SAFETY: Read-only monitor bounds lookup for `hwnd`.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     monitor_bounds_from_hmonitor(hmon)
+}
+
+/// The work area (the monitor minus reserved strips: the Dock, the taskbar) of the monitor
+/// nearest `hwnd`.
+pub(crate) fn work_area_for_hwnd(hwnd: HWND) -> ScreenRect {
+    // SAFETY: Read-only monitor lookup for `hwnd`.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is initialized to exact struct size.
+    if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
+        let r = info.rcWork;
+        return ScreenRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    }
+    crate::dpi::primary_monitor_metrics().work_area
 }
 
 pub(crate) fn monitor_bounds_for_rect(rect: ScreenRect) -> ScreenRect {

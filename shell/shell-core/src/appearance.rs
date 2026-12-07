@@ -391,7 +391,7 @@ const fn default_true() -> bool {
     true
 }
 
-/// User-configurable GPU window transition animations controlled from `Settings -> Appearance`.
+/// User-configurable GPU window transition animations controlled from `Settings -> Desktop & Dock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowAnimationSettings {
     #[serde(default = "default_true")]
@@ -426,12 +426,113 @@ impl WindowAnimationSettings {
     }
 }
 
+/// Dock options controlled from `Settings -> Desktop & Dock`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DockPreferences {
+    /// Resting icon size, in points.
+    #[serde(default = "DockPreferences::default_icon_size")]
+    pub icon_size: f32,
+    /// How much the icon under the pointer grows (`1.0` = magnification off).
+    #[serde(default = "DockPreferences::default_magnification")]
+    pub magnification: f32,
+    /// Bounce the icon of an app while it launches.
+    #[serde(default = "default_true")]
+    pub animate_launch: bool,
+    /// Dots under the icons of running apps.
+    #[serde(default = "default_true")]
+    pub show_indicators: bool,
+    /// Automatically hide and show the Dock.
+    #[serde(default)]
+    pub hide_mode: crate::dock_visibility::DockHideMode,
+    /// Which displays have a Dock.
+    #[serde(default)]
+    pub displays: crate::display::DockDisplays,
+    /// Which running apps each Dock shows when every display has one.
+    #[serde(default)]
+    pub apps_scope: crate::display::DockAppsScope,
+    /// How long the pointer rests at the Dock's edge before a hidden Dock comes back, in
+    /// milliseconds: `0` brings it back the moment the pointer touches the edge.
+    #[serde(default)]
+    pub reveal_delay_ms: u32,
+}
+
+impl DockPreferences {
+    pub const MIN_ICON_SIZE: f32 = 32.0;
+    pub const MAX_ICON_SIZE: f32 = 72.0;
+    pub const MIN_MAGNIFICATION: f32 = 1.0;
+    pub const MAX_MAGNIFICATION: f32 = 2.25;
+    /// The longest `reveal_delay_ms` Settings offers.
+    pub const MAX_REVEAL_DELAY_MS: u32 = 1_000;
+
+    const fn default_icon_size() -> f32 {
+        48.0
+    }
+
+    const fn default_magnification() -> f32 {
+        1.75
+    }
+
+    pub fn clamp_icon_size(size: f32) -> f32 {
+        if size.is_finite() {
+            size.clamp(Self::MIN_ICON_SIZE, Self::MAX_ICON_SIZE)
+        } else {
+            Self::default_icon_size()
+        }
+    }
+
+    pub fn clamp_magnification(magnification: f32) -> f32 {
+        if magnification.is_finite() {
+            magnification.clamp(Self::MIN_MAGNIFICATION, Self::MAX_MAGNIFICATION)
+        } else {
+            Self::default_magnification()
+        }
+    }
+
+    /// The same preferences with sizes inside what the Dock can draw.
+    pub fn sanitize(self) -> Self {
+        Self {
+            icon_size: Self::clamp_icon_size(self.icon_size),
+            magnification: Self::clamp_magnification(self.magnification),
+            reveal_delay_ms: self.reveal_delay_ms.min(Self::MAX_REVEAL_DELAY_MS),
+            ..self
+        }
+    }
+
+    /// How long the pointer rests at the edge before a hidden Dock comes back.
+    pub fn reveal_delay(self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(
+            self.reveal_delay_ms.min(Self::MAX_REVEAL_DELAY_MS),
+        ))
+    }
+
+    pub fn magnifies(self) -> bool {
+        self.magnification > Self::MIN_MAGNIFICATION + 0.005
+    }
+}
+
+impl Default for DockPreferences {
+    fn default() -> Self {
+        Self {
+            icon_size: Self::default_icon_size(),
+            magnification: Self::default_magnification(),
+            animate_launch: true,
+            show_indicators: true,
+            hide_mode: crate::dock_visibility::DockHideMode::Never,
+            displays: crate::display::DockDisplays::Main,
+            apps_scope: crate::display::DockAppsScope::AllDisplays,
+            reveal_delay_ms: 0,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Appearance {
     pub interface: InterfaceTheme,
     pub accent: AccentColor,
     pub glass: GlassProfile,
     pub animations: WindowAnimationSettings,
+    #[serde(default)]
+    pub dock: DockPreferences,
 }
 
 impl Appearance {

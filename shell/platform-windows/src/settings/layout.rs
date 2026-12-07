@@ -1,8 +1,183 @@
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
-use shell_core::{AccentColor, GlassMode, GlassParameter, GlassPreset, InterfaceTheme};
+use shell_core::{
+    AccentColor, Appearance, DockAppsScope, DockDisplays, DockHideMode, DockPreferences, GlassMode,
+    GlassParameter, GlassPreset, InterfaceTheme,
+};
 use shell_ui::RectF;
 
 use super::glyphs::SidebarGlyph;
+
+/// The panes Settings can show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Page {
+    #[default]
+    Appearance,
+    DesktopDock,
+}
+
+impl Page {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::DesktopDock => "Desktop & Dock",
+        }
+    }
+
+    fn from_title(title: &str) -> Option<Self> {
+        [Self::Appearance, Self::DesktopDock]
+            .into_iter()
+            .find(|page| page.title() == title)
+    }
+}
+
+/// A slider: one of the Liquid Glass parameters, one of the Dock's sizes, or how long a hidden
+/// Dock waits at its edge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SliderId {
+    Glass(GlassParameter),
+    DockSize,
+    DockMagnification,
+    DockRevealDelay,
+}
+
+/// The steps of `SliderId::DockRevealDelay`, in milliseconds (also one arrow key press).
+const REVEAL_DELAY_STEP_MS: f32 = 25.0;
+
+impl SliderId {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Glass(parameter) => parameter.label(),
+            Self::DockSize => "Size",
+            Self::DockMagnification => "Magnification",
+            Self::DockRevealDelay => "Delay before showing",
+        }
+    }
+
+    /// Whether the slider changes anything with the other settings as they are (it is drawn
+    /// dimmed otherwise, and still moves).
+    pub fn matters(self, appearance: &Appearance) -> bool {
+        match self {
+            // Only a Dock that hides comes back from its edge.
+            Self::DockRevealDelay => appearance.dock.hide_mode != DockHideMode::Never,
+            _ => true,
+        }
+    }
+
+    /// Where the knob sits, 0..=1.
+    pub fn fraction(self, appearance: &Appearance, os_dark: bool) -> f32 {
+        let dock = appearance.dock;
+        match self {
+            Self::Glass(parameter) => {
+                parameter.fraction(appearance.glass, appearance.glass_mode(os_dark))
+            }
+            Self::DockSize => {
+                (dock.icon_size - DockPreferences::MIN_ICON_SIZE)
+                    / (DockPreferences::MAX_ICON_SIZE - DockPreferences::MIN_ICON_SIZE)
+            }
+            Self::DockMagnification => {
+                (dock.magnification - DockPreferences::MIN_MAGNIFICATION)
+                    / (DockPreferences::MAX_MAGNIFICATION - DockPreferences::MIN_MAGNIFICATION)
+            }
+            Self::DockRevealDelay => {
+                dock.reveal_delay_ms as f32 / DockPreferences::MAX_REVEAL_DELAY_MS as f32
+            }
+        }
+        .clamp(0.0, 1.0)
+    }
+
+    pub fn set_fraction(self, appearance: &mut Appearance, fraction: f32) {
+        let fraction = fraction.clamp(0.0, 1.0);
+        let dock = &mut appearance.dock;
+        match self {
+            Self::Glass(parameter) => parameter.set_fraction(&mut appearance.glass, fraction),
+            // Whole points, as the macOS slider steps.
+            Self::DockSize => {
+                dock.icon_size = (DockPreferences::MIN_ICON_SIZE
+                    + fraction * (DockPreferences::MAX_ICON_SIZE - DockPreferences::MIN_ICON_SIZE))
+                    .round();
+            }
+            Self::DockMagnification => {
+                let range = DockPreferences::MAX_MAGNIFICATION - DockPreferences::MIN_MAGNIFICATION;
+                dock.magnification =
+                    ((DockPreferences::MIN_MAGNIFICATION + fraction * range) * 100.0).round()
+                        / 100.0;
+            }
+            Self::DockRevealDelay => {
+                let ms = fraction * DockPreferences::MAX_REVEAL_DELAY_MS as f32;
+                dock.reveal_delay_ms =
+                    ((ms / REVEAL_DELAY_STEP_MS).round() * REVEAL_DELAY_STEP_MS) as u32;
+            }
+        }
+    }
+
+    /// What the two ends of the track mean, written under them as macOS does.
+    pub const fn captions(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Glass(GlassParameter::Tint) => ("Clear", "Tinted"),
+            Self::Glass(GlassParameter::Blur) => ("Sharp", "Frosted"),
+            Self::Glass(GlassParameter::Saturation) => ("Muted", "Vivid"),
+            Self::Glass(GlassParameter::Refraction) => ("Flat", "Strong"),
+            Self::Glass(GlassParameter::Bevel) => ("Thin", "Wide"),
+            Self::Glass(GlassParameter::Dispersion) => ("None", "Prismatic"),
+            Self::Glass(GlassParameter::Rim) => ("Soft", "Bright"),
+            Self::Glass(GlassParameter::Shadow) => ("None", "Deep"),
+            Self::DockSize => ("Small", "Large"),
+            Self::DockMagnification => ("Off", "Large"),
+            Self::DockRevealDelay => ("Instant", "1 s"),
+        }
+    }
+
+    /// The value shown at the end of the row.
+    pub fn value_text(self, appearance: &Appearance, os_dark: bool) -> String {
+        match self {
+            Self::Glass(parameter) => {
+                let value = parameter.value(appearance.glass, appearance.glass_mode(os_dark));
+                match parameter {
+                    GlassParameter::Bevel => format!("{value:.0}"),
+                    GlassParameter::Blur => format!("{value:.2}"),
+                    _ => format!("{:.0}%", value * 100.0),
+                }
+            }
+            Self::DockSize => format!("{:.0} pt", appearance.dock.icon_size),
+            Self::DockMagnification if !appearance.dock.magnifies() => "Off".to_string(),
+            Self::DockMagnification => format!("{:.2}\u{d7}", appearance.dock.magnification),
+            Self::DockRevealDelay if appearance.dock.reveal_delay_ms == 0 => "Instant".to_string(),
+            Self::DockRevealDelay => format!("{} ms", appearance.dock.reveal_delay_ms),
+        }
+    }
+}
+
+/// How windows minimize into the Dock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum MinimizeEffect {
+    Genie,
+    Scale,
+}
+
+/// macOS options Mako does not have yet: drawn (dimmed) so the pane reads complete, never
+/// interactive.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Unavailable {
+    PositionLeft,
+    PositionBottom,
+    PositionRight,
+    TitleBarZoom,
+    TitleBarMinimize,
+    MinimizeIntoIcon,
+    Recents,
+}
+
+impl Unavailable {
+    /// What Mako does today, shown as the (fixed) choice.
+    pub const fn is_on(self) -> bool {
+        matches!(self, Self::PositionBottom | Self::TitleBarZoom)
+    }
+
+    /// Whether the option is drawn as a switch (the rest are segments).
+    pub const fn is_switch(self) -> bool {
+        matches!(self, Self::MinimizeIntoIcon | Self::Recents)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Control {
@@ -12,10 +187,53 @@ pub(super) enum Control {
     Tint(AccentColor),
     Preset(GlassPreset),
     Reset,
-    Slider(GlassParameter),
+    Slider(SliderId),
     ToggleAnimations,
-    ToggleGenie,
     ToggleTopScale,
+    Minimize(MinimizeEffect),
+    ToggleLaunchBounce,
+    ToggleIndicators,
+    Unavailable(Unavailable),
+    /// `Automatically hide the Dock` (macOS: "Automatically hide and show the Dock").
+    DockHide(DockHideMode),
+    /// `Show Dock on`: the main display or every display.
+    DockDisplays(DockDisplays),
+    /// `Show apps from`: what each display's Dock lists.
+    DockApps(DockAppsScope),
+}
+
+/// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum NavButton {
+    Back,
+    Forward,
+}
+
+impl Control {
+    /// A switch's state, `(on, dimmed)`: `None` for controls that are not switches.
+    pub fn toggle_state(self, appearance: &Appearance) -> Option<(bool, bool)> {
+        let anims = appearance.animations;
+        let dock = appearance.dock;
+        Some(match self {
+            Self::ToggleAnimations => (anims.enabled, false),
+            Self::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
+            Self::ToggleLaunchBounce => (dock.animate_launch, false),
+            Self::ToggleIndicators => (dock.show_indicators, false),
+            Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
+            _ => return None,
+        })
+    }
+}
+
+/// Size of the iOS 26 / Tahoe switch: a capsule track holding a capsule knob.
+pub(super) mod switch {
+    pub const TRACK_WIDTH: f32 = 50.0;
+    pub const TRACK_HEIGHT: f32 = 24.0;
+    pub const KNOB_WIDTH: f32 = 30.0;
+    pub const KNOB_HEIGHT: f32 = 20.0;
+    pub const INSET: f32 = 2.0;
+    /// How far the knob's centre travels from off to on.
+    pub const TRAVEL: f32 = TRACK_WIDTH - INSET * 2.0 - KNOB_WIDTH;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,7 +249,8 @@ pub(super) enum CardKind {
     Theme,
     GlassOptions,
     Material,
-    WindowAnimations,
+    Dock,
+    Windows,
 }
 
 #[derive(Clone)]
@@ -39,6 +258,8 @@ pub(super) struct SidebarRow {
     pub label: &'static str,
     pub glyph: SidebarGlyph,
     pub color: u32,
+    /// The pane this row opens, when Settings has it.
+    pub page: Option<Page>,
     pub active: bool,
     pub rect: RectF,
 }
@@ -52,7 +273,7 @@ pub(super) struct TileChoice {
 
 #[derive(Clone, Copy)]
 pub(super) struct SliderRow {
-    pub parameter: GlassParameter,
+    pub id: SliderId,
     pub rect: RectF,
     pub divider: bool,
 }
@@ -64,6 +285,18 @@ pub(super) struct ToggleRow {
     pub subtitle: &'static str,
     pub rect: RectF,
     pub divider: bool,
+    pub enabled: bool,
+}
+
+/// A row with a label and a segmented control on its right.
+#[derive(Clone)]
+pub(super) struct SegmentedRow {
+    pub label: &'static str,
+    pub rect: RectF,
+    pub track: RectF,
+    pub segments: Vec<(Control, &'static str, RectF)>,
+    pub divider: bool,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +314,7 @@ pub(super) struct ColorRow {
 }
 
 pub(super) struct Layout {
+    pub page: Page,
     pub scale: f32,
     pub compact: bool,
     pub sidebar: RectF,
@@ -92,6 +326,9 @@ pub(super) struct Layout {
     pub sidebar_rows: Vec<SidebarRow>,
     pub pane: RectF,
     pub nav_pill: RectF,
+    /// The pill's Back and Forward halves.
+    pub nav_back: RectF,
+    pub nav_forward: RectF,
     pub title: RectF,
     pub viewport: RectF,
     pub sections: Vec<(&'static str, RectF)>,
@@ -105,6 +342,7 @@ pub(super) struct Layout {
     pub colors: Vec<ColorRow>,
     pub sliders: Vec<SliderRow>,
     pub toggles: Vec<ToggleRow>,
+    pub segmented: Vec<SegmentedRow>,
     pub controls: Vec<(Control, RectF)>,
     pub scroll: f32,
     pub max_scroll: f32,
@@ -149,7 +387,7 @@ const SIDEBAR_GROUPS: [&[SidebarEntry]; 3] = [
 ];
 
 impl Layout {
-    pub fn new(width: u32, height: u32, scale: f32, scroll: f32) -> Self {
+    pub fn new(width: u32, height: u32, scale: f32, scroll: f32, page: Page) -> Self {
         let w = width as f32 / scale;
         let h = height as f32 / scale;
         let compact = w < 560.0;
@@ -229,11 +467,13 @@ impl Layout {
                 color,
             } in group.iter()
             {
+                let row_page = Page::from_title(label);
                 sidebar_rows.push(SidebarRow {
                     label,
                     glyph: *glyph,
                     color: *color,
-                    active: *label == "Appearance",
+                    page: row_page,
+                    active: row_page == Some(page),
                     rect: snap(RectF::new(
                         sidebar.x + 8.0 * scale,
                         row_y,
@@ -257,6 +497,14 @@ impl Layout {
             RectF::new(pane_x + 6.0, toolbar_center - 16.0, 72.0, 32.0),
             scale,
         );
+        let nav_half = (nav_pill.width * 0.5).round();
+        let nav_back = RectF::new(nav_pill.x, nav_pill.y, nav_half, nav_pill.height);
+        let nav_forward = RectF::new(
+            nav_pill.x + nav_half,
+            nav_pill.y,
+            nav_pill.width - nav_half,
+            nav_pill.height,
+        );
         let title = pixels(
             RectF::new(
                 pane_x + 92.0,
@@ -279,193 +527,334 @@ impl Layout {
         let mut colors = Vec::with_capacity(2);
         let mut sliders = Vec::with_capacity(8);
 
-        let card_pad = 14.0;
+        let card_pad = 16.0;
         let inner_x = content_x + card_pad;
         let inner_w = (card_w - card_pad * 2.0).max(1.0);
-        let appearance_top = 68.0;
-        let mut y = appearance_top + 12.0;
-        let stacked = inner_w < 290.0;
-        let tile_gap = 8.0;
-        let right = inner_x + inner_w;
-        let preview_width = if stacked {
-            inner_w
-        } else {
-            (inner_w - 115.0).min(258.0)
-        };
-        let preview_x = right - preview_width;
-        let tile_w = ((preview_width - tile_gap * 2.0) / 3.0).max(1.0);
-        let tile_h = (tile_w * 0.65).min(50.0);
-        let label_width = if stacked {
-            inner_w
-        } else {
-            preview_x - inner_x - 10.0
-        };
-        sections.push(("Appearance", RectF::new(inner_x, y, label_width, 20.0)));
-        let tile_y = y + if stacked { 24.0 } else { 0.0 };
-        for (index, theme) in InterfaceTheme::ALL.into_iter().enumerate() {
-            let x = preview_x + index as f32 * (tile_w + tile_gap);
-            interface.push(TileChoice {
-                control: Control::Interface(theme),
-                tile: RectF::new(x, tile_y, tile_w, tile_h),
-                label: RectF::new(x, tile_y + tile_h + 2.0, tile_w, 16.0),
+        let mut appearance_divider = RectF::new(0.0, 0.0, 0.0, 0.0);
+        let mut hero = RectF::new(0.0, 0.0, 0.0, 0.0);
+        let mut preset_track = RectF::new(0.0, 0.0, 0.0, 0.0);
+        let mut toggles: Vec<ToggleRow> = Vec::with_capacity(8);
+        let mut segmented: Vec<SegmentedRow> = Vec::with_capacity(3);
+        let y = if page == Page::Appearance {
+            let appearance_top = 68.0;
+            let mut y = appearance_top + 12.0;
+            let stacked = inner_w < 290.0;
+            let tile_gap = 8.0;
+            let right = inner_x + inner_w;
+            let preview_width = if stacked {
+                inner_w
+            } else {
+                (inner_w - 115.0).min(258.0)
+            };
+            let preview_x = right - preview_width;
+            let tile_w = ((preview_width - tile_gap * 2.0) / 3.0).max(1.0);
+            let tile_h = (tile_w * 0.65).min(50.0);
+            let label_width = if stacked {
+                inner_w
+            } else {
+                preview_x - inner_x - 10.0
+            };
+            sections.push(("Appearance", RectF::new(inner_x, y, label_width, 20.0)));
+            let tile_y = y + if stacked { 24.0 } else { 0.0 };
+            for (index, theme) in InterfaceTheme::ALL.into_iter().enumerate() {
+                let x = preview_x + index as f32 * (tile_w + tile_gap);
+                interface.push(TileChoice {
+                    control: Control::Interface(theme),
+                    tile: RectF::new(x, tile_y, tile_w, tile_h),
+                    label: RectF::new(x, tile_y + tile_h + 2.0, tile_w, 16.0),
+                });
+            }
+            y = tile_y + tile_h + 32.0;
+            appearance_divider = RectF::new(inner_x, y - 7.0, inner_w, 1.0 / scale);
+            sections.push(("Liquid Glass", RectF::new(inner_x, y, label_width, 20.0)));
+            let hero_y = y + if stacked { 24.0 } else { 0.0 };
+            hero = RectF::new(
+                preview_x,
+                hero_y,
+                preview_width,
+                (preview_width * 0.57).min(142.0),
+            );
+            y = hero.bottom() + 9.0;
+            sliders.push(SliderRow {
+                id: SliderId::Glass(GlassParameter::Tint),
+                rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
+                divider: true,
             });
-        }
-        y = tile_y + tile_h + 32.0;
-        let appearance_divider = RectF::new(inner_x, y - 7.0, inner_w, 1.0 / scale);
-        sections.push(("Liquid Glass", RectF::new(inner_x, y, label_width, 20.0)));
-        let hero_y = y + if stacked { 24.0 } else { 0.0 };
-        let hero = RectF::new(
-            preview_x,
-            hero_y,
-            preview_width,
-            (preview_width * 0.57).min(142.0),
-        );
-        y = hero.bottom() + 9.0;
-        sliders.push(SliderRow {
-            parameter: GlassParameter::Tint,
-            rect: RectF::new(inner_x, y, inner_w, 36.0),
-            divider: true,
-        });
-        let appearance_bottom = y + 42.0;
-        cards.push((
-            CardKind::Appearance,
-            RectF::new(
-                content_x,
-                appearance_top,
-                card_w,
-                appearance_bottom - appearance_top,
-            ),
-        ));
-        y = appearance_bottom + 16.0;
-        sections.push(("Theme", RectF::new(content_x, y, card_w, 16.0)));
-        y += 22.0;
-        let theme_top = y;
-        let theme_inner = inner_w;
-        let mut theme_y = theme_top + 8.0;
-        for (kind, label) in [
-            (ColorKind::Accent, "Color"),
-            (ColorKind::Tint, "Tint Color"),
-        ] {
-            let (row, bottom) = color_row(kind, label, inner_x, theme_y, theme_inner, 88.0);
-            colors.push(row);
-            theme_y = bottom;
-        }
-        theme_y += 6.0;
-        cards.push((
-            CardKind::Theme,
-            RectF::new(content_x, theme_top, card_w, theme_y - theme_top),
-        ));
-
-        y = theme_y + 16.0;
-        sections.push(("Glass Options", RectF::new(content_x, y, card_w, 16.0)));
-        let options_top = y + 22.0;
-        y = options_top + 12.0;
-        let (mode_choices, mode_bottom) = tile_grid(
-            &GlassMode::ALL.map(Control::Mode),
-            inner_x,
-            y,
-            inner_w,
-            72.0,
-            12.0,
-            48.0,
-            16.0,
-            10.0,
-        );
-        modes.extend(mode_choices);
-        y = mode_bottom + 10.0;
-        sections.push(("Presets", RectF::new(inner_x, y, inner_w, 16.0)));
-        y += 20.0;
-        // A Tahoe segmented control for the presets, with Reset as its own push button.
-        let reset_w = 64.0;
-        let mut preset_track = RectF::new(inner_x, y, (inner_w - reset_w - 10.0).max(1.0), 24.0);
-        let segments = [
-            GlassPreset::Tahoe,
-            GlassPreset::Crystal,
-            GlassPreset::Frosted,
-            GlassPreset::WetIce,
-        ];
-        let segment_w = (preset_track.width - 4.0) / segments.len() as f32;
-        for (index, preset) in segments.into_iter().enumerate() {
-            presets.push((
-                Control::Preset(preset),
+            let appearance_bottom = y + SLIDER_ROW_HEIGHT + 4.0;
+            cards.push((
+                CardKind::Appearance,
                 RectF::new(
-                    preset_track.x + 2.0 + index as f32 * segment_w,
-                    y + 2.0,
-                    segment_w,
-                    20.0,
+                    content_x,
+                    appearance_top,
+                    card_w,
+                    appearance_bottom - appearance_top,
                 ),
             ));
-        }
-        presets.push((
-            Control::Reset,
-            RectF::new(inner_x + inner_w - reset_w, y, reset_w, 24.0),
-        ));
-        let preset_bottom = preset_track.bottom();
-        let options_bottom = preset_bottom + 12.0;
-        cards.push((
-            CardKind::GlassOptions,
-            RectF::new(content_x, options_top, card_w, options_bottom - options_top),
-        ));
+            y = appearance_bottom + 16.0;
+            sections.push(("Theme", RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let theme_top = y;
+            let theme_inner = inner_w;
+            let mut theme_y = theme_top + 8.0;
+            for (kind, label) in [
+                (ColorKind::Accent, "Color"),
+                (ColorKind::Tint, "Tint Color"),
+            ] {
+                let (row, bottom) = color_row(kind, label, inner_x, theme_y, theme_inner, 88.0);
+                colors.push(row);
+                theme_y = bottom;
+            }
+            theme_y += 6.0;
+            cards.push((
+                CardKind::Theme,
+                RectF::new(content_x, theme_top, card_w, theme_y - theme_top),
+            ));
 
-        y = options_bottom + 16.0;
-        sections.push(("Material", RectF::new(content_x, y, card_w, 16.0)));
-        y += 22.0;
-        let material_top = y;
-        for (index, parameter) in GlassParameter::ALL
-            .into_iter()
-            .filter(|parameter| *parameter != GlassParameter::Tint)
-            .enumerate()
-        {
+            y = theme_y + 16.0;
+            sections.push(("Glass Options", RectF::new(content_x, y, card_w, 18.0)));
+            let options_top = y + 24.0;
+            y = options_top + 12.0;
+            let (mode_choices, mode_bottom) = tile_grid(
+                &GlassMode::ALL.map(Control::Mode),
+                inner_x,
+                y,
+                inner_w,
+                72.0,
+                12.0,
+                48.0,
+                16.0,
+                10.0,
+            );
+            modes.extend(mode_choices);
+            y = mode_bottom + 10.0;
+            sections.push(("Presets", RectF::new(inner_x, y, inner_w, 18.0)));
+            y += 20.0;
+            // A Tahoe segmented control for the presets, with Reset as its own push button.
+            let reset_w = 64.0;
+            preset_track = RectF::new(inner_x, y, (inner_w - reset_w - 10.0).max(1.0), 24.0);
+            let segments = [
+                GlassPreset::Tahoe,
+                GlassPreset::Crystal,
+                GlassPreset::Frosted,
+                GlassPreset::WetIce,
+            ];
+            let segment_w = (preset_track.width - 4.0) / segments.len() as f32;
+            for (index, preset) in segments.into_iter().enumerate() {
+                presets.push((
+                    Control::Preset(preset),
+                    RectF::new(
+                        preset_track.x + 2.0 + index as f32 * segment_w,
+                        y + 2.0,
+                        segment_w,
+                        20.0,
+                    ),
+                ));
+            }
+            presets.push((
+                Control::Reset,
+                RectF::new(inner_x + inner_w - reset_w, y, reset_w, 24.0),
+            ));
+            let preset_bottom = preset_track.bottom();
+            let options_bottom = preset_bottom + 12.0;
+            cards.push((
+                CardKind::GlassOptions,
+                RectF::new(content_x, options_top, card_w, options_bottom - options_top),
+            ));
+
+            y = options_bottom + 16.0;
+            sections.push(("Material", RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let material_top = y;
+            for (index, parameter) in GlassParameter::ALL
+                .into_iter()
+                .filter(|parameter| *parameter != GlassParameter::Tint)
+                .enumerate()
+            {
+                sliders.push(SliderRow {
+                    id: SliderId::Glass(parameter),
+                    rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
+                    divider: index > 0,
+                });
+                y += SLIDER_ROW_HEIGHT;
+            }
+            y += 6.0;
+            cards.push((
+                CardKind::Material,
+                RectF::new(content_x, material_top, card_w, y - material_top),
+            ));
+
+            y
+        } else {
+            let mut y = 68.0;
+            sections.push(("Dock", RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let dock_top = y;
+            y += 4.0;
+            for (index, id) in [SliderId::DockSize, SliderId::DockMagnification]
+                .into_iter()
+                .enumerate()
+            {
+                sliders.push(SliderRow {
+                    id,
+                    rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
+                    divider: index > 0,
+                });
+                y += SLIDER_ROW_HEIGHT;
+            }
+            for (label, enabled, choices) in [
+                (
+                    "Position on screen",
+                    false,
+                    &[
+                        (Control::Unavailable(Unavailable::PositionLeft), "Left"),
+                        (Control::Unavailable(Unavailable::PositionBottom), "Bottom"),
+                        (Control::Unavailable(Unavailable::PositionRight), "Right"),
+                    ][..],
+                ),
+                (
+                    "Minimize windows using",
+                    true,
+                    &[
+                        (Control::Minimize(MinimizeEffect::Genie), "Genie Effect"),
+                        (Control::Minimize(MinimizeEffect::Scale), "Scale Effect"),
+                    ][..],
+                ),
+                (
+                    "Double-click a window\u{2019}s title bar to",
+                    false,
+                    &[
+                        (Control::Unavailable(Unavailable::TitleBarZoom), "Zoom"),
+                        (
+                            Control::Unavailable(Unavailable::TitleBarMinimize),
+                            "Minimize",
+                        ),
+                    ][..],
+                ),
+            ] {
+                let (row, bottom) =
+                    segmented_row(label, choices, inner_x, y, inner_w, enabled, true);
+                segmented.push(row);
+                y = bottom;
+            }
+            let mut add_toggle = |control, label, subtitle: &'static str, y: &mut f32| {
+                let height = if subtitle.is_empty() {
+                    TOGGLE_ROW_HEIGHT
+                } else {
+                    TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
+                };
+                toggles.push(ToggleRow {
+                    control,
+                    label,
+                    subtitle,
+                    rect: RectF::new(inner_x, *y, inner_w, height),
+                    divider: true,
+                    enabled: !matches!(control, Control::Unavailable(_)),
+                });
+                *y += height;
+            };
+            add_toggle(
+                Control::Unavailable(Unavailable::MinimizeIntoIcon),
+                "Minimize windows into application icon",
+                UNAVAILABLE,
+                &mut y,
+            );
+            // macOS has a switch; Mako also hides the Dock only while a window covers it.
+            let (row, bottom) = segmented_row(
+                "Automatically hide the Dock",
+                &DockHideMode::ALL.map(|mode| (Control::DockHide(mode), mode.label())),
+                inner_x,
+                y,
+                inner_w,
+                true,
+                true,
+            );
+            segmented.push(row);
+            y = bottom;
+            // Not on macOS (its delay is a hidden `defaults` key): how long the pointer rests at
+            // the edge before a hidden Dock comes back.
             sliders.push(SliderRow {
-                parameter,
-                rect: RectF::new(inner_x, y, inner_w, 34.0),
-                divider: index > 0,
+                id: SliderId::DockRevealDelay,
+                rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
+                divider: true,
             });
-            y += 34.0;
-        }
-        y += 6.0;
-        cards.push((
-            CardKind::Material,
-            RectF::new(content_x, material_top, card_w, y - material_top),
-        ));
+            y += SLIDER_ROW_HEIGHT;
+            // Not on macOS (its Dock follows the pointer between displays): a Dock on every
+            // display, each with its own apps or all of them.
+            for (label, choices) in [
+                (
+                    "Show Dock on",
+                    &DockDisplays::ALL.map(|d| (Control::DockDisplays(d), d.label()))[..],
+                ),
+                (
+                    "Show apps from",
+                    &DockAppsScope::ALL.map(|s| (Control::DockApps(s), s.label()))[..],
+                ),
+            ] {
+                let (row, bottom) = segmented_row(label, choices, inner_x, y, inner_w, true, true);
+                segmented.push(row);
+                y = bottom;
+            }
+            for (control, label, subtitle) in [
+                (
+                    Control::ToggleLaunchBounce,
+                    "Animate opening applications",
+                    "",
+                ),
+                (
+                    Control::ToggleIndicators,
+                    "Show indicators for open applications",
+                    "",
+                ),
+                (
+                    Control::Unavailable(Unavailable::Recents),
+                    "Show suggested and recent apps in Dock",
+                    UNAVAILABLE,
+                ),
+            ] {
+                add_toggle(control, label, subtitle, &mut y);
+            }
+            y += 6.0;
+            cards.push((
+                CardKind::Dock,
+                RectF::new(content_x, dock_top, card_w, y - dock_top),
+            ));
 
-        y += 16.0;
-        sections.push(("Window Animations", RectF::new(content_x, y, card_w, 16.0)));
-        y += 22.0;
-        let anim_top = y;
-        let mut toggles = Vec::with_capacity(3);
-        let toggle_specs = [
-            (
-                Control::ToggleAnimations,
-                "Window animations",
-                "Hardware-accelerated GPU transitions while Mako Shell is open",
-            ),
-            (
-                Control::ToggleGenie,
-                "Genie effect",
-                "Liquid funnel when minimizing and restoring from the Dock",
-            ),
-            (
-                Control::ToggleTopScale,
-                "Top-to-bottom scale",
-                "Top-anchored scale for opening, closing, and maximizing apps",
-            ),
-        ];
-        for (index, (control, label, subtitle)) in toggle_specs.into_iter().enumerate() {
-            toggles.push(ToggleRow {
-                control,
-                label,
-                subtitle,
-                rect: RectF::new(inner_x, y, inner_w, 40.0),
-                divider: index > 0,
-            });
-            y += 40.0;
-        }
-        y += 6.0;
-        cards.push((
-            CardKind::WindowAnimations,
-            RectF::new(content_x, anim_top, card_w, y - anim_top),
-        ));
+            y += 16.0;
+            sections.push(("Windows", RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let windows_top = y;
+            for (index, (control, label, subtitle)) in [
+                (
+                    Control::ToggleAnimations,
+                    "Window animations",
+                    "Hardware-accelerated GPU transitions while Mako Shell is open",
+                ),
+                (
+                    Control::ToggleTopScale,
+                    "Top-to-bottom scale",
+                    "Top-anchored scale for opening, closing, and maximizing apps",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                toggles.push(ToggleRow {
+                    control,
+                    label,
+                    subtitle,
+                    rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT_WITH_SUBTITLE),
+                    divider: index > 0,
+                    enabled: true,
+                });
+                y += TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            }
+            y += 6.0;
+            cards.push((
+                CardKind::Windows,
+                RectF::new(content_x, windows_top, card_w, y - windows_top),
+            ));
+            y
+        };
 
         let max_scroll = (y + 18.0 - h).max(0.0);
         let scroll = scroll.clamp(0.0, max_scroll);
@@ -507,6 +896,13 @@ impl Layout {
         for row in &mut toggles {
             row.rect = map(row.rect);
         }
+        for row in &mut segmented {
+            row.rect = map(row.rect);
+            row.track = map(row.track);
+            for (_, _, rect) in &mut row.segments {
+                *rect = map(*rect);
+            }
+        }
 
         let mut controls = Vec::with_capacity(42);
         for choice in &interface {
@@ -519,15 +915,28 @@ impl Layout {
         controls.extend(
             sliders
                 .iter()
-                .map(|row| (Control::Slider(row.parameter), row.rect)),
+                .map(|row| (Control::Slider(row.id), row.rect)),
         );
         for row in &colors {
             controls.extend(row.swatches.iter().copied());
         }
-        controls.extend(toggles.iter().map(|row| (row.control, row.rect)));
+        controls.extend(
+            toggles
+                .iter()
+                .filter(|row| row.enabled)
+                .map(|row| (row.control, row.rect)),
+        );
+        for row in segmented.iter().filter(|row| row.enabled) {
+            controls.extend(
+                row.segments
+                    .iter()
+                    .map(|&(control, _, rect)| (control, rect)),
+            );
+        }
         controls.sort_unstable_by_key(|(_, rect)| (rect.y as i32, rect.x as i32));
 
         Self {
+            page,
             scale,
             compact,
             sidebar,
@@ -539,6 +948,8 @@ impl Layout {
             sidebar_rows,
             pane,
             nav_pill,
+            nav_back,
+            nav_forward,
             title,
             viewport,
             sections,
@@ -552,6 +963,7 @@ impl Layout {
             colors,
             sliders,
             toggles,
+            segmented,
             controls,
             scroll,
             max_scroll,
@@ -565,6 +977,25 @@ impl Layout {
             .find_map(|&(control, rect)| rect.contains(x, y).then_some(control))
     }
 
+    /// The pane a sidebar row under the pointer opens.
+    pub fn page_at(&self, x: f32, y: f32) -> Option<Page> {
+        self.sidebar_rows
+            .iter()
+            .find(|row| row.rect.contains(x, y))
+            .and_then(|row| row.page)
+    }
+
+    /// The history button of the toolbar pill under the pointer.
+    pub fn nav_at(&self, x: f32, y: f32) -> Option<NavButton> {
+        if self.nav_back.contains(x, y) {
+            Some(NavButton::Back)
+        } else if self.nav_forward.contains(x, y) {
+            Some(NavButton::Forward)
+        } else {
+            None
+        }
+    }
+
     pub fn window_button(&self, x: f32, y: f32) -> Option<WindowButton> {
         [
             (self.lights.close, WindowButton::Close),
@@ -575,17 +1006,84 @@ impl Layout {
         .find_map(|(rect, button)| rect.contains(x, y).then_some(button))
     }
 
+    /// The switch at the end of a toggle row.
+    pub fn switch_rect(&self, row: RectF) -> RectF {
+        let w = (switch::TRACK_WIDTH * self.scale).round();
+        let h = (switch::TRACK_HEIGHT * self.scale).round();
+        RectF::new(row.right() - w, (row.center_y() - h * 0.5).round(), w, h)
+    }
+
+    /// The rail of a slider row; its `y` is the rail's centre line, which the row's label and
+    /// value share.
     pub fn slider_track(&self, row: RectF) -> RectF {
-        let x = (row.x + (row.width * 0.46).min(190.0 * self.scale)).round();
+        let x = (row.x + (row.width * 0.42).min(190.0 * self.scale)).round();
         let available = row.right() - x;
-        let value_width = (48.0 * self.scale).min(available * 0.35);
+        let value_width = (60.0 * self.scale).min(available * 0.35);
         RectF::new(
             x,
-            row.center_y(),
+            (row.y + SLIDER_RAIL_Y * self.scale).round(),
             (available - value_width).max(1.0).round(),
             3.5 * self.scale,
         )
     }
+}
+
+/// A slider row: label, value and rail on one line, the end captions under the rail.
+const SLIDER_ROW_HEIGHT: f32 = 54.0;
+/// Where the rail runs, down from the top of its row.
+const SLIDER_RAIL_Y: f32 = 21.0;
+const TOGGLE_ROW_HEIGHT: f32 = 42.0;
+const TOGGLE_ROW_HEIGHT_WITH_SUBTITLE: f32 = 54.0;
+
+/// Subtitle of the macOS options Mako does not have yet.
+const UNAVAILABLE: &str = "Not available in Mako yet";
+
+/// A label on the left and a segmented control on the right of one row.
+fn segmented_row(
+    label: &'static str,
+    choices: &[(Control, &'static str)],
+    x: f32,
+    y: f32,
+    width: f32,
+    enabled: bool,
+    divider: bool,
+) -> (SegmentedRow, f32) {
+    let height = 44.0;
+    let track_h = 28.0;
+    let track_w = (choices.len() as f32 * 104.0).min(width * 0.56);
+    let track = RectF::new(
+        x + width - track_w,
+        y + (height - track_h) * 0.5,
+        track_w,
+        track_h,
+    );
+    let segment_w = (track.width - 4.0) / choices.len() as f32;
+    let segments = choices
+        .iter()
+        .enumerate()
+        .map(|(index, &(control, text))| {
+            (
+                control,
+                text,
+                RectF::new(
+                    track.x + 2.0 + index as f32 * segment_w,
+                    track.y + 2.0,
+                    segment_w,
+                    // Fills the track, 2 pt in from each edge.
+                    track_h - 4.0,
+                ),
+            )
+        })
+        .collect();
+    let row = SegmentedRow {
+        label,
+        rect: RectF::new(x, y, width, height),
+        track,
+        segments,
+        divider,
+        enabled,
+    };
+    (row, y + height)
 }
 
 fn choice_hit_rect(choice: TileChoice) -> RectF {
@@ -707,7 +1205,7 @@ mod tests {
     #[test]
     fn sidebar_contents_are_inset_and_appearance_thumbnails_stay_in_one_right_aligned_row() {
         for (width, height, dpi) in [(780, 720, 1.0), (975, 900, 1.25), (680, 420, 1.0)] {
-            let layout = Layout::new(width, height, dpi, 0.0);
+            let layout = Layout::new(width, height, dpi, 0.0, Page::Appearance);
             assert!(layout.sidebar.x >= 6.0 * dpi && layout.sidebar.y >= 6.0 * dpi);
             assert!(layout.sidebar.bottom() <= height as f32 - 6.0 * dpi);
             assert!(layout.pane.x > layout.sidebar.right());
@@ -732,7 +1230,7 @@ mod tests {
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             let width = (780.0 * dpi) as u32;
             let height = (720.0 * dpi) as u32;
-            let layout = Layout::new(width, height, dpi, 0.0);
+            let layout = Layout::new(width, height, dpi, 0.0, Page::Appearance);
             let light = layout.lights.close;
             assert!((light.center_y() - 30.0 * dpi).abs() <= 1.0);
             for &(control, rect) in &layout.controls {
@@ -743,7 +1241,7 @@ mod tests {
                     assert_eq!(layout.hit(rect.center_x(), rect.center_y()), Some(control));
                 }
             }
-            let end = Layout::new(width, height, dpi, f32::MAX);
+            let end = Layout::new(width, height, dpi, f32::MAX, Page::Appearance);
             let &(control, shadow) = end.controls.last().unwrap();
             assert_eq!(end.hit(shadow.center_x(), shadow.center_y()), Some(control));
             assert!(end.hit(shadow.center_x(), end.viewport.y - 1.0).is_none());
@@ -770,8 +1268,211 @@ mod tests {
             assert_eq!(layout.presets.len(), 5);
             assert_eq!(layout.sliders.len(), 8);
             assert_eq!(layout.colors.len(), 2);
-            assert_eq!(layout.toggles.len(), 3);
-            assert_eq!(layout.controls.len(), 42);
+            // The window animation switches live in Desktop & Dock now.
+            assert!(layout.toggles.is_empty() && layout.segmented.is_empty());
+            assert_eq!(layout.controls.len(), 39);
         }
+    }
+
+    #[test]
+    fn desktop_and_dock_opens_from_the_sidebar_with_only_working_options_interactive() {
+        for dpi in [1.0, 1.5, 2.0] {
+            let (width, height) = ((780.0 * dpi) as u32, (720.0 * dpi) as u32);
+            let appearance = Layout::new(width, height, dpi, 0.0, Page::Appearance);
+            let row = appearance
+                .sidebar_rows
+                .iter()
+                .find(|row| row.label == "Desktop & Dock")
+                .unwrap();
+            assert_eq!(
+                appearance.page_at(row.rect.center_x(), row.rect.center_y()),
+                Some(Page::DesktopDock)
+            );
+            // Panes Settings does not have yet open nothing.
+            let wifi = &appearance.sidebar_rows[0];
+            assert_eq!(
+                appearance.page_at(wifi.rect.center_x(), wifi.rect.center_y()),
+                None
+            );
+
+            let dock = Layout::new(width, height, dpi, 0.0, Page::DesktopDock);
+            let active: Vec<_> = dock
+                .sidebar_rows
+                .iter()
+                .filter(|row| row.active)
+                .map(|row| row.label)
+                .collect();
+            assert_eq!(active, vec!["Desktop & Dock"]);
+            assert!(dock.interface.is_empty() && dock.modes.is_empty() && dock.colors.is_empty());
+            assert_eq!(
+                dock.sliders.iter().map(|row| row.id).collect::<Vec<_>>(),
+                vec![
+                    SliderId::DockSize,
+                    SliderId::DockMagnification,
+                    SliderId::DockRevealDelay
+                ]
+            );
+            let controls: Vec<_> = dock.controls.iter().map(|&(control, _)| control).collect();
+            for wanted in [
+                Control::Slider(SliderId::DockSize),
+                Control::Slider(SliderId::DockMagnification),
+                Control::Slider(SliderId::DockRevealDelay),
+                Control::Minimize(MinimizeEffect::Genie),
+                Control::Minimize(MinimizeEffect::Scale),
+                Control::ToggleLaunchBounce,
+                Control::ToggleIndicators,
+                Control::ToggleAnimations,
+                Control::ToggleTopScale,
+                Control::DockHide(DockHideMode::Never),
+                Control::DockHide(DockHideMode::Always),
+                Control::DockHide(DockHideMode::WhenCovered),
+                Control::DockDisplays(DockDisplays::Main),
+                Control::DockDisplays(DockDisplays::All),
+                Control::DockApps(DockAppsScope::AllDisplays),
+                Control::DockApps(DockAppsScope::ThisDisplay),
+            ] {
+                assert!(controls.contains(&wanted), "{wanted:?} is interactive");
+            }
+            // What Mako cannot do yet is shown but never hit or focused.
+            assert!(
+                !controls
+                    .iter()
+                    .any(|control| matches!(control, Control::Unavailable(_)))
+            );
+            assert_eq!(dock.segmented.len(), 6);
+            assert_eq!(
+                dock.toggles.iter().filter(|row| !row.enabled).count(),
+                2,
+                "minimize into icon and recents"
+            );
+            // Auto-hide sits where macOS has it: after minimizing into the icon, before the
+            // launch animation.
+            let row_y = |label: &str| {
+                dock.toggles
+                    .iter()
+                    .find(|row| row.label == label)
+                    .map(|row| row.rect.y)
+                    .unwrap()
+            };
+            let hide = dock
+                .segmented
+                .iter()
+                .find(|row| row.label == "Automatically hide the Dock")
+                .unwrap();
+            assert!(row_y("Minimize windows into application icon") < hide.rect.y);
+            assert!(hide.rect.bottom() <= row_y("Animate opening applications"));
+            assert!(
+                hide.segments
+                    .iter()
+                    .all(|(_, _, rect)| rect.width >= 80.0 * dpi)
+            );
+            // The displays rows follow it, still inside the Dock card.
+            let segmented_y = |label: &str| {
+                dock.segmented
+                    .iter()
+                    .find(|row| row.label == label)
+                    .map(|row| row.rect.y)
+                    .unwrap()
+            };
+            assert!(hide.rect.y < segmented_y("Show Dock on"));
+            assert!(segmented_y("Show Dock on") < segmented_y("Show apps from"));
+            assert!(segmented_y("Show apps from") < row_y("Animate opening applications"));
+            for &(control, rect) in &dock.controls {
+                assert_eq!(rect.x.fract(), 0.0);
+                assert!(rect.right() <= width as f32);
+                if dock.viewport.contains(rect.center_x(), rect.center_y()) {
+                    assert_eq!(dock.hit(rect.center_x(), rect.center_y()), Some(control));
+                }
+            }
+            // Segments sit inside their track, on the right of the label.
+            for row in &dock.segmented {
+                assert!(row.track.x > row.rect.x + row.rect.width * 0.3);
+                for (_, _, rect) in &row.segments {
+                    assert!(rect.x >= row.track.x && rect.right() <= row.track.right() + 1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segments_fill_their_track_with_even_insets() {
+        for scale in [1.0, 1.5, 2.0] {
+            let layout = Layout::new(
+                (782.0 * scale) as u32,
+                (720.0 * scale) as u32,
+                scale,
+                0.0,
+                Page::DesktopDock,
+            );
+            assert!(!layout.segmented.is_empty());
+            for row in &layout.segmented {
+                for &(_, _, segment) in &row.segments {
+                    let top = segment.y - row.track.y;
+                    let bottom = row.track.bottom() - segment.bottom();
+                    assert!(
+                        (top - bottom).abs() <= 1.0 && top >= 0.0,
+                        "{}: segment sits {top} from the top, {bottom} from the bottom",
+                        row.label
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dock_sliders_map_onto_what_the_dock_draws() {
+        let mut appearance = Appearance::default();
+        let size = SliderId::DockSize;
+        let magnification = SliderId::DockMagnification;
+        size.set_fraction(&mut appearance, 0.0);
+        assert_eq!(appearance.dock.icon_size, DockPreferences::MIN_ICON_SIZE);
+        size.set_fraction(&mut appearance, 2.0);
+        assert_eq!(appearance.dock.icon_size, DockPreferences::MAX_ICON_SIZE);
+        size.set_fraction(&mut appearance, 0.5);
+        assert_eq!(appearance.dock.icon_size, 52.0);
+        assert_eq!(size.value_text(&appearance, false), "52 pt");
+        assert!((size.fraction(&appearance, false) - 0.5).abs() < 1e-6);
+
+        magnification.set_fraction(&mut appearance, 0.0);
+        assert!(!appearance.dock.magnifies());
+        assert_eq!(magnification.value_text(&appearance, false), "Off");
+        magnification.set_fraction(&mut appearance, 1.0);
+        assert_eq!(
+            appearance.dock.magnification,
+            DockPreferences::MAX_MAGNIFICATION
+        );
+        assert_eq!(magnification.value_text(&appearance, false), "2.25\u{d7}");
+        // The default Dock sits where the knobs start.
+        let default = Appearance::default();
+        assert!((magnification.fraction(&default, false) - 0.6).abs() < 1e-6);
+
+        let delay = SliderId::DockRevealDelay;
+        assert_eq!(
+            delay.fraction(&default, false),
+            0.0,
+            "a hidden Dock comes at once"
+        );
+        assert_eq!(delay.value_text(&default, false), "Instant");
+        delay.set_fraction(&mut appearance, 1.0);
+        assert_eq!(
+            appearance.dock.reveal_delay_ms,
+            DockPreferences::MAX_REVEAL_DELAY_MS
+        );
+        assert_eq!(delay.value_text(&appearance, false), "1000 ms");
+        // Steps of 25 ms: one arrow key press is one step.
+        delay.set_fraction(&mut appearance, 0.0);
+        let next = delay.fraction(&appearance, false) + 0.025;
+        delay.set_fraction(&mut appearance, next);
+        assert_eq!(appearance.dock.reveal_delay_ms, 25);
+        delay.set_fraction(&mut appearance, 0.161);
+        assert_eq!(appearance.dock.reveal_delay_ms, 150);
+        assert_eq!(delay.value_text(&appearance, false), "150 ms");
+        delay.set_fraction(&mut appearance, -1.0);
+        assert_eq!(appearance.dock.reveal_delay_ms, 0);
+        // It only matters while the Dock hides.
+        assert!(!delay.matters(&appearance));
+        appearance.dock.hide_mode = DockHideMode::Always;
+        assert!(delay.matters(&appearance));
+        assert!(SliderId::DockSize.matters(&default));
     }
 }

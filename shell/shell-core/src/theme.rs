@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AccentColor, Appearance, GlassProfile};
+use crate::{AccentColor, Appearance, DockPreferences, GlassProfile};
 
 /// Visual theme mode for the Dock glass capsule and chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -43,6 +43,8 @@ pub struct DockTheme {
     pub bottom_margin: f32,
     pub separator_width: f32,
     pub dot_radius: f32,
+    /// Dots under the icons of running apps (`Settings -> Desktop & Dock`).
+    pub show_indicators: bool,
     pub tint_rgba: [f32; 4],
     pub pill_blur_radius: f32,
     pub pill_bevel_width: f32,
@@ -84,6 +86,7 @@ impl DockTheme {
             bottom_margin: 8.0,
             separator_width: 14.0,
             dot_radius: 1.9,
+            show_indicators: true,
             tint_rgba: [0.96, 0.98, 1.0, 0.16],
             pill_blur_radius: 2.2,
             pill_bevel_width: 24.0,
@@ -116,6 +119,7 @@ impl DockTheme {
             bottom_margin: 8.0,
             separator_width: 14.0,
             dot_radius: 1.9,
+            show_indicators: true,
             tint_rgba: [0.09, 0.11, 0.15, 0.30],
             pill_blur_radius: 2.2,
             pill_bevel_width: 24.0,
@@ -134,8 +138,8 @@ impl DockTheme {
     }
 
     pub fn with_overrides(mut self, icon_size: f32, max_magnification: f32) -> Self {
-        self.base_icon_size = icon_size.clamp(32.0, 72.0);
-        self.max_magnification = max_magnification.clamp(1.0, 2.25);
+        self.base_icon_size = DockPreferences::clamp_icon_size(icon_size);
+        self.max_magnification = DockPreferences::clamp_magnification(max_magnification);
         self
     }
 
@@ -151,6 +155,7 @@ impl DockTheme {
         self.mode = appearance.glass_mode(os_dark);
         self.glass = appearance.glass.sanitize();
         self.accent = appearance.accent;
+        self.show_indicators = appearance.dock.show_indicators;
         self.tint_level = self.glass.tint(self.mode);
         self.pill_specular_intensity *= self.glass.rim_light_intensity;
         self.pill_shadow_opacity *= self.glass.shadow_strength;

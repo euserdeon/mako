@@ -13,6 +13,8 @@ pub mod dcomp;
 #[cfg(windows)]
 mod dock_capture;
 #[cfg(windows)]
+pub mod dock_edge;
+#[cfg(windows)]
 mod dock_glass;
 #[cfg(windows)]
 mod dock_launch_log;
@@ -39,6 +41,8 @@ pub mod live_backdrop;
 #[cfg(windows)]
 pub mod menu_styler;
 #[cfg(windows)]
+mod msg_wait;
+#[cfg(windows)]
 pub mod ole_drag;
 #[cfg(windows)]
 pub mod probe_dwm_visual;
@@ -61,6 +65,8 @@ pub mod win_anim;
 #[cfg(windows)]
 pub mod window;
 #[cfg(windows)]
+mod window_query;
+#[cfg(windows)]
 mod window_shadows;
 
 #[cfg(windows)]
@@ -70,7 +76,7 @@ pub use app_window::{
     windows_apps_use_dark_theme,
 };
 #[cfg(windows)]
-pub use appbar::Win32AppBarHost;
+pub use appbar::{AppBarNotice, Win32AppBarHost};
 #[cfg(windows)]
 pub use comp_backdrop::HostBackdrop;
 #[cfg(windows)]
@@ -82,7 +88,10 @@ pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
 #[cfg(windows)]
 pub use dock_launch_log::DockLaunchTrace;
 #[cfg(windows)]
-pub use dpi::{enable_per_monitor_v2, primary_monitor_metrics, trim_process_working_set};
+pub use dpi::{
+    DisplayInfo, display_metrics, display_rect_of_window, displays, enable_per_monitor_v2,
+    primary_monitor_metrics, trim_process_working_set,
+};
 #[cfg(windows)]
 pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
@@ -110,6 +119,8 @@ pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_A
 #[cfg(windows)]
 pub use menu_styler::Win32MenuStylerGuard;
 #[cfg(windows)]
+pub use msg_wait::{end_process_after, join_answering_messages, wait_answering_messages};
+#[cfg(windows)]
 pub use probe_dwm_visual::run_probe_dwm_visual;
 #[cfg(windows)]
 pub use settings::{default_dock_config_path, run_settings_app};
@@ -117,8 +128,8 @@ pub use settings::{default_dock_config_path, run_settings_app};
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
 pub use taskbar::{
-    TaskbarEnforceHandle, TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled,
-    shutdown_recovery_watchdog,
+    TaskbarEnforceHandle, TaskbarReplacementGuard, is_autostart_enabled,
+    restore_leftover_taskbar_state, set_autostart_enabled, shutdown_recovery_watchdog,
 };
 #[cfg(windows)]
 pub use tracker::{

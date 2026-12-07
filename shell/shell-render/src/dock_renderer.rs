@@ -357,7 +357,7 @@ fn draw_foreground_overlay<'a>(
         if let Some(icon) = icon.filter(|icon| icon.is_valid()) {
             blit_icon_bilinear_premul(dst, w, h, icon, slot.rect);
         }
-        if slot.is_running {
+        if slot.is_running && theme.show_indicators {
             let (dx, dy) = slot.dot_center;
             draw_aa_circle(dst, w, h, dx, dy + 0.5, theme.dot_radius + 0.75, 0x54_000000);
             let dot_argb = if slot.is_focused {
@@ -389,6 +389,7 @@ fn compute_overlay_key(scene: &DockRenderScene, theme: &DockTheme, icons: &[&Ico
     mix(&mut h, theme.dot_active_argb as u64);
     mix(&mut h, theme.separator_argb as u64);
     mix(&mut h, (theme.mode as u64) + 1);
+    mix(&mut h, u64::from(theme.show_indicators));
     if let Some((sx, _, _)) = scene.separator {
         mix(&mut h, sx.to_bits() as u64);
     }

@@ -29,14 +29,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE,
-    GWL_STYLE, GW_HWNDNEXT, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    OBJID_WINDOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW, PostMessageW,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WM_NULL, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -56,6 +56,10 @@ const FLAG_STOP: u32 = 1 << 2;
 /// the Dock glass must be rebuilt. `EVENT_OBJECT_CREATE` alone never sets this: apps create many
 /// hidden top-level windows while starting, and a window only matters once it is shown.
 const FLAG_VISUAL: u32 = 1 << 3;
+/// Explorer showed one of its taskbars again (on any display): hide it again at once, before
+/// the pointer can use it. Its own flag because taskbars are tool windows, which the structural
+/// path ignores.
+const FLAG_TASKBAR: u32 = 1 << 4;
 
 const STRUCTURAL_DEBOUNCE: Duration = Duration::from_millis(16);
 const NAMECHANGE_DEBOUNCE: Duration = Duration::from_millis(45);
@@ -721,7 +725,9 @@ impl Drop for AsyncWindowTracker {
         HOOK_PENDING_FLAGS.fetch_or(FLAG_STOP, Ordering::Release);
         self.shared.wake.signal();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            // Dropped on the Dock's thread: it keeps answering what is sent to the Dock.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let _ = crate::msg_wait::join_answering_messages(handle, deadline);
         }
     }
 }
@@ -753,7 +759,7 @@ fn window_sync_loop(
 
         // Interruptible debounce coalescing heavy window-open/move/title-churn bursts.
         let mut deadline = Instant::now()
-            + if (flags & FLAG_STRUCTURAL) != 0 {
+            + if (flags & (FLAG_STRUCTURAL | FLAG_TASKBAR)) != 0 {
                 STRUCTURAL_DEBOUNCE
             } else {
                 NAMECHANGE_DEBOUNCE
@@ -789,8 +795,12 @@ fn window_sync_loop(
         {
             src.request_visual_refresh();
         }
-        if (flags & FLAG_STRUCTURAL) != 0 {
+        if (flags & (FLAG_STRUCTURAL | FLAG_TASKBAR)) != 0 {
             taskbar_enforce.enforce_hidden_if_unfocused();
+        }
+        if (flags & (FLAG_STRUCTURAL | FLAG_NAMECHANGE)) == 0 {
+            // Only a taskbar came back: the windows the Dock lists did not change.
+            continue;
         }
 
         let Ok(windows) = list_windows_cached(&mut exe_cache, &mut seen) else {
@@ -888,15 +898,19 @@ unsafe extern "system" fn win_event_proc(
 
     // Ignore floating toolwindows/popups on CREATE/DESTROY/SHOW/HIDE/NAMECHANGE.
     // NEVER filter `is_system_ev` because Desktop (`WorkerW`) carries `WS_EX_TOOLWINDOW` on Win11.
+    let mut flag = event_flags(event);
     if !is_system_ev && !hwnd.is_invalid() {
         // SAFETY: Read-only extended style query on a WinEvent HWND.
         let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
         if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
-            return;
+            if event != EVENT_OBJECT_SHOW || !is_taskbar(hwnd) {
+                return;
+            }
+            // A taskbar (a tool window) came back on some display.
+            flag = FLAG_TASKBAR;
         }
     }
 
-    let flag = event_flags(event);
     HOOK_PENDING_FLAGS.fetch_or(flag, Ordering::Release);
     let wake_raw = HOOK_WAKE_HANDLE.load(Ordering::Acquire);
     if wake_raw != 0 {
@@ -905,6 +919,14 @@ unsafe extern "system" fn win_event_proc(
             let _ = SetEvent(HANDLE(wake_raw as *mut c_void));
         }
     }
+}
+
+/// One of Explorer's taskbars, on the primary display or another one.
+fn is_taskbar(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    // SAFETY: Fixed stack buffer passed with its exact length.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    crate::taskbar::is_taskbar_class(&String::from_utf16_lossy(&buf[..len]))
 }
 
 /// Maps a WinEvent to the tracker work it requires.

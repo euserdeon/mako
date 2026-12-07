@@ -1,20 +1,21 @@
-use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use shell_core::{MonitorMetrics, ScreenRect};
 use shell_ports::PortError;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible,
-    SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOW, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW,
+    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible, SW_HIDE,
+    SW_SHOW, ShowWindow, ShowWindowAsync,
 };
+
+/// `ABS_AUTOHIDE` (shellapi.h): the taskbar hides automatically and reserves no strip.
+const ABS_AUTOHIDE: u32 = 0x1;
 use windows::core::{PCWSTR, w};
 
 use crate::tracker::to_wide_null;
@@ -40,8 +41,9 @@ impl Drop for OwnedRegKey {
 pub struct TaskbarEnforceHandle(Arc<Mutex<bool>>);
 
 impl TaskbarEnforceHandle {
-    /// Gently re-hides `Shell_TrayWnd` asynchronously if Windows popped it back up (e.g. after
-    /// Start Menu closed), serialized with `activate()` / `restore()` to prevent TOCTOU races.
+    /// Gently re-hides the taskbars asynchronously if Windows popped one back up (after the Start
+    /// menu closed, or the pointer reached the bottom of a display Explorer still keeps one on),
+    /// serialized with `activate()` / `restore()` to prevent TOCTOU races.
     pub fn enforce_hidden_if_unfocused(&self) {
         let Ok(active) = self.0.lock() else {
             return;
@@ -66,11 +68,8 @@ impl TaskbarEnforceHandle {
             }
         }
 
-        // SAFETY: Checks whether the primary taskbar became visible again and hides it asynchronously.
-        if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-            && !tray.is_invalid()
-            && unsafe { IsWindowVisible(tray) }.as_bool()
-        {
+        // Any display's taskbar: Explorer shows the other displays' ones on its own too.
+        if any_taskbar_visible() {
             set_all_taskbars_visible_async(false);
         }
     }
@@ -78,9 +77,19 @@ impl TaskbarEnforceHandle {
 
 /// Crash-safe RAII controller that hides the Windows taskbar while Mako Shell is active
 /// and guarantees restoration on normal exit, logoff, or process crash/termination.
+///
+/// Mako never writes the work area itself (`SPI_SETWORKAREA`): Explorer owns it and recomputes
+/// it whenever it likes (display or scale change, unlock, its own restart), so a work area
+/// written behind its back keeps being undone, and windows opening in between take the wrong
+/// size. Instead the taskbar is switched to "automatically hide", which makes Explorer give up
+/// the strip it reserves on every monitor, and is then hidden. Explorer keeps owning the work
+/// area; Mako's own bars reserve their strips as real appbars (`appbar.rs`). The user's own
+/// setting is saved to disk before it is changed and put back on exit, and by
+/// `shell-recovery` if Mako dies.
 pub struct TaskbarReplacementGuard {
     active: Arc<Mutex<bool>>,
-    original_work_area: Option<ScreenRect>,
+    /// The taskbar's state (`ABM_GETSTATE`) before Mako changed it.
+    original_state: Option<u32>,
 }
 
 impl Default for TaskbarReplacementGuard {
@@ -93,7 +102,7 @@ impl TaskbarReplacementGuard {
     pub fn new() -> Self {
         Self {
             active: Arc::new(Mutex::new(false)),
-            original_work_area: None,
+            original_state: None,
         }
     }
 
@@ -105,20 +114,61 @@ impl TaskbarReplacementGuard {
         self.active.lock().map(|g| *g).unwrap_or(false)
     }
 
-    /// Hides the Windows taskbar(s), reclaims full screen work area for maximized windows,
-    /// and ensures the unified 0%-CPU kernel-wait `shell-recovery.exe --watch-pid` failsafe is active.
-    pub fn activate(&mut self, monitor: MonitorMetrics) {
-        if self.original_work_area.is_none() && !monitor.work_area.is_empty() {
-            self.original_work_area = Some(monitor.work_area);
+    /// Switches the Windows taskbar(s) to "automatically hide" (so Explorer stops reserving
+    /// their strip), hides them, and arms the 0%-CPU `shell-recovery.exe --watch-pid` failsafe.
+    pub fn activate(&mut self) {
+        if self.original_state.is_none() {
+            // A state saved by an earlier run that died is the user's real one: what the
+            // taskbar says now is what that run set.
+            let saved = load_saved_state();
+            let current = taskbar_state();
+            let original = original_state(saved, current);
+            if saved.is_none() {
+                save_state(original);
+            }
+            self.original_state = Some(original);
         }
 
         if let Ok(mut active) = self.active.lock() {
+            ensure_autohide();
             set_all_taskbars_visible(false);
-            set_work_area(monitor.screen_rect);
             *active = true;
         }
+        self.hide_with_retries();
+        update_recovery_taskbar(true, self.original_state);
+    }
 
-        update_recovery_taskbar(true, self.original_work_area);
+    /// Hides the taskbars again now and over the next two seconds: Explorer often shows them
+    /// again right after they were hidden (it restarted, a monitor was added, the scale changed,
+    /// the session was unlocked). Also turns "automatically hide" back on if Explorer forgot it.
+    pub fn reapply(&self) {
+        if !self.is_active() {
+            return;
+        }
+        ensure_autohide();
+        set_all_taskbars_visible_async(false);
+        self.hide_with_retries();
+    }
+
+    fn hide_with_retries(&self) {
+        let active = Arc::clone(&self.active);
+        let _ = std::thread::Builder::new()
+            .name("mako-taskbar-hide".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                for delay in HIDE_RETRY_DELAYS_MS {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    let Ok(active) = active.lock() else {
+                        return;
+                    };
+                    if !*active {
+                        return;
+                    }
+                    if any_taskbar_visible() {
+                        set_all_taskbars_visible_async(false);
+                    }
+                }
+            });
     }
 
     /// Gently re-hides `Shell_TrayWnd` if Windows popped it back up (e.g. after Start Menu closed),
@@ -127,7 +177,7 @@ impl TaskbarReplacementGuard {
         self.enforce_handle().enforce_hidden_if_unfocused();
     }
 
-    /// Immediately restores the Windows taskbar and original desktop work area synchronously.
+    /// Immediately restores the Windows taskbar and the user's own "automatically hide".
     pub fn restore(&mut self) {
         let Ok(mut active) = self.active.lock() else {
             return;
@@ -136,13 +186,138 @@ impl TaskbarReplacementGuard {
             return;
         }
         *active = false;
-        set_all_taskbars_visible(true);
-        if let Some(orig) = self.original_work_area {
-            set_work_area(orig);
+        if let Some(original) = self.original_state {
+            set_taskbar_state(original);
         }
+        set_all_taskbars_visible(true);
+        clear_saved_state();
         drop(active);
         update_recovery_taskbar(false, None);
     }
+}
+
+/// Puts the taskbar back as the user had it if an earlier run died with it changed and both its
+/// own restore and `shell-recovery` were skipped (both killed). Called when Mako starts without
+/// replacing the taskbar; with it, `activate` takes the saved state as the original instead.
+pub fn restore_leftover_taskbar_state() {
+    if let Some(original) = load_saved_state() {
+        set_taskbar_state(original);
+        set_all_taskbars_visible(true);
+        clear_saved_state();
+    }
+}
+
+/// When the taskbars are checked again after being hidden (ms after the previous check), as
+/// Seelen UI does: Explorer usually shows them again within the first half second.
+const HIDE_RETRY_DELAYS_MS: [u64; 14] =
+    [0, 50, 50, 50, 50, 50, 50, 50, 50, 50, 250, 500, 1000, 2000];
+
+/// The state to put back on exit: one saved by an earlier run (which may have died with the
+/// taskbar still changed) wins over what the taskbar says now.
+pub(crate) fn original_state(saved: Option<u32>, current: u32) -> u32 {
+    saved.unwrap_or(current)
+}
+
+/// The state that makes Explorer give up the taskbar's strip, or `None` if it already does.
+pub(crate) const fn autohide_state(current: u32) -> Option<u32> {
+    if current & ABS_AUTOHIDE != 0 {
+        None
+    } else {
+        Some(current | ABS_AUTOHIDE)
+    }
+}
+
+pub(crate) fn format_saved_state(state: u32) -> String {
+    format!("{SAVED_STATE_KEY}={state}\n")
+}
+
+pub(crate) fn parse_saved_state(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == SAVED_STATE_KEY).then(|| value.trim().parse().ok())?
+    })
+}
+
+const SAVED_STATE_KEY: &str = "taskbar-state";
+
+/// `%APPDATA%\MakoShell\taskbar-restore.txt`, next to `dock.json`; `shell-recovery` reads it
+/// too.
+fn saved_state_path() -> std::path::PathBuf {
+    std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("MakoShell")
+        .join("taskbar-restore.txt")
+}
+
+fn load_saved_state() -> Option<u32> {
+    parse_saved_state(&std::fs::read_to_string(saved_state_path()).ok()?)
+}
+
+fn save_state(state: u32) {
+    let path = saved_state_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, format_saved_state(state));
+}
+
+fn clear_saved_state() {
+    let _ = std::fs::remove_file(saved_state_path());
+}
+
+fn tray_window() -> Option<HWND> {
+    // SAFETY: Read-only lookup of Explorer's taskbar.
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+        .ok()
+        .filter(|hwnd| !hwnd.is_invalid())
+}
+
+fn tray_data() -> APPBARDATA {
+    APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: tray_window().unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// The taskbar's `ABS_AUTOHIDE` / `ABS_ALWAYSONTOP` state.
+fn taskbar_state() -> u32 {
+    let mut data = tray_data();
+    // SAFETY: `data.cbSize` is set; `ABM_GETSTATE` only reads it.
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 }
+}
+
+fn set_taskbar_state(state: u32) {
+    let mut data = tray_data();
+    data.lParam = LPARAM(state as isize);
+    // SAFETY: `data.cbSize` is set; `lParam` carries the new state.
+    unsafe {
+        SHAppBarMessage(ABM_SETSTATE, &mut data);
+    }
+}
+
+/// Turns "automatically hide" on, only if it is off: setting it again makes Explorer show the
+/// taskbar (Seelen UI saw this).
+fn ensure_autohide() {
+    if let Some(state) = autohide_state(taskbar_state()) {
+        set_taskbar_state(state);
+    }
+}
+
+/// The window class of one of Explorer's taskbars (the primary display's or another one's).
+pub(crate) fn is_taskbar_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("Shell_TrayWnd")
+        || class.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+}
+
+fn any_taskbar_visible() -> bool {
+    let mut visible = false;
+    for_each_taskbar(|hwnd| {
+        // SAFETY: Read-only visibility query.
+        visible |= unsafe { IsWindowVisible(hwnd) }.as_bool();
+    });
+    visible
 }
 
 impl Drop for TaskbarReplacementGuard {
@@ -153,8 +328,7 @@ impl Drop for TaskbarReplacementGuard {
 
 fn set_all_taskbars_visible_impl(visible: bool, async_show: bool) {
     let cmd = if visible { SW_SHOW } else { SW_HIDE };
-
-    let apply = |hwnd: HWND| {
+    for_each_taskbar(|hwnd| {
         // SAFETY: Shows or hides taskbar window without terminating explorer.exe.
         unsafe {
             if async_show {
@@ -163,13 +337,12 @@ fn set_all_taskbars_visible_impl(visible: bool, async_show: bool) {
                 let _ = ShowWindow(hwnd, cmd);
             }
         }
-    };
+    });
+}
 
-    // Primary Windows taskbar (`Shell_TrayWnd`).
-    // SAFETY: Standard Win32 `FindWindowW` on Explorer taskbar chrome.
-    if let Ok(hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-        && !hwnd.is_invalid()
-    {
+/// Every Windows taskbar: the primary one and one per other monitor.
+fn for_each_taskbar(mut apply: impl FnMut(HWND)) {
+    if let Some(hwnd) = tray_window() {
         apply(hwnd);
     }
 
@@ -203,38 +376,18 @@ fn set_all_taskbars_visible_async(visible: bool) {
     set_all_taskbars_visible_impl(visible, true);
 }
 
-fn set_work_area(rect: ScreenRect) {
-    if rect.is_empty() {
-        return;
-    }
-    let mut rc = RECT {
-        left: rect.x,
-        top: rect.y,
-        right: rect.right(),
-        bottom: rect.bottom(),
-    };
-    // SAFETY: `rc` is a valid `RECT` pointer matching `SPI_SETWORKAREA`.
-    let _ = unsafe {
-        SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some((&mut rc as *mut RECT).cast::<c_void>()),
-            SPIF_SENDCHANGE,
-        )
-    };
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RecoveryPlan {
     restore_taskbar: bool,
-    restore_workarea: Option<ScreenRect>,
+    /// The taskbar state (`ABM_SETSTATE`) to put back.
+    restore_taskbar_state: Option<u32>,
     restore_min_animate: Option<i32>,
 }
 
 impl RecoveryPlan {
     const fn needs_watchdog(self) -> bool {
         self.restore_taskbar
-            || self.restore_workarea.is_some()
+            || self.restore_taskbar_state.is_some()
             || self.restore_min_animate.is_some()
     }
 }
@@ -277,13 +430,13 @@ fn recovery_watchdog() -> &'static Mutex<RecoveryWatchdog> {
     WATCHDOG.get_or_init(|| Mutex::new(RecoveryWatchdog::default()))
 }
 
-pub(crate) fn update_recovery_taskbar(active: bool, original_work_area: Option<ScreenRect>) {
+pub(crate) fn update_recovery_taskbar(active: bool, original_state: Option<u32>) {
     let Ok(mut guard) = recovery_watchdog().lock() else {
         return;
     };
     let next = RecoveryPlan {
         restore_taskbar: active,
-        restore_workarea: if active { original_work_area } else { None },
+        restore_taskbar_state: if active { original_state } else { None },
         ..guard.plan
     };
     if next != guard.plan || (next.needs_watchdog() && guard.child.is_none()) {
@@ -331,14 +484,8 @@ fn spawn_recovery_watcher(plan: RecoveryPlan) -> Option<Child> {
     if plan.restore_taskbar {
         cmd.arg("--restore-taskbar");
     }
-    if let Some(wa) = plan.restore_workarea {
-        cmd.arg("--restore-workarea").arg(format!(
-            "{},{},{},{}",
-            wa.x,
-            wa.y,
-            wa.right(),
-            wa.bottom()
-        ));
+    if let Some(state) = plan.restore_taskbar_state {
+        cmd.arg("--restore-taskbar-state").arg(state.to_string());
     }
     if let Some(min_anim) = plan.restore_min_animate {
         cmd.arg("--restore-min-animate").arg(min_anim.to_string());
@@ -415,4 +562,67 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), PortError> {
         let _ = unsafe { RegDeleteValueW(key.0, RUN_VALUE_NAME) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ABS_ALWAYSONTOP: u32 = 0x2;
+
+    #[test]
+    fn both_kinds_of_taskbar_are_recognised_and_nothing_else() {
+        assert!(is_taskbar_class("Shell_TrayWnd"));
+        assert!(is_taskbar_class("Shell_SecondaryTrayWnd"));
+        assert!(is_taskbar_class("shell_secondarytraywnd"));
+        assert!(!is_taskbar_class("NotifyIconOverflowWindow"));
+        assert!(!is_taskbar_class("Windows.UI.Core.CoreWindow"));
+        assert!(!is_taskbar_class(""));
+    }
+
+    #[test]
+    fn the_taskbar_is_switched_to_hide_automatically_only_when_it_is_not() {
+        assert_eq!(
+            autohide_state(ABS_ALWAYSONTOP),
+            Some(ABS_ALWAYSONTOP | ABS_AUTOHIDE)
+        );
+        assert_eq!(autohide_state(0), Some(ABS_AUTOHIDE));
+        assert_eq!(
+            autohide_state(ABS_AUTOHIDE),
+            None,
+            "setting it again shows the taskbar"
+        );
+        assert_eq!(autohide_state(ABS_AUTOHIDE | ABS_ALWAYSONTOP), None);
+    }
+
+    #[test]
+    fn a_state_saved_by_a_run_that_died_is_the_one_put_back() {
+        assert_eq!(
+            original_state(Some(ABS_ALWAYSONTOP), ABS_AUTOHIDE),
+            ABS_ALWAYSONTOP
+        );
+        assert_eq!(original_state(None, ABS_ALWAYSONTOP), ABS_ALWAYSONTOP);
+    }
+
+    #[test]
+    fn the_saved_state_survives_a_round_trip_through_its_file() {
+        for state in [
+            0,
+            ABS_AUTOHIDE,
+            ABS_ALWAYSONTOP,
+            ABS_AUTOHIDE | ABS_ALWAYSONTOP,
+        ] {
+            assert_eq!(parse_saved_state(&format_saved_state(state)), Some(state));
+        }
+        assert_eq!(parse_saved_state(""), None);
+        assert_eq!(parse_saved_state("taskbar-state=oops\n"), None);
+        assert_eq!(parse_saved_state("other=1\n taskbar-state = 2 \n"), Some(2));
+    }
+
+    #[test]
+    fn the_taskbars_are_checked_again_for_about_four_seconds() {
+        let total: u64 = HIDE_RETRY_DELAYS_MS.iter().sum();
+        assert_eq!(HIDE_RETRY_DELAYS_MS[0], 0, "first check right away");
+        assert!((4000..5000).contains(&total), "{total} ms");
+    }
 }

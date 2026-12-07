@@ -1,0 +1,407 @@
+//! What the Dock needs to hide and come back (`shell_core::dock_visibility`), all by events:
+//!
+//! - `EdgeTrigger`: an invisible strip along the Dock's edge of the screen that tells the Dock
+//!   when the pointer comes onto it and when it leaves (`WM_APP_DOCK_EDGE`).
+//! - `CoverWatch`: window events (front app, moves, minimize, show and hide) that may change
+//!   what lies over the Dock or whether an app went full screen, coalesced into one
+//!   `WM_APP_DOCK_COVER` until the Dock has looked.
+//! - `front_app_full_screen` and `windows_cover`, the looks themselves.
+//!
+//! Nothing polls: with the pointer away and no window moving, none of this runs.
+
+use std::cell::Cell;
+
+use shell_core::ScreenRect;
+use shell_core::dock_visibility::{covers_dock, is_full_screen};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CHILDID_SELF, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
+    GA_ROOT, GWLP_USERDATA, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+    HWND_TOPMOST, IsIconic, IsZoomed, LWA_ALPHA, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::w;
+
+use crate::window_query;
+
+/// The pointer came onto (`wParam` 1) or left (`wParam` 0) the Dock's edge strip.
+pub const WM_APP_DOCK_EDGE: u32 = 0x8000 + 33;
+/// Windows moved, appeared, went or came forward: look again at what covers the Dock.
+pub const WM_APP_DOCK_COVER: u32 = 0x8000 + 34;
+
+/// Not exported by the `windows` crate's `WindowsAndMessaging`.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// How thick the edge strip is, in physical pixels: the very edge, where a pushed pointer stops.
+pub const EDGE_THICKNESS: i32 = 2;
+
+/// The edge strip a hidden Dock comes back from: along the `bottom` of `anchor`, the rectangle
+/// the Dock sits at the bottom of.
+pub fn edge_strip(anchor: ScreenRect) -> ScreenRect {
+    ScreenRect::new(
+        anchor.x,
+        anchor.bottom() - EDGE_THICKNESS,
+        anchor.width,
+        EDGE_THICKNESS,
+    )
+}
+
+/// Whether the pointer sits within `band` pixels of the bottom of `anchor` (on or off the
+/// edge strip). A plain read of the cursor, made only when the Dock's hide rule runs.
+pub fn pointer_near_edge(anchor: ScreenRect, band: i32) -> bool {
+    let mut pt = POINT::default();
+    // SAFETY: `pt` is a valid output pointer.
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    pt.x >= anchor.x
+        && pt.x < anchor.right()
+        && pt.y < anchor.bottom()
+        && pt.y >= anchor.bottom() - band.max(EDGE_THICKNESS)
+}
+
+struct TriggerState {
+    target: HWND,
+    tracking: bool,
+}
+
+/// An invisible strip along the Dock's edge: no activation, no drawing (one alpha level, so
+/// Windows still hands it the pointer). Destroyed on drop.
+pub struct EdgeTrigger {
+    hwnd: HWND,
+    rect: ScreenRect,
+    shown: bool,
+}
+
+impl EdgeTrigger {
+    /// A hidden strip that reports to the Dock window `target`.
+    pub fn new(target: HWND) -> Option<Self> {
+        // SAFETY: Registers this module's window class (idempotent) and creates the strip with
+        // its state boxed into the creation parameter, freed on `WM_NCDESTROY`.
+        unsafe {
+            let module = GetModuleHandleW(None).ok()?;
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(trigger_proc),
+                hInstance: module.into(),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: w!("MakoDockEdge"),
+                ..Default::default()
+            };
+            RegisterClassExW(&class);
+            let state = Box::into_raw(Box::new(TriggerState {
+                target,
+                tracking: false,
+            }));
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("MakoDockEdge"),
+                w!("Mako Dock Edge"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(module.into()),
+                Some(state.cast()),
+            );
+            let Ok(hwnd) = hwnd else {
+                drop(Box::from_raw(state));
+                return None;
+            };
+            // Invisible, yet hit-testable: a fully transparent layered window lets clicks through.
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
+            Some(Self {
+                hwnd,
+                rect: ScreenRect::default(),
+                shown: false,
+            })
+        }
+    }
+
+    /// Puts the strip at `rect` (screen pixels), keeping whether it shows.
+    pub fn place(&mut self, rect: ScreenRect) {
+        if rect == self.rect {
+            return;
+        }
+        self.rect = rect;
+        // SAFETY: Moves this module's own window without activating it.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                rect.x,
+                rect.y,
+                rect.width.max(1),
+                rect.height.max(1),
+                SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    pub fn set_shown(&mut self, shown: bool) {
+        if shown == self.shown {
+            return;
+        }
+        self.shown = shown;
+        // SAFETY: Shows or hides this module's own window without activating it.
+        let _ = unsafe { ShowWindow(self.hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+    }
+}
+
+impl Drop for EdgeTrigger {
+    fn drop(&mut self) {
+        // SAFETY: Destroys this module's own window; `WM_NCDESTROY` frees its state.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+unsafe extern "system" fn trigger_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: `GWLP_USERDATA` holds the `TriggerState` boxed at creation, until `WM_NCDESTROY`.
+    unsafe {
+        if msg == WM_NCCREATE {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TriggerState;
+        if msg == WM_NCDESTROY {
+            if !state.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(state));
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let Some(state) = state.as_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+        match msg {
+            WM_MOUSEMOVE => {
+                if !state.tracking {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    state.tracking = TrackMouseEvent(&mut track).is_ok();
+                    let _ =
+                        PostMessageW(Some(state.target), WM_APP_DOCK_EDGE, WPARAM(1), LPARAM(0));
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                state.tracking = false;
+                let _ = PostMessageW(Some(state.target), WM_APP_DOCK_EDGE, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            // Clicks on the very edge do nothing (the Dock comes back by resting there).
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => LRESULT(0),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+// Out-of-context hooks call back on the thread that set them: the Dock's. Each Dock (one per
+// display, each on its own thread) has its own of these.
+thread_local! {
+    static COVER_TARGET: Cell<isize> = const { Cell::new(0) };
+    static COVER_PENDING: Cell<bool> = const { Cell::new(false) };
+    static MOVING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Window events that may change what covers the Dock, or whether an app is full screen. One
+/// per thread (the Dock's); unhooked on drop.
+pub struct CoverWatch {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl CoverWatch {
+    /// Starts reporting to the Dock window `target` (`WM_APP_DOCK_COVER`).
+    pub fn install(target: HWND) -> Self {
+        COVER_TARGET.set(target.0 as isize);
+        COVER_PENDING.set(false);
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        let hooks = ranges
+            .into_iter()
+            .filter_map(|(min, max)| {
+                // SAFETY: An out-of-context hook, called on this thread's message loop.
+                let hook =
+                    unsafe { SetWinEventHook(min, max, None, Some(cover_event), 0, 0, flags) };
+                (!hook.is_invalid()).then_some(hook)
+            })
+            .collect();
+        Self { hooks }
+    }
+
+    /// The Dock is looking now: the next event posts again.
+    pub fn take_pending() {
+        COVER_PENDING.set(false);
+    }
+}
+
+impl Drop for CoverWatch {
+    fn drop(&mut self) {
+        COVER_TARGET.set(0);
+        for hook in self.hooks.drain(..) {
+            // SAFETY: Hooks set by `install` on this thread.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
+    }
+}
+
+unsafe extern "system" fn cover_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    match event {
+        EVENT_SYSTEM_MOVESIZESTART => {
+            // A drag: look once it ends instead of at every step.
+            MOVING.set(true);
+            return;
+        }
+        EVENT_SYSTEM_MOVESIZEEND => MOVING.set(false),
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => {}
+        _ => {
+            if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.0.is_null() {
+                return;
+            }
+            if event == EVENT_OBJECT_LOCATIONCHANGE && MOVING.get() {
+                return;
+            }
+            // SAFETY: Plain read; only top-level windows can cover the Dock.
+            if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+                return;
+            }
+        }
+    }
+    let target = COVER_TARGET.get();
+    if target != 0 && !COVER_PENDING.replace(true) {
+        // SAFETY: Posts to the Dock's own window; a failed post clears the flag for the next.
+        let posted = unsafe {
+            PostMessageW(
+                Some(window_query::hwnd(target)),
+                WM_APP_DOCK_COVER,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+        if posted.is_err() {
+            COVER_PENDING.set(false);
+        }
+    }
+}
+
+/// The window filling `monitor` full screen (a game, a video, a browser), if any: the app in
+/// front when it does, or `previous` while it still does with something in front on another
+/// display (a video left playing there while working on this one), Mako or the desktop.
+pub fn full_screen_window(monitor: ScreenRect, previous: Option<isize>) -> Option<isize> {
+    let fills = |hwnd: HWND| {
+        // SAFETY: Plain reads.
+        let (minimized, maximized) =
+            unsafe { (IsIconic(hwnd).as_bool(), IsZoomed(hwnd).as_bool()) };
+        window_query::alive(hwnd)
+            && !minimized
+            && window_query::window_rect(hwnd)
+                .is_some_and(|rect| is_full_screen(rect, maximized, monitor))
+    };
+    // SAFETY: Plain read.
+    let front = unsafe { GetForegroundWindow() };
+    if !front.0.is_null() && !window_query::is_own_window(front) && !is_desktop(front) {
+        if fills(front) {
+            return Some(front.0 as isize);
+        }
+        if window_query::window_rect(front)
+            .is_some_and(|r| monitor.contains(r.x + r.width / 2, r.y + r.height / 2))
+        {
+            // Another app came forward on this display.
+            return None;
+        }
+    }
+    previous.filter(|&raw| fills(window_query::hwnd(raw)))
+}
+
+/// Whether an app window lies over `area`, the Dock's place on screen: visible, not minimized,
+/// not on another virtual desktop, not Mako's own.
+pub fn windows_cover(area: ScreenRect) -> bool {
+    struct Search {
+        area: ScreenRect,
+        found: bool,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `lparam` is the `Search` below, alive for the whole enumeration.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        // SAFETY: Plain read.
+        let minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let covers = window_query::is_app_window(hwnd)
+            && !minimized
+            && !window_query::is_own_window(hwnd)
+            && !is_desktop(hwnd)
+            && !window_query::is_cloaked(hwnd)
+            && window_query::frame_rect(hwnd)
+                .or_else(|| window_query::window_rect(hwnd))
+                .is_some_and(|frame| covers_dock(frame, search.area));
+        search.found = covers;
+        (!covers).into()
+    }
+    let mut search = Search { area, found: false };
+    // SAFETY: The callback only reads windows and writes `search`.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
+    search.found
+}
+
+fn is_desktop(hwnd: HWND) -> bool {
+    matches!(
+        window_query::class_name(hwnd).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_edge_strip_is_the_last_rows_of_where_the_dock_sits() {
+        let anchor = ScreenRect::new(-1920, 0, 1920, 1080);
+        assert_eq!(
+            edge_strip(anchor),
+            ScreenRect::new(-1920, 1078, 1920, EDGE_THICKNESS)
+        );
+        // Above Windows' own taskbar, the strip follows the Dock up.
+        let above_taskbar = ScreenRect::new(0, 0, 2560, 1392);
+        assert_eq!(edge_strip(above_taskbar).bottom(), 1392);
+    }
+}

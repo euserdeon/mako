@@ -515,7 +515,7 @@ pub(crate) fn is_eligible_anim_window(hwnd: HWND, shell_pid: u32) -> bool {
     }
 }
 
-fn resolve_window_app_id(hwnd: HWND) -> String {
+pub(crate) fn resolve_window_app_id(hwnd: HWND) -> String {
     let mut pid = 0u32;
     // SAFETY: Read-only window PID, executable path, and title lookup.
     unsafe {

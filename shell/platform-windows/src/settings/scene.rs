@@ -6,21 +6,39 @@ use finder_render::{
     primitives::{Canvas, ClipRect as RenderClip},
     text::{FontFace, TextEngine},
 };
-use shell_core::{
-    AccentColor, Appearance, GlassMode, GlassParameter, GlassProfile, IconBitmap, InterfaceTheme,
-    ScreenRect,
-};
 use mako_chrome::{
     ChromeAnimSnapshot, ChromeClipRect, TrafficLightRasterCache, WindowCapabilities,
     WindowChromeState, render_traffic_lights_animated,
+};
+use shell_core::{
+    AccentColor, Appearance, GlassMode, GlassProfile, IconBitmap, InterfaceTheme, ScreenRect,
 };
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
-    ColorKind, ColorRow, Control, Layout, SidebarRow, SliderRow, TileChoice, ToggleRow,
+    ColorKind, ColorRow, Control, Layout, MinimizeEffect, NavButton, Page, SegmentedRow,
+    SidebarRow, SliderId, SliderRow, TileChoice, ToggleRow, switch,
 };
+
+/// The toolbar's `< >` pill: which way history can go and what the pointer is doing on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct NavState {
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub hovered: Option<NavButton>,
+    pub pressed: Option<NavButton>,
+}
+
+impl NavState {
+    pub const fn enabled(self, button: NavButton) -> bool {
+        match button {
+            NavButton::Back => self.can_back,
+            NavButton::Forward => self.can_forward,
+        }
+    }
+}
 
 /// Traffic light state and the spring values it is drawn with, shared with the Finder.
 #[derive(Debug, Clone, Copy)]
@@ -48,16 +66,45 @@ pub(super) struct View {
     pub lights: Lights,
     pub hovered: Option<Control>,
     pub keyboard_focus: Option<Control>,
+    /// Page history on the toolbar pill.
+    pub nav: NavState,
     /// The slider whose knob is (or is settling back from being) liquid.
     pub slider_motion: Option<SliderMotion>,
+    /// The switch whose knob is moving or liquid.
+    pub switch_motion: Option<SwitchMotion>,
+    /// The sidebar's selection and hover pills.
+    pub sidebar: SidebarMotion,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
+}
+
+/// Where the sidebar's gliding pills are, as in the context menu: the blue selection slides to
+/// the page on show and a faint hover pill follows the pointer, fading in and out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct SidebarMotion {
+    /// Centre line of the selection pill, in pixels; `None` draws it on the active row.
+    pub selection_y: Option<f32>,
+    /// Centre line of the hover pill, in pixels, and how visible it is (0..=1).
+    pub hover_y: f32,
+    pub hover_alpha: f32,
+}
+
+/// Spring-driven state of the switch being pressed, dragged or flipped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SwitchMotion {
+    pub control: Control,
+    /// Knob position: 0 = off, 1 = on; overshoots a little as it lands.
+    pub position: f32,
+    /// 0 = solid white knob, 1 = Liquid Glass lens.
+    pub morph: f32,
+    /// Squash and stretch along the travel: positive is wider and flatter.
+    pub stretch: f32,
 }
 
 /// Spring-driven state of a dragged slider knob.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SliderMotion {
-    pub parameter: GlassParameter,
+    pub parameter: SliderId,
     /// 0 = solid white knob, 1 = liquid lens; overshoots on the way in and out.
     pub morph: f32,
     /// Squash and stretch along the drag: positive is wider and flatter.
@@ -97,7 +144,13 @@ struct Palette {
     separator: u32,
     track: u32,
     knob: u32,
+    /// Off switch track, and under the pointer: a step darker (lighter in dark mode) than
+    /// the card, so hover reads on both.
+    switch_off: u32,
+    switch_off_hover: u32,
     blue: u32,
+    /// The on track under the pointer.
+    blue_hover: u32,
     blue_row: u32,
     search: u32,
     search_top: u32,
@@ -211,10 +264,43 @@ impl Scene {
         );
         self.draw_search(canvas, layout, palette, s);
         self.draw_profile(canvas, layout, palette, s);
-        for row in &layout.sidebar_rows {
-            if row.rect.bottom() <= layout.sidebar.bottom() - 4.0 * s {
-                self.draw_sidebar_row(canvas, layout, row, palette, s);
+        let visible = |row: &&SidebarRow| row.rect.bottom() <= layout.sidebar.bottom() - 4.0 * s;
+        let motion = view.sidebar;
+        let selection_y = motion.selection_y.or_else(|| {
+            layout
+                .sidebar_rows
+                .iter()
+                .find(|row| row.active)
+                .map(|row| row.rect.center_y())
+        });
+        // Every row shares one x, width and height: the pills are drawn from the first.
+        if let Some(model) = layout.sidebar_rows.first().map(|row| row.rect) {
+            let radius = (7.0 * s).round();
+            let pill = |center: f32| {
+                RectF::new(
+                    model.x,
+                    center - model.height * 0.5,
+                    model.width,
+                    model.height,
+                )
+            };
+            if motion.hover_alpha > 0.002 {
+                canvas.fill_rounded_rect(
+                    pill(motion.hover_y),
+                    radius,
+                    with_alpha(palette.primary, 0.08 * motion.hover_alpha.min(1.0)),
+                );
             }
+            if let Some(y) = selection_y {
+                canvas.fill_rounded_rect(pill(y), radius, palette.blue_row);
+            }
+        }
+        for row in layout.sidebar_rows.iter().filter(visible) {
+            // As in the context menu, a label turns white as the gliding pill covers it.
+            let covered = selection_y.map_or(0.0, |y| {
+                pill_overlap(row.rect.y, row.rect.height, y, row.rect.height * 0.5)
+            });
+            self.draw_sidebar_row(canvas, layout, row, covered, palette, s);
         }
     }
 
@@ -286,7 +372,7 @@ impl Scene {
             "Mako Shell",
             layout.profile_subtitle,
             FontFace::Regular,
-            (11.5 * s).round(),
+            (12.0 * s).round(),
             with_alpha(palette.primary, 0.88),
         );
     }
@@ -319,14 +405,12 @@ impl Scene {
         canvas: &mut Canvas<'_>,
         layout: &Layout,
         row: &SidebarRow,
+        covered: f32,
         palette: &Palette,
         s: f32,
     ) {
-        if row.active {
-            canvas.fill_rounded_rect(row.rect, (7.0 * s).round(), palette.blue_row);
-        }
-        // Only Appearance is available yet: other panes keep their colours (like macOS) and
-        // only their labels recede.
+        // Panes Settings does not have yet keep their colours (like macOS); only their labels
+        // recede.
         let icon_size = (21.0 * s).round();
         let icon = RectF::new(
             if layout.compact {
@@ -359,11 +443,12 @@ impl Scene {
         if layout.compact {
             return;
         }
-        let text_color = if row.active {
-            0xFF_FFFFFF
+        let resting = if row.page.is_some() {
+            palette.primary
         } else {
             with_alpha(palette.primary, 0.55)
         };
+        let text_color = blend_straight(resting, 0xFF_FFFFFF, covered);
         self.text.draw_text_in_rect(
             canvas,
             row.label,
@@ -425,7 +510,9 @@ impl Scene {
                 palette.card_rim_low,
             );
         }
-        content.fill_rect(layout.appearance_divider, palette.separator);
+        if layout.page == Page::Appearance {
+            content.fill_rect(layout.appearance_divider, palette.separator);
+        }
 
         for (title, rect) in &layout.sections {
             if RenderClip::from_rect_f(*rect)
@@ -444,7 +531,7 @@ impl Scene {
                 } else {
                     FontFace::Semibold
                 },
-                ((if standalone { 13.5 } else { 12.0 }) * s).round(),
+                ((if standalone { 14.0 } else { 13.0 }) * s).round(),
                 palette.primary,
             );
             if *title == "Material" && rect.width >= 280.0 * s {
@@ -458,7 +545,7 @@ impl Scene {
                     note,
                     *rect,
                     FontFace::Regular,
-                    (9.5 * s).round(),
+                    (11.0 * s).round(),
                     with_alpha(palette.secondary, 0.75),
                 );
             }
@@ -473,9 +560,10 @@ impl Scene {
             }
             self.draw_interface_tile(&mut content, choice, view, palette, s);
         }
-        if !RenderClip::from_rect_f(layout.hero)
-            .intersect(content.clip)
-            .is_empty()
+        if layout.page == Page::Appearance
+            && !RenderClip::from_rect_f(layout.hero)
+                .intersect(content.clip)
+                .is_empty()
         {
             self.draw_hero(&mut content, layout.hero, view, palette, s);
         }
@@ -488,9 +576,10 @@ impl Scene {
             }
             self.draw_mode_tile(&mut content, choice, view, palette, s, dark);
         }
-        if !RenderClip::from_rect_f(layout.preset_track)
-            .intersect(content.clip)
-            .is_empty()
+        if layout.page == Page::Appearance
+            && !RenderClip::from_rect_f(layout.preset_track)
+                .intersect(content.clip)
+                .is_empty()
         {
             self.draw_preset_track(&mut content, layout, view, palette, s);
         }
@@ -534,7 +623,16 @@ impl Scene {
             {
                 continue;
             }
-            self.draw_toggle_row(&mut content, row, view, palette, s);
+            self.draw_toggle_row(&mut content, layout, row, view, palette, s);
+        }
+        for row in &layout.segmented {
+            if RenderClip::from_rect_f(row.rect)
+                .intersect(content.clip)
+                .is_empty()
+            {
+                continue;
+            }
+            self.draw_segmented_row(&mut content, row, view, palette, s);
         }
 
         if layout.max_scroll > 0.0 {
@@ -590,22 +688,47 @@ impl Scene {
             ),
             with_alpha(palette.secondary, 0.15),
         );
-        for (kind, x) in [
-            (ToolbarIconKind::Back, 0.25),
-            (ToolbarIconKind::Forward, 0.75),
+        for (button, half, kind) in [
+            (NavButton::Back, layout.nav_back, ToolbarIconKind::Back),
+            (
+                NavButton::Forward,
+                layout.nav_forward,
+                ToolbarIconKind::Forward,
+            ),
         ] {
+            let enabled = view.nav.enabled(button);
+            if enabled && (view.nav.hovered == Some(button) || view.nav.pressed == Some(button)) {
+                // Tahoe: the hovered half lights up as its own capsule inside the glass.
+                let pressed = view.nav.pressed == Some(button) && view.nav.hovered == Some(button);
+                let inset = 3.0 * s;
+                let well = RectF::new(
+                    half.x + inset,
+                    half.y + inset,
+                    half.width - inset * 2.0,
+                    half.height - inset * 2.0,
+                );
+                canvas.fill_rounded_rect(
+                    well,
+                    (well.height * 0.5).round(),
+                    with_alpha(palette.primary, if pressed { 0.16 } else { 0.08 }),
+                );
+            }
             self.blit_toolbar(
                 canvas,
                 kind,
                 (13.0 * s).round() as u32,
-                pill.x + pill.width * x,
+                half.center_x(),
                 pill.center_y(),
-                with_alpha(palette.secondary, 0.55),
+                if enabled {
+                    with_alpha(palette.primary, 0.82)
+                } else {
+                    with_alpha(palette.secondary, 0.32)
+                },
             );
         }
         self.text.draw_text_in_rect(
             canvas,
-            "Appearance",
+            layout.page.title(),
             layout.title,
             FontFace::Semibold,
             (17.0 * s).round(),
@@ -656,7 +779,7 @@ impl Scene {
             } else {
                 FontFace::Regular
             },
-            (11.5 * s).round(),
+            (12.0 * s).round(),
             if selected {
                 palette.primary
             } else {
@@ -926,7 +1049,7 @@ impl Scene {
                     "Reset",
                     rect,
                     FontFace::Regular,
-                    (11.5 * s).round(),
+                    (12.0 * s).round(),
                     palette.primary,
                 );
                 return;
@@ -995,6 +1118,109 @@ impl Scene {
         }
     }
 
+    /// A label and a segmented control (the preset control's look) in one row.
+    fn draw_segmented_row(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        row: &SegmentedRow,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        if row.divider {
+            canvas.fill_rect(
+                RectF::new(row.rect.x, row.rect.y, row.rect.width, (1.0 * s).round()),
+                palette.separator,
+            );
+        }
+        let anims = view.appearance.animations;
+        // Genie / Scale only matters while window animations are on.
+        let dimmed = !row.enabled
+            || row
+                .segments
+                .iter()
+                .any(|(control, _, _)| matches!(control, Control::Minimize(_)))
+                && !anims.enabled
+            // Which apps each Dock shows only matters with a Dock on every display.
+            || row
+                .segments
+                .iter()
+                .any(|(control, _, _)| matches!(control, Control::DockApps(_)))
+                && view.appearance.dock.displays == shell_core::DockDisplays::Main;
+        let fade = |color: u32| {
+            if dimmed {
+                with_alpha(color, 0.45)
+            } else {
+                color
+            }
+        };
+        self.text.draw_text_in_rect(
+            canvas,
+            row.label,
+            RectF::new(
+                row.rect.x,
+                row.rect.y,
+                (row.track.x - row.rect.x - 8.0 * s).max(1.0),
+                row.rect.height,
+            ),
+            FontFace::Regular,
+            (13.0 * s).round(),
+            fade(palette.primary),
+        );
+        let track = row.track;
+        canvas.fill_rounded_rect(track, track.height * 0.5, palette.track_fill);
+        let selected = |control: Control| match control {
+            Control::Minimize(MinimizeEffect::Genie) => anims.genie_minimize,
+            Control::Minimize(MinimizeEffect::Scale) => !anims.genie_minimize,
+            Control::Unavailable(option) => option.is_on(),
+            Control::DockHide(mode) => view.appearance.dock.hide_mode == mode,
+            Control::DockDisplays(displays) => view.appearance.dock.displays == displays,
+            Control::DockApps(scope) => view.appearance.dock.apps_scope == scope,
+            _ => false,
+        };
+        for pair in row.segments.windows(2) {
+            let ((left, _, a), (right, _, _)) = (pair[0], pair[1]);
+            if !selected(left) && !selected(right) {
+                canvas.fill_rect(
+                    RectF::new(
+                        a.right().round(),
+                        a.y + 5.0 * s,
+                        s.round().max(1.0),
+                        a.height - 10.0 * s,
+                    ),
+                    palette.segment_divider,
+                );
+            }
+        }
+        for &(control, text, rect) in &row.segments {
+            let on = selected(control);
+            let hovered = row.enabled && view.hovered == Some(control);
+            let radius = rect.height * 0.5;
+            if on {
+                canvas.draw_rounded_shadow(rect, radius, 2.0 * s, 0.5 * s, palette.button_shadow);
+                canvas.fill_rounded_rect(rect, radius, fade(palette.segment));
+                canvas.stroke_rounded_rect_specular(rect, radius, palette.button_rim, 0x0C_000000);
+            } else if hovered {
+                canvas.fill_rounded_rect(rect, radius, palette.segment_hover);
+            }
+            if row.enabled && view.focused && view.keyboard_focus == Some(control) {
+                canvas.stroke_rounded_rect_specular(rect, radius, palette.blue, palette.blue);
+            }
+            self.text.draw_text_centered(
+                canvas,
+                text,
+                rect,
+                if on {
+                    FontFace::Semibold
+                } else {
+                    FontFace::Regular
+                },
+                (12.0 * s).round(),
+                fade(palette.primary),
+            );
+        }
+    }
+
     fn draw_color_row(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -1021,7 +1247,7 @@ impl Scene {
                 row.row.height,
             ),
             FontFace::Regular,
-            (12.5 * s).round(),
+            (13.0 * s).round(),
             palette.primary,
         );
         self.text.draw_text_right(
@@ -1034,7 +1260,7 @@ impl Scene {
                 row.row.height,
             ),
             FontFace::Regular,
-            (10.5 * s).round(),
+            (12.0 * s).round(),
             palette.secondary,
         );
         for &(control, rect) in &row.swatches {
@@ -1063,6 +1289,7 @@ impl Scene {
     fn draw_toggle_row(
         &mut self,
         canvas: &mut Canvas<'_>,
+        layout: &Layout,
         row: &ToggleRow,
         view: &View,
         palette: &Palette,
@@ -1074,27 +1301,20 @@ impl Scene {
                 palette.separator,
             );
         }
-        let anims = view.appearance.animations;
-        let (checked, dimmed) = match row.control {
-            Control::ToggleAnimations => (anims.enabled, false),
-            Control::ToggleGenie => (anims.genie_minimize, !anims.enabled),
-            Control::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
-            _ => return,
+        let Some((checked, dimmed)) = row.control.toggle_state(&view.appearance) else {
+            return;
         };
-        let hovered = view.hovered == Some(row.control);
-        let focused = view.focused && view.keyboard_focus == Some(row.control);
+        let hovered = row.enabled && view.hovered == Some(row.control);
+        let focused = row.enabled && view.focused && view.keyboard_focus == Some(row.control);
 
-        let switch_w = (36.0 * s).round();
-        let switch_h = (20.0 * s).round();
-        let switch_rect = RectF::new(
-            row.rect.right() - switch_w,
-            row.rect.center_y() - switch_h * 0.5,
-            switch_w,
-            switch_h,
-        );
-        let text_w = (switch_rect.x - row.rect.x - 12.0 * s).max(1.0);
-        let title_rect = RectF::new(row.rect.x, row.rect.y + 4.0 * s, text_w, 16.0 * s);
-        let sub_rect = RectF::new(row.rect.x, row.rect.y + 20.0 * s, text_w, 14.0 * s);
+        let track = layout.switch_rect(row.rect);
+        let text_w = (track.x - row.rect.x - 12.0 * s).max(1.0);
+        let title_rect = if row.subtitle.is_empty() {
+            RectF::new(row.rect.x, row.rect.y, text_w, row.rect.height)
+        } else {
+            RectF::new(row.rect.x, row.rect.y + 8.0 * s, text_w, 18.0 * s)
+        };
+        let sub_rect = RectF::new(row.rect.x, row.rect.y + 27.0 * s, text_w, 16.0 * s);
 
         let title_color = if dimmed {
             with_alpha(palette.primary, 0.45)
@@ -1111,43 +1331,41 @@ impl Scene {
             row.label,
             title_rect,
             FontFace::Regular,
-            (12.0 * s).round(),
+            (13.0 * s).round(),
             title_color,
         );
-        self.text.draw_text_in_rect(
-            canvas,
-            row.subtitle,
-            sub_rect,
-            FontFace::Regular,
-            (9.5 * s).round(),
-            sub_color,
-        );
-
-        let track_color = if checked {
-            let on = palette.blue;
-            if dimmed { with_alpha(on, 0.42) } else { on }
-        } else if hovered {
-            palette.control_hover
-        } else {
-            palette.track
-        };
-        let radius = switch_h * 0.5;
-        canvas.fill_rounded_rect(switch_rect, radius, track_color);
-        if focused {
-            canvas.stroke_rounded_rect_specular(switch_rect, radius, palette.blue, palette.blue);
+        if !row.subtitle.is_empty() {
+            self.text.draw_text_in_rect(
+                canvas,
+                row.subtitle,
+                sub_rect,
+                FontFace::Regular,
+                (11.0 * s).round(),
+                sub_color,
+            );
         }
-        let knob_r = (switch_h * 0.5 - 2.2 * s).max(4.0);
-        let knob_cx = if checked {
-            switch_rect.right() - radius
-        } else {
-            switch_rect.x + radius
-        };
-        let knob_color = if dimmed {
-            with_alpha(palette.knob, 0.65)
-        } else {
-            palette.knob
-        };
-        canvas.fill_circle(knob_cx, switch_rect.center_y(), knob_r, knob_color);
+        let motion = view
+            .switch_motion
+            .filter(|motion| motion.control == row.control);
+        let (position, morph, stretch) = motion
+            .map_or((if checked { 1.0 } else { 0.0 }, 0.0, 0.0), |m| {
+                (m.position, m.morph, m.stretch)
+            });
+        draw_switch(
+            canvas,
+            track,
+            SwitchLook {
+                position,
+                morph,
+                stretch,
+                hovered,
+                focused,
+                dimmed,
+            },
+            view,
+            palette,
+            s,
+        );
     }
 
     fn draw_slider(
@@ -1165,35 +1383,64 @@ impl Scene {
                 palette.separator,
             );
         }
-        let mode = view.appearance.glass_mode(view.os_dark);
-        let fraction = row.parameter.fraction(view.appearance.glass, mode);
+        let fraction = row.id.fraction(&view.appearance, view.os_dark);
+        // Drawn dimmed while the other settings make it change nothing; it still moves.
+        let dimmed = !row.id.matters(&view.appearance);
+        let fade = |color: u32| {
+            if dimmed {
+                with_alpha(color, 0.45)
+            } else {
+                color
+            }
+        };
         let track = layout.slider_track(row.rect);
+        // Label, rail and value share one line; the captions sit under the rail's ends.
+        let line = RectF::new(row.rect.x, track.y - 10.0 * s, row.rect.width, 20.0 * s);
         let label = RectF::new(
-            row.rect.x,
-            row.rect.y,
-            (track.x - row.rect.x - 6.0 * s).max(1.0),
-            row.rect.height,
+            line.x,
+            line.y,
+            (track.x - row.rect.x - 10.0 * s).max(1.0),
+            line.height,
         );
         self.text.draw_text_in_rect(
             canvas,
-            row.parameter.label(),
+            row.id.label(),
             label,
             FontFace::Regular,
-            (12.0 * s).round(),
-            palette.primary,
+            (13.0 * s).round(),
+            fade(palette.primary),
         );
         // Tahoe slider: a thin capsule track with faint ticks and a white capsule knob that,
         // while dragged, swells into a Liquid Glass lens over the track and springs back.
         let (morph, stretch) = match view.slider_motion {
-            Some(motion) if motion.parameter == row.parameter => (motion.morph, motion.stretch),
+            Some(motion) if motion.parameter == row.id => (motion.morph, motion.stretch),
             _ => (0.0, 0.0),
         };
         let rail_h = (4.0 * s).round().max(2.0);
         let rail = RectF::new(
             track.x,
-            (row.rect.center_y() - rail_h * 0.5).round(),
+            (track.y - rail_h * 0.5).round(),
             track.width,
             rail_h,
+        );
+        let (low, high) = row.id.captions();
+        let caption = RectF::new(rail.x, rail.bottom() + 9.0 * s, rail.width, 15.0 * s);
+        let caption_color = fade(with_alpha(palette.secondary, 0.9));
+        self.text.draw_text_in_rect(
+            canvas,
+            low,
+            caption,
+            FontFace::Regular,
+            (11.0 * s).round(),
+            caption_color,
+        );
+        self.text.draw_text_right(
+            canvas,
+            high,
+            caption,
+            FontFace::Regular,
+            (11.0 * s).round(),
+            caption_color,
         );
         // Eighth marks, inner ones only: dots at the very ends sit under the rounded caps and
         // read as a crooked track.
@@ -1204,7 +1451,7 @@ impl Scene {
                 x,
                 rail.bottom() + 5.0 * s,
                 (0.9 * s).max(0.8),
-                with_alpha(palette.secondary, 0.45),
+                fade(with_alpha(palette.secondary, 0.45)),
             );
         }
         canvas.fill_rounded_rect(rail, rail.height * 0.5, palette.track);
@@ -1218,7 +1465,7 @@ impl Scene {
         canvas.fill_rounded_rect(
             RectF::new(rail.x, rail.y, (center_x - rail.x).max(0.0), rail.height),
             rail.height * 0.5,
-            palette.blue,
+            fade(palette.blue),
         );
         let knob = RectF::new(
             center_x - knob_w * 0.5,
@@ -1231,7 +1478,7 @@ impl Scene {
         // What the glass refracts is the track as it is *before* the knob's own shadow and
         // focus ring land under it; sampling those made a dark, unbent pill float inside.
         let lens_source = (liquid > 0.0).then(|| LensSource::capture(canvas, knob));
-        if view.focused && view.keyboard_focus == Some(Control::Slider(row.parameter)) {
+        if view.focused && view.keyboard_focus == Some(Control::Slider(row.id)) {
             canvas.fill_rounded_rect(
                 inset_rect(knob, -3.0 * s),
                 radius + 3.0 * s,
@@ -1258,24 +1505,19 @@ impl Scene {
             with_alpha(0xFF_FFFFFF, 0.55 - 0.25 * liquid),
             with_alpha(0xFF_000000, 0.14 * solid + 0.04),
         );
-        let value = row.parameter.value(view.appearance.glass, mode);
-        let text = match row.parameter {
-            GlassParameter::Bevel => format!("{value:.0}"),
-            GlassParameter::Blur => format!("{value:.2}"),
-            _ => format!("{:.0}%", value * 100.0),
-        };
+        let text = row.id.value_text(&view.appearance, view.os_dark);
         self.text.draw_text_right(
             canvas,
             &text,
             RectF::new(
                 track.right(),
-                row.rect.y,
+                line.y,
                 (row.rect.right() - track.right()).max(1.0),
-                row.rect.height,
+                line.height,
             ),
             FontFace::Regular,
-            (10.5 * s).round(),
-            palette.secondary,
+            (12.5 * s).round(),
+            fade(palette.secondary),
         );
     }
 
@@ -1346,7 +1588,10 @@ impl Palette {
                 separator: 0xFF_3A3A3C,
                 track: 0xFF_4A4A4E,
                 knob: 0xFF_F2F2F2,
+                switch_off: 0xFF_48484D,
+                switch_off_hover: 0xFF_5E5E64,
                 blue: 0xFF_0A84FF,
+                blue_hover: 0xFF_3D9BFF,
                 blue_row: 0xFF_0058D0,
                 search: 0xD8_2C2C30,
                 search_top: 0xD8_45454A,
@@ -1380,7 +1625,10 @@ impl Palette {
                 separator: 0xFF_E3E3E3,
                 track: 0xFF_D9D9D9,
                 knob: 0xFF_FFFFFF,
+                switch_off: 0xFF_D4D4D8,
+                switch_off_hover: 0xFF_BDBDC3,
                 blue: 0xFF_007AFF,
+                blue_hover: 0xFF_0066DB,
                 blue_row: 0xFF_0064E1,
                 search: 0xE6_F2F2F5,
                 search_top: 0xF5_FFFFFF,
@@ -1391,6 +1639,114 @@ impl Palette {
             }
         }
     }
+}
+
+/// How one switch is drawn this frame.
+#[derive(Clone, Copy)]
+struct SwitchLook {
+    /// 0 = off, 1 = on.
+    position: f32,
+    /// 0 = solid knob, 1 = Liquid Glass lens.
+    morph: f32,
+    stretch: f32,
+    hovered: bool,
+    focused: bool,
+    dimmed: bool,
+}
+
+/// The iOS 26 Liquid Glass switch: a capsule knob on a capsule track. Pressed (or flipping)
+/// the knob swells past the track into a clear lens that bends the track under it, stretches
+/// as it travels, and condenses back into a solid white knob where it lands.
+fn draw_switch(
+    canvas: &mut Canvas<'_>,
+    track: RectF,
+    look: SwitchLook,
+    view: &View,
+    palette: &Palette,
+    s: f32,
+) {
+    let SwitchLook {
+        position,
+        morph,
+        stretch,
+        hovered,
+        focused,
+        dimmed,
+    } = look;
+    let fill = position.clamp(0.0, 1.0);
+    let (off, on) = if hovered {
+        (palette.switch_off_hover, palette.blue_hover)
+    } else {
+        (palette.switch_off, palette.blue)
+    };
+    let track_color = blend_straight(off, on, fill);
+    let track_color = if dimmed {
+        with_alpha(track_color, 0.45)
+    } else {
+        track_color
+    };
+    let radius = track.height * 0.5;
+    if focused {
+        canvas.fill_rounded_rect(
+            inset_rect(track, -3.0 * s),
+            radius + 3.0 * s,
+            with_alpha(palette.blue, 0.45),
+        );
+    }
+    canvas.fill_rounded_rect(track, radius, track_color);
+
+    let inset = switch::INSET * s;
+    let base_w = switch::KNOB_WIDTH * s;
+    let center_x =
+        track.x + inset + base_w * 0.5 + switch::TRAVEL * s * position.clamp(-0.08, 1.08);
+    let grow = morph.max(-0.15);
+    let stretch = stretch.clamp(-0.2, 0.3);
+    // Swells taller than the track (its edges then bend through the glass) but stays short
+    // of its ends, so the track still frames it.
+    let knob_w = ((switch::KNOB_WIDTH + 6.0 * grow) * (1.0 + stretch) * s).max(8.0 * s);
+    let knob_h = ((switch::KNOB_HEIGHT + 11.0 * grow) / (1.0 + stretch * 0.7) * s).max(8.0 * s);
+    let knob = RectF::new(
+        center_x - knob_w * 0.5,
+        track.center_y() - knob_h * 0.5,
+        knob_w,
+        knob_h,
+    );
+    let knob_radius = knob_h.min(knob_w) * 0.5;
+    let liquid = morph.clamp(0.0, 1.0);
+    // The lens bends the track as drawn, before the knob's own shadow lands on it.
+    let lens_source = (liquid > 0.0).then(|| LensSource::capture(canvas, knob));
+    canvas.draw_rounded_shadow(
+        knob,
+        knob_radius,
+        (2.5 + 3.5 * liquid) * s,
+        (1.0 - 0.5 * liquid) * s,
+        with_alpha(0xFF_000000, 0.24 * (1.0 - liquid) + 0.05 * liquid),
+    );
+    if let Some(source) = lens_source {
+        let dark = view.appearance.interface.dark(view.os_dark);
+        liquid_lens(canvas, knob, source, s, view.appearance.glass, dark);
+    }
+    let solid = (1.0 - liquid).powf(1.6) * if dimmed { 0.7 } else { 1.0 };
+    canvas.fill_rounded_rect(knob, knob_radius, with_alpha(palette.knob, solid));
+    canvas.stroke_rounded_rect_specular(
+        knob,
+        knob_radius,
+        with_alpha(0xFF_FFFFFF, 0.6 - 0.2 * liquid),
+        with_alpha(0xFF_000000, 0.10 * solid + 0.05),
+    );
+}
+
+/// How much of a row (0..=1, eased) a pill centred on `pill_y` covers.
+fn pill_overlap(row_top: f32, row_height: f32, pill_y: f32, pill_half_h: f32) -> f32 {
+    if row_height <= 0.0 {
+        return 0.0;
+    }
+    let overlap = ((row_top + row_height).min(pill_y + pill_half_h)
+        - row_top.max(pill_y - pill_half_h))
+    .max(0.0)
+        / row_height;
+    let t = ((overlap - 0.12) / 0.76).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn draw_color_dot(canvas: &mut Canvas<'_>, cx: f32, cy: f32, radius: f32, color: AccentColor) {
@@ -2050,7 +2406,7 @@ mod tests {
     fn sidebar_search_stays_legible_over_black_and_white_in_both_layouts() {
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
         for width in [500, 780] {
-            let layout = Layout::new(width, 720, 1.0, 0.0);
+            let layout = Layout::new(width, 720, 1.0, 0.0, Page::Appearance);
             let search = layout.search;
             for dark in [false, true] {
                 let theme = if dark {
@@ -2112,7 +2468,7 @@ mod tests {
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             for interface in [InterfaceTheme::Light, InterfaceTheme::Dark] {
                 let (w, h) = ((780.0 * dpi) as u32, (720.0 * dpi) as u32);
-                let layout = Layout::new(w, h, dpi, 0.0);
+                let layout = Layout::new(w, h, dpi, 0.0, Page::Appearance);
                 let mut view = View {
                     focused: true,
                     dock_has_optics: true,
@@ -2174,7 +2530,10 @@ mod tests {
                 // `mako-chrome` shades the close light with a glass gradient: opaque and red.
                 let [b, g, r, a] = color.to_le_bytes();
                 assert_eq!(a, 255);
-                assert!(r > 0xE0 && g < 0x90 && b < 0x90, "close light {color:#010x}");
+                assert!(
+                    r > 0xE0 && g < 0x90 && b < 0x90,
+                    "close light {color:#010x}"
+                );
                 assert_eq!(pixel(layout.pane.center_x(), 11.0) >> 24, 255);
                 let active = layout
                     .sidebar_rows

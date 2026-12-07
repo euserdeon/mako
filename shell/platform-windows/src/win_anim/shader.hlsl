@@ -20,6 +20,7 @@ cbuffer AnimParams : register(b0) {
     float4 params1;       // x = crossfade_mix, y = has_second_tex, z = reserved, w = reserved
     float4 backdrop_rect; // x, y, w, h of backdrop patch in physical screen px
     float4 extra;         // x = inv_overlay_w, y = inv_overlay_h, z = reserved, w = reserved
+    float4 hole_rect;     // x, y, w, h (screen px) the backdrop leaves clear; w = 0: none
 };
 
 Texture2D tex_primary    : register(t0);
@@ -47,6 +48,12 @@ BackdropOut backdrop_vs(uint vid : SV_VertexID) {
 }
 
 float4 backdrop_ps(BackdropOut i) : SV_Target {
+    // The Dock's glass: a screen copy has the Dock in it; left clear, the glass sees what is
+    // really behind it instead of a copy of itself.
+    float2 world = i.pos.xy + viewport.xy;
+    if (hole_rect.z > 0.0 && all(world >= hole_rect.xy) && all(world < hole_rect.xy + hole_rect.zw)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
     float4 bg = tex_backdrop.Sample(samp_aniso, i.uv);
     return float4(bg.rgb, 1.0);
 }

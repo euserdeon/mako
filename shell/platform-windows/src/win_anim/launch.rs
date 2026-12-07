@@ -1,0 +1,287 @@
+//! Mako's own apps (Finder, Settings) opening with the same animation as a window brought
+//! forward (`ScaleActivate`).
+//!
+//! Windows reports a new window only once it is on screen, so animating another app's window
+//! from there would show it, hide it and grow it in (and apps that show their window late
+//! would freeze the screen under a copy). Mako's apps cooperate instead (`opening.rs`): each
+//! draws its first frame while hidden and asks for the cover before showing. A copy of the work
+//! area goes on the overlay, the window shows *under* it, is captured, and grows in over it,
+//! exactly as an activation does. Other apps open as they always do.
+
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use shell_core::ScreenRect;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, IsZoomed, WS_CAPTION, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+};
+
+use super::capture::{
+    GpuTexture, monitor_bounds_for_hwnd, screen_crop_to_gpu, work_area_for_hwnd,
+};
+use super::renderer::{ActiveAnimation, AnimKind, Hold, HoldWatch, OverlayRenderer, activate_start_rect};
+use crate::probe_dwm_visual::capture_log;
+
+/// How long the screen copy may cover the work area waiting for the window to show. The app
+/// shows it right after the cover is up, so this only guards against one that never does.
+pub(super) const COVER_WAIT: Duration = Duration::from_millis(450);
+/// How long the worker waits for the shown window's first drawn frame: the capture's start-up
+/// and DWM taking the content in (the very first capture of a window that just showed can be
+/// empty). The window is hidden under the cover meanwhile.
+pub(super) const WINDOW_CAPTURE_WAIT: Duration = Duration::from_millis(160);
+/// How long a covered window may take to show before the worker stops awaiting it.
+const SHOW_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A Mako app's window that asked to be covered and is about to show.
+pub(super) struct PendingLaunch {
+    pub(super) app_id: String,
+    pub(super) hwnd: isize,
+    pub(super) armed_at: Instant,
+    pub(super) until: Instant,
+}
+
+impl PendingLaunch {
+    pub(super) fn new(hwnd: isize, app_id: String, now: Instant) -> Self {
+        Self {
+            app_id,
+            hwnd,
+            armed_at: now,
+            until: now + SHOW_TIMEOUT,
+        }
+    }
+
+    pub(super) fn expired(&self, now: Instant) -> bool {
+        now >= self.until
+    }
+}
+
+/// Whether a window's styles make it an app's main frame (not a child, tool window, owned
+/// dialog, IME or message window).
+pub(super) const fn is_frame_style(style: u32, ex_style: u32, has_owner: bool) -> bool {
+    let app_window = ex_style & WS_EX_APPWINDOW.0 != 0;
+    if style & WS_CHILD.0 != 0 {
+        return false;
+    }
+    if !app_window
+        && (has_owner || ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0)
+    {
+        return false;
+    }
+    app_window || style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0
+}
+
+/// A Mako app's hidden main window asking to be covered before it shows (`opening.rs`). Only
+/// windows of Mako's own classes are: anything else asking is ignored.
+pub(super) fn is_opening_mako_window(hwnd: HWND, shell_pid: u32) -> bool {
+    // SAFETY: Read-only window queries on a window that may already be gone.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        if !is_frame_style(style, ex_style, has_owner) {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == shell_pid {
+            return false;
+        }
+        let mut class = [0u16; 96];
+        let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        is_mako_class(&String::from_utf16_lossy(&class[..len]))
+    }
+}
+
+pub(super) fn is_mako_class(class: &str) -> bool {
+    class.starts_with("Mako") && class.ends_with("Window")
+}
+
+/// Puts a copy of the work area on the overlay, held until the window shows. Returns whether
+/// it is on screen.
+pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRenderer) -> bool {
+    let hwnd = HWND(raw as *mut c_void);
+    let monitor = monitor_bounds_for_hwnd(hwnd);
+    let work = work_area_for_hwnd(hwnd);
+    // The overlay is not excluded from capture (the Dock's glass sees it): it must be off
+    // screen for the copy.
+    if !renderer.ready_for_screen_copy() {
+        capture_log(&format!("launch: hwnd={raw:#x} not covered: another animation is on screen"));
+        return false;
+    }
+    let Some(screen) = screen_crop_to_gpu(renderer.dcomp().device(), work) else {
+        capture_log(&format!("launch: hwnd={raw:#x} not covered: no screen copy"));
+        return false;
+    };
+    let now = Instant::now();
+    let presented = renderer.present_frame_zero_and_flush(ActiveAnimation {
+        hwnd: raw,
+        kind: AnimKind::ScaleActivate,
+        started: false,
+        started_at: now,
+        duration: AnimKind::ScaleActivate.duration(),
+        monitor_bounds: monitor,
+        src_rect: work,
+        dst_rect: work,
+        // Not drawn while held (frame 0 of `ScaleActivate` is the backdrop alone).
+        primary_tex: screen.clone(),
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_tex: Some(screen),
+        backdrop_rect: work,
+        activation: None,
+        on_restore: None,
+        restore_fired: true,
+        restore_signal: None,
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_deadline: None,
+        provisional_close_until: None,
+        needs_close_cleanup: false,
+        hold: Some(Hold {
+            watch: HoldWatch::Launch,
+            bounds: work,
+            deadline: now + COVER_WAIT,
+        }),
+    });
+    // SAFETY: Read-only visibility query.
+    let late = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    capture_log(&format!(
+        "launch: app={} hwnd={raw:#x} asked before showing, covered{}{}",
+        launch.app_id,
+        if presented.is_some() { "" } else { " NOT (frame zero failed)" },
+        if late { " (it was already showing)" } else { "" },
+    ));
+    presented.is_some()
+}
+
+/// What to do with a window of the awaited app that just showed, given the cover (if any).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShowPlan {
+    /// No cover was up: it opens as usual.
+    Plain(&'static str),
+    /// Grow it in over the cover.
+    Animate,
+}
+
+pub(super) fn plan_show(cover: Option<ScreenRect>, window: ScreenRect) -> ShowPlan {
+    let Some(cover) = cover else {
+        return ShowPlan::Plain("no cover (it showed after the cover was given up)");
+    };
+    let inside = window.x >= cover.x
+        && window.y >= cover.y
+        && window.right() <= cover.right()
+        && window.bottom() <= cover.bottom();
+    // A window reaching past the copy would show uncovered where it overflows.
+    if !inside {
+        return ShowPlan::Plain("window outside the covered work area");
+    }
+    ShowPlan::Animate
+}
+
+/// Grows the shown window in over the cover. `window_tex` is its first frame.
+pub(super) fn animate(
+    raw: isize,
+    window: ScreenRect,
+    window_tex: GpuTexture,
+    cover: (GpuTexture, ScreenRect, ScreenRect),
+    renderer: &mut OverlayRenderer,
+) -> bool {
+    let (screen, cover_rect, monitor) = cover;
+    let hwnd = HWND(raw as *mut c_void);
+    // SAFETY: Read-only maximized query.
+    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let now = Instant::now();
+    renderer
+        .present_frame_zero_and_flush(ActiveAnimation {
+            hwnd: raw,
+            kind: AnimKind::ScaleActivate,
+            started: false,
+            started_at: now,
+            duration: AnimKind::ScaleActivate.duration(),
+            monitor_bounds: monitor,
+            src_rect: window,
+            dst_rect: activate_start_rect(window, maximized),
+            primary_tex: window_tex,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(screen),
+            backdrop_rect: cover_rect,
+            activation: None,
+            on_restore: None,
+            // The window is already up under the overlay: the handoff only confirms it.
+            restore_fired: true,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        })
+        .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU};
+
+    #[test]
+    fn only_main_frames_may_ask_for_a_cover() {
+        let frame = WS_OVERLAPPEDWINDOW.0;
+        assert!(is_frame_style(frame, 0, false), "a normal app window");
+        assert!(
+            is_frame_style(WS_POPUP.0 | WS_THICKFRAME.0, 0, false),
+            "a frameless resizable app (Electron, WinUI)"
+        );
+        assert!(!is_frame_style(WS_CHILD.0 | frame, 0, false), "a child control");
+        assert!(!is_frame_style(frame, 0, true), "an owned dialog");
+        assert!(!is_frame_style(frame, WS_EX_TOOLWINDOW.0, false), "a tool window");
+        assert!(!is_frame_style(WS_POPUP.0 | WS_SYSMENU.0, 0, false), "a bare popup (IME, menu)");
+        assert!(
+            is_frame_style(WS_POPUP.0, WS_EX_APPWINDOW.0 | WS_EX_TOOLWINDOW.0, true),
+            "an app window by its own say-so"
+        );
+    }
+
+    #[test]
+    fn a_window_animates_only_inside_the_cover() {
+        let work = ScreenRect::new(0, 0, 1920, 1032);
+        assert_eq!(
+            plan_show(Some(work), ScreenRect::new(200, 100, 900, 700)),
+            ShowPlan::Animate
+        );
+        assert_eq!(plan_show(Some(work), work), ShowPlan::Animate, "maximized");
+        assert!(matches!(
+            plan_show(Some(work), ScreenRect::new(1500, 100, 900, 700)),
+            ShowPlan::Plain(_)
+        ));
+        assert!(matches!(
+            plan_show(None, ScreenRect::new(200, 100, 900, 700)),
+            ShowPlan::Plain(_)
+        ));
+    }
+
+    #[test]
+    fn only_mako_window_classes_may_ask_for_a_cover() {
+        assert!(is_mako_class("MakoFinderWindow"));
+        assert!(is_mako_class("MakoSettingsWindow"));
+        assert!(!is_mako_class("MakoWinAnimOverlay"));
+        assert!(!is_mako_class("Chrome_WidgetWin_1"));
+        assert!(!is_mako_class("makofinderwindow"));
+    }
+
+    #[test]
+    fn a_covered_window_is_awaited_only_so_long() {
+        let now = Instant::now();
+        let pending = PendingLaunch::new(0x42, "mako-finder".into(), now);
+        assert!(!pending.expired(now + SHOW_TIMEOUT - Duration::from_millis(1)));
+        assert!(pending.expired(now + SHOW_TIMEOUT));
+    }
+}

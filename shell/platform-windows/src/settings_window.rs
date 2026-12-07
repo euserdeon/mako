@@ -32,12 +32,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEWE, IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
     PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SWP_NOSIZE, SWP_NOZORDER, IsWindowVisible, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CAPTURECHANGED,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
     WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -54,7 +54,7 @@ const SMOKE_TIMER_ID: usize = 2;
 
 pub(crate) use crate::app_window::{WinCursor, WinModifiers};
 use crate::app_window::{
-    WindowButtonKind, is_immersive_color_or_null, window_button_query_message,
+    WindowButtonKind, is_immersive_color_or_null, vk, window_button_query_message,
     windows_apps_use_dark_theme,
 };
 
@@ -515,6 +515,11 @@ impl SettingsWindow {
         }
     }
 
+    pub(crate) fn is_visible(&self) -> bool {
+        // SAFETY: Read-only visibility query.
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
     pub(crate) fn is_minimized(&self) -> bool {
         unsafe { IsIconic(self.hwnd).as_bool() }
     }
@@ -650,10 +655,17 @@ impl SettingsWindow {
 
         // SAFETY: Stores stack-pinned `RefCell<LoopContext>` in `GWLP_USERDATA` for this loop.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
-        let show = ctx.borrow().window.settings;
+        // SAFETY: Read-only visibility query.
+        let show = ctx.borrow().window.settings && !unsafe { IsWindowVisible(hwnd) }.as_bool();
         if show {
-            // The caller has already composed the first frame while hidden.
-            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+            // The caller has already composed the first frame while hidden. The shell covers
+            // the screen first, so it opens like a window brought forward from the Dock.
+            crate::win_anim::opening::request_cover(hwnd);
+            // SAFETY: Displays and activates the Settings window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
 
         let mut msg = MSG::default();
@@ -1052,6 +1064,21 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            ctx.handler.on_event(
+                ctx.window,
+                SettingsWindowEvent::KeyDown {
+                    vk: (wparam.0 & 0xFFFF) as u16,
+                    mods: current_modifiers(),
+                },
+            );
+            LRESULT(0)
+        }
+        // Alt+Left / Alt+Right walk Settings' page history, as in a browser. Every other
+        // system key (Alt+F4, Alt+Space, menu mnemonics) keeps its default handling.
+        WM_SYSKEYDOWN
+            if ctx.window.settings
+                && matches!((wparam.0 & 0xFFFF) as u16, vk::LEFT | vk::RIGHT) =>
+        {
             ctx.handler.on_event(
                 ctx.window,
                 SettingsWindowEvent::KeyDown {

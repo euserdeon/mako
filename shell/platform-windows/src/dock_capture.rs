@@ -533,9 +533,29 @@ pub(crate) struct State {
     pub(crate) refresh_epoch: u64,
     pub(crate) wallpaper_epoch: u64,
     pub(crate) stop: bool,
+    /// Windows left out of the capture for a while (the window animation overlay during a
+    /// Genie, which must not show in the Dock's own glass).
+    pub(crate) transient_excluded: Vec<isize>,
+    /// Bumped by every change of `transient_excluded`.
+    pub(crate) transient_epoch: u64,
+    /// The newest `transient_epoch` the worker has committed to DWM.
+    pub(crate) committed_transient_epoch: u64,
 }
 
 impl State {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            clients: [Some(CaptureClient::new(hwnd, 0)), None],
+            next_generation: 1,
+            refresh_epoch: 0,
+            wallpaper_epoch: 0,
+            stop: false,
+            transient_excluded: Vec::new(),
+            transient_epoch: 0,
+            committed_transient_epoch: 0,
+        }
+    }
+
     pub(crate) fn requests(&self) -> [Option<CaptureRequest>; 2] {
         self.clients.each_ref().map(|client| {
             client
@@ -606,6 +626,42 @@ impl CaptureSource {
         }
     }
 
+    /// Leaves `hwnds` out of the capture (replacing the previous transient list) and waits up to
+    /// `wait` for the worker to commit it to DWM, so the caller can put something on screen
+    /// that the Dock's glass must not see. Returns whether it was committed in time. Only the
+    /// DWM visual backend can leave a window out; the others return `false` at once.
+    pub(crate) fn set_transient_excluded(&self, hwnds: &[isize], wait: Duration) -> bool {
+        if self.0.backend != CaptureBackend::DwmVisual {
+            return false;
+        }
+        let shared = &self.0.shared;
+        let epoch = {
+            let Ok(mut state) = shared.state.lock() else {
+                return false;
+            };
+            if state.transient_excluded == hwnds {
+                return state.committed_transient_epoch == state.transient_epoch;
+            }
+            state.transient_excluded = hwnds.to_vec();
+            state.transient_epoch = state.transient_epoch.wrapping_add(1);
+            state.transient_epoch
+        };
+        shared.notify();
+        let deadline = Instant::now() + wait;
+        loop {
+            match shared.state.lock() {
+                Ok(state) if state.committed_transient_epoch == epoch => return true,
+                Ok(state) if state.transient_epoch != epoch || state.stop => return false,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub(crate) fn subscribe(&self, hwnd: HWND) -> Option<DockCapture> {
         let mut state = self.0.shared.state.lock().ok()?;
         if state.stop || state.clients[1].is_some() {
@@ -670,13 +726,7 @@ impl DockCapture {
             WakeEvent::new().map_err(|e| std::io::Error::other(format!("WakeEvent: {e}")))?,
         );
         let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                clients: [Some(CaptureClient::new(hwnd, 0)), None],
-                next_generation: 1,
-                refresh_epoch: 0,
-                wallpaper_epoch: 0,
-                stop: false,
-            }),
+            state: Mutex::new(State::new(hwnd)),
             wake: Condvar::new(),
             wake_event: Some(Arc::clone(&wake_event)),
         });
@@ -715,13 +765,7 @@ impl DockCapture {
 
     pub(crate) fn start(hwnd: HWND, adapter: IDXGIAdapter) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                clients: [Some(CaptureClient::new(hwnd, 0)), None],
-                next_generation: 1,
-                refresh_epoch: 0,
-                wallpaper_epoch: 0,
-                stop: false,
-            }),
+            state: Mutex::new(State::new(hwnd)),
             wake: Condvar::new(),
             wake_event: None,
         });

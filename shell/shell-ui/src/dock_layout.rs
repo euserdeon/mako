@@ -691,24 +691,45 @@ impl DockUiState {
     }
 
     /// Hit-tests canvas-local point `(x, y)` against the current `DockRenderScene`.
+    ///
+    /// As on macOS, the Dock reaches down to the edge of the screen (the bottom of its canvas):
+    /// the pointer thrown against the edge stays on the Dock, still magnifying, and a click
+    /// there opens the icon above it.
     pub fn hit_test(scene: &DockRenderScene, x: f32, y: f32) -> HitResult {
+        let edge = (scene.canvas_height as f32).max(scene.pill_rect.bottom());
         for slot in scene.icons.iter().filter(|slot| !slot.is_leaving()) {
-            // Extend vertical hit box slightly down to the pill bottom so clicking the dot/margin selects the icon.
             let m = 3.0 + slot.press_inset;
             let hit_rect = RectF::new(
                 slot.rect.x - m,
                 slot.rect.y - m,
                 slot.rect.width + 2.0 * m,
-                (scene.pill_rect.bottom() - slot.rect.y).max(slot.rect.height) + m,
+                (edge - slot.rect.y).max(slot.rect.height) + m,
             );
             if hit_rect.contains(x, y) {
                 return HitResult::Item(slot.item_index);
             }
         }
-        if scene.pill_rect.contains(x, y) {
+        let pill = scene.pill_rect;
+        if RectF::new(pill.x, pill.y, pill.width, (edge - pill.y).max(pill.height)).contains(x, y) {
             return HitResult::PillBackground;
         }
         HitResult::None
+    }
+
+    /// Hit-tests a Dock still sliding in, drawn `below` canvas pixels under where it comes to
+    /// rest. What is drawn under the point counts, and so does what will rest there: a click
+    /// aimed at an icon's place acts at once, before the slide ends. An icon wins over the
+    /// glass between icons.
+    pub fn hit_test_arriving(scene: &DockRenderScene, x: f32, y: f32, below: f32) -> HitResult {
+        let drawn = Self::hit_test(scene, x, y);
+        if below <= 0.0 || matches!(drawn, HitResult::Item(_)) {
+            return drawn;
+        }
+        match (drawn, Self::hit_test(scene, x, y + below)) {
+            (_, HitResult::Item(idx)) => HitResult::Item(idx),
+            (HitResult::None, resting) => resting,
+            (drawn, _) => drawn,
+        }
     }
 
     /// Keeps one motion state per item, matched by app id so it follows the app when items
@@ -786,10 +807,178 @@ impl DockUiState {
     }
 }
 
+impl DockRenderScene {
+    /// Moves everything drawn down by `dy` canvas pixels: the Dock sliding off its edge when it
+    /// hides. The tooltip goes (nothing is hovered on a Dock that leaves).
+    pub fn shift_down(&mut self, dy: f32) {
+        if dy == 0.0 {
+            return;
+        }
+        self.pill_rect.y += dy;
+        if let Some(blob) = &mut self.hover_blob {
+            blob.center_y += dy;
+        }
+        if let Some((_, y0, y1)) = &mut self.separator {
+            *y0 += dy;
+            *y1 += dy;
+        }
+        for slot in &mut self.icons {
+            slot.rect.y += dy;
+            slot.dot_center.1 += dy;
+        }
+        self.tooltip = None;
+    }
+
+    /// How far `shift_down` must move the Dock for all of it to be out of its canvas.
+    pub fn slide_travel(&self) -> f32 {
+        let top = self
+            .icons
+            .iter()
+            .map(|slot| slot.rect.y)
+            .fold(self.pill_rect.y, f32::min);
+        (self.canvas_height as f32 - top).max(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use shell_core::{DockConfig, DockModel};
+
+    #[test]
+    fn a_sliding_dock_moves_as_one_piece_and_leaves_its_canvas_whole() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        model.sync_windows(&[], 0);
+        let theme = DockTheme::light();
+        let mut ui = DockUiState::new();
+        let canvas = DockUiState::required_canvas_size(model.items().len(), true, &theme, 1920);
+        for _ in 0..90 {
+            ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, canvas);
+        }
+        let rest = ui.build_scene(model.items(), model.pinned_count(), model.has_separator(), &theme, canvas);
+        let travel = rest.slide_travel();
+        assert!(travel > rest.pill_rect.height, "past the whole pill: {travel}");
+
+        let mut gone = rest.clone();
+        gone.shift_down(travel);
+        assert!(gone.pill_rect.y >= canvas.1 as f32);
+        assert!(gone.icons.iter().all(|slot| slot.rect.y >= canvas.1 as f32));
+        // Everything keeps its place relative to the pill.
+        let moved = |from: f32, to: f32| (to - from - travel).abs() < 1e-3;
+        for (a, b) in rest.icons.iter().zip(&gone.icons) {
+            assert!(moved(a.rect.y, b.rect.y) && moved(a.dot_center.1, b.dot_center.1));
+            assert_eq!((a.rect.x, a.rect.width), (b.rect.x, b.rect.width));
+        }
+        if let (Some((x0, a0, a1)), Some((x1, b0, b1))) = (rest.separator, gone.separator) {
+            assert!(x0 == x1 && moved(a0, b0) && moved(a1, b1));
+        }
+        let mut still = rest.clone();
+        still.shift_down(0.0);
+        assert_eq!(still, rest, "at rest nothing moves");
+    }
+
+    #[test]
+    fn the_dock_reaches_down_to_the_edge_of_the_screen() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        model.sync_windows(&[], 0);
+        let theme = DockTheme::light();
+        let mut ui = DockUiState::new();
+        let canvas = DockUiState::required_canvas_size(model.items().len(), true, &theme, 1920);
+        for _ in 0..90 {
+            ui.step(
+                1.0 / 60.0,
+                model.items(),
+                model.pinned_count(),
+                model.has_separator(),
+                &theme,
+                canvas,
+            );
+        }
+        let scene = ui.build_scene(
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            canvas,
+        );
+        let edge = scene.canvas_height as f32 - 0.5;
+        assert!(
+            edge > scene.pill_rect.bottom() + 1.0,
+            "room below the glass"
+        );
+        let icon = &scene.icons[1];
+        assert_eq!(
+            DockUiState::hit_test(&scene, icon.rect.center_x(), edge),
+            HitResult::Item(icon.item_index),
+            "the pointer against the edge under an icon is on that icon"
+        );
+        let pill = scene.pill_rect;
+        assert_eq!(
+            DockUiState::hit_test(&scene, pill.x + 1.0, edge),
+            HitResult::PillBackground,
+            "and under the glass's end, on the Dock"
+        );
+        assert_eq!(
+            DockUiState::hit_test(&scene, pill.x - 20.0, edge),
+            HitResult::None,
+            "beside the Dock the edge is not the Dock"
+        );
+    }
+
+    #[test]
+    fn a_dock_sliding_in_takes_a_click_where_an_icon_is_drawn_and_where_it_will_rest() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        model.sync_windows(&[], 0);
+        let theme = DockTheme::light();
+        let mut ui = DockUiState::new();
+        let canvas = DockUiState::required_canvas_size(model.items().len(), true, &theme, 1920);
+        for _ in 0..90 {
+            ui.step(
+                1.0 / 60.0,
+                model.items(),
+                model.pinned_count(),
+                model.has_separator(),
+                &theme,
+                canvas,
+            );
+        }
+        let rest = ui.build_scene(
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            canvas,
+        );
+        let icon = rest.icons[0].rect;
+        let (x, y) = (icon.center_x(), icon.y + 4.0);
+
+        // A quarter of the way still to go: the icon is drawn lower than where it rests.
+        let below = rest.slide_travel() * 0.25;
+        let mut sliding = rest.clone();
+        sliding.shift_down(below);
+        assert_eq!(
+            DockUiState::hit_test(&sliding, x, y),
+            HitResult::None,
+            "the top of its place is still empty"
+        );
+        let first = HitResult::Item(rest.icons[0].item_index);
+        assert_eq!(DockUiState::hit_test_arriving(&sliding, x, y, below), first);
+        // Where it is drawn now counts as well.
+        let drawn = sliding.icons[0].rect;
+        assert_eq!(
+            DockUiState::hit_test_arriving(&sliding, drawn.center_x(), drawn.center_y(), below),
+            first
+        );
+        // In place, or sliding away, only what is drawn counts.
+        assert_eq!(
+            DockUiState::hit_test_arriving(&sliding, x, y, 0.0),
+            HitResult::None
+        );
+        assert_eq!(
+            DockUiState::hit_test_arriving(&rest, x, y, 0.0),
+            DockUiState::hit_test(&rest, x, y)
+        );
+    }
 
     #[test]
     fn magnification_curve_peaks_at_center_and_is_symmetric() {

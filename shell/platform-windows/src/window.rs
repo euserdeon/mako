@@ -29,19 +29,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTCLIENT,
     HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
-    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKPATTERN,
-    SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_DISABLED,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SPI_SETDESKPATTERN, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
+use crate::appbar::{AppBarNotice, WM_APP_APPBAR_CALLBACK};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::CaptureSource;
 use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
@@ -55,6 +56,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
 pub const WM_APP_DOCK_IPC: u32 = 0x8000 + 32;
 const HEARTBEAT_TIMER_ID: usize = 2;
+/// One-shot timer for the Dock's hide rule (`LayeredDockWindow::wake_in`).
+const VISIBILITY_TIMER_ID: usize = 3;
 
 /// Thread-safe handle allowing background IPC threads to wake the Dock UI loop.
 #[derive(Debug, Clone, Copy)]
@@ -91,13 +94,33 @@ pub enum DockWindowEvent {
     AnimationTick,
     LiveFrameReady,
     HeartbeatTick,
+    /// A delay of the Dock's hide rule ran out (`LayeredDockWindow::wake_in`).
+    VisibilityWake,
     WindowsReady,
     IconsReady,
     IpcWake,
     SystemThemeChanged,
     DisplayOrWallpaperChanged,
+    /// Windows told the Dock's appbar something (`appbar.rs`).
+    AppBar(AppBarNotice),
+    /// Explorer (re)started its taskbar (`TaskbarCreated`): it shows the taskbar again and has
+    /// forgotten every appbar. Also broadcast when the primary monitor's scale changes.
+    ExplorerRestarted,
+    /// The pointer came onto (`true`) or left the edge strip a hidden Dock comes back from
+    /// (`dock_edge::EdgeTrigger`).
+    EdgeHover(bool),
+    /// Windows moved, appeared, went or came forward: what covers the Dock, or whether an app
+    /// is full screen, may have changed (`dock_edge::CoverWatch`).
+    WindowsMoved,
     EmergencyExitHotkey,
     CloseRequested,
+}
+
+/// `TaskbarCreated`, broadcast to every top-level window when Explorer's taskbar starts.
+pub(crate) fn taskbar_created_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: Registers (or looks up) a system-wide message name; no pointers are kept.
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
 /// Action chosen by the user in the native Win32 Dock right-click context menu.
@@ -619,6 +642,8 @@ pub struct LayeredDockWindow {
     press_target: Option<u64>,
     mouse_down: bool,
     focus_return: FocusReturn,
+    /// Slid away by auto-hide: off the screen, and presenting does not show it again.
+    hidden: bool,
 }
 
 impl LayeredDockWindow {
@@ -796,11 +821,58 @@ impl LayeredDockWindow {
             press_target: None,
             mouse_down: false,
             focus_return: FocusReturn::default(),
+            hidden: false,
         })
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// One of the Dock's menus is open (the Dock must not hide under it).
+    pub fn context_menu_open(&self) -> bool {
+        self.context_menu_open
+    }
+
+    /// Takes the Dock off the screen once auto-hide has slid it away, or puts it back before
+    /// it slides in. While hidden, presenting a frame does not show it.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if hidden == self.hidden {
+            return;
+        }
+        self.hidden = hidden;
+        // SAFETY: Shows or hides this Dock's own windows without activating them.
+        unsafe {
+            if hidden {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let _ = ShowWindow(self.input_hwnd, SW_HIDE);
+                // The next hit region places (and shows) the input window again.
+                self.last_input_rect = ScreenRect::default();
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Sends `DockWindowEvent::VisibilityWake` once, `delay` from now, replacing an earlier
+    /// request; `None` cancels it. A plain one-shot timer: nothing runs once it fired.
+    pub fn wake_in(&self, delay: Option<std::time::Duration>) {
+        // SAFETY: Sets or kills a timer of this Dock's own window.
+        unsafe {
+            match delay {
+                Some(delay) => {
+                    let ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
+                    let _ = SetTimer(Some(self.hwnd), VISIBILITY_TIMER_ID, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), VISIBILITY_TIMER_ID);
+                }
+            }
+        }
     }
 
     /// Invisible, never-activating HWND that receives clicks over the Dock's hit region.
@@ -896,6 +968,11 @@ impl LayeredDockWindow {
     fn position_visual(&mut self, rect: ScreenRect) {
         if rect != self.last_visual_rect {
             self.last_visual_rect = rect;
+            let show = if self.hidden {
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+            } else {
+                SWP_SHOWWINDOW
+            };
             // SAFETY: Updates visual canvas geometry without stealing focus.
             unsafe {
                 let _ = SetWindowPos(
@@ -905,7 +982,7 @@ impl LayeredDockWindow {
                     rect.y,
                     rect.width.max(1),
                     rect.height.max(1),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | show,
                 );
             }
         }
@@ -920,7 +997,7 @@ impl LayeredDockWindow {
         extra_rects: &[[f32; 4]],
     ) {
         let canvas = self.last_visual_rect;
-        if canvas.is_empty() {
+        if canvas.is_empty() || self.hidden {
             return;
         }
         self.hit_region
@@ -955,6 +1032,9 @@ impl LayeredDockWindow {
 
     /// Positions the input HWND and installs the shape of the last rendered frame.
     pub fn set_interactive_rect(&mut self, rect: ScreenRect) {
+        if self.hidden {
+            return;
+        }
         let canvas = self.last_visual_rect;
         if !rect.is_empty()
             && let Some(&[left, top, right, bottom]) = self.hit_region.pending.get(4..8)
@@ -1389,6 +1469,7 @@ impl Drop for LayeredDockWindow {
             // SAFETY: Stops timers and destroys the owned Win32 window.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), HEARTBEAT_TIMER_ID);
+                let _ = KillTimer(Some(self.hwnd), VISIBILITY_TIMER_ID);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -1515,6 +1596,11 @@ unsafe extern "system" fn dock_wnd_proc(
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
+        if msg == WM_APP_APPBAR_CALLBACK || msg == taskbar_created_message() {
+            // SAFETY: Both carry plain values: re-post them as they came.
+            let _ = unsafe { PostMessageW(Some(hwnd), msg, wparam, lparam) };
+            return LRESULT(0);
+        }
         if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SYSCOLORCHANGE) {
             // SAFETY: Re-posts the exact display/color notification asynchronously.
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
@@ -1536,6 +1622,21 @@ unsafe extern "system" fn dock_wnd_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     let ctx = &mut *context;
+
+    if msg == WM_APP_APPBAR_CALLBACK && hwnd == ctx.window.hwnd {
+        ctx.handler.on_event(
+            ctx.window,
+            DockWindowEvent::AppBar(AppBarNotice::decode(wparam, lparam)),
+        );
+        return LRESULT(0);
+    }
+    if msg == taskbar_created_message() {
+        if hwnd == ctx.window.hwnd {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::ExplorerRestarted);
+        }
+        return LRESULT(0);
+    }
 
     match msg {
         WM_ERASEBKGND => {
@@ -1685,6 +1786,11 @@ unsafe extern "system" fn dock_wnd_proc(
             if wparam.0 == HEARTBEAT_TIMER_ID {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::HeartbeatTick);
+            } else if wparam.0 == VISIBILITY_TIMER_ID {
+                // SAFETY: One-shot: stops this window's own timer before handling it.
+                let _ = unsafe { KillTimer(Some(hwnd), VISIBILITY_TIMER_ID) };
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::VisibilityWake);
             }
             return LRESULT(0);
         }
@@ -1702,6 +1808,17 @@ unsafe extern "system" fn dock_wnd_proc(
                 let _ = glass.present_interaction();
             }
             ctx.window.refresh_pacer();
+            return LRESULT(0);
+        }
+        crate::dock_edge::WM_APP_DOCK_EDGE => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::EdgeHover(wparam.0 != 0));
+            return LRESULT(0);
+        }
+        crate::dock_edge::WM_APP_DOCK_COVER => {
+            crate::dock_edge::CoverWatch::take_pending();
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::WindowsMoved);
             return LRESULT(0);
         }
         WM_APP_LIVE_FRAME => {

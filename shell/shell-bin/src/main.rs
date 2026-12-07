@@ -19,25 +19,33 @@ mod windows_app {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
-    use platform_windows::{
-        AsyncWindowTracker, ContextMenuAction, ContextMenuState, DockIconTargets, DockIpcServer,
-        DockLaunchTrace, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon,
-        GpuDockOverlay, LayeredDockWindow, SingleInstanceGuard, TaskbarReplacementGuard,
-        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
-        WinEventHookGuard, WindowAnimator, WindowShadowGuard, enable_per_monitor_v2,
-        is_active_window, is_autostart_enabled, primary_monitor_metrics, run_probe_dwm_visual,
-        set_autostart_enabled, shell_diag, shutdown_recovery_watchdog, spawn_launch_app,
-        spawn_notify_settings,
-        spawn_open_or_launch_finder, spawn_open_settings, windows_apps_use_dark_theme,
+    use platform_windows::dock_edge::{
+        CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
+    use platform_windows::{
+        AppBarNotice, AsyncWindowTracker, ContextMenuAction, ContextMenuState, DockIconTargets,
+        DockIpcServer, DockLaunchTrace, DockWakeHandle, DockWindowEvent, DockWindowHandler,
+        EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay, LayeredDockWindow, SingleInstanceGuard,
+        TaskbarReplacementGuard, Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard,
+        Win32WindowTracker, WinEventHookGuard, WindowAnimator, WindowShadowGuard, display_metrics,
+        display_rect_of_window, displays, enable_per_monitor_v2, end_process_after,
+        is_active_window, is_autostart_enabled, primary_monitor_metrics,
+        restore_leftover_taskbar_state, run_probe_dwm_visual, set_autostart_enabled, shell_diag,
+        shutdown_recovery_watchdog, spawn_launch_app, spawn_notify_settings,
+        spawn_open_or_launch_finder, spawn_open_settings, wait_answering_messages,
+        windows_apps_use_dark_theme,
+    };
+    use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
+    use shell_core::dock_visibility::NEAR_EDGE_DIPS;
     use shell_core::{
-        Appearance, DockCommand, DockConfig, DockModel, DockTheme, DockThemeMode, GlassMode,
-        IconBitmap, MonitorMetrics, ScreenRect, WindowInfo,
+        Appearance, DockCommand, DockConfig, DockDisplays, DockHideMode, DockModel, DockSlide,
+        DockTheme, DockThemeMode, DockVisibility, GlassMode, IconBitmap, MonitorMetrics, PinnedApp,
+        ScreenRect, VisibilityInput, WindowId, WindowInfo, dock_anchor,
     };
     use shell_ipc::{
         DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message,
@@ -45,6 +53,11 @@ mod windows_app {
     use shell_ports::{AppBarHost, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{DOCK_SHADOW_PAD_BOTTOM, DockRenderScene, DockUiState, HitResult};
+
+    /// Quitting the shell never takes longer: what is still running then ends with the process.
+    const EXIT_DEADLINE: Duration = Duration::from_secs(5);
+    /// How long the main Dock waits for the other Docks to give their strips back.
+    const OTHER_DOCKS_STOP_WAIT: Duration = Duration::from_millis(1500);
 
     struct CliOptions {
         probe_dwm_visual: bool,
@@ -309,8 +322,9 @@ mod windows_app {
         ui: DockUiState,
         scene: DockRenderScene,
         tracker: Win32WindowTracker,
+        /// Where this Dock's icons are, for the window animations (the main Dock's, or this
+        /// display's among the others).
         icon_targets: DockIconTargets,
-        window_animator: WindowAnimator,
         icons: Win32IconProvider,
         icon_keys: Vec<String>,
         icon_key_hashes: Vec<u64>,
@@ -321,41 +335,632 @@ mod windows_app {
         is_animating: bool,
         hit_region_mode: HitRegionMode,
         anim_telemetry: DockAnimTelemetry,
+        /// Every window open now, on every display (`my_windows` keeps the ones shown here).
+        windows: Arc<Vec<WindowInfo>>,
+        /// Automatically hide and show the Dock (`shell_core::dock_visibility`).
+        visibility: DockVisibility,
+        slide: DockSlide,
+        /// Where `visibility` counts time from.
+        clock: Instant,
+        edge: Option<EdgeTrigger>,
+        _cover_watch: CoverWatch,
+        /// A window lies over the Dock (only looked for with `DockHideMode::WhenCovered`).
+        covered: bool,
+        /// The window filling the Dock's display full screen.
+        full_screen: Option<isize>,
+        /// The pointer rests on the edge strip.
+        at_edge: bool,
+        /// When the hide rule last asked to be woken (`VisibilityState::wake_at`).
+        visibility_wake: Option<Duration>,
+        /// When the pointer reached the edge of this hidden Dock: the log says how long it then
+        /// took to come back.
+        reveal_trace: Option<Instant>,
+        /// How far down the drawn Dock is from where it rests, in canvas pixels (`0` in place).
+        slide_dy: f32,
+        /// A button is held down on the Dock.
+        pressed: bool,
+        /// The Dock's glass at rest (not magnified, not slid away), on screen: what a window
+        /// must lie over to cover it.
+        rest_glass: ScreenRect,
+        appbar: Win32AppBarHost,
+        last_tick: Instant,
+        started_at: Instant,
+        hit_mask: Vec<u32>,
+        frame_buf: Vec<u32>,
+        /// The main Dock's services, or the way to them. Last, so the Dock's own strip is given
+        /// back before the taskbar comes back.
+        role: DockRole,
+    }
+
+    /// What a Dock on another display hears from the main Dock.
+    enum DockNote {
+        /// Every window open now (each Dock keeps the ones it shows).
+        Windows(Arc<Vec<WindowInfo>>),
+        Appearance {
+            appearance: Appearance,
+            os_dark: bool,
+        },
+        /// The apps kept in the Dock changed, on whichever display.
+        Pinned(Vec<PinnedApp>),
+        ReplaceTaskbar(bool),
+        Quit,
+    }
+
+    /// What a Dock on another display asks of the main Dock, which runs the window animations,
+    /// saves the settings and runs the shell.
+    enum DockRequest {
+        /// Its window is up: notes can wake it from now on.
+        Started {
+            device: String,
+            wake: DockWakeHandle,
+        },
+        /// Its window closed.
+        Gone(String),
+        Restore {
+            win: WindowId,
+            icon: ScreenRect,
+            trace: DockLaunchTrace,
+        },
+        Minimize {
+            win: WindowId,
+            icon: ScreenRect,
+        },
+        Activate {
+            win: WindowId,
+            trace: DockLaunchTrace,
+        },
+        Close(WindowId),
+        Pinned(Vec<PinnedApp>),
+        Appearance(Appearance),
+        ToggleReplaceTaskbar,
+        Exit,
+    }
+
+    /// The services the shell runs once, held by the Dock on the main display.
+    struct MainServices {
+        window_animator: WindowAnimator,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
         // 3) restore Windows taskbar synchronously so no worker can re-hide it during exit.
         win_hooks: Option<WinEventHookGuard>,
         window_sync: Option<AsyncWindowTracker>,
-        appbar: Win32AppBarHost,
+        /// The Docks on the other displays (`Show Dock on: All Displays`).
+        others: Vec<OtherDock>,
         taskbar: TaskbarReplacementGuard,
         menu_styler: Win32MenuStylerGuard,
         ipc_rx: Receiver<FinderMessage>,
+        /// What the other Docks ask, and the sender each new one gets.
+        requests: Receiver<DockRequest>,
+        request_tx: Sender<DockRequest>,
+        /// Wakes this Dock's loop for a request.
+        wake: DockWakeHandle,
         sentinel: SentinelGuard,
-        last_tick: Instant,
-        started_at: Instant,
         smoke_test_ms: Option<u64>,
-        hit_mask: Vec<u32>,
-        frame_buf: Vec<u32>,
+        /// Window shadows are off while the shell runs; dropping this puts them back.
+        window_shadows: Option<WindowShadowGuard>,
+    }
+
+    /// A Dock on another display, as the main Dock knows it.
+    struct OtherDock {
+        device: String,
+        notes: Sender<DockNote>,
+        /// Known once its window is up (`DockRequest::Started`).
+        wake: Option<DockWakeHandle>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl OtherDock {
+        fn tell(&self, note: DockNote) {
+            if self.notes.send(note).is_ok()
+                && let Some(wake) = self.wake
+            {
+                wake.wake();
+            }
+        }
+
+        fn running(&self) -> bool {
+            self.thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        }
+    }
+
+    /// How a Dock on another display reaches the main one.
+    struct MainLink {
+        device: String,
+        notes: Receiver<DockNote>,
+        requests: Sender<DockRequest>,
+        main_wake: DockWakeHandle,
+    }
+
+    impl MainLink {
+        fn ask(&self, request: DockRequest) {
+            if self.requests.send(request).is_ok() {
+                self.main_wake.wake();
+            }
+        }
+    }
+
+    enum DockRole {
+        /// The Dock on the main display, with the services the shell has once.
+        Main(Box<MainServices>),
+        /// A Dock on another display (its own thread).
+        Other(MainLink),
+    }
+
+    /// What a Dock is built from.
+    struct DockParts {
+        shell_pid: u32,
+        config_path: PathBuf,
+        reserve_appbar: bool,
+        replace_taskbar: bool,
+        theme: DockTheme,
+        appearance: Appearance,
+        os_dark: bool,
+        monitor: MonitorMetrics,
+        rect: ScreenRect,
+        model: DockModel,
+        windows: Arc<Vec<WindowInfo>>,
+        icon_targets: DockIconTargets,
+        appbar: Win32AppBarHost,
+    }
+
+    /// The Dock's look for these settings.
+    fn dock_theme(appearance: Appearance, os_dark: bool) -> DockTheme {
+        DockTheme::from_mode(appearance.glass_mode(os_dark))
+            .with_overrides(appearance.dock.icon_size, appearance.dock.magnification)
+            .with_appearance(appearance, os_dark)
+    }
+
+    /// The size of a Dock window: room for the largest Dock Settings offers (see
+    /// `DockApp::canvas_theme`) and a few more apps.
+    fn dock_canvas(items: usize, theme: &DockTheme, monitor: MonitorMetrics) -> (u32, u32) {
+        DockUiState::required_canvas_size(
+            items + DockApp::CANVAS_HEADROOM_ITEMS,
+            true,
+            &theme.clone().with_overrides(
+                shell_core::DockPreferences::MAX_ICON_SIZE,
+                shell_core::DockPreferences::MAX_MAGNIFICATION,
+            ),
+            monitor.screen_rect.width.max(220) as u32,
+        )
     }
 
     impl DockApp {
+        fn new(window: &LayeredDockWindow, parts: DockParts, role: DockRole) -> Self {
+            let DockParts {
+                shell_pid,
+                config_path,
+                reserve_appbar,
+                replace_taskbar,
+                theme,
+                appearance,
+                os_dark,
+                monitor,
+                rect,
+                model,
+                windows,
+                icon_targets,
+                appbar,
+            } = parts;
+            // Settle the springs so the very first frame is crisp and idle.
+            let mut ui = DockUiState::new();
+            let canvas_size = (rect.width as u32, rect.height as u32);
+            for _ in 0..90 {
+                ui.step(
+                    1.0 / 60.0,
+                    model.items(),
+                    model.pinned_count(),
+                    model.has_separator(),
+                    &theme,
+                    canvas_size,
+                );
+            }
+            let scene = ui.build_scene(
+                model.items(),
+                model.pinned_count(),
+                model.has_separator(),
+                &theme,
+                canvas_size,
+            );
+            let pixel_count = if window.has_gpu_glass() {
+                0
+            } else {
+                (rect.width as usize) * (rect.height as usize)
+            };
+            let mut icons = Win32IconProvider::new();
+            icons.attach_async_loader(window.hwnd());
+            Self {
+                shell_pid,
+                config_path,
+                reserve_appbar,
+                replace_taskbar,
+                theme,
+                appearance,
+                os_dark,
+                settings_save_after: None,
+                monitor,
+                window_rect: rect,
+                model,
+                ui,
+                scene,
+                tracker: Win32WindowTracker,
+                icon_targets,
+                icons,
+                icon_keys: Vec::with_capacity(16),
+                icon_key_hashes: Vec::with_capacity(16),
+                leaving_icons: HashMap::new(),
+                menu_app_id: None,
+                is_hovering: false,
+                is_animating: false,
+                hit_region_mode: HitRegionMode::Unset,
+                anim_telemetry: DockAnimTelemetry::new(),
+                windows,
+                visibility: DockVisibility::new(),
+                slide: DockSlide::shown(),
+                clock: Instant::now(),
+                edge: EdgeTrigger::new(window.hwnd()),
+                _cover_watch: CoverWatch::install(window.hwnd()),
+                covered: false,
+                full_screen: None,
+                at_edge: false,
+                visibility_wake: None,
+                reveal_trace: None,
+                slide_dy: 0.0,
+                pressed: false,
+                rest_glass: ScreenRect::default(),
+                appbar,
+                last_tick: Instant::now(),
+                started_at: Instant::now(),
+                hit_mask: vec![0u32; pixel_count],
+                frame_buf: vec![0u32; pixel_count],
+                role,
+            }
+        }
+
+        fn is_main(&self) -> bool {
+            matches!(self.role, DockRole::Main(_))
+        }
+
+        /// This Dock's display, read now.
+        fn read_monitor(&self) -> MonitorMetrics {
+            match &self.role {
+                DockRole::Main(_) => primary_monitor_metrics(),
+                DockRole::Other(link) => display_metrics(&link.device).unwrap_or(self.monitor),
+            }
+        }
+
+        /// Follows this Dock's display to where it is now.
+        fn set_monitor(&mut self, monitor: MonitorMetrics) {
+            if !self.is_main() && monitor.screen_rect != self.monitor.screen_rect {
+                // The window animations look this Dock up by its display.
+                self.icon_targets.remove_other(self.monitor.screen_rect);
+            }
+            self.monitor = monitor;
+        }
+
+        /// The windows this Dock lists: with a Dock on every display showing its own apps,
+        /// those on this Dock's display; otherwise all of them.
+        fn my_windows(&self) -> Vec<WindowInfo> {
+            let dock = self.appearance.dock;
+            if !filters_by_display(dock.displays, dock.apps_scope) {
+                return self.windows.to_vec();
+            }
+            let here = self.monitor.screen_rect;
+            self.windows
+                .iter()
+                .filter(|window| display_rect_of_window(window.id).is_none_or(|rect| rect == here))
+                .cloned()
+                .collect()
+        }
+
+        /// Lists the windows again (they changed, moved to another display, or which ones
+        /// this Dock shows changed). Returns whether the row changed.
+        fn refresh_windows(&mut self) -> bool {
+            let windows = self.my_windows();
+            let shell_pid = self.shell_pid;
+            self.update_model(|model| model.sync_windows(&windows, shell_pid))
+        }
+
+        /// Shows a new row: animates it and draws it.
+        fn show_row_change(&mut self, window: &mut LayeredDockWindow) {
+            if self.ui.is_animating() {
+                self.wake_animation(window);
+            }
+            if !window.is_hidden() {
+                self.render_and_present(window);
+            }
+        }
+
+        /// With a Dock on every display, a click on an app brings up its window on this
+        /// Dock's display first.
+        fn window_here(&self, idx: usize, fallback: WindowId) -> WindowId {
+            if self.appearance.dock.displays != DockDisplays::All {
+                return fallback;
+            }
+            let here = self.monitor.screen_rect;
+            let on_here = |win: WindowId| display_rect_of_window(win) == Some(here);
+            if on_here(fallback) {
+                return fallback;
+            }
+            self.model
+                .items()
+                .get(idx)
+                .and_then(|item| item.windows.iter().copied().find(|&win| on_here(win)))
+                .unwrap_or(fallback)
+        }
+
+        /// A minimized window pours back out of its icon. `false` when the main Dock could not
+        /// animate it (the caller brings it up plainly); a Dock on another display hands it to
+        /// the main Dock, which does that itself.
+        fn try_restore(&mut self, win: WindowId, icon: ScreenRect, trace: DockLaunchTrace) -> bool {
+            match &mut self.role {
+                DockRole::Main(main) => main
+                    .window_animator
+                    .try_start_dock_restore(win, icon, trace),
+                DockRole::Other(link) => {
+                    link.ask(DockRequest::Restore { win, icon, trace });
+                    true
+                }
+            }
+        }
+
+        /// The active window is sucked into its icon and minimized.
+        fn minimize_into(&mut self, win: WindowId, icon: ScreenRect) {
+            let tracker = self.tracker;
+            match &mut self.role {
+                DockRole::Main(main) => {
+                    main.window_animator.start_dock_minimize(
+                        win,
+                        icon,
+                        Box::new(move || tracker.minimize_window_async(win)),
+                    );
+                }
+                DockRole::Other(link) => link.ask(DockRequest::Minimize { win, icon }),
+            }
+        }
+
+        /// A window behind others comes forward. `false` as `try_restore`.
+        fn try_activate(&mut self, win: WindowId, trace: DockLaunchTrace) -> bool {
+            match &mut self.role {
+                DockRole::Main(main) => main.window_animator.try_start_dock_activate(win, trace),
+                DockRole::Other(link) => {
+                    link.ask(DockRequest::Activate { win, trace });
+                    true
+                }
+            }
+        }
+
+        fn close_window(&mut self, win: WindowId) {
+            let tracker = self.tracker;
+            match &mut self.role {
+                DockRole::Main(main) => main.window_animator.notify_dock_close(
+                    win,
+                    Box::new(move || {
+                        let _ = tracker.close_window(win);
+                    }),
+                ),
+                DockRole::Other(link) => link.ask(DockRequest::Close(win)),
+            }
+        }
+
+        /// The kept apps changed in this Dock: saved, and the same in every Dock.
+        fn pins_changed(&mut self) {
+            let pinned = self.model.pinned().to_vec();
+            match &self.role {
+                DockRole::Main(main) => {
+                    self.save_config();
+                    for other in &main.others {
+                        other.tell(DockNote::Pinned(pinned.clone()));
+                    }
+                }
+                DockRole::Other(link) => link.ask(DockRequest::Pinned(pinned)),
+            }
+        }
+
+        /// Takes the kept apps another Dock changed.
+        fn take_pinned(&mut self, pinned: Vec<PinnedApp>, window: &mut LayeredDockWindow) -> bool {
+            let windows = self.my_windows();
+            let shell_pid = self.shell_pid;
+            let changed = self.update_model(|model| model.set_pinned(pinned, &windows, shell_pid));
+            if changed {
+                self.show_row_change(window);
+            }
+            changed
+        }
+
+        /// Starts a Dock on each display that should have one and stops the others (main Dock
+        /// only).
+        fn reconcile_other_docks(&mut self) {
+            let DockRole::Main(main) = &mut self.role else {
+                return;
+            };
+            // A Dock whose thread ended (its window closed, or it could not start) is gone.
+            main.others.retain(OtherDock::running);
+            let all = displays();
+            let wanted = extra_dock_displays(
+                self.appearance.dock.displays,
+                all.iter()
+                    .map(|display| (display.device.as_str(), display.primary)),
+            );
+            let running: Vec<String> = main
+                .others
+                .iter()
+                .map(|other| other.device.clone())
+                .collect();
+            let (start, stop) = reconcile_docks(&running, &wanted);
+            for other in main
+                .others
+                .iter()
+                .filter(|other| stop.contains(&other.device))
+            {
+                other.tell(DockNote::Quit);
+            }
+            main.others.retain(|other| !stop.contains(&other.device));
+            for device in start {
+                diag_log(&format!("starting a Dock on {device}"));
+                let (notes_tx, notes_rx) = mpsc::channel();
+                let seed = OtherSeed {
+                    link: MainLink {
+                        device: device.clone(),
+                        notes: notes_rx,
+                        requests: main.request_tx.clone(),
+                        main_wake: main.wake,
+                    },
+                    appearance: self.appearance,
+                    os_dark: self.os_dark,
+                    replace_taskbar: self.replace_taskbar,
+                    reserve_appbar: self.reserve_appbar,
+                    model: self.model.clone(),
+                    windows: Arc::clone(&self.windows),
+                    icon_targets: self.icon_targets.clone(),
+                    shell_pid: self.shell_pid,
+                    config_path: self.config_path.clone(),
+                };
+                let thread = std::thread::Builder::new()
+                    .name("mako-dock-display".to_string())
+                    .spawn(move || {
+                        if let Err(err) = run_other_dock(seed) {
+                            diag_log(&format!("a Dock on another display failed: {err:#}"));
+                        }
+                    })
+                    .ok();
+                main.others.push(OtherDock {
+                    device,
+                    notes: notes_tx,
+                    wake: None,
+                    thread,
+                });
+            }
+        }
+
+        /// The main Dock: what the other Docks asked for.
+        fn handle_requests(&mut self, window: &mut LayeredDockWindow) {
+            let requests: Vec<DockRequest> = match &self.role {
+                DockRole::Main(main) => main.requests.try_iter().collect(),
+                DockRole::Other(_) => return,
+            };
+            let tracker = self.tracker;
+            for request in requests {
+                match request {
+                    DockRequest::Started { device, wake } => {
+                        if let DockRole::Main(main) = &mut self.role
+                            && let Some(other) =
+                                main.others.iter_mut().find(|other| other.device == device)
+                        {
+                            other.wake = Some(wake);
+                            // Whatever it was told before its window was up.
+                            wake.wake();
+                        }
+                    }
+                    DockRequest::Gone(device) => {
+                        if let DockRole::Main(main) = &mut self.role {
+                            main.others.retain(|other| other.device != device);
+                        }
+                    }
+                    DockRequest::Restore { win, icon, trace } => {
+                        if !self.try_restore(win, icon, trace) {
+                            tracker.focus_from_dock(win, trace);
+                        }
+                    }
+                    DockRequest::Minimize { win, icon } => self.minimize_into(win, icon),
+                    DockRequest::Activate { win, trace } => {
+                        if !self.try_activate(win, trace) {
+                            tracker.focus_from_dock(win, trace);
+                        }
+                    }
+                    DockRequest::Close(win) => self.close_window(win),
+                    DockRequest::Pinned(pinned) => {
+                        self.take_pinned(pinned, window);
+                        // Saved here and passed on to the other Docks (a no-op for the one
+                        // that changed them).
+                        self.pins_changed();
+                    }
+                    DockRequest::Appearance(appearance) => {
+                        self.apply_appearance(appearance, window);
+                        spawn_notify_settings(appearance);
+                    }
+                    DockRequest::ToggleReplaceTaskbar => self.toggle_replace_taskbar(window),
+                    DockRequest::Exit => self.shutdown_before_exit(window),
+                }
+            }
+        }
+
+        /// A Dock on another display: what the main Dock said.
+        fn handle_notes(&mut self, window: &mut LayeredDockWindow) {
+            let notes: Vec<DockNote> = match &self.role {
+                DockRole::Other(link) => link.notes.try_iter().collect(),
+                DockRole::Main(_) => return,
+            };
+            for note in notes {
+                match note {
+                    DockNote::Windows(windows) => {
+                        self.windows = windows;
+                        if self.refresh_windows() {
+                            self.show_row_change(window);
+                        }
+                    }
+                    DockNote::Appearance {
+                        appearance,
+                        os_dark,
+                    } => {
+                        self.os_dark = os_dark;
+                        self.apply_appearance(appearance, window);
+                    }
+                    DockNote::Pinned(pinned) => {
+                        self.take_pinned(pinned, window);
+                    }
+                    DockNote::ReplaceTaskbar(replace) => {
+                        if self.replace_taskbar != replace {
+                            self.replace_taskbar = replace;
+                            self.set_monitor(self.read_monitor());
+                            self.refresh_geometry_and_buffers();
+                            self.render_and_present(window);
+                            self.update_visibility(window);
+                        }
+                    }
+                    DockNote::Quit => {
+                        window.set_hidden(true);
+                        window.request_quit();
+                        return;
+                    }
+                }
+            }
+        }
+
+        /// The Dock replaces the taskbar, or stops (main Dock; the others follow).
+        fn toggle_replace_taskbar(&mut self, window: &mut LayeredDockWindow) {
+            let DockRole::Main(main) = &mut self.role else {
+                if let DockRole::Other(link) = &self.role {
+                    link.ask(DockRequest::ToggleReplaceTaskbar);
+                }
+                return;
+            };
+            self.replace_taskbar = !self.replace_taskbar;
+            if self.replace_taskbar {
+                main.taskbar.activate();
+            } else {
+                main.taskbar.restore();
+            }
+            for other in &main.others {
+                other.tell(DockNote::ReplaceTaskbar(self.replace_taskbar));
+            }
+            self.monitor = primary_monitor_metrics();
+            self.save_config();
+            self.refresh_geometry_and_buffers();
+            self.render_and_present(window);
+        }
+
         fn is_finder(item: &shell_core::DockItem) -> bool {
             item.app_id.eq_ignore_ascii_case("mako-finder")
                 || item.exec.eq_ignore_ascii_case("mako-finder.exe")
         }
 
         fn compute_window_rect(
-            monitor: MonitorMetrics,
+            anchor: ScreenRect,
             canvas_w: u32,
             canvas_h: u32,
             theme: &DockTheme,
-            replace_taskbar: bool,
         ) -> ScreenRect {
-            // When replacing the Windows taskbar, sit flush at the real bottom of the screen!
-            let anchor = if replace_taskbar {
-                monitor.screen_rect
-            } else {
-                monitor.work_area
-            };
             let w = (canvas_w as i32).min(anchor.width.max(220));
             let h = canvas_h as i32;
             let x = anchor.x + (anchor.width - w) / 2;
@@ -369,11 +974,21 @@ mod windows_app {
         /// window mid-animation (which shows as a one-frame jump of the whole Dock).
         const CANVAS_HEADROOM_ITEMS: usize = 4;
 
+        /// The theme the window is sized for: the largest icons and magnification Settings
+        /// offers, so changing either there redraws the Dock in place instead of resizing and
+        /// re-centring its window (which flashed it and moved it around).
+        fn canvas_theme(&self) -> DockTheme {
+            self.theme.clone().with_overrides(
+                shell_core::DockPreferences::MAX_ICON_SIZE,
+                shell_core::DockPreferences::MAX_MAGNIFICATION,
+            )
+        }
+
         fn refresh_geometry_and_buffers(&mut self) {
             let (cw, ch) = DockUiState::required_canvas_size(
                 self.model.items().len() + Self::CANVAS_HEADROOM_ITEMS,
                 true,
-                &self.theme,
+                &self.canvas_theme(),
                 self.monitor.screen_rect.width.max(220) as u32,
             );
             self.apply_canvas(cw, ch);
@@ -385,7 +1000,7 @@ mod windows_app {
             let (need_w, need_h) = DockUiState::required_canvas_size(
                 self.model.items().len(),
                 self.model.has_separator(),
-                &self.theme,
+                &self.canvas_theme(),
                 self.monitor.screen_rect.width.max(220) as u32,
             );
             let current = self.window_rect;
@@ -399,9 +1014,13 @@ mod windows_app {
             }
         }
 
+        /// The rectangle the Dock sits at the bottom of (`shell_core::dock_anchor`).
+        fn anchor(&self) -> ScreenRect {
+            dock_anchor(self.monitor, self.replace_taskbar, self.appbar.reserved())
+        }
+
         fn apply_canvas(&mut self, cw: u32, ch: u32) {
-            self.window_rect =
-                Self::compute_window_rect(self.monitor, cw, ch, &self.theme, self.replace_taskbar);
+            self.window_rect = Self::compute_window_rect(self.anchor(), cw, ch, &self.theme);
             self.hit_region_mode = HitRegionMode::Unset;
             if !self.frame_buf.is_empty() {
                 let pixels = (self.window_rect.width as usize) * (self.window_rect.height as usize);
@@ -413,9 +1032,11 @@ mod windows_app {
         fn ensure_all_icons(&mut self, async_load: bool) {
             self.icon_keys.clear();
             self.icon_key_hashes.clear();
-            let desired_icon_px = (self.theme.base_icon_size * self.monitor.dpi_scale * 1.75)
-                .round()
-                .clamp(64.0, 128.0) as u32;
+            // Sized for the largest Dock, so a new icon size never reloads (and blanks) them.
+            let desired_icon_px =
+                (shell_core::DockPreferences::MAX_ICON_SIZE * self.monitor.dpi_scale * 1.75)
+                    .round()
+                    .clamp(64.0, 128.0) as u32;
             for item in self.model.items() {
                 let key = if async_load {
                     self.icons.ensure_icon_async(
@@ -438,7 +1059,9 @@ mod windows_app {
             self.icons.retain_keys(&self.icon_keys);
         }
 
-        fn apply_window_snapshot(&mut self, windows: &[WindowInfo]) -> bool {
+        /// Changes the row (`change` says whether it did) and lays the Dock out for it, keeping
+        /// the icons of apps that left so they shrink out.
+        fn update_model(&mut self, change: impl FnOnce(&mut DockModel) -> bool) -> bool {
             let before: Vec<(String, usize)> = self
                 .model
                 .items()
@@ -446,7 +1069,7 @@ mod windows_app {
                 .enumerate()
                 .map(|(i, item)| (item.app_id.clone(), i))
                 .collect();
-            let changed = self.model.sync_windows(windows, self.shell_pid);
+            let changed = change(&mut self.model);
             if changed {
                 // Keep the icon of every app that just left, so it can shrink out of the row
                 // after the icon cache lets it go.
@@ -478,14 +1101,40 @@ mod windows_app {
             changed
         }
 
-        fn shutdown_before_exit(&mut self, window: &LayeredDockWindow) {
+        fn shutdown_before_exit(&mut self, window: &mut LayeredDockWindow) {
+            // Off the screen at once: nothing below may leave a Dock frozen there.
+            window.set_hidden(true);
             if self.settings_save_after.is_some() {
                 self.save_config();
             }
-            self.window_animator.shutdown();
-            self.win_hooks = None;
-            self.window_sync = None;
-            self.taskbar.restore();
+            let main = match &mut self.role {
+                DockRole::Main(main) => main,
+                DockRole::Other(link) => {
+                    // The whole shell exits, from the main Dock.
+                    link.ask(DockRequest::Exit);
+                    return;
+                }
+            };
+            // Whatever it ends up waiting on, the shell is gone in a few seconds.
+            end_process_after(EXIT_DEADLINE);
+            // The other Docks leave the screen while this one stops its services.
+            for other in &main.others {
+                other.tell(DockNote::Quit);
+            }
+            main.window_animator.shutdown();
+            main.win_hooks = None;
+            main.window_sync = None;
+            // The other Docks give their strips back before the taskbar comes back. Explorer
+            // tells this Dock about each strip that goes and waits for its answer, so this
+            // waits answering it (a plain sleep left both waiting, the Docks frozen on screen).
+            let others = &main.others;
+            wait_answering_messages(Instant::now() + OTHER_DOCKS_STOP_WAIT, || {
+                !others.iter().any(OtherDock::running)
+            });
+            main.others.clear();
+            // Put back before the recovery watchdog is told the shell put everything back.
+            main.window_shadows = None;
+            main.taskbar.restore();
             shutdown_recovery_watchdog();
             window.request_quit();
         }
@@ -517,6 +1166,17 @@ mod windows_app {
             }
         }
 
+        /// The Dock's glass on screen, as drawn now (magnified included).
+        fn glass_screen_rect(&self) -> ScreenRect {
+            let pill = self.scene.pill_rect;
+            ScreenRect::new(
+                self.window_rect.x + pill.x.floor() as i32,
+                self.window_rect.y + pill.y.floor() as i32,
+                pill.width.ceil() as i32,
+                pill.height.ceil() as i32,
+            )
+        }
+
         fn sync_icon_targets(&self) {
             let mut by_window = HashMap::with_capacity(self.model.items().len() * 2);
             let mut by_app = HashMap::with_capacity(self.model.items().len());
@@ -535,12 +1195,53 @@ mod windows_app {
                 size,
                 size,
             );
-            self.icon_targets.update(by_window, by_app, pill_center);
+            if self.is_main() {
+                self.icon_targets
+                    .update(by_window, by_app, pill_center, self.glass_screen_rect());
+            } else {
+                self.icon_targets.update_other(
+                    self.monitor.screen_rect,
+                    by_window,
+                    by_app,
+                    pill_center,
+                );
+            }
+        }
+
+        /// Where the top of the glass sits at rest, in canvas pixels (`0` before it was ever at
+        /// rest): a Dock sliding back in rises to it.
+        fn rest_pill_top(&self) -> f32 {
+            if self.rest_glass.is_empty() {
+                return 0.0;
+            }
+            ((self.rest_glass.y - self.window_rect.y) as f32)
+                .clamp(0.0, self.window_rect.height as f32)
+        }
+
+        /// Makes a hidden Dock that starts sliding back in clickable at once, not when its slide
+        /// settles: the input window covers the Dock's column from where it rests down to the
+        /// bottom of its canvas, so wherever the sliding Dock is drawn the pointer reaches it,
+        /// and `hit_test_interactive` follows what is drawn. The tight region comes back when
+        /// the slide ends.
+        fn install_reveal_hit_region(&mut self, window: &mut LayeredDockWindow) {
+            let pill = self.scene.pill_rect;
+            let top = self.rest_pill_top();
+            let bottom = self.window_rect.height as f32;
+            window.set_interactive_shapes(
+                [pill.x, top, pill.width, pill.height],
+                self.scene.pill_corner_radius,
+                &[[pill.x, top, pill.width, (bottom - top).max(1.0)]],
+            );
+            // A hover while it slides puts up the hover envelope (with room to magnify).
+            self.hit_region_mode = HitRegionMode::Unset;
         }
 
         fn install_gpu_hit_region(&mut self, window: &mut LayeredDockWindow, force_tight: bool) {
             let pill = self.scene.pill_rect;
             let pill_arr = [pill.x, pill.y, pill.width, pill.height];
+            // The Dock reaches down to the screen's edge (`DockUiState::hit_test`): the pointer
+            // thrown against it stays on the Dock.
+            let edge = (self.window_rect.height as f32).max(pill.bottom());
             if !force_tight && self.is_animating {
                 if self.hit_region_mode == HitRegionMode::HoverEnvelope {
                     return;
@@ -552,23 +1253,34 @@ mod windows_app {
                     let cw = self.window_rect.width as f32;
                     let env_x = (pill.x - 48.0).max(4.0);
                     let env_r = (pill.right() + 48.0).min((cw - 4.0).max(env_x + 16.0));
-                    let env_y = (pill.y - extra_top).max(0.0);
-                    let env = [
-                        env_x,
-                        env_y,
-                        env_r - env_x,
-                        (pill.bottom() - env_y).max(16.0),
-                    ];
+                    // A Dock still sliding in rises to where it rests: keep that reachable.
+                    let top = if self.slide.value() > 0.0 {
+                        pill.y.min(self.rest_pill_top())
+                    } else {
+                        pill.y
+                    };
+                    let env_y = (top - extra_top).max(0.0);
+                    let env = [env_x, env_y, env_r - env_x, (edge - env_y).max(16.0)];
                     window.set_interactive_shapes(pill_arr, self.scene.pill_corner_radius, &[env]);
                     self.hit_region_mode = HitRegionMode::HoverEnvelope;
                 }
                 return;
             }
+            // Each icon down to the edge, and the glass down to it too.
             let extra_rects: Vec<[f32; 4]> = self
                 .scene
                 .icons
                 .iter()
-                .map(|slot| [slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height])
+                .map(|slot| {
+                    let r = slot.rect;
+                    [r.x, r.y, r.width, (edge - r.y).max(r.height)]
+                })
+                .chain(std::iter::once([
+                    pill.x,
+                    pill.y,
+                    pill.width,
+                    (edge - pill.y).max(pill.height),
+                ]))
                 .collect();
             window.set_interactive_shapes(pill_arr, self.scene.pill_corner_radius, &extra_rects);
             self.hit_region_mode = HitRegionMode::Tight;
@@ -585,6 +1297,14 @@ mod windows_app {
                 &self.theme,
                 (cw, ch),
             );
+            let slide = self.slide.value();
+            self.slide_dy = 0.0;
+            if slide == 0.0 && !self.is_hovering {
+                self.rest_glass = self.glass_screen_rect();
+            } else if slide > 0.0 {
+                self.slide_dy = self.scene.slide_travel() * slide;
+                self.scene.shift_down(self.slide_dy);
+            }
 
             if self.icon_keys.len() != self.model.items().len() {
                 self.ensure_all_icons(true);
@@ -624,7 +1344,7 @@ mod windows_app {
                                 (key, bitmap, generation)
                             }
                         };
-                        let dot = slot.is_running.then(|| {
+                        let dot = (slot.is_running && self.theme.show_indicators).then(|| {
                             let argb = if slot.is_focused {
                                 self.theme.dot_active_argb
                             } else {
@@ -662,7 +1382,12 @@ mod windows_app {
                     diag_log(&format!("present failed: {err}"));
                 }
                 self.install_gpu_hit_region(window, false);
-                if !self.is_hovering && !self.is_animating {
+                // Every frame, hover and animation included: window animations keep screen
+                // copies out from under the glass wherever it is (the main Dock's).
+                if self.is_main() {
+                    self.icon_targets.set_glass(self.glass_screen_rect());
+                }
+                if !self.is_hovering && !self.is_animating && self.slide.value() == 0.0 {
                     self.sync_icon_targets();
                 }
                 return;
@@ -719,7 +1444,8 @@ mod windows_app {
                 hit_w.max(16),
                 (hit_bottom - hit_y).max(16),
             ));
-            if !self.is_hovering && !self.is_animating {
+            // Genie targets are the icons at rest: kept while the Dock is slid away.
+            if !self.is_hovering && !self.is_animating && self.slide.value() == 0.0 {
                 self.sync_icon_targets();
             }
         }
@@ -759,22 +1485,51 @@ mod windows_app {
             let now_dark = appearance.interface.dark(self.os_dark);
             let next_mode = appearance.glass_mode(self.os_dark);
             let previous_mode = self.theme.mode;
+            let previous_hide = self.appearance.dock.hide_mode;
+            let previous_dock = self.appearance.dock;
             if self.appearance != appearance {
                 self.appearance = appearance;
-                self.window_animator.apply_settings(appearance.animations);
-                self.settings_save_after = Some(Instant::now() + Duration::from_millis(180));
+                if let DockRole::Main(main) = &mut self.role {
+                    main.window_animator.apply_settings(appearance.animations);
+                    self.settings_save_after = Some(Instant::now() + Duration::from_millis(180));
+                }
             }
-            let theme = DockTheme::from_mode(next_mode)
-                .with_overrides(self.theme.base_icon_size, self.theme.max_magnification)
-                .with_appearance(appearance, self.os_dark);
-            self.menu_styler.set_dark_mode(now_dark);
+            let theme = dock_theme(appearance, self.os_dark);
+            if let DockRole::Main(main) = &mut self.role {
+                main.menu_styler.set_dark_mode(now_dark);
+                for other in &main.others {
+                    other.tell(DockNote::Appearance {
+                        appearance,
+                        os_dark: self.os_dark,
+                    });
+                }
+            }
             if self.theme != theme {
+                // Settings -> Desktop & Dock: the window is already sized for any icon size and
+                // magnification (`canvas_theme`), so only the reserved screen strip follows.
+                let resized = self.theme.base_icon_size != theme.base_icon_size;
                 self.theme = theme;
+                if resized {
+                    self.apply_appbar_if_enabled();
+                }
                 window.set_context_menu_theme(&self.theme);
                 self.render_and_present(window);
             }
+            if previous_hide != self.appearance.dock.hide_mode {
+                self.apply_hide_mode(window);
+            }
+            let dock = self.appearance.dock;
+            if previous_dock.displays != dock.displays {
+                self.reconcile_other_docks();
+            }
+            if (previous_dock.displays, previous_dock.apps_scope)
+                != (dock.displays, dock.apps_scope)
+                && self.refresh_windows()
+            {
+                self.show_row_change(window);
+            }
 
-            if previous_mode.is_dark() != next_mode.is_dark() {
+            if self.is_main() && previous_mode.is_dark() != next_mode.is_dark() {
                 let ipc_mode = if self.theme.mode.is_dark() {
                     IpcThemeMode::Dark
                 } else {
@@ -791,26 +1546,142 @@ mod windows_app {
             }
         }
 
+        /// How tall a strip the Dock reserves at the bottom of its monitor.
+        fn reserved_height(theme: &DockTheme) -> i32 {
+            (theme.base_icon_size + theme.pill_padding_y * 2.0 + 18.0).ceil() as i32
+        }
+
+        /// Only a Dock that never hides keeps its strip of the screen (maximized windows stop
+        /// above it, as on macOS); a hiding one leaves the whole display to the windows.
+        fn reserves(&self) -> bool {
+            self.appearance.dock.hide_mode.reserves()
+        }
+
         fn apply_appbar_if_enabled(&mut self) {
-            if self.reserve_appbar {
-                let pill_h = (self.theme.base_icon_size + self.theme.pill_padding_y * 2.0 + 18.0)
-                    .ceil() as i32;
-                let _ = self.appbar.reserve_bottom(pill_h, self.monitor);
-                self.monitor = primary_monitor_metrics();
+            if self.reserves() {
+                let _ = self
+                    .appbar
+                    .reserve_bottom(Self::reserved_height(&self.theme), self.monitor);
+                self.set_monitor(self.read_monitor());
             }
+        }
+
+        /// The hide mode changed: take or give back the Dock's strip, move the Dock to where it
+        /// now sits, and follow the new rule.
+        fn apply_hide_mode(&mut self, window: &mut LayeredDockWindow) {
+            if self.reserves() {
+                self.apply_appbar_if_enabled();
+            } else if self.appbar.reserved().is_some() {
+                self.appbar.release();
+                self.set_monitor(self.read_monitor());
+            }
+            self.refresh_geometry_and_buffers();
+            if !window.is_hidden() {
+                self.render_and_present(window);
+            }
+            self.look_for_cover();
+            self.update_visibility(window);
+        }
+
+        /// Looks again at what lies over the Dock and at full-screen apps on its display.
+        fn look_for_cover(&mut self) {
+            self.full_screen = full_screen_window(self.monitor.screen_rect, self.full_screen);
+            self.covered = self.appearance.dock.hide_mode == DockHideMode::WhenCovered
+                && !self.rest_glass.is_empty()
+                && windows_cover(self.rest_glass);
+        }
+
+        /// Feeds what the Dock knows to its hide rule and follows the answer: slides away or
+        /// back, and puts up or takes down the edge strip. Cheap: no system calls unless
+        /// something changes.
+        fn update_visibility(&mut self, window: &mut LayeredDockWindow) {
+            let anchor = self.anchor();
+            let mode = self.appearance.dock.hide_mode;
+            // Only a hiding Dock cares where the pointer is off its strip.
+            let near_edge = mode != DockHideMode::Never
+                && self.full_screen.is_none()
+                && pointer_near_edge(
+                    anchor,
+                    (NEAR_EDGE_DIPS * self.monitor.dpi_scale).round() as i32,
+                );
+            let input = VisibilityInput {
+                mode,
+                full_screen: self.full_screen.is_some(),
+                covered: self.covered,
+                over_dock: self.is_hovering,
+                at_edge: self.at_edge,
+                near_edge,
+                reveal_delay: self.appearance.dock.reveal_delay(),
+                engaged: self.pressed || window.context_menu_open(),
+            };
+            let now = self.clock.elapsed();
+            let state = self.visibility.update(input, now);
+            if state.wake_at != self.visibility_wake {
+                // A delay of the rule runs out exactly then, not at the next heartbeat.
+                self.visibility_wake = state.wake_at;
+                window.wake_in(state.wake_at.map(|at| at.saturating_sub(now)));
+            }
+            // The strip only calls a hidden Dock back. Over a shown one it would sit on top of
+            // the Dock's own reach to the edge and take the pointer off it (the magnification
+            // would drop as if the Dock were leaving); there the pointer near the edge
+            // (`near_edge`) and on the Dock (`over_dock`) hold it.
+            let strip = state.edge_trigger && !state.shown;
+            if let Some(edge) = &mut self.edge {
+                if strip {
+                    edge.place(edge_strip(anchor));
+                }
+                edge.set_shown(strip);
+            }
+            if !strip {
+                self.at_edge = false;
+            }
+            let hide = !state.shown;
+            if hide == self.slide.is_hidden() {
+                return;
+            }
+            if hide && input.full_screen {
+                // A full-screen app took the display: gone at once, never sliding over it.
+                self.slide = DockSlide::hidden();
+                self.render_and_present(window);
+                window.set_hidden(true);
+                return;
+            }
+            self.slide.set_hidden(hide);
+            if !hide {
+                // Shown again (still slid away, it comes in from the edge), and clickable now.
+                window.set_hidden(false);
+                self.install_reveal_hit_region(window);
+                if let Some(at) = self.reveal_trace {
+                    diag_log(&format!(
+                        "dock reveal: sliding in and clickable {} ms after the pointer reached \
+                         the edge",
+                        at.elapsed().as_millis()
+                    ));
+                }
+            }
+            self.wake_animation(window);
+        }
+
+        /// What the pointer at `(x, y)` (canvas pixels) is on. A Dock sliding back in is
+        /// clickable where it is drawn and where it comes to rest, so it never waits for its
+        /// slide to end.
+        fn hit_at(&self, x: f32, y: f32) -> HitResult {
+            let below = if self.slide.is_hidden() {
+                0.0
+            } else {
+                self.slide_dy
+            };
+            DockUiState::hit_test_arriving(&self.scene, x, y, below)
         }
     }
 
     impl DockWindowHandler for DockApp {
         fn hit_test_interactive(&self, local_x: f32, local_y: f32) -> bool {
-            !matches!(
-                DockUiState::hit_test(&self.scene, local_x, local_y),
-                HitResult::None
-            )
+            !matches!(self.hit_at(local_x, local_y), HitResult::None)
         }
 
         fn activates_on_press(&self, local_x: f32, local_y: f32) -> bool {
-            let HitResult::Item(idx) = DockUiState::hit_test(&self.scene, local_x, local_y) else {
+            let HitResult::Item(idx) = self.hit_at(local_x, local_y) else {
                 return false;
             };
             let Some(item) = self.model.items().get(idx) else {
@@ -824,7 +1695,18 @@ mod windows_app {
         }
 
         fn click_target(&self, local_x: f32, local_y: f32) -> Option<u64> {
-            match DockUiState::hit_test(&self.scene, local_x, local_y) {
+            let hit = self.hit_at(local_x, local_y);
+            if let Some(at) = self.reveal_trace {
+                // Asked on press and on release: while the Dock comes back, the log shows
+                // every button that reached it.
+                diag_log(&format!(
+                    "dock reveal: button at ({local_x:.0}, {local_y:.0}) on {hit:?}, {} ms after \
+                     the pointer reached the edge, {:.1} px from rest",
+                    at.elapsed().as_millis(),
+                    self.slide_dy
+                ));
+            }
+            match hit {
                 HitResult::Item(idx) => {
                     Some(self.icon_key_hashes.get(idx).copied().unwrap_or(idx as u64))
                 }
@@ -833,10 +1715,14 @@ mod windows_app {
         }
 
         fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent) {
-            self.sentinel.beat();
+            if let DockRole::Main(main) = &self.role {
+                main.sentinel.beat();
+            }
 
             match event {
                 DockWindowEvent::HeartbeatTick => {
+                    // Delays running out, a Dock menu closing: the rule itself is cheap.
+                    self.update_visibility(window);
                     if self
                         .settings_save_after
                         .is_some_and(|at| Instant::now() >= at)
@@ -847,7 +1733,8 @@ mod windows_app {
                             Some(Instant::now() + Duration::from_secs(2))
                         };
                     }
-                    if let Some(ms) = self.smoke_test_ms
+                    if let DockRole::Main(main) = &self.role
+                        && let Some(ms) = main.smoke_test_ms
                         && self.started_at.elapsed() >= Duration::from_millis(ms)
                     {
                         window.request_quit();
@@ -857,7 +1744,19 @@ mod windows_app {
                     // Coalesce high-frequency mouse moves (125–1000 Hz) into DwmFlush VSync ticks
                     // instead of choking the message queue, EXCEPT render Frame #1 immediately on
                     // idle wake so the very first hover frame has 0 ms startup latency!
+                    let entered = !self.is_hovering;
                     self.is_hovering = true;
+                    if entered {
+                        if let Some(at) = self.reveal_trace {
+                            diag_log(&format!(
+                                "dock reveal: pointer on the Dock {} ms after it reached the \
+                                 edge, {:.1} px from rest",
+                                at.elapsed().as_millis(),
+                                self.slide_dy
+                            ));
+                        }
+                        self.update_visibility(window);
+                    }
                     self.ui.set_hover(Some((lx, ly)));
                     self.ui.update_targets(
                         self.model.items(),
@@ -890,6 +1789,7 @@ mod windows_app {
                 }
                 DockWindowEvent::MouseLeave => {
                     self.is_hovering = false;
+                    self.update_visibility(window);
                     self.ui.set_hover(None);
                     self.ui.update_targets(
                         self.model.items(),
@@ -910,6 +1810,18 @@ mod windows_app {
                     let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.05);
                     self.last_tick = now;
 
+                    let was_sliding = !self.slide.settled();
+                    let sliding = self.slide.step(dt);
+                    if was_sliding
+                        && !sliding
+                        && self.slide.value() == 0.0
+                        && let Some(at) = self.reveal_trace
+                    {
+                        diag_log(&format!(
+                            "dock reveal: in place {} ms after the pointer reached the edge",
+                            at.elapsed().as_millis()
+                        ));
+                    }
                     let still_moving = self.ui.step(
                         dt,
                         self.model.items(),
@@ -920,7 +1832,7 @@ mod windows_app {
                             self.window_rect.width as u32,
                             self.window_rect.height as u32,
                         ),
-                    );
+                    ) || sliding;
                     self.render_and_present(window);
                     let work_us = now.elapsed().as_micros() as u64;
                     self.anim_telemetry.record(now, work_us);
@@ -930,7 +1842,7 @@ mod windows_app {
                         // The frame just presented was still an animating one, so it skipped the
                         // genie targets: publish the settled layout now (an app that just opened
                         // or closed moved the icons).
-                        if !self.is_hovering {
+                        if !self.is_hovering && self.slide.value() == 0.0 {
                             self.sync_icon_targets();
                         }
                         if window.has_gpu_glass() {
@@ -940,6 +1852,14 @@ mod windows_app {
                             let _ = window.present_gpu_backdrop();
                         }
                         self.anim_telemetry.finish(window.has_gpu_glass());
+                        if self.slide.value() == 0.0 {
+                            // Back and still (hover included): the log of this reveal ends.
+                            self.reveal_trace = None;
+                        }
+                        if self.slide.is_hidden() && self.slide.settled() {
+                            // Slid all the way off: off the screen too, so it costs nothing.
+                            window.set_hidden(true);
+                        }
                     }
                 }
                 DockWindowEvent::LiveFrameReady => {
@@ -950,23 +1870,32 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::LeftPress(lx, ly) => {
+                    self.pressed = true;
                     // macOS: the held-down icon is drawn darker, at once, and nothing moves.
-                    if let HitResult::Item(idx) = DockUiState::hit_test(&self.scene, lx, ly) {
+                    if let HitResult::Item(idx) = self.hit_at(lx, ly) {
                         self.ui.set_pressed(Some(idx));
                         self.wake_animation(window);
                         self.render_and_present(window);
                     }
                 }
                 DockWindowEvent::LeftRelease => {
+                    self.pressed = false;
+                    self.update_visibility(window);
                     self.ui.set_pressed(None);
                     self.wake_animation(window);
                 }
                 DockWindowEvent::LeftClick(lx, ly) => {
                     let trace = DockLaunchTrace::begin();
-                    let hit = DockUiState::hit_test(&self.scene, lx, ly);
+                    let hit = self.hit_at(lx, ly);
                     trace.record(format_args!(
                         "click received x={lx:.0} y={ly:.0} hit={hit:?}"
                     ));
+                    if let Some(at) = self.reveal_trace {
+                        diag_log(&format!(
+                            "dock reveal: click on {hit:?} {} ms after the pointer reached the edge",
+                            at.elapsed().as_millis()
+                        ));
+                    }
                     if let HitResult::Item(idx) = hit {
                         let Some(item) = self.model.items().get(idx) else {
                             trace.record(format_args!("no command: icon slot no longer exists"));
@@ -983,26 +1912,23 @@ mod windows_app {
                         let finder_window = item.primary_window();
                         let icon_rect = self.icon_screen_rect(idx);
                         if is_finder {
-                            if finder_window.is_none() {
+                            if finder_window.is_none() && self.appearance.dock.animate_launch {
                                 // Not running yet: bounce until its window is up.
                                 self.ui.start_launch_bounce(idx);
                                 self.wake_animation(window);
                             }
                             if let Some(win_id) = finder_window {
+                                let win_id = self.window_here(idx, win_id);
                                 if self.tracker.is_window_minimized(win_id) {
-                                    if self
-                                        .window_animator
-                                        .try_start_dock_restore(win_id, icon_rect, trace)
-                                    {
+                                    if self.try_restore(win_id, icon_rect, trace) {
                                         return;
                                     }
                                 } else if is_active_window(win_id) {
-                                    let tracker = self.tracker;
-                                    self.window_animator.start_dock_minimize(
-                                        win_id,
-                                        icon_rect,
-                                        Box::new(move || tracker.minimize_window_async(win_id)),
-                                    );
+                                    self.minimize_into(win_id, icon_rect);
+                                    return;
+                                } else if self.try_activate(win_id, trace) {
+                                    // Behind other windows: it comes forward as any app does
+                                    // (where it was, without going back to its start folder).
                                     return;
                                 }
                             }
@@ -1054,11 +1980,14 @@ mod windows_app {
                         if let Some(cmd) = self.model.click_action(idx) {
                             match cmd {
                                 DockCommand::LaunchApp { exec, args } => {
-                                    self.ui.start_launch_bounce(idx);
-                                    self.wake_animation(window);
+                                    if self.appearance.dock.animate_launch {
+                                        self.ui.start_launch_bounce(idx);
+                                        self.wake_animation(window);
+                                    }
                                     spawn_launch_app(exec, args, trace, focus_return);
                                 }
                                 DockCommand::FocusOrToggleWindow(win_id) => {
+                                    let win_id = self.window_here(idx, win_id);
                                     let minimized = self.tracker.is_window_minimized(win_id);
                                     let active = !minimized && is_active_window(win_id);
                                     shell_diag(&format!(
@@ -1068,36 +1997,17 @@ mod windows_app {
                                     // Genie: a minimized app pours back out of its icon, and
                                     // the active app is sucked into it; otherwise plain focus.
                                     if minimized {
-                                        if !self
-                                            .window_animator
-                                            .try_start_dock_restore(win_id, icon_rect, trace)
-                                        {
+                                        if !self.try_restore(win_id, icon_rect, trace) {
                                             self.tracker.focus_from_dock(win_id, trace);
                                         }
                                     } else if active {
-                                        let tracker = self.tracker;
-                                        self.window_animator.start_dock_minimize(
-                                            win_id,
-                                            icon_rect,
-                                            Box::new(move || tracker.minimize_window_async(win_id)),
-                                        );
-                                    } else if !self
-                                        .window_animator
-                                        .try_start_dock_activate(win_id, trace)
-                                    {
+                                        self.minimize_into(win_id, icon_rect);
+                                    } else if !self.try_activate(win_id, trace) {
                                         self.tracker.focus_from_dock(win_id, trace);
                                     }
                                 }
-                                DockCommand::CloseWindow(win_id) => {
-                                    let tracker = self.tracker;
-                                    self.window_animator.notify_dock_close(
-                                        win_id,
-                                        Box::new(move || {
-                                            let _ = tracker.close_window(win_id);
-                                        }),
-                                    );
-                                }
-                                DockCommand::PinChanged => self.save_config(),
+                                DockCommand::CloseWindow(win_id) => self.close_window(win_id),
+                                DockCommand::PinChanged => self.pins_changed(),
                                 DockCommand::ExitShell => self.shutdown_before_exit(window),
                             }
                         } else {
@@ -1116,7 +2026,7 @@ mod windows_app {
                     screen_x,
                     screen_y: _,
                 } => {
-                    let hit_idx = match DockUiState::hit_test(&self.scene, local_x, local_y) {
+                    let hit_idx = match self.hit_at(local_x, local_y) {
                         HitResult::Item(idx) => Some(idx),
                         _ => None,
                     };
@@ -1184,7 +2094,7 @@ mod windows_app {
                             if let Some(idx) = hit_idx
                                 && self.model.pin_item(idx)
                             {
-                                self.save_config();
+                                self.pins_changed();
                                 self.ensure_all_icons(true);
                                 self.refresh_geometry_and_buffers();
                                 self.render_and_present(window);
@@ -1194,7 +2104,7 @@ mod windows_app {
                             if let Some(idx) = hit_idx
                                 && self.model.unpin_item(idx)
                             {
-                                self.save_config();
+                                self.pins_changed();
                                 self.ensure_all_icons(true);
                                 self.refresh_geometry_and_buffers();
                                 self.render_and_present(window);
@@ -1205,26 +2115,12 @@ mod windows_app {
                                 && let Some(win_id) =
                                     self.model.items().get(idx).and_then(|i| i.primary_window())
                             {
-                                let tracker = self.tracker;
-                                self.window_animator.notify_dock_close(
-                                    win_id,
-                                    Box::new(move || {
-                                        let _ = tracker.close_window(win_id);
-                                    }),
-                                );
+                                let win_id = self.window_here(idx, win_id);
+                                self.close_window(win_id);
                             }
                         }
                         ContextMenuAction::ToggleReplaceTaskbar => {
-                            self.replace_taskbar = !self.replace_taskbar;
-                            if self.replace_taskbar {
-                                self.taskbar.activate(self.monitor);
-                            } else {
-                                self.taskbar.restore();
-                            }
-                            self.monitor = primary_monitor_metrics();
-                            self.save_config();
-                            self.refresh_geometry_and_buffers();
-                            self.render_and_present(window);
+                            self.toggle_replace_taskbar(window);
                         }
                         ContextMenuAction::ToggleAutostart => {
                             let next = !is_autostart_enabled();
@@ -1239,8 +2135,16 @@ mod windows_app {
                                 DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
                             };
                             appearance.glass.style = GlassMode::fixed(next);
-                            self.apply_appearance(appearance, window);
-                            spawn_notify_settings(appearance);
+                            match &self.role {
+                                DockRole::Main(_) => {
+                                    self.apply_appearance(appearance, window);
+                                    spawn_notify_settings(appearance);
+                                }
+                                // The main Dock applies it everywhere and tells Settings.
+                                DockRole::Other(link) => {
+                                    link.ask(DockRequest::Appearance(appearance));
+                                }
+                            }
                         }
                         ContextMenuAction::OpenSettings => spawn_open_settings(),
                         ContextMenuAction::ExitShell => {
@@ -1249,17 +2153,25 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::WindowsReady => {
-                    let latest = self
+                    let DockRole::Main(main) = &self.role else {
+                        return;
+                    };
+                    let latest = main
                         .window_sync
                         .as_ref()
                         .and_then(AsyncWindowTracker::take_latest);
-                    if let Some(windows) = latest
-                        && self.apply_window_snapshot(&windows)
-                    {
-                        if self.ui.is_animating() {
-                            self.wake_animation(window);
+                    if let Some(windows) = latest {
+                        let windows = Arc::new(windows);
+                        for other in &main.others {
+                            other.tell(DockNote::Windows(Arc::clone(&windows)));
                         }
-                        self.render_and_present(window);
+                        self.windows = windows;
+                        if self.refresh_windows() {
+                            if self.ui.is_animating() {
+                                self.wake_animation(window);
+                            }
+                            self.render_and_present(window);
+                        }
                     }
                 }
                 DockWindowEvent::IconsReady => {
@@ -1268,10 +2180,14 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::IpcWake => {
+                    let DockRole::Main(main) = &self.role else {
+                        self.handle_notes(window);
+                        return;
+                    };
                     // Only the newest live edit from Settings matters; Finder's other messages
                     // never touch the Dock's Liquid Glass theme.
                     let mut preview = None;
-                    while let Ok(message) = self.ipc_rx.try_recv() {
+                    while let Ok(message) = main.ipc_rx.try_recv() {
                         if let FinderMessage::AppearancePreview { appearance } = message {
                             preview = Some(appearance);
                         }
@@ -1280,21 +2196,101 @@ mod windows_app {
                         appearance.glass = appearance.glass.sanitize();
                         self.apply_appearance(appearance, window);
                     }
+                    self.handle_requests(window);
                 }
                 DockWindowEvent::DisplayOrWallpaperChanged => {
                     window.refresh_live_capture();
-                    let next_mon = primary_monitor_metrics();
+                    let next_mon = self.read_monitor();
                     let screen_or_dpi_changed = next_mon.screen_rect != self.monitor.screen_rect
                         || (next_mon.dpi_scale - self.monitor.dpi_scale).abs() > 1e-3;
                     let work_area_changed = next_mon.work_area != self.monitor.work_area;
-                    self.monitor = next_mon;
+                    self.set_monitor(next_mon);
                     if screen_or_dpi_changed {
+                        // A monitor added or a scale change brings Explorer's taskbars back.
+                        if let DockRole::Main(main) = &mut self.role {
+                            main.taskbar.reapply();
+                        }
                         self.apply_appbar_if_enabled();
                     }
                     if screen_or_dpi_changed || work_area_changed {
                         self.refresh_geometry_and_buffers();
                         self.render_and_present(window);
                     }
+                    // Displays came or went: a Dock for each, and the apps on each.
+                    self.reconcile_other_docks();
+                    if filters_by_display(
+                        self.appearance.dock.displays,
+                        self.appearance.dock.apps_scope,
+                    ) && self.refresh_windows()
+                    {
+                        self.show_row_change(window);
+                    }
+                    self.look_for_cover();
+                    self.update_visibility(window);
+                }
+                DockWindowEvent::AppBar(AppBarNotice::PosChanged) => {
+                    // Another appbar or the taskbar moved: ask for the strip again (a no-op
+                    // when Windows grants the same one, so two bars never bounce).
+                    let anchor = self.anchor();
+                    self.apply_appbar_if_enabled();
+                    if self.anchor() != anchor {
+                        self.refresh_geometry_and_buffers();
+                        self.render_and_present(window);
+                    }
+                }
+                DockWindowEvent::AppBar(AppBarNotice::FullScreen(_)) => {
+                    self.look_for_cover();
+                    self.update_visibility(window);
+                }
+                DockWindowEvent::WindowsMoved => {
+                    self.look_for_cover();
+                    self.update_visibility(window);
+                    // A window moved to another display: it leaves this Dock for that one.
+                    if filters_by_display(
+                        self.appearance.dock.displays,
+                        self.appearance.dock.apps_scope,
+                    ) && self.refresh_windows()
+                    {
+                        self.show_row_change(window);
+                    }
+                }
+                DockWindowEvent::EdgeHover(on) => {
+                    self.at_edge = on;
+                    if on && self.slide.is_hidden() {
+                        self.reveal_trace = Some(Instant::now());
+                        diag_log(&format!(
+                            "dock reveal: the pointer reached the edge at {:?} (delay {} ms)",
+                            self.monitor.screen_rect, self.appearance.dock.reveal_delay_ms
+                        ));
+                    } else if !on
+                        && self.slide.is_hidden()
+                        && let Some(at) = self.reveal_trace.take()
+                    {
+                        diag_log(&format!(
+                            "dock reveal: the pointer left the edge after {} ms, Dock not shown",
+                            at.elapsed().as_millis()
+                        ));
+                    }
+                    self.update_visibility(window);
+                }
+                DockWindowEvent::VisibilityWake => {
+                    self.visibility_wake = None;
+                    self.update_visibility(window);
+                }
+                DockWindowEvent::AppBar(_) => {}
+                DockWindowEvent::ExplorerRestarted => {
+                    // Explorer shows its taskbar again and has forgotten every appbar. Also
+                    // sent when the primary monitor's scale changes: all of this is idempotent.
+                    diag_log("Explorer's taskbar (re)started: hiding it and reserving again");
+                    if let DockRole::Main(main) = &mut self.role {
+                        main.taskbar.reapply();
+                    }
+                    self.appbar.forget_registration();
+                    self.set_monitor(self.read_monitor());
+                    self.apply_appbar_if_enabled();
+                    self.refresh_geometry_and_buffers();
+                    self.render_and_present(window);
+                    self.update_visibility(window);
                 }
                 DockWindowEvent::SystemThemeChanged => {
                     let dark = windows_apps_use_dark_theme();
@@ -1302,6 +2298,14 @@ mod windows_app {
                         self.os_dark = dark;
                         self.apply_appearance(self.appearance, window);
                     }
+                }
+                DockWindowEvent::CloseRequested if !self.is_main() => {
+                    // Only this display's Dock closes; the main Dock forgets it.
+                    if let DockRole::Other(link) = &self.role {
+                        link.ask(DockRequest::Gone(link.device.clone()));
+                    }
+                    window.set_hidden(true);
+                    window.request_quit();
                 }
                 DockWindowEvent::EmergencyExitHotkey | DockWindowEvent::CloseRequested => {
                     self.shutdown_before_exit(window);
@@ -1350,25 +2354,29 @@ mod windows_app {
         let mut model = DockModel::from_config(&config);
         let initial_windows = tracker.list_windows().unwrap_or_default();
         model.sync_windows(&initial_windows, shell_pid);
+        let windows = Arc::new(initial_windows.clone());
 
         // Hide Windows taskbar(s) and spawn 0%-CPU `shell-recovery.exe --watch-pid` failsafe
         // if `replace_taskbar` is enabled (automatically restored on exit, logoff, or crash!).
         let mut taskbar = TaskbarReplacementGuard::new();
         // macOS-style desktop: no Windows drop shadow under app windows while the shell runs
         // (session-only; restored on exit, and by the recovery watchdog after a crash).
-        let _window_shadows = WindowShadowGuard::suppress();
+        let window_shadows = WindowShadowGuard::suppress();
         if replace_taskbar {
-            taskbar.activate(monitor);
+            taskbar.activate();
             monitor = primary_monitor_metrics();
+        } else {
+            restore_leftover_taskbar_state();
         }
 
-        let (cw, ch) = DockUiState::required_canvas_size(
-            model.items().len() + DockApp::CANVAS_HEADROOM_ITEMS,
-            true,
+        // Sized for the largest Dock Settings offers (see `DockApp::canvas_theme`).
+        let (cw, ch) = dock_canvas(model.items().len(), &theme, monitor);
+        let initial_rect = DockApp::compute_window_rect(
+            dock_anchor(monitor, replace_taskbar, None),
+            cw,
+            ch,
             &theme,
-            monitor.screen_rect.width.max(220) as u32,
         );
-        let initial_rect = DockApp::compute_window_rect(monitor, cw, ch, &theme, replace_taskbar);
 
         // 3. Create the shader presenter and the separate native input window.
         let mut window =
@@ -1390,92 +2398,69 @@ mod windows_app {
             .as_ref()
             .map(WinEventHookGuard::install_for_tracker);
 
-        // 5. Optional AppBar work-area reservation (disabled by default per ADR D7).
+        // 5. Optional appbar reservation of the Dock's strip (maximized windows stop above the
+        //    Dock). Works with the taskbar replaced too: Mako no longer writes the work area,
+        //    so Windows keeps this reservation itself.
         let mut appbar = Win32AppBarHost::new(window.hwnd());
-        if reserve_appbar && !replace_taskbar {
-            let pill_h = (theme.base_icon_size + theme.pill_padding_y * 2.0 + 18.0).ceil() as i32;
-            let _ = appbar.reserve_bottom(pill_h, monitor);
+        if appearance.dock.hide_mode.reserves() {
+            let _ = appbar.reserve_bottom(DockApp::reserved_height(&theme), monitor);
             monitor = primary_monitor_metrics();
         }
 
-        let rect = DockApp::compute_window_rect(monitor, cw, ch, &theme, replace_taskbar);
-
-        // 7. Settle initial UI springs so the very first frame is crisp and idle.
-        let mut ui = DockUiState::new();
-        let canvas_size = (rect.width as u32, rect.height as u32);
-        for _ in 0..90 {
-            ui.step(
-                1.0 / 60.0,
-                model.items(),
-                model.pinned_count(),
-                model.has_separator(),
-                &theme,
-                canvas_size,
-            );
-        }
-        let initial_scene = ui.build_scene(
-            model.items(),
-            model.pinned_count(),
-            model.has_separator(),
+        let rect = DockApp::compute_window_rect(
+            dock_anchor(monitor, replace_taskbar, appbar.reserved()),
+            cw,
+            ch,
             &theme,
-            canvas_size,
         );
 
         let menu_styler = Win32MenuStylerGuard::install(appearance.interface.dark(os_dark));
         let (ipc_tx, ipc_rx) = mpsc::channel();
         let _ipc_server = DockIpcServer::start(ipc_tx, window.ipc_wake_handle());
 
-        let pixel_count = if window.has_gpu_glass() {
-            0
-        } else {
-            (rect.width as usize) * (rect.height as usize)
-        };
-        let mut icons = Win32IconProvider::new();
-        icons.attach_async_loader(window.hwnd());
-
         let icon_targets = DockIconTargets::new();
+        // A Genie must not show in the Dock's own glass (the other animations do).
+        icon_targets.set_glass_capture(window.capture_source());
         let mut window_animator = WindowAnimator::new(window.dock_hwnd_raw(), icon_targets.clone());
         window_animator.apply_settings(appearance.animations);
 
-        let mut app = DockApp {
-            shell_pid,
-            config_path,
-            reserve_appbar,
-            replace_taskbar,
-            theme,
-            appearance,
-            os_dark,
-            settings_save_after: None,
-            monitor,
-            window_rect: rect,
-            model,
-            ui,
-            scene: initial_scene,
-            tracker,
-            icon_targets,
+        let (request_tx, requests) = mpsc::channel();
+        let main = MainServices {
             window_animator,
-            icons,
-            icon_keys: Vec::with_capacity(16),
-            icon_key_hashes: Vec::with_capacity(16),
-            leaving_icons: HashMap::new(),
-            menu_app_id: None,
-            is_hovering: false,
-            is_animating: false,
-            hit_region_mode: HitRegionMode::Unset,
-            anim_telemetry: DockAnimTelemetry::new(),
             win_hooks,
             window_sync,
-            appbar,
+            others: Vec::new(),
             taskbar,
             menu_styler,
             ipc_rx,
+            requests,
+            request_tx,
+            wake: window.ipc_wake_handle(),
             sentinel: SentinelGuard::spawn(),
-            last_tick: Instant::now(),
-            started_at: Instant::now(),
             smoke_test_ms: cli.smoke_test_ms,
-            hit_mask: vec![0u32; pixel_count],
-            frame_buf: vec![0u32; pixel_count],
+            window_shadows: Some(window_shadows),
         };
+        let mut app = DockApp::new(
+            &window,
+            DockParts {
+                shell_pid,
+                config_path,
+                reserve_appbar,
+                replace_taskbar,
+                theme,
+                appearance,
+                os_dark,
+                monitor,
+                rect,
+                model,
+                windows,
+                icon_targets,
+                appbar,
+            },
+            DockRole::Main(Box::new(main)),
+        );
+        // `Show apps from: This Display` keeps the ones on this display.
+        app.refresh_windows();
 
         // Pre-populate startup icons synchronously so Frame #0 renders crisp icons with zero pop-in.
         app.ensure_all_icons(false);
@@ -1502,6 +2487,10 @@ mod windows_app {
         //    so the very first hover & right-click are 100% page-fault free!) and enter event loop.
         app.render_and_present(&mut window);
         app.sync_icon_targets();
+        app.look_for_cover();
+        app.update_visibility(&mut window);
+        // `Show Dock on: All Displays`: a Dock on each of the other displays.
+        app.reconcile_other_docks();
         diag_log(&format!(
             "started: monitor={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} gpu_icons={}",
             app.monitor.screen_rect,
@@ -1513,6 +2502,112 @@ mod windows_app {
         ));
         window.run_event_loop(&mut app);
 
+        Ok(())
+    }
+
+    /// What a Dock on another display starts from.
+    struct OtherSeed {
+        link: MainLink,
+        appearance: Appearance,
+        os_dark: bool,
+        replace_taskbar: bool,
+        reserve_appbar: bool,
+        model: DockModel,
+        windows: Arc<Vec<WindowInfo>>,
+        icon_targets: DockIconTargets,
+        shell_pid: u32,
+        config_path: PathBuf,
+    }
+
+    /// A Dock on another display (`Show Dock on: All Displays`), on its own thread: its own
+    /// window, glass, strip, hide rule and icons. The main Dock tells it the windows, the
+    /// settings and the kept apps; it asks the main Dock for window animations and the rest.
+    fn run_other_dock(seed: OtherSeed) -> anyhow::Result<()> {
+        let OtherSeed {
+            link,
+            appearance,
+            os_dark,
+            replace_taskbar,
+            reserve_appbar,
+            model,
+            windows,
+            icon_targets,
+            shell_pid,
+            config_path,
+        } = seed;
+        let Some(mut monitor) = display_metrics(&link.device) else {
+            // The display went away before its Dock came up.
+            link.ask(DockRequest::Gone(link.device.clone()));
+            return Ok(());
+        };
+        let theme = dock_theme(appearance, os_dark);
+        let (cw, ch) = dock_canvas(model.items().len(), &theme, monitor);
+        let initial_rect = DockApp::compute_window_rect(
+            dock_anchor(monitor, replace_taskbar, None),
+            cw,
+            ch,
+            &theme,
+        );
+        let mut window = match LayeredDockWindow::create(initial_rect) {
+            Ok(window) => window,
+            Err(err) => {
+                link.ask(DockRequest::Gone(link.device.clone()));
+                return Err(err).context("failed to create a Dock window");
+            }
+        };
+        let mut appbar = Win32AppBarHost::new(window.hwnd());
+        if appearance.dock.hide_mode.reserves() {
+            let _ = appbar.reserve_bottom(DockApp::reserved_height(&theme), monitor);
+            monitor = display_metrics(&link.device).unwrap_or(monitor);
+        }
+        let rect = DockApp::compute_window_rect(
+            dock_anchor(monitor, replace_taskbar, appbar.reserved()),
+            cw,
+            ch,
+            &theme,
+        );
+        let device = link.device.clone();
+        let wake = window.ipc_wake_handle();
+        let mut app = DockApp::new(
+            &window,
+            DockParts {
+                shell_pid,
+                config_path,
+                reserve_appbar,
+                replace_taskbar,
+                theme,
+                appearance,
+                os_dark,
+                monitor,
+                rect,
+                model,
+                windows,
+                icon_targets,
+                appbar,
+            },
+            DockRole::Other(link),
+        );
+        app.refresh_windows();
+        app.ensure_all_icons(false);
+        if let DockRole::Other(link) = &app.role {
+            link.ask(DockRequest::Started {
+                device: device.clone(),
+                wake,
+            });
+        }
+        app.render_and_present(&mut window);
+        app.sync_icon_targets();
+        app.look_for_cover();
+        app.update_visibility(&mut window);
+        diag_log(&format!(
+            "started a Dock on {device}: monitor={:?} dock_rect={:?} items={}",
+            app.monitor.screen_rect,
+            app.window_rect,
+            app.model.items().len(),
+        ));
+        window.run_event_loop(&mut app);
+        // Its windows go into the main Dock again.
+        app.icon_targets.remove_other(app.monitor.screen_rect);
         Ok(())
     }
 }

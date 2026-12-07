@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use finder_render::primitives::Canvas;
 use mako_chrome::{ChromeAction, ChromeAnimation};
-use shell_core::{Appearance, DockConfig, GlassParameter, GlassProfile, ScreenRect};
+use shell_core::{Appearance, DockConfig, GlassProfile, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
@@ -31,8 +31,10 @@ use crate::settings_window::{
 use crate::primary_monitor_metrics;
 use crate::wallpaper::Win32WallpaperBackdrop;
 
-use self::layout::{Control, Layout, WindowButton};
-use self::scene::{Lights, Scene, SliderMotion, View};
+use self::layout::{
+    Control, Layout, MinimizeEffect, NavButton, Page, SliderId, WindowButton, switch,
+};
+use self::scene::{Lights, Scene, SidebarMotion, SliderMotion, SwitchMotion, View};
 
 const PRESENT_ATTEMPTS: u8 = 3;
 /// Writes to `dock.json` happen this long after the last edit when Settings saves itself.
@@ -227,7 +229,9 @@ pub fn run_settings_app() -> Result<(), PortError> {
         inbox: rx,
         size,
         scene: Scene::new(&Win32FontSource.load_ui_fonts()),
-        layout: Layout::new(size.0, size.1, size.2, 0.0),
+        page: Page::default(),
+        history: PageHistory::default(),
+        layout: Layout::new(size.0, size.1, size.2, 0.0, Page::default()),
         view: View {
             appearance,
             os_dark,
@@ -245,13 +249,20 @@ pub fn run_settings_app() -> Result<(), PortError> {
         host_dark: appearance.interface.dark(os_dark),
         closing: false,
         knob: KnobPhysics::default(),
+        switch: SwitchPhysics::default(),
+        sidebar: SidebarPhysics::default(),
         wallpaper: WallpaperProbe::default(),
     };
     app.wallpaper.load(window.wake_handle());
     loop {
         let server = SettingsIpcServer::start(tx.clone(), window.wake_handle());
-        window.focus_and_restore();
-        app.set_focused(window.is_active());
+        // A new window is drawn while hidden and shown by the event loop (with the opening
+        // animation); it comes up focused.
+        let opening = !window.is_visible();
+        if !opening {
+            window.focus_and_restore();
+        }
+        app.set_focused(opening || window.is_active());
         app.paint(&mut window);
         window.run_event_loop(&mut app);
         drop(server);
@@ -267,12 +278,58 @@ pub fn run_settings_app() -> Result<(), PortError> {
     }
 }
 
+/// Back / Forward page history, as in macOS System Settings: each entry remembers how far
+/// its pane was scrolled.
+#[derive(Debug, Default)]
+struct PageHistory {
+    back: Vec<(Page, f32)>,
+    forward: Vec<(Page, f32)>,
+}
+
+impl PageHistory {
+    /// Deepest history kept each way.
+    const LIMIT: usize = 64;
+
+    /// Leaving `current` for a new pane: it goes on the Back stack and Forward is forgotten.
+    fn visit(&mut self, current: (Page, f32)) {
+        push_bounded(&mut self.back, current);
+        self.forward.clear();
+    }
+
+    /// One step in `direction` from `current`, if history has one.
+    fn step(&mut self, direction: NavButton, current: (Page, f32)) -> Option<(Page, f32)> {
+        let (from, to) = match direction {
+            NavButton::Back => (&mut self.back, &mut self.forward),
+            NavButton::Forward => (&mut self.forward, &mut self.back),
+        };
+        let target = from.pop()?;
+        push_bounded(to, current);
+        Some(target)
+    }
+
+    fn can(&self, direction: NavButton) -> bool {
+        match direction {
+            NavButton::Back => !self.back.is_empty(),
+            NavButton::Forward => !self.forward.is_empty(),
+        }
+    }
+}
+
+fn push_bounded(stack: &mut Vec<(Page, f32)>, entry: (Page, f32)) {
+    if stack.len() == PageHistory::LIMIT {
+        stack.remove(0);
+    }
+    stack.push(entry);
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Damage {
     #[default]
     Clean,
     Pane,
     Lights,
+    /// The sidebar column (its pills glide).
+    Sidebar,
     Full,
 }
 
@@ -294,7 +351,7 @@ impl Damage {
 /// stretches with drag speed and wobbles back, then pops back to a solid knob on release.
 #[derive(Default)]
 struct KnobPhysics {
-    parameter: Option<GlassParameter>,
+    parameter: Option<SliderId>,
     morph: f32,
     morph_velocity: f32,
     stretch: f32,
@@ -332,7 +389,7 @@ impl KnobPhysics {
     }
 
     /// Integrates to `now`. Returns whether the knob changed shape.
-    fn step(&mut self, now: Instant, dragging: Option<GlassParameter>, scale: f32) -> bool {
+    fn step(&mut self, now: Instant, dragging: Option<SliderId>, scale: f32) -> bool {
         let dt = self
             .last_step
             .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
@@ -409,6 +466,291 @@ impl KnobPhysics {
     }
 }
 
+/// Springs behind the Liquid Glass switch (iOS 26): pressed, the knob swells into a lens;
+/// it can be dragged across; flipped, it slides over with a small overshoot while still
+/// glass, then condenses back into a solid knob.
+#[derive(Default)]
+struct SwitchPhysics {
+    control: Option<Control>,
+    /// 0 = off, 1 = on.
+    position: f32,
+    velocity: f32,
+    morph: f32,
+    morph_velocity: f32,
+    pressed: bool,
+    /// Where the press began (pointer x, knob position) when it began on the switch itself,
+    /// so the knob can be dragged.
+    grab: Option<(f32, f32)>,
+    dragged: bool,
+    last_step: Option<Instant>,
+}
+
+impl SwitchPhysics {
+    const SETTLE: f32 = 0.004;
+    /// Pointer travel (in DIPs) before a press becomes a drag.
+    const DRAG_SLOP: f32 = 3.0;
+
+    /// Takes over `control`, starting from where its knob is drawn now.
+    fn begin(&mut self, control: Control, on: bool) {
+        if self.control != Some(control) {
+            *self = Self {
+                control: Some(control),
+                position: if on { 1.0 } else { 0.0 },
+                ..Self::default()
+            };
+        }
+    }
+
+    fn press(&mut self, control: Control, on: bool, grab_x: Option<f32>) {
+        self.begin(control, on);
+        self.pressed = true;
+        self.dragged = false;
+        self.grab = grab_x.map(|x| (x, self.position));
+    }
+
+    /// Follows the pointer while the knob is held. `travel` is the knob's run in pixels.
+    fn drag(&mut self, x: f32, travel: f32, scale: f32) -> bool {
+        let Some((x0, from)) = self.grab.filter(|_| self.pressed) else {
+            return false;
+        };
+        if !self.dragged && (x - x0).abs() < Self::DRAG_SLOP * scale {
+            return false;
+        }
+        self.dragged = true;
+        let next = (from + (x - x0) / travel.max(1.0)).clamp(0.0, 1.0);
+        let changed = next != self.position;
+        self.position = next;
+        self.velocity = 0.0;
+        changed
+    }
+
+    /// The press ends: `Some(on)` when it was a drag, which decides by where the knob was
+    /// let go; `None` for a click.
+    fn release(&mut self) -> Option<bool> {
+        let dragged = std::mem::take(&mut self.dragged).then_some(self.position >= 0.5);
+        self.pressed = false;
+        self.grab = None;
+        dragged
+    }
+
+    fn cancel(&mut self) {
+        self.pressed = false;
+        self.dragged = false;
+        self.grab = None;
+    }
+
+    fn morph_target(&self, target: f32) -> f32 {
+        // Glass while held and while it travels; solid once it has landed.
+        if self.pressed || (self.position - target).abs() > 0.12 {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// A switch stays live from press (or flip) until `step` finds it settled.
+    fn is_moving(&self) -> bool {
+        self.control.is_some()
+    }
+
+    /// Integrates to `now` toward `on`. Returns whether the knob changed.
+    fn step(&mut self, now: Instant, on: Option<bool>) -> bool {
+        let (Some(_), Some(on)) = (self.control, on) else {
+            *self = Self::default();
+            return false;
+        };
+        let dt = self
+            .last_step
+            .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
+            .min(1.0 / 30.0);
+        self.last_step = Some(now);
+        let before = (self.position, self.morph);
+        let target = if on { 1.0 } else { 0.0 };
+        let mut left = dt;
+        while left > 0.0 {
+            let h = left.min(1.0 / 240.0);
+            left -= h;
+            if !self.dragged {
+                spring(&mut self.position, &mut self.velocity, target, 260.0, 0.68, h);
+            }
+            let goal = self.morph_target(target);
+            spring(&mut self.morph, &mut self.morph_velocity, goal, 420.0, 0.62, h);
+        }
+        if !self.pressed && self.settled(target) {
+            *self = Self::default();
+            return true;
+        }
+        (self.position, self.morph) != before
+    }
+
+    fn settled(&self, target: f32) -> bool {
+        (self.position - target).abs() < Self::SETTLE
+            && self.velocity.abs() < 0.01
+            && self.morph.abs() < Self::SETTLE
+            && self.morph_velocity.abs() < 0.01
+    }
+
+    fn motion(&self) -> Option<SwitchMotion> {
+        self.control.map(|control| SwitchMotion {
+            control,
+            position: self.position,
+            morph: self.morph,
+            // Leans into the travel like a drop of liquid.
+            stretch: (self.velocity.abs() * 0.035).min(0.3),
+        })
+    }
+}
+
+fn inflate(rect: shell_ui::RectF, by: f32) -> shell_ui::RectF {
+    shell_ui::RectF::new(rect.x - by, rect.y - by, rect.width + by * 2.0, rect.height + by * 2.0)
+}
+
+/// The sidebar's pills, on the context menu's hover spring: the blue selection glides to the
+/// page on show; a faint pill follows the pointer over rows that open a page.
+#[derive(Default)]
+struct SidebarPhysics {
+    /// Selection centre and velocity (pixels); `None` until laid out, then it snaps.
+    selection: Option<(f32, f32)>,
+    hover_y: f32,
+    hover_velocity: f32,
+    hover_alpha: f32,
+    hover_alpha_velocity: f32,
+    /// The page row under the pointer.
+    hovered: Option<Page>,
+    last_step: Option<Instant>,
+}
+
+impl SidebarPhysics {
+    /// `glass_menu`'s hover spring: stiffness 880, damping 58 (zeta ~0.98, no wobble).
+    const STIFFNESS: f32 = 880.0;
+    const ZETA: f32 = 0.978;
+
+    fn row_center(layout: &Layout, page: Page) -> Option<f32> {
+        layout
+            .sidebar_rows
+            .iter()
+            .find(|row| row.page == Some(page))
+            .map(|row| row.rect.center_y())
+    }
+
+    fn targets(&self, layout: &Layout) -> (Option<f32>, Option<f32>) {
+        let selection = Self::row_center(layout, layout.page);
+        let hover = self
+            .hovered
+            .filter(|&page| page != layout.page)
+            .and_then(|page| Self::row_center(layout, page));
+        (selection, hover)
+    }
+
+    /// Jumps to where the layout says (a resize or DPI change must not glide).
+    fn snap(&mut self, layout: &Layout) {
+        let (selection, hover) = self.targets(layout);
+        self.selection = selection.map(|y| (y, 0.0));
+        if let Some(y) = hover {
+            self.hover_y = y;
+        }
+        self.hover_velocity = 0.0;
+        self.last_step = None;
+    }
+
+    /// Pointer over the sidebar: returns whether the hovered row changed.
+    fn set_hovered(&mut self, page: Option<Page>) -> bool {
+        let changed = self.hovered != page;
+        self.hovered = page;
+        changed
+    }
+
+    fn is_moving(&self, layout: &Layout) -> bool {
+        let (selection, hover) = self.targets(layout);
+        let settled = |x: f32, v: f32, target: f32| (x - target).abs() < 0.3 && v.abs() < 2.0;
+        let selection_settled = match (self.selection, selection) {
+            (Some((y, v)), Some(target)) => settled(y, v, target),
+            (None, Some(_)) => false,
+            _ => true,
+        };
+        let alpha_target = if hover.is_some() { 1.0 } else { 0.0 };
+        let hover_settled = (self.hover_alpha - alpha_target).abs() < 0.004
+            && self.hover_alpha_velocity.abs() < 0.05
+            && (self.hover_alpha < 0.004
+                || hover.is_none_or(|t| settled(self.hover_y, self.hover_velocity, t)));
+        !(selection_settled && hover_settled)
+    }
+
+    /// Integrates to `now`. Returns whether a pill moved.
+    fn step(&mut self, now: Instant, layout: &Layout) -> bool {
+        if !self.is_moving(layout) {
+            self.last_step = None;
+            return false;
+        }
+        let dt = self
+            .last_step
+            .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
+            .min(1.0 / 30.0);
+        self.last_step = Some(now);
+        let (selection, hover) = self.targets(layout);
+        let (mut y, mut v) = match (self.selection, selection) {
+            (Some(current), _) => current,
+            (None, Some(target)) => (target, 0.0),
+            (None, None) => (0.0, 0.0),
+        };
+        let alpha_target = if hover.is_some() { 1.0 } else { 0.0 };
+        if let Some(target) = hover
+            && self.hover_alpha < 0.015
+        {
+            // Appearing from nothing: it fades in on its row rather than sliding from the last.
+            self.hover_y = target;
+            self.hover_velocity = 0.0;
+        }
+        let mut left = dt;
+        while left > 0.0 {
+            let h = left.min(1.0 / 240.0);
+            left -= h;
+            if let Some(target) = selection {
+                spring(&mut y, &mut v, target, Self::STIFFNESS, Self::ZETA, h);
+            }
+            if let Some(target) = hover {
+                spring(
+                    &mut self.hover_y,
+                    &mut self.hover_velocity,
+                    target,
+                    Self::STIFFNESS,
+                    Self::ZETA,
+                    h,
+                );
+            }
+            spring(
+                &mut self.hover_alpha,
+                &mut self.hover_alpha_velocity,
+                alpha_target,
+                Self::STIFFNESS,
+                Self::ZETA,
+                h,
+            );
+        }
+        self.hover_alpha = self.hover_alpha.clamp(0.0, 1.0);
+        self.selection = selection.map(|_| (y, v));
+        if !self.is_moving(layout) {
+            // Land exactly, so the settled frame matches the static drawing.
+            if let (Some((y, v)), Some(target)) = (self.selection.as_mut(), selection) {
+                *y = target;
+                *v = 0.0;
+            }
+            self.hover_alpha = alpha_target;
+            self.hover_alpha_velocity = 0.0;
+            self.last_step = None;
+        }
+        true
+    }
+
+    fn motion(&self) -> SidebarMotion {
+        SidebarMotion {
+            selection_y: self.selection.map(|(y, _)| y),
+            hover_y: self.hover_y,
+            hover_alpha: self.hover_alpha,
+        }
+    }
+}
+
 /// One semi-implicit Euler step of a damped spring (`zeta` < 1 overshoots).
 fn spring(x: &mut f32, v: &mut f32, target: f32, stiffness: f32, zeta: f32, dt: f32) {
     let damping = 2.0 * zeta * stiffness.sqrt();
@@ -421,6 +763,10 @@ struct SettingsApp {
     inbox: Receiver<SettingsMessage>,
     scene: Scene,
     view: View,
+    /// The pane on show.
+    page: Page,
+    /// Panes the toolbar's `< >` pill can return to.
+    history: PageHistory,
     layout: Layout,
     size: (u32, u32, f32),
     frame: Vec<u32>,
@@ -437,6 +783,10 @@ struct SettingsApp {
     closing: bool,
     /// Spring physics of the liquid slider knob.
     knob: KnobPhysics,
+    /// Spring physics of the Liquid Glass switch knob.
+    switch: SwitchPhysics,
+    /// The sidebar's gliding selection and hover pills.
+    sidebar: SidebarPhysics,
     wallpaper: WallpaperProbe,
 }
 
@@ -494,6 +844,10 @@ impl SettingsApp {
     }
 
     fn activate(&mut self, control: Control) {
+        if let Some((on, _)) = control.toggle_state(&self.view.appearance) {
+            // The knob slides over from where it is drawn (keyboard flips included).
+            self.switch.begin(control, on);
+        }
         self.change(|appearance| match control {
             Control::Interface(value) => appearance.interface = value,
             Control::Accent(value) => appearance.accent = value,
@@ -501,27 +855,90 @@ impl SettingsApp {
             Control::Tint(value) => appearance.glass.tint_color = value,
             Control::Preset(value) => appearance.glass = value.apply(appearance.glass),
             Control::Reset => appearance.glass = GlassProfile::default(),
-            Control::Slider(_) => {}
+            Control::Slider(_) | Control::Unavailable(_) => {}
             Control::ToggleAnimations => {
                 appearance.animations.enabled = !appearance.animations.enabled;
             }
-            Control::ToggleGenie => {
-                appearance.animations.genie_minimize = !appearance.animations.genie_minimize;
+            Control::Minimize(effect) => {
+                appearance.animations.genie_minimize = effect == MinimizeEffect::Genie;
+            }
+            Control::ToggleLaunchBounce => {
+                appearance.dock.animate_launch = !appearance.dock.animate_launch;
+            }
+            Control::ToggleIndicators => {
+                appearance.dock.show_indicators = !appearance.dock.show_indicators;
             }
             Control::ToggleTopScale => {
                 appearance.animations.top_scale_transitions =
                     !appearance.animations.top_scale_transitions;
             }
+            Control::DockHide(mode) => appearance.dock.hide_mode = mode,
+            Control::DockDisplays(displays) => appearance.dock.displays = displays,
+            Control::DockApps(scope) => appearance.dock.apps_scope = scope,
         });
     }
 
     fn drag_to(&mut self, control: Control, x: f32) {
-        if let Control::Slider(parameter) = control
+        if let Control::Slider(slider) = control
             && let Some(&(_, row)) = self.layout.controls.iter().find(|(id, _)| *id == control)
         {
             let track = self.layout.slider_track(row);
             self.knob.track_pointer(Instant::now(), x);
-            self.change(|a| parameter.set_fraction(&mut a.glass, (x - track.x) / track.width));
+            self.change(|a| slider.set_fraction(a, (x - track.x) / track.width));
+        }
+    }
+
+    /// Opens another pane from the sidebar, from its top; the one on show joins history.
+    fn navigate(&mut self, page: Page) {
+        if self.page == page {
+            return;
+        }
+        self.history.visit((self.page, self.scroll_goal));
+        self.show_page(page, 0.0);
+    }
+
+    /// The toolbar's Back / Forward: returns to a pane where it was left.
+    fn go(&mut self, direction: NavButton) {
+        let current = (self.page, self.scroll_goal);
+        if let Some((page, scroll)) = self.history.step(direction, current) {
+            self.show_page(page, scroll);
+        }
+    }
+
+    fn show_page(&mut self, page: Page, scroll: f32) {
+        self.page = page;
+        self.drag = None;
+        self.pressed = None;
+        self.view.hovered = None;
+        self.view.keyboard_focus = None;
+        self.view.slider_motion = None;
+        self.view.switch_motion = None;
+        self.knob = KnobPhysics::default();
+        self.switch = SwitchPhysics::default();
+        self.scroll_goal = scroll;
+        self.update_layout(scroll);
+        self.sync_nav();
+        self.damage = Damage::Full;
+    }
+
+    /// Mirrors history onto the pill: which halves are live.
+    fn sync_nav(&mut self) {
+        let nav = &mut self.view.nav;
+        let before = *nav;
+        nav.can_back = self.history.can(NavButton::Back);
+        nav.can_forward = self.history.can(NavButton::Forward);
+        if *nav != before {
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Pointer over the pill: hover and press follow it like any toolbar button.
+    fn set_nav_pointer(&mut self, hovered: Option<NavButton>, pressed: Option<NavButton>) {
+        let nav = &mut self.view.nav;
+        if nav.hovered != hovered || nav.pressed != pressed {
+            nav.hovered = hovered;
+            nav.pressed = pressed;
+            self.damage.mark(Damage::Pane);
         }
     }
 
@@ -531,7 +948,7 @@ impl SettingsApp {
 
     fn update_layout(&mut self, scroll: f32) {
         let (w, h, dpi) = self.size;
-        self.layout = Layout::new(w, h, dpi, scroll);
+        self.layout = Layout::new(w, h, dpi, scroll, self.page);
         self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
     }
 
@@ -562,19 +979,36 @@ impl SettingsApp {
         }
         self.lights_tick = self.lights_anim.is_animating().then_some(now);
         let dragging = match self.drag {
-            Some(Control::Slider(parameter)) => Some(parameter),
+            Some(Control::Slider(slider)) => Some(slider),
             _ => None,
         };
         if self.knob.step(Instant::now(), dragging, self.layout.scale) {
             self.damage.mark(Damage::Pane);
         }
         self.view.slider_motion = self.knob.motion();
+        let on = self
+            .switch
+            .control
+            .and_then(|control| control.toggle_state(&self.view.appearance))
+            .map(|(on, _)| on);
+        if self.switch.step(now, on) {
+            self.damage.mark(Damage::Pane);
+        }
+        self.view.switch_motion = self.switch.motion();
+        if self.sidebar.step(now, &self.layout) {
+            self.damage.mark(Damage::Sidebar);
+        }
+        self.view.sidebar = self.sidebar.motion();
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
         !self.closing
             && !minimized
-            && (self.knob.is_moving() || self.lights_anim.is_animating() || self.needs_paint())
+            && (self.knob.is_moving()
+                || self.switch.is_moving()
+                || self.sidebar.is_moving(&self.layout)
+                || self.lights_anim.is_animating()
+                || self.needs_paint())
     }
 
     fn needs_paint(&self) -> bool {
@@ -625,6 +1059,8 @@ impl SettingsApp {
         if self.size != size {
             self.size = size;
             self.update_layout(self.layout.scroll);
+            self.sidebar.snap(&self.layout);
+            self.view.sidebar = self.sidebar.motion();
             self.damage = Damage::Full;
         }
         if self.closing || window.is_minimized() {
@@ -659,6 +1095,9 @@ impl SettingsApp {
                     r.right().ceil() as i32 - r.x.floor() as i32,
                     r.bottom().ceil() as i32 - r.y.floor() as i32,
                 )
+            }
+            Damage::Sidebar => {
+                ScreenRect::new(0, 0, (self.layout.pane.x.ceil() as i32).min(w as i32), h as i32)
             }
             Damage::Full => ScreenRect::new(0, 0, w as i32, h as i32),
         };
@@ -718,6 +1157,11 @@ impl SettingsWindowHandler for SettingsApp {
                     self.view.hovered = hover;
                     self.damage.mark(Damage::Pane);
                 }
+                let pressed = self.view.nav.pressed;
+                self.set_nav_pointer(self.layout.nav_at(x, y), pressed);
+                if self.sidebar.set_hovered(self.layout.page_at(x, y)) {
+                    self.damage.mark(Damage::Sidebar);
+                }
                 let lights = &mut self.view.lights.state;
                 let changed =
                     lights.on_pointer_move(&self.layout.lights, x, y) | lights.on_alt_changed(mods.alt);
@@ -725,10 +1169,18 @@ impl SettingsWindowHandler for SettingsApp {
                 if let Some(drag) = self.drag {
                     self.drag_to(drag, x);
                 }
+                let travel = switch::TRAVEL * self.layout.scale;
+                if self.switch.drag(x, travel, self.layout.scale) {
+                    self.damage.mark(Damage::Pane);
+                }
             }
             SettingsWindowEvent::MouseLeave => {
                 if self.view.hovered.take().is_some() {
                     self.damage.mark(Damage::Pane);
+                }
+                self.set_nav_pointer(None, None);
+                if self.sidebar.set_hovered(None) {
+                    self.damage.mark(Damage::Sidebar);
                 }
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
@@ -736,10 +1188,30 @@ impl SettingsWindowHandler for SettingsApp {
             SettingsWindowEvent::MouseDown {
                 x, y, button: 0, ..
             } => {
+                // The sidebar selects on press, as on macOS.
+                if let Some(page) = self.layout.page_at(x, y) {
+                    self.navigate(page);
+                }
+                let nav = self.layout.nav_at(x, y);
+                self.set_nav_pointer(nav, nav.filter(|&button| self.view.nav.enabled(button)));
                 self.pressed = self.layout.hit(x, y);
                 let changed = self.view.lights.state.on_pointer_down(&self.layout.lights, x, y);
                 self.lights_changed(changed);
                 if self.view.keyboard_focus.take().is_some() {
+                    self.damage.mark(Damage::Pane);
+                }
+                if let Some(control) = self.pressed
+                    && let Some((on, _)) = control.toggle_state(&self.view.appearance)
+                    && let Some(&(_, row)) =
+                        self.layout.controls.iter().find(|(id, _)| *id == control)
+                {
+                    // Pressed on the knob's track it can be dragged across, as on iOS.
+                    let grip = inflate(self.layout.switch_rect(row), 6.0 * self.layout.scale);
+                    let grab = grip.contains(x, y).then_some(x);
+                    if grab.is_some() {
+                        window.capture_pointer();
+                    }
+                    self.switch.press(control, on, grab);
                     self.damage.mark(Damage::Pane);
                 }
                 if let Some(control @ Control::Slider(_)) = self.pressed {
@@ -761,10 +1233,28 @@ impl SettingsWindowHandler for SettingsApp {
                     }
                 }
             }
+            // The mouse's side buttons walk history, as in a browser.
+            SettingsWindowEvent::MouseDown { button: 3, .. } => self.go(NavButton::Back),
+            SettingsWindowEvent::MouseDown { button: 4, .. } => self.go(NavButton::Forward),
             SettingsWindowEvent::MouseUp {
                 x, y, button: 0, ..
             } => {
-                if let Some(drag) = self.drag.take() {
+                let nav = self.view.nav.pressed.take();
+                self.set_nav_pointer(self.layout.nav_at(x, y), None);
+                let switch = self.switch.pressed.then(|| self.switch.release());
+                if let Some(button) = nav
+                    && self.layout.nav_at(x, y) == Some(button)
+                {
+                    self.go(button);
+                } else if let Some(Some(on)) = switch {
+                    // A drag decides by where the knob was let go.
+                    if let Some(control) = self.pressed
+                        && control.toggle_state(&self.view.appearance).map(|(was, _)| was)
+                            != Some(on)
+                    {
+                        self.activate(control);
+                    }
+                } else if let Some(drag) = self.drag.take() {
                     self.drag_to(drag, x);
                 } else if let Some(control) = self.pressed
                     && self.layout.hit(x, y) == Some(control)
@@ -788,6 +1278,9 @@ impl SettingsWindowHandler for SettingsApp {
             SettingsWindowEvent::CaptureLost => {
                 self.drag = None;
                 self.pressed = None;
+                self.switch.cancel();
+                let hovered = self.view.nav.hovered;
+                self.set_nav_pointer(hovered, None);
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
@@ -797,6 +1290,14 @@ impl SettingsWindowHandler for SettingsApp {
                 self.scroll_by(-delta_y * 54.0);
             }
             SettingsWindowEvent::KeyDown { vk, mods } => match vk {
+                // macOS's Cmd+[ / Cmd+], Windows' Alt+Left / Alt+Right and the keyboard's own
+                // Back / Forward keys.
+                vk::OEM_OPEN_BRACKET if mods.ctrl => self.go(NavButton::Back),
+                vk::OEM_CLOSE_BRACKET if mods.ctrl => self.go(NavButton::Forward),
+                vk::LEFT if mods.alt => self.go(NavButton::Back),
+                vk::RIGHT if mods.alt => self.go(NavButton::Forward),
+                vk::BROWSER_BACK => self.go(NavButton::Back),
+                vk::BROWSER_FORWARD => self.go(NavButton::Forward),
                 vk::TAB => self.select_next_control(mods.shift),
                 vk::PAGE_UP => {
                     self.scroll_by(-self.layout.viewport.height / self.layout.scale * 0.85)
@@ -810,12 +1311,12 @@ impl SettingsWindowHandler for SettingsApp {
                     }
                 }
                 vk::LEFT | vk::RIGHT => {
-                    if let Some(Control::Slider(parameter)) = self.view.keyboard_focus {
+                    if let Some(Control::Slider(slider)) = self.view.keyboard_focus {
                         let dark = self.view.os_dark;
                         let step = if vk == vk::LEFT { -0.025 } else { 0.025 };
                         self.change(|a| {
-                            let fraction = parameter.fraction(a.glass, a.glass_mode(dark));
-                            parameter.set_fraction(&mut a.glass, fraction + step);
+                            let fraction = slider.fraction(a, dark);
+                            slider.set_fraction(a, fraction + step);
                         });
                     }
                 }
@@ -832,6 +1333,8 @@ impl SettingsWindowHandler for SettingsApp {
                     window.release_pointer();
                     self.drag = None;
                     self.pressed = None;
+                    self.switch.cancel();
+                    self.set_nav_pointer(None, None);
                 }
                 self.set_focused(focused);
                 if self.view.keyboard_focus.is_some() {
@@ -862,7 +1365,7 @@ mod tests {
 
     #[test]
     fn liquid_knob_pops_stretches_with_speed_and_settles_solid() {
-        let parameter = GlassParameter::Blur;
+        let parameter = SliderId::Glass(shell_core::GlassParameter::Blur);
         let mut knob = KnobPhysics::default();
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
@@ -909,22 +1412,70 @@ mod tests {
         };
         std::fs::create_dir_all(&dir).unwrap();
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
-        for (name, interface, scale, scroll, sliding) in [
+        for (name, interface, scale, scroll, sliding, page) in [
             (
                 "dark",
                 shell_core::InterfaceTheme::Dark,
                 1.0f32,
                 0.0f32,
                 false,
+                Page::Appearance,
             ),
-            ("light", shell_core::InterfaceTheme::Light, 1.0, 0.0, false),
-            ("dark-2x", shell_core::InterfaceTheme::Dark, 2.0, 0.0, false),
+            (
+                "light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::Appearance,
+            ),
+            (
+                "dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::Appearance,
+            ),
+            (
+                "dock-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                0.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-dark-sliding-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                true,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-light-sliding-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                0.0,
+                true,
+                Page::DesktopDock,
+            ),
             (
                 "dark-scrolled",
                 shell_core::InterfaceTheme::Dark,
                 1.0,
                 400.0,
                 false,
+                Page::Appearance,
             ),
             (
                 "dark-sliding-2x",
@@ -932,6 +1483,7 @@ mod tests {
                 2.0,
                 400.0,
                 true,
+                Page::Appearance,
             ),
             (
                 "light-sliding-2x",
@@ -939,24 +1491,56 @@ mod tests {
                 2.0,
                 400.0,
                 true,
+                Page::Appearance,
             ),
         ] {
             let (w, h) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
-            let mut layout = Layout::new(w, h, scale, 0.0);
-            layout = Layout::new(w, h, scale, scroll.min(layout.max_scroll));
-            let appearance = Appearance {
+            let mut layout = Layout::new(w, h, scale, 0.0, page);
+            layout = Layout::new(w, h, scale, scroll.min(layout.max_scroll), page);
+            let mut appearance = Appearance {
                 interface,
                 ..Appearance::default()
             };
+            // The dock "sliding" shots also catch a switch mid-flip (glass), a hovered off
+            // switch and live history on the toolbar pill.
+            let dock_motion = sliding && page == Page::DesktopDock;
+            if dock_motion {
+                appearance.dock.animate_launch = false;
+                appearance.dock.hide_mode = shell_core::DockHideMode::WhenCovered;
+            }
             let view = View {
                 appearance,
                 dock_has_optics: true,
                 focused: true,
-                slider_motion: sliding.then_some(SliderMotion {
-                    parameter: layout.sliders[1].parameter,
+                slider_motion: sliding.then(|| SliderMotion {
+                    parameter: layout.sliders[1].id,
                     morph: 1.0,
                     stretch: 0.25,
                 }),
+                switch_motion: dock_motion.then_some(SwitchMotion {
+                    control: Control::ToggleIndicators,
+                    position: 0.55,
+                    morph: 1.0,
+                    stretch: 0.12,
+                }),
+                hovered: dock_motion.then_some(Control::ToggleLaunchBounce),
+                // Mid-glide from Appearance to Desktop & Dock, the hover pill on Appearance.
+                sidebar: if dock_motion {
+                    let from = SidebarPhysics::row_center(&layout, Page::Appearance).unwrap();
+                    let to = SidebarPhysics::row_center(&layout, Page::DesktopDock).unwrap();
+                    SidebarMotion {
+                        selection_y: Some(from + (to - from) * 0.45),
+                        hover_y: from,
+                        hover_alpha: 1.0,
+                    }
+                } else {
+                    SidebarMotion::default()
+                },
+                nav: scene::NavState {
+                    can_back: dock_motion,
+                    hovered: dock_motion.then_some(NavButton::Back),
+                    ..scene::NavState::default()
+                },
                 ..View::default()
             };
             let mut frame = vec![0u32; (w * h) as usize];
@@ -1048,6 +1632,156 @@ mod tests {
         chunk(&mut out, b"IDAT", &z);
         chunk(&mut out, b"IEND", &[]);
         out
+    }
+
+    #[test]
+    fn page_history_goes_back_and_forward_and_forgets_forward_on_a_new_visit() {
+        let mut history = PageHistory::default();
+        assert!(!history.can(NavButton::Back) && !history.can(NavButton::Forward));
+
+        // Appearance (scrolled 120) -> Desktop & Dock from the sidebar.
+        history.visit((Page::Appearance, 120.0));
+        assert!(history.can(NavButton::Back) && !history.can(NavButton::Forward));
+
+        // Back returns to Appearance where it was left; Forward now leads to the dock pane.
+        let back = history.step(NavButton::Back, (Page::DesktopDock, 40.0));
+        assert_eq!(back, Some((Page::Appearance, 120.0)));
+        assert!(!history.can(NavButton::Back) && history.can(NavButton::Forward));
+        assert_eq!(history.step(NavButton::Back, (Page::Appearance, 0.0)), None);
+
+        let forward = history.step(NavButton::Forward, (Page::Appearance, 120.0));
+        assert_eq!(forward, Some((Page::DesktopDock, 40.0)));
+        assert!(history.can(NavButton::Back) && !history.can(NavButton::Forward));
+
+        // Going back and then picking a pane from the sidebar drops the Forward trail.
+        history.step(NavButton::Back, (Page::DesktopDock, 40.0));
+        history.visit((Page::Appearance, 0.0));
+        assert!(!history.can(NavButton::Forward));
+    }
+
+    /// Steps `physics` at 120 Hz until it settles; returns the frames taken and the most
+    /// liquid the knob got.
+    fn run_switch(physics: &mut SwitchPhysics, on: bool) -> (usize, f32) {
+        let start = Instant::now();
+        let mut peak: f32 = 0.0;
+        for frame in 1..600 {
+            physics.step(start + Duration::from_micros(frame as u64 * 8_333), Some(on));
+            peak = peak.max(physics.morph);
+            if !physics.is_moving() {
+                return (frame, peak);
+            }
+        }
+        panic!("switch never settled");
+    }
+
+    #[test]
+    fn liquid_switch_flips_as_glass_and_lands_solid() {
+        let control = Control::ToggleIndicators;
+        let mut physics = SwitchPhysics::default();
+        // A click: press swells the knob into glass, release flips it over.
+        physics.press(control, false, None);
+        let start = Instant::now();
+        for frame in 1..30 {
+            physics.step(start + Duration::from_micros(frame * 8_333), Some(false));
+        }
+        assert!(physics.morph > 0.8, "held knob is glass: {}", physics.morph);
+        assert_eq!(physics.release(), None, "a click is not a drag");
+        let (frames, peak) = run_switch(&mut physics, true);
+        assert!(peak > 0.8);
+        assert!(frames < 120, "settles within a second: {frames}");
+        assert!(physics.motion().is_none(), "settled switch is drawn from its state");
+    }
+
+    #[test]
+    fn liquid_switch_drags_and_decides_by_where_it_is_let_go() {
+        let control = Control::ToggleLaunchBounce;
+        let mut physics = SwitchPhysics::default();
+        physics.press(control, false, Some(100.0));
+        assert!(!physics.drag(101.0, 16.0, 1.0), "inside the slop it is still a click");
+        assert!(physics.drag(112.0, 16.0, 1.0));
+        assert!((physics.position - 0.75).abs() < 1e-4);
+        assert_eq!(physics.release(), Some(true));
+
+        physics.press(control, true, Some(100.0));
+        physics.drag(94.0, 16.0, 1.0);
+        assert_eq!(physics.release(), Some(false), "let go short of halfway, it goes back");
+        // Keyboard flips animate too: `begin` keeps the knob where it is drawn.
+        let mut keyboard = SwitchPhysics::default();
+        keyboard.begin(control, true);
+        assert!(keyboard.is_moving());
+        let (_, peak) = run_switch(&mut keyboard, false);
+        assert!(peak > 0.5, "flipping knob turns to glass on the way: {peak}");
+    }
+
+    #[test]
+    fn sidebar_selection_glides_to_the_new_page_and_settles() {
+        let (w, h, dpi) = (782, 720, 1.0);
+        let appearance_page = Layout::new(w, h, dpi, 0.0, Page::Appearance);
+        let dock_page = Layout::new(w, h, dpi, 0.0, Page::DesktopDock);
+        let from = SidebarPhysics::row_center(&appearance_page, Page::Appearance).unwrap();
+        let to = SidebarPhysics::row_center(&dock_page, Page::DesktopDock).unwrap();
+
+        let mut physics = SidebarPhysics::default();
+        let start = Instant::now();
+        // First layout: it snaps onto the active row, nothing to animate.
+        physics.step(start, &appearance_page);
+        assert_eq!(physics.motion().selection_y, Some(from));
+        assert!(!physics.is_moving(&appearance_page));
+
+        // The page changes: the pill slides between the rows, no overshoot past the target.
+        assert!(physics.is_moving(&dock_page));
+        let mut frames = 0;
+        let mut farthest = from;
+        while physics.is_moving(&dock_page) {
+            frames += 1;
+            assert!(frames < 120, "settles within a second");
+            physics.step(start + Duration::from_micros(frames * 8_333), &dock_page);
+            let y = physics.motion().selection_y.unwrap();
+            assert!(y >= from - 0.01, "never backs off");
+            farthest = farthest.max(y);
+        }
+        assert!(frames > 6, "it glides rather than jumps: {frames} frames");
+        assert!(farthest <= to + 0.5, "no visible overshoot: {farthest} vs {to}");
+        assert_eq!(physics.motion().selection_y, Some(to));
+    }
+
+    #[test]
+    fn sidebar_hover_fades_in_on_its_row_and_out_on_leave() {
+        let layout = Layout::new(782, 720, 1.0, 0.0, Page::Appearance);
+        let dock_row = SidebarPhysics::row_center(&layout, Page::DesktopDock).unwrap();
+        let mut physics = SidebarPhysics::default();
+        let start = Instant::now();
+        physics.step(start, &layout);
+        // The active row gets no hover pill.
+        assert!(!physics.set_hovered(None));
+        assert!(physics.set_hovered(Some(Page::Appearance)));
+        assert!(!physics.is_moving(&layout));
+
+        assert!(physics.set_hovered(Some(Page::DesktopDock)));
+        let mut t = 0;
+        while physics.is_moving(&layout) {
+            t += 1;
+            physics.step(start + Duration::from_micros(t * 8_333), &layout);
+            assert_eq!(physics.motion().hover_y, dock_row, "fades in where it is, no slide");
+        }
+        assert_eq!(physics.motion().hover_alpha, 1.0);
+
+        physics.set_hovered(None);
+        while physics.is_moving(&layout) {
+            t += 1;
+            assert!(t < 400);
+            physics.step(start + Duration::from_micros(t * 8_333), &layout);
+        }
+        assert_eq!(physics.motion().hover_alpha, 0.0);
+    }
+
+    #[test]
+    fn page_history_is_bounded() {
+        let mut history = PageHistory::default();
+        for _ in 0..PageHistory::LIMIT * 2 {
+            history.visit((Page::Appearance, 0.0));
+        }
+        assert_eq!(history.back.len(), PageHistory::LIMIT);
     }
 
     #[test]
