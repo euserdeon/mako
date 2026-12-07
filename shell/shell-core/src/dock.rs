@@ -50,6 +50,8 @@ pub struct DockConfig {
     pub reserve_appbar: bool,
     #[serde(default = "default_replace_taskbar")]
     pub replace_taskbar: bool,
+    #[serde(default)]
+    pub auto_hide: bool,
 }
 
 const fn default_config_version() -> u32 {
@@ -115,6 +117,7 @@ impl DockConfig {
             max_magnification: default_max_magnification(),
             reserve_appbar: false,
             replace_taskbar: default_replace_taskbar(),
+            auto_hide: false,
         }
     }
 
@@ -519,6 +522,7 @@ impl DockModel {
             max_magnification,
             reserve_appbar,
             replace_taskbar,
+            auto_hide: false,
         }
     }
 }
@@ -720,5 +724,17 @@ mod tests {
         let json = cfg.to_json_pretty().expect("serialize");
         let parsed = DockConfig::from_json_str(&json).expect("deserialize");
         assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn auto_hide_defaults_false_on_legacy_json_and_roundtrips() {
+        let legacy = DockConfig::from_json_str(r#"{"theme":"light"}"#).expect("legacy parse");
+        assert!(!legacy.auto_hide);
+
+        let mut enabled = legacy;
+        enabled.auto_hide = true;
+        let json = enabled.to_json_pretty().expect("serialize");
+        let reparsed = DockConfig::from_json_str(&json).expect("reparse");
+        assert!(reparsed.auto_hide);
     }
 }
