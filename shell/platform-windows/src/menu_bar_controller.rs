@@ -2,20 +2,27 @@
 //! for the Mako top menu bar.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use shell_core::{
-    ActiveAppInfo, BatteryStatus, DockTheme, DockThemeMode, Language, MenuBarConfig, NetworkStatus,
-    PinnedApp, TopBarItemId, TopBarMenuKind, TopBarSystemItem, WindowId, WindowInfo,
-    display_name_from_exe, normalize_app_id, should_show_in_dock, ui_strings,
+    ActiveAppInfo, BatteryStatus, ControlCenterState, DockTheme, DockThemeMode, Language,
+    MenuBarConfig, NetworkStatus, PinnedApp, SpotlightItem, TopBarItemId, TopBarMenuKind,
+    TopBarSystemItem, WindowId, WindowInfo, display_name_from_exe, normalize_app_id,
+    should_show_in_dock, ui_strings,
 };
 use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_0, VK_A, VK_C, VK_F, VK_F1, VK_F4, VK_F5, VK_F11, VK_N, VK_O, VK_OEM_MINUS, VK_OEM_PLUS,
     VK_P, VK_S, VK_V, VK_W, VK_X, VK_Y, VK_Z,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::dcomp::DCompContext;
+use crate::dock_capture::CaptureSource;
 use crate::dpi::MonitorEntry;
 use crate::glass_menu::{GlassBackdropContext, GlassMenuOutcome, show_glass_menu_with_scrub};
 use crate::glass_panels::{
@@ -26,12 +33,52 @@ use crate::glass_panels::{
 };
 use crate::menu_bar_window::BarScrubTarget;
 use crate::system_status::{
-    WindowSnapMode, bring_app_windows_to_front, build_spotlight_catalog, focus_window_id,
-    hide_app_windows, hide_other_apps, lock_workstation, minimize_window_id, open_shell_target,
-    query_battery_status, query_network_status, query_system_info, quit_app_windows,
-    restart_system, send_shortcut_to_window, show_all_windows, shutdown_system, sleep_system,
-    snap_window_id, toggle_maximize_window_id,
+    WindowSnapMode, bring_app_windows_to_front, focus_window_id, hide_app_windows,
+    hide_other_apps, lock_workstation, minimize_window_id, open_shell_target,
+    query_battery_status_fast, query_system_info, quit_app_windows, restart_system,
+    send_shortcut_to_window, show_all_windows, shutdown_system, sleep_system, snap_window_id,
+    toggle_maximize_window_id,
 };
+
+/// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
+/// on a monitor's top menu bar during seamless horizontal menu scrubbing.
+pub const WM_APP_MENUBAR_SET_ACTIVE: u32 = 0x8000 + 43;
+
+pub fn encode_top_bar_item(item: Option<TopBarItemId>) -> isize {
+    match item {
+        None => 0,
+        Some(TopBarItemId::Left(kind)) => {
+            let idx = TopBarMenuKind::ALL
+                .iter()
+                .position(|&k| k == kind)
+                .unwrap_or(0) as isize;
+            1 + idx
+        }
+        Some(TopBarItemId::Right(sys)) => {
+            let idx = TopBarSystemItem::ALL
+                .iter()
+                .position(|&k| k == sys)
+                .unwrap_or(0) as isize;
+            100 + idx
+        }
+    }
+}
+
+pub fn decode_top_bar_item(raw: isize) -> Option<TopBarItemId> {
+    if raw <= 0 {
+        None
+    } else if raw < 100 {
+        TopBarMenuKind::ALL
+            .get((raw - 1) as usize)
+            .copied()
+            .map(TopBarItemId::Left)
+    } else {
+        TopBarSystemItem::ALL
+            .get((raw - 100) as usize)
+            .copied()
+            .map(TopBarItemId::Right)
+    }
+}
 
 // Command IDs for left-side top menu bar dropdowns
 const CMD_MAKO_ABOUT: u32 = 100;
@@ -128,8 +175,170 @@ pub struct TopBarSessionContext<'a> {
     pub autostart: bool,
     pub battery: BatteryStatus,
     pub network: &'a NetworkStatus,
+    pub control_center: &'a ControlCenterState,
+    pub spotlight_catalog: &'a [SpotlightItem],
     pub scrub_targets: &'a [BarScrubTarget],
     pub backdrop: GlassBackdropContext<'a>,
+}
+
+/// Owned payload for `TopBarModalJob::BarItem` (boxed to keep `TopBarModalJob` compact).
+pub struct BarItemJob {
+    pub monitor_idx: usize,
+    pub initial_item: TopBarItemId,
+    pub notify_hwnd_raw: isize,
+    pub monitor: MonitorEntry,
+    pub theme: DockTheme,
+    pub lang: Language,
+    pub use_24h: bool,
+    pub gpu_active: bool,
+    pub active_app: ActiveAppInfo,
+    pub all_windows: Vec<WindowInfo>,
+    pub shell_pid: u32,
+    pub pinned_apps: Vec<PinnedApp>,
+    pub menu_bar_cfg: MenuBarConfig,
+    pub replace_taskbar: bool,
+    pub autostart: bool,
+    pub battery: BatteryStatus,
+    pub network: NetworkStatus,
+    pub control_center: ControlCenterState,
+    pub spotlight_catalog: Vec<SpotlightItem>,
+    pub scrub_targets: Vec<BarScrubTarget>,
+    pub dcomp_ctx: Option<Rc<DCompContext>>,
+    pub capture_source: Option<CaptureSource>,
+}
+
+/// Self-contained modal job executed completely OUTSIDE `LayeredDockWindow`'s `RefCell` borrow
+/// so nested Win32 messages (`WM_TIMER`, `WM_APP_ANIM_VSYNC`, `WM_HOTKEY`, etc.) NEVER re-enter
+/// or stall the shell!
+pub enum TopBarModalJob {
+    BarItem(Box<BarItemJob>),
+    Spotlight {
+        monitor: MonitorEntry,
+        theme: DockTheme,
+        lang: Language,
+        spotlight_catalog: Vec<SpotlightItem>,
+        dcomp_ctx: Option<Rc<DCompContext>>,
+        capture_source: Option<CaptureSource>,
+    },
+    Preferences {
+        monitor: MonitorEntry,
+        theme: DockTheme,
+        lang: Language,
+        initial: PreferencesDraft,
+        dcomp_ctx: Option<Rc<DCompContext>>,
+        capture_source: Option<CaptureSource>,
+    },
+}
+
+impl TopBarModalJob {
+    pub fn run(self) -> TopBarEffect {
+        match self {
+            Self::BarItem(job) => {
+                let BarItemJob {
+                    monitor_idx,
+                    initial_item,
+                    notify_hwnd_raw,
+                    monitor,
+                    theme,
+                    lang,
+                    use_24h,
+                    gpu_active,
+                    active_app,
+                    all_windows,
+                    shell_pid,
+                    pinned_apps,
+                    menu_bar_cfg,
+                    replace_taskbar,
+                    autostart,
+                    battery,
+                    network,
+                    control_center,
+                    spotlight_catalog,
+                    scrub_targets,
+                    dcomp_ctx,
+                    capture_source,
+                } = *job;
+                let backdrop = GlassBackdropContext {
+                    dcomp_ctx: dcomp_ctx.as_deref(),
+                    capture_source: capture_source.as_ref(),
+                    host_backdrop: None,
+                    liquid_droplet: false,
+                };
+                let ctx = TopBarSessionContext {
+                    monitor,
+                    theme: &theme,
+                    lang,
+                    use_24h,
+                    gpu_active,
+                    active_app: &active_app,
+                    all_windows: &all_windows,
+                    shell_pid,
+                    pinned_apps: &pinned_apps,
+                    menu_bar_cfg: &menu_bar_cfg,
+                    replace_taskbar,
+                    autostart,
+                    battery,
+                    network: &network,
+                    control_center: &control_center,
+                    spotlight_catalog: &spotlight_catalog,
+                    scrub_targets: &scrub_targets,
+                    backdrop,
+                };
+                run_top_bar_item_session(initial_item, &ctx, |active_opt| {
+                    if notify_hwnd_raw != 0 {
+                        let hwnd = HWND(notify_hwnd_raw as *mut c_void);
+                        let encoded = encode_top_bar_item(active_opt);
+                        // SAFETY: Thread-safe message to our own Dock HWND to update the active pill.
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(hwnd),
+                                WM_APP_MENUBAR_SET_ACTIVE,
+                                WPARAM(monitor_idx),
+                                LPARAM(encoded),
+                            )
+                        };
+                    }
+                })
+            }
+            Self::Spotlight {
+                monitor,
+                theme,
+                lang,
+                spotlight_catalog,
+                dcomp_ctx,
+                capture_source,
+            } => {
+                let backdrop = GlassBackdropContext {
+                    dcomp_ctx: dcomp_ctx.as_deref(),
+                    capture_source: capture_source.as_ref(),
+                    host_backdrop: None,
+                    liquid_droplet: false,
+                };
+                run_spotlight_dialog(monitor, &theme, lang, spotlight_catalog, backdrop)
+            }
+            Self::Preferences {
+                monitor,
+                theme,
+                lang,
+                initial,
+                dcomp_ctx,
+                capture_source,
+            } => {
+                let backdrop = GlassBackdropContext {
+                    dcomp_ctx: dcomp_ctx.as_deref(),
+                    capture_source: capture_source.as_ref(),
+                    host_backdrop: None,
+                    liquid_droplet: false,
+                };
+                let next = run_preferences_modal(monitor, &theme, lang, initial.clone(), backdrop);
+                if next != initial {
+                    TopBarEffect::ApplyPreferences(next)
+                } else {
+                    TopBarEffect::None
+                }
+            }
+        }
+    }
 }
 
 /// Runs a complete interactive session starting at `initial_item`, supporting instant
@@ -184,7 +393,7 @@ pub fn run_top_bar_item_session(
                 let anchor = (target.screen_rect.right(), target.screen_rect.bottom());
                 let outcome = match sys_item {
                     TopBarSystemItem::Battery => {
-                        let fresh = query_battery_status();
+                        let fresh = query_battery_status_fast(ctx.battery.power_mode);
                         show_battery_panel(
                             anchor,
                             mon_rect,
@@ -197,28 +406,24 @@ pub fn run_top_bar_item_session(
                             Some(item_id),
                         )
                     }
-                    TopBarSystemItem::Network => {
-                        let fresh = query_network_status(true);
-                        show_network_panel(
-                            anchor,
-                            mon_rect,
-                            ctx.theme,
-                            dpi,
-                            fresh,
-                            ctx.lang,
-                            ctx.backdrop,
-                            ctx.scrub_targets,
-                            Some(item_id),
-                        )
-                    }
+                    TopBarSystemItem::Network => show_network_panel(
+                        anchor,
+                        mon_rect,
+                        ctx.theme,
+                        dpi,
+                        ctx.network.clone(),
+                        ctx.lang,
+                        ctx.backdrop,
+                        ctx.scrub_targets,
+                        Some(item_id),
+                    ),
                     TopBarSystemItem::Search => {
                         on_active_changed(None);
-                        let catalog = build_spotlight_catalog(ctx.pinned_apps, ctx.lang);
                         show_spotlight_search(
                             mon_rect,
                             ctx.theme,
                             dpi,
-                            catalog,
+                            ctx.spotlight_catalog.to_vec(),
                             ctx.lang,
                             ctx.backdrop,
                         )
@@ -229,6 +434,7 @@ pub fn run_top_bar_item_session(
                         ctx.monitor.hmon_raw,
                         ctx.theme,
                         dpi,
+                        ctx.control_center.clone(),
                         ctx.lang,
                         ctx.backdrop,
                         ctx.scrub_targets,
@@ -280,10 +486,9 @@ pub fn run_spotlight_dialog(
     monitor: MonitorEntry,
     theme: &DockTheme,
     lang: Language,
-    pinned_apps: &[PinnedApp],
+    catalog: Vec<SpotlightItem>,
     backdrop: GlassBackdropContext<'_>,
 ) -> TopBarEffect {
-    let catalog = build_spotlight_catalog(pinned_apps, lang);
     match show_spotlight_search(
         monitor.metrics.screen_rect,
         theme,
@@ -910,7 +1115,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             ctx.monitor,
             ctx.theme,
             ctx.lang,
-            ctx.pinned_apps,
+            ctx.spotlight_catalog.to_vec(),
             ctx.backdrop,
         ),
         CMD_HELP_APP => {

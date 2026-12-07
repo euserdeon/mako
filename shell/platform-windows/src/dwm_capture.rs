@@ -43,7 +43,8 @@ use windows_numerics::Vector2;
 
 use crate::dcomp::DCompContext;
 use crate::dock_capture::{
-    CaptureOutput, CaptureRegion, CropComparison, CropLane, Shared, output_for, publish_crop,
+    CaptureOutput, CaptureRegion, CropComparison, CropLane, MAX_CAPTURE_CLIENTS, Shared,
+    output_for, publish_crop,
 };
 use crate::probe_dwm_visual::{DwmPrivateApi, create_interop_compositor};
 
@@ -434,7 +435,7 @@ pub(crate) fn dwm_capture_loop(
     let mut active_excluded: Vec<isize> = Vec::new();
     let mut active_refresh_epoch: u64 = 0;
     let mut last_desktop: Option<(u32, u32, ID3D11Texture2D)> = None;
-    let mut lanes = [CropLane::default(), CropLane::default()];
+    let mut lanes: [CropLane; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|_| CropLane::default());
     let mut msg = MSG::default();
 
     loop {

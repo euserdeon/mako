@@ -41,9 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE,
     SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CHAR, WM_CLOSE,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -60,10 +61,9 @@ use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::system_status::{
     LocalClockNow, MediaCommand, SystemInfoSnapshot, connect_wifi_network, copy_text_to_clipboard,
-    force_terminate_pid, open_shell_target, query_control_center_state, send_media_command,
-    set_bluetooth_enabled, set_dnd_enabled, set_master_mute, set_master_volume,
-    set_monitor_brightness, set_power_mode, set_wifi_enabled,
-    trigger_windows_notification_center,
+    force_terminate_pid, open_shell_target, send_media_command, set_bluetooth_enabled,
+    set_dnd_enabled, set_master_mute, set_master_volume, set_monitor_brightness, set_power_mode,
+    set_wifi_enabled, trigger_windows_notification_center,
 };
 
 /// Result returned by top-bar popover panels (supporting live menu scrubbing & theme/pref updates).
@@ -106,6 +106,11 @@ struct PanelFonts {
     bold_title: HFONT,
     small: HFONT,
     large_num: HFONT,
+    scratch_bmp: HBITMAP,
+    scratch_old: HGDIOBJ,
+    scratch_bits: *mut u32,
+    scratch_w: usize,
+    scratch_h: usize,
 }
 
 impl PanelFonts {
@@ -161,13 +166,75 @@ impl PanelFonts {
             bold_title: mk(16.0, FW_BOLD.0 as i32),
             small: mk(11.5, FW_NORMAL.0 as i32),
             large_num: mk(22.0, FW_SEMIBOLD.0 as i32),
+            scratch_bmp: HBITMAP::default(),
+            scratch_old: HGDIOBJ::default(),
+            scratch_bits: std::ptr::null_mut(),
+            scratch_w: 0,
+            scratch_h: 0,
         }
+    }
+
+    fn ensure_scratch(&mut self, min_w: usize, min_h: usize) -> bool {
+        if self.mem_dc.is_invalid() {
+            return false;
+        }
+        if !self.scratch_bits.is_null() && self.scratch_w >= min_w && self.scratch_h >= min_h {
+            return true;
+        }
+        let next_w = min_w.max(self.scratch_w).max(512);
+        let next_h = min_h.max(self.scratch_h).max(64);
+        if !self.scratch_bmp.is_invalid() {
+            unsafe {
+                if !self.scratch_old.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.scratch_old);
+                }
+                let _ = DeleteObject(HGDIOBJ(self.scratch_bmp.0));
+            }
+            self.scratch_bmp = HBITMAP::default();
+            self.scratch_old = HGDIOBJ::default();
+            self.scratch_bits = std::ptr::null_mut();
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: next_w as i32,
+                biHeight: -(next_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw_bits: *mut c_void = std::ptr::null_mut();
+        let Ok(bmp) = (unsafe {
+            CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
+        }) else {
+            return false;
+        };
+        if raw_bits.is_null() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(bmp.0)) };
+            return false;
+        }
+        let old = unsafe { SelectObject(self.mem_dc, HGDIOBJ(bmp.0)) };
+        self.scratch_bmp = bmp;
+        self.scratch_old = old;
+        self.scratch_bits = raw_bits.cast::<u32>();
+        self.scratch_w = next_w;
+        self.scratch_h = next_h;
+        true
     }
 }
 
 impl Drop for PanelFonts {
     fn drop(&mut self) {
         unsafe {
+            if !self.mem_dc.is_invalid() && !self.scratch_old.is_invalid() {
+                let _ = SelectObject(self.mem_dc, self.scratch_old);
+            }
+            if !self.scratch_bmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.scratch_bmp.0));
+            }
             for f in [
                 self.regular,
                 self.semibold,
@@ -239,7 +306,7 @@ struct PanelCanvas<'a> {
     oy: f32,
     scale: f32,
     dark: bool,
-    fonts: &'a PanelFonts,
+    fonts: &'a mut PanelFonts,
 }
 
 impl<'a> PanelCanvas<'a> {
@@ -428,39 +495,17 @@ impl<'a> PanelCanvas<'a> {
         };
         let rw = rect.w.ceil().max(4.0) as usize;
         let rh = rect.h.ceil().max(12.0) as usize;
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: rw as i32,
-                biHeight: -(rh as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut raw_bits: *mut c_void = std::ptr::null_mut();
-        let Ok(bmp) = (unsafe {
-            CreateDIBSection(
-                Some(self.fonts.mem_dc),
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut raw_bits,
-                None,
-                0,
-            )
-        }) else {
-            return;
-        };
-        if raw_bits.is_null() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(bmp.0)) };
+        if !self.fonts.ensure_scratch(rw, rh) {
             return;
         }
-        let old_b = unsafe { SelectObject(self.fonts.mem_dc, HGDIOBJ(bmp.0)) };
+        let sw = self.fonts.scratch_w;
         let old_f = unsafe { SelectObject(self.fonts.mem_dc, HGDIOBJ(font.0)) };
-        let slice = unsafe { std::slice::from_raw_parts_mut(raw_bits.cast::<u32>(), rw * rh) };
-        slice.fill(0);
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(self.fonts.scratch_bits, sw * self.fonts.scratch_h)
+        };
+        for row in 0..rh {
+            slice[row * sw..row * sw + rw].fill(0);
+        }
 
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         let mut rc = RECT {
@@ -483,6 +528,7 @@ impl<'a> PanelCanvas<'a> {
                 &mut rc,
                 align_flag | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
+            let _ = SelectObject(self.fonts.mem_dc, old_f);
         }
 
         let dst_x0 = (self.ox + rect.x).round() as i32;
@@ -492,8 +538,8 @@ impl<'a> PanelCanvas<'a> {
             if dy < 0 || dy >= self.h as i32 {
                 continue;
             }
-            for col in 0..rw {
-                let px_val = slice[row * rw + col];
+            let row_slice = &slice[row * sw..row * sw + rw];
+            for (col, &px_val) in row_slice.iter().enumerate() {
                 let cov_u8 = ((px_val >> 16) & 0xFF)
                     .max((px_val >> 8) & 0xFF)
                     .max(px_val & 0xFF) as u8;
@@ -512,12 +558,6 @@ impl<'a> PanelCanvas<'a> {
                     alpha,
                 );
             }
-        }
-
-        unsafe {
-            let _ = SelectObject(self.fonts.mem_dc, old_f);
-            let _ = SelectObject(self.fonts.mem_dc, old_b);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
         }
     }
 
@@ -760,6 +800,7 @@ struct PanelRuntime<'a> {
     scrub_targets: &'a [BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
     hover_pt: Option<(f32, f32)>,
+    last_hover_render: Instant,
     dragging: bool,
     outcome: PanelOutcome,
     done: Arc<AtomicBool>,
@@ -816,7 +857,7 @@ impl PanelRuntime<'_> {
                 oy: self.cap_y,
                 scale: self.scale,
                 dark: self.mode.is_dark(),
-                fonts: &self.fonts,
+                fonts: &mut self.fonts,
             };
             self.controller.draw(&mut canvas, self.hover_pt);
         }
@@ -964,14 +1005,23 @@ unsafe extern "system" fn panel_wnd_proc(
             let lx = x - rt.cap_x;
             let ly = y - rt.cap_y;
             if rt.dragging {
-                if rt.controller.on_drag(lx, ly) {
+                if rt.last_hover_render.elapsed() >= Duration::from_millis(8)
+                    && rt.controller.on_drag(lx, ly)
+                {
+                    rt.last_hover_render = Instant::now();
                     rt.render_and_present();
                 }
                 return LRESULT(0);
             }
             let next_hover = rt.inside_card(lx, ly).then_some((lx, ly));
-            rt.hover_pt = next_hover;
-            rt.render_and_present();
+            if next_hover != rt.hover_pt
+                && (next_hover.is_none()
+                    || rt.last_hover_render.elapsed() >= Duration::from_millis(16))
+            {
+                rt.hover_pt = next_hover;
+                rt.last_hover_render = Instant::now();
+                rt.render_and_present();
+            }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -1045,6 +1095,13 @@ unsafe extern "system" fn panel_wnd_proc(
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE
                 && rt.opened_at.elapsed() >= Duration::from_millis(80)
             {
+                rt.outcome = PanelOutcome::Closed;
+                rt.done.store(true, Ordering::Release);
+            }
+            return LRESULT(0);
+        }
+        WM_KILLFOCUS | WM_CANCELMODE | WM_CLOSE => {
+            if rt.opened_at.elapsed() >= Duration::from_millis(80) || msg == WM_CLOSE {
                 rt.outcome = PanelOutcome::Closed;
                 rt.done.store(true, Ordering::Release);
             }
@@ -1233,6 +1290,7 @@ fn run_glass_panel(
         scrub_targets,
         scrub_current,
         hover_pt: None,
+        last_hover_render: Instant::now(),
         dragging: false,
         outcome: PanelOutcome::Closed,
         done: Arc::clone(&done),
@@ -2086,12 +2144,12 @@ pub fn show_control_center_panel(
     hmon_raw: isize,
     theme: &DockTheme,
     dpi_scale: f32,
+    state: ControlCenterState,
     lang: Language,
     backdrop: GlassBackdropContext<'_>,
     scrub_targets: &[BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
 ) -> PanelOutcome {
-    let state = query_control_center_state(hmon_raw, lang);
     let mut panel = ControlCenterPanel::new(state, theme.mode, hmon_raw, lang);
     run_glass_panel(
         anchor,
