@@ -54,12 +54,15 @@ fn dock_capture_rect(
     let margin = (CAPTURE_PADDING_DIPS * scale + blur + 2.0).ceil() as i32;
     // Include the liquid bulge and reserve the full hover width before the pill expands.
     let pull = (16.0 * scale).ceil() as i32;
-    let top = y.floor() as i32 - margin - pull;
+    // Clamp within the on-screen Dock canvas so auto-hide sliding below the bottom edge
+    // never pushes the capture center off-monitor or forces capture re-cropping.
+    let vis_y = y.clamp(0.0, (canvas.height as f32 - h).max(0.0));
+    let top = vis_y.floor() as i32 - margin - pull;
     ScreenRect::new(
         canvas.x - margin,
         canvas.y + top,
         canvas.width + margin * 2,
-        (y + h).ceil() as i32 + margin - top,
+        (vis_y + h).ceil() as i32 + margin - top,
     )
 }
 
