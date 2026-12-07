@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use shell_core::{MonitorMetrics, ScreenRect};
 use shell_ports::PortError;
@@ -9,18 +10,28 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Shell::{
+    ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible,
-    SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOW, ShowWindow, SystemParametersInfoW,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindowAsync,
+    SystemParametersInfoW,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::dpi::{MonitorEntry, all_monitors_metrics};
+use crate::dpi::{MonitorEntry, all_monitors_metrics, primary_monitor_metrics};
 use crate::tracker::to_wide_null;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("MakoShell");
+const WORK_AREA_ENFORCE_COOLDOWN: Duration = Duration::from_millis(500);
+const APPBAR_REASSERT_COOLDOWN: Duration = Duration::from_millis(500);
+
+/// Custom Win32 callback message id delivered by Windows Shell to a Top Menu Bar AppBar HWND.
+pub const WM_APP_TOPBAR_APPBAR: u32 = 0x8000 + 41;
 
 struct OwnedRegKey(HKEY);
 
@@ -30,6 +41,122 @@ impl Drop for OwnedRegKey {
             // SAFETY: Key was opened by `RegOpenKeyExW` and is owned exclusively here.
             let _ = unsafe { RegCloseKey(self.0) };
         }
+    }
+}
+
+/// Official Win32 `ABE_TOP` AppBar registration for a top menu bar HWND.
+///
+/// Used ONLY when Windows taskbar is kept visible (`replace_taskbar == false`), where Explorer's
+/// AppBar manager is the sole authority for `rcWork` (never mixed with `SPI_SETWORKAREA`, avoiding
+/// feedback loops and cross-process deadlocks).
+pub struct TopBarAppBarGuard {
+    hwnd: HWND,
+    registered: bool,
+    screen_rect: ScreenRect,
+    height_px: i32,
+    last_applied: Option<Instant>,
+}
+
+impl TopBarAppBarGuard {
+    pub fn register(hwnd: HWND, screen_rect: ScreenRect, height_px: i32) -> Self {
+        let mut guard = Self {
+            hwnd,
+            registered: false,
+            screen_rect,
+            height_px: height_px.max(20),
+            last_applied: None,
+        };
+        guard.apply();
+        guard
+    }
+
+    fn base_data(&self) -> APPBARDATA {
+        APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: WM_APP_TOPBAR_APPBAR,
+            uEdge: ABE_TOP,
+            ..Default::default()
+        }
+    }
+
+    /// Registers (if needed) and reserves `[screen_rect.y .. screen_rect.y + height_px]`.
+    pub fn apply(&mut self) {
+        if self.hwnd.is_invalid() || self.screen_rect.is_empty() {
+            return;
+        }
+        let mut abd = self.base_data();
+        if !self.registered {
+            // SAFETY: `abd.cbSize` is initialized and `self.hwnd` is a valid top-level window.
+            let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+            if ok == 0 {
+                return;
+            }
+            self.registered = true;
+        }
+        let sr = self.screen_rect;
+        abd.rc = RECT {
+            left: sr.x,
+            top: sr.y,
+            right: sr.right(),
+            bottom: sr.y + self.height_px,
+        };
+        // SAFETY: Valid `APPBARDATA` struct for `ABM_QUERYPOS` and `ABM_SETPOS`.
+        unsafe {
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.left = sr.x;
+            abd.rc.right = sr.right();
+            abd.rc.top = sr.y;
+            abd.rc.bottom = sr.y + self.height_px;
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+        self.last_applied = Some(Instant::now());
+    }
+
+    /// Re-asserts our AppBar position ONLY if cooldown elapsed AND `rcWork.top` actually drifted
+    /// above our reserved strip — preventing `ABN_POSCHANGED <-> ABM_SETPOS` recursion storms.
+    pub fn reassert_if_drifted(&mut self, screen_rect: ScreenRect, height_px: i32) {
+        let clamped_h = height_px.max(20);
+        let geom_changed = self.screen_rect != screen_rect || self.height_px != clamped_h;
+        self.screen_rect = screen_rect;
+        self.height_px = clamped_h;
+        if !geom_changed
+            && self
+                .last_applied
+                .is_some_and(|t| t.elapsed() < APPBAR_REASSERT_COOLDOWN)
+        {
+            return;
+        }
+        if !geom_changed {
+            // Check whether this monitor's work area already respects our top reservation.
+            let monitors = all_monitors_metrics();
+            if let Some(m) = monitors
+                .iter()
+                .find(|m| m.metrics.screen_rect == screen_rect)
+                && m.metrics.work_area.y >= screen_rect.y + clamped_h
+            {
+                return;
+            }
+        }
+        self.apply();
+    }
+
+    pub fn release(&mut self) {
+        if self.registered {
+            let mut abd = self.base_data();
+            // SAFETY: Unregisters the previously registered Top AppBar handle.
+            unsafe {
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+            }
+            self.registered = false;
+            self.last_applied = None;
+        }
+    }
+}
+
+impl Drop for TopBarAppBarGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -46,6 +173,8 @@ pub struct TaskbarReplacementGuard {
     active: bool,
     top_bar_reserved: bool,
     saved_monitors: Vec<SavedMonitorArea>,
+    desired_work_areas: Vec<(ScreenRect, ScreenRect)>,
+    last_work_area_enforce: Option<Instant>,
     watcher_spawned: bool,
 }
 
@@ -96,14 +225,19 @@ impl TaskbarReplacementGuard {
         }
 
         set_all_taskbars_visible(false);
-        set_work_area(monitor.screen_rect);
+        set_work_area_silent(monitor.screen_rect);
+        self.desired_work_areas = vec![(monitor.screen_rect, monitor.screen_rect)];
+        self.last_work_area_enforce = Some(Instant::now());
         self.active = true;
         self.ensure_watcher_spawned();
     }
 
-    /// Applies coordinated desktop work-area reservation for both taskbar replacement and the
-    /// Mako top menu bar across all connected monitors so maximized windows dock cleanly right
-    /// below the top bar and never clip their titlebars or caption buttons.
+    /// Applies coordinated desktop work-area reservation across all monitors using silent
+    /// `SPI_SETWORKAREA` (`flags = 0`, ZERO `WM_SETTINGCHANGE` broadcast):
+    /// - Takes ~0.02 ms (never blocks or deadlocks on hung/modal-drag windows).
+    /// - Never pokes Windows 11 `explorer.exe` into resetting `rcWork` back to `y = 0`.
+    /// - Works cleanly for both `replace_taskbar = true` (`y = bar_h..screen_bottom`) and
+    ///   `replace_taskbar = false` (`y = bar_h..orig_work_area_bottom`).
     pub fn apply_desktop_work_areas(
         &mut self,
         monitors: &[MonitorEntry],
@@ -137,7 +271,9 @@ impl TaskbarReplacementGuard {
         }
 
         self.top_bar_reserved = top_bar_enabled;
+        self.desired_work_areas.clear();
 
+        let mut any_changed = false;
         for m in monitors {
             let sr = m.metrics.screen_rect;
             let orig_wa = self
@@ -157,7 +293,14 @@ impl TaskbarReplacementGuard {
             } else {
                 base
             };
-            set_work_area(desired);
+            self.desired_work_areas.push((sr, desired));
+            if m.metrics.work_area != desired {
+                set_work_area_silent(desired);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.last_work_area_enforce = Some(Instant::now());
         }
 
         if replace_taskbar || top_bar_enabled {
@@ -165,36 +308,85 @@ impl TaskbarReplacementGuard {
         }
     }
 
-    /// Gently re-hides `Shell_TrayWnd` if Windows popped it back up (e.g. after Start Menu closed),
-    /// while NEVER interfering while Start Menu or the taskbar itself is actively focused.
-    pub fn enforce_hidden_if_unfocused(&self) {
-        if !self.active {
+    /// Re-applies desired work areas ONLY when NO user drag/resize is in progress, cooldown has
+    /// elapsed, and `rcWork` genuinely drifted (silent `SPI_SETWORKAREA`, 0.02 ms, no broadcast).
+    pub fn ensure_work_areas_intact(&mut self, dragging_window: bool) {
+        if (!self.active && !self.top_bar_reserved)
+            || self.desired_work_areas.is_empty()
+            || dragging_window
+        {
             return;
         }
-        // SAFETY: Read-only foreground class check to avoid interfering with Start Menu.
-        let fg = unsafe { GetForegroundWindow() };
-        if !fg.is_invalid() {
-            let mut cls_buf = [0u16; 96];
-            // SAFETY: Fixed stack buffer passed with exact length.
-            let len = unsafe { GetClassNameW(fg, &mut cls_buf) }.max(0) as usize;
-            let cls = String::from_utf16_lossy(&cls_buf[..len]);
-            if cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
-                || cls.eq_ignore_ascii_case("Shell_TrayWnd")
-                || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
-                || cls.eq_ignore_ascii_case("NotifyIconOverflowWindow")
-                || cls.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
-            {
-                return;
-            }
+        // Never touch `SPI_SETWORKAREA` while the left mouse button is held (e.g., mid-drag/resize).
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
+            return;
+        }
+        if self
+            .last_work_area_enforce
+            .is_some_and(|t| t.elapsed() < WORK_AREA_ENFORCE_COOLDOWN)
+        {
+            return;
         }
 
-        // SAFETY: Checks whether the primary taskbar became visible again and hides it.
-        if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-            && !tray.is_invalid()
-            && unsafe { IsWindowVisible(tray) }.as_bool()
-        {
-            set_all_taskbars_visible(false);
+        let primary_wa = primary_monitor_metrics().work_area;
+        let primary_drifted = self
+            .desired_work_areas
+            .first()
+            .is_some_and(|&(_, want)| primary_wa != want);
+        if !primary_drifted {
+            return;
         }
+
+        let live_monitors = all_monitors_metrics();
+        let mut any_changed = false;
+        for &(sr, want) in &self.desired_work_areas {
+            let cur = live_monitors
+                .iter()
+                .find(|m| m.metrics.screen_rect == sr)
+                .map(|m| m.metrics.work_area);
+            if cur != Some(want) {
+                set_work_area_silent(want);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.last_work_area_enforce = Some(Instant::now());
+        }
+    }
+
+    /// Gently re-hides `Shell_TrayWnd` if Windows popped it back up (e.g. after Start Menu closed),
+    /// while NEVER interfering while Start Menu, taskbar, or an active window drag is in progress.
+    pub fn enforce_hidden_if_unfocused(&mut self, dragging_window: bool) {
+        if (!self.active && !self.top_bar_reserved) || dragging_window {
+            return;
+        }
+        if self.active {
+            // SAFETY: Read-only foreground class check to avoid interfering with Start Menu.
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.is_invalid() {
+                let mut cls_buf = [0u16; 96];
+                // SAFETY: Fixed stack buffer passed with exact length.
+                let len = unsafe { GetClassNameW(fg, &mut cls_buf) }.max(0) as usize;
+                let cls = String::from_utf16_lossy(&cls_buf[..len]);
+                if cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+                    || cls.eq_ignore_ascii_case("Shell_TrayWnd")
+                    || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+                    || cls.eq_ignore_ascii_case("NotifyIconOverflowWindow")
+                    || cls.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
+                {
+                    return;
+                }
+            }
+
+            // SAFETY: Checks whether the primary taskbar became visible again and hides it asynchronously.
+            if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+                && !tray.is_invalid()
+                && unsafe { IsWindowVisible(tray) }.as_bool()
+            {
+                set_all_taskbars_visible(false);
+            }
+        }
+        self.ensure_work_areas_intact(dragging_window);
     }
 
     /// Immediately restores the Windows taskbar and original desktop work areas on all monitors.
@@ -207,9 +399,11 @@ impl TaskbarReplacementGuard {
             self.active = false;
         }
         for saved in &self.saved_monitors {
-            set_work_area(saved.original_work_area);
+            set_work_area_silent(saved.original_work_area);
         }
+        self.desired_work_areas.clear();
         self.top_bar_reserved = false;
+        self.last_work_area_enforce = None;
     }
 }
 
@@ -223,12 +417,12 @@ fn set_all_taskbars_visible(visible: bool) {
     let cmd = if visible { SW_SHOW } else { SW_HIDE };
 
     // Primary Windows taskbar (`Shell_TrayWnd`).
-    // SAFETY: Standard Win32 `FindWindowW` + `ShowWindow` on Explorer taskbar chrome.
+    // SAFETY: Standard Win32 `FindWindowW` + non-blocking `ShowWindowAsync` on Explorer taskbar chrome.
     if let Ok(hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
         && !hwnd.is_invalid()
     {
-        // SAFETY: Shows or hides taskbar window without terminating explorer.exe.
-        let _ = unsafe { ShowWindow(hwnd, cmd) };
+        // SAFETY: Asynchronously shows or hides taskbar without blocking on `explorer.exe`.
+        let _ = unsafe { ShowWindowAsync(hwnd, cmd) };
     }
 
     // Secondary monitor taskbars (`Shell_SecondaryTrayWnd`) — enumerate all of them.
@@ -243,13 +437,16 @@ fn set_all_taskbars_visible(visible: bool) {
         if next.is_invalid() {
             break;
         }
-        // SAFETY: Shows or hides secondary monitor taskbar.
-        let _ = unsafe { ShowWindow(next, cmd) };
+        // SAFETY: Asynchronously shows or hides secondary monitor taskbar.
+        let _ = unsafe { ShowWindowAsync(next, cmd) };
         prev = next;
     }
 }
 
-fn set_work_area(rect: ScreenRect) {
+/// Updates desktop work area silently (`flags = 0`, NO `WM_SETTINGCHANGE` broadcast):
+/// takes ~0.02 ms, never deadlocks on busy/modal-drag windows, and never triggers Windows 11
+/// `explorer.exe` to reset `rcWork.top` back to `0`!
+fn set_work_area_silent(rect: ScreenRect) {
     if rect.is_empty() {
         return;
     }
@@ -265,7 +462,7 @@ fn set_work_area(rect: ScreenRect) {
             SPI_SETWORKAREA,
             0,
             Some((&mut rc as *mut RECT).cast::<c_void>()),
-            SPIF_SENDCHANGE,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
 }

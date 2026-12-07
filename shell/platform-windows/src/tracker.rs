@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use shell_core::{WindowId, WindowInfo, normalize_app_id};
 use shell_ports::{AppLauncher, PortError, WindowTracker};
@@ -13,21 +13,32 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW, PostMessageW, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, OBJID_WINDOW, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SetForegroundWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
-/// Custom window message posted to the Dock HWND whenever OS windows change.
+/// Custom window message posted to the Dock HWND whenever OS windows change (coalesced).
 pub const WM_APP_WINDOWS_DIRTY: u32 = 0x8000 + 10;
+/// Posted when an external top-level window begins interactive drag/resize (`LPARAM = hwnd`).
+pub const WM_APP_WINDOW_MOVESIZE_START: u32 = 0x8000 + 11;
+/// Posted when an external top-level window finishes interactive drag/resize (`LPARAM = hwnd`).
+pub const WM_APP_WINDOW_MOVESIZE_END: u32 = 0x8000 + 12;
 
 /// Target Dock HWND receiving WinEvent notifications (written once on setup, cleared on Drop).
 static HOOK_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Coalesces bursts of WinEvents so only one `WM_APP_WINDOWS_DIRTY` is queued at a time.
+static WINDOWS_DIRTY_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Clears the coalescing flag right before processing a dequeued `WM_APP_WINDOWS_DIRTY`.
+pub fn clear_windows_dirty_pending() {
+    WINDOWS_DIRTY_PENDING.store(false, Ordering::Release);
+}
 
 /// RAII wrapper for Win32 `HANDLE` returned by `OpenProcess`.
 struct OwnedHandle(HANDLE);
@@ -80,15 +91,15 @@ impl WindowTracker for Win32WindowTracker {
 
     fn focus_or_toggle(&self, id: WindowId) -> Result<(), PortError> {
         let hwnd = HWND(id.0 as *mut c_void);
-        // SAFETY: Standard Win32 window state queries and activation on a top-level HWND.
+        // SAFETY: Non-blocking `ShowWindowAsync` prevents hangs if target app is momentarily busy.
         unsafe {
             if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
             } else if GetForegroundWindow() == hwnd {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
             } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindowAsync(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
             }
         }
@@ -144,10 +155,12 @@ pub struct WinEventHookGuard {
 
 impl WinEventHookGuard {
     pub fn install(notify_hwnd: HWND) -> Self {
+        WINDOWS_DIRTY_PENDING.store(false, Ordering::Release);
         HOOK_NOTIFY_HWND.store(notify_hwnd.0 as isize, Ordering::Release);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let ranges: &[(u32, u32)] = &[
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
@@ -169,6 +182,7 @@ impl WinEventHookGuard {
 impl Drop for WinEventHookGuard {
     fn drop(&mut self) {
         HOOK_NOTIFY_HWND.store(0, Ordering::Release);
+        WINDOWS_DIRTY_PENDING.store(false, Ordering::Release);
         for hook in self.hooks.drain(..) {
             if !hook.is_invalid() {
                 // SAFETY: `hook` was created by `SetWinEventHook` on this thread.
@@ -187,19 +201,57 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
+    let raw = HOOK_NOTIFY_HWND.load(Ordering::Acquire);
+    if raw == 0 || hwnd.is_invalid() {
+        return;
+    }
+    let target = HWND(raw as *mut c_void);
+
+    // Track user window drag/resize sessions explicitly so work-area enforcement never fights
+    // a live drag and released windows tucked under the top menu bar can glide down smoothly.
+    if event == EVENT_SYSTEM_MOVESIZESTART {
+        let _ = unsafe {
+            PostMessageW(
+                Some(target),
+                WM_APP_WINDOW_MOVESIZE_START,
+                WPARAM(0),
+                LPARAM(hwnd.0 as isize),
+            )
+        };
+        return;
+    }
+    if event == EVENT_SYSTEM_MOVESIZEEND {
+        let _ = unsafe {
+            PostMessageW(
+                Some(target),
+                WM_APP_WINDOW_MOVESIZE_END,
+                WPARAM(0),
+                LPARAM(hwnd.0 as isize),
+            )
+        };
+        return;
+    }
+
     // Only react to top-level window events (ignore noisy child widget events for ~0% idle CPU).
     let is_system_ev = event == EVENT_SYSTEM_FOREGROUND
         || event == EVENT_SYSTEM_MINIMIZESTART
         || event == EVENT_SYSTEM_MINIMIZEEND;
-    if !is_system_ev && (id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid()) {
+    if !is_system_ev && (id_object != OBJID_WINDOW.0 || id_child != 0) {
+        return;
+    }
+    // Filter background `EVENT_OBJECT_NAMECHANGE` noise (browser tabs, terminals, media players)
+    // to only wake on the active foreground window's title change.
+    if event == EVENT_OBJECT_NAMECHANGE && unsafe { GetForegroundWindow() } != hwnd {
         return;
     }
 
-    let raw = HOOK_NOTIFY_HWND.load(Ordering::Acquire);
-    if raw != 0 {
-        let target = HWND(raw as *mut c_void);
-        // SAFETY: Posts a lightweight app message to our own Dock window.
-        let _ = unsafe { PostMessageW(Some(target), WM_APP_WINDOWS_DIRTY, WPARAM(0), LPARAM(0)) };
+    if WINDOWS_DIRTY_PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+        && unsafe { PostMessageW(Some(target), WM_APP_WINDOWS_DIRTY, WPARAM(0), LPARAM(0)) }
+            .is_err()
+    {
+        WINDOWS_DIRTY_PENDING.store(false, Ordering::Release);
     }
 }
 

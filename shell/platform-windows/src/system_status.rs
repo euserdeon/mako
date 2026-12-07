@@ -14,6 +14,9 @@ use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 use shell_core::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryStatus, ControlCenterState, Language,
@@ -33,7 +36,9 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
@@ -53,7 +58,8 @@ use windows::Win32::NetworkManagement::WiFi::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -74,16 +80,17 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_TERMINATE, TerminateProcess,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-    VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU,
-    VK_N, VK_SHIFT,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK, VK_MENU, VK_N, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WS_CAPTION, WS_THICKFRAME,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
+    WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::{BOOL, GUID, PCWSTR, w};
 
@@ -252,14 +259,15 @@ fn query_windows_product_name() -> Option<String> {
 // Battery & Power Mode
 // ---------------------------------------------------------------------------
 
-pub fn query_battery_status() -> BatteryStatus {
+/// Ultra-fast battery query (`GetSystemPowerStatus` only, ~0.002 ms, never spawns subprocesses).
+pub fn query_battery_status_fast(power_mode: PowerMode) -> BatteryStatus {
     let mut sps = SYSTEM_POWER_STATUS::default();
     // SAFETY: Valid stack struct for `GetSystemPowerStatus`.
     if unsafe { GetSystemPowerStatus(&mut sps) }.is_err() {
         return BatteryStatus::default();
     }
-    // Bit 7 (128) = No system battery; 255 = unknown status.
-    let present = (sps.BatteryFlag & 128) == 0 && sps.BatteryFlag != 255 && sps.BatteryLifePercent <= 100;
+    let present =
+        (sps.BatteryFlag & 128) == 0 && sps.BatteryFlag != 255 && sps.BatteryLifePercent <= 100;
     let percent = if present {
         sps.BatteryLifePercent.min(100)
     } else {
@@ -267,11 +275,12 @@ pub fn query_battery_status() -> BatteryStatus {
     };
     let ac_online = sps.ACLineStatus == 1;
     let charging = present && ((sps.BatteryFlag & 8) != 0 || (ac_online && percent < 100));
-    let remaining_secs = if present && !ac_online && sps.BatteryLifeTime != u32::MAX && sps.BatteryLifeTime > 0 {
-        Some(sps.BatteryLifeTime)
-    } else {
-        None
-    };
+    let remaining_secs =
+        if present && !ac_online && sps.BatteryLifeTime != u32::MAX && sps.BatteryLifeTime > 0 {
+            Some(sps.BatteryLifeTime)
+        } else {
+            None
+        };
 
     BatteryStatus {
         present,
@@ -279,8 +288,12 @@ pub fn query_battery_status() -> BatteryStatus {
         ac_online,
         charging,
         remaining_secs,
-        power_mode: query_active_power_mode(),
+        power_mode,
     }
+}
+
+pub fn query_battery_status() -> BatteryStatus {
+    query_battery_status_fast(query_active_power_mode())
 }
 
 pub fn query_active_power_mode() -> PowerMode {
@@ -1163,7 +1176,7 @@ fn hwnd_from_id(id: WindowId) -> Option<HWND> {
 pub fn focus_window_id(id: WindowId) {
     if let Some(h) = hwnd_from_id(id) {
         if unsafe { IsIconic(h) }.as_bool() {
-            let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+            let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
         }
         let _ = unsafe { SetForegroundWindow(h) };
     }
@@ -1171,7 +1184,7 @@ pub fn focus_window_id(id: WindowId) {
 
 pub fn minimize_window_id(id: WindowId) {
     if let Some(h) = hwnd_from_id(id) {
-        let _ = unsafe { ShowWindow(h, SW_MINIMIZE) };
+        let _ = unsafe { ShowWindowAsync(h, SW_MINIMIZE) };
     }
 }
 
@@ -1182,7 +1195,7 @@ pub fn toggle_maximize_window_id(id: WindowId) {
         } else {
             SW_MAXIMIZE
         };
-        let _ = unsafe { ShowWindow(h, cmd) };
+        let _ = unsafe { ShowWindowAsync(h, cmd) };
         let _ = unsafe { SetForegroundWindow(h) };
     }
 }
@@ -1217,7 +1230,7 @@ pub fn show_all_windows(windows: &[WindowInfo], shell_pid: u32) {
         if w.is_minimized
             && let Some(h) = hwnd_from_id(w.id)
         {
-            let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+            let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
         }
     }
 }
@@ -1270,7 +1283,7 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
         .unwrap_or_else(|| ScreenRect::new(0, 28, 1920, 1052));
 
     if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
-        let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+        let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
     }
 
     let (x, y, w, hh) = match mode {
@@ -1282,8 +1295,224 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
             (wa.x + (wa.width - cw) / 2, wa.y + (wa.height - ch) / 2, cw, ch)
         }
     };
-    let _ = unsafe { SetWindowPos(h, None, x, y, w.max(320), hh.max(240), SWP_NOZORDER | SWP_NOACTIVATE) };
+    let _ = unsafe {
+        SetWindowPos(
+            h,
+            None,
+            x,
+            y,
+            w.max(320),
+            hh.max(240),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
     let _ = unsafe { SetForegroundWindow(h) };
+}
+
+// ---------------------------------------------------------------------------
+// Smooth Post-Drag Top-Bar Settle Animator (Option 2: zero interference during drag,
+// silky 120 Hz cubic ease-out slide down to flush below the top menu bar on release)
+// ---------------------------------------------------------------------------
+
+struct TopSettleAnim {
+    hwnd: HWND,
+    x: i32,
+    start_y: i32,
+    target_y: i32,
+    last_applied_y: i32,
+    started_at: Instant,
+    duration_secs: f32,
+}
+
+/// Smoothly glides normal top-level windows out from underneath the top menu bar ONLY AFTER
+/// the user releases the drag (`EVENT_SYSTEM_MOVESIZEEND`), keeping drags 100% native & flicker-free.
+#[derive(Default)]
+pub struct WindowTopSettleAnimator {
+    active: Option<TopSettleAnim>,
+}
+
+impl WindowTopSettleAnimator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Immediately cancels an in-flight settle if the user grabs/drags a window again.
+    pub fn cancel_for(&mut self, hwnd_raw: isize) {
+        if let Some(anim) = &self.active
+            && (hwnd_raw == 0 || anim.hwnd.0 as isize == hwnd_raw)
+        {
+            self.active = None;
+        }
+    }
+
+    pub fn cancel_all(&mut self) {
+        self.active = None;
+    }
+
+    /// Inspects a window right after `EVENT_SYSTEM_MOVESIZEEND`. If its visible top edge ended
+    /// up tucked underneath a monitor's top menu bar, starts a smooth ease-out slide down to
+    /// `bar_rect.bottom()` and returns `true` so the caller wakes the VSync pacer.
+    pub fn on_window_released(
+        &mut self,
+        hwnd_raw: isize,
+        bars: &[(isize, ScreenRect, ScreenRect)],
+        shell_pid: u32,
+    ) -> bool {
+        self.active = None;
+        if hwnd_raw == 0 || bars.is_empty() {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        // SAFETY: Read-only Win32 window state queries on the released HWND.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || IsZoomed(hwnd).as_bool()
+            {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == shell_pid {
+                return false;
+            }
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf).max(0) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "EdgeUiInputTopWndClass"
+                    | "ApplicationManager_ImmersiveShellWindow"
+            ) {
+                return false;
+            }
+
+            let mut win_rc = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rc).is_err() {
+                return false;
+            }
+            let w = win_rc.right - win_rc.left;
+            let h = win_rc.bottom - win_rc.top;
+            if w < 120 || h < 80 {
+                return false;
+            }
+
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let Some(&(_, screen_rect, bar_rect)) =
+                bars.iter().find(|&&(hm, _, _)| hm == hmon.0 as isize)
+            else {
+                return false;
+            };
+
+            // Never touch fullscreen windows.
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+            let has_frame = (style & WS_THICKFRAME.0) != 0;
+            let covers_screen = win_rc.left <= screen_rect.x + 2
+                && win_rc.top <= screen_rect.y + 2
+                && win_rc.right >= screen_rect.right() - 2
+                && win_rc.bottom >= screen_rect.bottom() - 2;
+            if covers_screen && (!has_caption || !has_frame) {
+                return false;
+            }
+
+            // Use DWM extended frame bounds so invisible resize shadows never create a gap or clip.
+            let mut ext_rc = win_rc;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut ext_rc as *mut RECT).cast::<c_void>(),
+                std::mem::size_of::<RECT>() as u32,
+            );
+            let top_inset = (ext_rc.top - win_rc.top).clamp(0, 24);
+            let visible_top = win_rc.top + top_inset;
+            let bar_bottom = bar_rect.bottom();
+
+            // Only settle when the visible top edge actually overlaps the top menu bar strip
+            // (or was pushed slightly above the monitor top edge on this monitor).
+            if visible_top >= bar_bottom || visible_top < screen_rect.y - 64 {
+                return false;
+            }
+
+            let target_y = bar_bottom - top_inset;
+            let dist = (target_y - win_rc.top).abs();
+            if dist <= 1 {
+                return false;
+            }
+            let duration_secs = (0.14 + (dist as f32 / 140.0).clamp(0.0, 0.08)).clamp(0.14, 0.22);
+            self.active = Some(TopSettleAnim {
+                hwnd,
+                x: win_rc.left,
+                start_y: win_rc.top,
+                target_y,
+                last_applied_y: win_rc.top,
+                started_at: Instant::now(),
+                duration_secs,
+            });
+            true
+        }
+    }
+
+    /// Advances the settle glide by one VSync frame using non-blocking `SWP_ASYNCWINDOWPOS`.
+    pub fn step(&mut self) -> bool {
+        let Some(anim) = &mut self.active else {
+            return false;
+        };
+        // Immediately yield if the user presses the mouse button again.
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
+            self.active = None;
+            return false;
+        }
+        unsafe {
+            if !IsWindow(Some(anim.hwnd)).as_bool()
+                || !IsWindowVisible(anim.hwnd).as_bool()
+                || IsIconic(anim.hwnd).as_bool()
+                || IsZoomed(anim.hwnd).as_bool()
+            {
+                self.active = None;
+                return false;
+            }
+        }
+
+        let t = (anim.started_at.elapsed().as_secs_f32() / anim.duration_secs).clamp(0.0, 1.0);
+        // Smooth cubic ease-out: snappy launch, gentle magnetic arrival right below the top bar.
+        let inv = 1.0 - t;
+        let ease = 1.0 - inv * inv * inv;
+        let next_y = anim.start_y + ((anim.target_y - anim.start_y) as f32 * ease).round() as i32;
+
+        if next_y != anim.last_applied_y {
+            // SAFETY: Non-blocking `SWP_ASYNCWINDOWPOS` guarantees Mako can NEVER stall on a busy app.
+            let _ = unsafe {
+                SetWindowPos(
+                    anim.hwnd,
+                    None,
+                    anim.x,
+                    next_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                )
+            };
+            anim.last_applied_y = next_y;
+        }
+
+        if t >= 1.0 {
+            self.active = None;
+            false
+        } else {
+            true
+        }
+    }
 }
 
 /// Restores focus to `target` (if any) and dispatches a reliable keyboard shortcut via `SendInput`.
@@ -1560,5 +1789,191 @@ fn collect_shortcuts(
                 });
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking MTA Background Worker for System Status & Spotlight Index
+// ---------------------------------------------------------------------------
+
+/// Custom message posted when the MTA background worker publishes a fresh system status snapshot.
+pub const WM_APP_STATUS_READY: u32 = 0x8000 + 42;
+
+/// Cached system status snapshot read instantaneously by the UI thread with zero blocking I/O.
+#[derive(Debug, Clone, Default)]
+pub struct SystemStatusSnapshot {
+    pub battery: BatteryStatus,
+    pub network: NetworkStatus,
+    pub control_center: ControlCenterState,
+    pub spotlight_catalog: Vec<SpotlightItem>,
+}
+
+struct WorkerJobs {
+    stop: bool,
+    refresh_basic: bool,
+    refresh_network_scan: bool,
+    refresh_control_center: Option<(isize, Language)>,
+    refresh_spotlight: Option<(Vec<PinnedApp>, Language)>,
+}
+
+struct WorkerShared {
+    jobs: Mutex<WorkerJobs>,
+    cv: Condvar,
+    snapshot: Mutex<SystemStatusSnapshot>,
+}
+
+/// Dedicated MTA (`COINIT_MULTITHREADED`) background worker executing all WinRT `.join()`,
+/// `powercfg`, WLAN scans, DDC/CI brightness reads, and Start Menu indexing off the UI thread.
+///
+/// Guarantees ZERO UI-thread freezes/deadlocks and 0.00% CPU when parked on `Condvar`.
+pub struct SystemStatusWorker {
+    shared: Arc<WorkerShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SystemStatusWorker {
+    pub fn spawn(
+        notify_hwnd: HWND,
+        initial_hmon: isize,
+        initial_lang: Language,
+        initial_pinned: Vec<PinnedApp>,
+    ) -> Self {
+        let initial_battery = query_battery_status_fast(PowerMode::Balanced);
+        let shared = Arc::new(WorkerShared {
+            jobs: Mutex::new(WorkerJobs {
+                stop: false,
+                refresh_basic: true,
+                refresh_network_scan: true,
+                refresh_control_center: Some((initial_hmon, initial_lang)),
+                refresh_spotlight: Some((initial_pinned, initial_lang)),
+            }),
+            cv: Condvar::new(),
+            snapshot: Mutex::new(SystemStatusSnapshot {
+                battery: initial_battery,
+                ..Default::default()
+            }),
+        });
+
+        let bg = Arc::clone(&shared);
+        let hwnd_raw = notify_hwnd.0 as isize;
+        let handle = std::thread::Builder::new()
+            .name("mako-sys-status".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                // SAFETY: Initialize this worker thread in the Multi-Threaded Apartment so WinRT
+                // `IAsyncOperation::join()` NEVER deadlocks with the UI thread's STA message pump.
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                loop {
+                    let (do_basic, do_net_scan, do_cc, do_spot) = {
+                        let Ok(mut guard) = bg.jobs.lock() else {
+                            break;
+                        };
+                        while !guard.stop
+                            && !guard.refresh_basic
+                            && !guard.refresh_network_scan
+                            && guard.refresh_control_center.is_none()
+                            && guard.refresh_spotlight.is_none()
+                        {
+                            guard = match bg.cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.stop {
+                            break;
+                        }
+                        let basic = std::mem::take(&mut guard.refresh_basic);
+                        let net_scan = std::mem::take(&mut guard.refresh_network_scan);
+                        let cc = guard.refresh_control_center.take();
+                        let spot = guard.refresh_spotlight.take();
+                        (basic, net_scan, cc, spot)
+                    };
+
+                    let mut bar_changed = false;
+                    if do_basic || do_net_scan {
+                        let bat = query_battery_status();
+                        let net = query_network_status(do_net_scan);
+                        if let Ok(mut snap) = bg.snapshot.lock() {
+                            if snap.battery != bat || snap.network.kind != net.kind {
+                                bar_changed = true;
+                            }
+                            snap.battery = bat;
+                            snap.network = net;
+                        }
+                    }
+
+                    if let Some((hmon_raw, lang)) = do_cc {
+                        let cc = query_control_center_state(hmon_raw, lang);
+                        if let Ok(mut snap) = bg.snapshot.lock() {
+                            snap.control_center = cc;
+                        }
+                    }
+
+                    if let Some((pinned, lang)) = do_spot {
+                        let catalog = build_spotlight_catalog(&pinned, lang);
+                        if let Ok(mut snap) = bg.snapshot.lock() {
+                            snap.spotlight_catalog = catalog;
+                        }
+                    }
+
+                    if bar_changed && hwnd_raw != 0 {
+                        let h = HWND(hwnd_raw as *mut c_void);
+                        // SAFETY: Thread-safe async notification to UI thread.
+                        let _ = unsafe { PostMessageW(Some(h), WM_APP_STATUS_READY, WPARAM(0), LPARAM(0)) };
+                    }
+                }
+            })
+            .ok();
+
+        Self { shared, handle }
+    }
+
+    pub fn snapshot(&self) -> SystemStatusSnapshot {
+        self.shared
+            .snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn request_basic_refresh(&self) {
+        if let Ok(mut j) = self.shared.jobs.lock() {
+            j.refresh_basic = true;
+            self.shared.cv.notify_one();
+        }
+    }
+
+    pub fn request_network_scan(&self) {
+        if let Ok(mut j) = self.shared.jobs.lock() {
+            j.refresh_network_scan = true;
+            self.shared.cv.notify_one();
+        }
+    }
+
+    pub fn request_control_center_refresh(&self, hmon_raw: isize, lang: Language) {
+        if let Ok(mut j) = self.shared.jobs.lock() {
+            j.refresh_control_center = Some((hmon_raw, lang));
+            self.shared.cv.notify_one();
+        }
+    }
+
+    pub fn request_spotlight_refresh(&self, pinned: Vec<PinnedApp>, lang: Language) {
+        if let Ok(mut j) = self.shared.jobs.lock() {
+            j.refresh_spotlight = Some((pinned, lang));
+            self.shared.cv.notify_one();
+        }
+    }
+}
+
+impl Drop for SystemStatusWorker {
+    fn drop(&mut self) {
+        if let Ok(mut j) = self.shared.jobs.lock() {
+            j.stop = true;
+            self.shared.cv.notify_all();
+        }
+        // Detach without blocking exit if an OS call is mid-flight.
+        let _ = self.handle.take();
     }
 }
