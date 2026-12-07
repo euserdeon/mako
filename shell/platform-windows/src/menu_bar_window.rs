@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, Result, s, w};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CaptureFrame, CaptureSource, CropLock, DockCapture};
+use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile_source};
 use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
@@ -153,7 +153,7 @@ struct GpuMenuBarPresenter {
     luma_write_idx: usize,
     last_luma_dispatch: Option<Instant>,
     overlay: Texture,
-    crops: [Option<RenderCrop>; 2],
+    crops: [Option<RenderCrop>; CROP_SLOTS],
     backdrop: Option<BarCrop>,
     rect: ScreenRect,
     uploaded: Option<MenuBarShaderConstants>,
@@ -247,7 +247,7 @@ impl GpuMenuBarPresenter {
             luma_write_idx: 0,
             last_luma_dispatch: None,
             overlay,
-            crops: [None, None],
+            crops: std::array::from_fn(|_| None),
             backdrop: None,
             rect,
             uploaded: None,
@@ -268,7 +268,9 @@ impl GpuMenuBarPresenter {
     }
 
     fn copy_crop(&mut self, frame: &CaptureFrame) -> Result<bool> {
-        let slot = &mut self.crops[frame.slot];
+        let Some(slot) = self.crops.get_mut(frame.slot) else {
+            return Ok(false);
+        };
         if slot
             .as_ref()
             .is_none_or(|c| !Arc::ptr_eq(&c.shared, &frame.crop))
