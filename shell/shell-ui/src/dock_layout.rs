@@ -252,6 +252,12 @@ const TOOLTIP_SPRING: SpringParams = SpringParams {
     damping: 36.0,
 };
 
+/// Viscous critically-damped-leaning glide (`zeta ~= 0.88`) for classic macOS Dock auto-hide.
+const AUTO_HIDE_SPRING: SpringParams = SpringParams {
+    stiffness: 340.0,
+    damping: 32.5,
+};
+
 /// Stateful Dock UI animator and layout solver with zero steady-state idle CPU cost.
 #[derive(Debug, Clone)]
 pub struct DockUiState {
@@ -260,6 +266,8 @@ pub struct DockUiState {
     pill_width: Spring1D,
     tooltip_alpha: Spring1D,
     tooltip_x: Spring1D,
+    /// `0.0` = fully visible on the desktop shelf, `1.0` = tucked smoothly beneath the bottom edge.
+    hide_progress: Spring1D,
     hover_pos: Option<(f32, f32)>,
     hovered_index: Option<usize>,
     last_tooltip_label: String,
@@ -280,6 +288,7 @@ impl DockUiState {
             pill_width: Spring1D::new(200.0),
             tooltip_alpha: Spring1D::new(0.0),
             tooltip_x: Spring1D::new(100.0),
+            hide_progress: Spring1D::new(0.0),
             hover_pos: None,
             hovered_index: None,
             last_tooltip_label: String::new(),
@@ -325,6 +334,56 @@ impl DockUiState {
         self.hover_pos = pos;
     }
 
+    /// Sets the target auto-hide visibility (`true` glides off the bottom edge, `false` reveals).
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hide_progress.set_target(if hidden { 1.0 } else { 0.0 });
+        if hidden {
+            self.hover_pos = None;
+            self.hovered_index = None;
+            self.tooltip_alpha.set_target(0.0);
+        }
+    }
+
+    /// Immediately snaps auto-hide state without animation (used for startup initialization).
+    pub fn snap_hidden(&mut self, hidden: bool) {
+        self.hide_progress = Spring1D::new(if hidden { 1.0 } else { 0.0 });
+        if hidden {
+            self.hover_pos = None;
+            self.hovered_index = None;
+            self.tooltip_alpha = Spring1D::new(0.0);
+        }
+    }
+
+    /// Current auto-hide slide progress (`0.0` = fully visible, `1.0` = fully hidden).
+    #[inline]
+    pub fn hide_progress(&self) -> f32 {
+        self.hide_progress.value.clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` once the Dock has completely slid below the bottom edge and settled.
+    #[inline]
+    pub fn is_fully_hidden(&self) -> bool {
+        self.hide_progress.target >= 0.99
+            && self.hide_progress.value >= 0.995
+            && self.hide_progress.is_settled()
+    }
+
+    /// Returns `true` when the Dock is currently hiding or already tucked away.
+    #[inline]
+    pub fn is_hiding_or_hidden(&self) -> bool {
+        self.hide_progress.target >= 0.5
+    }
+
+    fn auto_hide_offset_y(&self, pill_h: f32, theme: &DockTheme) -> f32 {
+        let p = self.hide_progress.value.clamp(0.0, 1.0);
+        if p <= 0.0 {
+            return 0.0;
+        }
+        // Slide past the pill height, bottom margin, and drop shadow clearance so nothing peeks out.
+        let travel = pill_h + theme.bottom_margin + 14.0;
+        p * travel
+    }
+
     pub fn dismiss_tooltip_immediately(&mut self) {
         self.tooltip_alpha = Spring1D::new(0.0);
     }
@@ -352,6 +411,7 @@ impl DockUiState {
         !self.pill_width.is_settled()
             || !self.tooltip_alpha.is_settled()
             || !self.tooltip_x.is_settled()
+            || !self.hide_progress.is_settled()
             || !self.leaving.is_empty()
             || self.springs.iter().any(ItemSpringState::moving)
     }
@@ -396,6 +456,7 @@ impl DockUiState {
         self.pill_width.step(dt, PILL_SPRING);
         self.tooltip_alpha.step(dt, TOOLTIP_SPRING);
         self.tooltip_x.step(dt, TOOLTIP_SPRING);
+        self.hide_progress.step(dt, AUTO_HIDE_SPRING);
 
         self.is_animating()
     }
@@ -414,7 +475,8 @@ impl DockUiState {
         self.reconcile(items);
 
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 8.0;
-        let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32;
+        let slide_y = self.auto_hide_offset_y(pill_h, theme);
+        let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32 + slide_y;
         let pill_top = pill_bottom - pill_h;
 
         let sep_w = if has_separator {
@@ -428,20 +490,26 @@ impl DockUiState {
         let rest_pill_w = rest_content_w + theme.pill_padding_x * 2.0;
 
         // Check whether hover lies within the active interactive band around the dock.
-        let active_hover_x = self.hover_pos.and_then(|(hx, hy)| {
-            let max_pill_half = (self.pill_width.value.max(rest_pill_w) * 0.5) + 18.0;
-            let cx = canvas_width as f32 * 0.5;
-            let top_band = pill_top - (theme.max_magnification - 1.0) * theme.base_icon_size - 16.0;
-            if hx >= cx - max_pill_half
-                && hx <= cx + max_pill_half
-                && hy >= top_band
-                && hy <= pill_bottom + 8.0
-            {
-                Some(hx)
-            } else {
-                None
-            }
-        });
+        // Suppress magnification while the Dock is mostly tucked off-screen during auto-hide.
+        let active_hover_x = if self.hide_progress.value > 0.35 || self.is_hiding_or_hidden() {
+            None
+        } else {
+            self.hover_pos.and_then(|(hx, hy)| {
+                let max_pill_half = (self.pill_width.value.max(rest_pill_w) * 0.5) + 18.0;
+                let cx = canvas_width as f32 * 0.5;
+                let top_band =
+                    pill_top - (theme.max_magnification - 1.0) * theme.base_icon_size - 16.0;
+                if hx >= cx - max_pill_half
+                    && hx <= cx + max_pill_half
+                    && hy >= top_band
+                    && hy <= pill_bottom + 8.0
+                {
+                    Some(hx)
+                } else {
+                    None
+                }
+            })
+        };
 
         let rest_start_x = (canvas_width as f32 - rest_content_w) * 0.5;
         let mut cur_x = rest_start_x;
@@ -534,7 +602,8 @@ impl DockUiState {
     ) {
         let (canvas_width, canvas_height) = canvas_size;
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 5.0;
-        let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32;
+        let slide_y = self.auto_hide_offset_y(pill_h, theme);
+        let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32 + slide_y;
         let pill_top = pill_bottom - pill_h;
         // Row order: items as they are, with each leaving app still next to the item it used to
         // follow; the separator sits before the first unpinned entry.
@@ -1048,6 +1117,49 @@ mod tests {
         assert!(end.icons.iter().all(|s| !s.is_leaving()), "gone at the end");
         assert!(end.separator.is_none(), "the separator closed with it");
         assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn auto_hide_slides_dock_smoothly_off_bottom_and_back_to_rest() {
+        let model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len(), false, &theme, 1920);
+        let mut ui = DockUiState::new();
+        settle(&mut ui, &model, &theme, size, 120);
+        let rest = scene(&ui, &model, &theme, size);
+
+        // Hide: pill glides monotonically below the bottom of the canvas and settles at 0% idle.
+        ui.set_hidden(true);
+        assert!(ui.is_animating());
+        let mut ys = Vec::new();
+        for _ in 0..180 {
+            ui.step(
+                1.0 / 120.0,
+                model.items(),
+                model.pinned_count(),
+                model.has_separator(),
+                &theme,
+                size,
+            );
+            ys.push(scene(&ui, &model, &theme, size).pill_rect.y);
+        }
+        assert!(ui.is_fully_hidden());
+        assert!(!ui.is_animating());
+        let hidden_y = *ys.last().unwrap();
+        assert!(
+            hidden_y > size.1 as f32 - DOCK_SHADOW_PAD_BOTTOM as f32,
+            "hidden pill top ({hidden_y}) should sit completely below the visible shelf"
+        );
+        assert!(ys[10] > rest.pill_rect.y && ys[10] < hidden_y, "glides smoothly");
+
+        // Reveal: returns cleanly to exact resting pill y and settles.
+        ui.set_hidden(false);
+        assert!(ui.is_animating());
+        assert!(!ui.is_fully_hidden());
+        settle(&mut ui, &model, &theme, size, 180);
+        assert!(!ui.is_animating());
+        let back = scene(&ui, &model, &theme, size);
+        assert!((back.pill_rect.y - rest.pill_rect.y).abs() < 0.25);
     }
 }
 
