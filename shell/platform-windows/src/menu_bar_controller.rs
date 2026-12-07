@@ -352,6 +352,17 @@ pub fn run_top_bar_item_session(
     let mut effect = TopBarEffect::None;
 
     while let Some(item_id) = current.take() {
+        if item_id == TopBarItemId::Right(TopBarSystemItem::Search) {
+            on_active_changed(None);
+            effect = run_spotlight_dialog(
+                ctx.monitor,
+                ctx.theme,
+                ctx.lang,
+                ctx.spotlight_catalog.to_vec(),
+                ctx.backdrop,
+            );
+            break;
+        }
         on_active_changed(Some(item_id));
         let Some(target) = ctx.scrub_targets.iter().find(|t| t.item_id == item_id) else {
             break;

@@ -882,8 +882,12 @@ impl LayeredDockWindow {
         }
     }
 
-    pub fn queue_top_bar_modal(&mut self) {
+    pub fn queue_top_bar_modal(&mut self) -> bool {
+        if self.context_menu_open {
+            return false;
+        }
         self.pending_top_bar_modal = true;
+        true
     }
 
     /// Invisible, never-activating HWND that receives clicks over the Dock's hit region.
@@ -1310,6 +1314,7 @@ impl LayeredDockWindow {
                 let mut context = ctx.borrow_mut();
                 let WndProcContext { window, handler } = &mut *context;
                 window.context_menu_open = false;
+                window.pending_top_bar_modal = false;
                 window.menu_theme_update = None;
                 window.refresh_pacer();
                 if let Some(action) = action {
@@ -1336,6 +1341,7 @@ impl LayeredDockWindow {
                 let mut context = ctx.borrow_mut();
                 let WndProcContext { window, handler } = &mut *context;
                 window.context_menu_open = false;
+                window.pending_top_bar_modal = false;
                 handler.finish_top_bar_modal(window, effect);
             }
         }

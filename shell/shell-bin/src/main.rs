@@ -41,7 +41,7 @@ mod windows_app {
     use shell_core::{
         ActiveAppInfo, Appearance, BatteryStatus, DockCommand, DockConfig, DockModel, DockTheme,
         DockThemeMode, GlassMode, IconBitmap, Language, MenuBarConfig, MonitorMetrics,
-        NetworkStatus, PowerMode, ScreenRect, TopBarItemId, WindowId, WindowInfo,
+        NetworkStatus, PowerMode, ScreenRect, TopBarItemId, TopBarSystemItem, WindowId, WindowInfo,
     };
     use shell_ipc::{
         DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message,
@@ -1482,8 +1482,9 @@ mod windows_app {
                             }
                         }
                         ContextMenuAction::OpenPreferences => {
-                            self.pending_modal = Some(DeferredTopBarModal::Preferences);
-                            window.queue_top_bar_modal();
+                            if window.queue_top_bar_modal() {
+                                self.pending_modal = Some(DeferredTopBarModal::Preferences);
+                            }
                         }
                         ContextMenuAction::ToggleMenuBar => {
                             self.menu_bar_cfg.enabled = !self.menu_bar_cfg.enabled;
@@ -1661,12 +1662,12 @@ mod windows_app {
                 } => {
                     if let Some(bar) = self.top_bar.bars.get(monitor_idx)
                         && let Some(item_id) = bar.layout.hit_test(local_x, local_y)
+                        && window.queue_top_bar_modal()
                     {
                         self.pending_modal = Some(DeferredTopBarModal::Item {
                             monitor_idx,
                             item_id,
                         });
-                        window.queue_top_bar_modal();
                     }
                 }
                 DockWindowEvent::MenuBarLiveFrame { monitor_idx } => {
@@ -1682,8 +1683,9 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::SpotlightHotkey => {
-                    self.pending_modal = Some(DeferredTopBarModal::Spotlight);
-                    window.queue_top_bar_modal();
+                    if window.queue_top_bar_modal() {
+                        self.pending_modal = Some(DeferredTopBarModal::Spotlight);
+                    }
                 }
                 DockWindowEvent::IconsReady => {
                     if self.icons.drain_ready(&self.icon_keys) {
@@ -1788,6 +1790,18 @@ mod windows_app {
                         .bars
                         .get(monitor_idx)
                         .map(|b| (b.monitor, b.scrub_targets()))?;
+                    if item_id == TopBarItemId::Right(TopBarSystemItem::Search) {
+                        self.status_worker
+                            .request_spotlight_refresh(self.model.pinned().to_vec(), lang);
+                        return Some(TopBarModalJob::Spotlight {
+                            monitor,
+                            theme: self.theme.clone(),
+                            lang,
+                            spotlight_catalog: snap.spotlight_catalog,
+                            dcomp_ctx,
+                            capture_source,
+                        });
+                    }
                     // Kick async background refreshes so subsequent panel opens are always fresh.
                     self.status_worker.request_network_scan();
                     self.status_worker
@@ -1821,6 +1835,7 @@ mod windows_app {
         }
 
         fn finish_top_bar_modal(&mut self, window: &mut LayeredDockWindow, effect: TopBarEffect) {
+            self.pending_modal = None;
             self.apply_top_bar_effect(effect, window);
             self.status_worker.request_basic_refresh();
             if self.top_bar.any_animating() {

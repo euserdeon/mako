@@ -1108,6 +1108,7 @@ impl MonitorMenuBar {
         self.layout
             .slots
             .iter()
+            .filter(|slot| is_scrubbable_top_bar_item(slot.id))
             .map(|slot| BarScrubTarget {
                 item_id: slot.id,
                 screen_rect: ScreenRect::new(
@@ -1638,6 +1639,12 @@ impl Default for TopMenuBarHost {
     }
 }
 
+/// Spotlight (`Search`) opens ONLY on explicit click or global hotkey — never via hover
+/// menu-scrubbing when sliding the pointer across neighboring menus/panels.
+pub(crate) fn is_scrubbable_top_bar_item(item: TopBarItemId) -> bool {
+    !matches!(item, TopBarItemId::Right(TopBarSystemItem::Search))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1649,5 +1656,21 @@ mod tests {
             compiled.is_ok(),
             "menu_bar_glass.hlsl failed to compile: {compiled:?}"
         );
+    }
+
+    #[test]
+    fn search_is_excluded_from_hover_scrub_targets() {
+        assert!(!is_scrubbable_top_bar_item(TopBarItemId::Right(
+            TopBarSystemItem::Search
+        )));
+        assert!(is_scrubbable_top_bar_item(TopBarItemId::Right(
+            TopBarSystemItem::Network
+        )));
+        assert!(is_scrubbable_top_bar_item(TopBarItemId::Right(
+            TopBarSystemItem::ControlCenter
+        )));
+        assert!(is_scrubbable_top_bar_item(TopBarItemId::Left(
+            TopBarMenuKind::File
+        )));
     }
 }
