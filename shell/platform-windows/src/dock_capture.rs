@@ -527,8 +527,10 @@ impl CaptureClient {
     }
 }
 
+pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
+
 pub(crate) struct State {
-    clients: [Option<CaptureClient>; 2],
+    clients: [Option<CaptureClient>; MAX_CAPTURE_CLIENTS],
     next_generation: u64,
     pub(crate) refresh_epoch: u64,
     pub(crate) wallpaper_epoch: u64,
@@ -545,7 +547,7 @@ pub(crate) struct State {
 impl State {
     fn new(hwnd: HWND) -> Self {
         Self {
-            clients: [Some(CaptureClient::new(hwnd, 0)), None],
+            clients: std::array::from_fn(|i| (i == 0).then(|| CaptureClient::new(hwnd, 0))),
             next_generation: 1,
             refresh_epoch: 0,
             wallpaper_epoch: 0,
@@ -556,7 +558,7 @@ impl State {
         }
     }
 
-    pub(crate) fn requests(&self) -> [Option<CaptureRequest>; 2] {
+    pub(crate) fn requests(&self) -> [Option<CaptureRequest>; MAX_CAPTURE_CLIENTS] {
         self.clients.each_ref().map(|client| {
             client
                 .as_ref()
@@ -565,7 +567,7 @@ impl State {
         })
     }
 
-    pub(crate) fn client_hwnds(&self) -> [Option<isize>; 2] {
+    pub(crate) fn client_hwnds(&self) -> [Option<isize>; MAX_CAPTURE_CLIENTS] {
         self.clients
             .each_ref()
             .map(|client| client.as_ref().map(|c| c.request.hwnd))
@@ -664,17 +666,18 @@ impl CaptureSource {
 
     pub(crate) fn subscribe(&self, hwnd: HWND) -> Option<DockCapture> {
         let mut state = self.0.shared.state.lock().ok()?;
-        if state.stop || state.clients[1].is_some() {
+        if state.stop {
             return None;
         }
+        let slot = (1..MAX_CAPTURE_CLIENTS).find(|&i| state.clients[i].is_none())?;
         let generation = state.next_generation;
         state.next_generation = generation.wrapping_add(1);
-        state.clients[1] = Some(CaptureClient::new(hwnd, generation));
+        state.clients[slot] = Some(CaptureClient::new(hwnd, generation));
         drop(state);
         self.0.shared.notify();
         Some(DockCapture {
             source: self.clone(),
-            slot: 1,
+            slot,
             generation,
         })
     }
@@ -1142,8 +1145,8 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
         return;
     };
     let mut session: Option<(IDXGIOutputDuplication, CaptureOutput)> = None;
-    let mut lanes = [CropLane::default(), CropLane::default()];
-    let mut reseeded = [None, None];
+    let mut lanes: [CropLane; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|_| CropLane::default());
+    let mut reseeded = [None; MAX_CAPTURE_CLIENTS];
     let mut dirty = vec![RECT::default(); METADATA_CAPACITY];
     let mut moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); METADATA_CAPACITY];
     let mut cursor = DesktopCursor::default();
@@ -1267,8 +1270,8 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
 fn needs_reseed(
     shared: &Shared,
     output: CaptureOutput,
-    lanes: &[CropLane; 2],
-    reseeded: &mut [Option<(u64, ScreenRect)>; 2],
+    lanes: &[CropLane; MAX_CAPTURE_CLIENTS],
+    reseeded: &mut [Option<(u64, ScreenRect)>; MAX_CAPTURE_CLIENTS],
 ) -> bool {
     let Ok(state) = shared.state.lock() else {
         return false;

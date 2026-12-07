@@ -1,0 +1,554 @@
+//! Platform-agnostic geometry, hit-testing, and 120 Hz spring animation state
+//! for the Mako top menu bar.
+//!
+//! Layout design:
+//! - Slim 28 DIP edge-to-edge bar with NO fake camera notch and generous center breathing space.
+//! - Left block: Mako shark emblem, semibold active application name, and regular contextual menus.
+//! - Right block: Battery (auto-hidden when absent), Wi-Fi/Network, Search, Control Center, Clock.
+//! - Smooth `Spring1D` focus pill gliding across hovered/active items, contextual frost transition
+//!   when a window touches below the bar, hysteresis-protected adaptive ink polarity, and smooth
+//!   fullscreen auto-hide slide.
+
+use shell_core::{Language, TopBarItemId, TopBarMenuKind, TopBarSystemItem, ui_strings};
+use tidal_glass::math::{Spring1D, SpringParams};
+
+use crate::dock_layout::RectF;
+
+/// Canonical logical height of the Mako top menu bar in DIPs.
+pub const MENU_BAR_HEIGHT_DIP: f32 = 28.0;
+
+/// Outer horizontal edge margin in DIPs.
+pub const MENU_BAR_EDGE_PAD_DIP: f32 = 10.0;
+
+/// Minimum guaranteed center gap between left menus and right controls in DIPs.
+pub const MENU_BAR_MIN_CENTER_GAP_DIP: f32 = 32.0;
+
+/// Hysteresis thresholds for adaptive ink polarity (median backdrop luminance `0..=1`).
+/// Wide 0.12 deadband prevents flickering across mixed wallpapers or scrolling content.
+pub const INK_TO_DARK_LUMA: f32 = 0.56;
+pub const INK_TO_LIGHT_LUMA: f32 = 0.44;
+
+/// A single laid-out interactive slot on the top menu bar (coordinates in physical bar pixels).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuBarSlot {
+    pub id: TopBarItemId,
+    /// Full clickable pill bounds (hover/active capsule draws inside this rect).
+    pub rect: RectF,
+    /// Optional text label (empty for pure-icon items like Mako shark, Wi-Fi, Search, Control Center).
+    pub label: String,
+    /// Whether the label uses semibold emphasis (active application name).
+    pub bold: bool,
+    /// Width of any icon inside the slot (used by battery with optional percentage text).
+    pub icon_width: f32,
+}
+
+/// Complete horizontal layout of a single monitor's top menu bar.
+#[derive(Debug, Clone, Default)]
+pub struct MenuBarLayout {
+    pub width: f32,
+    pub height: f32,
+    pub dpi_scale: f32,
+    pub slots: Vec<MenuBarSlot>,
+}
+
+impl MenuBarLayout {
+    /// Computes the full edge-to-edge layout using caller-provided text measurement `measure_text(text, bold) -> width_px`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute<F>(
+        width_px: f32,
+        dpi_scale: f32,
+        lang: Language,
+        active_app_name: &str,
+        show_battery: bool,
+        battery_pct_text: Option<&str>,
+        clock_text: &str,
+        mut measure_text: F,
+    ) -> Self
+    where
+        F: FnMut(&str, bool) -> f32,
+    {
+        let s = dpi_scale.clamp(0.75, 4.0);
+        let height = (MENU_BAR_HEIGHT_DIP * s).round();
+        let edge_pad = (MENU_BAR_EDGE_PAD_DIP * s).round();
+        let pill_v_pad = (3.0 * s).round();
+        let pill_h = (height - pill_v_pad * 2.0).max(16.0);
+        let pill_y = ((height - pill_h) * 0.5).floor();
+        let text_pad_x = (9.5 * s).round();
+        let icon_pad_x = (8.0 * s).round();
+        let item_gap = (1.5 * s).round();
+
+        // 1. Lay out the right block first (right-to-left) so system controls never clip.
+        let mut right_slots: Vec<MenuBarSlot> = Vec::with_capacity(5);
+        let mut cursor_r = width_px - edge_pad;
+
+        // Clock (rightmost)
+        let clock_text_w = measure_text(clock_text, false).ceil();
+        let clock_w = clock_text_w + text_pad_x * 2.0;
+        cursor_r -= clock_w;
+        right_slots.push(MenuBarSlot {
+            id: TopBarItemId::Right(TopBarSystemItem::Clock),
+            rect: RectF::new(cursor_r, pill_y, clock_w, pill_h),
+            label: clock_text.to_string(),
+            bold: false,
+            icon_width: 0.0,
+        });
+        cursor_r -= item_gap;
+
+        // Control Center (two stacked toggles)
+        let cc_icon_w = (16.5 * s).round();
+        let cc_w = cc_icon_w + icon_pad_x * 2.0;
+        cursor_r -= cc_w;
+        right_slots.push(MenuBarSlot {
+            id: TopBarItemId::Right(TopBarSystemItem::ControlCenter),
+            rect: RectF::new(cursor_r, pill_y, cc_w, pill_h),
+            label: String::new(),
+            bold: false,
+            icon_width: cc_icon_w,
+        });
+        cursor_r -= item_gap;
+
+        // Search (magnifying glass)
+        let search_icon_w = (14.5 * s).round();
+        let search_w = search_icon_w + icon_pad_x * 2.0;
+        cursor_r -= search_w;
+        right_slots.push(MenuBarSlot {
+            id: TopBarItemId::Right(TopBarSystemItem::Search),
+            rect: RectF::new(cursor_r, pill_y, search_w, pill_h),
+            label: String::new(),
+            bold: false,
+            icon_width: search_icon_w,
+        });
+        cursor_r -= item_gap;
+
+        // Wi-Fi / Network
+        let net_icon_w = (16.5 * s).round();
+        let net_w = net_icon_w + icon_pad_x * 2.0;
+        cursor_r -= net_w;
+        right_slots.push(MenuBarSlot {
+            id: TopBarItemId::Right(TopBarSystemItem::Network),
+            rect: RectF::new(cursor_r, pill_y, net_w, pill_h),
+            label: String::new(),
+            bold: false,
+            icon_width: net_icon_w,
+        });
+        cursor_r -= item_gap;
+
+        // Battery (optional — auto-hidden on desktops without battery)
+        if show_battery {
+            let bat_icon_w = (23.5 * s).round();
+            let pct_label = battery_pct_text.unwrap_or("");
+            let pct_w = if pct_label.is_empty() {
+                0.0
+            } else {
+                measure_text(pct_label, false).ceil() + (5.0 * s).round()
+            };
+            let bat_w = bat_icon_w + pct_w + icon_pad_x * 2.0;
+            cursor_r -= bat_w;
+            right_slots.push(MenuBarSlot {
+                id: TopBarItemId::Right(TopBarSystemItem::Battery),
+                rect: RectF::new(cursor_r, pill_y, bat_w, pill_h),
+                label: pct_label.to_string(),
+                bold: false,
+                icon_width: bat_icon_w,
+            });
+            cursor_r -= item_gap;
+        }
+
+        right_slots.reverse();
+        let left_limit = (cursor_r - (MENU_BAR_MIN_CENTER_GAP_DIP * s).round()).max(edge_pad + 64.0);
+
+        // 2. Lay out the left block (left-to-right), keeping a guaranteed open center gap.
+        let mut slots: Vec<MenuBarSlot> = Vec::with_capacity(8 + right_slots.len());
+        let mut cursor_l = edge_pad;
+
+        // Mako Shark emblem (extreme left)
+        let shark_icon_w = (17.5 * s).round();
+        let shark_w = shark_icon_w + (9.0 * s).round() * 2.0;
+        slots.push(MenuBarSlot {
+            id: TopBarItemId::Left(TopBarMenuKind::Mako),
+            rect: RectF::new(cursor_l, pill_y, shark_w, pill_h),
+            label: String::new(),
+            bold: false,
+            icon_width: shark_icon_w,
+        });
+        cursor_l += shark_w + item_gap;
+
+        // Active application name (semibold, gracefully truncated if exceptionally long)
+        let max_app_text_w = ((left_limit - cursor_l - text_pad_x * 2.0).min(220.0 * s)).max(44.0 * s);
+        let app_label = truncate_with_ellipsis(active_app_name, max_app_text_w, |t| {
+            measure_text(t, true)
+        });
+        let app_w = measure_text(&app_label, true).ceil() + text_pad_x * 2.0;
+        slots.push(MenuBarSlot {
+            id: TopBarItemId::Left(TopBarMenuKind::App),
+            rect: RectF::new(cursor_l, pill_y, app_w, pill_h),
+            label: app_label,
+            bold: true,
+            icon_width: 0.0,
+        });
+        cursor_l += app_w + item_gap;
+
+        // Horizontal contextual menus: File, Edit, View, Go, Window, Help
+        let strings = ui_strings(lang);
+        let menus = [
+            (TopBarMenuKind::File, strings.menu_file),
+            (TopBarMenuKind::Edit, strings.menu_edit),
+            (TopBarMenuKind::View, strings.menu_view),
+            (TopBarMenuKind::Go, strings.menu_go),
+            (TopBarMenuKind::Window, strings.menu_window),
+            (TopBarMenuKind::Help, strings.menu_help),
+        ];
+
+        for (kind, label) in menus {
+            let w = measure_text(label, false).ceil() + text_pad_x * 2.0;
+            if cursor_l + w > left_limit {
+                break;
+            }
+            slots.push(MenuBarSlot {
+                id: TopBarItemId::Left(kind),
+                rect: RectF::new(cursor_l, pill_y, w, pill_h),
+                label: label.to_string(),
+                bold: false,
+                icon_width: 0.0,
+            });
+            cursor_l += w + item_gap;
+        }
+
+        slots.extend(right_slots);
+
+        Self {
+            width: width_px,
+            height,
+            dpi_scale: s,
+            slots,
+        }
+    }
+
+    /// Hit-tests local bar coordinates `(lx, ly)` against interactive item slots.
+    pub fn hit_test(&self, lx: f32, ly: f32) -> Option<TopBarItemId> {
+        if ly < 0.0 || ly > self.height {
+            return None;
+        }
+        // Use generous full-height hit bands horizontally matching each slot's pill so Fitts's law
+        // works right up to `y = 0` at the top edge of the monitor!
+        self.slots
+            .iter()
+            .find(|slot| lx >= slot.rect.x && lx <= slot.rect.right())
+            .map(|slot| slot.id)
+    }
+
+    pub fn slot_for(&self, id: TopBarItemId) -> Option<&MenuBarSlot> {
+        self.slots.iter().find(|s| s.id == id)
+    }
+
+    /// Returns the adjacent item to the left (`delta < 0`) or right (`delta > 0`), wrapping cleanly.
+    pub fn step_item(&self, current: TopBarItemId, delta: i32) -> Option<TopBarItemId> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let idx = self.slots.iter().position(|s| s.id == current)?;
+        let len = self.slots.len() as i32;
+        let next = (idx as i32 + delta).rem_euclid(len) as usize;
+        Some(self.slots[next].id)
+    }
+}
+
+fn truncate_with_ellipsis<F>(text: &str, max_width: f32, mut measure: F) -> String
+where
+    F: FnMut(&str) -> f32,
+{
+    let clean = text.trim();
+    if clean.is_empty() {
+        return "Finder".to_string();
+    }
+    if measure(clean) <= max_width {
+        return clean.to_string();
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    let mut best = "…".to_string();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if measure(&cand) <= max_width {
+            best = cand;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// Live spring-driven visual state for a single monitor's top menu bar.
+#[derive(Debug, Clone)]
+pub struct MenuBarUiState {
+    pub hovered: Option<TopBarItemId>,
+    pub active: Option<TopBarItemId>,
+    pub is_primary_monitor: bool,
+    pub monitor_focused: bool,
+
+    // Gliding focus pill springs
+    pub pill_x: Spring1D,
+    pub pill_w: Spring1D,
+    pub pill_alpha: Spring1D,
+    pill_initialized: bool,
+
+    // Contextual surface frost (0.0 = airy transparent over wallpaper, 1.0 = subtle frosted veil)
+    pub frost_mix: Spring1D,
+
+    // Adaptive ink polarity (0.0 = luminous white ink, 1.0 = deep dark ink)
+    pub dark_ink_target: bool,
+    pub ink_darkness: Spring1D,
+
+    // Fullscreen auto-hide slide (0.0 = visible, 1.0 = hidden above top edge)
+    pub hide_fraction: Spring1D,
+
+    // Secondary monitor dimming (1.0 = full crispness, 0.72 = subtly quieter secondary bar)
+    pub content_opacity: Spring1D,
+}
+
+impl MenuBarUiState {
+    const PILL_SPRING: SpringParams = SpringParams {
+        stiffness: 460.0,
+        damping: 36.0,
+    };
+    const SURFACE_SPRING: SpringParams = SpringParams {
+        stiffness: 180.0,
+        damping: 26.0,
+    };
+    const SLIDE_SPRING: SpringParams = SpringParams {
+        stiffness: 290.0,
+        damping: 30.0,
+    };
+
+    pub fn new(is_primary_monitor: bool) -> Self {
+        let opacity = if is_primary_monitor { 1.0 } else { 0.72 };
+        Self {
+            hovered: None,
+            active: None,
+            is_primary_monitor,
+            monitor_focused: is_primary_monitor,
+            pill_x: Spring1D::new(0.0),
+            pill_w: Spring1D::new(0.0),
+            pill_alpha: Spring1D::new(0.0),
+            pill_initialized: false,
+            frost_mix: Spring1D::new(0.0),
+            dark_ink_target: false,
+            ink_darkness: Spring1D::new(0.0),
+            hide_fraction: Spring1D::new(0.0),
+            content_opacity: Spring1D::new(opacity),
+        }
+    }
+
+    /// Updates adaptive ink polarity from median backdrop luminance (`0..=1`) with hysteresis.
+    pub fn update_backdrop_luminance(&mut self, median_luma: f32) {
+        let luma = median_luma.clamp(0.0, 1.0);
+        if self.dark_ink_target {
+            if luma < INK_TO_LIGHT_LUMA {
+                self.dark_ink_target = false;
+            }
+        } else if luma > INK_TO_DARK_LUMA {
+            self.dark_ink_target = true;
+        }
+        self.ink_darkness
+            .set_target(if self.dark_ink_target { 1.0 } else { 0.0 });
+    }
+
+    /// Updates contextual frost target (`true` when a maximized or top-touching window sits below).
+    pub fn set_window_touching_top(&mut self, touching: bool) {
+        self.frost_mix.set_target(if touching { 1.0 } else { 0.0 });
+    }
+
+    /// Updates fullscreen hide target (`true` hides smoothly above the screen edge).
+    pub fn set_hidden_for_fullscreen(&mut self, hidden: bool) {
+        self.hide_fraction.set_target(if hidden { 1.0 } else { 0.0 });
+    }
+
+    /// Updates hover / active item and steers the gliding focus pill springs.
+    pub fn set_focus_state(
+        &mut self,
+        hovered: Option<TopBarItemId>,
+        active: Option<TopBarItemId>,
+        monitor_focused: bool,
+        layout: &MenuBarLayout,
+    ) {
+        self.hovered = hovered;
+        self.active = active;
+        self.monitor_focused = monitor_focused;
+
+        let target_item = active.or(hovered);
+        if let Some(id) = target_item
+            && let Some(slot) = layout.slot_for(id)
+        {
+            if !self.pill_initialized || self.pill_alpha.value < 0.04 {
+                self.pill_x = Spring1D::new(slot.rect.x);
+                self.pill_w = Spring1D::new(slot.rect.width);
+                self.pill_initialized = true;
+            } else {
+                self.pill_x.set_target(slot.rect.x);
+                self.pill_w.set_target(slot.rect.width);
+            }
+            self.pill_alpha
+                .set_target(if active.is_some() { 1.0 } else { 0.68 });
+        } else {
+            self.pill_alpha.set_target(0.0);
+        }
+
+        let target_op = if self.is_primary_monitor
+            || self.monitor_focused
+            || self.hovered.is_some()
+            || self.active.is_some()
+        {
+            1.0
+        } else {
+            0.72
+        };
+        self.content_opacity.set_target(target_op);
+    }
+
+    /// Returns `true` if any spring is currently in motion (keeps 0% CPU when false).
+    pub fn is_animating(&self) -> bool {
+        !self.pill_x.is_settled()
+            || !self.pill_w.is_settled()
+            || !self.pill_alpha.is_settled()
+            || !self.frost_mix.is_settled()
+            || !self.ink_darkness.is_settled()
+            || !self.hide_fraction.is_settled()
+            || !self.content_opacity.is_settled()
+    }
+
+    /// Steps all springs forward by `dt` seconds and returns `true` while still animating.
+    pub fn step(&mut self, dt: f32) -> bool {
+        let dt = dt.clamp(0.001, 0.05);
+        self.pill_x.step(dt, Self::PILL_SPRING);
+        self.pill_w.step(dt, Self::PILL_SPRING);
+        self.pill_alpha.step(dt, Self::PILL_SPRING);
+        self.frost_mix.step(dt, Self::SURFACE_SPRING);
+        self.ink_darkness.step(dt, Self::SURFACE_SPRING);
+        self.hide_fraction.step(dt, Self::SLIDE_SPRING);
+        self.content_opacity.step(dt, Self::SURFACE_SPRING);
+        self.is_animating()
+    }
+
+    /// Returns the live focus pill rectangle `(x, y, width, height, alpha)` if visible.
+    pub fn pill_visual(&self, layout: &MenuBarLayout) -> Option<(RectF, f32)> {
+        let alpha = self.pill_alpha.value.clamp(0.0, 1.0);
+        if alpha <= 0.005 || self.pill_w.value < 4.0 {
+            return None;
+        }
+        let s = layout.dpi_scale;
+        let pad_y = (3.0 * s).round();
+        let h = (layout.height - pad_y * 2.0).max(16.0);
+        let y = ((layout.height - h) * 0.5).floor();
+        Some((RectF::new(self.pill_x.value, y, self.pill_w.value, h), alpha))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_measure(text: &str, bold: bool) -> f32 {
+        let per_char = if bold { 7.6 } else { 7.0 };
+        text.chars().count() as f32 * per_char
+    }
+
+    #[test]
+    fn layout_never_overlaps_left_and_right_blocks() {
+        let layout = MenuBarLayout::compute(
+            1920.0,
+            1.0,
+            Language::PtBr,
+            "Visual Studio Code",
+            true,
+            None,
+            "Qua 1 Abr  09:41",
+            fake_measure,
+        );
+        let last_left = layout
+            .slots
+            .iter()
+            .filter(|s| matches!(s.id, TopBarItemId::Left(_)))
+            .map(|s| s.rect.right())
+            .fold(0.0f32, f32::max);
+        let first_right = layout
+            .slots
+            .iter()
+            .filter(|s| matches!(s.id, TopBarItemId::Right(_)))
+            .map(|s| s.rect.x)
+            .fold(f32::INFINITY, f32::min);
+        assert!(first_right - last_left >= MENU_BAR_MIN_CENTER_GAP_DIP - 1.0);
+
+        // Even on a very narrow screen with an ultra-long app name, blocks stay separated.
+        let narrow = MenuBarLayout::compute(
+            640.0,
+            1.0,
+            Language::PtBr,
+            "Aplicativo Com Um Nome Absurdamente Extenso Para Testar Truncamento",
+            true,
+            Some("88%"),
+            "Qua 1 Abr  09:41",
+            fake_measure,
+        );
+        let n_left = narrow
+            .slots
+            .iter()
+            .filter(|s| matches!(s.id, TopBarItemId::Left(_)))
+            .map(|s| s.rect.right())
+            .fold(0.0f32, f32::max);
+        let n_right = narrow
+            .slots
+            .iter()
+            .filter(|s| matches!(s.id, TopBarItemId::Right(_)))
+            .map(|s| s.rect.x)
+            .fold(f32::INFINITY, f32::min);
+        assert!(n_right - n_left >= MENU_BAR_MIN_CENTER_GAP_DIP - 1.0);
+    }
+
+    #[test]
+    fn hysteresis_prevents_ink_flicker_in_mid_gray_band() {
+        let mut ui = MenuBarUiState::new(true);
+        assert!(!ui.dark_ink_target);
+        // Luminance enters deadband -> stays white ink
+        ui.update_backdrop_luminance(0.50);
+        assert!(!ui.dark_ink_target);
+        // Crosses bright threshold -> switches to dark ink
+        ui.update_backdrop_luminance(0.62);
+        assert!(ui.dark_ink_target);
+        // Drops into deadband -> stays dark ink without flickering!
+        ui.update_backdrop_luminance(0.48);
+        assert!(ui.dark_ink_target);
+        // Drops cleanly dark -> switches back to white ink
+        ui.update_backdrop_luminance(0.38);
+        assert!(!ui.dark_ink_target);
+    }
+
+    #[test]
+    fn battery_hidden_when_absent_and_step_wraps_items() {
+        let layout = MenuBarLayout::compute(
+            1440.0,
+            1.0,
+            Language::EnUs,
+            "Finder",
+            false,
+            None,
+            "Wed Apr 1  9:41 AM",
+            fake_measure,
+        );
+        assert!(
+            layout
+                .slot_for(TopBarItemId::Right(TopBarSystemItem::Battery))
+                .is_none()
+        );
+        let first = layout.slots.first().unwrap().id;
+        let last = layout.slots.last().unwrap().id;
+        assert_eq!(layout.step_item(first, -1), Some(last));
+        assert_eq!(layout.step_item(last, 1), Some(first));
+    }
+}

@@ -115,36 +115,46 @@ fn main() {
         let _ = std::fs::remove_file(saved_state_path());
     }
 
-    fn restore_work_area(explicit_rect: Option<RECT>) {
-        let mut rc = match explicit_rect {
-            Some(r) => r,
-            None => {
-                // Derive normal primary work area from `Shell_TrayWnd` rect if explicit rect wasn't passed.
-                let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
-                    return;
+    fn restore_work_areas(explicit_rects: &[RECT]) {
+        if !explicit_rects.is_empty() {
+            for &rect in explicit_rects {
+                let mut rc = rect;
+                // SAFETY: `rc` is a valid `RECT` matching `SPI_SETWORKAREA`.
+                let _ = unsafe {
+                    SystemParametersInfoW(
+                        SPI_SETWORKAREA,
+                        0,
+                        Some((&mut rc as *mut RECT).cast::<c_void>()),
+                        SPIF_SENDCHANGE,
+                    )
                 };
-                if tray.is_invalid() {
-                    return;
-                }
-                let mut tray_rc = RECT::default();
-                // SAFETY: Valid `RECT` pointer.
-                if unsafe { GetWindowRect(tray, &mut tray_rc) }.is_err() {
-                    return;
-                }
-                let tray_w = tray_rc.right - tray_rc.left;
-                let tray_h = tray_rc.bottom - tray_rc.top;
-                if tray_w <= 0 || tray_h <= 0 || tray_rc.top <= 0 {
-                    return;
-                }
-                RECT {
-                    left: tray_rc.left,
-                    top: 0,
-                    right: tray_rc.right,
-                    bottom: tray_rc.top,
-                }
             }
-        };
+            return;
+        }
 
+        // Derive normal primary work area from `Shell_TrayWnd` rect if explicit rects weren't passed.
+        let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
+            return;
+        };
+        if tray.is_invalid() {
+            return;
+        }
+        let mut tray_rc = RECT::default();
+        // SAFETY: Valid `RECT` pointer.
+        if unsafe { GetWindowRect(tray, &mut tray_rc) }.is_err() {
+            return;
+        }
+        let tray_w = tray_rc.right - tray_rc.left;
+        let tray_h = tray_rc.bottom - tray_rc.top;
+        if tray_w <= 0 || tray_h <= 0 || tray_rc.top <= 0 {
+            return;
+        }
+        let mut rc = RECT {
+            left: tray_rc.left,
+            top: 0,
+            right: tray_rc.right,
+            bottom: tray_rc.top,
+        };
         // SAFETY: `rc` is a valid `RECT` pointer matching `SPI_SETWORKAREA`.
         let _ = unsafe {
             SystemParametersInfoW(
@@ -185,23 +195,30 @@ fn main() {
         };
     }
 
-    fn parse_rect(s: &str) -> Option<RECT> {
-        let parts: Vec<i32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-        if parts.len() == 4 {
-            Some(RECT {
-                left: parts[0],
-                top: parts[1],
-                right: parts[2],
-                bottom: parts[3],
+    fn parse_rects(s: &str) -> Vec<RECT> {
+        s.split(';')
+            .filter_map(|chunk| {
+                let parts: Vec<i32> = chunk
+                    .split(',')
+                    .filter_map(|p| p.trim().parse().ok())
+                    .collect();
+                if parts.len() == 4 {
+                    Some(RECT {
+                        left: parts[0],
+                        top: parts[1],
+                        right: parts[2],
+                        bottom: parts[3],
+                    })
+                } else {
+                    None
+                }
             })
-        } else {
-            None
-        }
+            .collect()
     }
 
     let mut watch_pid: Option<u32> = None;
     let mut restore_taskbar_flag = false;
-    let mut workarea_rect: Option<RECT> = None;
+    let mut workarea_rects: Vec<RECT> = Vec::new();
     let mut restore_shadows = false;
     let mut restore_min_animate_val: Option<i32> = None;
     let mut taskbar_state: Option<u32> = None;
@@ -219,7 +236,9 @@ fn main() {
                 taskbar_state = args.next().and_then(|v| v.parse::<u32>().ok());
             }
             "--restore-workarea" => {
-                workarea_rect = args.next().and_then(|v| parse_rect(&v));
+                if let Some(v) = args.next() {
+                    workarea_rects = parse_rects(&v);
+                }
             }
             "--restore-min-animate" => {
                 restore_min_animate_val = args.next().and_then(|v| v.parse::<i32>().ok());
@@ -250,8 +269,8 @@ fn main() {
         if restore_taskbar_flag {
             show_all_taskbars();
         }
-        if let Some(rc) = workarea_rect {
-            restore_work_area(Some(rc));
+        if !workarea_rects.is_empty() {
+            restore_work_areas(&workarea_rects);
         }
         if let Some(min_anim) = restore_min_animate_val {
             restore_min_animate(min_anim);
@@ -341,7 +360,7 @@ fn main() {
         restore_taskbar_state(state);
     }
     show_all_taskbars();
-    restore_work_area(workarea_rect);
+    restore_work_areas(&workarea_rects);
     restore_window_shadows();
     restore_min_animate(restore_min_animate_val.unwrap_or(1));
 

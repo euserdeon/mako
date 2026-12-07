@@ -12,6 +12,7 @@ use crate::appearance::{
 use crate::display::{DockAppsScope, DockDisplays};
 use crate::dock_visibility::DockHideMode;
 use crate::error::CoreError;
+use crate::menu_bar::MenuBarConfig;
 use crate::policy::should_show_in_dock;
 use crate::theme::DockThemeMode;
 use crate::window::{WindowId, WindowInfo, display_name_from_exe, normalize_app_id};
@@ -69,6 +70,8 @@ pub struct DockConfig {
     /// `Settings → Desktop & Dock → Delay before showing`, in milliseconds.
     #[serde(default)]
     pub reveal_delay_ms: u32,
+    #[serde(default)]
+    pub menu_bar: MenuBarConfig,
 }
 
 const fn default_true() -> bool {
@@ -76,7 +79,7 @@ const fn default_true() -> bool {
 }
 
 const fn default_config_version() -> u32 {
-    4
+    5
 }
 
 const fn default_icon_size() -> f32 {
@@ -144,6 +147,7 @@ impl DockConfig {
             displays: DockDisplays::Main,
             apps_scope: DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
+            menu_bar: MenuBarConfig::default(),
         }
     }
 
@@ -254,14 +258,15 @@ impl DockConfig {
                 source,
             })?;
             let (mut cfg, mut migrated) = Self::parse_config(&text)?;
-            if cfg.version < 4 {
+            if cfg.version < 5 {
                 if cfg.version < 2 && (cfg.max_magnification - 1.45).abs() < 0.02 {
                     cfg.max_magnification = default_max_magnification();
                 }
                 if cfg.version < 3 {
                     cfg.replace_taskbar = true;
                 }
-                if let Some(first) = cfg.pinned.first_mut()
+                if cfg.version < 4
+                    && let Some(first) = cfg.pinned.first_mut()
                     && first.id.eq_ignore_ascii_case("explorer")
                 {
                     *first = PinnedApp {
@@ -595,6 +600,7 @@ impl DockModel {
             displays: DockDisplays::Main,
             apps_scope: DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
+            menu_bar: MenuBarConfig::default(),
         }
     }
 }

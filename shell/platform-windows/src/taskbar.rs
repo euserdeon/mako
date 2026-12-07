@@ -1,14 +1,19 @@
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use shell_core::ScreenRect;
 use shell_ports::PortError;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
+use windows::Win32::UI::Shell::{
+    ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, APPBARDATA,
+    SHAppBarMessage,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible, SW_HIDE,
     SW_SHOW, ShowWindow, ShowWindowAsync,
@@ -18,11 +23,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const ABS_AUTOHIDE: u32 = 0x1;
 use windows::core::{PCWSTR, w};
 
+use crate::dpi::all_monitors_metrics;
 use crate::tracker::to_wide_null;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("MakoShell");
+const APPBAR_REASSERT_COOLDOWN: Duration = Duration::from_millis(500);
+
+/// Custom Win32 callback message id delivered by Windows Shell to a Top Menu Bar AppBar HWND.
+pub const WM_APP_TOPBAR_APPBAR: u32 = 0x8000 + 41;
 
 struct OwnedRegKey(HKEY);
 
@@ -32,6 +42,121 @@ impl Drop for OwnedRegKey {
             // SAFETY: Key was opened by `RegOpenKeyExW` and is owned exclusively here.
             let _ = unsafe { RegCloseKey(self.0) };
         }
+    }
+}
+
+/// Official Win32 `ABE_TOP` AppBar registration for a top menu bar HWND.
+///
+/// The bar reserves its strip the way Explorer expects, so maximized windows stop below it and
+/// Explorer keeps owning the work area. With the taskbar replaced it is set to "automatically
+/// hide" (`TaskbarReplacementGuard`), so it reserves nothing and never fights this appbar.
+pub struct TopBarAppBarGuard {
+    hwnd: HWND,
+    registered: bool,
+    screen_rect: ScreenRect,
+    height_px: i32,
+    last_applied: Option<Instant>,
+}
+
+impl TopBarAppBarGuard {
+    pub fn register(hwnd: HWND, screen_rect: ScreenRect, height_px: i32) -> Self {
+        let mut guard = Self {
+            hwnd,
+            registered: false,
+            screen_rect,
+            height_px: height_px.max(20),
+            last_applied: None,
+        };
+        guard.apply();
+        guard
+    }
+
+    fn base_data(&self) -> APPBARDATA {
+        APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: WM_APP_TOPBAR_APPBAR,
+            uEdge: ABE_TOP,
+            ..Default::default()
+        }
+    }
+
+    /// Registers (if needed) and reserves `[screen_rect.y .. screen_rect.y + height_px]`.
+    pub fn apply(&mut self) {
+        if self.hwnd.is_invalid() || self.screen_rect.is_empty() {
+            return;
+        }
+        let mut abd = self.base_data();
+        if !self.registered {
+            // SAFETY: `abd.cbSize` is initialized and `self.hwnd` is a valid top-level window.
+            let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+            if ok == 0 {
+                return;
+            }
+            self.registered = true;
+        }
+        let sr = self.screen_rect;
+        abd.rc = RECT {
+            left: sr.x,
+            top: sr.y,
+            right: sr.right(),
+            bottom: sr.y + self.height_px,
+        };
+        // SAFETY: Valid `APPBARDATA` struct for `ABM_QUERYPOS` and `ABM_SETPOS`.
+        unsafe {
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.left = sr.x;
+            abd.rc.right = sr.right();
+            abd.rc.top = sr.y;
+            abd.rc.bottom = sr.y + self.height_px;
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+        self.last_applied = Some(Instant::now());
+    }
+
+    /// Re-asserts our AppBar position ONLY if cooldown elapsed AND `rcWork.top` actually drifted
+    /// above our reserved strip — preventing `ABN_POSCHANGED <-> ABM_SETPOS` recursion storms.
+    pub fn reassert_if_drifted(&mut self, screen_rect: ScreenRect, height_px: i32) {
+        let clamped_h = height_px.max(20);
+        let geom_changed = self.screen_rect != screen_rect || self.height_px != clamped_h;
+        self.screen_rect = screen_rect;
+        self.height_px = clamped_h;
+        if !geom_changed
+            && self
+                .last_applied
+                .is_some_and(|t| t.elapsed() < APPBAR_REASSERT_COOLDOWN)
+        {
+            return;
+        }
+        if !geom_changed {
+            let monitors = all_monitors_metrics();
+            if let Some(m) = monitors
+                .iter()
+                .find(|m| m.metrics.screen_rect == screen_rect)
+                && m.metrics.work_area.y >= screen_rect.y + clamped_h
+            {
+                return;
+            }
+        }
+        self.apply();
+    }
+
+    pub fn release(&mut self) {
+        if self.registered {
+            let mut abd = self.base_data();
+            // SAFETY: Unregisters the previously registered Top AppBar handle.
+            unsafe {
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+            }
+            self.registered = false;
+            self.last_applied = None;
+        }
+    }
+}
+
+impl Drop for TopBarAppBarGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -83,9 +208,9 @@ impl TaskbarEnforceHandle {
 /// written behind its back keeps being undone, and windows opening in between take the wrong
 /// size. Instead the taskbar is switched to "automatically hide", which makes Explorer give up
 /// the strip it reserves on every monitor, and is then hidden. Explorer keeps owning the work
-/// area; Mako's own bars reserve their strips as real appbars (`appbar.rs`). The user's own
-/// setting is saved to disk before it is changed and put back on exit, and by
-/// `shell-recovery` if Mako dies.
+/// area; Mako's own bars reserve their strips as real appbars (`appbar.rs` for the Dock,
+/// `TopBarAppBarGuard` for the top menu bar). The user's own setting is saved to disk before it
+/// is changed and put back on exit, and by `shell-recovery` if Mako dies.
 pub struct TaskbarReplacementGuard {
     active: Arc<Mutex<bool>>,
     /// The taskbar's state (`ABM_GETSTATE`) before Mako changed it.
@@ -150,6 +275,19 @@ impl TaskbarReplacementGuard {
         self.hide_with_retries();
     }
 
+    /// Replaces the taskbar or gives it back, for the "replace the taskbar" setting changing
+    /// while Mako runs. Does nothing if it is already so.
+    pub fn set_replacing(&mut self, replace: bool) {
+        if replace == self.is_active() {
+            return;
+        }
+        if replace {
+            self.activate();
+        } else {
+            self.restore();
+        }
+    }
+
     fn hide_with_retries(&self) {
         let active = Arc::clone(&self.active);
         let _ = std::thread::Builder::new()
@@ -172,26 +310,31 @@ impl TaskbarReplacementGuard {
     }
 
     /// Gently re-hides `Shell_TrayWnd` if Windows popped it back up (e.g. after Start Menu closed),
-    /// while NEVER interfering while Start Menu or the taskbar itself is actively focused.
-    pub fn enforce_hidden_if_unfocused(&self) {
+    /// while NEVER interfering while Start Menu, taskbar, or an active window drag is in progress.
+    pub fn enforce_hidden_if_unfocused(&mut self, dragging_window: bool) {
+        if dragging_window {
+            return;
+        }
         self.enforce_handle().enforce_hidden_if_unfocused();
     }
 
     /// Immediately restores the Windows taskbar and the user's own "automatically hide".
     pub fn restore(&mut self) {
-        let Ok(mut active) = self.active.lock() else {
-            return;
+        let was_active = if let Ok(mut active) = self.active.lock() {
+            let prev = *active;
+            *active = false;
+            prev
+        } else {
+            false
         };
-        if !*active {
+        if !was_active {
             return;
         }
-        *active = false;
-        if let Some(original) = self.original_state {
+        if let Some(original) = self.original_state.take() {
             set_taskbar_state(original);
         }
         set_all_taskbars_visible(true);
         clear_saved_state();
-        drop(active);
         update_recovery_taskbar(false, None);
     }
 }
@@ -385,7 +528,7 @@ struct RecoveryPlan {
 }
 
 impl RecoveryPlan {
-    const fn needs_watchdog(self) -> bool {
+    fn needs_watchdog(&self) -> bool {
         self.restore_taskbar
             || self.restore_taskbar_state.is_some()
             || self.restore_min_animate.is_some()
@@ -414,7 +557,7 @@ impl RecoveryWatchdog {
             return;
         }
         // Spawn-before-kill so there is never an unprotected gap while toggling settings.
-        let replacement = spawn_recovery_watcher(self.plan);
+        let replacement = spawn_recovery_watcher(&self.plan);
         if let Some(new_child) = replacement {
             let old = self.child.replace(new_child);
             if let Some(mut old) = old {
@@ -470,8 +613,8 @@ pub fn shutdown_recovery_watchdog() {
 }
 
 /// Spawns sibling `shell-recovery.exe --watch-pid <pid>` sleeping on the kernel process handle
-/// (`0%` CPU) with strictly opt-in restoration flags.
-fn spawn_recovery_watcher(plan: RecoveryPlan) -> Option<Child> {
+/// (`0%` CPU) with strictly opt-in restoration flags for taskbar, multi-monitor work areas & animations.
+fn spawn_recovery_watcher(plan: &RecoveryPlan) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let recovery = dir.join("shell-recovery.exe");

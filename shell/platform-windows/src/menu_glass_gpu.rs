@@ -19,7 +19,7 @@ use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default, PartialEq)]
-pub(super) struct MenuMaterial {
+pub(crate) struct MenuMaterial {
     body: [f32; 4],
     stem: [f32; 4],
     geometry: [f32; 4],
@@ -37,7 +37,7 @@ pub(super) struct MenuMaterial {
 
 impl MenuMaterial {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub(crate) fn new(
         body: GlassShape,
         meniscus: [f32; 4],
         morph_fx: [f32; 4],
@@ -107,7 +107,7 @@ struct MenuCrop {
 }
 
 /// Popup-sized presentation surface using the same GPU-only DXGI crops as the Dock.
-pub(super) struct MenuShader {
+pub(crate) struct MenuShader {
     capture: Option<DockCapture>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -126,7 +126,7 @@ pub(super) struct MenuShader {
 }
 
 impl MenuShader {
-    pub(super) fn new(
+    pub(crate) fn new(
         ctx: &DCompContext,
         hwnd: HWND,
         rect: ScreenRect,
@@ -173,7 +173,7 @@ impl MenuShader {
         })
     }
 
-    pub(super) fn waitable_handle(&self) -> Option<HANDLE> {
+    pub(crate) fn waitable_handle(&self) -> Option<HANDLE> {
         self.surface.waitable_handle()
     }
 
@@ -181,7 +181,7 @@ impl MenuShader {
         self.capture.as_ref().map(DockCapture::source)
     }
 
-    pub(super) fn present(
+    pub(crate) fn present(
         &mut self,
         pixels: Option<&[u32]>,
         material: MenuMaterial,
@@ -211,7 +211,7 @@ impl MenuShader {
         Ok(!self.retry_crop)
     }
 
-    pub(super) fn present_backdrop(&mut self) -> Result<bool> {
+    pub(crate) fn present_backdrop(&mut self) -> Result<bool> {
         if self.update_backdrop()? {
             // SAFETY: The live swap chain owns the frame-latency event.
             if let Some(handle) = self.waitable_handle()

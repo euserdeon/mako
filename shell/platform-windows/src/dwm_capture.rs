@@ -51,7 +51,8 @@ use windows_numerics::Vector2;
 
 use crate::dcomp::DCompContext;
 use crate::dock_capture::{
-    CaptureOutput, CaptureRegion, CropComparison, CropLane, Shared, output_for, publish_crop,
+    CaptureOutput, CaptureRegion, CropComparison, CropLane, MAX_CAPTURE_CLIENTS, Shared,
+    output_for, publish_crop,
 };
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::dock_launch_log::glass_trace;
@@ -902,7 +903,7 @@ pub(crate) fn dwm_capture_loop(
     let mut active_wallpaper_bounds: Option<ScreenRect> = None;
     let mut last_refresh_at: Option<Instant> = None;
     let mut last_desktop: Option<CachedDesktop> = None;
-    let mut lanes = [CropLane::default(), CropLane::default()];
+    let mut lanes: [CropLane; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|_| CropLane::default());
     let mut msg = MSG::default();
     // Settle window after a visual refresh (see `REFRESH_SETTLE_WINDOW`) and the newest frame
     // received inside it.

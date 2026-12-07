@@ -7,6 +7,8 @@ pub mod display;
 pub mod dock;
 pub mod dock_visibility;
 pub mod error;
+pub mod i18n;
+pub mod menu_bar;
 pub mod policy;
 pub mod theme;
 pub mod window;
@@ -21,6 +23,14 @@ pub use display::{DockAppsScope, DockDisplays, dock_anchor};
 pub use dock::{DockCommand, DockConfig, DockItem, DockModel, PinnedApp};
 pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInput};
 pub use error::CoreError;
+pub use i18n::{Language, LanguagePreference, UiStrings, ui_strings};
+pub use menu_bar::{
+    ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus, CalendarCell,
+    CalendarMonth, ControlCenterState, MediaPlaybackState, MenuBarConfig, NetworkKind,
+    NetworkStatus, PowerMode, SpotlightItem, SpotlightItemKind, TopBarItemId, TopBarMenuKind,
+    TopBarSystemItem, WifiNetwork, evaluate_calculator_expr, format_calendar_heading,
+    format_menu_bar_clock, format_remaining_time, fuzzy_score,
+};
 pub use policy::should_show_in_dock;
 pub use theme::{DockTheme, DockThemeMode};
 pub use window::{

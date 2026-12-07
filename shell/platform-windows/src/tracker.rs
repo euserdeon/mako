@@ -29,14 +29,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER,
-    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW, PostMessageW,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
-    WM_NULL, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    OBJID_WINDOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNORMAL, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -48,6 +49,10 @@ use crate::window::FocusReturn;
 
 /// Custom window message posted to the Dock HWND whenever `AsyncWindowTracker` publishes a fresh snapshot.
 pub const WM_APP_WINDOWS_READY: u32 = 0x8000 + 10;
+/// Posted when an external top-level window begins interactive drag/resize (`LPARAM = hwnd`).
+pub const WM_APP_WINDOW_MOVESIZE_START: u32 = 0x8000 + 44;
+/// Posted when an external top-level window finishes interactive drag/resize (`LPARAM = hwnd`).
+pub const WM_APP_WINDOW_MOVESIZE_END: u32 = 0x8000 + 45;
 
 const FLAG_STRUCTURAL: u32 = 1 << 0;
 const FLAG_NAMECHANGE: u32 = 1 << 1;
@@ -70,6 +75,7 @@ const NAMECHANGE_DEBOUNCE: Duration = Duration::from_millis(45);
 /// `UnhookWinEvent`) on the UI thread BEFORE `AsyncWindowTracker::drop` closes the `WakeEvent`
 /// `HANDLE`. Both live on the Dock UI thread and `DockApp` declares `win_hooks` before `window_sync`.
 static HOOK_WAKE_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static HOOK_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_PENDING_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 /// Mirrors `shell-core/src/policy.rs::IGNORED_CLASS_NAMES` so obviously ineligible shell/popup
@@ -87,6 +93,8 @@ const IGNORED_CLASS_NAMES: &[&str] = &[
     "EdgeUiInputTopWndClass",
     "NativeHWNDHost",
     "MakoShellDockWindow",
+    "MakoShellMenuBarWindow",
+    "MakoShellGlassPanel",
     "MakoDockInput",
     "MakoGlassMenu",
     "MakoDwmCaptureHost",
@@ -837,15 +845,18 @@ pub struct WinEventHookGuard {
 }
 
 impl WinEventHookGuard {
-    /// Installs WinEvent hooks targeting `tracker`'s lock-free `WakeEvent`.
+    /// Installs WinEvent hooks targeting `tracker`'s lock-free `WakeEvent` and posting
+    /// move/size drag lifecycle notifications to `notify_hwnd`.
     ///
     /// Caller MUST drop `WinEventHookGuard` before dropping `AsyncWindowTracker` (both on UI thread).
-    pub fn install_for_tracker(tracker: &AsyncWindowTracker) -> Self {
+    pub fn install_for_tracker(tracker: &AsyncWindowTracker, notify_hwnd: HWND) -> Self {
         HOOK_PENDING_FLAGS.store(0, Ordering::Release);
         HOOK_WAKE_HANDLE.store(tracker.wake_handle_raw(), Ordering::Release);
+        HOOK_NOTIFY_HWND.store(notify_hwnd.0 as isize, Ordering::Release);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let ranges: &[(u32, u32)] = &[
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
@@ -870,6 +881,7 @@ impl Drop for WinEventHookGuard {
         // SAFETY: Clears static wake handle and unhooks all callbacks on the UI thread BEFORE
         // `AsyncWindowTracker::drop` closes the underlying `WakeEvent` HANDLE.
         HOOK_WAKE_HANDLE.store(0, Ordering::Release);
+        HOOK_NOTIFY_HWND.store(0, Ordering::Release);
         for hook in self.hooks.drain(..) {
             if !hook.is_invalid() {
                 // SAFETY: `hook` was created by `SetWinEventHook` on this thread.
@@ -888,11 +900,47 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
+    let raw = HOOK_NOTIFY_HWND.load(Ordering::Acquire);
+    if raw == 0 || hwnd.is_invalid() {
+        return;
+    }
+    let target = HWND(raw as *mut c_void);
+
+    // Track user window drag/resize sessions, so a window released under the top menu bar can
+    // glide down below it.
+    if event == EVENT_SYSTEM_MOVESIZESTART {
+        let _ = unsafe {
+            PostMessageW(
+                Some(target),
+                WM_APP_WINDOW_MOVESIZE_START,
+                WPARAM(0),
+                LPARAM(hwnd.0 as isize),
+            )
+        };
+        return;
+    }
+    if event == EVENT_SYSTEM_MOVESIZEEND {
+        let _ = unsafe {
+            PostMessageW(
+                Some(target),
+                WM_APP_WINDOW_MOVESIZE_END,
+                WPARAM(0),
+                LPARAM(hwnd.0 as isize),
+            )
+        };
+        return;
+    }
+
     // Only react to top-level window events (ignore noisy child widget events for ~0% idle CPU).
     let is_system_ev = event == EVENT_SYSTEM_FOREGROUND
         || event == EVENT_SYSTEM_MINIMIZESTART
         || event == EVENT_SYSTEM_MINIMIZEEND;
-    if !is_system_ev && (id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid()) {
+    if !is_system_ev && (id_object != OBJID_WINDOW.0 || id_child != 0) {
+        return;
+    }
+    // Filter background `EVENT_OBJECT_NAMECHANGE` noise (browser tabs, terminals, media players)
+    // to only wake on the active foreground window's title change.
+    if event == EVENT_OBJECT_NAMECHANGE && unsafe { GetForegroundWindow() } != hwnd {
         return;
     }
 
