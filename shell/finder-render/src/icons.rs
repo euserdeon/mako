@@ -146,9 +146,13 @@ impl MacIconAtlas {
         size: u32,
         theme: &FinderTheme,
     ) -> &IconBitmap {
-        let sz = size.clamp(14, 128);
+        let sz = size.clamp(14, 256);
+        let key = (glyph, sz, theme.mode);
+        if !self.folders.contains_key(&key) && self.folders.len() >= 128 {
+            self.folders.clear();
+        }
         self.folders
-            .entry((glyph, sz, theme.mode))
+            .entry(key)
             .or_insert_with(|| render_macos_folder(glyph, sz, theme))
     }
 
@@ -158,9 +162,13 @@ impl MacIconAtlas {
 
     pub fn file_icon(&mut self, kind: FileKind, ext: &str, size: u32) -> &IconBitmap {
         let variant = FileIconVariant::from_kind_and_ext(kind, ext);
-        let sz = size.clamp(14, 128);
+        let sz = size.clamp(14, 256);
+        let key = (variant, sz);
+        if !self.file_fallbacks.contains_key(&key) && self.file_fallbacks.len() >= 128 {
+            self.file_fallbacks.clear();
+        }
         self.file_fallbacks
-            .entry((variant, sz))
+            .entry(key)
             .or_insert_with(|| render_file_type_icon(variant, sz))
     }
 

@@ -359,8 +359,14 @@ impl FinderController {
         moving
     }
 
+    /// Display DPI scale used by window chrome (sidebar, toolbar, traffic lights, status bar).
     pub fn effective_scale(&self) -> f32 {
-        (self.dpi_scale * self.model.config.user_zoom_scale.clamp(0.75, 2.0)).clamp(0.75, 4.0)
+        self.dpi_scale.clamp(0.75, 4.0)
+    }
+
+    /// Content zoom scale (`dpi_scale * user_zoom_scale`) applied strictly to files/folders.
+    pub fn content_scale(&self) -> f32 {
+        self.layout.content_scale
     }
 
     fn set_user_zoom_scale(&mut self, next: f32, effects: &mut Vec<FinderEffect>) {
@@ -368,7 +374,7 @@ impl FinderController {
         if (clamped - self.model.config.user_zoom_scale).abs() > 1e-4 {
             self.model.config.user_zoom_scale = clamped;
             self.recompute_layout();
-            self.mark_dirty(DirtyRegion::FULL);
+            self.mark_dirty(DirtyRegion::CONTENT);
             effects.push(FinderEffect::SaveConfig);
         }
     }
@@ -1168,18 +1174,19 @@ impl FinderController {
         mods: Modifiers,
         effects: &mut Vec<FinderEffect>,
     ) {
-        // Ctrl+Scroll zooms the Finder UI without scrolling content.
+        // Ctrl+Scroll zooms folder/file items without scaling window chrome or scrolling content.
         if mods.ctrl && delta_y.abs() > 0.0 {
             self.adjust_user_zoom(delta_y.signum() * 0.1, effects);
             return;
         }
 
-        let eff_scale = self.effective_scale();
+        let ui_scale = self.effective_scale();
+        let content_scale = self.content_scale();
 
         // Quick Look text scrolling
         if let Some(ref mut ql) = self.model.quick_look {
             if let QuickLookContent::Text { ref lines, .. } = ql.content {
-                let max_scroll = ((lines.len() as f32) * 18.0 * eff_scale - 240.0).max(0.0);
+                let max_scroll = ((lines.len() as f32) * 18.0 * ui_scale - 240.0).max(0.0);
                 ql.scroll_y = (ql.scroll_y - delta_y * 48.0).clamp(0.0, max_scroll);
                 self.mark_dirty(DirtyRegion::FULL);
             }
@@ -1187,7 +1194,7 @@ impl FinderController {
         }
 
         if self.layout.sidebar_rect.contains(x, y) {
-            self.sidebar_scroll.scroll_by(-delta_y * 46.0 * eff_scale);
+            self.sidebar_scroll.scroll_by(-delta_y * 46.0 * ui_scale);
             self.mark_dirty(DirtyRegion::SIDEBAR);
             return;
         }
@@ -1195,7 +1202,7 @@ impl FinderController {
         if self.model.config.view_mode == ViewMode::Columns {
             if mods.shift || delta_x.abs() > 0.01 {
                 let dx = if delta_x.abs() > 0.01 { delta_x } else { -delta_y };
-                self.miller_scroll_x.scroll_by(dx * 68.0 * eff_scale);
+                self.miller_scroll_x.scroll_by(dx * 68.0 * ui_scale);
                 self.mark_dirty(DirtyRegion::CONTENT);
                 return;
             }
@@ -1203,10 +1210,10 @@ impl FinderController {
             for col_layout in &self.layout.miller_columns {
                 if col_layout.rect.contains(x, y) {
                     let col_idx = col_layout.col_idx;
-                    let col_row_h = (25.0 * eff_scale).round();
+                    let col_row_h = self.layout.miller_row_height;
                     if let Some(col) = self.model.active_tab_mut().miller_columns.get_mut(col_idx) {
-                        let max_s = ((col.entries.len() as f32) * col_row_h + 10.0 - col_layout.rect.height).max(0.0);
-                        col.scroll_offset = (col.scroll_offset - delta_y * 54.0 * eff_scale).clamp(0.0, max_s);
+                        let max_s = ((col.entries.len() as f32) * col_row_h + 10.0 * ui_scale - col_layout.rect.height).max(0.0);
+                        col.scroll_offset = (col.scroll_offset - delta_y * 54.0 * content_scale).clamp(0.0, max_s);
                         self.recompute_layout();
                         self.mark_dirty(DirtyRegion::CONTENT);
                     }
@@ -1215,7 +1222,7 @@ impl FinderController {
             }
         }
 
-        self.content_scroll.scroll_by(-delta_y * 68.0 * eff_scale);
+        self.content_scroll.scroll_by(-delta_y * 68.0 * content_scale);
         self.mark_dirty(DirtyRegion::CONTENT);
     }
 
@@ -2213,12 +2220,17 @@ mod tests {
     }
 
     #[test]
-    fn zoom_scales_layout_and_hit_test_consistently() {
+    fn zoom_scales_only_content_and_keeps_chrome_fixed() {
         let mut ctrl = sample_controller();
         let base_row_h = ctrl.layout.row_height;
-        let base_sidebar_w = ctrl.layout.sidebar_rect.width;
+        let base_icon_sz = ctrl.layout.icon_size;
+        let base_sidebar = ctrl.layout.sidebar_rect;
+        let base_toolbar = ctrl.layout.toolbar.rect;
+        let base_tl = ctrl.layout.traffic_lights;
+        let base_status = ctrl.layout.status_bar_rect;
+        let base_header = ctrl.layout.list_header_rect;
 
-        // Zoom in 5 times via Ctrl+Plus/Equal -> 1.5x
+        // Zoom in 5 times via Ctrl+Plus/Equal -> 1.5x content zoom
         let ctrl_mod = Modifiers {
             ctrl: true,
             ..Default::default()
@@ -2233,11 +2245,19 @@ mod tests {
             assert!(eff.contains(&FinderEffect::SaveConfig));
         }
         assert!((ctrl.model.config.user_zoom_scale - 1.5).abs() < 1e-4);
-        assert!((ctrl.layout.scale - 1.5).abs() < 1e-4);
+        assert!((ctrl.layout.scale - 1.0).abs() < 1e-4, "UI chrome scale stays at DPI scale");
+        assert!((ctrl.layout.content_scale - 1.5).abs() < 1e-4);
         assert!((ctrl.layout.row_height - (base_row_h * 1.5).round()).abs() <= 1.0);
-        assert!(ctrl.layout.sidebar_rect.width > base_sidebar_w * 1.4);
+        assert!((ctrl.layout.icon_size - (base_icon_sz * 1.5).round()).abs() <= 1.0);
 
-        // Hit-testing every zoomed element at its computed center matches the zoomed layout.
+        // Sidebar, toolbar, traffic lights, status bar, and column headers must NOT zoom.
+        assert_eq!(ctrl.layout.sidebar_rect, base_sidebar);
+        assert_eq!(ctrl.layout.toolbar.rect, base_toolbar);
+        assert_eq!(ctrl.layout.traffic_lights, base_tl);
+        assert_eq!(ctrl.layout.status_bar_rect, base_status);
+        assert_eq!(ctrl.layout.list_header_rect, base_header);
+
+        // Hit-testing fixed chrome and zoomed content matches accurately.
         let close_tl = ctrl.layout.traffic_lights.close;
         assert_eq!(
             hit_test(&ctrl.layout, close_tl.center_x(), close_tl.center_y()),
@@ -2249,11 +2269,25 @@ mod tests {
             FinderHitTarget::ListRow(1)
         );
 
+        // Switch to Icon View and verify icon rects scale with content zoom while chrome stays fixed.
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('1'),
+            mods: ctrl_mod,
+        });
+        assert_eq!(ctrl.layout.sidebar_rect, base_sidebar);
+        let zoomed_icon_w = ctrl.layout.icon_cells[0].icon_rect.width;
+        assert!((zoomed_icon_w - (base_icon_sz * 1.5).round()).abs() <= 1.0);
+        let cell0 = ctrl.layout.icon_cells[0].rect;
+        assert_eq!(
+            hit_test(&ctrl.layout, cell0.center_x(), cell0.center_y()),
+            FinderHitTarget::IconCell(0)
+        );
+
         // Ctrl+Scroll zooms out by one notch (1.5 -> 1.4) without scrolling content.
         let scroll_before = ctrl.content_scroll.target();
         let wheel_eff = ctrl.handle_input(UiInput::Wheel {
-            x: row1.center_x(),
-            y: row1.center_y(),
+            x: cell0.center_x(),
+            y: cell0.center_y(),
             delta_x: 0.0,
             delta_y: -1.0,
             mods: ctrl_mod,
@@ -2261,6 +2295,7 @@ mod tests {
         assert!(wheel_eff.contains(&FinderEffect::SaveConfig));
         assert!((ctrl.model.config.user_zoom_scale - 1.4).abs() < 1e-4);
         assert_eq!(ctrl.content_scroll.target(), scroll_before);
+        assert!(ctrl.layout.icon_cells[0].icon_rect.width < zoomed_icon_w);
 
         // Ctrl+Minus steps down, and Ctrl+0 resets to 1.0.
         let _ = ctrl.handle_input(UiInput::KeyDown {
@@ -2274,6 +2309,7 @@ mod tests {
             mods: ctrl_mod,
         });
         assert!((ctrl.model.config.user_zoom_scale - 1.0).abs() < 1e-4);
+        assert!((ctrl.layout.icon_cells[0].icon_rect.width - base_icon_sz).abs() <= 1.0);
 
         // Clamping lower bound (0.75) and upper bound (2.0).
         for _ in 0..10 {
