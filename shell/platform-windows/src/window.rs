@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use shell_core::{DockTheme, ScreenRect};
 use shell_ports::PortError;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
 };
@@ -27,7 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTCLIENT,
+    GWL_STYLE, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HTCLIENT,
     HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
     MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKPATTERN,
     SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -36,9 +37,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_DISABLED,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::w;
 
@@ -55,6 +56,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
 pub const WM_APP_DOCK_IPC: u32 = 0x8000 + 32;
 const HEARTBEAT_TIMER_ID: usize = 2;
+const AUTO_HIDE_TIMER_ID: usize = 3;
 
 /// Thread-safe handle allowing background IPC threads to wake the Dock UI loop.
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +90,14 @@ pub enum DockWindowEvent {
         screen_y: i32,
     },
     ContextMenuSelected(ContextMenuAction),
+    /// Emitted whenever the Dock right-click menu closes (whether an item was chosen or dismissed).
+    ContextMenuClosed,
+    /// Cursor entered the invisible bottom-edge reveal trigger strip while auto-hidden.
+    HotEdgeEnter,
+    /// Cursor left the bottom-edge reveal trigger strip.
+    HotEdgeLeave,
+    /// One-shot auto-hide dwell or hide-grace timer fired.
+    AutoHideTimer,
     AnimationTick,
     LiveFrameReady,
     HeartbeatTick,
@@ -109,6 +119,7 @@ pub enum ContextMenuAction {
     ToggleTheme,
     OpenSettings,
     ToggleReplaceTaskbar,
+    ToggleAutoHide,
     ToggleAutostart,
     ExitShell,
 }
@@ -118,6 +129,7 @@ pub enum ContextMenuAction {
 pub struct ContextMenuState {
     pub item_state: Option<(bool, bool)>,
     pub replace_taskbar: bool,
+    pub auto_hide: bool,
     pub autostart_enabled: bool,
 }
 
@@ -611,6 +623,9 @@ pub struct LayeredDockWindow {
     dib: Option<LayeredDib>,
     vsync_pacer: DwmVsyncPacer,
     scene_animating: bool,
+    visual_hidden: bool,
+    hot_edge_active: bool,
+    hot_edge_tracking: bool,
     saved_thread_priority: Option<i32>,
     tracking_mouse_leave: bool,
     pending_context_menu: Option<PendingContextMenu>,
@@ -788,6 +803,9 @@ impl LayeredDockWindow {
             dib: None,
             vsync_pacer,
             scene_animating: false,
+            visual_hidden: false,
+            hot_edge_active: false,
+            hot_edge_tracking: false,
             saved_thread_priority: None,
             tracking_mouse_leave: false,
             pending_context_menu: None,
@@ -893,9 +911,183 @@ impl LayeredDockWindow {
         }
     }
 
+    pub fn is_context_menu_open(&self) -> bool {
+        self.context_menu_open
+    }
+
+    pub fn is_visual_hidden(&self) -> bool {
+        self.visual_hidden
+    }
+
+    pub fn is_hot_edge_hovered(&self) -> bool {
+        self.hot_edge_active && self.hot_edge_tracking
+    }
+
+    /// Shows or hides the Dock visual surface (`SW_HIDE` / `SW_SHOWNOACTIVATE`) and pauses live
+    /// backdrop capture notifications while hidden so auto-hidden idle uses 0% GPU/CPU.
+    pub fn set_visual_hidden(&mut self, hidden: bool) {
+        if self.visual_hidden == hidden {
+            return;
+        }
+        self.visual_hidden = hidden;
+        if hidden {
+            // SAFETY: Hides only our own non-interactive visual Dock HWND.
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        } else {
+            // SAFETY: Re-shows our visual Dock HWND topmost without stealing focus.
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        self.update_capture_suppression();
+        self.refresh_pacer();
+    }
+
+    /// Installs a thin invisible bottom-edge trigger strip on `input_hwnd` while the Dock is
+    /// auto-hidden, leaving the rest of the desktop 100% click-through.
+    pub fn set_hot_edge_strip(&mut self, strip: ScreenRect) {
+        if strip.is_empty() {
+            return;
+        }
+        let switched = !self.hot_edge_active;
+        self.hot_edge_active = true;
+        if switched {
+            self.hot_edge_tracking = false;
+            self.tracking_mouse_leave = false;
+            self.hit_region.installed.clear();
+            // SAFETY: Removes any prior custom pill region so the entire thin strip receives hits.
+            unsafe {
+                let _ = SetWindowRgn(self.input_hwnd, None, false);
+            }
+        }
+        if switched || strip != self.last_input_rect {
+            // SAFETY: Places our invisible input HWND flush along the bottom trigger strip.
+            if unsafe {
+                SetWindowPos(
+                    self.input_hwnd,
+                    Some(HWND_TOPMOST),
+                    strip.x,
+                    strip.y,
+                    strip.width.max(1),
+                    strip.height.max(1),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            }
+            .is_ok()
+            {
+                self.last_input_rect = strip;
+            }
+        }
+    }
+
+    /// Exits hot-edge strip mode so normal Dock hit-region installation takes over.
+    pub fn clear_hot_edge_strip(&mut self) {
+        if self.hot_edge_active {
+            self.hot_edge_active = false;
+            self.hot_edge_tracking = false;
+            self.tracking_mouse_leave = false;
+        }
+    }
+
+    /// Arms a one-shot auto-hide dwell or hide-grace timer (`AUTO_HIDE_TIMER_ID`).
+    pub fn schedule_auto_hide_timer(&self, delay_ms: u32) {
+        // SAFETY: Sets a timer owned by our Dock HWND.
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), AUTO_HIDE_TIMER_ID, delay_ms.max(16), None);
+        }
+    }
+
+    /// Cancels any pending one-shot auto-hide timer.
+    pub fn cancel_auto_hide_timer(&self) {
+        // SAFETY: Cancels our own timer if armed.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), AUTO_HIDE_TIMER_ID);
+        }
+    }
+
+    /// Computes the invisible bottom-edge hot-strip rectangle for an anchor area and DPI scale.
+    pub fn compute_hot_edge_strip(anchor: ScreenRect, dpi_scale: f32) -> ScreenRect {
+        let strip_h = (3.0 * dpi_scale).round().clamp(2.0, 6.0) as i32;
+        let corner_pad = if anchor.width > 160 {
+            (16.0 * dpi_scale).round() as i32
+        } else {
+            0
+        };
+        let x = anchor.x + corner_pad;
+        let w = (anchor.width - corner_pad * 2).max(1);
+        ScreenRect::new(x, anchor.bottom() - strip_h, w, strip_h)
+    }
+
+    /// Current mouse pointer position in physical screen coordinates.
+    pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        // SAFETY: Standard read-only Win32 cursor query.
+        unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+    }
+
+    /// Returns `true` when the active foreground window is a borderless/exclusive fullscreen app
+    /// covering `screen_rect` (so games and fullscreen videos do not trigger auto-hide reveals).
+    pub fn is_foreground_fullscreen_on(screen_rect: ScreenRect, shell_pid: u32) -> bool {
+        if screen_rect.is_empty() {
+            return false;
+        }
+        // SAFETY: Read-only Win32 queries against the current foreground window.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == 0 || pid == shell_pid {
+                return false;
+            }
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(fg, &mut cls_buf).max(0) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+            ) {
+                return false;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(fg, &mut rc).is_err() {
+                return false;
+            }
+            let win_rc = ScreenRect::new(
+                rc.left,
+                rc.top,
+                (rc.right - rc.left).max(0),
+                (rc.bottom - rc.top).max(0),
+            );
+            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+            is_borderless_fullscreen_rect(win_rc, screen_rect, style)
+        }
+    }
+
     fn position_visual(&mut self, rect: ScreenRect) {
         if rect != self.last_visual_rect {
             self.last_visual_rect = rect;
+            let flags = if self.visual_hidden {
+                SWP_NOACTIVATE
+            } else {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            };
             // SAFETY: Updates visual canvas geometry without stealing focus.
             unsafe {
                 let _ = SetWindowPos(
@@ -905,7 +1097,7 @@ impl LayeredDockWindow {
                     rect.y,
                     rect.width.max(1),
                     rect.height.max(1),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    flags,
                 );
             }
         }
@@ -919,6 +1111,7 @@ impl LayeredDockWindow {
         radius: f32,
         extra_rects: &[[f32; 4]],
     ) {
+        self.clear_hot_edge_strip();
         let canvas = self.last_visual_rect;
         if canvas.is_empty() {
             return;
@@ -955,6 +1148,7 @@ impl LayeredDockWindow {
 
     /// Positions the input HWND and installs the shape of the last rendered frame.
     pub fn set_interactive_rect(&mut self, rect: ScreenRect) {
+        self.clear_hot_edge_strip();
         let canvas = self.last_visual_rect;
         if !rect.is_empty()
             && let Some(&[left, top, right, bottom]) = self.hit_region.pending.get(4..8)
@@ -1103,18 +1297,23 @@ impl LayeredDockWindow {
     /// while animating and sleep at 0.00% CPU when settled.
     pub fn set_animating(&mut self, animating: bool) {
         self.scene_animating = animating;
-        if let Some(glass) = &self.gpu_glass {
-            glass.set_suppress_live_notify(animating);
-        }
+        self.update_capture_suppression();
         self.refresh_pacer();
+    }
+
+    fn update_capture_suppression(&self) {
+        if let Some(glass) = &self.gpu_glass {
+            glass.set_suppress_live_notify(self.scene_animating || self.visual_hidden);
+        }
     }
 
     fn refresh_pacer(&mut self) {
         let animating = self.scene_animating
-            || self
-                .gpu_glass
-                .as_ref()
-                .is_some_and(|glass| glass.needs_animation());
+            || (!self.visual_hidden
+                && self
+                    .gpu_glass
+                    .as_ref()
+                    .is_some_and(|glass| glass.needs_animation()));
         self.vsync_pacer.set_active(animating);
 
         // Centralize UI thread priority boost so Dock animations and context menus never fight
@@ -1238,6 +1437,7 @@ impl LayeredDockWindow {
                 if let Some(action) = action {
                     handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
                 }
+                handler.on_event(window, DockWindowEvent::ContextMenuClosed);
             }
         }
 
@@ -1268,6 +1468,7 @@ impl PendingContextMenu {
         const CMD_AUTOSTART: u32 = 1006;
         const CMD_EXIT: u32 = 1007;
         const CMD_SETTINGS: u32 = 1008;
+        const CMD_AUTO_HIDE: u32 = 1009;
 
         let mut entries = Vec::with_capacity(10);
         if let Some((is_pinned, is_running)) = state.item_state {
@@ -1309,6 +1510,14 @@ impl PendingContextMenu {
             icon: GlassMenuIcon::Taskbar,
             shortcut_text: None,
             checked: state.replace_taskbar,
+            destructive: false,
+        });
+        entries.push(GlassMenuEntry::Item {
+            id: CMD_AUTO_HIDE,
+            label: "Automatically Hide Dock".to_string(),
+            icon: GlassMenuIcon::AutoHide,
+            shortcut_text: None,
+            checked: state.auto_hide,
             destructive: false,
         });
         entries.push(GlassMenuEntry::Item {
@@ -1362,6 +1571,7 @@ impl PendingContextMenu {
             CMD_THEME => Some(ContextMenuAction::ToggleTheme),
             CMD_SETTINGS => Some(ContextMenuAction::OpenSettings),
             CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
+            CMD_AUTO_HIDE => Some(ContextMenuAction::ToggleAutoHide),
             CMD_AUTOSTART => Some(ContextMenuAction::ToggleAutostart),
             CMD_EXIT => Some(ContextMenuAction::ExitShell),
             _ => None,
@@ -1389,6 +1599,7 @@ impl Drop for LayeredDockWindow {
             // SAFETY: Stops timers and destroys the owned Win32 window.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), HEARTBEAT_TIMER_ID);
+                let _ = KillTimer(Some(self.hwnd), AUTO_HIDE_TIMER_ID);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -1576,6 +1787,9 @@ unsafe extern "system" fn dock_wnd_proc(
             if hwnd != ctx.window.input_hwnd {
                 return LRESULT(HTTRANSPARENT as isize);
             }
+            if ctx.window.hot_edge_active {
+                return LRESULT(HTCLIENT as isize);
+            }
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut pt = POINT { x: sx, y: sy };
@@ -1599,6 +1813,14 @@ unsafe extern "system" fn dock_wnd_proc(
                     ctx.window.tracking_mouse_leave = true;
                 }
             }
+            if ctx.window.hot_edge_active {
+                if !ctx.window.hot_edge_tracking {
+                    ctx.window.hot_edge_tracking = true;
+                    ctx.handler
+                        .on_event(ctx.window, DockWindowEvent::HotEdgeEnter);
+                }
+                return LRESULT(0);
+            }
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
@@ -1609,12 +1831,21 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_MOUSELEAVE => {
             ctx.window.tracking_mouse_leave = false;
+            if ctx.window.hot_edge_active {
+                ctx.window.hot_edge_tracking = false;
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::HotEdgeLeave);
+                return LRESULT(0);
+            }
             ctx.window.release_glass_pointer();
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::MouseLeave);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
+            if ctx.window.hot_edge_active {
+                return LRESULT(0);
+            }
             ctx.window.mouse_down = true;
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1631,6 +1862,9 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            if ctx.window.hot_edge_active {
+                return LRESULT(0);
+            }
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
@@ -1661,6 +1895,9 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
+            if ctx.window.hot_edge_active {
+                return LRESULT(0);
+            }
             if ctx.window.press_target.take().is_some() {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::LeftRelease);
@@ -1685,6 +1922,14 @@ unsafe extern "system" fn dock_wnd_proc(
             if wparam.0 == HEARTBEAT_TIMER_ID {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::HeartbeatTick);
+            } else if wparam.0 == AUTO_HIDE_TIMER_ID {
+                // One-shot timer: stop before invoking handler (which may re-arm it).
+                // SAFETY: Kills our own timer on `hwnd`.
+                unsafe {
+                    let _ = KillTimer(Some(ctx.window.hwnd), AUTO_HIDE_TIMER_ID);
+                }
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::AutoHideTimer);
             }
             return LRESULT(0);
         }
@@ -1785,6 +2030,16 @@ unsafe extern "system" fn dock_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn is_borderless_fullscreen_rect(win_rc: ScreenRect, screen_rect: ScreenRect, style: u32) -> bool {
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_frame = (style & WS_THICKFRAME.0) != 0;
+    let covers_screen = win_rc.x <= screen_rect.x + 2
+        && win_rc.y <= screen_rect.y + 2
+        && win_rc.right() >= screen_rect.right() - 2
+        && win_rc.bottom() >= screen_rect.bottom() - 2;
+    covers_screen && (!has_caption || !has_frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1871,5 +2126,25 @@ mod tests {
                 "noise={noise}"
             );
         }
+    }
+
+    #[test]
+    fn hot_edge_strip_sits_flush_at_bottom_with_corner_margins() {
+        let strip = LayeredDockWindow::compute_hot_edge_strip(ScreenRect::new(0, 0, 1920, 1080), 1.0);
+        assert_eq!(strip, ScreenRect::new(16, 1077, 1888, 3));
+
+        let hidpi = LayeredDockWindow::compute_hot_edge_strip(ScreenRect::new(0, 0, 3840, 2160), 2.0);
+        assert_eq!(hidpi, ScreenRect::new(32, 2154, 3776, 6));
+    }
+
+    #[test]
+    fn borderless_fullscreen_helper_ignores_captioned_windows() {
+        let screen = ScreenRect::new(0, 0, 1920, 1080);
+        assert!(is_borderless_fullscreen_rect(screen, screen, 0));
+        assert!(!is_borderless_fullscreen_rect(
+            screen,
+            screen,
+            WS_CAPTION.0 | WS_THICKFRAME.0
+        ));
     }
 }
