@@ -24,21 +24,20 @@ mod windows_app {
 
     use anyhow::Context;
     use platform_windows::{
-        ContextMenuAction, ContextMenuState, DockIpcServer, DockWindowEvent, DockWindowHandler,
-        EmergencyHotkeyGuard, GlassBackdropContext, GpuDockIcon, GpuDockOverlay, LayeredDockWindow,
+        BarItemJob, ContextMenuAction, ContextMenuState, DockIpcServer, DockWindowEvent,
+        DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay, LayeredDockWindow,
         MonitorEntry, PreferencesDraft, SingleInstanceGuard, SpotlightHotkeyGuard,
-        TaskbarReplacementGuard, TopBarEffect, TopBarSessionContext, TopMenuBarHost,
+        SystemStatusWorker, TaskbarReplacementGuard, TopBarEffect, TopBarModalJob, TopMenuBarHost,
         Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
-        WinEventHookGuard, all_monitors_metrics, enable_per_monitor_v2, is_autostart_enabled,
-        open_shell_target, primary_monitor_metrics, probe_monitors_window_context,
-        query_battery_status, query_network_status, resolve_active_app, run_preferences_modal,
-        run_probe_dwm_visual, run_spotlight_dialog, run_top_bar_item_session,
-        set_autostart_enabled, system_prefers_24h_clock, system_ui_language,
+        WinEventHookGuard, WindowTopSettleAnimator, all_monitors_metrics, enable_per_monitor_v2,
+        is_autostart_enabled, open_shell_target, primary_monitor_metrics,
+        probe_monitors_window_context, query_battery_status_fast, resolve_active_app,
+        run_probe_dwm_visual, set_autostart_enabled, system_prefers_24h_clock, system_ui_language,
     };
     use shell_core::{
         ActiveAppInfo, BatteryStatus, DockCommand, DockConfig, DockModel, DockTheme,
-        DockThemeMode, Language, MenuBarConfig, MonitorMetrics, NetworkStatus, ScreenRect,
-        TopBarItemId, WindowId, WindowInfo,
+        DockThemeMode, Language, MenuBarConfig, MonitorMetrics, NetworkStatus, PowerMode,
+        ScreenRect, TopBarItemId, WindowId, WindowInfo,
     };
     use shell_ipc::{DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message};
     use shell_ports::{AppBarHost, AppLauncher, PortError, WindowTracker};
@@ -312,6 +311,9 @@ mod windows_app {
         last_windows: Vec<WindowInfo>,
         battery: BatteryStatus,
         network: NetworkStatus,
+        status_worker: SystemStatusWorker,
+        window_settle: WindowTopSettleAnimator,
+        drag_started_at: Option<Instant>,
         pending_modal: Option<DeferredTopBarModal>,
         spotlight_hotkey: Option<SpotlightHotkeyGuard>,
         tracker: Win32WindowTracker,
@@ -476,8 +478,27 @@ mod windows_app {
             }
         }
 
+        fn is_dragging_window(&mut self) -> bool {
+            if let Some(started) = self.drag_started_at {
+                // Safety auto-expiry in case a dragged app crashes before sending MOVESIZEEND.
+                if started.elapsed() >= Duration::from_secs(15) {
+                    self.drag_started_at = None;
+                    return false;
+                }
+                true
+            } else {
+                false
+            }
+        }
+
         fn rebuild_top_bars(&mut self, window: &mut LayeredDockWindow) {
             self.monitors = all_monitors_metrics();
+            self.window_settle.cancel_all();
+            let cap = window.capture_source();
+            // Clear existing bars (releasing any old `ABE_TOP` AppBars) BEFORE adjusting work area
+            // so `replace_taskbar = true` (`SPI_SETWORKAREA`) and `replace_taskbar = false`
+            // (`ABE_TOP` AppBar) NEVER overlap or fight Explorer!
+            self.top_bar.destroy_all();
             self.taskbar.apply_desktop_work_areas(
                 &self.monitors,
                 self.replace_taskbar,
@@ -485,15 +506,17 @@ mod windows_app {
                 self.menu_bar_cfg.multi_monitor,
                 MENU_BAR_HEIGHT_DIP,
             );
-            self.monitor = primary_monitor_metrics();
-            let cap = window.capture_source();
+            // Silent `SPI_SETWORKAREA` (`flags = 0`, zero broadcast) manages `rcWork` cleanly in
+            // BOTH modes without registering a Win32 AppBar that fights Windows 11 Explorer!
             self.top_bar.rebuild_monitors(
                 &self.monitors,
                 &self.menu_bar_cfg,
                 window.hwnd(),
                 window.dcomp_ctx(),
                 cap.as_ref(),
+                false,
             );
+            self.monitor = primary_monitor_metrics();
             window.set_menubar_status_timer(self.menu_bar_cfg.enabled);
             if self.menu_bar_cfg.enabled {
                 let (_, next_ms) = self
@@ -918,7 +941,8 @@ mod windows_app {
                         self.battery,
                         &self.network,
                     );
-                    let still_moving = dock_moving || bar_moving;
+                    let settle_moving = self.window_settle.step();
+                    let still_moving = dock_moving || bar_moving || settle_moving;
                     let work_us = now.elapsed().as_micros() as u64;
                     self.anim_telemetry.record(now, work_us);
                     if !still_moving {
@@ -1149,13 +1173,36 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::WindowsDirty => {
-                    self.taskbar.enforce_hidden_if_unfocused();
+                    let dragging = self.is_dragging_window();
+                    self.taskbar.enforce_hidden_if_unfocused(dragging);
                     window.refresh_live_capture();
                     if self.sync_windows() {
                         if self.ui.is_animating() {
                             self.wake_animation(window);
                         }
                         self.render_and_present(window);
+                    }
+                    self.update_top_bar_window_context(window);
+                }
+                DockWindowEvent::WindowMoveSizeStart(hwnd_raw) => {
+                    self.drag_started_at = Some(Instant::now());
+                    self.window_settle.cancel_for(hwnd_raw);
+                }
+                DockWindowEvent::WindowMoveSizeEnd(hwnd_raw) => {
+                    self.drag_started_at = None;
+                    if !self.top_bar.is_empty() {
+                        let bars: Vec<(isize, ScreenRect, ScreenRect)> = self
+                            .top_bar
+                            .bars
+                            .iter()
+                            .map(|b| (b.monitor.hmon_raw, b.monitor.metrics.screen_rect, b.rect))
+                            .collect();
+                        if self
+                            .window_settle
+                            .on_window_released(hwnd_raw, &bars, self.shell_pid)
+                        {
+                            self.wake_animation(window);
+                        }
                     }
                     self.update_top_bar_window_context(window);
                 }
@@ -1179,11 +1226,17 @@ mod windows_app {
                 }
                 DockWindowEvent::MenuBarStatusTick => {
                     if !self.top_bar.is_empty() {
-                        let next_bat = query_battery_status();
-                        let next_net = query_network_status(false);
-                        let changed = next_bat != self.battery || next_net.kind != self.network.kind;
-                        self.battery = next_bat;
-                        self.network = next_net;
+                        // Non-blocking background refresh on MTA worker (0.001 ms on UI thread!).
+                        self.status_worker.request_basic_refresh();
+                    }
+                }
+                DockWindowEvent::SystemStatusReady => {
+                    if !self.top_bar.is_empty() {
+                        let snap = self.status_worker.snapshot();
+                        let changed =
+                            snap.battery != self.battery || snap.network.kind != self.network.kind;
+                        self.battery = snap.battery;
+                        self.network = snap.network;
                         if changed {
                             self.top_bar.relayout_all(
                                 self.resolved_lang(),
@@ -1194,6 +1247,25 @@ mod windows_app {
                             self.top_bar
                                 .present_all(&self.theme, self.battery, &self.network);
                         }
+                    }
+                }
+                DockWindowEvent::MenuBarAppBarPosChanged { monitor_idx } => {
+                    // Only active when `replace_taskbar == false`; never call `SPI_SETWORKAREA` here!
+                    if !self.replace_taskbar
+                        && let Some(bar) = self.top_bar.bars.get_mut(monitor_idx)
+                    {
+                        bar.reassert_appbar();
+                    }
+                }
+                DockWindowEvent::MenuBarSetActive { monitor_idx, active } => {
+                    let mut wake = false;
+                    if let Some(bar) = self.top_bar.bars.get_mut(monitor_idx) {
+                        bar.ui.set_focus_state(active, active, true, &bar.layout);
+                        wake = bar.ui.is_animating();
+                        bar.present(&self.theme, self.battery, &self.network);
+                    }
+                    if wake {
+                        self.wake_animation(window);
                     }
                 }
                 DockWindowEvent::MenuBarMouseMove {
@@ -1297,121 +1369,96 @@ mod windows_app {
             }
         }
 
-        fn on_deferred_top_bar(&mut self, window: &mut LayeredDockWindow) {
-            let Some(modal) = self.pending_modal.take() else {
-                return;
-            };
-            let cap = window.capture_source();
-            let backdrop = GlassBackdropContext {
-                dcomp_ctx: window.dcomp_ctx().map(|rc| rc.as_ref()),
-                capture_source: cap.as_ref(),
-                host_backdrop: None,
-                liquid_droplet: false,
-            };
+        fn take_top_bar_modal(&mut self, window: &mut LayeredDockWindow) -> Option<TopBarModalJob> {
+            let modal = self.pending_modal.take()?;
+            let dcomp_ctx = window.dcomp_ctx().cloned();
+            let capture_source = window.capture_source();
             let lang = self.resolved_lang();
             let use_24h = self.resolved_24h();
+            let snap = self.status_worker.snapshot();
 
-            let effect = match modal {
+            match modal {
                 DeferredTopBarModal::Spotlight => {
-                    let primary = self
-                        .monitors
-                        .first()
-                        .copied()
-                        .unwrap_or(MonitorEntry {
-                            metrics: self.monitor,
-                            is_primary: true,
-                            hmon_raw: 0,
-                        });
-                    run_spotlight_dialog(
-                        primary,
-                        &self.theme,
+                    let primary = self.monitors.first().copied().unwrap_or(MonitorEntry {
+                        metrics: self.monitor,
+                        is_primary: true,
+                        hmon_raw: 0,
+                    });
+                    self.status_worker
+                        .request_spotlight_refresh(self.model.pinned().to_vec(), lang);
+                    Some(TopBarModalJob::Spotlight {
+                        monitor: primary,
+                        theme: self.theme.clone(),
                         lang,
-                        self.model.pinned(),
-                        backdrop,
-                    )
+                        spotlight_catalog: snap.spotlight_catalog,
+                        dcomp_ctx,
+                        capture_source,
+                    })
                 }
                 DeferredTopBarModal::Preferences => {
-                    let primary = self
-                        .monitors
-                        .first()
-                        .copied()
-                        .unwrap_or(MonitorEntry {
-                            metrics: self.monitor,
-                            is_primary: true,
-                            hmon_raw: 0,
-                        });
-                    let initial = PreferencesDraft {
-                        theme_mode: self.theme.mode,
-                        menu_bar: self.menu_bar_cfg.clone(),
-                        replace_taskbar: self.replace_taskbar,
-                        autostart: is_autostart_enabled(),
-                    };
-                    let next = run_preferences_modal(
-                        primary,
-                        &self.theme,
+                    let primary = self.monitors.first().copied().unwrap_or(MonitorEntry {
+                        metrics: self.monitor,
+                        is_primary: true,
+                        hmon_raw: 0,
+                    });
+                    Some(TopBarModalJob::Preferences {
+                        monitor: primary,
+                        theme: self.theme.clone(),
                         lang,
-                        initial.clone(),
-                        backdrop,
-                    );
-                    if next != initial {
-                        TopBarEffect::ApplyPreferences(next)
-                    } else {
-                        TopBarEffect::None
-                    }
+                        initial: PreferencesDraft {
+                            theme_mode: self.theme.mode,
+                            menu_bar: self.menu_bar_cfg.clone(),
+                            replace_taskbar: self.replace_taskbar,
+                            autostart: is_autostart_enabled(),
+                        },
+                        dcomp_ctx,
+                        capture_source,
+                    })
                 }
                 DeferredTopBarModal::Item {
                     monitor_idx,
                     item_id,
                 } => {
-                    let Some((monitor, scrub_targets)) = self
+                    let (monitor, scrub_targets) = self
                         .top_bar
                         .bars
                         .get(monitor_idx)
-                        .map(|b| (b.monitor, b.scrub_targets()))
-                    else {
-                        return;
-                    };
-                    let ctx = TopBarSessionContext {
+                        .map(|b| (b.monitor, b.scrub_targets()))?;
+                    // Kick async background refreshes so subsequent panel opens are always fresh.
+                    self.status_worker.request_network_scan();
+                    self.status_worker
+                        .request_control_center_refresh(monitor.hmon_raw, lang);
+                    Some(TopBarModalJob::BarItem(Box::new(BarItemJob {
+                        monitor_idx,
+                        initial_item: item_id,
+                        notify_hwnd_raw: window.hwnd().0 as isize,
                         monitor,
-                        theme: &self.theme,
+                        theme: self.theme.clone(),
                         lang,
                         use_24h,
                         gpu_active: window.has_gpu_glass(),
-                        active_app: &self.active_app,
-                        all_windows: &self.last_windows,
+                        active_app: self.active_app.clone(),
+                        all_windows: self.last_windows.clone(),
                         shell_pid: self.shell_pid,
-                        pinned_apps: self.model.pinned(),
-                        menu_bar_cfg: &self.menu_bar_cfg,
+                        pinned_apps: self.model.pinned().to_vec(),
+                        menu_bar_cfg: self.menu_bar_cfg.clone(),
                         replace_taskbar: self.replace_taskbar,
                         autostart: is_autostart_enabled(),
-                        battery: self.battery,
-                        network: &self.network,
-                        scrub_targets: &scrub_targets,
-                        backdrop,
-                    };
-                    let top_bar_bars = &mut self.top_bar.bars;
-                    let theme_ref = &self.theme;
-                    let bat = self.battery;
-                    let net_ref = &self.network;
-                    run_top_bar_item_session(item_id, &ctx, |active_opt| {
-                        if let Some(bar) = top_bar_bars.get_mut(monitor_idx) {
-                            bar.ui.set_focus_state(
-                                active_opt,
-                                active_opt,
-                                true,
-                                &bar.layout,
-                            );
-                            // Snap pill cleanly during modal scrub so highlight tracks cursor instantly!
-                            for _ in 0..18 {
-                                bar.ui.step(1.0 / 120.0);
-                            }
-                            bar.present(theme_ref, bat, net_ref);
-                        }
-                    })
+                        battery: snap.battery,
+                        network: snap.network,
+                        control_center: snap.control_center,
+                        spotlight_catalog: snap.spotlight_catalog,
+                        scrub_targets,
+                        dcomp_ctx,
+                        capture_source,
+                    })))
                 }
-            };
+            }
+        }
 
+        fn finish_top_bar_modal(&mut self, window: &mut LayeredDockWindow, effect: TopBarEffect) {
             self.apply_top_bar_effect(effect, window);
+            self.status_worker.request_basic_refresh();
             if self.top_bar.any_animating() {
                 self.wake_animation(window);
             }
@@ -1460,8 +1507,8 @@ mod windows_app {
         model.sync_windows(&initial_windows, shell_pid);
         let active_app = resolve_active_app(&initial_windows, None, shell_pid);
         let last_active_hwnd = active_app.hwnd;
-        let battery = query_battery_status();
-        let network = query_network_status(false);
+        let battery = query_battery_status_fast(PowerMode::Balanced);
+        let network = NetworkStatus::default();
 
         // Hide Windows taskbar(s), reserve top menu bar work area across enabled monitors, and
         // spawn 0%-CPU `shell-recovery.exe --watch-pid` failsafe (restored on exit/logoff/crash!).
@@ -1535,6 +1582,14 @@ mod windows_app {
         let menu_styler = Win32MenuStylerGuard::install(theme.mode.is_dark());
         let (ipc_tx, ipc_rx) = mpsc::channel();
         let _ipc_server = DockIpcServer::start(ipc_tx, window.ipc_wake_handle());
+        let initial_hmon = monitors.first().map_or(0, |m| m.hmon_raw);
+        let initial_lang = menu_bar_cfg.language.resolve(system_lang);
+        let status_worker = SystemStatusWorker::spawn(
+            window.hwnd(),
+            initial_hmon,
+            initial_lang,
+            model.pinned().to_vec(),
+        );
 
         let pixel_count = if window.has_gpu_glass() {
             0
@@ -1563,6 +1618,9 @@ mod windows_app {
             last_windows: initial_windows,
             battery,
             network,
+            status_worker,
+            window_settle: WindowTopSettleAnimator::new(),
+            drag_started_at: None,
             pending_modal: None,
             spotlight_hotkey,
             tracker,
@@ -1593,8 +1651,9 @@ mod windows_app {
         //    so the very first hover & right-click are 100% page-fault free!) and enter event loop.
         app.render_and_present(&mut window);
         diag_log(&format!(
-            "started: monitor={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} gpu_icons={}",
+            "started: monitor={:?} work_area={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} gpu_icons={}",
             app.monitor.screen_rect,
+            app.monitor.work_area,
             app.window_rect,
             app.model.items().len(),
             window.is_dcomp_active(),

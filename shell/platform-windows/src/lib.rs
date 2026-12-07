@@ -102,8 +102,8 @@ pub use icons::Win32IconProvider;
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
 pub use menu_bar_controller::{
-    TopBarEffect, TopBarSessionContext, run_preferences_modal, run_spotlight_dialog,
-    run_top_bar_item_session,
+    BarItemJob, TopBarEffect, TopBarModalJob, TopBarSessionContext, run_preferences_modal,
+    run_spotlight_dialog, run_top_bar_item_session,
 };
 #[cfg(windows)]
 pub use menu_bar_window::{BarScrubTarget, MonitorMenuBar, TopMenuBarHost};
@@ -115,8 +115,9 @@ pub use probe_dwm_visual::run_probe_dwm_visual;
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
 pub use system_status::{
-    open_shell_target, probe_monitors_window_context, query_battery_status, query_network_status,
-    resolve_active_app,
+    SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator, open_shell_target,
+    probe_monitors_window_context, query_battery_status, query_battery_status_fast,
+    query_network_status, resolve_active_app,
 };
 #[cfg(windows)]
 pub use taskbar::{TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled};

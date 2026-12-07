@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use shell_core::{DockTheme, Language, ScreenRect, ui_strings};
+use shell_core::{DockTheme, Language, ScreenRect, TopBarItemId, ui_strings};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -45,11 +45,18 @@ use crate::dock_capture::CaptureSource;
 use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu_with_capture};
 use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
-use crate::menu_bar_window::{
-    MENUBAR_EV_CLICK, MENUBAR_EV_LEAVE, MENUBAR_EV_LIVE_FRAME, MENUBAR_EV_MOVE,
-    WM_APP_MENUBAR_EVENT,
+use crate::menu_bar_controller::{
+    TopBarEffect, TopBarModalJob, WM_APP_MENUBAR_SET_ACTIVE, decode_top_bar_item,
 };
-use crate::tracker::WM_APP_WINDOWS_DIRTY;
+use crate::menu_bar_window::{
+    MENUBAR_EV_APPBAR_POSCHANGED, MENUBAR_EV_CLICK, MENUBAR_EV_LEAVE, MENUBAR_EV_LIVE_FRAME,
+    MENUBAR_EV_MOVE, WM_APP_MENUBAR_EVENT,
+};
+use crate::system_status::WM_APP_STATUS_READY;
+use crate::tracker::{
+    WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOWS_DIRTY,
+    clear_windows_dirty_pending,
+};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
@@ -89,12 +96,15 @@ pub enum DockWindowEvent {
     LiveFrameReady,
     HeartbeatTick,
     WindowsDirty,
+    WindowMoveSizeStart(isize),
+    WindowMoveSizeEnd(isize),
     IpcWake,
     DisplayOrWallpaperChanged,
     EmergencyExitHotkey,
     SpotlightHotkey,
     ClockMinuteTick,
     MenuBarStatusTick,
+    SystemStatusReady,
     MenuBarMouseMove {
         monitor_idx: usize,
         local_x: f32,
@@ -110,6 +120,13 @@ pub enum DockWindowEvent {
     },
     MenuBarLiveFrame {
         monitor_idx: usize,
+    },
+    MenuBarAppBarPosChanged {
+        monitor_idx: usize,
+    },
+    MenuBarSetActive {
+        monitor_idx: usize,
+        active: Option<TopBarItemId>,
     },
     CloseRequested,
 }
@@ -152,8 +169,12 @@ struct PendingContextMenu {
 pub trait DockWindowHandler {
     fn hit_test_interactive(&self, local_x: f32, local_y: f32) -> bool;
     fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent);
-    /// Invoked outside `DispatchMessageW` whenever a deferred modal top-bar popup/dialog is queued.
-    fn on_deferred_top_bar(&mut self, _window: &mut LayeredDockWindow) {}
+    /// Extracts a self-contained modal top-bar job to execute OUTSIDE `RefCell` borrow.
+    fn take_top_bar_modal(&mut self, _window: &mut LayeredDockWindow) -> Option<TopBarModalJob> {
+        None
+    }
+    /// Applies the `TopBarEffect` returned after `TopBarModalJob::run()` completes.
+    fn finish_top_bar_modal(&mut self, _window: &mut LayeredDockWindow, _effect: TopBarEffect) {}
 }
 
 /// Reusable 32-bit top-down DIBSection backing `UpdateLayeredWindow` (zero per-frame allocs).
@@ -1138,14 +1159,27 @@ impl LayeredDockWindow {
                     handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
                 }
             }
-            let run_top_bar = {
-                let mut context = ctx.borrow_mut();
-                std::mem::take(&mut context.window.pending_top_bar_modal)
-            };
-            if run_top_bar {
+            let modal_job = {
                 let mut context = ctx.borrow_mut();
                 let WndProcContext { window, handler } = &mut *context;
-                handler.on_deferred_top_bar(window);
+                if std::mem::take(&mut window.pending_top_bar_modal) && !window.context_menu_open {
+                    let job = handler.take_top_bar_modal(window);
+                    if job.is_some() {
+                        window.context_menu_open = true;
+                    }
+                    job
+                } else {
+                    None
+                }
+            };
+            if let Some(job) = modal_job {
+                // Runs completely OUTSIDE `ctx.borrow_mut()` so Dock/bar/hotkey messages pump
+                // cleanly during modal top-bar menus & panels with ZERO re-entrancy stalls!
+                let effect = job.run();
+                let mut context = ctx.borrow_mut();
+                let WndProcContext { window, handler } = &mut *context;
+                window.context_menu_open = false;
+                handler.finish_top_bar_modal(window, effect);
             }
         }
 
@@ -1348,7 +1382,7 @@ unsafe extern "system" fn dock_wnd_proc(
     let cell = unsafe { &*(raw as *const RefCell<WndProcContext<'_>>) };
     let Ok(mut context) = cell.try_borrow_mut() else {
         // SetWindowPos and other synchronous Win32 calls may reenter the window procedure.
-        if matches!(msg, WM_APP_LIVE_FRAME | WM_APP_ANIM_VSYNC) {
+        if matches!(msg, WM_APP_LIVE_FRAME | WM_APP_ANIM_VSYNC | WM_APP_WINDOWS_DIRTY) {
             // The producer coalesces this message until the UI consumes it.
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
@@ -1482,8 +1516,29 @@ unsafe extern "system" fn dock_wnd_proc(
                     ctx.window,
                     DockWindowEvent::MenuBarLiveFrame { monitor_idx },
                 ),
+                MENUBAR_EV_APPBAR_POSCHANGED => ctx.handler.on_event(
+                    ctx.window,
+                    DockWindowEvent::MenuBarAppBarPosChanged { monitor_idx },
+                ),
                 _ => {}
             }
+            return LRESULT(0);
+        }
+        WM_APP_STATUS_READY => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::SystemStatusReady);
+            return LRESULT(0);
+        }
+        WM_APP_MENUBAR_SET_ACTIVE => {
+            let monitor_idx = wparam.0;
+            let active = decode_top_bar_item(lparam.0);
+            ctx.handler.on_event(
+                ctx.window,
+                DockWindowEvent::MenuBarSetActive {
+                    monitor_idx,
+                    active,
+                },
+            );
             return LRESULT(0);
         }
         WM_APP_ANIM_VSYNC => {
@@ -1503,8 +1558,19 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_APP_WINDOWS_DIRTY => {
+            clear_windows_dirty_pending();
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::WindowsDirty);
+            return LRESULT(0);
+        }
+        WM_APP_WINDOW_MOVESIZE_START => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::WindowMoveSizeStart(lparam.0));
+            return LRESULT(0);
+        }
+        WM_APP_WINDOW_MOVESIZE_END => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::WindowMoveSizeEnd(lparam.0));
             return LRESULT(0);
         }
         WM_APP_DOCK_IPC => {
