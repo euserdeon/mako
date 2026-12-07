@@ -21,6 +21,12 @@ fn main() {
     use std::time::Duration;
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -30,11 +36,14 @@ fn main() {
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, HWND_MESSAGE, PostMessageW,
-        SPI_SETANIMATION, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow,
-        SystemParametersInfoW, WM_CLOSE,
+        ANIMATIONINFO, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
+        GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE,
+        IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SPI_SETANIMATION, SPI_SETDROPSHADOW,
+        SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CLOSE,
+        WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME,
     };
-    use windows::core::{PCWSTR, w};
+    use windows::core::{BOOL, PCWSTR, w};
 
     struct OwnedHandle(HANDLE);
     impl Drop for OwnedHandle {
@@ -126,6 +135,118 @@ fn main() {
                 SPIF_SENDCHANGE,
             )
         };
+    }
+
+    unsafe extern "system" fn reflow_maximized_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let self_pid = lparam.0 as u32;
+        // SAFETY: Read-only Win32 window queries + async `SetWindowPos` on eligible maximized windows.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || !IsZoomed(hwnd).as_bool()
+            {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == self_pid {
+                return BOOL(1);
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf).max(0) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "EdgeUiInputTopWndClass"
+                    | "ApplicationManager_ImmersiveShellWindow"
+            ) {
+                return BOOL(1);
+            }
+            let mut win_rc = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rc).is_err() {
+                return BOOL(1);
+            }
+            if (win_rc.right - win_rc.left) < 120 || (win_rc.bottom - win_rc.top) < 80 {
+                return BOOL(1);
+            }
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return BOOL(1);
+            }
+            let sr = mi.rcMonitor;
+            let wa = mi.rcWork;
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+            let has_frame = (style & WS_THICKFRAME.0) != 0;
+            let covers_screen = win_rc.left <= sr.left + 2
+                && win_rc.top <= sr.top + 2
+                && win_rc.right >= sr.right - 2
+                && win_rc.bottom >= sr.bottom - 2;
+            if covers_screen && (!has_caption || !has_frame) {
+                return BOOL(1);
+            }
+            let mut ext_rc = win_rc;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut ext_rc as *mut RECT).cast::<c_void>(),
+                std::mem::size_of::<RECT>() as u32,
+            );
+            let aligned = (ext_rc.left - wa.left).abs() <= 2
+                && (ext_rc.top - wa.top).abs() <= 2
+                && (ext_rc.right - wa.right).abs() <= 2
+                && (ext_rc.bottom - wa.bottom).abs() <= 2;
+            if aligned {
+                return BOOL(1);
+            }
+            let left_inset = (ext_rc.left - win_rc.left).clamp(0, 24);
+            let top_inset = (ext_rc.top - win_rc.top).clamp(0, 24);
+            let right_inset = (win_rc.right - ext_rc.right).clamp(0, 24);
+            let bottom_inset = (win_rc.bottom - ext_rc.bottom).clamp(0, 24);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                wa.left - left_inset,
+                wa.top - top_inset,
+                (wa.right - wa.left) + left_inset + right_inset,
+                (wa.bottom - wa.top) + top_inset + bottom_inset,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+            );
+        }
+        BOOL(1)
+    }
+
+    fn reflow_maximized_windows_to_live_workareas() {
+        let self_pid = std::process::id() as isize;
+        // SAFETY: Synchronous top-level window enumeration using a scalar PID in `lparam`.
+        unsafe {
+            let _ = EnumWindows(Some(reflow_maximized_enum_proc), LPARAM(self_pid));
+        }
     }
 
     /// Turns Windows' window shadows back on for this session (Mako Shell turns them off).
@@ -226,6 +347,7 @@ fn main() {
         }
         if !workarea_rects.is_empty() {
             restore_work_areas(&workarea_rects);
+            reflow_maximized_windows_to_live_workareas();
         }
         if let Some(min_anim) = restore_min_animate_val {
             restore_min_animate(min_anim);
@@ -313,6 +435,7 @@ fn main() {
     // 3. Ensure all Windows taskbar windows, desktop work area & window animations are restored.
     show_all_taskbars();
     restore_work_areas(&workarea_rects);
+    reflow_maximized_windows_to_live_workareas();
     restore_window_shadows();
     restore_min_animate(restore_min_animate_val.unwrap_or(1));
 

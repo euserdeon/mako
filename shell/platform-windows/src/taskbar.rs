@@ -6,7 +6,13 @@ use std::time::{Duration, Instant};
 
 use shell_core::{MonitorMetrics, ScreenRect};
 use shell_ports::PortError;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -16,12 +22,14 @@ use windows::Win32::UI::Shell::{
     ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible,
-    SPI_SETWORKAREA, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow,
-    ShowWindowAsync,
-    SystemParametersInfoW,
+    EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, IsZoomed, SPI_SETWORKAREA, SW_HIDE, SW_SHOW, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetWindowPos, ShowWindow, ShowWindowAsync, SystemParametersInfoW, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 use crate::dpi::{MonitorEntry, all_monitors_metrics, primary_monitor_metrics};
 use crate::tracker::to_wide_null;
@@ -31,6 +39,8 @@ const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("MakoShell");
 const WORK_AREA_ENFORCE_COOLDOWN: Duration = Duration::from_millis(500);
 const APPBAR_REASSERT_COOLDOWN: Duration = Duration::from_millis(500);
+const MAXIMIZED_ALIGN_TOLERANCE_PX: i32 = 2;
+const MAX_FRAME_INSET_PX: i32 = 24;
 
 /// Custom Win32 callback message id delivered by Windows Shell to a Top Menu Bar AppBar HWND.
 pub const WM_APP_TOPBAR_APPBAR: u32 = 0x8000 + 41;
@@ -213,6 +223,7 @@ impl TaskbarEnforceHandle {
 pub struct TaskbarReplacementGuard {
     active: Arc<Mutex<bool>>,
     top_bar_reserved: bool,
+    initial_reflow_done: bool,
     saved_monitors: Vec<SavedMonitorArea>,
     desired_work_areas: Vec<(ScreenRect, ScreenRect)>,
     last_work_area_enforce: Option<Instant>,
@@ -229,6 +240,7 @@ impl TaskbarReplacementGuard {
         Self {
             active: Arc::new(Mutex::new(false)),
             top_bar_reserved: false,
+            initial_reflow_done: false,
             saved_monitors: Vec::new(),
             desired_work_areas: Vec::new(),
             last_work_area_enforce: None,
@@ -283,6 +295,8 @@ impl TaskbarReplacementGuard {
         }
         self.desired_work_areas = vec![(monitor.screen_rect, monitor.screen_rect)];
         self.last_work_area_enforce = Some(Instant::now());
+        self.initial_reflow_done = true;
+        reflow_maximized_windows(&self.desired_work_areas);
         update_recovery_taskbar(true, self.saved_work_areas());
     }
 
@@ -357,6 +371,10 @@ impl TaskbarReplacementGuard {
         if any_changed {
             self.last_work_area_enforce = Some(Instant::now());
         }
+        if any_changed || !self.initial_reflow_done {
+            self.initial_reflow_done = true;
+            reflow_maximized_windows(&self.desired_work_areas);
+        }
 
         let workareas = if replace_taskbar || top_bar_enabled {
             self.saved_work_areas()
@@ -409,6 +427,7 @@ impl TaskbarReplacementGuard {
         }
         if any_changed {
             self.last_work_area_enforce = Some(Instant::now());
+            reflow_maximized_windows(&self.desired_work_areas);
         }
     }
 
@@ -437,11 +456,18 @@ impl TaskbarReplacementGuard {
         if was_active {
             set_all_taskbars_visible(true);
         }
-        for saved in &self.saved_monitors {
-            set_work_area_silent(saved.original_work_area);
+        let restored_areas: Vec<(ScreenRect, ScreenRect)> = self
+            .saved_monitors
+            .iter()
+            .map(|saved| (saved.screen_rect, saved.original_work_area))
+            .collect();
+        for &(_, orig_wa) in &restored_areas {
+            set_work_area_silent(orig_wa);
         }
+        reflow_maximized_windows(&restored_areas);
         self.desired_work_areas.clear();
         self.top_bar_reserved = false;
+        self.initial_reflow_done = false;
         self.last_work_area_enforce = None;
         update_recovery_taskbar(false, Vec::new());
     }
@@ -527,6 +553,184 @@ fn set_work_area_silent(rect: ScreenRect) {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
+}
+
+fn rect_to_screen(rc: RECT) -> ScreenRect {
+    ScreenRect::new(
+        rc.left,
+        rc.top,
+        (rc.right - rc.left).max(0),
+        (rc.bottom - rc.top).max(0),
+    )
+}
+
+fn is_borderless_fullscreen(win_rc: ScreenRect, screen_rect: ScreenRect, style: u32) -> bool {
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_frame = (style & WS_THICKFRAME.0) != 0;
+    let covers_screen = win_rc.x <= screen_rect.x + 2
+        && win_rc.y <= screen_rect.y + 2
+        && win_rc.right() >= screen_rect.right() - 2
+        && win_rc.bottom() >= screen_rect.bottom() - 2;
+    covers_screen && (!has_caption || !has_frame)
+}
+
+/// Computes the adjusted outer `SetWindowPos` rectangle so a maximized window's visible
+/// DWM frame (`ext_rc`) aligns cleanly to `target_wa` without unmaximizing or stealing focus.
+/// Returns `None` when the window is already aligned within `MAXIMIZED_ALIGN_TOLERANCE_PX`.
+fn compute_maximized_reflow_rect(
+    win_rc: ScreenRect,
+    ext_rc: ScreenRect,
+    target_wa: ScreenRect,
+) -> Option<ScreenRect> {
+    if target_wa.is_empty() || win_rc.is_empty() {
+        return None;
+    }
+    let already_aligned = (ext_rc.x - target_wa.x).abs() <= MAXIMIZED_ALIGN_TOLERANCE_PX
+        && (ext_rc.y - target_wa.y).abs() <= MAXIMIZED_ALIGN_TOLERANCE_PX
+        && (ext_rc.right() - target_wa.right()).abs() <= MAXIMIZED_ALIGN_TOLERANCE_PX
+        && (ext_rc.bottom() - target_wa.bottom()).abs() <= MAXIMIZED_ALIGN_TOLERANCE_PX;
+    if already_aligned {
+        return None;
+    }
+
+    let left_inset = (ext_rc.x - win_rc.x).clamp(0, MAX_FRAME_INSET_PX);
+    let top_inset = (ext_rc.y - win_rc.y).clamp(0, MAX_FRAME_INSET_PX);
+    let right_inset = (win_rc.right() - ext_rc.right()).clamp(0, MAX_FRAME_INSET_PX);
+    let bottom_inset = (win_rc.bottom() - ext_rc.bottom()).clamp(0, MAX_FRAME_INSET_PX);
+
+    Some(ScreenRect::new(
+        target_wa.x - left_inset,
+        target_wa.y - top_inset,
+        target_wa.width + left_inset + right_inset,
+        target_wa.height + top_inset + bottom_inset,
+    ))
+}
+
+struct ReflowContext<'a> {
+    targets: &'a [(ScreenRect, ScreenRect)],
+    shell_pid: u32,
+}
+
+unsafe extern "system" fn reflow_maximized_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` is a valid pointer to `ReflowContext` for the duration of `EnumWindows`.
+    let ctx = unsafe { &*(lparam.0 as *const ReflowContext<'_>) };
+    // SAFETY: Read-only Win32 window state checks and async `SetWindowPos` on eligible maximized windows.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || !IsZoomed(hwnd).as_bool()
+        {
+            return BOOL(1);
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.shell_pid {
+            return BOOL(1);
+        }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf).max(0) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "EdgeUiInputTopWndClass"
+                | "ApplicationManager_ImmersiveShellWindow"
+        ) {
+            return BOOL(1);
+        }
+
+        let mut win_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rect).is_err() {
+            return BOOL(1);
+        }
+        let win_rc = rect_to_screen(win_rect);
+        if win_rc.width < 120 || win_rc.height < 80 {
+            return BOOL(1);
+        }
+
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return BOOL(1);
+        }
+        let mon_screen = rect_to_screen(mi.rcMonitor);
+        let Some(&(_, target_wa)) = ctx.targets.iter().find(|&&(sr, _)| sr == mon_screen) else {
+            return BOOL(1);
+        };
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if is_borderless_fullscreen(win_rc, mon_screen, style) {
+            return BOOL(1);
+        }
+
+        let mut ext_rect = win_rect;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut ext_rect as *mut RECT).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        );
+        let ext_rc = rect_to_screen(ext_rect);
+
+        if let Some(target) = compute_maximized_reflow_rect(win_rc, ext_rc, target_wa) {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                target.x,
+                target.y,
+                target.width,
+                target.height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+    BOOL(1)
+}
+
+/// Smoothly repositions already-maximized top-level windows to match newly applied per-monitor
+/// desktop work areas without unmaximizing, flickering, stealing focus, or blocking the UI thread.
+pub(crate) fn reflow_maximized_windows(targets: &[(ScreenRect, ScreenRect)]) {
+    if targets.is_empty() {
+        return;
+    }
+    let ctx = ReflowContext {
+        targets,
+        shell_pid: std::process::id(),
+    };
+    // SAFETY: `ctx` lives on the stack for the entire synchronous `EnumWindows` call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(reflow_maximized_enum_proc),
+            LPARAM((&ctx as *const ReflowContext<'_>) as isize),
+        );
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -720,4 +924,71 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), PortError> {
         let _ = unsafe { RegDeleteValueW(key.0, RUN_VALUE_NAME) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximized_reflow_preserves_dwm_insets_on_shell_start() {
+        // Standard Win11 maximized window before Mako starts: visible bounds (0, 0, 1920, 1032)
+        // with 8 px invisible resize borders overhanging all 4 sides.
+        let win_rc = ScreenRect::new(-8, -8, 1936, 1048);
+        let ext_rc = ScreenRect::new(0, 0, 1920, 1032);
+        let target_wa = ScreenRect::new(0, 28, 1920, 1052);
+
+        let next = compute_maximized_reflow_rect(win_rc, ext_rc, target_wa)
+            .expect("misaligned maximized window should reflow");
+        assert_eq!(next, ScreenRect::new(-8, 20, 1936, 1068));
+    }
+
+    #[test]
+    fn maximized_reflow_restores_above_taskbar_on_shell_exit() {
+        // Maximized window while Mako ran: visible bounds (0, 28, 1920, 1052), 8 px insets.
+        let win_rc = ScreenRect::new(-8, 20, 1936, 1068);
+        let ext_rc = ScreenRect::new(0, 28, 1920, 1052);
+        let orig_wa = ScreenRect::new(0, 0, 1920, 1032);
+
+        let next = compute_maximized_reflow_rect(win_rc, ext_rc, orig_wa)
+            .expect("maximized window should return to original work area on exit");
+        assert_eq!(next, ScreenRect::new(-8, -8, 1936, 1048));
+    }
+
+    #[test]
+    fn maximized_reflow_skips_already_aligned_windows() {
+        let win_rc = ScreenRect::new(-8, 20, 1936, 1068);
+        let ext_rc = ScreenRect::new(0, 28, 1920, 1052);
+        let target_wa = ScreenRect::new(0, 28, 1920, 1052);
+        assert_eq!(compute_maximized_reflow_rect(win_rc, ext_rc, target_wa), None);
+
+        // Within ±2 px tolerance should also skip.
+        let slightly_off = ScreenRect::new(1, 29, 1918, 1050);
+        assert_eq!(
+            compute_maximized_reflow_rect(win_rc, slightly_off, target_wa),
+            None
+        );
+    }
+
+    #[test]
+    fn maximized_reflow_handles_zero_inset_and_secondary_monitor() {
+        let win_rc = ScreenRect::new(1920, 0, 2560, 1400);
+        let ext_rc = ScreenRect::new(1920, 0, 2560, 1400);
+        let target_wa = ScreenRect::new(1920, 28, 2560, 1412);
+
+        let next = compute_maximized_reflow_rect(win_rc, ext_rc, target_wa)
+            .expect("secondary monitor maximized window should reflow");
+        assert_eq!(next, target_wa);
+    }
+
+    #[test]
+    fn borderless_fullscreen_detection_excludes_fullscreen_games() {
+        let screen = ScreenRect::new(0, 0, 1920, 1080);
+        assert!(is_borderless_fullscreen(screen, screen, 0));
+        assert!(!is_borderless_fullscreen(
+            screen,
+            screen,
+            WS_CAPTION.0 | WS_THICKFRAME.0
+        ));
+    }
 }
