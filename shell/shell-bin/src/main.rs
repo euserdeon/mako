@@ -50,6 +50,7 @@ mod windows_app {
         probe_dwm_visual: bool,
         reserve_appbar: bool,
         replace_taskbar_override: Option<bool>,
+        auto_hide_override: Option<bool>,
         theme_override: Option<DockThemeMode>,
         config_path: Option<PathBuf>,
         smoke_test_ms: Option<u64>,
@@ -61,6 +62,7 @@ mod windows_app {
                 probe_dwm_visual: false,
                 reserve_appbar: false,
                 replace_taskbar_override: None,
+                auto_hide_override: None,
                 theme_override: None,
                 config_path: None,
                 smoke_test_ms: None,
@@ -72,6 +74,8 @@ mod windows_app {
                     "--reserve-appbar" => opts.reserve_appbar = true,
                     "--replace-taskbar" => opts.replace_taskbar_override = Some(true),
                     "--keep-taskbar" => opts.replace_taskbar_override = Some(false),
+                    "--auto-hide" => opts.auto_hide_override = Some(true),
+                    "--no-auto-hide" => opts.auto_hide_override = Some(false),
                     "--dark" => opts.theme_override = Some(DockThemeMode::Dark),
                     "--light" => opts.theme_override = Some(DockThemeMode::Light),
                     "--dynamic-light" => opts.theme_override = Some(DockThemeMode::DynamicLight),
@@ -294,11 +298,23 @@ mod windows_app {
         }
     }
 
+    const AUTO_HIDE_REVEAL_DELAY_MS: u32 = 95;
+    const AUTO_HIDE_HIDE_DELAY_MS: u32 = 260;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum AutoHideTimerKind {
+        Reveal,
+        Hide,
+    }
+
     struct DockApp {
         shell_pid: u32,
         config_path: PathBuf,
         reserve_appbar: bool,
         replace_taskbar: bool,
+        auto_hide: bool,
+        auto_hide_timer: Option<AutoHideTimerKind>,
+        left_pressed: bool,
         theme: DockTheme,
         appearance: Appearance,
         os_dark: bool,
@@ -491,6 +507,7 @@ mod windows_app {
         }
 
         fn icon_screen_rect(&self, idx: usize) -> ScreenRect {
+            let max_y = self.monitor.screen_rect.bottom() - 8;
             // By item, not by position: while an icon shrinks out of the row the scene holds an
             // extra slot for it, so scene positions and model indices disagree.
             if let Some(slot) = self
@@ -501,7 +518,7 @@ mod windows_app {
             {
                 ScreenRect::new(
                     self.window_rect.x + slot.rect.x.round() as i32,
-                    self.window_rect.y + slot.rect.y.round() as i32,
+                    (self.window_rect.y + slot.rect.y.round() as i32).min(max_y),
                     slot.rect.width.round().max(1.0) as i32,
                     slot.rect.height.round().max(1.0) as i32,
                 )
@@ -510,11 +527,142 @@ mod windows_app {
                 let size = self.theme.base_icon_size.round().max(32.0) as i32;
                 ScreenRect::new(
                     self.window_rect.x + pill.center_x().round() as i32 - size / 2,
-                    self.window_rect.y + pill.center_y().round() as i32 - size / 2,
+                    (self.window_rect.y + pill.center_y().round() as i32 - size / 2).min(max_y),
                     size,
                     size,
                 )
             }
+        }
+
+        fn dock_anchor_rect(&self) -> ScreenRect {
+            if self.replace_taskbar {
+                self.monitor.screen_rect
+            } else {
+                self.monitor.work_area
+            }
+        }
+
+        fn hot_edge_strip(&self) -> ScreenRect {
+            LayeredDockWindow::compute_hot_edge_strip(
+                self.dock_anchor_rect(),
+                self.monitor.dpi_scale,
+            )
+        }
+
+        /// Returns `true` when the pointer lies over the visible Dock band OR along the bottom
+        /// trigger edge (allowing horizontal glides from the edge onto the icons like macOS).
+        fn cursor_inside_dock_or_edge(&self) -> bool {
+            let Some((cx, cy)) = LayeredDockWindow::cursor_screen_pos() else {
+                return false;
+            };
+            let anchor = self.dock_anchor_rect();
+            let edge_band = (10.0 * self.monitor.dpi_scale).round().max(8.0) as i32;
+            if cx >= anchor.x && cx <= anchor.right() && cy >= anchor.bottom() - edge_band {
+                return true;
+            }
+            let pill = self.scene.pill_rect;
+            let pad_x = 24;
+            let extra_top = (self.theme.base_icon_size * (self.theme.max_magnification - 1.0)
+                + 18.0)
+                .ceil() as i32;
+            let left = self.window_rect.x + pill.x.floor() as i32 - pad_x;
+            let right = self.window_rect.x + pill.right().ceil() as i32 + pad_x;
+            let top = self.window_rect.y + pill.y.floor() as i32 - extra_top;
+            let bottom = anchor.bottom();
+            cx >= left && cx <= right && cy >= top && cy <= bottom
+        }
+
+        fn cancel_auto_hide_timer(&mut self, window: &LayeredDockWindow) {
+            if self.auto_hide_timer.take().is_some() {
+                window.cancel_auto_hide_timer();
+            }
+        }
+
+        fn schedule_hide_grace(&mut self, window: &LayeredDockWindow) {
+            if !self.auto_hide
+                || self.is_hovering
+                || self.left_pressed
+                || window.is_context_menu_open()
+                || self.ui.is_hiding_or_hidden()
+            {
+                return;
+            }
+            self.auto_hide_timer = Some(AutoHideTimerKind::Hide);
+            window.schedule_auto_hide_timer(AUTO_HIDE_HIDE_DELAY_MS);
+        }
+
+        fn reveal_dock(&mut self, window: &mut LayeredDockWindow) {
+            self.cancel_auto_hide_timer(window);
+            let was_hidden = window.is_visual_hidden();
+            window.clear_hot_edge_strip();
+            window.set_visual_hidden(false);
+            if was_hidden {
+                window.refresh_live_capture();
+            }
+            self.ui.set_hidden(false);
+            self.hit_region_mode = HitRegionMode::Unset;
+            self.ui.update_targets(
+                self.model.items(),
+                self.model.pinned_count(),
+                self.model.has_separator(),
+                &self.theme,
+                (
+                    self.window_rect.width as u32,
+                    self.window_rect.height as u32,
+                ),
+            );
+            if self.ui.is_animating() {
+                let just_woke = !self.is_animating;
+                self.wake_animation(window);
+                if just_woke {
+                    self.ui.step(
+                        1.0 / 120.0,
+                        self.model.items(),
+                        self.model.pinned_count(),
+                        self.model.has_separator(),
+                        &self.theme,
+                        (
+                            self.window_rect.width as u32,
+                            self.window_rect.height as u32,
+                        ),
+                    );
+                    self.render_and_present(window);
+                }
+            } else {
+                self.render_and_present(window);
+            }
+        }
+
+        fn start_hiding_dock(&mut self, window: &mut LayeredDockWindow) {
+            if !self.auto_hide || self.left_pressed || window.is_context_menu_open() {
+                return;
+            }
+            self.cancel_auto_hide_timer(window);
+            self.is_hovering = false;
+            self.ui.set_hidden(true);
+            self.hit_region_mode = HitRegionMode::Unset;
+            self.ui.update_targets(
+                self.model.items(),
+                self.model.pinned_count(),
+                self.model.has_separator(),
+                &self.theme,
+                (
+                    self.window_rect.width as u32,
+                    self.window_rect.height as u32,
+                ),
+            );
+            if self.ui.is_animating() {
+                self.wake_animation(window);
+            } else if self.ui.is_fully_hidden() {
+                self.park_hidden_dock(window);
+            }
+        }
+
+        fn park_hidden_dock(&mut self, window: &mut LayeredDockWindow) {
+            window.set_visual_hidden(true);
+            window.set_hot_edge_strip(self.hot_edge_strip());
+            self.hit_region_mode = HitRegionMode::Unset;
+            self.sync_icon_targets();
         }
 
         fn sync_icon_targets(&self) {
@@ -545,7 +693,10 @@ mod windows_app {
                 if self.hit_region_mode == HitRegionMode::HoverEnvelope {
                     return;
                 }
-                if self.is_hovering {
+                let emerging = self.auto_hide
+                    && !self.ui.is_hiding_or_hidden()
+                    && self.ui.hide_progress() < 0.75;
+                if self.is_hovering || emerging {
                     let extra_top =
                         (self.theme.base_icon_size * (self.theme.max_magnification - 1.0) + 18.0)
                             .ceil();
@@ -585,6 +736,11 @@ mod windows_app {
                 &self.theme,
                 (cw, ch),
             );
+
+            if self.auto_hide && self.ui.is_fully_hidden() {
+                self.park_hidden_dock(window);
+                return;
+            }
 
             if self.icon_keys.len() != self.model.items().len() {
                 self.ensure_all_icons(true);
@@ -743,6 +899,7 @@ mod windows_app {
                 self.reserve_appbar,
                 self.replace_taskbar,
             );
+            cfg.auto_hide = self.auto_hide;
             cfg.set_appearance(self.appearance, mode);
             if let Err(err) = cfg.save(&self.config_path) {
                 diag_log(&format!("saving dock config failed: {err}"));
@@ -792,11 +949,13 @@ mod windows_app {
         }
 
         fn apply_appbar_if_enabled(&mut self) {
-            if self.reserve_appbar {
+            if self.reserve_appbar && !self.replace_taskbar && !self.auto_hide {
                 let pill_h = (self.theme.base_icon_size + self.theme.pill_padding_y * 2.0 + 18.0)
                     .ceil() as i32;
                 let _ = self.appbar.reserve_bottom(pill_h, self.monitor);
                 self.monitor = primary_monitor_metrics();
+            } else {
+                self.appbar.release();
             }
         }
     }
@@ -851,12 +1010,78 @@ mod windows_app {
                         && self.started_at.elapsed() >= Duration::from_millis(ms)
                     {
                         window.request_quit();
+                    } else if self.auto_hide
+                        && !self.ui.is_hiding_or_hidden()
+                        && !self.is_hovering
+                        && !self.left_pressed
+                        && !window.is_context_menu_open()
+                        && self.auto_hide_timer.is_none()
+                        && !self.cursor_inside_dock_or_edge()
+                    {
+                        self.schedule_hide_grace(window);
+                    }
+                }
+                DockWindowEvent::HotEdgeEnter => {
+                    if !self.auto_hide {
+                        return;
+                    }
+                    if LayeredDockWindow::is_foreground_fullscreen_on(
+                        self.monitor.screen_rect,
+                        self.shell_pid,
+                    ) {
+                        return;
+                    }
+                    if !self.ui.is_fully_hidden() {
+                        // Already partially visible (mid-hide): catch immediately with zero delay.
+                        self.reveal_dock(window);
+                    } else {
+                        self.auto_hide_timer = Some(AutoHideTimerKind::Reveal);
+                        window.schedule_auto_hide_timer(AUTO_HIDE_REVEAL_DELAY_MS);
+                    }
+                }
+                DockWindowEvent::HotEdgeLeave => {
+                    if self.auto_hide_timer == Some(AutoHideTimerKind::Reveal) {
+                        self.cancel_auto_hide_timer(window);
+                    }
+                }
+                DockWindowEvent::AutoHideTimer => match self.auto_hide_timer.take() {
+                    Some(AutoHideTimerKind::Reveal)
+                        if self.auto_hide
+                            && !LayeredDockWindow::is_foreground_fullscreen_on(
+                                self.monitor.screen_rect,
+                                self.shell_pid,
+                            )
+                            && (self.cursor_inside_dock_or_edge()
+                                || window.is_hot_edge_hovered()) =>
+                    {
+                        self.reveal_dock(window);
+                    }
+                    Some(AutoHideTimerKind::Hide)
+                        if self.auto_hide
+                            && !self.is_hovering
+                            && !self.left_pressed
+                            && !window.is_context_menu_open()
+                            && !self.cursor_inside_dock_or_edge() =>
+                    {
+                        self.start_hiding_dock(window);
+                    }
+                    _ => {}
+                },
+                DockWindowEvent::ContextMenuClosed => {
+                    if self.auto_hide && !self.cursor_inside_dock_or_edge() {
+                        self.schedule_hide_grace(window);
                     }
                 }
                 DockWindowEvent::MouseMove(lx, ly) => {
                     // Coalesce high-frequency mouse moves (125–1000 Hz) into DwmFlush VSync ticks
                     // instead of choking the message queue, EXCEPT render Frame #1 immediately on
                     // idle wake so the very first hover frame has 0 ms startup latency!
+                    if self.auto_hide_timer == Some(AutoHideTimerKind::Hide) {
+                        self.cancel_auto_hide_timer(window);
+                    }
+                    if self.auto_hide && self.ui.is_hiding_or_hidden() {
+                        self.reveal_dock(window);
+                    }
                     self.is_hovering = true;
                     self.ui.set_hover(Some((lx, ly)));
                     self.ui.update_targets(
@@ -904,6 +1129,9 @@ mod windows_app {
                     if self.ui.is_animating() {
                         self.wake_animation(window);
                     }
+                    if self.auto_hide {
+                        self.schedule_hide_grace(window);
+                    }
                 }
                 DockWindowEvent::AnimationTick => {
                     let now = Instant::now();
@@ -927,29 +1155,35 @@ mod windows_app {
                     if !still_moving {
                         self.is_animating = false;
                         window.set_animating(false);
-                        // The frame just presented was still an animating one, so it skipped the
-                        // genie targets: publish the settled layout now (an app that just opened
-                        // or closed moved the icons).
-                        if !self.is_hovering {
-                            self.sync_icon_targets();
-                        }
-                        if window.has_gpu_glass() {
-                            self.install_gpu_hit_region(window, true);
-                            // Drain any unread live backdrop frame that arrived while animating so
-                            // `publish_crop` can never stall with `unread == true`.
-                            let _ = window.present_gpu_backdrop();
+                        if self.auto_hide && self.ui.is_fully_hidden() {
+                            self.park_hidden_dock(window);
+                        } else {
+                            // The frame just presented was still an animating one, so it skipped the
+                            // genie targets: publish the settled layout now (an app that just opened
+                            // or closed moved the icons).
+                            if !self.is_hovering {
+                                self.sync_icon_targets();
+                            }
+                            if window.has_gpu_glass() {
+                                self.install_gpu_hit_region(window, true);
+                                // Drain any unread live backdrop frame that arrived while animating so
+                                // `publish_crop` can never stall with `unread == true`.
+                                let _ = window.present_gpu_backdrop();
+                            }
                         }
                         self.anim_telemetry.finish(window.has_gpu_glass());
                     }
                 }
                 DockWindowEvent::LiveFrameReady => {
                     if !self.is_animating
+                        && !window.is_visual_hidden()
                         && let Err(error) = window.present_gpu_backdrop()
                     {
                         diag_log(&error.to_string());
                     }
                 }
                 DockWindowEvent::LeftPress(lx, ly) => {
+                    self.left_pressed = true;
                     // macOS: the held-down icon is drawn darker, at once, and nothing moves.
                     if let HitResult::Item(idx) = DockUiState::hit_test(&self.scene, lx, ly) {
                         self.ui.set_pressed(Some(idx));
@@ -958,6 +1192,7 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::LeftRelease => {
+                    self.left_pressed = false;
                     self.ui.set_pressed(None);
                     self.wake_animation(window);
                 }
@@ -1156,9 +1391,11 @@ mod windows_app {
                         self.wake_animation(window);
                     }
 
+                    self.cancel_auto_hide_timer(window);
                     let menu_state = ContextMenuState {
                         item_state,
                         replace_taskbar: self.replace_taskbar,
+                        auto_hide: self.auto_hide,
                         autostart_enabled: is_autostart_enabled(),
                     };
 
@@ -1222,9 +1459,24 @@ mod windows_app {
                                 self.taskbar.restore();
                             }
                             self.monitor = primary_monitor_metrics();
+                            self.apply_appbar_if_enabled();
                             self.save_config();
                             self.refresh_geometry_and_buffers();
                             self.render_and_present(window);
+                        }
+                        ContextMenuAction::ToggleAutoHide => {
+                            self.auto_hide = !self.auto_hide;
+                            self.apply_appbar_if_enabled();
+                            self.monitor = primary_monitor_metrics();
+                            self.save_config();
+                            self.refresh_geometry_and_buffers();
+                            if self.auto_hide {
+                                self.render_and_present(window);
+                                self.auto_hide_timer = Some(AutoHideTimerKind::Hide);
+                                window.schedule_auto_hide_timer(AUTO_HIDE_HIDE_DELAY_MS);
+                            } else {
+                                self.reveal_dock(window);
+                            }
                         }
                         ContextMenuAction::ToggleAutostart => {
                             let next = !is_autostart_enabled();
@@ -1256,10 +1508,15 @@ mod windows_app {
                     if let Some(windows) = latest
                         && self.apply_window_snapshot(&windows)
                     {
-                        if self.ui.is_animating() {
-                            self.wake_animation(window);
+                        if self.auto_hide && self.ui.is_fully_hidden() {
+                            // Keep layout & Genie targets updated silently without waking the hidden Dock.
+                            self.render_and_present(window);
+                        } else {
+                            if self.ui.is_animating() {
+                                self.wake_animation(window);
+                            }
+                            self.render_and_present(window);
                         }
-                        self.render_and_present(window);
                     }
                 }
                 DockWindowEvent::IconsReady => {
@@ -1343,6 +1600,7 @@ mod windows_app {
         let replace_taskbar = cli
             .replace_taskbar_override
             .unwrap_or(config.replace_taskbar);
+        let auto_hide = cli.auto_hide_override.unwrap_or(config.auto_hide);
 
         let mut monitor = primary_monitor_metrics();
         let shell_pid = std::process::id();
@@ -1390,9 +1648,9 @@ mod windows_app {
             .as_ref()
             .map(WinEventHookGuard::install_for_tracker);
 
-        // 5. Optional AppBar work-area reservation (disabled by default per ADR D7).
+        // 5. Optional AppBar work-area reservation (disabled by default per ADR D7 and when auto-hiding).
         let mut appbar = Win32AppBarHost::new(window.hwnd());
-        if reserve_appbar && !replace_taskbar {
+        if reserve_appbar && !replace_taskbar && !auto_hide {
             let pill_h = (theme.base_icon_size + theme.pill_padding_y * 2.0 + 18.0).ceil() as i32;
             let _ = appbar.reserve_bottom(pill_h, monitor);
             monitor = primary_monitor_metrics();
@@ -1402,6 +1660,9 @@ mod windows_app {
 
         // 7. Settle initial UI springs so the very first frame is crisp and idle.
         let mut ui = DockUiState::new();
+        if auto_hide {
+            ui.snap_hidden(true);
+        }
         let canvas_size = (rect.width as u32, rect.height as u32);
         for _ in 0..90 {
             ui.step(
@@ -1442,6 +1703,9 @@ mod windows_app {
             config_path,
             reserve_appbar,
             replace_taskbar,
+            auto_hide,
+            auto_hide_timer: None,
+            left_pressed: false,
             theme,
             appearance,
             os_dark,
@@ -1503,10 +1767,11 @@ mod windows_app {
         app.render_and_present(&mut window);
         app.sync_icon_targets();
         diag_log(&format!(
-            "started: monitor={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} gpu_icons={}",
+            "started: monitor={:?} dock_rect={:?} items={} auto_hide={} dcomp={} gpu_glass={} gpu_icons={}",
             app.monitor.screen_rect,
             app.window_rect,
             app.model.items().len(),
+            app.auto_hide,
             window.is_dcomp_active(),
             window.has_gpu_glass(),
             window.has_gpu_glass(),
