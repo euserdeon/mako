@@ -122,6 +122,7 @@ pub enum GlassMenuIcon {
     Unpin,
     Close,
     Taskbar,
+    AutoHide,
     Autostart,
     Appearance,
     Quit,

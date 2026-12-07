@@ -3351,6 +3351,19 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                             - stroke * 1.15;
                     outline.min(dock_line)
                 }
+                GlassMenuIcon::AutoHide => {
+                    // Sleek bottom shelf bar with a crisp downward arrow.
+                    let shelf =
+                        dist_to_segment(lx, ly, -r * 0.78, r * 0.62, r * 0.78, r * 0.62)
+                            - stroke * 1.15;
+                    let shaft =
+                        dist_to_segment(lx, ly, 0.0, -r * 0.74, 0.0, r * 0.14) - stroke;
+                    let left_wing =
+                        dist_to_segment(lx, ly, -r * 0.40, -r * 0.24, 0.0, r * 0.16) - stroke;
+                    let right_wing =
+                        dist_to_segment(lx, ly, r * 0.40, -r * 0.24, 0.0, r * 0.16) - stroke;
+                    shelf.min(shaft).min(left_wing).min(right_wing)
+                }
                 GlassMenuIcon::Autostart => {
                     let ring = ((lx * lx + ly * ly).sqrt() - r * 0.86).abs() - stroke;
                     let shaft =
