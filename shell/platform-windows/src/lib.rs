@@ -3,6 +3,8 @@
 //! All `unsafe` OS interop is isolated within this crate behind RAII guards and `shell-ports` traits.
 
 #[cfg(windows)]
+pub mod app_window;
+#[cfg(windows)]
 pub mod appbar;
 #[cfg(windows)]
 mod comp_backdrop;
@@ -13,9 +15,11 @@ mod dock_capture;
 #[cfg(windows)]
 mod dock_glass;
 #[cfg(windows)]
-mod dwm_capture;
+mod dock_launch_log;
 #[cfg(windows)]
 pub mod dpi;
+#[cfg(windows)]
+mod dwm_capture;
 #[cfg(windows)]
 pub mod finder_fonts;
 #[cfg(windows)]
@@ -47,6 +51,12 @@ pub mod ole_drag;
 #[cfg(windows)]
 pub mod probe_dwm_visual;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod settings_shadow;
+#[cfg(windows)]
+mod settings_window;
+#[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
 pub mod system_status;
@@ -57,8 +67,18 @@ pub mod tracker;
 #[cfg(windows)]
 pub mod wallpaper;
 #[cfg(windows)]
+pub mod win_anim;
+#[cfg(windows)]
 pub mod window;
+#[cfg(windows)]
+mod window_shadows;
 
+#[cfg(windows)]
+pub use app_window::{
+    AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow,
+    ModalContinuation, ModalTask, WinCursor, WinModifiers, WindowButtonKind, vk as app_vk,
+    windows_apps_use_dark_theme,
+};
 #[cfg(windows)]
 pub use appbar::Win32AppBarHost;
 #[cfg(windows)]
@@ -70,6 +90,8 @@ pub use dock_capture::CaptureSource;
 #[cfg(windows)]
 pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
 #[cfg(windows)]
+pub use dock_launch_log::DockLaunchTrace;
+#[cfg(windows)]
 pub use dpi::{
     MonitorEntry, all_monitors_metrics, enable_per_monitor_v2, primary_monitor_metrics,
     system_prefers_24h_clock, system_ui_language, trim_process_working_set,
@@ -77,13 +99,15 @@ pub use dpi::{
 #[cfg(windows)]
 pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
-pub use finder_fs::{Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs};
+pub use finder_fs::{
+    Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs,
+};
 #[cfg(windows)]
-pub use finder_ipc::{DockIpcServer, FinderIpcServer};
+pub use finder_ipc::{DockIpcServer, FinderIpcServer, SettingsIpcServer};
 #[cfg(windows)]
 pub use finder_window::{
-    FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowEvent,
-    FinderWindowHandler, WinCursor, WinModifiers, vk as finder_vk,
+    FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowCtx,
+    FinderWindowEvent, FinderWindowHandler, vk as finder_vk,
 };
 #[cfg(windows)]
 pub use glass_menu::{
@@ -112,6 +136,8 @@ pub use menu_styler::Win32MenuStylerGuard;
 #[cfg(windows)]
 pub use probe_dwm_visual::run_probe_dwm_visual;
 #[cfg(windows)]
+pub use settings::{default_dock_config_path, run_settings_app};
+#[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
 pub use system_status::{
@@ -120,13 +146,31 @@ pub use system_status::{
     query_network_status, resolve_active_app,
 };
 #[cfg(windows)]
-pub use taskbar::{TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled};
+pub use taskbar::{
+    TaskbarEnforceHandle, TaskbarReplacementGuard, is_autostart_enabled, set_autostart_enabled,
+    shutdown_recovery_watchdog,
+};
 #[cfg(windows)]
-pub use tracker::{Win32WindowTracker, WinEventHookGuard};
+pub use tracker::{
+    AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
+    spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_settings,
+};
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;
 #[cfg(windows)]
+pub use win_anim::{DockIconTargets, WindowAnimator};
+#[cfg(windows)]
 pub use window::{
     ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,
-    LayeredDockWindow,
+    FocusReturn, LayeredDockWindow,
 };
+#[cfg(windows)]
+pub use window_shadows::WindowShadowGuard;
+
+/// Writes one diagnostic line to `%APPDATA%\MakoShell\capture.log`.
+pub fn shell_diag(line: &str) {
+    #[cfg(windows)]
+    probe_dwm_visual::capture_log(line);
+    #[cfg(not(windows))]
+    let _ = line;
+}

@@ -11,6 +11,12 @@ pub mod policy;
 pub mod theme;
 pub mod window;
 
+pub mod appearance;
+
+pub use appearance::{
+    AccentColor, Appearance, GlassMode, GlassParameter, GlassPreset, GlassProfile, InterfaceTheme,
+    WindowAnimationSettings,
+};
 pub use dock::{DockCommand, DockConfig, DockItem, DockModel, PinnedApp};
 pub use error::CoreError;
 pub use i18n::{Language, LanguagePreference, UiStrings, ui_strings};

@@ -1,12 +1,13 @@
 //! Standalone emergency recovery utility & crash-safe watchdog for Mako Shell (ADR D7).
 //!
 //! Zero dependencies on any shell crate:
-//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s) & work area,
-//!   and relaunches `explorer.exe` if not running.
-//! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-workarea l,t,r,b]`): sleeps at
-//!   0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores the
-//!   Windows taskbar & work area the moment `mako-shell.exe` exits — even on a forced crash or
+//! - Interactive mode (no args): closes `mako-shell.exe`, restores Windows taskbar(s), work area &
+//!   window animations, and relaunches `explorer.exe` if not running.
+//! - Kernel-wait watchdog mode (`--watch-pid <PID> [--restore-taskbar] [--restore-workarea l,t,r,b] [--restore-min-animate 0|1]`):
+//!   sleeps at 0.00% CPU in `WaitForSingleObject` on `mako-shell.exe` and instantaneously restores
+//!   only the requested system state the moment `mako-shell.exe` exits — even on a forced crash or
 //!   Task Manager termination.
+//!   `--restore-shadows` turns Windows' window shadows back on (Mako Shell switches them off).
 
 #[cfg(not(windows))]
 fn main() {
@@ -29,8 +30,9 @@ fn main() {
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, GetWindowRect, PostMessageW, SPI_SETWORKAREA, SPIF_SENDCHANGE,
-        SW_SHOW, ShowWindow, SystemParametersInfoW, WM_CLOSE,
+        ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, HWND_MESSAGE, PostMessageW,
+        SPI_SETANIMATION, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow,
+        SystemParametersInfoW, WM_CLOSE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -57,7 +59,12 @@ fn main() {
         for _ in 0..16 {
             // SAFETY: Enumerates all secondary monitor taskbars.
             let Ok(next) = (unsafe {
-                FindWindowExW(None, Some(prev), w!("Shell_SecondaryTrayWnd"), PCWSTR::null())
+                FindWindowExW(
+                    None,
+                    Some(prev),
+                    w!("Shell_SecondaryTrayWnd"),
+                    PCWSTR::null(),
+                )
             }) else {
                 break;
             };
@@ -110,12 +117,41 @@ fn main() {
             right: tray_rc.right,
             bottom: tray_rc.top,
         };
-        // SAFETY: `rc` is a valid `RECT` matching `SPI_SETWORKAREA`.
+        // SAFETY: `rc` is a valid `RECT` pointer matching `SPI_SETWORKAREA`.
         let _ = unsafe {
             SystemParametersInfoW(
                 SPI_SETWORKAREA,
                 0,
                 Some((&mut rc as *mut RECT).cast::<c_void>()),
+                SPIF_SENDCHANGE,
+            )
+        };
+    }
+
+    /// Turns Windows' window shadows back on for this session (Mako Shell turns them off).
+    fn restore_window_shadows() {
+        // SAFETY: `SPI_SETDROPSHADOW` takes the BOOL itself in `pvParam`; nothing is read.
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_SETDROPSHADOW,
+                0,
+                Some(std::ptr::without_provenance_mut::<c_void>(1)),
+                SPIF_SENDCHANGE,
+            )
+        };
+    }
+
+    fn restore_min_animate(min_animate: i32) {
+        let mut info = ANIMATIONINFO {
+            cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+            iMinAnimate: min_animate,
+        };
+        // SAFETY: `info` is initialized with its exact `cbSize` for `SPI_SETANIMATION`.
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_SETANIMATION,
+                info.cbSize,
+                Some((&mut info as *mut ANIMATIONINFO).cast::<c_void>()),
                 SPIF_SENDCHANGE,
             )
         };
@@ -143,23 +179,35 @@ fn main() {
     }
 
     let mut watch_pid: Option<u32> = None;
+    let mut restore_taskbar_flag = false;
     let mut workarea_rects: Vec<RECT> = Vec::new();
+    let mut restore_shadows = false;
+    let mut restore_min_animate_val: Option<i32> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--watch-pid" => {
                 watch_pid = args.next().and_then(|v| v.parse::<u32>().ok());
             }
+            "--restore-shadows" => restore_shadows = true,
+            "--restore-taskbar" => {
+                restore_taskbar_flag = true;
+            }
             "--restore-workarea" => {
                 if let Some(v) = args.next() {
                     workarea_rects = parse_rects(&v);
                 }
+            }
+            "--restore-min-animate" => {
+                restore_min_animate_val = args.next().and_then(|v| v.parse::<i32>().ok());
             }
             _ => {}
         }
     }
 
     // Kernel-wait crash failsafe mode (0% CPU & minimal RAM until `mako-shell.exe` terminates).
+    // Every restoration action is strictly opt-in so taskbar/workarea are never modified when
+    // `replace_taskbar == false`, and a user's `iMinAnimate == 0` preference is never clobbered.
     if let Some(pid) = watch_pid {
         // SAFETY: Trims unused startup pages before blocking in `WaitForSingleObject`.
         unsafe {
@@ -173,8 +221,18 @@ fn main() {
                 WaitForSingleObject(proc_h.0, INFINITE);
             }
         }
-        show_all_taskbars();
-        restore_work_areas(&workarea_rects);
+        if restore_taskbar_flag {
+            show_all_taskbars();
+        }
+        if !workarea_rects.is_empty() {
+            restore_work_areas(&workarea_rects);
+        }
+        if let Some(min_anim) = restore_min_animate_val {
+            restore_min_animate(min_anim);
+        }
+        if restore_shadows {
+            restore_window_shadows();
+        }
         return;
     }
 
@@ -211,7 +269,7 @@ fn main() {
         pids
     }
 
-    // 1. Ask `MakoShellDockWindow` to close gracefully first.
+    // 1. Ask `MakoShellDockWindow` and optional `MakoDecoratorHostWindow` to close gracefully first.
     // SAFETY: Read-only window lookup and async `WM_CLOSE` post.
     if let Ok(dock_hwnd) = unsafe { FindWindowW(w!("MakoShellDockWindow"), PCWSTR::null()) }
         && !dock_hwnd.is_invalid()
@@ -220,8 +278,21 @@ fn main() {
         let _ = unsafe { PostMessageW(Some(dock_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         std::thread::sleep(Duration::from_millis(250));
     }
+    if let Ok(dec_hwnd) = unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            w!("MakoDecoratorHostWindow"),
+            PCWSTR::null(),
+        )
+    } && !dec_hwnd.is_invalid()
+    {
+        let _ = unsafe { PostMessageW(Some(dec_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        std::thread::sleep(Duration::from_millis(250));
+    }
 
-    // 2. Terminate any remaining `mako-shell.exe` processes.
+    // 2. Terminate any remaining `mako-shell.exe` or `mako-decorator.exe` processes.
+    // (Terminating `mako-decorator.exe` triggers the DLL's host-exit watchdog to auto-detach!)
     let remaining = find_pids_by_name("mako-shell.exe");
     for pid in &remaining {
         // SAFETY: Terminates hung `mako-shell.exe` instance during emergency recovery.
@@ -231,10 +302,19 @@ fn main() {
             let _ = unsafe { TerminateProcess(proc_h.0, 0) };
         }
     }
+    let remaining_dec = find_pids_by_name("mako-decorator.exe");
+    for pid in &remaining_dec {
+        if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
+            let proc_h = OwnedHandle(proc_h);
+            let _ = unsafe { TerminateProcess(proc_h.0, 0) };
+        }
+    }
 
-    // 3. Ensure all Windows taskbar windows & desktop work area are restored.
+    // 3. Ensure all Windows taskbar windows, desktop work area & window animations are restored.
     show_all_taskbars();
     restore_work_areas(&workarea_rects);
+    restore_window_shadows();
+    restore_min_animate(restore_min_animate_val.unwrap_or(1));
 
     // 4. Relaunch `explorer.exe` if it is not currently running.
     let explorer_pids = find_pids_by_name("explorer.exe");
@@ -244,7 +324,7 @@ fn main() {
     }
 
     println!(
-        "Mako Shell recovery complete (terminated {} leftover mako-shell process(es), taskbar & work area restored).",
+        "Mako Shell recovery complete (terminated {} leftover mako-shell process(es), taskbar, work area & animations restored).",
         remaining.len()
     );
 }

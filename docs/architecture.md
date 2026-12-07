@@ -1,0 +1,146 @@
+# Mako Architecture
+
+Mako is structured as a modular Rust workspace following a **Hexagonal (Ports & Adapters)** architecture. The goal is to keep all domain state, UI physics, layout math, and optical rendering completely platform-agnostic and 100% safe Rust, while isolating Win32, DirectComposition, DXGI, WIC, and OLE interop behind strict crate boundaries.
+
+## Design Principles
+
+1. **Minimal footprint:** Direct Win32/DirectComposition/DXGI bindings via the official `windows` crate—no Electron, WebView2, Chromium, or heavy GPU runtime stacks.
+2. **Strict `#![forbid(unsafe_code)]` boundary:** Every pure crate forbids `unsafe` at compile time (verified automatically in CI). Only `platform-windows` and `shell-recovery` contain FFI code, wrapped in RAII guards with `// SAFETY:` justifications.
+3. **Event-driven zero-CPU idle:** When springs settle and no animations are running, timers stop and message loops block in `GetMessageW` (~0% idle CPU).
+4. **Crash-safe desktop stewardship:** Replacing the Windows taskbar is paired with an out-of-process kernel-wait watchdog (`shell-recovery.exe`) and a global emergency exit hotkey (`Ctrl+Alt+Shift+F11`).
+
+## Workspace Dependency Graph
+
+```mermaid
+flowchart TB
+    subgraph Safe["Safe Rust (#![forbid(unsafe_code)])"]
+        TG["crates/tidal-glass\nCPU optical glass & springs"]
+
+        SC["shell-core\nDock model, policy, theme, config"]
+        SI["shell-ipc\nNamed-pipe JSON protocol"]
+        SP["shell-ports\nOS abstraction traits"]
+        SU["shell-ui\nDock layout, springs, menus"]
+        SR["shell-render\nCPU Dock renderer"]
+
+        FC["finder-core\nNav, sort, tags, config"]
+        FU["finder-ui\nController, layout, hit-test, scroll"]
+        FR["finder-render\nCPU Finder renderer & icon LRU"]
+
+        PL["platform-linux\nWayland stub & portable FS"]
+        SB["shell-bin (mako-shell.exe)"]
+        FB["finder-bin (mako-finder.exe)"]
+    end
+
+    subgraph FFI["Isolated Win32 FFI"]
+        PW["platform-windows\nWin32, DComp, DXGI, HLSL, OLE, WIC"]
+        REC["tools/shell-recovery\nshell-recovery.exe"]
+    end
+
+    SP --> SC
+    SI --> SC
+    SU --> SC
+    SU --> TG
+    SR --> SC
+    SR --> SU
+    SR --> TG
+
+    FC --> SC
+    FU --> FC
+    FU --> SC
+    FR --> FC
+    FR --> FU
+    FR --> SC
+
+    PL --> SC
+    PL --> SP
+    PW --> SC
+    PW --> SI
+    PW --> SP
+    PW --> SU
+    PW --> TG
+
+    SB --> SC
+    SB --> SI
+    SB --> SP
+    SB --> SU
+    SB --> SR
+    SB -. "cfg(windows)" .-> PW
+    SB -. "cfg(not(windows))" .-> PL
+
+    FB --> FC
+    FB --> FU
+    FB --> FR
+    FB --> SC
+    FB --> SI
+    FB --> SP
+    FB -. "cfg(windows)" .-> PW
+    FB -. "cfg(not(windows))" .-> PL
+```
+
+## Crate Inventory
+
+| Crate | Safety | Responsibility |
+| --- | --- | --- |
+| `crates/tidal-glass` | `#![forbid(unsafe_code)]` | Zero-allocation-per-frame CPU optical glass engine (Snell meniscus refraction, Gaussian blur, superellipse SDF, polynomial smooth-min, 1D/2D spring physics) + optional standalone `demo-app`. |
+| `shell/shell-core` | `#![forbid(unsafe_code)]` | Dock domain model, running-window eligibility policy, theme tokens, and `dock.json` persistence/migration. |
+| `shell/shell-ipc` | `#![forbid(unsafe_code)]` | Newline-delimited JSON protocol and named-pipe client helpers for Dock ↔ Finder communication. |
+| `shell/shell-ports` | `#![forbid(unsafe_code)]` | Platform traits (`WindowTracker`, `AppLauncher`, `IconProvider`, `BackdropProvider`, `AppBarHost`, `HotkeyHost`, `FilesystemPort`, `FileIconPort`, `FontSourcePort`). |
+| `shell/shell-ui` | `#![forbid(unsafe_code)]` | Dock parabolic magnification curve, spring state, hit-testing, and anchor-aware Liquid Glass menu placement. |
+| `shell/shell-render` | `#![forbid(unsafe_code)]` | `SceneRenderer` trait and `TidalGlassDockRenderer` CPU fallback renderer. |
+| `shell/finder-core` | `#![forbid(unsafe_code)]` | Pure Finder state (tabs, navigation history, Miller columns, natural sorting, Quick Look state, macOS color tags, `finder.json` persistence). |
+| `shell/finder-ui` | `#![forbid(unsafe_code)]` | Finder input controller, geometry layout, hit-testing, dirty-region tracking, and smooth scroll physics. |
+| `shell/finder-render` | `#![forbid(unsafe_code)]` | CPU BGRA Finder renderer, minimalist procedural file icons, image/PDF thumbnail framing, text layout (`fontdue`), and `IconLruCache`. |
+| `shell/platform-windows` | Win32 FFI (RAII) | Win32 windows, DirectComposition/D3D11 glass shaders (`dock_glass.hlsl`, `menu_glass.hlsl`), DWM shared visual & DXGI capture, WIC wallpaper/thumbnails, WinRT PDF rendering, OLE drag-and-drop, named-pipe servers, hooks, taskbar guard. |
+| `shell/platform-linux` | `#![forbid(unsafe_code)]` | Wayland/Linux stub implementing `shell-ports` (including portable `std::fs` directory listing) to enforce OS-agnostic core boundaries in CI. |
+| `shell/shell-bin` | `#![forbid(unsafe_code)]` | `mako-shell.exe` entry point, CLI parsing, event loop orchestration, and `SentinelGuard` UI stall watchdog. |
+| `shell/finder-bin` | `#![forbid(unsafe_code)]` | `mako-finder.exe` entry point, CLI parsing, async worker threads (FS, icons, image/PDF thumbnails, Quick Look), and opt-in perf tracing. |
+| `tools/shell-recovery` | Win32 FFI (minimal) | Zero-shell-dependency standalone recovery tool and kernel-wait crash failsafe watchdog (`shell-recovery.exe`). |
+
+## Rendering & Backdrop Pipelines
+
+### Mako Dock (`mako-shell.exe`)
+
+- **GPU DirectComposition Path (primary on Windows 10/11):**
+  - Uses DirectComposition + D3D11 premultiplied swap chains and `dock_glass.hlsl` for live optical refraction, specular bevel highlights, adaptive luminance metering, and mipmapped GPU foreground icons.
+  - **Live Backdrop Capture:** On supported Windows 11 builds, captures the live desktop through DWM's shared backdrop visual (`WDA_NONE` so external capture tools like OBS or Snipping Tool still see the Dock, while excluding the Dock from its own backdrop). On systems where this path is unavailable, automatically falls back to DXGI Desktop Duplication (`IDXGIOutputDuplication` with `WDA_EXCLUDEFROMCAPTURE`).
+- **Liquid Glass Menus (`glass_menu` / `menu_glass.hlsl`):**
+  - Context menus and hover submenus render via D3D11/DirectComposition with concentric squircle radii, spring morph animations, WCAG-checked adaptive contrast, and anchor-aware screen-edge flipping (`shell-ui::glass_menu`).
+- **CPU Fallback Path:**
+  - `TidalGlassDockRenderer` (`shell-render` + `tidal-glass`) renders into a reusable 32-bit `DIBSection` presented via `UpdateLayeredWindow`.
+
+### Mako Finder (`mako-finder.exe`)
+
+- **Hybrid Glass + Dirty-Rect CPU Rendering:**
+  - Sidebar and toolbar integrate real Tidal Glass `HostBackdrop` surfaces via DirectComposition.
+  - File lists, icon grids, Miller columns, and preview panes render via `FinderRenderer` into a BGRA framebuffer with dirty-region `BitBlt` presentation for fast, low-memory updates even in large directories.
+- **Asynchronous Worker Architecture:**
+  - Dedicated background threads handle directory enumeration / file operations (`mako-finder-fs`), Win32 Shell icon extraction (`mako-finder-icons`), image/PDF thumbnail decoding, and Quick Look previews without blocking the UI thread.
+  - See [docs/perf.md](perf.md) for phase-level latency instrumentation.
+
+## Dock ↔ Finder IPC (`shell-ipc`)
+
+`mako-shell.exe` and `mako-finder.exe` run as independent processes and communicate over per-user Windows named pipes using newline-delimited JSON:
+
+- **Finder pipe:** `\\.\pipe\mako-finder-<sanitized_user>`
+- **Dock pipe:** `\\.\pipe\mako-dock-<sanitized_user>`
+
+| Direction | Message Type | Purpose |
+| --- | --- | --- |
+| Dock / Secondary Finder → Finder | `open_at { path }` | Focus existing Finder instance and open a folder |
+| Dock → Finder | `theme_changed { mode }` | Synchronize dark/light theme changes globally |
+| Dock → Finder | `focus_window` | Bring the primary Finder window to the foreground |
+| Dock → Finder | `ping` | Liveness check (expects `pong`) |
+| Finder → Dock | `window_state_changed { hwnd, focused, rect }` | Report Finder window state to the Dock |
+| Finder → Dock | `theme_changed { mode }` | Sync theme changes triggered from Finder back to the Dock |
+| Finder → Dock | `pong` | Reply to `ping` |
+
+## Reliability, Watchdogs & Recovery
+
+1. **Crash-Safe Taskbar Watchdog (`shell-recovery.exe --watch-pid <pid>`):**
+   - Spawned automatically when taskbar replacement is active.
+   - Trims its working set and blocks inside the Windows kernel via `WaitForSingleObject(proc_handle, INFINITE)` at 0% CPU.
+   - Immediately unhides `Shell_TrayWnd` and all `Shell_SecondaryTrayWnd` windows and restores `SPI_SETWORKAREA` the instant `mako-shell.exe` exits—even after a crash or Task Manager termination.
+2. **Emergency Hotkey (`Ctrl+Alt+Shift+F11`):**
+   - Registered via Win32 `RegisterHotKey` so the user can cleanly exit `mako-shell.exe` and restore the native taskbar from anywhere.
+3. **UI Stall Watchdog (`SentinelGuard`):**
+   - A lightweight background thread (`mako-sentinel`) checks UI heartbeat every 125 ms and logs any stall `>= 250 ms` to `%LOCALAPPDATA%\MakoShell\sentinel.log` without disrupting execution.

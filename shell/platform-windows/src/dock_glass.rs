@@ -34,7 +34,8 @@ use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
-    CaptureBackend, CaptureFrame, CaptureSource, CropLock, DockCapture, SharedCrop, intersection,
+    CROP_SLOTS, CaptureBackend, CaptureFrame, CaptureSource, CropLock, DockCapture, SharedCrop,
+    intersection,
 };
 use crate::probe_dwm_visual::{capture_log, set_excluded_from_live_preview};
 
@@ -75,6 +76,7 @@ struct Constants {
     hover: [f32; 4],
     cursor: [f32; 4],
     appearance: [f32; 4],
+    material: [f32; 4],
 }
 
 struct HoverMotion {
@@ -418,6 +420,7 @@ impl LuminanceMeter {
 /// A single icon slot submitted for zero-CPU GPU quad rendering on the Dock.
 pub struct GpuDockIcon<'a> {
     pub key: u64,
+    pub generation: u64,
     pub bitmap: Option<&'a IconBitmap>,
     pub rect: [f32; 4],
     pub dot: Option<([f32; 2], f32, u32)>,
@@ -442,6 +445,7 @@ struct CachedIconTexture {
     view: ID3D11ShaderResourceView,
     size: (u32, u32),
     ptr: usize,
+    generation: u64,
     last_frame: u64,
 }
 
@@ -608,7 +612,9 @@ impl GpuForeground {
                     let size = (bmp.width, bmp.height);
                     let ptr = bmp.bgra_premul.as_ptr() as usize;
                     let needs_upload = self.cache.get(&item.key).is_none_or(|entry| {
-                        entry.size != size || entry.ptr != ptr
+                        entry.generation != item.generation
+                            || entry.size != size
+                            || entry.ptr != ptr
                     });
                     if needs_upload {
                         let srv = Self::upload_icon(device, context, bmp).ok()?;
@@ -618,6 +624,7 @@ impl GpuForeground {
                                 view: srv.clone(),
                                 size,
                                 ptr,
+                                generation: item.generation,
                                 last_frame: frame,
                             },
                         );
@@ -748,7 +755,7 @@ pub(crate) struct GpuDockGlass {
     program: Program,
     foreground: GpuForeground,
     canvas_size: (u32, u32),
-    crops: [Option<RenderCrop>; 2],
+    crops: [Option<RenderCrop>; CROP_SLOTS],
     canvas: ScreenRect,
     constants: Constants,
     uploaded: Option<Constants>,
@@ -827,7 +834,7 @@ impl GpuDockGlass {
             program,
             foreground,
             canvas_size: size,
-            crops: [None, None],
+            crops: std::array::from_fn(|_| None),
             canvas,
             constants: Constants::default(),
             uploaded: None,
@@ -873,6 +880,7 @@ impl GpuDockGlass {
         self.canvas = canvas;
         let scale = (h / 60.0).clamp(0.75, 2.5);
         let level = theme.tint_level;
+        let glass = theme.glass;
         let dark = theme.mode.is_dark();
         let tint = if dark {
             [0.055, 0.055, 0.055, 0.0]
@@ -906,21 +914,23 @@ impl GpuDockGlass {
 
         self.constants.pill = [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5];
         self.constants.hover = self.hover.uniform(self.constants.pill);
-        self.constants.geometry = [radius, 1.0, scale, 30.0 * scale];
-        self.constants.optics = [1.52, 0.18, blur, level];
+        self.constants.geometry = [radius, 1.0, scale, 30.0 * scale * glass.refraction_strength];
+        self.constants.optics = [glass.ior, glass.chromatic_dispersion, blur, level];
         self.constants.lighting = [
             -0.60,
             -0.80,
             theme.pill_specular_intensity * 2.75,
             theme.pill_shadow_opacity,
         ];
-        self.constants.tint = tint;
+        let [r, g, b] = glass.colorize([tint[0], tint[1], tint[2]], 0.42);
+        self.constants.tint = [r, g, b, tint[3]];
         self.constants.appearance = [
             u8::from(dark).into(),
             u8::from(adaptive).into(),
             1.0,
             theme.flat_glass_opacity(),
         ];
+        self.constants.material = [glass.bevel_width, glass.saturation_boost, 0.0, 0.0];
         self.foreground
             .update_scene(&self.device, &self.context, overlay);
         self.present_latest(false)
@@ -933,6 +943,18 @@ impl GpuDockGlass {
     pub(crate) fn refresh_capture(&self) {
         if let Some(capture) = &self.capture {
             capture.request_visual_refresh();
+        }
+    }
+
+    pub(crate) fn refresh_wallpaper(&self) {
+        if let Some(capture) = &self.capture {
+            capture.request_wallpaper_refresh();
+        }
+    }
+
+    pub(crate) fn set_suppress_live_notify(&self, suppress: bool) {
+        if let Some(capture) = &self.capture {
+            capture.set_suppress_notify(suppress);
         }
     }
 
@@ -1102,6 +1124,11 @@ impl GpuDockGlass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_aware_dock_shader_compiles_without_a_window() {
+        compile(s!("dock_pixel"), s!("ps_4_0")).expect("Dock pixel shader");
+    }
     use std::time::Duration;
 
     #[test]
@@ -1191,6 +1218,7 @@ mod tests {
                     let y = 180.0 - s;
                     GpuDockIcon {
                         key: i as u64 + 1,
+                        generation: 1,
                         bitmap: Some(bmp),
                         rect: [x, y, s, s],
                         dot: (i % 2 == 0).then_some(([x + s * 0.5, 190.0], 2.2, 0xFF_FFFFFF)),

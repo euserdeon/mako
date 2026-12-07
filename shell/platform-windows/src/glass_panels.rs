@@ -792,7 +792,7 @@ struct PanelRuntime<'a> {
     cap_h: f32,
     corner_r: f32,
     scale: f32,
-    mode: DockThemeMode,
+    theme: DockTheme,
     palette: MenuPalette,
     fonts: PanelFonts,
     presenter: PanelPresenter,
@@ -821,7 +821,7 @@ impl PanelRuntime<'_> {
 
         if !is_shader {
             // Draw translucent glass card directly for CPU fallback.
-            let dark = self.mode.is_dark();
+            let dark = self.theme.mode.is_dark();
             let card_rgb = if dark { (28, 32, 42) } else { (246, 249, 254) };
             let card_a = if dark { 0.90 } else { 0.92 };
             let cx = self.cap_x + self.cap_w * 0.5;
@@ -856,7 +856,7 @@ impl PanelRuntime<'_> {
                 ox: self.cap_x,
                 oy: self.cap_y,
                 scale: self.scale,
-                dark: self.mode.is_dark(),
+                dark: self.theme.mode.is_dark(),
                 fonts: &mut self.fonts,
             };
             self.controller.draw(&mut canvas, self.hover_pt);
@@ -879,8 +879,8 @@ impl PanelRuntime<'_> {
                     [0.0; 4],
                     [0.0, 0.0],
                     self.scale,
-                    self.mode,
-                    self.palette.tint,
+                    &self.theme,
+                    &self.palette,
                 );
                 let _ = shader.present(Some(pixels.as_slice()), material, false);
             }
@@ -1282,7 +1282,7 @@ fn run_glass_panel(
         cap_h: cap_h as f32,
         corner_r,
         scale,
-        mode: theme.mode,
+        theme: theme.clone(),
         palette,
         fonts: PanelFonts::new(scale),
         presenter,

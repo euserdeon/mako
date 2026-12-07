@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
-//! Minimal Dock <-> Finder IPC contract and newline-delimited JSON transport over
-//! Windows named pipes (`\\.\pipe\mako-finder-<user>`).
+//! Minimal Dock <-> Finder <-> Settings IPC contract and newline-delimited JSON transport
+//! over per-user Windows named pipes (`\\.\pipe\mako-{finder,dock,settings}-<user>`).
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use shell_core::ScreenRect;
+use shell_core::{Appearance, ScreenRect};
 use thiserror::Error;
 
 /// Errors returned by IPC message framing or pipe client I/O.
@@ -49,10 +49,14 @@ pub enum DockMessage {
     Ping,
 }
 
-/// Messages sent from the Finder process back to the Dock.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Messages sent to the Dock (`\\.\pipe\mako-dock-<user>`) by Finder and Settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FinderMessage {
+    /// Live appearance from Settings. The Dock applies it at once and persists it debounced.
+    AppearancePreview {
+        appearance: Appearance,
+    },
     WindowStateChanged {
         hwnd: u64,
         focused: bool,
@@ -62,6 +66,40 @@ pub enum FinderMessage {
         mode: IpcThemeMode,
     },
     Pong,
+}
+
+/// Messages sent to the Settings app (`\\.\pipe\mako-settings-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SettingsMessage {
+    /// Bring the existing Settings window forward (single instance).
+    Focus,
+    /// The Dock changed the appearance itself (for example from its context menu).
+    AppearanceChanged { appearance: Appearance },
+}
+
+/// Control commands sent from Mako Shell / Settings to the optional `mako-decorator.exe` host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DecoratorCommand {
+    ReloadConfig,
+    SetTheme { mode: IpcThemeMode },
+    DetachAll,
+    ClearQuarantine,
+    GetStatus,
+    Shutdown,
+}
+
+/// Replies returned by `mako-decorator.exe` over `\\.\pipe\mako-decorator-<user>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DecoratorReply {
+    Status {
+        enabled: bool,
+        attached_count: usize,
+        quarantined_count: usize,
+    },
+    Ack,
 }
 
 fn sanitize_username(username: &str) -> String {
@@ -94,20 +132,45 @@ pub fn dock_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-dock-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-settings-<user>`.
+pub fn settings_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-settings-{suffix}")
+}
+
+fn current_user() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "default".to_string())
+}
+
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-decorator-<user>`.
+pub fn decorator_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-decorator-{suffix}")
+}
+
 /// Returns `\\.\pipe\mako-finder-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_pipe_name() -> String {
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "default".to_string());
-    pipe_name_for_user(&user)
+    pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-settings-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_settings_pipe_name() -> String {
+    settings_pipe_name_for_user(&current_user())
 }
 
 /// Returns `\\.\pipe\mako-dock-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_dock_pipe_name() -> String {
+    dock_pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-decorator-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_decorator_pipe_name() -> String {
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "default".to_string());
-    dock_pipe_name_for_user(&user)
+    decorator_pipe_name_for_user(&user)
 }
 
 /// Encodes a message as a single newline-terminated JSON line.
@@ -164,6 +227,16 @@ pub fn send_dock_message(
 
 /// Sends a single `FinderMessage` to a listening Dock named pipe (`\\.\pipe\mako-dock-<user>`).
 pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), IpcError> {
+    send_line(pipe_path, msg)
+}
+
+/// Sends a single `SettingsMessage` to a listening Settings named pipe.
+pub fn send_settings_message(pipe_path: &str, msg: &SettingsMessage) -> Result<(), IpcError> {
+    send_line(pipe_path, msg)
+}
+
+/// Writes one newline-delimited JSON message to a listening pipe.
+fn send_line<T: Serialize>(pipe_path: &str, msg: &T) -> Result<(), IpcError> {
     let payload = encode_line(msg)?;
     let mut stream = OpenOptions::new()
         .read(true)
@@ -182,9 +255,63 @@ pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), I
         })
 }
 
+/// Sends a `DecoratorCommand` to `mako-decorator.exe` and reads its synchronous `DecoratorReply`.
+pub fn send_decorator_command(
+    pipe_path: &str,
+    cmd: &DecoratorCommand,
+) -> Result<DecoratorReply, IpcError> {
+    let payload = encode_line(cmd)?;
+    let mut stream = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_path)
+        .map_err(|source| IpcError::Io {
+            pipe: pipe_path.to_string(),
+            source,
+        })?;
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|source| IpcError::Io {
+            pipe: pipe_path.to_string(),
+            source,
+        })?;
+
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    let bytes = reader.read_line(&mut reply).map_err(|source| IpcError::Io {
+        pipe: pipe_path.to_string(),
+        source,
+    })?;
+    if bytes == 0 {
+        return Err(IpcError::EmptyReply);
+    }
+    decode_line(&reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_and_appearance_messages_round_trip_json() {
+        let mut appearance = Appearance::default();
+        appearance.glass.tint_level = Some(0.42);
+        let preview = FinderMessage::AppearancePreview { appearance };
+        let line = encode_line(&preview).unwrap();
+        assert_eq!(decode_line::<FinderMessage>(&line).unwrap(), preview);
+        for msg in [
+            SettingsMessage::Focus,
+            SettingsMessage::AppearanceChanged { appearance },
+        ] {
+            let line = encode_line(&msg).unwrap();
+            assert_eq!(decode_line::<SettingsMessage>(&line).unwrap(), msg);
+        }
+        assert_eq!(
+            settings_pipe_name_for_user("Deon M"),
+            r"\\.\pipe\mako-settings-deon_m"
+        );
+    }
 
     #[test]
     fn dock_messages_round_trip_json() {
@@ -253,5 +380,41 @@ mod tests {
         );
         assert_eq!(pipe_name_for_user(""), r"\\.\pipe\mako-finder-default");
         assert_eq!(dock_pipe_name_for_user(""), r"\\.\pipe\mako-dock-default");
+        assert_eq!(
+            decorator_pipe_name_for_user("Daniel Silva"),
+            r"\\.\pipe\mako-decorator-daniel_silva"
+        );
+    }
+
+    #[test]
+    fn decorator_ipc_messages_round_trip_json() {
+        let cmds = [
+            DecoratorCommand::ReloadConfig,
+            DecoratorCommand::SetTheme {
+                mode: IpcThemeMode::Dark,
+            },
+            DecoratorCommand::DetachAll,
+            DecoratorCommand::ClearQuarantine,
+            DecoratorCommand::GetStatus,
+            DecoratorCommand::Shutdown,
+        ];
+        for cmd in cmds {
+            let line = encode_line(&cmd).expect("serialize DecoratorCommand");
+            let parsed: DecoratorCommand = decode_line(&line).expect("deserialize DecoratorCommand");
+            assert_eq!(parsed, cmd);
+        }
+        let replies = [
+            DecoratorReply::Ack,
+            DecoratorReply::Status {
+                enabled: true,
+                attached_count: 3,
+                quarantined_count: 1,
+            },
+        ];
+        for r in replies {
+            let line = encode_line(&r).expect("serialize DecoratorReply");
+            let parsed: DecoratorReply = decode_line(&line).expect("deserialize DecoratorReply");
+            assert_eq!(parsed, r);
+        }
     }
 }

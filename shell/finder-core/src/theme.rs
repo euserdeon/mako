@@ -1,9 +1,10 @@
 //! Dark (macOS Tahoe reference) and Light visual design tokens for Mako Finder.
 
+use mako_chrome::TrafficLightPalette;
 use serde::{Deserialize, Serialize};
 
 /// Visual theme mode for Mako Finder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FinderThemeMode {
     #[default]
@@ -83,12 +84,8 @@ pub struct FinderTheme {
     pub quicklook_header_bg: u32,
     pub quicklook_border: u32,
 
-    // macOS Traffic Lights
-    pub traffic_close: u32,
-    pub traffic_minimize: u32,
-    pub traffic_maximize: u32,
-    pub traffic_unfocused: u32,
-    pub traffic_glyph: u32,
+    // Standardized macOS Traffic Lights (from `mako-chrome`)
+    pub traffic_lights: TrafficLightPalette,
 
     // Folder gradient colors (authentic macOS blue)
     pub folder_top: u32,
@@ -161,11 +158,7 @@ impl FinderTheme {
             quicklook_header_bg: 0xFA_2A2932,
             quicklook_border: 0x30_FFFFFF,
 
-            traffic_close: 0xFF_FF5F57,
-            traffic_minimize: 0xFF_FEBC2E,
-            traffic_maximize: 0xFF_28C840,
-            traffic_unfocused: 0xFF_4B4B52,
-            traffic_glyph: 0xCC_380E0A,
+            traffic_lights: TrafficLightPalette::dark(),
 
             folder_top: 0xFF_66CCFF,
             folder_bottom: 0xFF_2B92F6,
@@ -230,11 +223,7 @@ impl FinderTheme {
             quicklook_header_bg: 0xFF_EEF0F5,
             quicklook_border: 0x28_000000,
 
-            traffic_close: 0xFF_FF5F57,
-            traffic_minimize: 0xFF_FEBC2E,
-            traffic_maximize: 0xFF_28C840,
-            traffic_unfocused: 0xFF_D0D2D8,
-            traffic_glyph: 0xCC_380E0A,
+            traffic_lights: TrafficLightPalette::light(),
 
             folder_top: 0xFF_6DCFFF,
             folder_bottom: 0xFF_2A92F6,

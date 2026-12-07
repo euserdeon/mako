@@ -741,7 +741,7 @@ fn copy_dxgi_subrect_lock_free(
                 // SAFETY: `y < rows <= rh` and `cols * 4 <= row_pitch`.
                 let src_row =
                     unsafe { std::slice::from_raw_parts(src_ptr.add(y * row_pitch), cols * 4) };
-                for (dst_px, chunk) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                for (dst_px, chunk) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
                     let px =
                         ((chunk[2] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[0] as u32);
                     if *dst_px != px {

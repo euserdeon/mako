@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use finder_core::{FileKind, FinderTheme, SidebarIconKind, SpecialFolderGlyph};
+use finder_core::{FileKind, FinderTheme, FinderThemeMode, SidebarIconKind, SpecialFolderGlyph};
 use shell_core::IconBitmap;
 use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
@@ -26,9 +26,7 @@ pub enum ToolbarIconKind {
     ChevronUp,
     ChevronDown,
     ChevronRight,
-    TrafficClose,
-    TrafficMinimize,
-    TrafficMaximize,
+    Appearance,
 }
 
 /// Visual category for procedural macOS-style file icons inside `MacIconAtlas`.
@@ -108,7 +106,7 @@ impl FileIconVariant {
 /// Pre-rasterized icon & alpha-mask atlas rebuilt only when DPI scale changes.
 pub struct MacIconAtlas {
     cached_scale_q: u16,
-    folders: HashMap<(SpecialFolderGlyph, u32), IconBitmap>,
+    folders: HashMap<(SpecialFolderGlyph, u32, FinderThemeMode), IconBitmap>,
     file_fallbacks: HashMap<(FileIconVariant, u32), IconBitmap>,
     sidebar_masks: HashMap<(SidebarIconKind, u32), Vec<u8>>,
     toolbar_masks: HashMap<(ToolbarIconKind, u32), Vec<u8>>,
@@ -150,7 +148,7 @@ impl MacIconAtlas {
     ) -> &IconBitmap {
         let sz = size.clamp(14, 128);
         self.folders
-            .entry((glyph, sz))
+            .entry((glyph, sz, theme.mode))
             .or_insert_with(|| render_macos_folder(glyph, sz, theme))
     }
 
@@ -1282,15 +1280,16 @@ fn render_toolbar_glyph(kind: ToolbarIconKind, size: u32) -> Vec<u8> {
                     let handle = sdf_segment(nx, ny, 0.22, 0.22, 0.68, 0.68) - stroke * 1.1;
                     lens.min(handle)
                 }
-                ToolbarIconKind::CloseSmall | ToolbarIconKind::TrafficClose => {
+                ToolbarIconKind::Appearance => {
+                    let circle = (nx * nx + ny * ny).sqrt() - 0.66;
+                    (circle.abs() - stroke * 0.8).min(circle.max(nx))
+                }
+                ToolbarIconKind::CloseSmall => {
                     sdf_segment(nx, ny, -0.44, -0.44, 0.44, 0.44)
                         .min(sdf_segment(nx, ny, 0.44, -0.44, -0.44, 0.44))
                         - stroke * 1.1
                 }
-                ToolbarIconKind::TrafficMinimize => {
-                    sdf_segment(nx, ny, -0.48, 0.0, 0.48, 0.0) - stroke * 1.15
-                }
-                ToolbarIconKind::PlusSmall | ToolbarIconKind::TrafficMaximize => {
+                ToolbarIconKind::PlusSmall => {
                     sdf_segment(nx, ny, -0.46, 0.0, 0.46, 0.0)
                         .min(sdf_segment(nx, ny, 0.0, -0.46, 0.0, 0.46))
                         - stroke * 1.1
@@ -1465,5 +1464,26 @@ mod tests {
         assert_eq!(framed_pdf.bgra_premul[32 * 64 + 32] >> 24, 255);
         // Top-right corner is clipped by the dog-ear diagonal
         assert_eq!(framed_pdf.bgra_premul[8 * 64 + 54] >> 24, 0);
+    }
+
+    #[test]
+    fn folder_icon_cache_distinguishes_dark_and_light_themes() {
+        let mut atlas = MacIconAtlas::new();
+        atlas.ensure_scale(1.0);
+        let dark_theme = FinderTheme::from_mode(FinderThemeMode::Dark);
+        let light_theme = FinderTheme::from_mode(FinderThemeMode::Light);
+        let dark_pixels = atlas
+            .folder_icon(SpecialFolderGlyph::Desktop, 48, &dark_theme)
+            .bgra_premul
+            .clone();
+        let light_pixels = atlas
+            .folder_icon(SpecialFolderGlyph::Desktop, 48, &light_theme)
+            .bgra_premul
+            .clone();
+        assert_eq!(atlas.folders.len(), 2);
+        assert_ne!(
+            dark_pixels, light_pixels,
+            "dark and light themes must cache distinct folder palettes"
+        );
     }
 }

@@ -781,7 +781,7 @@ impl FilesystemPort for Win32Filesystem {
 }
 
 /// Converts a Win32 `HBITMAP` into a top-down premultiplied BGRA `IconBitmap`, releasing `hbm`.
-fn hbitmap_to_icon_bitmap(hbm: HBITMAP) -> Option<IconBitmap> {
+pub(crate) fn hbitmap_to_icon_bitmap(hbm: HBITMAP) -> Option<IconBitmap> {
     struct OwnedBmp(HBITMAP);
     impl Drop for OwnedBmp {
         fn drop(&mut self) {
@@ -964,7 +964,7 @@ unsafe fn wic_source_to_scaled_bitmap(
     })?;
 
     let mut pixels = Vec::with_capacity((dst_w as usize) * (dst_h as usize));
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(IconBitmap::new(dst_w, dst_h, pixels))

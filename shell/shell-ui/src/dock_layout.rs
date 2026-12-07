@@ -66,6 +66,17 @@ pub struct IconSlotLayout {
     pub is_running: bool,
     pub is_focused: bool,
     pub dot_center: (f32, f32),
+    /// `Some(app_id)` for an app that just closed and is shrinking out of the row; its
+    /// `item_index` is `usize::MAX` and it never takes clicks.
+    pub leaving: Option<String>,
+    /// How far a press has pulled each edge of `rect` in; clicks still use the full icon.
+    pub press_inset: f32,
+}
+
+impl IconSlotLayout {
+    pub fn is_leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
 }
 
 /// Computed geometry for the floating hover tooltip above the active icon.
@@ -107,22 +118,116 @@ pub const DOCK_SHADOW_PAD_BOTTOM: u32 = 26;
 /// Horizontal transparent padding on each side of the glass pill for shadow & magnification growth.
 pub const DOCK_SHADOW_PAD_X: u32 = 54;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ItemSpringState {
+    /// Which Dock item this state belongs to, so motion follows the app when items shift.
+    app_id: String,
+    pinned: bool,
     scale: Spring1D,
     lift_y: Spring1D,
-    bounce_y: Spring1D,
+    /// 0 → 1 while a newly opened app grows into the row, 1 → 0 while a closed one leaves.
+    appear: Spring1D,
+    /// Seconds before the grow-in starts: the new app's own window burst passes first.
+    appear_delay: f32,
+    /// Whether the app has a window, which ends a launch bounce.
+    running: bool,
+    /// The mouse button is down on this icon: it shrinks.
+    pressed: bool,
+    /// How far the press has shrunk the icon, 0 (rest) to 1 (fully pressed).
+    press: f32,
+    /// Seconds into the launch bounce, while the app is starting.
+    bounce: Option<f32>,
 }
 
-impl Default for ItemSpringState {
-    fn default() -> Self {
+impl ItemSpringState {
+    fn settled(item: &DockItem) -> Self {
         Self {
+            app_id: item.app_id.clone(),
+            pinned: item.pinned,
             scale: Spring1D::new(1.0),
             lift_y: Spring1D::new(0.0),
-            bounce_y: Spring1D::new(0.0),
+            appear: Spring1D::new(1.0),
+            appear_delay: 0.0,
+            running: item.is_running(),
+            pressed: false,
+            press: 0.0,
+            bounce: None,
+        }
+    }
+
+    fn moving(&self) -> bool {
+        !self.scale.is_settled()
+            || !self.lift_y.is_settled()
+            || !self.appear.is_settled()
+            || self.appear_delay > 0.0
+            || self.bounce.is_some()
+            || (self.pressed && self.press < 1.0)
+            || (!self.pressed && self.press > 0.0)
+    }
+
+    /// Height of the launch bounce above the shelf, as a fraction of the icon size.
+    fn bounce_height(&self) -> f32 {
+        let Some(t) = self.bounce else { return 0.0 };
+        let s = (t / BOUNCE_PERIOD).fract();
+        // A thrown ball: rises decelerating, falls accelerating, lands hard.
+        4.0 * BOUNCE_HEIGHT * s * (1.0 - s)
+    }
+
+    /// Advances every spring of this icon by `dt`.
+    fn advance(&mut self, dt: f32) {
+        self.scale.step(dt, SCALE_SPRING);
+        self.lift_y.step(dt, SCALE_SPRING);
+        if self.appear_delay > 0.0 {
+            self.appear_delay -= dt;
+            if self.appear_delay <= 0.0 {
+                self.appear_delay = 0.0;
+                self.appear.set_target(1.0);
+            }
+        } else {
+            self.appear.step(dt, APPEAR_SPRING);
+        }
+        // Pressing shrinks the icon quickly; letting go grows it back a little slower.
+        if self.pressed {
+            self.press = (self.press + dt / PRESS_IN).min(1.0);
+        } else if self.press > 0.0 {
+            self.press = (self.press - dt / PRESS_OUT).max(0.0);
+        }
+        if let Some(t) = self.bounce {
+            let next = t + dt;
+            let landed = (next / BOUNCE_PERIOD).floor() > (t / BOUNCE_PERIOD).floor();
+            // Once the app is up (or the launch has taken too long) the icon stops the next
+            // time it lands, never in mid-air.
+            if landed && (self.running || next >= BOUNCE_LIMIT) {
+                self.bounce = None;
+            } else {
+                self.bounce = Some(next);
+            }
         }
     }
 }
+
+/// An app that closed, shrinking out of the row next to the item it used to follow.
+#[derive(Debug, Clone)]
+struct LeavingItem {
+    state: ItemSpringState,
+    /// App id of the nearest earlier item that is still in the Dock (`None`: first).
+    after: Option<String>,
+}
+
+/// Click: the icon shrinks around its centre while the button is held and grows back when it
+/// is released. Fully pressed it is drawn at `1 - PRESS_SHRINK` of its size.
+pub const PRESS_SHRINK: f32 = 0.16;
+/// Seconds to shrink on press, and to grow back on release.
+const PRESS_IN: f32 = 0.07;
+const PRESS_OUT: f32 = 0.14;
+/// Launching an app that is not running: the icon bounces on the shelf until the app has a
+/// window. One bounce takes `BOUNCE_PERIOD` seconds and reaches `BOUNCE_HEIGHT` icons up.
+const BOUNCE_PERIOD: f32 = 0.64;
+const BOUNCE_HEIGHT: f32 = 0.5;
+/// A launch that never shows a window stops bouncing after this many seconds.
+const BOUNCE_LIMIT: f32 = 10.0;
+/// Grow-in waits for the new app's window to finish appearing (when the system is busiest).
+const APPEAR_DELAY: f32 = 0.14;
 
 /// Slightly underdamped elastic liquid springs (ζ ≈ 0.68): snappy rise (~75ms) with subtle gooey bounce.
 const SCALE_SPRING: SpringParams = SpringParams {
@@ -130,9 +235,11 @@ const SCALE_SPRING: SpringParams = SpringParams {
     damping: 35.0,
 };
 
-const BOUNCE_SPRING: SpringParams = SpringParams {
-    stiffness: 320.0,
-    damping: 15.0,
+/// Grow-in and shrink-out: nearly critically damped (ζ ≈ 0.87), a smooth glide with only a
+/// hint of settle, so the pill widens and closes without lurching.
+const APPEAR_SPRING: SpringParams = SpringParams {
+    stiffness: 240.0,
+    damping: 27.0,
 };
 
 const PILL_SPRING: SpringParams = SpringParams {
@@ -149,6 +256,7 @@ const TOOLTIP_SPRING: SpringParams = SpringParams {
 #[derive(Debug, Clone)]
 pub struct DockUiState {
     springs: Vec<ItemSpringState>,
+    leaving: Vec<LeavingItem>,
     pill_width: Spring1D,
     tooltip_alpha: Spring1D,
     tooltip_x: Spring1D,
@@ -168,6 +276,7 @@ impl DockUiState {
     pub fn new() -> Self {
         Self {
             springs: Vec::new(),
+            leaving: Vec::new(),
             pill_width: Spring1D::new(200.0),
             tooltip_alpha: Spring1D::new(0.0),
             tooltip_x: Spring1D::new(100.0),
@@ -220,11 +329,21 @@ impl DockUiState {
         self.tooltip_alpha = Spring1D::new(0.0);
     }
 
-    /// Triggers a macOS-style spring launch/focus bounce on item `index`.
-    pub fn trigger_bounce(&mut self, index: usize) {
-        if let Some(st) = self.springs.get_mut(index) {
-            st.bounce_y.velocity = -330.0;
-            st.bounce_y.target = 0.0;
+    /// Marks item `index` as held down (it shrinks), or no item with `None`.
+    pub fn set_pressed(&mut self, index: Option<usize>) {
+        for (i, st) in self.springs.iter_mut().enumerate() {
+            st.pressed = Some(i) == index;
+        }
+    }
+
+    /// Starts the launch bounce on item `index`: it keeps bouncing until the app has a
+    /// window. A bounce already under way carries on.
+    pub fn start_launch_bounce(&mut self, index: usize) {
+        if let Some(st) = self.springs.get_mut(index)
+            && st.bounce.is_none()
+        {
+            st.running = false;
+            st.bounce = Some(0.0);
         }
     }
 
@@ -233,9 +352,8 @@ impl DockUiState {
         !self.pill_width.is_settled()
             || !self.tooltip_alpha.is_settled()
             || !self.tooltip_x.is_settled()
-            || self.springs.iter().any(|s| {
-                !s.scale.is_settled() || !s.lift_y.is_settled() || !s.bounce_y.is_settled()
-            })
+            || !self.leaving.is_empty()
+            || self.springs.iter().any(ItemSpringState::moving)
     }
 
     /// Computes parabolic `cos^2` magnification factor for an icon at `rest_cx` given `hover_x`.
@@ -262,14 +380,19 @@ impl DockUiState {
         theme: &DockTheme,
         canvas_size: (u32, u32),
     ) -> bool {
-        self.ensure_spring_count(items.len());
+        self.reconcile(items);
         self.update_targets(items, pinned_count, has_separator, theme, canvas_size);
 
+        let dt = dt.clamp(0.0, 0.1);
         for st in &mut self.springs {
-            st.scale.step(dt, SCALE_SPRING);
-            st.lift_y.step(dt, SCALE_SPRING);
-            st.bounce_y.step(dt, BOUNCE_SPRING);
+            st.advance(dt);
         }
+        for gone in &mut self.leaving {
+            gone.state.scale.set_target(1.0);
+            gone.state.lift_y.set_target(0.0);
+            gone.state.advance(dt);
+        }
+        self.leaving.retain(|gone| gone.state.appear.value > 0.01);
         self.pill_width.step(dt, PILL_SPRING);
         self.tooltip_alpha.step(dt, TOOLTIP_SPRING);
         self.tooltip_x.step(dt, TOOLTIP_SPRING);
@@ -288,7 +411,7 @@ impl DockUiState {
         canvas_size: (u32, u32),
     ) {
         let (canvas_width, canvas_height) = canvas_size;
-        self.ensure_spring_count(items.len());
+        self.reconcile(items);
 
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 8.0;
         let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32;
@@ -413,20 +536,69 @@ impl DockUiState {
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 5.0;
         let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32;
         let pill_top = pill_bottom - pill_h;
-        let sep_w = if has_separator {
-            theme.separator_width
+        // Row order: items as they are, with each leaving app still next to the item it used to
+        // follow; the separator sits before the first unpinned entry.
+        #[derive(Clone, Copy)]
+        enum Entry {
+            Item(usize),
+            Gone(usize),
+        }
+        let mut order: Vec<Entry> = Vec::with_capacity(items.len() + self.leaving.len());
+        let mut placed = vec![false; self.leaving.len()];
+        let mut place_after = |order: &mut Vec<Entry>, after: Option<&str>| {
+            for (g, gone) in self.leaving.iter().enumerate() {
+                if !placed[g] && gone.after.as_deref() == after {
+                    placed[g] = true;
+                    order.push(Entry::Gone(g));
+                }
+            }
+        };
+        place_after(&mut order, None);
+        for (i, item) in items.iter().enumerate() {
+            order.push(Entry::Item(i));
+            place_after(&mut order, Some(&item.app_id));
+        }
+        for (g, done) in placed.iter().enumerate() {
+            if !done {
+                order.push(Entry::Gone(g));
+            }
+        }
+        let state = |entry: Entry| match entry {
+            Entry::Item(i) => self.springs.get(i),
+            Entry::Gone(g) => self.leaving.get(g).map(|gone| &gone.state),
+        };
+        let pinned = |entry: Entry| match entry {
+            Entry::Item(i) => i < pinned_count,
+            Entry::Gone(g) => self.leaving[g].state.pinned,
+        };
+        // Live slot widths (magnification × grow-in) and how far each entry's gaps are open.
+        let slot = |entry: Entry| {
+            state(entry).map_or((1.0, 1.0), |st| {
+                let appear = st.appear.value.max(0.0);
+                (st.scale.value * appear, appear.min(1.0))
+            })
+        };
+        // The separator opens and closes with the running apps after it.
+        let first_unpinned = order.iter().position(|&e| !pinned(e));
+        let sep_open = order
+            .iter()
+            .filter(|&&e| !pinned(e))
+            .map(|&e| slot(e).1)
+            .fold(0.0f32, f32::max);
+        let sep_w = if first_unpinned.is_some() && (has_separator || sep_open > 0.0) {
+            theme.separator_width * sep_open
         } else {
             0.0
         };
-
-        // Compute total live width of scaled icon slots so they stay perfectly centered inside the pill.
-        let mut live_content_w = sep_w;
-        for (i, _) in items.iter().enumerate() {
-            let s = self.springs.get(i).map_or(1.0, |st| st.scale.value);
-            live_content_w += theme.base_icon_size * s;
-            if i + 1 < items.len() {
-                live_content_w += theme.icon_gap;
+        let gap_after = |k: usize| -> f32 {
+            match order.get(k + 1) {
+                Some(&next) => theme.icon_gap * slot(order[k]).1.min(slot(next).1),
+                None => 0.0,
             }
+        };
+        let mut live_content_w = sep_w;
+        for (k, &entry) in order.iter().enumerate() {
+            live_content_w += theme.base_icon_size * slot(entry).0 + gap_after(k);
         }
 
         // Tightly hug the live icon row like macOS, with a sleek high-radius pill capsule silhouette.
@@ -442,33 +614,70 @@ impl DockUiState {
 
         let mut cur_x = (canvas_width as f32 - live_content_w) * 0.5;
         scene.icons.clear();
-        scene.icons.reserve(items.len());
+        scene.icons.reserve(order.len());
         let mut separator = None;
 
-        for (i, item) in items.iter().enumerate() {
-            if has_separator && i == pinned_count {
-                let sx = cur_x + theme.separator_width * 0.5;
+        for (k, &entry) in order.iter().enumerate() {
+            if Some(k) == first_unpinned && sep_w > 0.0 {
+                let sx = cur_x + sep_w * 0.5;
                 separator = Some((sx, pill_top + 11.0, pill_bottom - 11.0));
-                cur_x += theme.separator_width;
+                cur_x += sep_w;
             }
+            let (s, _) = slot(entry);
+            let size = theme.base_icon_size * s;
+            let Some(st) = state(entry) else {
+                continue;
+            };
+            let leaving = matches!(entry, Entry::Gone(_));
+            // The icon itself never shrinks below half size while its slot opens (it reads as
+            // the app arriving, not a speck), and shrinks fully when leaving. Hidden until the
+            // grow-in starts.
+            let appear = st.appear.value.max(0.0);
+            let presence = if st.appear_delay > 0.0 {
+                0.0
+            } else if leaving {
+                appear
+            } else {
+                0.5 + 0.5 * appear.min(1.0) + (appear - 1.0).max(0.0)
+            };
+            let icon = theme.base_icon_size * st.scale.value * presence;
+            // The launch bounce lifts the whole icon, rigidly; its dot stays on the shelf.
+            let bounce = st.bounce_height() * theme.base_icon_size;
+            let icon_y = baseline_y - icon - st.lift_y.value - bounce;
+            let full = RectF::new(cur_x + (size - icon) * 0.5, icon_y, icon, icon);
+            // The press shrinks the icon around its centre, eased at both ends.
+            let pk = st.press.clamp(0.0, 1.0);
+            let pressed = icon * (1.0 - PRESS_SHRINK * pk * pk * (3.0 - 2.0 * pk));
+            let rect = RectF::new(
+                full.x + (icon - pressed) * 0.5,
+                full.y + (icon - pressed) * 0.5,
+                pressed,
+                pressed,
+            );
 
-            let st = self.springs.get(i).copied().unwrap_or_default();
-            let size = theme.base_icon_size * st.scale.value;
-            // Rebound strictly upward off the Dock floor on click (never dipping below the shelf).
-            let bounce_up = -st.bounce_y.value.abs();
-            let icon_y = baseline_y - size - st.lift_y.value + bounce_up;
-            let rect = RectF::new(cur_x, icon_y, size, size);
-
-            scene.icons.push(IconSlotLayout {
-                item_index: i,
-                rect,
-                scale: st.scale.value,
-                is_running: item.is_running(),
-                is_focused: item.is_focused,
-                dot_center: (rect.center_x(), dot_y),
+            scene.icons.push(match entry {
+                Entry::Item(i) => IconSlotLayout {
+                    item_index: i,
+                    rect,
+                    scale: s,
+                    is_running: items[i].is_running(),
+                    is_focused: items[i].is_focused,
+                    dot_center: (rect.center_x(), dot_y),
+                    leaving: None,
+                    press_inset: (icon - pressed) * 0.5,
+                },
+                Entry::Gone(g) => IconSlotLayout {
+                    item_index: usize::MAX,
+                    rect,
+                    scale: s,
+                    is_running: false,
+                    is_focused: false,
+                    dot_center: (rect.center_x(), dot_y),
+                    leaving: Some(self.leaving[g].state.app_id.clone()),
+                    press_inset: 0.0,
+                },
             });
-
-            cur_x += size + theme.icon_gap;
+            cur_x += size + gap_after(k);
         }
 
         scene.canvas_width = canvas_width;
@@ -483,13 +692,14 @@ impl DockUiState {
 
     /// Hit-tests canvas-local point `(x, y)` against the current `DockRenderScene`.
     pub fn hit_test(scene: &DockRenderScene, x: f32, y: f32) -> HitResult {
-        for slot in &scene.icons {
+        for slot in scene.icons.iter().filter(|slot| !slot.is_leaving()) {
             // Extend vertical hit box slightly down to the pill bottom so clicking the dot/margin selects the icon.
+            let m = 3.0 + slot.press_inset;
             let hit_rect = RectF::new(
-                slot.rect.x - 3.0,
-                slot.rect.y - 3.0,
-                slot.rect.width + 6.0,
-                (scene.pill_rect.bottom() - slot.rect.y).max(slot.rect.height) + 3.0,
+                slot.rect.x - m,
+                slot.rect.y - m,
+                slot.rect.width + 2.0 * m,
+                (scene.pill_rect.bottom() - slot.rect.y).max(slot.rect.height) + m,
             );
             if hit_rect.contains(x, y) {
                 return HitResult::Item(slot.item_index);
@@ -501,10 +711,78 @@ impl DockUiState {
         HitResult::None
     }
 
-    fn ensure_spring_count(&mut self, len: usize) {
-        if self.springs.len() != len {
-            self.springs.resize_with(len, ItemSpringState::default);
+    /// Keeps one motion state per item, matched by app id so it follows the app when items
+    /// shift. After the first layout, an app that shows up grows in (after a short delay) and
+    /// one that goes away shrinks out where it was.
+    fn reconcile(&mut self, items: &[DockItem]) {
+        if self.springs.len() == items.len()
+            && self.springs.iter().zip(items).all(|(st, it)| st.app_id == it.app_id)
+        {
+            for (st, it) in self.springs.iter_mut().zip(items) {
+                st.pinned = it.pinned;
+                st.running = it.is_running();
+            }
+            return;
         }
+        let animate = self.initialized_width;
+        let old = std::mem::take(&mut self.springs);
+        let kept = |id: &str| items.iter().any(|it| it.app_id == id);
+        let mut previous: Vec<Option<ItemSpringState>> = old.into_iter().map(Some).collect();
+        // A returning app (closed and reopened quickly) picks up its leaving state.
+        let mut returning: Vec<Option<LeavingItem>> =
+            std::mem::take(&mut self.leaving).into_iter().map(Some).collect();
+        // Apps that are gone start leaving, remembering their earlier neighbour still present.
+        let mut last_kept: Option<String> = None;
+        for slot in &mut previous {
+            let Some(st) = slot.as_ref() else { continue };
+            if kept(&st.app_id) {
+                last_kept = Some(st.app_id.clone());
+            } else if let Some(mut st) = slot.take()
+                && animate
+            {
+                st.appear_delay = 0.0;
+                st.appear.set_target(0.0);
+                st.pressed = false;
+                st.bounce = None;
+                self.leaving.push(LeavingItem {
+                    state: st,
+                    after: last_kept.clone(),
+                });
+            }
+        }
+        self.springs = items
+            .iter()
+            .map(|item| {
+                let reused = previous
+                    .iter_mut()
+                    .find(|slot| slot.as_ref().is_some_and(|st| st.app_id == item.app_id))
+                    .and_then(Option::take)
+                    .or_else(|| {
+                        returning
+                            .iter_mut()
+                            .find(|g| g.as_ref().is_some_and(|g| g.state.app_id == item.app_id))
+                            .and_then(Option::take)
+                            .map(|g| {
+                                let mut st = g.state;
+                                st.appear.set_target(1.0);
+                                st
+                            })
+                    });
+                let mut st = reused.unwrap_or_else(|| {
+                    let mut st = ItemSpringState::settled(item);
+                    if animate {
+                        st.appear = Spring1D::new(0.0);
+                        st.appear_delay = APPEAR_DELAY;
+                    }
+                    st
+                });
+                st.pinned = item.pinned;
+                st.running = item.is_running();
+                st
+            })
+            .collect();
+        // Earlier leavers that did not come back keep leaving where they were.
+        self.leaving.extend(returning.into_iter().flatten());
     }
 }
 
@@ -568,5 +846,233 @@ mod tests {
             ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, canvas_size);
         }
         assert!(!ui.is_animating(), "dock must return to idle after mouse leaves");
+    }
+
+    fn settle(ui: &mut DockUiState, model: &DockModel, theme: &DockTheme, size: (u32, u32), frames: usize) {
+        for _ in 0..frames {
+            ui.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), theme, size);
+        }
+    }
+
+    fn notes_window() -> shell_core::WindowInfo {
+        shell_core::WindowInfo {
+            id: shell_core::WindowId(4242),
+            title: "Notes".into(),
+            exe_path: r"C:\Apps\notes.exe".into(),
+            app_id: "notes-test-app".into(),
+            class_name: "AppClass".into(),
+            pid: 4242,
+            is_visible: true,
+            is_minimized: false,
+            is_focused: false,
+            is_tool_window: false,
+            is_app_window: false,
+            is_cloaked: false,
+            has_owner: false,
+            is_no_activate: false,
+            is_bare_popup: false,
+        }
+    }
+
+    fn scene(ui: &DockUiState, model: &DockModel, theme: &DockTheme, size: (u32, u32)) -> DockRenderScene {
+        ui.build_scene(model.items(), model.pinned_count(), model.has_separator(), theme, size)
+    }
+
+    #[test]
+    fn pressing_shrinks_the_icon_and_release_grows_it_back() {
+        let model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len(), model.has_separator(), &theme, 1920);
+        let mut ui = DockUiState::new();
+        settle(&mut ui, &model, &theme, size, 120);
+        let rest = scene(&ui, &model, &theme, size);
+
+        // Held down: the icon shrinks around its centre within a few frames, then holds still.
+        ui.set_pressed(Some(1));
+        assert!(ui.is_animating());
+        settle(&mut ui, &model, &theme, size, 30);
+        let held = scene(&ui, &model, &theme, size);
+        let (a, b) = (held.icons[1].rect, rest.icons[1].rect);
+        assert!((a.width - b.width * (1.0 - PRESS_SHRINK)).abs() < 0.01);
+        assert!((a.center_x() - b.center_x()).abs() < 0.01 && (a.center_y() - b.center_y()).abs() < 0.01);
+        assert_eq!(held.icons[0].rect, rest.icons[0].rect, "only the pressed icon changes");
+        assert!(!ui.is_animating(), "holding the button costs nothing");
+        // A release near the edge of the full icon still lands on it.
+        let edge = (b.x + 1.0, b.center_y());
+        assert_eq!(DockUiState::hit_test(&held, edge.0, edge.1), HitResult::Item(1));
+
+        // Released: it grows back to full size and the Dock goes idle again.
+        ui.set_pressed(None);
+        assert!(ui.is_animating());
+        settle(&mut ui, &model, &theme, size, 30);
+        assert_eq!(scene(&ui, &model, &theme, size).icons[1].rect, b);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn launching_bounces_rigidly_until_the_app_is_up() {
+        let model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len(), model.has_separator(), &theme, 1920);
+        let mut ui = DockUiState::new();
+        settle(&mut ui, &model, &theme, size, 120);
+        let rest = scene(&ui, &model, &theme, size);
+        let r0 = rest.icons[1].rect;
+
+        ui.start_launch_bounce(1);
+        let mut peak = 0.0f32;
+        let mut landings = 0;
+        let mut was_up = false;
+        // Three seconds of an app that has not shown a window yet.
+        for _ in 0..360 {
+            ui.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+            let now = scene(&ui, &model, &theme, size);
+            let r = now.icons[1].rect;
+            // Rigid: same size, straight up, neighbours and the dot never move.
+            assert!((r.width - r0.width).abs() < 1e-3 && (r.height - r0.height).abs() < 1e-3);
+            assert!((r.center_x() - r0.center_x()).abs() < 1e-3);
+            assert!(r.y <= r0.y + 1e-3, "never sinks into the shelf");
+            assert_eq!(now.icons[1].dot_center.1, rest.icons[1].dot_center.1);
+            assert_eq!(now.icons[0].rect, rest.icons[0].rect);
+            let up = r0.y - r.y;
+            peak = peak.max(up);
+            if was_up && up < 2.0 {
+                landings += 1;
+            }
+            was_up = up > 2.0;
+        }
+        assert!(ui.is_animating(), "keeps bouncing while the app starts");
+        assert!(landings >= 4, "bounces repeatedly: {landings}");
+        let h = theme.base_icon_size * BOUNCE_HEIGHT;
+        assert!((peak - h).abs() < 1.0, "jumps half an icon: {peak}");
+
+        // Gives up on a launch that never shows a window.
+        settle(&mut ui, &model, &theme, size, 120 * 9);
+        assert!(!ui.is_animating(), "stops after the time limit");
+        assert_eq!(scene(&ui, &model, &theme, size).icons[1].rect, r0, "lands back on the shelf");
+    }
+
+    #[test]
+    fn a_bouncing_app_stops_when_it_lands_once_its_window_is_up() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len() + 1, true, &theme, 1920);
+        let mut ui = DockUiState::new();
+        model.sync_windows(&[notes_window()], 0);
+        settle(&mut ui, &model, &theme, size, 120);
+        let last = model.items().len() - 1;
+        let r0 = scene(&ui, &model, &theme, size).icons[last].rect;
+
+        // The app is already running, so it finishes the bounce it started and stops.
+        ui.start_launch_bounce(last);
+        settle(&mut ui, &model, &theme, size, 40);
+        assert!(scene(&ui, &model, &theme, size).icons[last].rect.y < r0.y - 5.0, "in the air");
+        settle(&mut ui, &model, &theme, size, 60);
+        assert!(!ui.is_animating(), "one bounce, then still");
+        assert_eq!(scene(&ui, &model, &theme, size).icons[last].rect, r0);
+    }
+
+    #[test]
+    fn a_newly_opened_app_glides_into_the_row_at_a_readable_size() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len() + 1, model.has_separator(), &theme, 1920);
+        let mut ui = DockUiState::new();
+        settle(&mut ui, &model, &theme, size, 120);
+        let before = scene(&ui, &model, &theme, size);
+
+        model.sync_windows(&[notes_window()], 0);
+        let count = model.items().len();
+        assert_eq!(count, before.icons.len() + 1);
+
+        let mut widths = Vec::new();
+        let mut first_visible = None;
+        for frame in 0..300 {
+            ui.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+            let now = scene(&ui, &model, &theme, size);
+            widths.push(now.pill_rect.width);
+            let icon = now.icons[count - 1].rect;
+            if first_visible.is_none() && icon.height > 0.0 {
+                first_visible = Some((frame, icon.height));
+            }
+        }
+        // Waits for the app's own window to appear, then shows up already readable.
+        let (frame, height) = first_visible.expect("the icon appears");
+        assert!(frame >= 12, "starts after the window burst: frame {frame}");
+        assert!(height >= theme.base_icon_size * 0.45, "never a speck: {height}");
+        // The pill widens smoothly: no jump, no lurch past its final width.
+        let last = *widths.last().unwrap();
+        assert!((widths[0] - before.pill_rect.width).abs() < 0.5);
+        for pair in widths.windows(2) {
+            assert!(pair[1] - pair[0] < 6.0, "no jump between frames");
+        }
+        let peak = widths.iter().copied().fold(0.0f32, f32::max);
+        assert!(peak - last < 2.0, "only a hint of settle: {peak} vs {last}");
+        assert!(!ui.is_animating());
+        let after = scene(&ui, &model, &theme, size);
+        assert!((after.icons[count - 1].rect.height - theme.base_icon_size).abs() < 0.5, "full size");
+    }
+
+    #[test]
+    fn a_closed_app_shrinks_out_and_the_pill_closes_around_it() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len() + 1, true, &theme, 1920);
+        let mut ui = DockUiState::new();
+        model.sync_windows(&[notes_window()], 0);
+        settle(&mut ui, &model, &theme, size, 120);
+        let open = scene(&ui, &model, &theme, size);
+        let gone_x = open.icons.last().unwrap().rect.center_x();
+
+        model.sync_windows(&[], 0);
+        ui.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+        let first = scene(&ui, &model, &theme, size);
+        let ghost = first.icons.iter().find(|s| s.is_leaving()).expect("still drawn while leaving");
+        assert_eq!(ghost.leaving.as_deref(), Some("notes-test-app"));
+        assert!((ghost.rect.center_x() - gone_x).abs() < 2.0, "leaves from where it was");
+        assert_eq!(
+            DockUiState::hit_test(&first, ghost.rect.center_x(), ghost.rect.center_y()),
+            HitResult::PillBackground,
+            "a leaving icon takes no clicks"
+        );
+
+        let mut widths = vec![first.pill_rect.width];
+        for _ in 0..300 {
+            ui.step(1.0 / 120.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+            widths.push(scene(&ui, &model, &theme, size).pill_rect.width);
+        }
+        for pair in widths.windows(2) {
+            assert!(pair[0] - pair[1] < 6.0, "closes smoothly");
+        }
+        let end = scene(&ui, &model, &theme, size);
+        assert!(end.icons.iter().all(|s| !s.is_leaving()), "gone at the end");
+        assert!(end.separator.is_none(), "the separator closed with it");
+        assert!(!ui.is_animating());
+    }
+}
+
+#[cfg(test)]
+mod motion_dump {
+    use super::*;
+    use shell_core::{DockConfig, DockModel};
+
+    /// `cargo test -p shell-ui motion_dump -- --ignored --nocapture` prints a launching
+    /// icon's rect every 1/60 s, for eyeballing the bounce as a filmstrip.
+    #[test]
+    #[ignore]
+    fn print_launch_bounce_frames() {
+        let model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(model.items().len(), model.has_separator(), &theme, 1920);
+        let mut ui = DockUiState::new();
+        for _ in 0..120 {
+            ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+        }
+        ui.start_launch_bounce(1);
+        for _ in 0..90 {
+            ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+            let r = ui.build_scene(model.items(), model.pinned_count(), model.has_separator(), &theme, size).icons[1].rect;
+            println!("FRAME {:.2} {:.2} {:.2} {:.2}", r.x, r.y, r.width, r.height);
+        }
     }
 }

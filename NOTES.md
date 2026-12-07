@@ -1,7 +1,14 @@
 # Mako Engineering Notes
 
-## Traffic Lights — substituição futura dos botões nativos do Windows
+## Window Chrome & Traffic Lights Architecture
 
-> HOOK FUTURO: substituir botões nativos do Windows (close/min/max) via `WM_NCPAINT` +
-> `DwmExtendFrameIntoClientArea`, mapeando pro glifo macOS-style desenhado pelo shell.
-> Hoje só o Finder desenha os próprios; Dock e futuras janelas devem usar o mesmo hook.
+1. **Native Mako Apps (`crates/mako-chrome` + `platform-windows::MakoAppWindow`)**:
+   - Canonical macOS traffic light visual tokens, DPI-scaled geometry, 8-edge resize borders, press/release state machine, and zero-allocation SDF rasterizer live in `crates/mako-chrome` (`#![forbid(unsafe_code)]`, zero OS dependencies).
+   - Native borderless Win32 framing (`WM_NCCALCSIZE -> 0`, `DWMWCP_ROUND`, `WM_NCHITTEST` mapped from `ChromeHitTarget`, DirectComposition Tidal Glass `HostBackdrop` + dirty-rect GDI fallback, and 120 Hz VSync pacing) lives in `platform-windows::MakoAppWindow`.
+   - `mako-finder`, future `mako-settings`, and upcoming Mako apps compose `mako-chrome` + `MakoAppWindow` directly with zero injection.
+
+2. **Optional Third-Party Win32 Titlebar Decorator (`decorator/`)**:
+   - Isolated completely from the Mako core (`mako-shell.exe`, `mako-finder.exe`, `platform-windows`) and disabled by default.
+   - `decorator/decorator-policy`: pure `#![forbid(unsafe_code)]` 7-layer safety policy (immutable anti-cheat/game/launcher/system denylist, user allowlist/denylist, session quarantine).
+   - `decorator/mako-decorator-host` (`mako-decorator.exe`): out-of-context `SetWinEventHook` observer, read-only external filtering, targeted per-thread attach (never global), and real-time named-pipe control.
+   - `decorator/mako-decorator-hook` (`mako_decorator_hook.dll`): panic-free `cdylib` (`panic = "unwind"` profile), `SetWindowSubclass` + frame-locked layered titlebar band rendering `mako-chrome` traffic lights, per-HWND circuit-breaker, host-exit crash watchdog, and safe `FreeLibraryAndExitThread` self-unload.

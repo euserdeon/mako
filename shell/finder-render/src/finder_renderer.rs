@@ -8,10 +8,12 @@ use finder_core::{
     format_macos_date, format_status_bar,
 };
 use finder_ui::{DirtyRegion, FinderController, FinderHitTarget};
+use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
 
+use crate::chrome::draw_sidebar;
 use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
 use crate::text::{FontFace, TextEngine};
@@ -30,6 +32,7 @@ pub struct FinderRenderContext<'a> {
 pub struct FinderRenderer {
     pub text: TextEngine,
     pub icons: MacIconAtlas,
+    pub traffic_cache: TrafficLightRasterCache,
 }
 
 impl Default for FinderRenderer {
@@ -43,6 +46,7 @@ impl FinderRenderer {
         Self {
             text: TextEngine::from_system_fonts(fonts),
             icons: MacIconAtlas::new(),
+            traffic_cache: TrafficLightRasterCache::new(),
         }
     }
 
@@ -118,6 +122,53 @@ impl FinderRenderer {
             }
             self.render_sidebar(&mut sub, ctx);
             push_clip_rect(&mut present_rects, clip);
+        } else if effective_dirty.contains(DirtyRegion::TRAFFIC_LIGHTS) {
+            // Fast micro-repaint strictly for the ~84x28 traffic light cluster: avoids redrawing
+            // the entire floating sidebar shadow, rounded card, icons, and labels at 120 Hz.
+            let pad = (5.0 * s).ceil();
+            let grp = layout.traffic_lights.group_rect;
+            let r = RectF::new(
+                (grp.x - pad).max(layout.sidebar_rect.x + 2.0 * s),
+                (grp.y - pad).max(layout.sidebar_rect.y + 2.0 * s),
+                grp.width + pad * 2.0,
+                grp.height + pad * 2.0,
+            );
+            let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
+            if !clip.is_empty() {
+                let sidebar_fill = if ctx.glass_backdrop {
+                    match theme.mode {
+                        finder_core::FinderThemeMode::Dark => 0x54_24242C,
+                        finder_core::FinderThemeMode::Light => 0x6E_FFFFFF,
+                    }
+                } else {
+                    theme.sidebar_bg
+                };
+                let premul_bg = mako_chrome::straight_to_premul(sidebar_fill);
+                let sub = canvas.with_clip(clip);
+                for y in clip.y0..clip.y1 {
+                    let row = (y as usize) * sub.width;
+                    sub.pixels[row + clip.x0 as usize..row + clip.x1 as usize].fill(premul_bg);
+                }
+                let tl_clip = ChromeClipRect {
+                    x0: clip.x0,
+                    y0: clip.y0,
+                    x1: clip.x1,
+                    y1: clip.y1,
+                };
+                let anim_snap = ctrl.chrome_anim.snapshot();
+                render_traffic_lights_animated(
+                    sub.pixels,
+                    sub.width,
+                    sub.height,
+                    tl_clip,
+                    &layout.traffic_lights,
+                    &ctrl.chrome,
+                    &anim_snap,
+                    &theme.traffic_lights,
+                    &mut self.traffic_cache,
+                );
+                push_clip_rect(&mut present_rects, clip);
+            }
         }
 
         if effective_dirty.contains(DirtyRegion::TOOLBAR) {
@@ -164,64 +215,34 @@ impl FinderRenderer {
         let theme = &model.theme;
         let s = layout.scale;
 
-        // Floating inset Liquid Glass sidebar card (macOS Tahoe signature!)
-        let sidebar_fill = if ctx.glass_backdrop {
-            match theme.mode {
-                finder_core::FinderThemeMode::Dark => 0x54_24242C,
-                finder_core::FinderThemeMode::Light => 0x6E_FFFFFF,
-            }
-        } else {
-            theme.sidebar_bg
-        };
-        canvas.draw_rounded_shadow(
+        draw_sidebar(
+            canvas,
             layout.sidebar_rect,
             layout.sidebar_corner_radius,
-            10.0 * s,
-            3.0 * s,
-            theme.sidebar_shadow,
-        );
-        canvas.fill_rounded_rect(
-            layout.sidebar_rect,
-            layout.sidebar_corner_radius,
-            sidebar_fill,
-        );
-        canvas.stroke_rounded_rect_specular(
-            layout.sidebar_rect,
-            layout.sidebar_corner_radius,
-            theme.sidebar_border_top,
-            theme.sidebar_border_bottom,
+            s,
+            theme,
+            ctx.glass_backdrop,
         );
 
-        // macOS Traffic Lights
-        // NOTE: HOOK FUTURO — substituir botões nativos do Windows (close/min/max) via
-        // `WM_NCPAINT` + `DwmExtendFrameIntoClientArea` mapeando para o glifo macOS-style do shell
-        // (compartilhado entre Finder, Dock e futuras janelas; ver `NOTES.md` na raiz do repo).
-        let tl = &layout.traffic_lights;
-        let focused = model.window_focused;
-        let show_glyphs = ctrl.traffic_lights_hovered;
-        // Clamp within `MacIconAtlas::toolbar_mask` bounds (`10..=32`) and read the actual
-        // mask dimension back so `blit_alpha_mask` never suffers a row-stride mismatch at 100% DPI.
-        let glyph_sz = (tl.close.width * 0.85).round().clamp(10.0, 32.0) as u32;
-        for (rect, color, gkind) in [
-            (tl.close, theme.traffic_close, ToolbarIconKind::TrafficClose),
-            (tl.minimize, theme.traffic_minimize, ToolbarIconKind::TrafficMinimize),
-            (tl.maximize, theme.traffic_maximize, ToolbarIconKind::TrafficMaximize),
-        ] {
-            let fill = if focused || show_glyphs {
-                color
-            } else {
-                theme.traffic_unfocused
-            };
-            let r = rect.width * 0.5;
-            canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
-            if show_glyphs {
-                let mask = self.icons.toolbar_mask(gkind, glyph_sz);
-                let mask_side = mask.len().isqrt();
-                let gx = (rect.center_x() - mask_side as f32 * 0.5).round() as i32;
-                let gy = (rect.center_y() - mask_side as f32 * 0.5).round() as i32;
-                canvas.blit_alpha_mask(mask, mask_side, mask_side, gx, gy, theme.traffic_glyph);
-            }
-        }
+        // Standardized macOS Traffic Lights rendered directly by `mako-chrome`
+        let clip = ChromeClipRect {
+            x0: canvas.clip.x0,
+            y0: canvas.clip.y0,
+            x1: canvas.clip.x1,
+            y1: canvas.clip.y1,
+        };
+        let anim_snap = ctrl.chrome_anim.snapshot();
+        render_traffic_lights_animated(
+            canvas.pixels,
+            canvas.width,
+            canvas.height,
+            clip,
+            &layout.traffic_lights,
+            &ctrl.chrome,
+            &anim_snap,
+            &theme.traffic_lights,
+            &mut self.traffic_cache,
+        );
 
         // Scrollable Sidebar Sections (Favorites, OneDrive, Locations, Tags)
         let active_loc = &model.active_tab().location;

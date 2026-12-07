@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::{AccentColor, Appearance, GlassProfile};
+
 /// Visual theme mode for the Dock glass capsule and chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +31,8 @@ impl DockThemeMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockTheme {
     pub mode: DockThemeMode,
+    pub glass: GlassProfile,
+    pub accent: AccentColor,
     pub tint_level: f32,
     pub base_icon_size: f32,
     pub max_magnification: f32,
@@ -68,6 +72,8 @@ impl DockTheme {
     pub fn light() -> Self {
         Self {
             mode: DockThemeMode::Light,
+            glass: GlassProfile::default(),
+            accent: AccentColor::default(),
             tint_level: DockThemeMode::Light.default_tint_level(),
             base_icon_size: 48.0,
             max_magnification: 1.75,
@@ -98,6 +104,8 @@ impl DockTheme {
     pub fn dark() -> Self {
         Self {
             mode: DockThemeMode::Dark,
+            glass: GlassProfile::default(),
+            accent: AccentColor::default(),
             tint_level: DockThemeMode::Dark.default_tint_level(),
             base_icon_size: 48.0,
             max_magnification: 1.75,
@@ -138,9 +146,28 @@ impl DockTheme {
         self
     }
 
+    pub fn with_appearance(mut self, appearance: Appearance, os_dark: bool) -> Self {
+        let dark = appearance.interface.dark(os_dark);
+        self.mode = appearance.glass_mode(os_dark);
+        self.glass = appearance.glass.sanitize();
+        self.accent = appearance.accent;
+        self.tint_level = self.glass.tint(self.mode);
+        self.pill_specular_intensity *= self.glass.rim_light_intensity;
+        self.pill_shadow_opacity *= self.glass.shadow_strength;
+        self.pill_bevel_width = self.glass.bevel_width;
+        self.pill_refraction_strength *= self.glass.refraction_strength;
+        self.pill_dispersion = self.glass.chromatic_dispersion;
+        self.pill_blur_radius = self.glass.blur_radius.unwrap_or(self.pill_blur_radius);
+        let chrome = Self::from_mode(if dark { DockThemeMode::Dark } else { DockThemeMode::Light });
+        self.tooltip_bg_argb = chrome.tooltip_bg_argb;
+        self.tooltip_border_argb = chrome.tooltip_border_argb;
+        self.tooltip_text_argb = chrome.tooltip_text_argb;
+        self
+    }
+
     pub fn gpu_blur_dips(&self) -> f32 {
         let nominal_blur = if self.mode.is_dark() { 0.78 } else { 1.20 };
-        self.tint_ramp(nominal_blur, 3.0)
+        self.glass.blur_radius.unwrap_or_else(|| self.tint_ramp(nominal_blur, 3.0))
     }
 
     pub fn flat_glass_opacity(&self) -> f32 {
@@ -159,7 +186,8 @@ impl DockTheme {
     pub fn dock_glass_tint(&self) -> [f32; 4] {
         let [r, g, b, opacity] = self.tint_rgba;
         let gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        [gray, gray, gray, opacity]
+        let [r, g, b] = self.glass.colorize([gray; 3], 0.28);
+        [r, g, b, opacity]
     }
 
     pub fn dock_glass_blur_radius(&self) -> f32 {

@@ -2,10 +2,12 @@
 name = "finder-ui"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license.workspace = true
 
 [dependencies]
 finder-core.workspace = true
+mako-chrome.workspace = true
 shell-core.workspace = true
 shell-ui.workspace = true
 tidal-glass.workspace = true

@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -12,14 +13,21 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::UI::Composition::Visual;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, E_FAIL, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+    D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDesktopDevice, IDCompositionDevice, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
@@ -38,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{Interface, w};
+use windows::core::{Interface, s, w};
 use windows_numerics::Vector2;
 
 use crate::dcomp::DCompContext;
@@ -46,9 +54,39 @@ use crate::dock_capture::{
     CaptureOutput, CaptureRegion, CropComparison, CropLane, MAX_CAPTURE_CLIENTS, Shared,
     output_for, publish_crop,
 };
+use crate::dock_glass::{blob_bytes, compile_source};
+use crate::dock_launch_log::glass_trace;
 use crate::probe_dwm_visual::{DwmPrivateApi, create_interop_compositor};
+use crate::wallpaper::{
+    WallpaperDecodeError, WallpaperFingerprint, current_desktop_bg_bgra,
+    decode_monitor_wallpaper_bgra, query_monitor_wallpaper,
+};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+const WALLPAPER_DEBOUNCE: Duration = Duration::from_millis(135);
+const WALLPAPER_RETRY_DELAY: Duration = Duration::from_millis(250);
+const MAX_TRANSIENT_RETRIES: u32 = 2;
+
+const WALLPAPER_COMPOSITE_HLSL: &str = r#"
+cbuffer CompositeParams : register(b0) {
+    uint4 params; // x = src_left, y = src_top, z = wp_max_x, w = wp_max_y
+};
+Texture2D<float4> desktop_fg : register(t0);
+Texture2D<float4> wallpaper_bg : register(t1);
+
+float4 composite_vs(uint vertex : SV_VertexID) : SV_Position {
+    float2 p = float2((vertex << 1) & 2, vertex & 2);
+    return float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float4 composite_ps(float4 pos : SV_Position) : SV_Target {
+    int2 src = int2(params.xy) + int2(pos.xy);
+    float4 fg = desktop_fg.Load(int3(src, 0));
+    int2 wp = clamp(src, int2(0, 0), int2(params.zw));
+    float3 bg = wallpaper_bg.Load(int3(wp, 0)).rgb;
+    return float4(saturate(fg.rgb + bg * (1.0 - fg.a)), 1.0);
+}
+"#;
 
 pub(crate) struct WakeEvent(HANDLE);
 
@@ -70,7 +108,7 @@ impl WakeEvent {
         }
     }
 
-    fn handle(&self) -> HANDLE {
+    pub(crate) fn handle(&self) -> HANDLE {
         self.0
     }
 }
@@ -129,9 +167,9 @@ impl StartupLatch {
     }
 }
 
-struct RoGuard;
+pub(crate) struct RoGuard;
 impl RoGuard {
-    fn new() -> windows::core::Result<Self> {
+    pub(crate) fn new() -> windows::core::Result<Self> {
         // SAFETY: Balanced with `RoUninitialize` in `Drop` on this worker STA.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }?;
         Ok(Self)
@@ -144,9 +182,9 @@ impl Drop for RoGuard {
     }
 }
 
-struct DispatcherGuard(Option<DispatcherQueueController>);
+pub(crate) struct DispatcherGuard(Option<DispatcherQueueController>);
 impl DispatcherGuard {
-    fn new() -> windows::core::Result<Self> {
+    pub(crate) fn new() -> windows::core::Result<Self> {
         if DispatcherQueue::GetForCurrentThread().is_ok() {
             return Ok(Self(None));
         }
@@ -235,10 +273,7 @@ fn create_host_window(api: &DwmPrivateApi) -> Result<OwnedHwnd, String> {
         RegisterClassExW(&wc);
 
         let hwnd = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE
-                | WS_EX_TRANSPARENT,
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             class_name,
             w!("Mako Capture Host"),
             WS_POPUP | WS_DISABLED,
@@ -260,19 +295,27 @@ fn create_host_window(api: &DwmPrivateApi) -> Result<OwnedHwnd, String> {
     }
 }
 
+struct CachedDesktop {
+    width: u32,
+    height: u32,
+    texture: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+}
+
 fn ensure_vram_copy(
     device: &ID3D11Device,
-    cache: &mut Option<(u32, u32, ID3D11Texture2D)>,
+    cache: &mut Option<CachedDesktop>,
     src: &ID3D11Texture2D,
-) -> Option<ID3D11Texture2D> {
+) -> Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: Reads texture descriptor of the WGC GPU surface.
     unsafe { src.GetDesc(&mut desc) };
     let needs_alloc = cache
         .as_ref()
-        .is_none_or(|(w, h, _)| *w != desc.Width || *h != desc.Height);
+        .is_none_or(|c| c.width != desc.Width || c.height != desc.Height);
     if needs_alloc {
         let mut tex = None;
+        let mut srv = None;
         let dst_desc = D3D11_TEXTURE2D_DESC {
             Width: desc.Width,
             Height: desc.Height,
@@ -281,17 +324,412 @@ fn ensure_vram_copy(
             Format: desc.Format,
             SampleDesc: desc.SampleDesc,
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: 0,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        // SAFETY: Pure GPU VRAM texture (zero CPU access flags, zero readback).
-        unsafe { device.CreateTexture2D(&dst_desc, None, Some(&mut tex)) }.ok()?;
-        let tex = tex?;
-        *cache = Some((desc.Width, desc.Height, tex));
+        // SAFETY: Pure GPU VRAM texture (zero CPU access flags, zero readback) bound as SRV.
+        unsafe {
+            device
+                .CreateTexture2D(&dst_desc, None, Some(&mut tex))
+                .ok()?;
+            let tex = tex?;
+            device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .ok()?;
+            *cache = Some(CachedDesktop {
+                width: desc.Width,
+                height: desc.Height,
+                texture: tex,
+                srv: srv?,
+            });
+        }
     }
-    cache.as_ref().map(|(_, _, tex)| tex.clone())
+    cache.as_ref().map(|c| (c.texture.clone(), c.srv.clone()))
 }
+
+pub(crate) struct WallpaperGpuTexture {
+    pub(crate) size: (u32, u32),
+    pub(crate) srv: ID3D11ShaderResourceView,
+}
+
+pub(crate) fn create_immutable_bgra_srv(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    pixels: &[u32],
+) -> windows::core::Result<WallpaperGpuTexture> {
+    if width == 0 || height == 0 || pixels.len() < (width as usize) * (height as usize) {
+        return Err(E_FAIL.into());
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: width * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    let mut srv = None;
+    // SAFETY: `pixels` stays alive for `CreateTexture2D` with exact `width * 4` row pitch.
+    unsafe {
+        device.CreateTexture2D(&desc, Some(&init), Some(&mut tex))?;
+        let tex = tex.ok_or(E_FAIL)?;
+        device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+    }
+    Ok(WallpaperGpuTexture {
+        size: (width, height),
+        srv: srv.ok_or(E_FAIL)?,
+    })
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct CompositeParams {
+    params: [u32; 4],
+}
+
+pub(crate) struct WallpaperCompositor {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+}
+
+impl WallpaperCompositor {
+    pub(crate) fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
+        let vs_blob = compile_source(
+            WALLPAPER_COMPOSITE_HLSL,
+            s!("wallpaper_composite.hlsl"),
+            s!("composite_vs"),
+            s!("vs_4_0"),
+        )?;
+        let ps_blob = compile_source(
+            WALLPAPER_COMPOSITE_HLSL,
+            s!("wallpaper_composite.hlsl"),
+            s!("composite_ps"),
+            s!("ps_4_0"),
+        )?;
+        let (mut vs, mut ps, mut cb) = (None, None, None);
+        // SAFETY: Compiled bytecode blobs and CB descriptor stay valid during D3D11 creation.
+        unsafe {
+            device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs))?;
+            device.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&mut ps))?;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: size_of::<CompositeParams>() as u32,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut cb),
+            )?;
+        }
+        Ok(Self {
+            vs: vs.ok_or(E_FAIL)?,
+            ps: ps.ok_or(E_FAIL)?,
+            cb: cb.ok_or(E_FAIL)?,
+        })
+    }
+
+    pub(crate) fn composite(
+        &self,
+        context: &ID3D11DeviceContext,
+        target_rtv: &ID3D11RenderTargetView,
+        desktop_srv: &ID3D11ShaderResourceView,
+        wallpaper: &WallpaperGpuTexture,
+        source_origin: (u32, u32),
+        crop_size: (u32, u32),
+    ) -> windows::core::Result<()> {
+        let cb_data = CompositeParams {
+            params: [
+                source_origin.0,
+                source_origin.1,
+                wallpaper.size.0.saturating_sub(1),
+                wallpaper.size.1.saturating_sub(1),
+            ],
+        };
+        // SAFETY: Worker owns `context` and holds the target crop's keyed mutex.
+        // Unbinds SRVs, CB, and RTV unconditionally so `CropComparison` never hits a RTV/SRV hazard.
+        unsafe {
+            context.UpdateSubresource(
+                &self.cb,
+                0,
+                None,
+                (&raw const cb_data).cast::<c_void>(),
+                0,
+                0,
+            );
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: crop_size.0 as f32,
+                Height: crop_size.1 as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            context.OMSetDepthStencilState(None, 0);
+            context.RSSetState(None);
+            context.IASetInputLayout(None);
+            context.OMSetRenderTargets(Some(&[Some(target_rtv.clone())]), None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.PSSetShaderResources(
+                0,
+                Some(&[Some(desktop_srv.clone()), Some(wallpaper.srv.clone())]),
+            );
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None, None]));
+            context.PSSetConstantBuffers(0, Some(&[None]));
+            context.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WallpaperRequest {
+    bounds: ScreenRect,
+    epoch: u64,
+    debounce: bool,
+}
+
+pub(crate) struct LoadedWallpaper {
+    pub(crate) bounds: ScreenRect,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels_bgra: Vec<u32>,
+}
+
+struct LoaderInner {
+    stop: bool,
+    desired: Option<WallpaperRequest>,
+    ready: Option<LoadedWallpaper>,
+}
+
+struct WallpaperLoaderShared {
+    inner: Mutex<LoaderInner>,
+    cv: Condvar,
+    wake_capture: Arc<WakeEvent>,
+}
+
+/// Decouples out-of-proc `IDesktopWallpaper` COM calls and WIC decoding from the
+/// `mako-dock-dwm-wgc` STA worker thread so Explorer restarts or 13+ MB wallpaper decodes
+/// can never stall 120 Hz WGC frame delivery or block `CaptureWorker::drop`.
+pub(crate) struct WallpaperLoader {
+    shared: Arc<WallpaperLoaderShared>,
+}
+
+impl WallpaperLoader {
+    pub(crate) fn start(wake_capture: Arc<WakeEvent>) -> Self {
+        let shared = Arc::new(WallpaperLoaderShared {
+            inner: Mutex::new(LoaderInner {
+                stop: false,
+                desired: None,
+                ready: None,
+            }),
+            cv: Condvar::new(),
+            wake_capture,
+        });
+        let worker_shared = Arc::clone(&shared);
+        // Use the OS default stack size (not 512 KB) for third-party WIC codecs and COM RPC.
+        let _ = std::thread::Builder::new()
+            .name("mako-wallpaper-loader".into())
+            .spawn(move || wallpaper_loader_loop(&worker_shared));
+        Self { shared }
+    }
+
+    pub(crate) fn request(&self, bounds: ScreenRect, epoch: u64, debounce: bool) {
+        if let Ok(mut guard) = self.shared.inner.lock() {
+            guard.desired = Some(WallpaperRequest {
+                bounds,
+                epoch,
+                debounce,
+            });
+            self.shared.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn take_ready(&self) -> Option<LoadedWallpaper> {
+        self.shared.inner.lock().ok()?.ready.take()
+    }
+}
+
+impl Drop for WallpaperLoader {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.inner.lock() {
+            guard.stop = true;
+            self.shared.cv.notify_all();
+        }
+        // Intentionally do NOT join: if Explorer is restarting during an out-of-proc
+        // `IDesktopWallpaper` RPC, shutdown of the Dock must never hang the UI thread.
+    }
+}
+
+fn wait_interruptible(
+    shared: &WallpaperLoaderShared,
+    req: WallpaperRequest,
+    duration: Duration,
+) -> Option<bool> {
+    let deadline = Instant::now() + duration;
+    let mut guard = shared.inner.lock().ok()?;
+    loop {
+        if guard.stop {
+            return None;
+        }
+        if guard.desired != Some(req) {
+            return Some(true); // superseded
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Some(false);
+        }
+        let (next, _) = shared.cv.wait_timeout(guard, rem).ok()?;
+        guard = next;
+    }
+}
+
+fn wallpaper_loader_loop(shared: &WallpaperLoaderShared) {
+    let mut last_handled: Option<WallpaperRequest> = None;
+    let mut last_published_fp: Option<WallpaperFingerprint> = None;
+
+    loop {
+        let req = {
+            let Ok(guard) = shared.inner.lock() else {
+                break;
+            };
+            let Ok(guard) = shared
+                .cv
+                .wait_while(guard, |s| !s.stop && s.desired == last_handled)
+            else {
+                break;
+            };
+            if guard.stop {
+                break;
+            }
+            let Some(req) = guard.desired else {
+                last_handled = None;
+                continue;
+            };
+            req
+        };
+
+        if req.debounce {
+            match wait_interruptible(shared, req, WALLPAPER_DEBOUNCE) {
+                None => break,
+                Some(true) => continue,
+                Some(false) => {}
+            }
+        }
+
+        let mut superseded = false;
+        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            let spec = query_monitor_wallpaper(req.bounds);
+            if last_published_fp.as_ref() == Some(&spec.fingerprint) {
+                break;
+            }
+            let is_final = attempt == MAX_TRANSIENT_RETRIES;
+            match decode_monitor_wallpaper_bgra(&spec, is_final) {
+                Ok(decoded) => {
+                    let Ok(mut guard) = shared.inner.lock() else {
+                        return;
+                    };
+                    if guard.stop {
+                        return;
+                    }
+                    if guard.desired != Some(req) {
+                        superseded = true;
+                    } else {
+                        guard.ready = Some(LoadedWallpaper {
+                            bounds: req.bounds,
+                            width: decoded.width,
+                            height: decoded.height,
+                            pixels_bgra: decoded.pixels_bgra,
+                        });
+                        last_published_fp = Some(spec.fingerprint);
+                        last_handled = Some(req);
+                        drop(guard);
+                        shared.wake_capture.signal();
+                    }
+                    break;
+                }
+                Err(WallpaperDecodeError::TransientIo(_)) if !is_final => {
+                    match wait_interruptible(shared, req, WALLPAPER_RETRY_DELAY) {
+                        None => return,
+                        Some(true) => {
+                            superseded = true;
+                            break;
+                        }
+                        Some(false) => {}
+                    }
+                }
+                Err(_) => {
+                    let fallback = decode_monitor_wallpaper_bgra(&spec, true).ok();
+                    let Ok(mut guard) = shared.inner.lock() else {
+                        return;
+                    };
+                    if guard.stop {
+                        return;
+                    }
+                    if guard.desired != Some(req) {
+                        superseded = true;
+                    } else {
+                        if let Some(decoded) = fallback {
+                            guard.ready = Some(LoadedWallpaper {
+                                bounds: req.bounds,
+                                width: decoded.width,
+                                height: decoded.height,
+                                pixels_bgra: decoded.pixels_bgra,
+                            });
+                            last_published_fp = Some(spec.fingerprint);
+                            last_handled = Some(req);
+                            drop(guard);
+                            shared.wake_capture.signal();
+                        } else {
+                            last_handled = Some(req);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Guarantee `last_handled = Some(req)` on every terminal branch (including unchanged
+        // fingerprint or exhausted retries) so `cv.wait_while` can never spin at 100% CPU.
+        if !superseded && last_handled != Some(req) {
+            if let Ok(guard) = shared.inner.lock() {
+                if guard.stop {
+                    break;
+                }
+                if guard.desired == Some(req) {
+                    last_handled = Some(req);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// After `DwmpUpdateSharedMultiWindowVisual`, DWM composes the rebuilt visual before every window
+/// surface is attached again: one or two partial frames (bare wallpaper where windows are) arrive
+/// first and the complete frame follows within ~60 ms. Frames inside this window are held and
+/// only the newest is published when it closes.
+const REFRESH_SETTLE_WINDOW: Duration = Duration::from_millis(100);
 
 pub(crate) fn dwm_capture_loop(
     adapter: &IDXGIAdapter,
@@ -308,6 +746,11 @@ pub(crate) fn dwm_capture_loop(
             .ok_or_else(|| "D3D11CreateDevice failed".to_string())?;
         let comparison =
             CropComparison::new(&device).map_err(|e| format!("CropComparison::new: {e}"))?;
+        let wallpaper_compositor = WallpaperCompositor::new(&device)
+            .map_err(|e| format!("WallpaperCompositor::new: {e}"))?;
+        let initial_wallpaper =
+            create_immutable_bgra_srv(&device, 1, 1, &[current_desktop_bg_bgra()])
+                .map_err(|e| format!("initial 1x1 wallpaper texture: {e}"))?;
         let dxgi_dev: IDXGIDevice = device
             .cast()
             .map_err(|e| format!("IDXGIDevice cast: {e}"))?;
@@ -333,12 +776,7 @@ pub(crate) fn dwm_capture_loop(
         // SAFETY: `host_hwnd` is visible and owned by this worker thread; `dcomp_dev_ptr`
         // stays alive through `compositor`.
         let hr_create = unsafe {
-            (api.create_shared_visual)(
-                host_hwnd.0,
-                dcomp_dev_ptr,
-                &mut raw_visual,
-                &mut raw_thumb,
-            )
+            (api.create_shared_visual)(host_hwnd.0, dcomp_dev_ptr, &mut raw_visual, &mut raw_thumb)
         };
         if hr_create.is_err() || raw_visual.is_null() {
             return Err(format!(
@@ -393,6 +831,8 @@ pub(crate) fn dwm_capture_loop(
             device,
             context,
             comparison,
+            wallpaper_compositor,
+            initial_wallpaper,
             winrt_device,
             compositor,
             dcomp_dev2,
@@ -411,6 +851,8 @@ pub(crate) fn dwm_capture_loop(
         device,
         context,
         mut comparison,
+        wallpaper_compositor,
+        mut wallpaper_tex,
         winrt_device,
         _compositor,
         dcomp_dev2,
@@ -431,12 +873,20 @@ pub(crate) fn dwm_capture_loop(
     };
 
     let frame_ready = Arc::new(AtomicBool::new(false));
+    let wallpaper_loader = WallpaperLoader::start(Arc::clone(wake_event));
     let mut wgc: Option<WgcSession> = None;
     let mut active_excluded: Vec<isize> = Vec::new();
     let mut active_refresh_epoch: u64 = 0;
-    let mut last_desktop: Option<(u32, u32, ID3D11Texture2D)> = None;
+    let mut active_wallpaper_epoch: u64 = 0;
+    let mut active_wallpaper_bounds: Option<ScreenRect> = None;
+    let mut last_refresh_at: Option<Instant> = None;
+    let mut last_desktop: Option<CachedDesktop> = None;
     let mut lanes: [CropLane; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|_| CropLane::default());
     let mut msg = MSG::default();
+    // Settle window after a visual refresh (see `REFRESH_SETTLE_WINDOW`) and the newest frame
+    // received inside it.
+    let mut settle_until: Option<Instant> = None;
+    let mut held: Option<(ScreenRect, ID3D11ShaderResourceView)> = None;
 
     loop {
         // Pump any pending WinRT / STA messages on the worker thread.
@@ -448,7 +898,7 @@ pub(crate) fn dwm_capture_loop(
             }
         }
 
-        let (stop, requests, client_hwnds, refresh_epoch) = {
+        let (stop, requests, client_hwnds, refresh_epoch, wallpaper_epoch) = {
             let Ok(state) = shared.state.lock() else {
                 break;
             };
@@ -457,6 +907,7 @@ pub(crate) fn dwm_capture_loop(
                 state.requests(),
                 state.client_hwnds(),
                 state.refresh_epoch,
+                state.wallpaper_epoch,
             )
         };
         if stop {
@@ -481,8 +932,17 @@ pub(crate) fn dwm_capture_loop(
             && let Some((_, output)) = output_for(adapter, primary.requested)
         {
             let bounds = output.bounds;
+            if active_wallpaper_bounds != Some(bounds) || wallpaper_epoch != active_wallpaper_epoch
+            {
+                let debounce = active_wallpaper_bounds == Some(bounds);
+                active_wallpaper_bounds = Some(bounds);
+                active_wallpaper_epoch = wallpaper_epoch;
+                wallpaper_loader.request(bounds, wallpaper_epoch, debounce);
+            }
             let need_new_session = wgc.as_ref().is_none_or(|s| s.bounds != bounds);
-            let refresh_requested = refresh_epoch != active_refresh_epoch;
+            let refresh_cooldown_ok =
+                last_refresh_at.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(120));
+            let refresh_requested = refresh_epoch != active_refresh_epoch && refresh_cooldown_ok;
             let need_exclude_update =
                 need_new_session || refresh_requested || desired_excluded != active_excluded;
 
@@ -495,10 +955,10 @@ pub(crate) fn dwm_capture_loop(
                         h
                     })
                     .collect();
-                let _ = capture_root
-                    .SetSize(Vector2::new(bounds.width as f32, bounds.height as f32));
-                let _ = direct_visual
-                    .SetSize(Vector2::new(bounds.width as f32, bounds.height as f32));
+                let _ =
+                    capture_root.SetSize(Vector2::new(bounds.width as f32, bounds.height as f32));
+                let _ =
+                    direct_visual.SetSize(Vector2::new(bounds.width as f32, bounds.height as f32));
                 let mut rc_source = RECT {
                     left: bounds.x,
                     top: bounds.y,
@@ -527,12 +987,23 @@ pub(crate) fn dwm_capture_loop(
                 if hr.is_ok() {
                     active_excluded = desired_excluded;
                     active_refresh_epoch = refresh_epoch;
+                    let now = Instant::now();
+                    last_refresh_at = Some(now);
+                    if !need_new_session {
+                        settle_until = Some(now + REFRESH_SETTLE_WINDOW);
+                    }
+                    glass_trace(format_args!(
+                        "visual refresh committed epoch={refresh_epoch} excluded={} new_session={need_new_session}",
+                        active_excluded.len()
+                    ));
                 }
             }
 
             if need_new_session {
                 wgc = None;
                 last_desktop = None;
+                held = None;
+                settle_until = None;
                 for lane in &mut lanes {
                     lane.clear_copied();
                 }
@@ -552,16 +1023,15 @@ pub(crate) fn dwm_capture_loop(
                     let _ = session.SetIsCursorCaptureEnabled(false);
                     let ready_cb = Arc::clone(&frame_ready);
                     let wake_cb = Arc::clone(wake_event);
-                    if let Ok(token) = pool.FrameArrived(&TypedEventHandler::<
-                        Direct3D11CaptureFramePool,
-                        _,
-                    >::new(
-                        move |_, _| {
-                            ready_cb.store(true, Ordering::Release);
-                            wake_cb.signal();
-                            Ok(())
-                        },
-                    )) && session.StartCapture().is_ok()
+                    if let Ok(token) =
+                        pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
+                            move |_, _| {
+                                ready_cb.store(true, Ordering::Release);
+                                wake_cb.signal();
+                                Ok(())
+                            },
+                        ))
+                        && session.StartCapture().is_ok()
                     {
                         wgc = Some(WgcSession {
                             bounds,
@@ -574,10 +1044,21 @@ pub(crate) fn dwm_capture_loop(
             }
         }
 
+        // Upload any asynchronously decoded wallpaper texture into immutable VRAM (dropping RAM buffer).
+        let mut wallpaper_changed = false;
+        if let Some(loaded) = wallpaper_loader.take_ready()
+            && active_wallpaper_bounds == Some(loaded.bounds)
+            && let Ok(next_wp) =
+                create_immutable_bgra_srv(&device, loaded.width, loaded.height, &loaded.pixels_bgra)
+        {
+            wallpaper_tex = next_wp;
+            wallpaper_changed = true;
+        }
+
         // Consume latest WGC frame (only when desktop content actually changed -> 0% GPU in idle).
         // Always copy into our owned VRAM `cached` texture BEFORE closing the WGC frame so
-        // `lanes[slot].update` never reads from a pool buffer after `frame.Close()`.
-        let mut fresh_desktop: Option<(ScreenRect, ID3D11Texture2D)> = None;
+        // `lanes[slot].update_composited` never reads from a pool buffer after `frame.Close()`.
+        let mut fresh_desktop: Option<(ScreenRect, ID3D11ShaderResourceView)> = None;
         if frame_ready.swap(false, Ordering::AcqRel)
             && let Some(session) = &wgc
         {
@@ -591,19 +1072,36 @@ pub(crate) fn dwm_capture_loop(
                 if let Ok(surface) = frame.Surface()
                     && let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>()
                     && let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
-                    && let Some(cached) = ensure_vram_copy(&device, &mut last_desktop, &tex)
+                    && let Some((cached_tex, cached_srv)) =
+                        ensure_vram_copy(&device, &mut last_desktop, &tex)
                 {
                     // SAFETY: Pure GPU VRAM copy before `frame.Close()` returns the WGC buffer.
-                    unsafe { context.CopyResource(&cached, &tex) };
-                    fresh_desktop = Some((session.bounds, cached));
+                    unsafe { context.CopyResource(&cached_tex, &tex) };
+                    if settle_until.is_some_and(|until| Instant::now() < until) {
+                        held = Some((session.bounds, cached_srv));
+                        glass_trace(format_args!("frame held inside refresh settle window"));
+                    } else {
+                        held = None;
+                        fresh_desktop = Some((session.bounds, cached_srv));
+                        glass_trace(format_args!("frame consumed"));
+                    }
                 }
                 let _ = frame.Close();
             }
         }
+        if settle_until.is_some_and(|until| Instant::now() >= until) {
+            settle_until = None;
+            if let Some(newest) = held.take() {
+                glass_trace(format_args!("settled frame published"));
+                fresh_desktop = Some(newest);
+            }
+        }
 
-        // Crop requested regions on the GPU (using fresh WGC frame if arrived, or cached VRAM copy
-        // when a new client/region needs seeding on a completely static desktop).
-        if let Some((bounds, tex)) = fresh_desktop {
+        // Composite requested regions on the GPU (SrcOver premultiplied WGC over wallpaper).
+        // Runs before `CropComparison::changed()`, so idle static desktop delivers 0 frames,
+        // wallpaper switches on visible desktop deliver 1 frame, and wallpaper switches under
+        // an opaque window deliver 0 wake-ups.
+        if let Some((bounds, desktop_srv)) = fresh_desktop {
             let output = CaptureOutput {
                 bounds,
                 rotation: 0,
@@ -612,13 +1110,27 @@ pub(crate) fn dwm_capture_loop(
                 let Some(region) = request.and_then(|r| CaptureRegion::new(r, output)) else {
                     continue;
                 };
-                if let Ok(Some(frame)) =
-                    lanes[slot].update((&device, &context), &tex, region, &mut comparison, None)
-                {
+                if let Ok(Some(frame)) = lanes[slot].update_composited(
+                    (&device, &context),
+                    region,
+                    &mut comparison,
+                    |rtv, origin, size| {
+                        wallpaper_compositor.composite(
+                            &context,
+                            rtv,
+                            &desktop_srv,
+                            &wallpaper_tex,
+                            origin,
+                            size,
+                        )
+                    },
+                ) {
                     publish_crop(shared, slot, region.request, frame);
                 }
             }
-        } else if let (Some(session), Some((_, _, cached))) = (&wgc, &last_desktop) {
+        } else if held.is_none()
+            && let (Some(session), Some(cached)) = (&wgc, &last_desktop)
+        {
             let output = CaptureOutput {
                 bounds: session.bounds,
                 rotation: 0,
@@ -627,13 +1139,21 @@ pub(crate) fn dwm_capture_loop(
                 let Some(region) = request.and_then(|r| CaptureRegion::new(r, output)) else {
                     continue;
                 };
-                if lanes[slot].needs_seed(region)
-                    && let Ok(Some(frame)) = lanes[slot].update(
+                if (wallpaper_changed || lanes[slot].needs_seed(region))
+                    && let Ok(Some(frame)) = lanes[slot].update_composited(
                         (&device, &context),
-                        cached,
                         region,
                         &mut comparison,
-                        None,
+                        |rtv, origin, size| {
+                            wallpaper_compositor.composite(
+                                &context,
+                                rtv,
+                                &cached.srv,
+                                &wallpaper_tex,
+                                origin,
+                                size,
+                            )
+                        },
                     )
                 {
                     publish_crop(shared, slot, region.request, frame);
@@ -642,13 +1162,33 @@ pub(crate) fn dwm_capture_loop(
         }
 
         // Park at 0.00% CPU and 0.00% GPU until a new WGC frame or client change wakes us.
+        // If a throttled `refresh_epoch` is still pending, wake once the 120 ms cooldown expires
+        // so rapid Alt+Tab bursts always settle with a fresh DWM visual.
         if !frame_ready.load(Ordering::Acquire) {
+            let refresh_wait = if refresh_epoch != active_refresh_epoch
+                && let Some(prev) = last_refresh_at
+            {
+                Some(Duration::from_millis(120).saturating_sub(prev.elapsed()))
+            } else {
+                None
+            };
+            let held_wait = held
+                .as_ref()
+                .and(settle_until)
+                .map(|until| until.saturating_duration_since(Instant::now()));
+            let wait_ms = match (refresh_wait, held_wait) {
+                (None, None) => INFINITE,
+                (a, b) => {
+                    let rem = a.into_iter().chain(b).min().unwrap_or_default();
+                    rem.as_millis().clamp(1, 120) as u32
+                }
+            };
             let handles = [wake_event.handle()];
             // SAFETY: `wake_event` stays valid for the lifetime of the loop.
             unsafe {
                 MsgWaitForMultipleObjectsEx(
                     Some(&handles),
-                    INFINITE,
+                    wait_ms,
                     QS_ALLINPUT,
                     MWMO_INPUTAVAILABLE,
                 );
@@ -676,6 +1216,21 @@ mod tests {
     };
 
     static BG_COLORREF: AtomicU32 = AtomicU32::new(0x00FF_B400); // Cyan #00B4FF
+
+    /// Shows a test window instantly: the default DWM fade-in would deliver blended frames.
+    unsafe fn show_without_transition(hwnd: HWND) {
+        let disable: i32 = 1;
+        // SAFETY: `hwnd` is a live test window; the attribute is a 4-byte BOOL.
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const disable).cast(),
+                size_of::<i32>() as u32,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
 
     unsafe extern "system" fn test_paint_proc(
         hwnd: HWND,
@@ -787,9 +1342,56 @@ mod tests {
         }
     }
 
+    /// Top-left corner of the monitor the live test draws on: a secondary monitor when there
+    /// is one, so a fullscreen game or video on the primary cannot cover the test windows.
+    fn test_monitor_origin() -> (i32, i32) {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        };
+        unsafe extern "system" fn collect(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> windows::core::BOOL {
+            // SAFETY: `data` is the `Vec` owned by the caller for the whole enumeration.
+            let found = unsafe { &mut *(data.0 as *mut Vec<(i32, i32, bool)>) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `monitor` comes from the enumeration; `info` is a sized MONITORINFO.
+            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                let primary =
+                    info.dwFlags & windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY != 0;
+                found.push((info.rcMonitor.left, info.rcMonitor.top, primary));
+            }
+            true.into()
+        }
+        let mut found: Vec<(i32, i32, bool)> = Vec::new();
+        // SAFETY: The callback only writes into `found`, which outlives the call.
+        unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&raw mut found as isize));
+        }
+        found
+            .iter()
+            .find(|m| !m.2)
+            .or(found.first())
+            .map_or((0, 0), |m| (m.0, m.1))
+    }
+
     #[test]
     fn dwm_visual_capture_keeps_wda_none_excludes_dock_and_menu_updates_live_and_idles_zero() {
-        let Some(adapter) = adapter_for_rect(ScreenRect::new(0, 0, 320, 240)) else {
+        // Physical pixels everywhere, so the windows and the ROIs agree on any monitor scale.
+        // SAFETY: Only this test thread's DPI context changes; the harness thread ends with it.
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+        let (ox, oy) = test_monitor_origin();
+        let at = |x: i32, y: i32, w: i32, h: i32| ScreenRect::new(ox + x, oy + y, w, h);
+        let Some(adapter) = adapter_for_rect(at(0, 0, 320, 240)) else {
             return;
         };
         let Some((reader_dev, reader_ctx)) = DCompContext::create_hardware(Some(&adapter)) else {
@@ -831,31 +1433,32 @@ mod tests {
                     color as isize,
                 );
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                show_without_transition(hwnd);
                 let _ = UpdateWindow(hwnd);
                 OwnedHwnd(hwnd)
             };
 
+            // Topmost so the user's own windows cannot repaint the ROI during the idle check.
             let bg = make(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                0,
-                0,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                ox,
+                oy,
                 320,
                 240,
                 0,
             );
             let dock = make(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                60,
-                60,
+                ox + 60,
+                oy + 60,
                 120,
                 80,
                 0x00FF_00FF, // magenta
             );
             let menu = make(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                80,
-                40,
+                ox + 80,
+                oy + 40,
                 100,
                 100,
                 0x0000_FFFF, // yellow
@@ -885,8 +1488,8 @@ mod tests {
 
         // Subscribe Context Menu (slot 1) BEFORE requesting so both Dock and Menu are excluded.
         let menu_cap = dock_cap.source().subscribe(menu.0).expect("subscribe menu");
-        let dock_roi = ScreenRect::new(60, 60, 120, 80);
-        let menu_roi = ScreenRect::new(80, 40, 100, 100);
+        let dock_roi = at(60, 60, 120, 80);
+        let menu_roi = at(80, 40, 100, 100);
         dock_cap.request(dock_roi, (128, 96));
         menu_cap.request(menu_roi, (128, 128));
 
@@ -983,6 +1586,295 @@ mod tests {
         assert_eq!(
             idle_wakes, 0,
             "Static scene must deliver 0 GPU frames in idle (got {idle_wakes})"
+        );
+
+        // (d) Window churn reaches the shared visual only through a visual refresh, and DWM's
+        // first compositions after that refresh are partial (bare wallpaper where windows are).
+        // A shown window must arrive, and no refresh may ever publish a partial frame.
+        let reader = (&reader_dev, &reader_ctx);
+        let late = unsafe {
+            let hmod = GetModuleHandleW(None).unwrap();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                w!("MakoDwmCaptureTestWin"),
+                w!("MakoTestLate"),
+                WS_POPUP,
+                dock_roi.x,
+                dock_roi.y,
+                dock_roi.width,
+                dock_roi.height,
+                None,
+                None,
+                Some(hmod.into()),
+                None,
+            )
+            .unwrap();
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0x0000_00FF, // red
+            );
+            OwnedHwnd(hwnd)
+        };
+        dock_cap.request_visual_refresh();
+        unsafe { show_without_transition(late.0) };
+        assert_eq!(
+            wait_for_center(&dock_cap, reader, (255, 0, 0), Duration::from_secs(2)),
+            Some((255, 0, 0)),
+            "a window shown before a visual refresh must reach the crop"
+        );
+        for round in 0..6 {
+            pump(250);
+            let _ = dock_cap.with_frame(true, |_| {});
+            let started = Instant::now();
+            dock_cap.request_visual_refresh();
+            let mut seen = Vec::new();
+            while started.elapsed() < Duration::from_millis(400) {
+                pump(5);
+                dock_cap.with_frame(true, |frame| {
+                    if let Some(f) = frame {
+                        seen.push((
+                            started.elapsed().as_millis(),
+                            read_center_rgb(
+                                reader.0,
+                                reader.1,
+                                &f.crop,
+                                f.region.width as u32,
+                                f.region.height as u32,
+                            ),
+                        ));
+                    }
+                });
+            }
+            assert!(
+                seen.iter().all(|(_, rgb)| *rgb == (255, 0, 0)),
+                "refresh round {round} published a partial composition: {seen:?}"
+            );
+        }
+    }
+
+    /// Known issue: a second shared-visual capture started in the same process after the first
+    /// was dropped crashes with an access violation. Production starts it once per process.
+    #[test]
+    #[ignore = "known crash: DWM visual capture cannot be restarted in one process yet"]
+    fn restarting_dwm_visual_capture_in_one_process() {
+        let roi = ScreenRect::new(400, 0, 160, 120);
+        let adapter = adapter_for_rect(roi).unwrap();
+        for round in 0..3 {
+            let cap =
+                DockCapture::start_dwm_visual(HWND(std::ptr::null_mut()), &[], adapter.clone())
+                    .unwrap();
+            cap.request(roi, (160, 120));
+            pump(400);
+            assert_eq!(
+                cap.with_frame(false, |f| f.is_some()),
+                Some(true),
+                "round {round}"
+            );
+            drop(cap);
+        }
+    }
+
+    /// Waits for the Dock crop's center pixel to equal `want`.
+    fn wait_for_center(
+        cap: &DockCapture,
+        reader: (&ID3D11Device, &ID3D11DeviceContext),
+        want: (u8, u8, u8),
+        timeout: Duration,
+    ) -> Option<(u8, u8, u8)> {
+        let deadline = Instant::now() + timeout;
+        let mut last = None;
+        while Instant::now() < deadline {
+            pump(25);
+            cap.with_frame(true, |frame| {
+                if let Some(f) = frame {
+                    last = Some(read_center_rgb(
+                        reader.0,
+                        reader.1,
+                        &f.crop,
+                        f.region.width as u32,
+                        f.region.height as u32,
+                    ));
+                }
+            });
+            if last == Some(want) {
+                return last;
+            }
+        }
+        last
+    }
+
+    fn read_center_rgba(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        crop: &crate::dock_capture::SharedCrop,
+        width: u32,
+        height: u32,
+    ) -> (u8, u8, u8, u8) {
+        let tex = crop.open(device).expect("open SharedCrop");
+        let mutex: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex =
+            tex.cast().expect("keyed mutex");
+        let _lock = CropLock::acquire(&mutex)
+            .expect("acquire mutex")
+            .expect("mutex acquired");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: desc.Width,
+            Height: desc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: desc.Format,
+            SampleDesc: desc.SampleDesc,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        unsafe {
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .expect("staging");
+            let staging = staging.unwrap();
+            context.CopyResource(&staging, &tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map");
+            let cx = (width / 2) as usize;
+            let cy = (height / 2) as usize;
+            let row = std::slice::from_raw_parts(
+                mapped
+                    .pData
+                    .cast::<u8>()
+                    .add(cy * mapped.RowPitch as usize)
+                    .cast::<u32>(),
+                desc.Width as usize,
+            );
+            let px = row[cx];
+            context.Unmap(&staging, 0);
+            (
+                ((px >> 16) & 0xFF) as u8,
+                ((px >> 8) & 0xFF) as u8,
+                (px & 0xFF) as u8,
+                ((px >> 24) & 0xFF) as u8,
+            )
+        }
+    }
+
+    #[test]
+    fn wallpaper_compositor_blends_alpha_clamps_1x1_and_has_no_rtv_srv_hazard() {
+        let Some((device, context)) = DCompContext::create_hardware(None) else {
+            return;
+        };
+        let compositor = WallpaperCompositor::new(&device).expect("WallpaperCompositor");
+        let mut comparison = CropComparison::new(&device).expect("CropComparison");
+        let mut lane = CropLane::default();
+
+        let make_bgra = |r: u8, g: u8, b: u8, a: u8| -> u32 {
+            ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+        };
+        let bounds = ScreenRect::new(0, 0, 64, 64);
+        let region = CaptureRegion::new(
+            crate::dock_capture::CaptureRequest {
+                hwnd: 0,
+                generation: 1,
+                requested: ScreenRect::new(12, 8, 32, 32),
+                capacity: (32, 32),
+            },
+            CaptureOutput {
+                bounds,
+                rotation: 0,
+            },
+        )
+        .expect("region");
+
+        let wp_blue = create_immutable_bgra_srv(
+            &device,
+            64,
+            64,
+            &vec![make_bgra(40, 120, 220, 255); 64 * 64],
+        )
+        .expect("wp_blue");
+        let fg_empty =
+            create_immutable_bgra_srv(&device, 64, 64, &vec![make_bgra(0, 0, 0, 0); 64 * 64])
+                .expect("fg_empty");
+        let fg_opaque_red =
+            create_immutable_bgra_srv(&device, 64, 64, &vec![make_bgra(255, 0, 0, 255); 64 * 64])
+                .expect("fg_opaque_red");
+        let fg_shadow =
+            create_immutable_bgra_srv(&device, 64, 64, &vec![make_bgra(0, 0, 0, 128); 64 * 64])
+                .expect("fg_shadow");
+        let fg_premul =
+            create_immutable_bgra_srv(&device, 64, 64, &vec![make_bgra(100, 0, 0, 128); 64 * 64])
+                .expect("fg_premul");
+
+        let run_pass = |lane: &mut CropLane,
+                        comparison: &mut CropComparison,
+                        fg: &WallpaperGpuTexture,
+                        wp: &WallpaperGpuTexture| {
+            lane.update_composited(
+                (&device, &context),
+                region,
+                comparison,
+                |rtv, origin, size| compositor.composite(&context, rtv, &fg.srv, wp, origin, size),
+            )
+            .expect("update_composited")
+        };
+
+        // 1. Empty desktop (alpha=0) -> full wallpaper RGB, alpha=255 (1st frame skips CropComparison).
+        let f1 = run_pass(&mut lane, &mut comparison, &fg_empty, &wp_blue)
+            .expect("first frame must publish");
+        assert_eq!(
+            read_center_rgba(&device, &context, &f1.crop, 32, 32),
+            (40, 120, 220, 255)
+        );
+
+        // 2. Identical frame -> CropComparison returns None (0% idle & proves zero RTV/SRV hazard).
+        assert!(
+            run_pass(&mut lane, &mut comparison, &fg_empty, &wp_blue).is_none(),
+            "identical static desktop frame must not wake UI"
+        );
+
+        // 3. 50% DWM shadow (0, 0, 0, 128) over (40, 120, 220) -> ~(20, 60, 110, 255).
+        let f3 = run_pass(&mut lane, &mut comparison, &fg_shadow, &wp_blue)
+            .expect("shadow frame must publish");
+        let (r, g, b, a) = read_center_rgba(&device, &context, &f3.crop, 32, 32);
+        assert_eq!(a, 255);
+        assert!((r as i32 - 20).abs() <= 1, "r={r}");
+        assert!((g as i32 - 60).abs() <= 1, "g={g}");
+        assert!((b as i32 - 110).abs() <= 1, "b={b}");
+
+        // 4. 50% premultiplied window (100, 0, 0, 128) over (40, 120, 220) -> ~(120, 60, 110, 255).
+        let f4 = run_pass(&mut lane, &mut comparison, &fg_premul, &wp_blue)
+            .expect("premul frame must publish");
+        let (r, g, b, a) = read_center_rgba(&device, &context, &f4.crop, 32, 32);
+        assert_eq!(a, 255);
+        assert!((r as i32 - 120).abs() <= 1, "r={r}");
+        assert!((g as i32 - 60).abs() <= 1, "g={g}");
+        assert!((b as i32 - 110).abs() <= 1, "b={b}");
+
+        // 5. Wallpaper swap to 1x1 Solid Color at offset origin=(12, 8) -> clamps cleanly without OOB black.
+        let wp_solid_1x1 = create_immutable_bgra_srv(&device, 1, 1, &[make_bgra(10, 200, 90, 255)])
+            .expect("wp_solid_1x1");
+        let f5 = run_pass(&mut lane, &mut comparison, &fg_empty, &wp_solid_1x1)
+            .expect("wallpaper switch on visible desktop must publish 1 frame");
+        assert_eq!(
+            read_center_rgba(&device, &context, &f5.crop, 32, 32),
+            (10, 200, 90, 255)
+        );
+
+        // 6. Opaque window (alpha=255) -> pure red, and swapping wallpaper underneath produces 0 wake-ups.
+        let f6 = run_pass(&mut lane, &mut comparison, &fg_opaque_red, &wp_solid_1x1)
+            .expect("opaque window must publish");
+        assert_eq!(
+            read_center_rgba(&device, &context, &f6.crop, 32, 32),
+            (255, 0, 0, 255)
+        );
+        assert!(
+            run_pass(&mut lane, &mut comparison, &fg_opaque_red, &wp_blue).is_none(),
+            "wallpaper change under an opaque window must not wake UI"
         );
     }
 }

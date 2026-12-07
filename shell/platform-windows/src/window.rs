@@ -19,31 +19,35 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+    THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-    IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetTimer,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
+    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKPATTERN,
+    SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_DISABLED,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
 use crate::dock_capture::CaptureSource;
+use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
 use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu_with_capture};
 use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
+use crate::icons::WM_APP_ICON_READY;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_controller::{
     TopBarEffect, TopBarModalJob, WM_APP_MENUBAR_SET_ACTIVE, decode_top_bar_item,
@@ -54,8 +58,7 @@ use crate::menu_bar_window::{
 };
 use crate::system_status::WM_APP_STATUS_READY;
 use crate::tracker::{
-    WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOWS_DIRTY,
-    clear_windows_dirty_pending,
+    WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOWS_READY,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -84,6 +87,11 @@ impl DockWakeHandle {
 pub enum DockWindowEvent {
     MouseMove(f32, f32),
     MouseLeave,
+    /// The left button went down on an icon (canvas-local point): it is drawn held down.
+    LeftPress(f32, f32),
+    /// The press that `LeftPress` started ended, released or cancelled. Comes before any
+    /// `LeftClick` it produces.
+    LeftRelease,
     LeftClick(f32, f32),
     RightClick {
         local_x: f32,
@@ -95,10 +103,12 @@ pub enum DockWindowEvent {
     AnimationTick,
     LiveFrameReady,
     HeartbeatTick,
-    WindowsDirty,
+    WindowsReady,
+    IconsReady,
     WindowMoveSizeStart(isize),
     WindowMoveSizeEnd(isize),
     IpcWake,
+    SystemThemeChanged,
     DisplayOrWallpaperChanged,
     EmergencyExitHotkey,
     SpotlightHotkey,
@@ -140,6 +150,7 @@ pub enum ContextMenuAction {
     OpenPreferences,
     ToggleMenuBar,
     ToggleTheme,
+    OpenSettings,
     ToggleReplaceTaskbar,
     ToggleAutostart,
     ExitShell,
@@ -168,6 +179,18 @@ struct PendingContextMenu {
 /// Callback interface implemented by `shell-bin` to drive the Win32 Dock window safely.
 pub trait DockWindowHandler {
     fn hit_test_interactive(&self, local_x: f32, local_y: f32) -> bool;
+    /// Returns the app-icon identity under a point, if any. A left press and release over the
+    /// same identity constitutes a click.
+    fn click_target(&self, _local_x: f32, _local_y: f32) -> Option<u64> {
+        None
+    }
+    /// Whether a left press at this point should activate the Dock's input window. Windows only
+    /// lets the foreground process hand the foreground on, so a press that will launch or focus
+    /// an app makes the Dock foreground first; a press on the already active app (which then
+    /// minimizes it) or on empty space must not.
+    fn activates_on_press(&self, _local_x: f32, _local_y: f32) -> bool {
+        false
+    }
     fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent);
     /// Extracts a self-contained modal top-bar job to execute OUTSIDE `RefCell` borrow.
     fn take_top_bar_modal(&mut self, _window: &mut LayeredDockWindow) -> Option<TopBarModalJob> {
@@ -578,6 +601,53 @@ impl DockHitRegion {
     }
 }
 
+/// The app that was in the foreground before an icon press activated the Dock's input window.
+///
+/// Used only to give the foreground straight back when the gesture produced nothing (cancelled
+/// press, missing target, failed launch). It acts only while the Dock input still owns the
+/// foreground, so it can never take focus away from an app the user or a launch activated.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FocusReturn {
+    input: isize,
+    previous: isize,
+}
+
+impl FocusReturn {
+    pub fn restore(self) {
+        if self.previous == 0 {
+            return;
+        }
+        // SAFETY: Read-only foreground query; `SetForegroundWindow` on a stale HWND just fails.
+        unsafe {
+            if GetForegroundWindow().0 as isize == self.input {
+                let _ = SetForegroundWindow(HWND(self.previous as *mut c_void));
+            }
+        }
+    }
+}
+
+/// Result of a left-button release over the Dock's input window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickOutcome {
+    /// Dispatch a Dock click to the handler.
+    Emit,
+    /// Not a click (pressed on one target and released on another, or capture was lost).
+    Ignore,
+}
+
+fn dock_click_outcome(
+    press_target: Option<u64>,
+    release_target: Option<u64>,
+    synthetic: bool,
+) -> ClickOutcome {
+    match (press_target, release_target) {
+        (Some(press), Some(release)) if press == release => ClickOutcome::Emit,
+        // A posted click without a press (tests) still acts on the release target.
+        (None, Some(_)) if synthetic => ClickOutcome::Emit,
+        _ => ClickOutcome::Ignore,
+    }
+}
+
 /// The visual window is disabled for input. A separate, invisible HWND accepts hits inside its region.
 pub struct LayeredDockWindow {
     hwnd: HWND,
@@ -592,10 +662,15 @@ pub struct LayeredDockWindow {
     dib: Option<LayeredDib>,
     vsync_pacer: DwmVsyncPacer,
     scene_animating: bool,
+    saved_thread_priority: Option<i32>,
     tracking_mouse_leave: bool,
     pending_context_menu: Option<PendingContextMenu>,
+    menu_theme_update: Option<Rc<RefCell<Option<DockTheme>>>>,
     context_menu_open: bool,
     pending_top_bar_modal: bool,
+    press_target: Option<u64>,
+    mouse_down: bool,
+    focus_return: FocusReturn,
 }
 
 impl LayeredDockWindow {
@@ -625,12 +700,17 @@ impl LayeredDockWindow {
             RegisterClassExW(&wc);
         }
 
-        let base_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let create_window = |style, title, window_style| {
+        // The visual window never activates. The invisible input window activates only on a
+        // press that will launch or focus an app (see `activates_on_press`): Windows lets only
+        // the foreground process pass the foreground on, and without it the clicked app opens
+        // behind the active window or just flashes its taskbar button.
+        let visual_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let input_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        let create_window = |base: WINDOW_EX_STYLE, style, title, window_style| {
             // SAFETY: Creates an owned top-level window on the Dock UI thread.
             unsafe {
                 CreateWindowExW(
-                    base_style | style,
+                    base | style,
                     class_name,
                     title,
                     window_style,
@@ -651,6 +731,7 @@ impl LayeredDockWindow {
         };
 
         let input_hwnd = create_window(
+            input_style,
             WS_EX_NOREDIRECTIONBITMAP,
             w!("Mako Shell Dock Input"),
             WS_POPUP,
@@ -663,6 +744,7 @@ impl LayeredDockWindow {
         let mut visual = None;
         if let Some(ctx) = &dcomp_ctx {
             let hwnd = match create_window(
+                visual_style,
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 w!("Mako Shell Dock"),
                 WS_POPUP | WS_DISABLED,
@@ -708,6 +790,7 @@ impl LayeredDockWindow {
         let hwnd = match visual {
             Some(hwnd) => hwnd,
             None => match create_window(
+                visual_style,
                 WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 w!("Mako Shell Dock"),
                 WS_POPUP | WS_DISABLED,
@@ -757,10 +840,15 @@ impl LayeredDockWindow {
             dib: None,
             vsync_pacer,
             scene_animating: false,
+            saved_thread_priority: None,
             tracking_mouse_leave: false,
             pending_context_menu: None,
+            menu_theme_update: None,
             context_menu_open: false,
             pending_top_bar_modal: false,
+            press_target: None,
+            mouse_down: false,
+            focus_return: FocusReturn::default(),
         })
     }
 
@@ -796,6 +884,22 @@ impl LayeredDockWindow {
 
     pub fn queue_top_bar_modal(&mut self) {
         self.pending_top_bar_modal = true;
+    }
+
+    /// Invisible, never-activating HWND that receives clicks over the Dock's hit region.
+    pub fn input_hwnd(&self) -> HWND {
+        self.input_hwnd
+    }
+
+    /// Raw HWND of the topmost Dock visual surface (keeps the animation overlay right behind it).
+    pub fn dock_hwnd_raw(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
+    /// Hands the foreground back to the pre-press app if this click activated the Dock and then
+    /// resolved to nothing.
+    pub fn focus_return(&self) -> FocusReturn {
+        self.focus_return
     }
 
     pub fn ipc_wake_handle(&self) -> DockWakeHandle {
@@ -839,7 +943,10 @@ impl LayeredDockWindow {
     }
 
     pub fn present_gpu_backdrop(&mut self) -> Result<(), PortError> {
-        let result = self.gpu_glass.as_mut().map_or(Ok(()), |glass| glass.present_backdrop());
+        let result = self
+            .gpu_glass
+            .as_mut()
+            .map_or(Ok(()), |glass| glass.present_backdrop());
         self.refresh_pacer();
         result.map_err(|error| PortError::OsError {
             op: "D3D11 Dock backdrop",
@@ -852,6 +959,14 @@ impl LayeredDockWindow {
     pub fn refresh_live_capture(&self) {
         if let Some(glass) = &self.gpu_glass {
             glass.refresh_capture();
+        }
+    }
+
+    /// Triggers an asynchronous refresh of the monitor's GPU wallpaper texture for the
+    /// `DwmVisual` capture backend (no-op for DXGI Duplication).
+    pub fn refresh_wallpaper(&self) {
+        if let Some(glass) = &self.gpu_glass {
+            glass.refresh_wallpaper();
         }
     }
 
@@ -1065,14 +1180,36 @@ impl LayeredDockWindow {
     /// while animating and sleep at 0.00% CPU when settled.
     pub fn set_animating(&mut self, animating: bool) {
         self.scene_animating = animating;
+        if let Some(glass) = &self.gpu_glass {
+            glass.set_suppress_live_notify(animating);
+        }
         self.refresh_pacer();
     }
 
-    fn refresh_pacer(&self) {
-        self.vsync_pacer.set_active(
-            self.scene_animating
-                || self.gpu_glass.as_ref().is_some_and(|glass| glass.needs_animation()),
-        );
+    fn refresh_pacer(&mut self) {
+        let animating = self.scene_animating
+            || self
+                .gpu_glass
+                .as_ref()
+                .is_some_and(|glass| glass.needs_animation());
+        self.vsync_pacer.set_active(animating);
+
+        // Centralize UI thread priority boost so Dock animations and context menus never fight
+        // over `SetThreadPriority` or leave the Dock elevated at idle.
+        let want_boost = self.context_menu_open || animating;
+        if want_boost && self.saved_thread_priority.is_none() {
+            // SAFETY: Queries and boosts this UI thread's priority temporarily while animating.
+            unsafe {
+                let prev = GetThreadPriority(GetCurrentThread());
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                self.saved_thread_priority = Some(prev);
+            }
+        } else if !want_boost && let Some(prev) = self.saved_thread_priority.take() {
+            // SAFETY: Restores the previous thread priority saved above.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prev));
+            }
+        }
     }
 
     fn move_glass_pointer(&mut self, x: f32, y: f32, pressed: bool) {
@@ -1118,9 +1255,21 @@ impl LayeredDockWindow {
             dpi_scale,
             state,
             dcomp_ctx: self.dcomp_ctx.clone(),
-            capture_source: self.gpu_glass.as_deref().and_then(GpuDockGlass::capture_source),
+            capture_source: self
+                .gpu_glass
+                .as_deref()
+                .and_then(GpuDockGlass::capture_source),
         });
         true
+    }
+
+    pub fn set_context_menu_theme(&mut self, theme: &DockTheme) {
+        if let Some(menu) = &mut self.pending_context_menu {
+            menu.theme = theme.clone();
+        }
+        if let Some(update) = &self.menu_theme_update {
+            update.replace(Some(theme.clone()));
+        }
     }
 
     /// Runs the blocking event-driven Win32 message loop until `PostQuitMessage`.
@@ -1148,13 +1297,21 @@ impl LayeredDockWindow {
             }
             let pending = ctx.borrow_mut().window.pending_context_menu.take();
             if let Some(menu) = pending {
-                ctx.borrow_mut().window.context_menu_open = true;
+                let theme_update = Rc::new(RefCell::new(None));
+                {
+                    let mut context = ctx.borrow_mut();
+                    context.window.context_menu_open = true;
+                    context.window.menu_theme_update = Some(theme_update.clone());
+                    context.window.refresh_pacer();
+                }
                 // The popup pumps messages from this thread. Run it with no handler or window
                 // borrow held so Dock animation/input can still process queued messages.
-                let action = menu.show();
+                let action = menu.show(&theme_update);
                 let mut context = ctx.borrow_mut();
                 let WndProcContext { window, handler } = &mut *context;
                 window.context_menu_open = false;
+                window.menu_theme_update = None;
+                window.refresh_pacer();
                 if let Some(action) = action {
                     handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
                 }
@@ -1192,7 +1349,7 @@ impl LayeredDockWindow {
 }
 
 impl PendingContextMenu {
-    fn show(self) -> Option<ContextMenuAction> {
+    fn show(self, update: &RefCell<Option<DockTheme>>) -> Option<ContextMenuAction> {
         let Self {
             anchor,
             monitor_rect,
@@ -1211,6 +1368,7 @@ impl PendingContextMenu {
         const CMD_EXIT: u32 = 1007;
         const CMD_PREFS: u32 = 1008;
         const CMD_MENUBAR: u32 = 1009;
+        const CMD_SETTINGS: u32 = 1010;
         let s = ui_strings(state.lang);
 
         let mut entries = Vec::with_capacity(12);
@@ -1287,6 +1445,14 @@ impl PendingContextMenu {
             checked: false,
             destructive: false,
         });
+        entries.push(GlassMenuEntry::Item {
+            id: CMD_SETTINGS,
+            label: "Settings...".to_string(),
+            icon: GlassMenuIcon::Settings,
+            shortcut_text: None,
+            checked: false,
+            destructive: false,
+        });
         entries.push(GlassMenuEntry::Separator);
         entries.push(GlassMenuEntry::Item {
             id: CMD_EXIT,
@@ -1305,6 +1471,7 @@ impl PendingContextMenu {
             &entries,
             dcomp_ctx.as_deref(),
             capture_source.as_ref(),
+            update,
         )?;
         match cmd {
             CMD_PIN => Some(ContextMenuAction::PinItem),
@@ -1313,18 +1480,24 @@ impl PendingContextMenu {
             CMD_PREFS => Some(ContextMenuAction::OpenPreferences),
             CMD_MENUBAR => Some(ContextMenuAction::ToggleMenuBar),
             CMD_THEME => Some(ContextMenuAction::ToggleTheme),
+            CMD_SETTINGS => Some(ContextMenuAction::OpenSettings),
             CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
             CMD_AUTOSTART => Some(ContextMenuAction::ToggleAutostart),
             CMD_EXIT => Some(ContextMenuAction::ExitShell),
             _ => None,
         }
     }
-
 }
 
 impl Drop for LayeredDockWindow {
     fn drop(&mut self) {
         self.vsync_pacer.set_active(false);
+        if let Some(prev) = self.saved_thread_priority.take() {
+            // SAFETY: Restores original UI thread priority on window teardown.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prev));
+            }
+        }
         // Drop DirectComposition surface cleanly BEFORE destroying the HWND.
         self.gpu_glass = None;
         self.dcomp_surface = None;
@@ -1347,7 +1520,12 @@ impl Drop for LayeredDockWindow {
 /// Converts a client-space coordinate `(x, y)` on `src_hwnd` (either the visual HWND or the
 /// interactive input HWND) into visual-canvas-local `(lx, ly)` plus screen `(sx, sy)`.
 #[inline]
-fn to_visual_and_screen_coords(src_hwnd: HWND, visual_hwnd: HWND, cx: i32, cy: i32) -> (f32, f32, i32, i32) {
+fn to_visual_and_screen_coords(
+    src_hwnd: HWND,
+    visual_hwnd: HWND,
+    cx: i32,
+    cy: i32,
+) -> (f32, f32, i32, i32) {
     let mut screen_pt = POINT { x: cx, y: cy };
     // SAFETY: Maps `src_hwnd` client coords to screen space.
     let _ = unsafe { ClientToScreen(src_hwnd, &mut screen_pt) };
@@ -1363,6 +1541,71 @@ fn to_visual_and_screen_coords(src_hwnd: HWND, visual_hwnd: HWND, cx: i32, cy: i
 struct WndProcContext<'a> {
     window: &'a mut LayeredDockWindow,
     handler: &'a mut dyn DockWindowHandler,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingChangeScope {
+    pub(crate) wallpaper_or_color: bool,
+    pub(crate) display_or_workarea: bool,
+}
+
+pub(crate) fn classify_setting_change_parts(
+    spi: usize,
+    section: Option<&str>,
+) -> SettingChangeScope {
+    if spi == SPI_SETDESKWALLPAPER.0 as usize || spi == SPI_SETDESKPATTERN.0 as usize {
+        return SettingChangeScope {
+            wallpaper_or_color: true,
+            display_or_workarea: false,
+        };
+    }
+    if spi == SPI_SETWORKAREA.0 as usize {
+        return SettingChangeScope {
+            wallpaper_or_color: false,
+            display_or_workarea: true,
+        };
+    }
+    if let Some(sec) = section {
+        let relevant_wp = sec.eq_ignore_ascii_case("Desktop")
+            || sec.eq_ignore_ascii_case(r"Control Panel\Desktop")
+            || sec.eq_ignore_ascii_case(r"Control Panel\Colors")
+            || sec.eq_ignore_ascii_case("ImmersiveColorSet")
+            || sec.eq_ignore_ascii_case("WindowsThemeElement");
+        return SettingChangeScope {
+            wallpaper_or_color: relevant_wp,
+            display_or_workarea: false,
+        };
+    }
+    if spi == 0 {
+        return SettingChangeScope {
+            wallpaper_or_color: true,
+            display_or_workarea: true,
+        };
+    }
+    SettingChangeScope {
+        wallpaper_or_color: false,
+        display_or_workarea: false,
+    }
+}
+
+pub(crate) fn is_relevant_setting_change(wparam: WPARAM, lparam: LPARAM) -> SettingChangeScope {
+    let section_owned = if lparam.0 != 0 {
+        let ptr = lparam.0 as *const u16;
+        let mut len = 0usize;
+        // SAFETY: `WM_SETTINGCHANGE` `lparam` points to a NUL-terminated UTF-16 section name
+        // while inside the window procedure; cap scan at 128 code units.
+        unsafe {
+            while len < 128 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                ptr, len,
+            )))
+        }
+    } else {
+        None
+    };
+    classify_setting_change_parts(wparam.0, section_owned.as_deref())
 }
 
 unsafe extern "system" fn dock_wnd_proc(
@@ -1382,14 +1625,34 @@ unsafe extern "system" fn dock_wnd_proc(
     let cell = unsafe { &*(raw as *const RefCell<WndProcContext<'_>>) };
     let Ok(mut context) = cell.try_borrow_mut() else {
         // SetWindowPos and other synchronous Win32 calls may reenter the window procedure.
-        if matches!(msg, WM_APP_LIVE_FRAME | WM_APP_ANIM_VSYNC | WM_APP_WINDOWS_DIRTY) {
+        if matches!(
+            msg,
+            WM_APP_LIVE_FRAME
+                | WM_APP_ANIM_VSYNC
+                | WM_APP_WINDOWS_READY
+                | WM_APP_ICON_READY
+                | WM_APP_DOCK_IPC
+        ) {
             // The producer coalesces this message until the UI consumes it.
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
-        if matches!(msg, WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED) {
-            // SAFETY: The app only needs the notification. Pointer-valued message data is transient.
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+        if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SYSCOLORCHANGE) {
+            // SAFETY: Re-posts the exact display/color notification asynchronously.
+            let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
+        if msg == WM_MOUSEACTIVATE {
+            // Reentrant click: never let the default activation steal focus for a gesture the
+            // outer handler cannot classify.
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        if msg == WM_SETTINGCHANGE {
+            let scope = is_relevant_setting_change(wparam, lparam);
+            if scope.wallpaper_or_color || scope.display_or_workarea {
+                // SAFETY: Pointer-valued `lparam` is transient, so re-post `(0, 0)` only when relevant.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+            }
             return LRESULT(0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1405,6 +1668,31 @@ unsafe extern "system" fn dock_wnd_proc(
             // SAFETY: Marks client area valid without GDI repainting over GPU/layered alpha surface.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
             return LRESULT(0);
+        }
+        WM_MOUSEACTIVATE => {
+            if hwnd == ctx.window.input_hwnd && (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN {
+                let mut pt = POINT::default();
+                // SAFETY: Reads the cursor and maps it into the input window's client area.
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                }
+                let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, pt.x, pt.y);
+                if ctx.handler.activates_on_press(lx, ly) {
+                    // SAFETY: Read-only query of the app that owns the foreground before the press.
+                    let previous = unsafe { GetForegroundWindow() };
+                    ctx.window.focus_return = FocusReturn {
+                        input: ctx.window.input_hwnd.0 as isize,
+                        previous: if previous == ctx.window.input_hwnd {
+                            ctx.window.focus_return.previous
+                        } else {
+                            previous.0 as isize
+                        },
+                    };
+                    return LRESULT(MA_ACTIVATE as isize);
+                }
+            }
+            return LRESULT(MA_NOACTIVATE as isize);
         }
         WM_NCHITTEST => {
             if hwnd != ctx.window.input_hwnd {
@@ -1448,16 +1736,58 @@ unsafe extern "system" fn dock_wnd_proc(
                 .on_event(ctx.window, DockWindowEvent::MouseLeave);
             return LRESULT(0);
         }
+        WM_LBUTTONDOWN => {
+            ctx.window.mouse_down = true;
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
+            // Classify the press now so a release over a different icon cannot fabricate a click.
+            ctx.window.press_target = ctx.handler.click_target(lx, ly);
+            if ctx.window.press_target.is_some() {
+                // SAFETY: Captures the mouse on this UI-thread window while the button is down so
+                // a release outside the Dock still cancels the gesture. Capture never activates.
+                let _ = unsafe { SetCapture(hwnd) };
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftPress(lx, ly));
+            }
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
+            let release_target = ctx.handler.click_target(lx, ly);
+            let synthetic = !std::mem::take(&mut ctx.window.mouse_down);
+            let press_target = ctx.window.press_target.take();
+            if press_target.is_some() {
+                // SAFETY: Releases the capture taken on WM_LBUTTONDOWN by this thread.
+                let _ = unsafe { ReleaseCapture() };
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftRelease);
+            }
             ctx.window.move_glass_pointer(lx, ly, true);
-            ctx.handler
-                .on_event(ctx.window, DockWindowEvent::LeftClick(lx, ly));
+            if dock_click_outcome(press_target, release_target, synthetic) == ClickOutcome::Emit {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftClick(lx, ly));
+            } else if press_target.is_some() {
+                // Cancelled press (released off the icon): give the foreground straight back.
+                ctx.window.focus_return.restore();
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            if ctx.window.press_target.take().is_some() {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftRelease);
+            }
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
+            if ctx.window.press_target.take().is_some() {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LeftRelease);
+            }
+            ctx.window.mouse_down = false;
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, sx, sy) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
@@ -1543,9 +1873,14 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_APP_ANIM_VSYNC => {
             ctx.window.vsync_pacer.clear_pending();
-            let glass_moved = ctx.window.gpu_glass.as_mut().is_some_and(|glass| glass.advance_interaction());
+            let glass_moved = ctx
+                .window
+                .gpu_glass
+                .as_mut()
+                .is_some_and(|glass| glass.advance_interaction());
             if ctx.window.scene_animating {
-                ctx.handler.on_event(ctx.window, DockWindowEvent::AnimationTick);
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::AnimationTick);
             } else if glass_moved && let Some(glass) = &mut ctx.window.gpu_glass {
                 let _ = glass.present_interaction();
             }
@@ -1557,10 +1892,14 @@ unsafe extern "system" fn dock_wnd_proc(
                 .on_event(ctx.window, DockWindowEvent::LiveFrameReady);
             return LRESULT(0);
         }
-        WM_APP_WINDOWS_DIRTY => {
-            clear_windows_dirty_pending();
+        WM_APP_WINDOWS_READY => {
             ctx.handler
-                .on_event(ctx.window, DockWindowEvent::WindowsDirty);
+                .on_event(ctx.window, DockWindowEvent::WindowsReady);
+            return LRESULT(0);
+        }
+        WM_APP_ICON_READY => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::IconsReady);
             return LRESULT(0);
         }
         WM_APP_WINDOW_MOVESIZE_START => {
@@ -1577,9 +1916,37 @@ unsafe extern "system" fn dock_wnd_proc(
             ctx.handler.on_event(ctx.window, DockWindowEvent::IpcWake);
             return LRESULT(0);
         }
-        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            ctx.handler
-                .on_event(ctx.window, DockWindowEvent::DisplayOrWallpaperChanged);
+        WM_SYSCOLORCHANGE => {
+            if hwnd == ctx.window.hwnd {
+                ctx.window.refresh_wallpaper();
+            }
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if hwnd == ctx.window.hwnd {
+                ctx.window.refresh_wallpaper();
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::DisplayOrWallpaperChanged);
+            }
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            if hwnd != ctx.window.hwnd {
+                return LRESULT(0);
+            }
+            let scope = is_relevant_setting_change(wparam, lparam);
+            if !scope.wallpaper_or_color && !scope.display_or_workarea {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            if scope.wallpaper_or_color {
+                ctx.window.refresh_wallpaper();
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::SystemThemeChanged);
+            }
+            if scope.display_or_workarea {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::DisplayOrWallpaperChanged);
+            }
             return LRESULT(0);
         }
         WM_HOTKEY => {
@@ -1612,4 +1979,93 @@ unsafe extern "system" fn dock_wnd_proc(
 
     // SAFETY: Standard fallback window procedure.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_click_gating_emits_only_for_press_and_release_on_an_icon() {
+        // Pressed on an icon: release on the same icon emits; release elsewhere cancels.
+        assert_eq!(
+            dock_click_outcome(Some(3), Some(3), false),
+            ClickOutcome::Emit
+        );
+        assert_eq!(
+            dock_click_outcome(Some(3), Some(4), false),
+            ClickOutcome::Ignore
+        );
+        assert_eq!(
+            dock_click_outcome(Some(3), None, false),
+            ClickOutcome::Ignore
+        );
+        // Pressed on empty Dock space (or after a cancelled gesture) and released on an icon
+        // must not launch anything.
+        assert_eq!(
+            dock_click_outcome(None, Some(3), false),
+            ClickOutcome::Ignore
+        );
+        // Synthetic tests/posted releases still emit.
+        assert_eq!(dock_click_outcome(None, Some(3), true), ClickOutcome::Emit);
+        assert_eq!(dock_click_outcome(None, None, true), ClickOutcome::Ignore);
+    }
+
+    #[test]
+    fn setting_change_filter_routes_wallpaper_workarea_and_ignores_noise() {
+        assert_eq!(
+            classify_setting_change_parts(SPI_SETDESKWALLPAPER.0 as usize, None),
+            SettingChangeScope {
+                wallpaper_or_color: true,
+                display_or_workarea: false,
+            }
+        );
+        assert_eq!(
+            classify_setting_change_parts(SPI_SETDESKPATTERN.0 as usize, None),
+            SettingChangeScope {
+                wallpaper_or_color: true,
+                display_or_workarea: false,
+            }
+        );
+        assert_eq!(
+            classify_setting_change_parts(SPI_SETWORKAREA.0 as usize, None),
+            SettingChangeScope {
+                wallpaper_or_color: false,
+                display_or_workarea: true,
+            }
+        );
+        for section in [
+            "Desktop",
+            "Control Panel\\Desktop",
+            "Control Panel\\Colors",
+            "ImmersiveColorSet",
+            "WindowsThemeElement",
+        ] {
+            assert_eq!(
+                classify_setting_change_parts(0, Some(section)),
+                SettingChangeScope {
+                    wallpaper_or_color: true,
+                    display_or_workarea: false,
+                },
+                "section={section}"
+            );
+        }
+        assert_eq!(
+            classify_setting_change_parts(0, None),
+            SettingChangeScope {
+                wallpaper_or_color: true,
+                display_or_workarea: true,
+            }
+        );
+        for noise in ["Environment", "intl", "Policy", "Font"] {
+            assert_eq!(
+                classify_setting_change_parts(0, Some(noise)),
+                SettingChangeScope {
+                    wallpaper_or_color: false,
+                    display_or_workarea: false,
+                },
+                "noise={noise}"
+            );
+        }
+    }
 }
