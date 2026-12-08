@@ -1172,6 +1172,8 @@ struct MediaWatch {
     latest: Option<MediaPlaybackState>,
     kicked: bool,
     stopped: bool,
+    /// Called on the watcher's thread whenever `latest` is set (`MediaWatcher::on_change`).
+    notify: Option<Box<dyn Fn() + Send>>,
 }
 
 impl MediaWatcher {
@@ -1194,6 +1196,13 @@ impl MediaWatcher {
             .take()
     }
 
+    /// Calls `notify` (on the watcher's thread) whenever a new state is ready to `take`, so the
+    /// one watching need not poll for it.
+    pub fn on_change(&self, notify: impl Fn() + Send + 'static) {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).notify = Some(Box::new(notify));
+    }
+
     /// Reads the player again shortly, after a command has had time to act.
     pub fn kick(&self) {
         let (lock, cv) = &*self.shared;
@@ -1205,7 +1214,11 @@ impl MediaWatcher {
 impl Drop for MediaWatcher {
     fn drop(&mut self) {
         let (lock, cv) = &*self.shared;
-        lock.lock().unwrap_or_else(PoisonError::into_inner).stopped = true;
+        let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        watch.stopped = true;
+        // Whoever was told of changes is going away with it.
+        watch.notify = None;
+        drop(watch);
         cv.notify_one();
     }
 }
@@ -1253,6 +1266,9 @@ fn media_watch_loop(shared: &(Mutex<MediaWatch>, Condvar), mut shown: MediaPlayb
                 return;
             }
             watch.latest = Some(now);
+            if let Some(notify) = &watch.notify {
+                notify();
+            }
         }
     }
 }

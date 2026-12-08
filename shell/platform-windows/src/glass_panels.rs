@@ -35,8 +35,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostQuitMessage,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
+    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostMessageW, PostQuitMessage,
     QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
     SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
@@ -684,8 +684,17 @@ trait GlassPanelController {
     fn on_timer(&mut self) -> bool {
         false
     }
+    /// How long until the panel's next `on_timer`, asked again after each one so a panel can
+    /// time its ticks (the clock, to the turn of the second); `None` sets no timer.
     fn wants_timer_ms(&self) -> Option<u32> {
         None
+    }
+    /// Hands the panel a way to wake itself from another thread: `on_wake` then runs on the
+    /// panel's own. Panels that watch nothing ignore it.
+    fn wake_with(&mut self, _wake: PanelWake) {}
+    /// Something the panel watches changed (`wake_with`); whether to redraw.
+    fn on_wake(&mut self) -> bool {
+        false
     }
     fn supports_scrub(&self) -> bool {
         true
@@ -1121,6 +1130,65 @@ const FRAME_STALL: Duration = Duration::from_millis(50);
 /// `WM_MOUSELEAVE` (winuser.h), which the `windows` crate keeps in a feature this crate omits.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const PANEL_TIMER_ID: usize = 99;
+/// Posted to a panel by what it watches on another thread (`PanelWake`).
+const WM_APP_PANEL_WAKE: u32 = 0x8000 + 48;
+
+/// Wakes an open panel from another thread: its `on_wake` runs on the panel's own thread.
+#[derive(Clone, Copy)]
+struct PanelWake(isize);
+
+impl PanelWake {
+    fn wake(self) {
+        // SAFETY: Posting needs no ownership; a panel already gone just fails to take it.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(self.0 as *mut c_void)),
+                WM_APP_PANEL_WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+/// The bar item under `(x, y)` on screen that scrubbing would switch to: not the one open.
+fn scrub_target_at(
+    targets: &[BarScrubTarget],
+    current: Option<TopBarItemId>,
+    (x, y): (i32, i32),
+) -> Option<TopBarItemId> {
+    targets
+        .iter()
+        .find(|target| target.screen_rect.contains(x, y))
+        .map(|target| target.item_id)
+        .filter(|&item| Some(item) != current)
+}
+
+/// How far past the turn of a second the clock's timer aims, so it never wakes just before.
+const SECOND_SLACK_MS: u32 = 15;
+
+/// How long from a reading `millisecond` into its second until just past the next one.
+fn ms_to_next_second(millisecond: u16) -> u32 {
+    1000 - u32::from(millisecond.min(999)) + SECOND_SLACK_MS
+}
+
+/// Scrubbing along the top bar without polling the pointer: the bar's windows share this
+/// thread, so the pointer's moves over them (and over the panel) come through the panel's own
+/// message loop and are read here before they are dispatched. A move onto another bar item
+/// closes the panel for that item's.
+fn scrub_on_move(rt: &mut PanelRuntime<'_>, msg: &MSG) {
+    if msg.message != WM_MOUSEMOVE
+        || rt.dragging
+        || !rt.controller.supports_scrub()
+        || rt.done.load(Ordering::Acquire)
+    {
+        return;
+    }
+    if let Some(item) = scrub_target_at(rt.scrub_targets, rt.scrub_current, (msg.pt.x, msg.pt.y)) {
+        rt.outcome = PanelOutcome::ScrubTo(item);
+        rt.done.store(true, Ordering::Release);
+    }
+}
 
 fn ensure_panel_class() {
     PANEL_CLASS_REG.get_or_init(|| {
@@ -1165,24 +1233,26 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == PANEL_TIMER_ID {
-                // Also poll cursor for scrub when hovering back onto the top menu bar!
-                if rt.controller.supports_scrub() && !rt.scrub_targets.is_empty() && !rt.dragging {
-                    let mut pt = POINT::default();
-                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                        for target in rt.scrub_targets {
-                            if target.screen_rect.contains(pt.x, pt.y)
-                                && rt.scrub_current != Some(target.item_id)
-                            {
-                                rt.outcome = PanelOutcome::ScrubTo(target.item_id);
-                                rt.done.store(true, Ordering::Release);
-                                return LRESULT(0);
-                            }
-                        }
-                    }
-                }
                 if rt.controller.on_timer() {
                     rt.redraw();
                 }
+                // The panel may time its next tick afresh.
+                unsafe {
+                    match rt.controller.wants_timer_ms() {
+                        Some(ms) => {
+                            let _ = SetTimer(Some(hwnd), PANEL_TIMER_ID, ms, None);
+                        }
+                        None => {
+                            let _ = KillTimer(Some(hwnd), PANEL_TIMER_ID);
+                        }
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_APP_PANEL_WAKE => {
+            if rt.controller.on_wake() {
+                rt.redraw();
             }
             return LRESULT(0);
         }
@@ -1359,6 +1429,10 @@ fn run_frames(
         // The window procedure only borrows the runtime within `DispatchMessageW`. A queue that
         // never empties (the pointer moving over the Dock) gives way to the frame in time.
         let pumped = pump_for_frame(|msg| {
+            if open_done.is_some() {
+                // SAFETY: Read before dispatching, outside the window procedure's borrow.
+                scrub_on_move(unsafe { &mut *rt_ptr }, msg);
+            }
             // SAFETY: Dispatches this thread's own message.
             unsafe {
                 let _ = TranslateMessage(msg);
@@ -1614,9 +1688,8 @@ fn run_glass_panel<'a>(
         PanelPresenter::Shader { shader, .. } => shader.waitable_handle(),
         PanelPresenter::Layered { .. } => None,
     };
-    let timer_ms = controller
-        .wants_timer_ms()
-        .or_else(|| (controller.supports_scrub() && !scrub_targets.is_empty()).then_some(45));
+    // Scrubbing the top bar needs no timer: `scrub_on_move` reads the pointer's moves.
+    let timer_ms = controller.wants_timer_ms();
     // A panel whose glass grows in by itself needs no fade in on top.
     let fades_in = !backdrop.instant_open && !controller.morphs_open();
 
@@ -1655,6 +1728,7 @@ fn run_glass_panel<'a>(
         dismissed: false,
     };
 
+    runtime.controller.wake_with(PanelWake(hwnd.0 as isize));
     runtime
         .controller
         .on_open(!backdrop.instant_open, (cap_screen_x, cap_screen_y));
@@ -1690,6 +1764,8 @@ fn run_glass_panel<'a>(
             }
             break;
         }
+        // SAFETY: Read before dispatching, outside the window procedure's borrow.
+        scrub_on_move(unsafe { &mut *rt_ptr }, &msg);
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -3155,13 +3231,15 @@ impl GlassPanelController for ControlCenterPanel {
         false
     }
 
-    /// Polled as often as the top-bar scrub is, so Now Playing changes show at once; a tick
-    /// that finds nothing new draws nothing.
-    fn wants_timer_ms(&self) -> Option<u32> {
-        self.media_watch.as_ref().map(|_| 45)
+    /// Now Playing changes reach the panel as they happen: the watcher wakes it, and nothing
+    /// polls meanwhile.
+    fn wake_with(&mut self, wake: PanelWake) {
+        if let Some(watch) = &self.media_watch {
+            watch.on_change(move || wake.wake());
+        }
     }
 
-    fn on_timer(&mut self) -> bool {
+    fn on_wake(&mut self) -> bool {
         self.refresh_media()
     }
 
@@ -4127,10 +4205,9 @@ impl GlassPanelController for ClockCalendarPanel {
         false
     }
 
-    /// Read often, so the seconds roll on time (and scrubbing the top bar answers at once); a
-    /// tick that finds the same second draws nothing.
+    /// Timed to the turn of each second, so the seconds roll on time with one wake a second.
     fn wants_timer_ms(&self) -> Option<u32> {
-        Some(45)
+        Some(ms_to_next_second(self.now.millisecond))
     }
 
     fn on_timer(&mut self) -> bool {
@@ -5977,8 +6054,40 @@ mod tests {
         let mut panel = control_center();
         let before = panel.state.media.clone();
         assert_eq!(panel.wants_timer_ms(), None);
-        assert!(!panel.on_timer());
+        assert!(!panel.on_wake());
         assert_eq!(panel.state.media, before);
+    }
+
+    #[test]
+    fn the_clock_ticks_once_a_second_just_past_its_turn() {
+        assert_eq!(ms_to_next_second(0), 1000 + SECOND_SLACK_MS);
+        assert_eq!(ms_to_next_second(990), 10 + SECOND_SLACK_MS);
+        // A reading a touch early (the timer fired just before the turn) waits only a moment.
+        assert_eq!(ms_to_next_second(999), 1 + SECOND_SLACK_MS);
+        assert_eq!(ms_to_next_second(1500), 1 + SECOND_SLACK_MS);
+    }
+
+    #[test]
+    fn scrubbing_finds_the_bar_item_under_the_pointer_but_not_the_open_one() {
+        use shell_core::menu_bar::TopBarSystemItem;
+        let battery = TopBarItemId::Right(TopBarSystemItem::Battery);
+        let network = TopBarItemId::Right(TopBarSystemItem::Network);
+        let targets = [
+            BarScrubTarget {
+                item_id: battery,
+                screen_rect: ScreenRect::new(100, 0, 40, 24),
+            },
+            BarScrubTarget {
+                item_id: network,
+                screen_rect: ScreenRect::new(140, 0, 40, 24),
+            },
+        ];
+        assert_eq!(
+            scrub_target_at(&targets, Some(battery), (150, 10)),
+            Some(network)
+        );
+        assert_eq!(scrub_target_at(&targets, Some(battery), (110, 10)), None);
+        assert_eq!(scrub_target_at(&targets, Some(battery), (150, 40)), None);
     }
 
     #[test]
