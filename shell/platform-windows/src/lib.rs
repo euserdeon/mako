@@ -98,6 +98,8 @@ mod z_order;
 #[cfg(windows)]
 pub use alerts::{AlertLook, AlertService};
 #[cfg(windows)]
+pub use app_kit::wallpaper::WallpaperProbe;
+#[cfg(windows)]
 pub use app_window::{
     AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow,
     ModalContinuation, ModalTask, WinCursor, WinModifiers, WindowButtonKind, vk as app_vk,

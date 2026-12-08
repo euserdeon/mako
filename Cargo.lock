@@ -435,6 +435,7 @@ name = "finder-core"
 version = "0.1.0"
 dependencies = [
  "mako-chrome",
+ "mako-ui",
  "serde",
  "serde_json",
  "shell-core",

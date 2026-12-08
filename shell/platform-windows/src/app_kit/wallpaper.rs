@@ -13,10 +13,15 @@ use crate::wallpaper::Win32WallpaperBackdrop;
 /// The decoded desktop wallpaper, loaded off the UI thread, so the sidebar material can
 /// follow how bright the wallpaper is behind it (the host backdrop itself is opaque to us).
 #[derive(Clone, Default)]
-pub(crate) struct WallpaperProbe(Arc<Mutex<Option<Win32WallpaperBackdrop>>>);
+pub struct WallpaperProbe(Arc<Mutex<Option<Win32WallpaperBackdrop>>>);
 
 impl WallpaperProbe {
     pub(crate) fn load(&self, wake: SettingsWakeHandle) {
+        self.load_with_wake(move || wake.wake());
+    }
+
+    /// Loads the desktop wallpaper off the UI thread and invokes `on_ready` once sampled.
+    pub fn load_with_wake(&self, on_ready: impl FnOnce() + Send + 'static) {
         let slot = self.0.clone();
         let _ = thread::Builder::new()
             .name("mako-app-wallpaper".into())
@@ -24,13 +29,13 @@ impl WallpaperProbe {
                 let mut backdrop = Win32WallpaperBackdrop::new();
                 if backdrop.refresh(primary_monitor_metrics()).is_ok() {
                     *slot.lock().unwrap() = Some(backdrop);
-                    wake.wake();
+                    on_ready();
                 }
             });
     }
 
     /// Mean relative luminance (0..=1) of the wallpaper under `rect` (physical screen pixels).
-    pub(crate) fn luminance(&self, rect: ScreenRect) -> Option<f32> {
+    pub fn luminance(&self, rect: ScreenRect) -> Option<f32> {
         let guard = self.0.lock().ok()?;
         let backdrop = guard.as_ref()?;
         if rect.width <= 0 || rect.height <= 0 {

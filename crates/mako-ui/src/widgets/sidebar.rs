@@ -98,6 +98,16 @@ impl<P: Copy + PartialEq> SidebarPhysics<P> {
             .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
             .min(1.0 / 30.0);
         self.last_step = Some(now);
+        self.step_dt(dt, layout)
+    }
+
+    /// Integrates by an explicit `dt` in seconds. Returns whether a pill moved.
+    pub fn step_dt(&mut self, dt: f32, layout: &impl SidebarRows<P>) -> bool {
+        if !self.is_moving(layout) {
+            self.last_step = None;
+            return false;
+        }
+        let dt = dt.clamp(0.0, 1.0 / 30.0);
         let (selection, hover) = self.targets(layout);
         let (mut y, mut v) = match (self.selection, selection) {
             (Some(current), _) => current,
