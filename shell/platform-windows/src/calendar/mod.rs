@@ -2062,8 +2062,11 @@ impl CalendarApp {
 
     /// Does what a control does when it is clicked, or when Enter is pressed on it.
     fn activate(&mut self, hit: Hit) {
-        // A day of the alarm editor bounces as it turns on or off.
-        if let Hit::Alarm(AlarmHit::Field(AlarmField::Day(_))) = hit {
+        // A day of the alarm editor, or a calendar's box, bounces as it turns on or off.
+        if matches!(
+            hit,
+            Hit::Alarm(AlarmHit::Field(AlarmField::Day(_))) | Hit::CalendarToggle(_)
+        ) {
             self.buttons.kick(hit);
         }
         match hit {

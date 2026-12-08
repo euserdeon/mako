@@ -239,7 +239,7 @@ pub(super) fn animates(hit: Hit) -> bool {
             !matches!(field, EditorField::Title | EditorField::AllDay)
         }
         Hit::Alarm(AlarmHit::Field(field)) => field != AlarmField::Snooze,
-        Hit::Alarm(AlarmHit::Row(_)) => true,
+        Hit::Alarm(AlarmHit::Row(_)) | Hit::CalendarToggle(_) | Hit::Agenda { .. } => true,
         _ => false,
     }
 }
@@ -761,12 +761,10 @@ impl Scene {
             };
             let hit = Hit::CalendarToggle(row.id);
             let radius = (6.0 * s).round();
-            if view.hovered(hit) {
-                canvas.fill_rounded_rect(
-                    row.rect,
-                    radius,
-                    with_alpha(palette.primary, if view.pressed(hit) { 0.12 } else { 0.06 }),
-                );
+            let motion = view.motion(hit);
+            let lit = 0.06 * motion.hover.clamp(0.0, 1.0) + 0.06 * motion.press.max(0.0);
+            if lit > 0.002 {
+                canvas.fill_rounded_rect(row.rect, radius, with_alpha(palette.primary, lit));
             }
             if view.focused(hit) {
                 focus_ring(
@@ -778,25 +776,25 @@ impl Scene {
                 );
             }
             let corner = (4.0 * s).round();
+            // The box sinks a little when pressed and bounces when ticked or cleared.
+            let check = inflate(
+                row.check,
+                s * (2.0 * motion.pop - 0.8 * motion.press.max(0.0)),
+            );
             if calendar.visible {
-                canvas.fill_rounded_rect(row.check, corner, calendar.color);
+                canvas.fill_rounded_rect(check, corner, calendar.color);
                 self.blit_glyph(
                     canvas,
                     Glyph::Check,
                     (row.check.width - 2.0 * s).round() as u32,
-                    row.check.center_x(),
-                    row.check.center_y(),
+                    check.center_x(),
+                    check.center_y(),
                     0xFF_FFFFFF,
                 );
             } else {
+                canvas.stroke_rounded_rect_specular(check, corner, calendar.color, calendar.color);
                 canvas.stroke_rounded_rect_specular(
-                    row.check,
-                    corner,
-                    calendar.color,
-                    calendar.color,
-                );
-                canvas.stroke_rounded_rect_specular(
-                    inset_rect(row.check, 1.0),
+                    inset_rect(check, 1.0),
                     (corner - 1.0).max(1.0),
                     calendar.color,
                     calendar.color,
@@ -2388,14 +2386,12 @@ impl Scene {
             let editing = view.editor.is_some_and(|editor| {
                 editor.id == Some(occurrence.event) && editor.opened == occurrence.start
             });
+            let motion = view.motion(hit);
+            let lit = 0.055 * motion.hover.clamp(0.0, 1.0) + 0.045 * motion.press.max(0.0);
             if editing {
                 list.fill_rounded_rect(row.rect, corner, with_alpha(color, 0.2));
-            } else if view.hovered(hit) {
-                list.fill_rounded_rect(
-                    row.rect,
-                    corner,
-                    with_alpha(palette.primary, if view.pressed(hit) { 0.1 } else { 0.055 }),
-                );
+            } else if lit > 0.002 {
+                list.fill_rounded_rect(row.rect, corner, with_alpha(palette.primary, lit));
             }
             if view.focused(hit) {
                 focus_ring(
