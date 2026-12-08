@@ -207,9 +207,22 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         }
     }
 
-    /// A switch stays live from press (or flip) until `step` finds it settled.
+    /// A switch stays live from press (or flip) until `step` finds it settled, except while
+    /// it is held still: then only a drag or the release (both repaint) wakes it again.
     pub(crate) fn is_moving(&self) -> bool {
-        self.control.is_some()
+        self.control.is_some() && !self.held_still()
+    }
+
+    /// Held, swollen into glass and no longer moving: nothing left to animate until the
+    /// pointer moves or lets go.
+    fn held_still(&self) -> bool {
+        self.pressed
+            && self.velocity.abs() < 0.01
+            && self.morph_velocity.abs() < 0.01
+            && (self.morph - 1.0).abs() < Self::SETTLE
+            && (self.dragged
+                || self.position.abs() < Self::SETTLE
+                || (self.position - 1.0).abs() < Self::SETTLE)
     }
 
     /// Integrates to `now` toward `on`. Returns whether the knob changed.
@@ -252,6 +265,17 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         if !self.pressed && self.settled(target) {
             *self = Self::default();
             return true;
+        }
+        if self.held_still() {
+            // Lands exactly at rest, so later steps change nothing and ask for no frame, and
+            // forgets the clock: the step after a pause starts afresh rather than jumping.
+            self.morph = 1.0;
+            self.morph_velocity = 0.0;
+            self.velocity = 0.0;
+            if !self.dragged {
+                self.position = self.position.round();
+            }
+            self.last_step = None;
         }
         (self.position, self.morph) != before
     }
