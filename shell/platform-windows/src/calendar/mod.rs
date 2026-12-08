@@ -35,9 +35,11 @@ use shell_ui::RectF;
 
 use crate::app_kit::chrome::NavButton;
 use crate::app_kit::clipboard::SystemClipboard;
-use crate::app_kit::spring;
+use crate::app_kit::glass_button::ButtonPhysics;
+use crate::app_kit::glass_segmented::PillGlide;
 use crate::app_kit::switch;
 use crate::app_kit::wallpaper::WallpaperProbe;
+use crate::app_kit::{inflate, spring};
 use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::CalendarIpcServer;
@@ -54,7 +56,9 @@ use crate::{
 use self::alarms::{AlarmEditor, AlarmField, AlarmHit};
 use self::editor::{DeleteScope, Editor, EditorField, EditorOutcome, default_start};
 use self::layout::{Content, EditorHit, EditorLayout, Hit, Layout, VIEWS, section_ready};
-use self::scene::{DragView, Scene, Slide, TimeDrag, Toggle, View, ViewState};
+use self::scene::{
+    DragView, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates, button_key,
+};
 use self::timeline::{SNAP_MINUTES, STRIP_LANES, scroll_to_minute};
 
 /// The Liquid Glass switch's springs: "all day" in the event editor, each alarm's, and the
@@ -551,6 +555,17 @@ impl ZoomState {
     }
 }
 
+/// The smallest rectangle holding both.
+fn union(a: RectF, b: RectF) -> RectF {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    RectF::new(
+        x,
+        y,
+        a.right().max(b.right()) - x,
+        a.bottom().max(b.bottom()) - y,
+    )
+}
+
 /// `src` (premultiplied) at `alpha`/256 over `dst`.
 fn over(src: u32, dst: u32, alpha: u32) -> u32 {
     let src_a = ((src >> 24) * alpha) >> 8;
@@ -628,6 +643,12 @@ struct CalendarApp {
     closing: bool,
     switch: SwitchPhysics,
     sidebar: SidebarPhysics,
+    /// The springs of the buttons: their light under the pointer, their swell when pressed.
+    buttons: ButtonPhysics<Hit>,
+    /// The view switcher's selection pill.
+    pill: PillGlide<CalendarView>,
+    /// Part of the window to repaint besides `damage`: what moving buttons cover.
+    area: Option<RectF>,
     wallpaper: WallpaperProbe,
     clipboard: SystemClipboard,
     /// What the clock thread is asked for, and what it was last asked.
@@ -739,6 +760,9 @@ impl CalendarApp {
             closing: false,
             switch: SwitchPhysics::default(),
             sidebar: SidebarPhysics::default(),
+            buttons: ButtonPhysics::default(),
+            pill: PillGlide::default(),
+            area: None,
             wallpaper: WallpaperProbe::default(),
             clipboard: SystemClipboard,
             watch: Arc::new((Mutex::new(WatchState::default()), Condvar::new())),
@@ -1581,6 +1605,10 @@ impl CalendarApp {
 
     /// Does what a control does when it is clicked, or when Enter is pressed on it.
     fn activate(&mut self, hit: Hit) {
+        // A day of the alarm editor bounces as it turns on or off.
+        if let Hit::Alarm(AlarmHit::Field(AlarmField::Day(_))) = hit {
+            self.buttons.kick(hit);
+        }
         match hit {
             Hit::Section(section) => self.show_section(section),
             Hit::MiniPrev => self.turn_mini(-1),
@@ -2159,6 +2187,7 @@ impl CalendarApp {
     }
 
     fn key(&mut self, key: u16, mods: WinModifiers) {
+        self.kick_from_keyboard(key);
         if self.editor.is_some() {
             // The editor takes every key while it is open.
             self.with_editor(|editor, clipboard| editor.key(key, mods, clipboard));
@@ -2231,6 +2260,54 @@ impl CalendarApp {
             }
             _ => {}
         }
+    }
+
+    /// A button pressed from the keyboard (Space, or Enter on a focused control) bounces, as a
+    /// click would swell it.
+    fn kick_from_keyboard(&mut self, key: u16) {
+        if key != vk::SPACE && key != vk::ENTER {
+            return;
+        }
+        let hit = if let Some(open) = &self.editor {
+            let field = open.editor.focus;
+            (key == vk::SPACE && open.editor.text_field(field).is_none())
+                .then_some(Hit::Editor(EditorHit::Field(field)))
+        } else if let Some(editor) = &self.alarm_editor {
+            let field = editor.focus;
+            (key == vk::SPACE && editor.text_field(field).is_none())
+                .then_some(Hit::Alarm(AlarmHit::Field(field)))
+        } else {
+            self.state.keyboard_focus
+        };
+        if let Some(hit) = hit.filter(|&hit| animates(hit)) {
+            self.buttons.kick(button_key(hit));
+        }
+    }
+
+    /// What to repaint while `hit`'s button moves: the button with room for its swell, shadow
+    /// and glass; on a card of glass, the whole card (it refracts what is around it).
+    fn button_area(&self, hit: Hit) -> Option<RectF> {
+        let s = self.layout.scale;
+        match hit {
+            Hit::Editor(_) => self
+                .layout
+                .editor
+                .as_ref()
+                .map(|editor| inflate(editor.card, 24.0 * s)),
+            Hit::Alarm(AlarmHit::Field(_)) => self
+                .layout
+                .alarms
+                .as_ref()?
+                .editor
+                .as_ref()
+                .map(|card| inflate(card.card, 24.0 * s)),
+            _ => self.layout.rect_of(hit).map(|rect| inflate(rect, 20.0 * s)),
+        }
+    }
+
+    /// Adds `rect` to what is repainted next.
+    fn damage_area(&mut self, rect: RectF) {
+        self.area = Some(self.area.map_or(rect, |area| union(area, rect)));
     }
 
     /// A key in the Alarms section, with no editor open.
@@ -2356,12 +2433,62 @@ impl CalendarApp {
             }
             self.damage.mark(Damage::Pane);
         }
+        self.step_buttons(now);
+    }
+
+    /// The buttons' springs and the view switcher's pill: they follow the pointer, and only
+    /// what moves is repainted.
+    fn step_buttons(&mut self, now: Instant) {
+        let hovered = self
+            .state
+            .hovered
+            .filter(|&hit| animates(hit))
+            .map(button_key);
+        let pressed = self
+            .state
+            .pressed
+            .filter(|&hit| animates(hit))
+            .map(button_key)
+            .filter(|&hit| hovered == Some(hit));
+        self.buttons.set_hovered(hovered);
+        self.buttons.set_pressed(pressed);
+        // Each moving button repaints, the frame it comes to rest in too.
+        let (mut area, mut pane) = (None::<RectF>, false);
+        for hit in self.buttons.moving() {
+            match self.button_area(hit) {
+                Some(rect) => area = Some(area.map_or(rect, |area| union(area, rect))),
+                None => pane = true,
+            }
+        }
+        self.buttons.step(now);
+        if self.section == Section::Calendar {
+            let view = self.state.view;
+            if let Some(&(_, rect)) = self.layout.view_segments.iter().find(|(v, _)| *v == view) {
+                self.pill.aim(view, rect);
+            }
+            // Held, the pill turns liquid; a press on another view glides it there, liquid.
+            let held = self.state.pressed == Some(Hit::View(view))
+                && self.state.hovered == Some(Hit::View(view));
+            self.pill.set_held(held);
+        }
+        if self.pill.step(now) {
+            let track = inflate(self.layout.view_track, 16.0 * self.layout.scale);
+            area = Some(area.map_or(track, |area| union(area, track)));
+        }
+        if pane {
+            self.damage.mark(Damage::Pane);
+        }
+        if let Some(area) = area {
+            self.damage_area(area);
+        }
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
         !self.closing
             && !minimized
             && (self.switch.is_moving()
+                || self.buttons.is_moving()
+                || self.pill.is_moving()
                 || self.sidebar.is_moving(&self.layout)
                 || self.lights_anim.is_animating()
                 || self.slide.is_some()
@@ -2370,7 +2497,8 @@ impl CalendarApp {
     }
 
     fn needs_paint(&self) -> bool {
-        self.present_failures < PRESENT_ATTEMPTS && self.damage != Damage::Clean
+        self.present_failures < PRESENT_ATTEMPTS
+            && (self.damage != Damage::Clean || self.area.is_some())
     }
 
     /// Re-reads how bright the wallpaper is behind the sidebar.
@@ -2462,6 +2590,31 @@ impl CalendarApp {
         let (w, h, _) = self.size;
         let (w, h) = (w as i32, h as i32);
         let pane_x = self.layout.pane.x as i32;
+        let area = self.area.take().and_then(|r| {
+            let (x0, y0) = (
+                (r.x.floor() as i32).clamp(0, w),
+                (r.y.floor() as i32).clamp(0, h),
+            );
+            let (x1, y1) = (
+                (r.right().ceil() as i32).clamp(0, w),
+                (r.bottom().ceil() as i32).clamp(0, h),
+            );
+            (x1 > x0 && y1 > y0).then(|| ScreenRect::new(x0, y0, x1 - x0, y1 - y0))
+        });
+        let damage = self.take_whole_damage(w, h, pane_x);
+        match (damage, area) {
+            (Some(a), Some(b)) => {
+                let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+                let x1 = (a.x + a.width).max(b.x + b.width);
+                let y1 = (a.y + a.height).max(b.y + b.height);
+                Some(ScreenRect::new(x0, y0, x1 - x0, y1 - y0))
+            }
+            (damage, area) => damage.or(area),
+        }
+    }
+
+    /// The part of the window `damage` names, taking it.
+    fn take_whole_damage(&mut self, w: i32, h: i32, pane_x: i32) -> Option<ScreenRect> {
         Some(match std::mem::take(&mut self.damage) {
             Damage::Clean => return None,
             Damage::Pane => ScreenRect::new(pane_x, 0, w - pane_x, h),
@@ -2503,6 +2656,8 @@ impl CalendarApp {
             slide,
             runtime: &self.runtime,
             alarm_editor: self.alarm_editor.as_ref(),
+            buttons: &self.buttons,
+            pill: self.pill.motion(),
         };
         self.scene.draw(
             &mut Canvas::new(&mut self.frame, w, h),
@@ -3593,6 +3748,147 @@ mod tests {
         assert_eq!(app.data.alarms[1].time, TimeOfDay::new(7, 0));
     }
 
+    /// Runs every spring of `app` as frames would, from `now`, until it asks for no more frames;
+    /// returns the frames run and the widest repaint after the first.
+    fn run_frames(app: &mut CalendarApp, mut now: Instant) -> (u32, i32) {
+        let (mut frames, mut widest) = (0, 0);
+        while app.needs_frame(false) {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            if let Some(rect) = app.take_damage()
+                && frames > 0
+            {
+                widest = widest.max(rect.width);
+            }
+            frames += 1;
+            assert!(frames < 400, "the window never stopped asking for frames");
+        }
+        (frames, widest)
+    }
+
+    #[test]
+    fn glass_buttons_light_up_under_the_pointer_repaint_only_themselves_and_stop() {
+        let mut app = app_with(&[]);
+        let start = Instant::now();
+        app.step_motion(start);
+        let _ = app.take_damage();
+        assert!(!app.needs_frame(false), "a still window asks for nothing");
+        let today = center(app.layout.today);
+        app.pointer_moved(today.0, today.1, NO_MODS);
+        assert!(app.needs_frame(false));
+        let (frames, widest) = run_frames(&mut app, start);
+        assert!(frames > 3, "the light eases in over a few frames: {frames}");
+        assert!(
+            widest < app.size.0 as i32 / 4,
+            "only the button's neighbourhood repaints while it eases: {widest}px"
+        );
+        assert_eq!(app.buttons.motion(Hit::Today).hover, 1.0);
+        assert!(!app.buttons.is_moving());
+
+        // Held, it swells; let go, it springs back and the period goes to today.
+        app.pressed(today.0, today.1, NO_MODS, false);
+        let (_, _) = run_frames(&mut app, start + Duration::from_secs(5));
+        assert_eq!(app.buttons.motion(Hit::Today).press, 1.0);
+        app.released(today.0, today.1);
+        run_frames(&mut app, start + Duration::from_secs(10));
+        assert_eq!(app.buttons.motion(Hit::Today).press, 0.0);
+        // The pointer leaves the window: the light fades out and the window is still again.
+        app.pointer_left();
+        run_frames(&mut app, start + Duration::from_secs(15));
+        assert_eq!(app.buttons.motion(Hit::Today), Default::default());
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn the_view_switchers_pill_glides_to_the_view_chosen_and_stops() {
+        let mut app = app_with(&[]);
+        let start = Instant::now();
+        app.step_motion(start);
+        let month = app.layout.rect_of(Hit::View(CalendarView::Month)).unwrap();
+        assert_eq!(app.pill.motion().unwrap().center, month.center_x());
+        let week = app.layout.rect_of(Hit::View(CalendarView::Week)).unwrap();
+        let at = center(week);
+        app.pointer_moved(at.0, at.1, NO_MODS);
+        app.pressed(at.0, at.1, NO_MODS, false);
+        app.released(at.0, at.1);
+        assert_eq!(app.state.view, CalendarView::Week);
+        let mut now = start;
+        let mut liquid = 0.0f32;
+        loop {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            liquid = liquid.max(app.pill.motion().unwrap().morph);
+            if !app.pill.is_moving() {
+                break;
+            }
+            assert!(
+                now < start + Duration::from_secs(2),
+                "the pill never came to rest"
+            );
+        }
+        assert!(liquid > 0.5, "it is a lens on its way: {liquid}");
+        run_frames(&mut app, now);
+        let rest = app.pill.motion().unwrap();
+        let week = app.layout.rect_of(Hit::View(CalendarView::Week)).unwrap();
+        assert_eq!(rest.center, week.center_x());
+        assert_eq!(rest.morph, 0.0, "it condenses back into a solid pill");
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn a_day_of_the_alarm_editor_bounces_when_turned_on_and_from_the_keyboard() {
+        let mut app = app_with(&[]);
+        app.show_section(Section::Alarms);
+        app.new_alarm();
+        let start = Instant::now();
+        run_frames(&mut app, start);
+        let day = Hit::Alarm(AlarmHit::Field(AlarmField::Day(Weekday::Thursday)));
+        app.activate(day);
+        assert!(app.buttons.is_moving(), "turning it on kicks it");
+        let mut now = start;
+        let mut bounce = 0.0f32;
+        for _ in 0..12 {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            bounce = bounce.max(app.buttons.motion(day).pop);
+        }
+        assert!(bounce > 0.1, "it bounces: {bounce}");
+        run_frames(&mut app, now);
+        assert_eq!(app.buttons.motion(day).pop, 0.0);
+        // Space on the focused day turns it off, with the same bounce.
+        app.with_alarm_editor(|editor, _| {
+            editor.focus_on(AlarmField::Day(Weekday::Thursday));
+            EditorOutcome::Redraw
+        });
+        app.key(vk::SPACE, NO_MODS);
+        assert!(app.buttons.is_moving());
+        run_frames(&mut app, now + Duration::from_secs(5));
+        assert!(!app.needs_frame(false));
+    }
+
+    /// Runs the buttons' springs (and the view switcher's pill) until they are still.
+    fn settle_buttons(app: &mut CalendarApp) {
+        let mut now = Instant::now();
+        app.step_buttons(now);
+        for _ in 0..400 {
+            if !app.buttons.is_moving() && !app.pill.is_moving() {
+                return;
+            }
+            now += Duration::from_millis(8);
+            app.step_buttons(now);
+        }
+        panic!("the buttons never came to rest");
+    }
+
+    /// Runs the buttons' springs for `frames` frames of 8 ms.
+    fn step_buttons_for(app: &mut CalendarApp, frames: u32) {
+        let mut now = Instant::now();
+        for _ in 0..frames {
+            now += Duration::from_millis(8);
+            app.step_buttons(now);
+        }
+    }
+
     /// Renders the Calendar offscreen to PNGs for visual review (no window is created):
     /// `MAKO_CALENDAR_SNAPSHOT_DIR=<dir> cargo test -p platform-windows calendar_snapshot -- --ignored`
     #[test]
@@ -3764,6 +4060,41 @@ mod tests {
                 (880, 560),
                 "alarms-empty",
             ),
+            (
+                "light-glass-press",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "glass-press",
+            ),
+            (
+                "dark-glass-press-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                (1040, 700),
+                "glass-press",
+            ),
+            (
+                "light-pill-glide",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "pill-glide",
+            ),
+            (
+                "dark-pill-glide-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "pill-glide",
+            ),
+            (
+                "light-today-press",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "today-press",
+            ),
         ] {
             let (w, h) = (
                 (size.0 as f32 * scale).round() as u32,
@@ -3927,7 +4258,7 @@ mod tests {
                         zoom.progress = 0.3;
                     }
                 }
-                "alarms" | "alarms-editor" | "alarms-empty" => {
+                "alarms" | "alarms-editor" | "alarms-empty" | "glass-press" => {
                     let mut ids = Vec::new();
                     if shot != "alarms-empty" {
                         let mon_wed_fri = WeekdaySet::EMPTY
@@ -3955,7 +4286,19 @@ mod tests {
                     app.show_section(Section::Alarms);
                     app.sidebar.snap(&app.layout);
                     app.state.sidebar = app.sidebar.motion();
-                    if shot == "alarms-editor" {
+                    if shot == "glass-press" {
+                        // Save held down, and Tuesday bouncing as it was just turned on.
+                        app.open_alarm(ids[2]);
+                        let card = app.layout.alarms.as_ref().unwrap().editor.clone().unwrap();
+                        let day = Hit::Alarm(AlarmHit::Field(AlarmField::Day(Weekday::Tuesday)));
+                        app.activate(day);
+                        let save = center(card.field(AlarmField::Save).unwrap());
+                        app.pointer_moved(save.0, save.1, NO_MODS);
+                        app.pressed(save.0, save.1, NO_MODS, false);
+                        settle_buttons(&mut app);
+                        app.buttons.kick(day);
+                        step_buttons_for(&mut app, 5);
+                    } else if shot == "alarms-editor" {
                         app.open_alarm(ids[2]);
                         let card = app.layout.alarms.as_ref().unwrap().editor.clone().unwrap();
                         app.with_alarm_editor(|editor, _| {
@@ -3969,10 +4312,29 @@ mod tests {
                         app.pointer_moved(at.0, at.1, NO_MODS);
                     }
                 }
+                "pill-glide" => {
+                    // Pressed on "Week", the pill turns liquid; let go, it glides there.
+                    settle_buttons(&mut app);
+                    let week = center(app.layout.rect_of(Hit::View(CalendarView::Week)).unwrap());
+                    app.pointer_moved(week.0, week.1, NO_MODS);
+                    app.pressed(week.0, week.1, NO_MODS, false);
+                    step_buttons_for(&mut app, 4);
+                    app.released(week.0, week.1);
+                    app.zoom = None;
+                    step_buttons_for(&mut app, 9);
+                }
+                "today-press" => {
+                    let today = center(app.layout.today);
+                    app.pointer_moved(today.0, today.1, NO_MODS);
+                    app.pressed(today.0, today.1, NO_MODS, false);
+                }
                 _ => {
                     let cell = center(app.layout.cell(Date::new(2026, 12, 11)).unwrap());
                     app.pointer_moved(cell.0, cell.1 + 20.0 * scale, NO_MODS);
                 }
+            }
+            if !matches!(shot, "glass-press" | "pill-glide") {
+                settle_buttons(&mut app);
             }
             app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
             let dark = interface == shell_core::InterfaceTheme::Dark;

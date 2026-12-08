@@ -26,13 +26,16 @@ use shell_ui::RectF;
 use crate::app_kit::chrome::{
     Lights, NavButton, NavState, blit_toolbar_icon, draw_nav_pill, draw_traffic_lights,
 };
-use crate::app_kit::glass::{glass_capsule, glass_panel};
+use crate::app_kit::glass::glass_panel;
+use crate::app_kit::glass_button::{
+    ButtonLook, ButtonMotion, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
+};
+use crate::app_kit::glass_segmented::{GlassSegment, PillMotion, draw_glass_segmented};
 use crate::app_kit::inflate;
 use crate::app_kit::paint::{
     blend_straight, inset_rect, pill_overlap, round_corners, straight_to_premul, with_alpha,
 };
 use crate::app_kit::palette::Palette;
-use crate::app_kit::segmented::{Segment, draw_segmented};
 use crate::app_kit::sidebar::{
     SidebarMotion, draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile,
 };
@@ -179,6 +182,10 @@ pub(super) struct View<'a> {
     /// What the shell rang: one-time alarms that rang are off.
     pub runtime: &'a Runtime,
     pub alarm_editor: Option<&'a AlarmEditor>,
+    /// The springs of the buttons that are moving.
+    pub buttons: &'a ButtonPhysics<Hit>,
+    /// The view switcher's selection pill, where it is gliding; `None` puts it on the view.
+    pub pill: Option<PillMotion>,
 }
 
 impl View<'_> {
@@ -193,6 +200,38 @@ impl View<'_> {
     fn focused(&self, hit: Hit) -> bool {
         self.state.focused && self.state.keyboard_focus == Some(hit)
     }
+
+    /// Where `hit`'s button springs are (a chooser's two halves are one button).
+    fn motion(&self, hit: Hit) -> ButtonMotion {
+        self.buttons.motion(button_key(hit))
+    }
+}
+
+/// The button a hit belongs to: a chooser's "previous" half is the chooser.
+pub(super) fn button_key(hit: Hit) -> Hit {
+    match hit {
+        Hit::Editor(EditorHit::Previous(field)) => Hit::Editor(EditorHit::Field(field)),
+        Hit::Alarm(AlarmHit::Previous(field)) => Hit::Alarm(AlarmHit::Field(field)),
+        other => other,
+    }
+}
+
+/// Whether `hit` is drawn as a button whose light and swell follow springs.
+pub(super) fn animates(hit: Hit) -> bool {
+    match button_key(hit) {
+        Hit::Add | Hit::Today | Hit::View(_) | Hit::MiniPrev | Hit::MiniNext => true,
+        Hit::Editor(EditorHit::Field(field)) => {
+            !matches!(field, EditorField::Title | EditorField::AllDay)
+        }
+        Hit::Alarm(AlarmHit::Field(field)) => field != AlarmField::Snooze,
+        Hit::Alarm(AlarmHit::Row(_)) => true,
+        _ => false,
+    }
+}
+
+/// The focus ring's corner around a button drawn at `drawn` (it may have swollen past `rect`).
+fn swollen_radius(rect: RectF, drawn: RectF, radius: f32) -> f32 {
+    (radius + (drawn.height - rect.height) * 0.5).min(drawn.width.min(drawn.height) * 0.5)
 }
 
 /// Today's marker, as on every calendar: red, whatever the accent colour.
@@ -535,11 +574,15 @@ impl Scene {
             (Hit::MiniPrev, mini.prev, ToolbarIconKind::Back),
             (Hit::MiniNext, mini.next, ToolbarIconKind::Forward),
         ] {
-            if view.hovered(hit) {
+            // A well that fades in under the pointer and swells when pressed.
+            let motion = view.motion(hit);
+            let lit = motion.hover.clamp(0.0, 1.0) * 0.08 + motion.press.max(0.0) * 0.08;
+            if lit > 0.002 {
+                let well = inflate(rect, 1.5 * s * (motion.press + motion.pop));
                 canvas.fill_rounded_rect(
-                    rect,
-                    (6.0 * s).round(),
-                    with_alpha(palette.primary, if view.pressed(hit) { 0.16 } else { 0.08 }),
+                    well,
+                    (6.0 * s).round() + 1.5 * s * motion.press.max(0.0),
+                    with_alpha(palette.primary, lit),
                 );
             }
             blit_toolbar_icon(
@@ -725,38 +768,46 @@ impl Scene {
         }
     }
 
-    /// A Liquid Glass capsule button, lit under the pointer.
+    /// A Liquid Glass button: it lifts under the pointer, swells like a drop when pressed and
+    /// bounces when it turns on or off. Returns where it was drawn, to centre its label on.
     #[allow(clippy::too_many_arguments)]
     fn glass_button(
         &mut self,
         canvas: &mut Canvas<'_>,
         rect: RectF,
+        radius: f32,
         hit: Hit,
+        tone: ButtonTone,
+        focused: bool,
+        dimmed: bool,
         view: &View<'_>,
         palette: &Palette,
         s: f32,
-    ) {
-        let radius = (rect.height * 0.5).round();
-        canvas.draw_rounded_shadow(rect, radius, 5.0 * s, 1.0 * s, palette.panel_shadow);
-        glass_capsule(
+    ) -> RectF {
+        let drawn = draw_glass_button(
             canvas,
             rect,
-            s,
+            radius,
+            ButtonLook {
+                tone,
+                motion: view.motion(hit),
+                dimmed,
+            },
             view.state.appearance.glass,
-            palette.glass_tint,
+            palette,
+            view.state.dark(),
+            s,
         );
-        canvas.stroke_rounded_rect_specular(rect, radius, palette.panel_rim, palette.panel_rim_low);
-        if view.hovered(hit) {
-            let well = inset_rect(rect, 3.0 * s);
-            canvas.fill_rounded_rect(
-                well,
-                (well.height * 0.5).round(),
-                with_alpha(palette.primary, if view.pressed(hit) { 0.16 } else { 0.08 }),
+        if focused {
+            focus_ring(
+                canvas,
+                drawn,
+                swollen_radius(rect, drawn, radius),
+                with_alpha(palette.blue, 0.75),
+                s,
             );
         }
-        if view.focused(hit) {
-            focus_ring(canvas, rect, radius, with_alpha(palette.blue, 0.75), s);
-        }
+        drawn
     }
 
     fn draw_toolbar(
@@ -767,14 +818,25 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
-        self.glass_button(canvas, layout.add, Hit::Add, view, palette, s);
+        let add = self.glass_button(
+            canvas,
+            layout.add,
+            layout.add.height * 0.5,
+            Hit::Add,
+            ButtonTone::Plain,
+            view.focused(Hit::Add),
+            false,
+            view,
+            palette,
+            s,
+        );
         blit_toolbar_icon(
             canvas,
             &mut self.icons,
             ToolbarIconKind::PlusSmall,
             (13.0 * s).round() as u32,
-            layout.add.center_x(),
-            layout.add.center_y(),
+            add.center_x(),
+            add.center_y(),
             with_alpha(palette.primary, 0.82),
         );
         // The Alarms section has no views and no periods: "+" and its name.
@@ -790,33 +852,68 @@ impl Scene {
             return;
         }
 
-        let segments: Vec<Segment<'_>> = layout
-            .view_segments
-            .iter()
-            .enumerate()
-            .map(|(index, &(kind, rect))| Segment {
+        // The view switcher: a capsule of glass whose pill glides, liquid, to the view chosen.
+        let segments: [GlassSegment<'_>; 4] = std::array::from_fn(|index| {
+            let (kind, rect) = layout.view_segments[index];
+            let motion = view.motion(Hit::View(kind));
+            GlassSegment {
                 rect,
                 label: view.strings.views[index],
-                selected: kind == view.state.view,
-                hovered: view.hovered(Hit::View(kind)),
-                focused: view.focused(Hit::View(kind)),
-                dimmed: false,
+                hover: (motion.hover + motion.press.max(0.0) * 0.6)
+                    * f32::from(kind != view.state.view),
+            }
+        });
+        let pill = view.pill.or_else(|| {
+            let (_, rect) = *layout
+                .view_segments
+                .iter()
+                .find(|(kind, _)| *kind == view.state.view)?;
+            Some(PillMotion {
+                center: rect.center_x(),
+                width: rect.width,
+                morph: 0.0,
+                stretch: 0.0,
             })
-            .collect();
-        draw_segmented(
+        });
+        draw_glass_segmented(
             canvas,
             &mut self.text,
             layout.view_track,
             &segments,
+            pill,
+            view.state.appearance.glass,
+            palette,
+            view.state.dark(),
+            s,
+        );
+        for &(kind, rect) in &layout.view_segments {
+            if view.focused(Hit::View(kind)) {
+                focus_ring(
+                    canvas,
+                    rect,
+                    rect.height * 0.5,
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+        }
+
+        let today = self.glass_button(
+            canvas,
+            layout.today,
+            layout.today.height * 0.5,
+            Hit::Today,
+            ButtonTone::Plain,
+            view.focused(Hit::Today),
+            false,
+            view,
             palette,
             s,
         );
-
-        self.glass_button(canvas, layout.today, Hit::Today, view, palette, s);
         self.text.draw_text_centered(
             canvas,
             view.strings.today,
-            layout.today,
+            today,
             FontFace::Regular,
             (12.5 * s).round(),
             with_alpha(palette.primary, 0.9),
@@ -2353,10 +2450,18 @@ impl Scene {
         let line = with_alpha(palette.primary, if dark { 0.14 } else { 0.1 });
         canvas.fill_rect(card.rule, line);
         canvas.fill_rect(card.button_rule, line);
-        let well = with_alpha(palette.primary, if dark { 0.1 } else { 0.06 });
-        let well_hover = with_alpha(palette.primary, if dark { 0.15 } else { 0.1 });
+        // A text well lightens under the pointer, by its spring.
+        let well = |lit: f32| {
+            with_alpha(
+                palette.primary,
+                if dark {
+                    0.1 + 0.05 * lit
+                } else {
+                    0.06 + 0.04 * lit
+                },
+            )
+        };
         let ring = with_alpha(palette.blue, 0.8);
-        let red = today_red(dark);
 
         for &(field, rect) in &card.labels {
             let label = match field {
@@ -2450,11 +2555,12 @@ impl Scene {
                 | EditorField::EndTime
                 | EditorField::Location
                 | EditorField::Notes => {
-                    canvas.fill_rounded_rect(
-                        rect,
-                        box_radius,
-                        if hovered || focused { well_hover } else { well },
-                    );
+                    let lit = if focused {
+                        1.0
+                    } else {
+                        view.motion(Hit::Editor(EditorHit::Field(field))).hover
+                    };
+                    canvas.fill_rounded_rect(rect, box_radius, well(lit));
                     if focused {
                         focus_ring(canvas, rect, box_radius, ring, s);
                     }
@@ -2470,14 +2576,18 @@ impl Scene {
                     }
                 }
                 EditorField::Repeat | EditorField::Alert | EditorField::Calendar => {
-                    canvas.fill_rounded_rect(
+                    self.glass_button(
+                        canvas,
                         rect,
                         box_radius,
-                        if hovered { well_hover } else { well },
+                        Hit::Editor(EditorHit::Field(field)),
+                        ButtonTone::Plain,
+                        focused,
+                        !active,
+                        view,
+                        palette,
+                        s,
                     );
-                    if focused {
-                        focus_ring(canvas, rect, box_radius, ring, s);
-                    }
                     let previous = EditorLayout::previous_zone(rect);
                     let next = EditorLayout::next_zone(rect);
                     let on_previous =
@@ -2526,46 +2636,42 @@ impl Scene {
                 | EditorField::Save
                 | EditorField::DeleteThis
                 | EditorField::DeleteAll => {
-                    let capsule = (rect.height * 0.5).round();
-                    let (label, fill, ink, face) = match field {
-                        EditorField::Save => (
-                            strings.save,
-                            if hovered {
-                                palette.blue_hover
-                            } else {
-                                palette.blue
-                            },
-                            0xFF_FFFFFF,
-                            FontFace::Semibold,
-                        ),
-                        EditorField::Cancel => (
-                            strings.cancel,
-                            if hovered { well_hover } else { well },
-                            palette.primary,
-                            FontFace::Regular,
-                        ),
+                    let (label, tone, face) = match field {
+                        EditorField::Save => {
+                            (strings.save, ButtonTone::Prominent, FontFace::Semibold)
+                        }
+                        EditorField::Cancel => {
+                            (strings.cancel, ButtonTone::Plain, FontFace::Regular)
+                        }
                         other => (
                             match other {
                                 EditorField::DeleteThis => strings.delete_this,
                                 EditorField::DeleteAll => strings.delete_all,
                                 _ => strings.delete,
                             },
-                            with_alpha(red, if hovered { 0.22 } else { 0.13 }),
-                            red,
+                            ButtonTone::Destructive,
                             FontFace::Regular,
                         ),
                     };
-                    canvas.fill_rounded_rect(rect, capsule, fill);
-                    if focused {
-                        focus_ring(canvas, rect, capsule, ring, s);
-                    }
+                    let drawn = self.glass_button(
+                        canvas,
+                        rect,
+                        rect.height * 0.5,
+                        Hit::Editor(EditorHit::Field(field)),
+                        tone,
+                        focused,
+                        false,
+                        view,
+                        palette,
+                        s,
+                    );
                     self.text.draw_text_centered(
                         canvas,
                         label,
-                        rect,
+                        drawn,
                         face,
                         (12.5 * s).round(),
-                        ink,
+                        button_ink(tone, palette, dark, false),
                     );
                 }
             }
@@ -2656,17 +2762,20 @@ impl Scene {
         let hit = Hit::Alarm(AlarmHit::Row(row.id));
         let switch_hit = Hit::Alarm(AlarmHit::Switch(row.id));
         let radius = (14.0 * s).round();
-        canvas.draw_rounded_shadow(row.rect, radius, 6.0 * s, 1.0 * s, palette.panel_shadow);
+        // Under the pointer the card rises a little (its shadow grows); pressed, it settles.
+        let motion = view.motion(hit);
+        let lift = (motion.hover - motion.press.max(0.0) * 0.7).clamp(0.0, 1.0);
+        canvas.draw_rounded_shadow(
+            row.rect,
+            radius,
+            (6.0 + 6.0 * lift) * s,
+            (1.0 + 2.0 * lift) * s,
+            with_alpha(palette.panel_shadow, 0.85 + 0.15 * lift),
+        );
         canvas.fill_rounded_rect(row.rect, radius, palette.card);
-        if view.hovered(hit) {
-            canvas.fill_rounded_rect(
-                row.rect,
-                radius,
-                with_alpha(
-                    palette.primary,
-                    if view.pressed(hit) { 0.07 } else { 0.035 },
-                ),
-            );
+        let lit = 0.035 * motion.hover.clamp(0.0, 1.0) + 0.035 * motion.press.max(0.0);
+        if lit > 0.001 {
+            canvas.fill_rounded_rect(row.rect, radius, with_alpha(palette.primary, lit));
         }
         canvas.stroke_rounded_rect_specular(
             row.rect,
@@ -2842,10 +2951,17 @@ impl Scene {
         );
         let line = with_alpha(palette.primary, if dark { 0.14 } else { 0.1 });
         canvas.fill_rect(card.rule, line);
-        let well = with_alpha(palette.primary, if dark { 0.1 } else { 0.06 });
-        let well_hover = with_alpha(palette.primary, if dark { 0.15 } else { 0.1 });
+        let well = |lit: f32| {
+            with_alpha(
+                palette.primary,
+                if dark {
+                    0.1 + 0.05 * lit
+                } else {
+                    0.06 + 0.04 * lit
+                },
+            )
+        };
         let ring = with_alpha(palette.blue, 0.8);
-        let red = today_red(dark);
         for &(field, rect) in &card.labels {
             let label = match field {
                 AlarmField::Label => strings.label,
@@ -2873,11 +2989,12 @@ impl Scene {
                 AlarmField::Time | AlarmField::Label => {
                     let box_radius =
                         (if field == AlarmField::Time { 12.0 } else { 7.0 } * s).round();
-                    canvas.fill_rounded_rect(
-                        rect,
-                        box_radius,
-                        if hovered || focused { well_hover } else { well },
-                    );
+                    let lit = if focused {
+                        1.0
+                    } else {
+                        view.motion(Hit::Alarm(AlarmHit::Field(field))).hover
+                    };
+                    canvas.fill_rounded_rect(rect, box_radius, well(lit));
                     if focused {
                         focus_ring(canvas, rect, box_radius, ring, s);
                     }
@@ -2899,22 +3016,30 @@ impl Scene {
                     }
                 }
                 AlarmField::Day(day) => {
+                    // A drop of glass: accent-filled while the day is on; it bounces when
+                    // turned on or off.
                     let on = editor.days.contains(day);
-                    let r = rect.width * 0.5;
-                    let fill = match (on, hovered) {
-                        (true, true) => palette.blue_hover,
-                        (true, false) => palette.blue,
-                        (false, true) => well_hover,
-                        (false, false) => well,
+                    let tone = if on {
+                        ButtonTone::Prominent
+                    } else {
+                        ButtonTone::Plain
                     };
-                    canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
-                    if focused {
-                        focus_ring(canvas, rect, r, ring, s);
-                    }
+                    let drawn = self.glass_button(
+                        canvas,
+                        rect,
+                        rect.width * 0.5,
+                        Hit::Alarm(AlarmHit::Field(field)),
+                        tone,
+                        focused,
+                        false,
+                        view,
+                        palette,
+                        s,
+                    );
                     self.text.draw_text_centered(
                         canvas,
                         view.ui.weekdays_short[usize::from(day.index())],
-                        rect,
+                        drawn,
                         if on {
                             FontFace::Semibold
                         } else {
@@ -2926,14 +3051,18 @@ impl Scene {
                 }
                 AlarmField::Sound => {
                     let box_radius = (7.0 * s).round();
-                    canvas.fill_rounded_rect(
+                    self.glass_button(
+                        canvas,
                         rect,
                         box_radius,
-                        if hovered { well_hover } else { well },
+                        Hit::Alarm(AlarmHit::Field(field)),
+                        ButtonTone::Plain,
+                        focused,
+                        false,
+                        view,
+                        palette,
+                        s,
                     );
-                    if focused {
-                        focus_ring(canvas, rect, box_radius, ring, s);
-                    }
                     let previous = AlarmEditorLayout::previous_zone(rect);
                     let next = AlarmEditorLayout::next_zone(rect);
                     let on_previous = state.hovered == Some(Hit::Alarm(AlarmHit::Previous(field)));
@@ -2993,42 +3122,34 @@ impl Scene {
                     );
                 }
                 AlarmField::Delete | AlarmField::Cancel | AlarmField::Save => {
-                    let capsule = (rect.height * 0.5).round();
-                    let (label, fill, ink, face) = match field {
-                        AlarmField::Save => (
-                            strings.save,
-                            if hovered {
-                                palette.blue_hover
-                            } else {
-                                palette.blue
-                            },
-                            0xFF_FFFFFF,
-                            FontFace::Semibold,
-                        ),
-                        AlarmField::Cancel => (
-                            strings.cancel,
-                            if hovered { well_hover } else { well },
-                            palette.primary,
-                            FontFace::Regular,
-                        ),
-                        _ => (
-                            strings.delete,
-                            with_alpha(red, if hovered { 0.22 } else { 0.13 }),
-                            red,
-                            FontFace::Regular,
-                        ),
+                    let (label, tone, face) = match field {
+                        AlarmField::Save => {
+                            (strings.save, ButtonTone::Prominent, FontFace::Semibold)
+                        }
+                        AlarmField::Cancel => {
+                            (strings.cancel, ButtonTone::Plain, FontFace::Regular)
+                        }
+                        _ => (strings.delete, ButtonTone::Destructive, FontFace::Regular),
                     };
-                    canvas.fill_rounded_rect(rect, capsule, fill);
-                    if focused {
-                        focus_ring(canvas, rect, capsule, ring, s);
-                    }
+                    let drawn = self.glass_button(
+                        canvas,
+                        rect,
+                        rect.height * 0.5,
+                        Hit::Alarm(AlarmHit::Field(field)),
+                        tone,
+                        focused,
+                        false,
+                        view,
+                        palette,
+                        s,
+                    );
                     self.text.draw_text_centered(
                         canvas,
                         label,
-                        rect,
+                        drawn,
                         face,
                         (12.5 * s).round(),
-                        ink,
+                        button_ink(tone, palette, dark, false),
                     );
                 }
             }
@@ -3178,6 +3299,8 @@ mod tests {
                 slide: None,
                 runtime: &Runtime::default(),
                 alarm_editor: None,
+                buttons: &ButtonPhysics::default(),
+                pill: None,
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(
@@ -3334,6 +3457,8 @@ mod tests {
                 slide: None,
                 runtime: &Runtime::default(),
                 alarm_editor: None,
+                buttons: &ButtonPhysics::default(),
+                pill: None,
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(

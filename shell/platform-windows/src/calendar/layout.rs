@@ -896,6 +896,8 @@ impl Layout {
         match hit {
             Hit::Add => Some(self.add),
             Hit::Today => Some(self.today),
+            Hit::MiniPrev => Some(self.mini.prev),
+            Hit::MiniNext => Some(self.mini.next),
             Hit::Nav(NavButton::Back) => Some(self.nav_back),
             Hit::Nav(NavButton::Forward) => Some(self.nav_forward),
             Hit::View(view) => self
