@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use finder_render::primitives::Canvas;
+use finder_render::primitives::{Canvas, ClipRect as RenderClip};
 use mako_chrome::{ChromeAction, ChromeAnimation};
 use shell_core::calendar::{
     CalendarData, CalendarStrings, CalendarView, DEFAULT_CALENDAR_COLORS, Date, DateTime, ItemId,
@@ -37,6 +37,7 @@ use crate::app_kit::chrome::NavButton;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::glass_button::ButtonPhysics;
 use crate::app_kit::glass_segmented::PillGlide;
+use crate::app_kit::paint::{rounded_rect_sdf, with_alpha};
 use crate::app_kit::switch;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_kit::{inflate, spring};
@@ -555,6 +556,236 @@ impl ZoomState {
     }
 }
 
+/// An editor's card of glass growing out of what it was opened from, or shrinking back into it
+/// as it closes, on a spring. It is carried as pixels (the card drawn once), so only it and
+/// what is under it repaint while it moves.
+struct CardPop {
+    /// The card's pixels, premultiplied, clear outside its rounded corners; empty until the
+    /// card is first drawn.
+    pixels: Vec<u32>,
+    /// Where the card is at rest, in whole pixels.
+    region: Region,
+    radius: f32,
+    /// The point it grows out of and shrinks into.
+    origin: (f32, f32),
+    opening: bool,
+    /// The veil the alarm editor lays over the pane, faded with the card.
+    veil: Option<u32>,
+    shadow: u32,
+    /// 0 = gone into its origin, 1 = open.
+    progress: f32,
+    velocity: f32,
+    last: Option<Instant>,
+}
+
+impl CardPop {
+    /// Opening, it overshoots a touch, like a drop landing; closing, it goes quickly.
+    const OPEN_STIFFNESS: f32 = 360.0;
+    const OPEN_ZETA: f32 = 0.74;
+    const CLOSE_STIFFNESS: f32 = 640.0;
+
+    fn new(card: RectF, radius: f32, origin: (f32, f32), opening: bool) -> Self {
+        let (x0, y0) = (card.x.floor().max(0.0), card.y.floor().max(0.0));
+        let (x1, y1) = (card.right().ceil().max(x0), card.bottom().ceil().max(y0));
+        Self {
+            pixels: Vec::new(),
+            region: (
+                x0 as usize,
+                y0 as usize,
+                (x1 - x0) as usize,
+                (y1 - y0) as usize,
+            ),
+            radius,
+            origin,
+            opening,
+            veil: None,
+            shadow: 0,
+            progress: if opening { 0.0 } else { 1.0 },
+            velocity: 0.0,
+            last: None,
+        }
+    }
+
+    fn card(&self) -> RectF {
+        let (x, y, w, h) = self.region;
+        RectF::new(x as f32, y as f32, w as f32, h as f32)
+    }
+
+    fn screen_region(&self) -> ScreenRect {
+        let (x, y, w, h) = self.region;
+        ScreenRect::new(x as i32, y as i32, w as i32, h as i32)
+    }
+
+    /// Copies the card out of `frame` (`stride` pixels a row), clearing its corners.
+    fn capture(&mut self, frame: &[u32], stride: usize) {
+        let (x0, y0, w, h) = self.region;
+        let card = self.card();
+        self.pixels.clear();
+        self.pixels.reserve(w * h);
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let px = frame.get(y * stride + x).copied().unwrap_or(0);
+                let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, card, self.radius);
+                self.pixels
+                    .push(scale_premul(px, (0.5 - d).clamp(0.0, 1.0)));
+            }
+        }
+    }
+
+    /// Advances to `now`; `false` once it is open, or gone.
+    fn step(&mut self, now: Instant) -> bool {
+        let dt = self.last.map_or(1.0 / 120.0, |last| {
+            now.duration_since(last).as_secs_f32().min(0.05)
+        });
+        self.last = Some(now);
+        let (target, stiffness, zeta) = if self.opening {
+            (1.0, Self::OPEN_STIFFNESS, Self::OPEN_ZETA)
+        } else {
+            (0.0, Self::CLOSE_STIFFNESS, 1.0)
+        };
+        let mut left = dt;
+        while left > 0.0 {
+            let h = left.min(1.0 / 240.0);
+            spring(
+                &mut self.progress,
+                &mut self.velocity,
+                target,
+                stiffness,
+                zeta,
+                h,
+            );
+            left -= h;
+        }
+        (target - self.progress).abs() > 0.002 || self.velocity.abs() > 0.02
+    }
+
+    /// Where the card is drawn now, and how opaque: scaled about its origin, a little wider
+    /// and flatter while it grows fast (its volume kept), taller as it settles back.
+    fn placed(&self) -> (RectF, f32) {
+        let x = self.progress;
+        let k = if self.opening {
+            0.84 + 0.16 * x
+        } else {
+            0.92 + 0.08 * x
+        };
+        let stretch = (self.velocity * 0.008).clamp(-0.04, 0.04);
+        let (sx, sy) = (k * (1.0 + stretch), k / (1.0 + stretch));
+        let card = self.card();
+        let (ox, oy) = self.origin;
+        let rect = RectF::new(
+            ox + (card.x - ox) * sx,
+            oy + (card.y - oy) * sy,
+            (card.width * sx).max(1.0),
+            (card.height * sy).max(1.0),
+        );
+        let alpha = if self.opening {
+            (x * 1.7).clamp(0.0, 1.0)
+        } else {
+            x.clamp(0.0, 1.0).powf(1.4)
+        };
+        (rect, alpha)
+    }
+
+    /// What it covers now and at rest, with room for its shadow.
+    fn bounds(&self, s: f32) -> RectF {
+        inflate(union(self.card(), self.placed().0), 48.0 * s)
+    }
+
+    /// Lays the card (its veil and shadow first) over `frame`, `w` by `h`, inside `clip`.
+    fn composite(&self, frame: &mut [u32], w: usize, h: usize, clip: ScreenRect, pane: RectF) {
+        let (rect, alpha) = self.placed();
+        if alpha <= 0.0 {
+            return;
+        }
+        let clip_rect = RectF::new(
+            clip.x as f32,
+            clip.y as f32,
+            clip.width as f32,
+            clip.height as f32,
+        );
+        {
+            let mut whole = Canvas::new(frame, w, h);
+            let mut canvas = whole.with_clip(RenderClip::from_rect_f(clip_rect));
+            if let Some(veil) = self.veil {
+                let mut veiled = canvas.with_clip(RenderClip::from_rect_f(pane));
+                veiled.fill_rect(pane, with_alpha(veil, alpha));
+            }
+            let k = rect.width / self.card().width.max(1.0);
+            let s = (self.radius / 16.0).max(0.5);
+            canvas.draw_rounded_shadow(
+                rect,
+                self.radius * k,
+                28.0 * s,
+                9.0 * s,
+                with_alpha(self.shadow, alpha),
+            );
+        }
+        let (_, _, rw, rh) = self.region;
+        if self.pixels.len() != rw * rh || rw == 0 || rh == 0 {
+            return;
+        }
+        let x0 = (clip.x.max(0) as f32).max(rect.x.floor()).max(0.0) as usize;
+        let y0 = (clip.y.max(0) as f32).max(rect.y.floor()).max(0.0) as usize;
+        let x1 = ((clip.x + clip.width).max(0) as usize)
+            .min(rect.right().ceil().max(0.0) as usize)
+            .min(w);
+        let y1 = ((clip.y + clip.height).max(0) as usize)
+            .min(rect.bottom().ceil().max(0.0) as usize)
+            .min(h);
+        let (scale_x, scale_y) = (rw as f32 / rect.width, rh as f32 / rect.height);
+        let strength = (alpha * 256.0) as u32;
+        for y in y0..y1 {
+            let fy = (y as f32 + 0.5 - rect.y) * scale_y - 0.5;
+            for x in x0..x1 {
+                let fx = (x as f32 + 0.5 - rect.x) * scale_x - 0.5;
+                let px = bilinear(&self.pixels, rw, rh, fx, fy);
+                if px >> 24 != 0 {
+                    let dst = &mut frame[y * w + x];
+                    *dst = over(px, *dst, strength);
+                }
+            }
+        }
+    }
+}
+
+/// Every channel of a premultiplied pixel times `by`.
+fn scale_premul(px: u32, by: f32) -> u32 {
+    if by >= 1.0 {
+        return px;
+    }
+    [24u32, 16, 8, 0].iter().fold(0, |out, &shift| {
+        out | (((((px >> shift) & 0xFF) as f32 * by).round() as u32) << shift)
+    })
+}
+
+/// `pixels` (`w` by `h`, premultiplied) sampled between pixels at `(fx, fy)`; clear outside.
+fn bilinear(pixels: &[u32], w: usize, h: usize, fx: f32, fy: f32) -> u32 {
+    if fx < -1.0 || fy < -1.0 || fx > w as f32 || fy > h as f32 {
+        return 0;
+    }
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let (tx, ty) = (fx - x0, fy - y0);
+    let at = |x: f32, y: f32| -> u32 {
+        if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
+            0
+        } else {
+            pixels[y as usize * w + x as usize]
+        }
+    };
+    let (a, b, c, d) = (
+        at(x0, y0),
+        at(x0 + 1.0, y0),
+        at(x0, y0 + 1.0),
+        at(x0 + 1.0, y0 + 1.0),
+    );
+    [24u32, 16, 8, 0].iter().fold(0, |out, &shift| {
+        let channel = |px: u32| ((px >> shift) & 0xFF) as f32;
+        let top = channel(a) + (channel(b) - channel(a)) * tx;
+        let bottom = channel(c) + (channel(d) - channel(c)) * tx;
+        out | (((top + (bottom - top) * ty).round().clamp(0.0, 255.0) as u32) << shift)
+    })
+}
+
 /// The smallest rectangle holding both.
 fn union(a: RectF, b: RectF) -> RectF {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
@@ -649,6 +880,8 @@ struct CalendarApp {
     pill: PillGlide<CalendarView>,
     /// Part of the window to repaint besides `damage`: what moving buttons cover.
     area: Option<RectF>,
+    /// An editor's card growing open or shrinking shut.
+    card_pop: Option<CardPop>,
     wallpaper: WallpaperProbe,
     clipboard: SystemClipboard,
     /// What the clock thread is asked for, and what it was last asked.
@@ -763,6 +996,7 @@ impl CalendarApp {
             buttons: ButtonPhysics::default(),
             pill: PillGlide::default(),
             area: None,
+            card_pop: None,
             wallpaper: WallpaperProbe::default(),
             clipboard: SystemClipboard,
             watch: Arc::new((Mutex::new(WatchState::default()), Condvar::new())),
@@ -830,9 +1064,65 @@ impl CalendarApp {
         self.state.switch_motion = None;
         self.state.keyboard_focus = None;
         self.press = None;
+        // It grows out of the alarm's card, or out of "+" for a new one.
+        let origin = editor
+            .id
+            .and_then(|id| self.layout.rect_of(Hit::Alarm(AlarmHit::Row(id))))
+            .unwrap_or(self.layout.add);
         self.alarm_editor = Some(editor);
         self.update_layout();
         self.damage = Damage::Full;
+        if let Some(card) = self.alarm_card() {
+            self.begin_pop(card, (origin.center_x(), origin.center_y()), true);
+        }
+    }
+
+    /// The alarm editor's card, where it is laid out.
+    fn alarm_card(&self) -> Option<RectF> {
+        Some(self.layout.alarms.as_ref()?.editor.as_ref()?.card)
+    }
+
+    /// Starts a card growing open out of `origin`, or shrinking shut into it, from the card
+    /// that is there (`card`, laid out). A card closing before it was fully open keeps the
+    /// pixels it was carried by and turns back where it is.
+    fn begin_pop(&mut self, card: RectF, origin: (f32, f32), opening: bool) {
+        let dark = self.state.dark();
+        let s = self.layout.scale;
+        let alarm = self.section == Section::Alarms;
+        let radius = (if alarm { 18.0 } else { 16.0 } * s).round();
+        let mut pop = match self.card_pop.take() {
+            Some(mut pop) if !opening && !pop.pixels.is_empty() => {
+                pop.opening = false;
+                pop
+            }
+            _ => {
+                let mut pop = CardPop::new(card, radius, origin, opening);
+                if !opening {
+                    // The card as it is on screen now.
+                    let (w, h, _) = self.size;
+                    if self.frame.len() != (w * h) as usize {
+                        return;
+                    }
+                    pop.capture(&self.frame, w as usize);
+                }
+                pop
+            }
+        };
+        pop.origin = origin;
+        pop.veil = alarm.then_some(if dark { 0x38_000000 } else { 0x14_000000 });
+        pop.shadow = match (alarm, dark) {
+            (true, true) => 0x58_000000,
+            (true, false) => 0x2A_000000,
+            (false, true) => 0x50_000000,
+            (false, false) => 0x26_000000,
+        };
+        let bounds = pop.bounds(s);
+        self.card_pop = Some(pop);
+        if alarm {
+            self.damage.mark(Damage::Pane);
+        } else {
+            self.damage_area(bounds);
+        }
     }
 
     fn new_alarm(&mut self) {
@@ -880,6 +1170,14 @@ impl CalendarApp {
     }
 
     fn close_alarm_editor(&mut self, how: Close) {
+        if let (Some(card), Some(editor)) = (self.alarm_card(), self.alarm_editor.as_ref()) {
+            // It shrinks back into its alarm's card (or where the card was).
+            let origin = editor
+                .id
+                .and_then(|id| self.layout.rect_of(Hit::Alarm(AlarmHit::Row(id))))
+                .unwrap_or(card);
+            self.begin_pop(card, (origin.center_x(), origin.center_y()), false);
+        }
         let Some(editor) = self.alarm_editor.take() else {
             return;
         };
@@ -1381,6 +1679,7 @@ impl CalendarApp {
         if section_ready(section) && self.section != section {
             self.dismiss_editor();
             self.dismiss_alarm_editor();
+            self.card_pop = None;
             self.state.keyboard_focus = None;
             self.section = section;
             self.update_layout();
@@ -1467,6 +1766,16 @@ impl CalendarApp {
         self.editor = Some(OpenEditor { editor, anchor });
         self.update_layout();
         self.damage = Damage::Full;
+        if let Some((card, origin)) = self.editor_card() {
+            self.begin_pop(card, origin, true);
+        }
+    }
+
+    /// The event editor's card, and the point it grows out of: the day it points at.
+    fn editor_card(&self) -> Option<(RectF, (f32, f32))> {
+        let card = self.layout.editor.as_ref()?;
+        let from = card.anchor.unwrap_or(card.card);
+        Some((card.card, (from.center_x(), from.center_y())))
     }
 
     /// Opens the editor on a new event on `day`.
@@ -1523,6 +1832,9 @@ impl CalendarApp {
     }
 
     fn close_editor(&mut self, how: Close) {
+        if let Some((card, origin)) = self.editor_card() {
+            self.begin_pop(card, origin, false);
+        }
         let Some(open) = self.editor.take() else {
             return;
         };
@@ -2371,8 +2683,9 @@ impl CalendarApp {
 
     fn resize(&mut self, size: (u32, u32, f32)) {
         self.size = size;
-        // The leaving page was laid out for the old size.
+        // The leaving page was laid out for the old size, as was a card on its way.
         self.slide = None;
+        self.card_pop = None;
         self.refresh();
         self.sidebar.snap(&self.layout);
         self.state.sidebar = self.sidebar.motion();
@@ -2434,6 +2747,22 @@ impl CalendarApp {
             self.damage.mark(Damage::Pane);
         }
         self.step_buttons(now);
+        if let Some(pop) = &mut self.card_pop {
+            let s = self.layout.scale;
+            let before = pop.bounds(s);
+            let moving = pop.step(now);
+            let area = union(before, pop.bounds(s));
+            let veiled = pop.veil.is_some();
+            if !moving {
+                // At rest the editor itself is drawn again (or nothing, once it closed).
+                self.card_pop = None;
+            }
+            if veiled {
+                self.damage.mark(Damage::Pane);
+            } else {
+                self.damage_area(area);
+            }
+        }
     }
 
     /// The buttons' springs and the view switcher's pill: they follow the pointer, and only
@@ -2489,6 +2818,7 @@ impl CalendarApp {
             && (self.switch.is_moving()
                 || self.buttons.is_moving()
                 || self.pill.is_moving()
+                || self.card_pop.is_some()
                 || self.sidebar.is_moving(&self.layout)
                 || self.lights_anim.is_animating()
                 || self.slide.is_some()
@@ -2637,6 +2967,31 @@ impl CalendarApp {
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
         self.frame.resize(w * h, 0);
+        // A card about to grow open is drawn once as it will be, to carry it while it moves.
+        let unseen = self
+            .card_pop
+            .as_ref()
+            .filter(|pop| pop.opening && pop.pixels.is_empty())
+            .map(CardPop::screen_region);
+        if let Some(region) = unseen {
+            self.draw_frame(region, backdrop, true);
+            if let Some(pop) = &mut self.card_pop {
+                pop.capture(&self.frame, w);
+            }
+        }
+        self.draw_frame(rect, backdrop, self.card_pop.is_none());
+        if let Some(zoom) = &self.zoom {
+            zoom.composite(&mut self.frame, w, rect);
+        }
+        if let Some(pop) = &self.card_pop {
+            pop.composite(&mut self.frame, w, h, rect, self.layout.pane);
+        }
+    }
+
+    /// Draws `rect` of the window into the frame, the editors' cards too when `editors`.
+    fn draw_frame(&mut self, rect: ScreenRect, backdrop: bool, editors: bool) {
+        let (w, h, _) = self.size;
+        let (w, h) = (w as usize, h as usize);
         let width = self.layout.grid.width;
         let slide = self.slide.as_ref().map(|slide| Slide {
             layout: &slide.layout,
@@ -2652,10 +3007,14 @@ impl CalendarApp {
             period: self.period,
             page: &self.page,
             marks: &self.marks,
-            editor: self.editor.as_ref().map(|open| &open.editor),
+            editor: self
+                .editor
+                .as_ref()
+                .filter(|_| editors)
+                .map(|open| &open.editor),
             slide,
             runtime: &self.runtime,
-            alarm_editor: self.alarm_editor.as_ref(),
+            alarm_editor: self.alarm_editor.as_ref().filter(|_| editors),
             buttons: &self.buttons,
             pill: self.pill.motion(),
         };
@@ -2666,9 +3025,6 @@ impl CalendarApp {
             backdrop,
             rect,
         );
-        if let Some(zoom) = &self.zoom {
-            zoom.composite(&mut self.frame, w, rect);
-        }
     }
 
     fn paint(&mut self, window: &mut SettingsWindow) {
@@ -3866,6 +4222,82 @@ mod tests {
         assert!(!app.needs_frame(false));
     }
 
+    #[test]
+    fn an_editors_card_grows_out_of_its_day_shrinks_back_and_stops() {
+        let mut app = app_with(&[]);
+        let (w, h, _) = app.size;
+        let whole = ScreenRect::new(0, 0, w as i32, h as i32);
+        app.render(whole, true);
+        let day = Date::new(2026, 12, 16);
+        app.new_event(day);
+        let pop = app.card_pop.as_ref().expect("the card grows open");
+        let cell = app.layout.cell(day).unwrap();
+        assert_eq!(pop.origin, (cell.center_x(), cell.center_y()));
+        let (start_rect, start_alpha) = pop.placed();
+        let card = app.layout.editor.as_ref().unwrap().card;
+        assert!(start_rect.width < card.width * 0.9 && start_alpha == 0.0);
+        // The first frame draws the card once, then carries it.
+        let rect = app.take_damage().unwrap();
+        app.render(rect, true);
+        assert!(!app.card_pop.as_ref().unwrap().pixels.is_empty());
+        let start = Instant::now();
+        let mut now = start;
+        let mut largest = 0.0f32;
+        while app.card_pop.is_some() {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            if let Some(rect) = app.take_damage() {
+                app.render(rect, true);
+            }
+            if let Some(pop) = &app.card_pop {
+                largest = largest.max(pop.placed().0.width);
+            }
+            assert!(
+                now < start + Duration::from_secs(2),
+                "the card never opened"
+            );
+        }
+        assert!(largest > card.width, "it lands with a little overshoot");
+        assert!(app.editor.is_some());
+        run_frames(&mut app, now);
+        // Escape closes it: it shrinks back into its day, fading, and the window is still.
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.editor.is_none());
+        let pop = app.card_pop.as_ref().expect("the card shrinks shut");
+        assert!(!pop.opening && !pop.pixels.is_empty());
+        run_frames(&mut app, now + Duration::from_secs(5));
+        assert!(app.card_pop.is_none());
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn the_alarm_editor_grows_out_of_add_and_a_card_closing_mid_way_turns_back() {
+        let mut app = app_with(&[]);
+        app.show_section(Section::Alarms);
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        app.new_alarm();
+        let add = app.layout.add;
+        let pop = app.card_pop.as_ref().expect("the alarm editor grows open");
+        assert_eq!(pop.origin, (add.center_x(), add.center_y()));
+        assert!(pop.veil.is_some(), "the veil behind it fades in with it");
+        let rect = app.take_damage().unwrap();
+        app.render(rect, true);
+        let start = Instant::now();
+        for frame in 1..=6 {
+            app.step_motion(start + Duration::from_millis(8 * frame));
+        }
+        let midway = app.card_pop.as_ref().unwrap().progress;
+        assert!(midway > 0.1 && midway < 0.95, "{midway}");
+        app.key(vk::ESCAPE, NO_MODS);
+        let pop = app.card_pop.as_ref().unwrap();
+        assert!(!pop.opening);
+        assert_eq!(pop.progress, midway, "it turns back from where it was");
+        run_frames(&mut app, start + Duration::from_secs(1));
+        assert!(app.card_pop.is_none() && app.alarm_editor.is_none());
+        assert!(!app.needs_frame(false));
+    }
+
     /// Runs the buttons' springs (and the view switcher's pill) until they are still.
     fn settle_buttons(app: &mut CalendarApp) {
         let mut now = Instant::now();
@@ -4095,6 +4527,20 @@ mod tests {
                 (1040, 700),
                 "today-press",
             ),
+            (
+                "light-editor-pop",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "editor-pop",
+            ),
+            (
+                "dark-alarm-pop-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "alarm-pop",
+            ),
         ] {
             let (w, h) = (
                 (size.0 as f32 * scale).round() as u32,
@@ -4258,7 +4704,7 @@ mod tests {
                         zoom.progress = 0.3;
                     }
                 }
-                "alarms" | "alarms-editor" | "alarms-empty" | "glass-press" => {
+                "alarms" | "alarms-editor" | "alarms-empty" | "glass-press" | "alarm-pop" => {
                     let mut ids = Vec::new();
                     if shot != "alarms-empty" {
                         let mon_wed_fri = WeekdaySet::EMPTY
@@ -4286,7 +4732,15 @@ mod tests {
                     app.show_section(Section::Alarms);
                     app.sidebar.snap(&app.layout);
                     app.state.sidebar = app.sidebar.motion();
-                    if shot == "glass-press" {
+                    if shot == "alarm-pop" {
+                        // Growing out of its alarm's card, a little past halfway.
+                        app.open_alarm(ids[1]);
+                        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+                        if let Some(pop) = &mut app.card_pop {
+                            pop.progress = 0.45;
+                            pop.velocity = 4.0;
+                        }
+                    } else if shot == "glass-press" {
                         // Save held down, and Tuesday bouncing as it was just turned on.
                         app.open_alarm(ids[2]);
                         let card = app.layout.alarms.as_ref().unwrap().editor.clone().unwrap();
@@ -4323,6 +4777,14 @@ mod tests {
                     app.zoom = None;
                     step_buttons_for(&mut app, 9);
                 }
+                "editor-pop" => {
+                    app.new_event_at(Date::new(2026, 12, 16).at(14, 0));
+                    app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+                    if let Some(pop) = &mut app.card_pop {
+                        pop.progress = 0.5;
+                        pop.velocity = 4.0;
+                    }
+                }
                 "today-press" => {
                     let today = center(app.layout.today);
                     app.pointer_moved(today.0, today.1, NO_MODS);
@@ -4335,6 +4797,10 @@ mod tests {
             }
             if !matches!(shot, "glass-press" | "pill-glide") {
                 settle_buttons(&mut app);
+            }
+            if !matches!(shot, "editor-pop" | "alarm-pop") {
+                // The editors' cards as they are once open.
+                app.card_pop = None;
             }
             app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
             let dark = interface == shell_core::InterfaceTheme::Dark;
