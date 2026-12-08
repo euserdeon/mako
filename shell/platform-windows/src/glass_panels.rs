@@ -23,15 +23,13 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HDC, HGDIOBJ, ReleaseDC, SelectObject, ValidateRect,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, GetDC, ReleaseDC, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_DOWN, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
+    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -47,7 +45,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use mako_ui::ThemeTokens;
+use mako_ui::motion::spring_substep;
+use mako_ui::widgets::state::Modifiers as UiModifiers;
+use mako_ui::widgets::text_field::{FieldEvent, TextField};
+
+use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::input::to_ui_key;
 use crate::dock_capture::CaptureSource;
+use crate::gdi_dib::DibSurface;
 use crate::glass_menu::gpu::{GlassTile, MAX_GLASS_TILES, MenuMaterial, MenuShader, TileFlow};
 use crate::glass_menu::{
     CLOSE_FADE_DURATION, GlassBackdropContext, LiquidMorphFrame, OPEN_FADE_DURATION,
@@ -215,20 +221,16 @@ impl<'a> PanelCanvas<'a> {
         self.clip = outer;
     }
 
+    fn tokens(&self) -> ThemeTokens {
+        ThemeTokens::new(self.dark)
+    }
+
     fn text_rgb(&self) -> (u8, u8, u8) {
-        if self.dark {
-            (245, 245, 247)
-        } else {
-            (29, 29, 31)
-        }
+        xrgb_to_rgb(self.tokens().primary)
     }
 
     fn muted_rgb(&self) -> (u8, u8, u8) {
-        if self.dark {
-            (152, 152, 158)
-        } else {
-            (110, 110, 115)
-        }
+        xrgb_to_rgb(self.tokens().muted)
     }
 
     fn card_rgb(&self) -> (u8, u8, u8) {
@@ -252,7 +254,7 @@ impl<'a> PanelCanvas<'a> {
     }
 
     fn destructive_rgb(&self) -> (u8, u8, u8) {
-        (255, 69, 58)
+        xrgb_to_rgb(self.tokens().destructive)
     }
 
     fn fill_rounded_rect(&mut self, r: UiRect, radius: f32, rgb: (u8, u8, u8), alpha: f32) {
@@ -351,14 +353,13 @@ impl<'a> PanelCanvas<'a> {
 
     fn draw_toggle_switch(&mut self, r: UiRect, on: bool) {
         let radius = r.h * 0.5;
+        let tokens = self.tokens();
         let track_rgb = if on {
             self.accent_rgb()
-        } else if self.dark {
-            (120, 128, 144)
         } else {
-            (168, 176, 190)
+            xrgb_to_rgb(tokens.switch_off)
         };
-        self.fill_rounded_rect(r, radius, track_rgb, if on { 0.96 } else { 0.52 });
+        self.fill_rounded_rect(r, radius, track_rgb, if on { 0.96 } else { 0.72 });
         let pad = 2.0 * self.scale;
         let knob_r = (r.h * 0.5 - pad).max(3.0);
         let knob_cx = if on {
@@ -366,6 +367,14 @@ impl<'a> PanelCanvas<'a> {
         } else {
             r.x + pad + knob_r
         };
+        // Golden Gate pill knob drop shadow + crisp white knob.
+        self.fill_circle(
+            knob_cx,
+            r.cy() + 0.75 * self.scale,
+            knob_r + 0.5 * self.scale,
+            (0, 0, 0),
+            if self.dark { 0.28 } else { 0.16 },
+        );
         self.fill_circle(knob_cx, r.cy(), knob_r, (255, 255, 255), 0.98);
     }
 
@@ -747,36 +756,9 @@ enum PanelPresenter {
         pixels: Vec<u32>,
     },
     Layered {
-        mem_dc: HDC,
-        bitmap: HBITMAP,
-        old_obj: HGDIOBJ,
-        bits: *mut u32,
+        dib: DibSurface,
         pixels: Vec<u32>,
     },
-}
-
-impl Drop for PanelPresenter {
-    fn drop(&mut self) {
-        if let Self::Layered {
-            mem_dc,
-            bitmap,
-            old_obj,
-            ..
-        } = self
-        {
-            unsafe {
-                if !mem_dc.is_invalid() {
-                    if !old_obj.is_invalid() {
-                        let _ = SelectObject(*mem_dc, *old_obj);
-                    }
-                    let _ = DeleteDC(*mem_dc);
-                }
-                if !bitmap.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                }
-            }
-        }
-    }
 }
 
 struct PanelRuntime<'a> {
@@ -990,15 +972,9 @@ impl PanelRuntime<'_> {
                 .with_tile_flow(self.controller.glass_flow());
                 let _ = shader.present(upload.then_some(pixels.as_slice()), material, vsync);
             }
-            PanelPresenter::Layered {
-                mem_dc,
-                bits,
-                pixels,
-                ..
-            } => {
+            PanelPresenter::Layered { dib, pixels } => {
                 let len = w * h;
-                let dst_dib = unsafe { std::slice::from_raw_parts_mut(*bits, len) };
-                dst_dib.copy_from_slice(&pixels[..len]);
+                dib.pixels_mut()[..len].copy_from_slice(&pixels[..len]);
                 let pt_src = POINT { x: 0, y: 0 };
                 let pt_dst = POINT {
                     x: self.win_rect.x,
@@ -1021,7 +997,7 @@ impl PanelRuntime<'_> {
                         Some(screen_dc),
                         Some(&pt_dst),
                         Some(&size),
-                        Some(*mem_dc),
+                        Some(dib.mem_dc()),
                         Some(&pt_src),
                         COLORREF(0),
                         Some(&blend),
@@ -1560,37 +1536,14 @@ fn run_glass_panel<'a>(
         }) else {
             return PanelOutcome::Closed;
         };
-        let mem_dc = unsafe { CreateCompatibleDC(None) };
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: win_w,
-                biHeight: -win_h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut raw_bits: *mut c_void = std::ptr::null_mut();
-        let Ok(bitmap) = (unsafe {
-            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
-        }) else {
-            unsafe {
-                let _ = DeleteDC(mem_dc);
-                let _ = DestroyWindow(hwnd);
-            }
+        let Ok(dib) = DibSurface::new(win_w as u32, win_h as u32) else {
+            let _ = unsafe { DestroyWindow(hwnd) };
             return PanelOutcome::Closed;
         };
-        let old_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
         (
             hwnd,
             PanelPresenter::Layered {
-                mem_dc,
-                bitmap,
-                old_obj,
-                bits: raw_bits.cast::<u32>(),
+                dib,
                 pixels: vec![0u32; pixels_len],
             },
         )
@@ -2231,15 +2184,14 @@ impl Spring {
     /// overshoot; less bounces), then rests exactly on the target once it is close.
     fn step(&mut self, dt: f32, stiffness: f32, damping: f32) {
         if self.is_moving() {
-            let friction = 2.0 * damping * stiffness.sqrt();
-            let mut left = dt.clamp(0.0, 0.05);
-            while left > 0.0 {
-                let h = left.min(1.0 / 480.0);
-                let accel = stiffness * (self.target - self.value) - friction * self.velocity;
-                self.velocity += accel * h;
-                self.value += self.velocity * h;
-                left -= h;
-            }
+            spring_substep(
+                &mut self.value,
+                &mut self.velocity,
+                self.target,
+                stiffness,
+                damping,
+                dt.clamp(0.0, 0.05),
+            );
         }
         if !self.is_moving() {
             self.value = self.target;
@@ -4473,18 +4425,29 @@ pub fn show_clock_calendar_panel(
 
 struct SpotlightPanel {
     lang: Language,
-    query: String,
+    query: TextField,
     catalog: Vec<SpotlightItem>,
     results: Vec<SpotlightItem>,
     selected: usize,
     row_rects: Vec<UiRect>,
 }
 
+fn current_ui_modifiers() -> UiModifiers {
+    // SAFETY: `GetKeyState` queries the thread's synchronous key state table without side effects.
+    unsafe {
+        UiModifiers {
+            ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,
+            shift: GetKeyState(VK_SHIFT.0 as i32) < 0,
+            alt: GetKeyState(VK_MENU.0 as i32) < 0,
+        }
+    }
+}
+
 impl SpotlightPanel {
     fn new(catalog: Vec<SpotlightItem>, lang: Language) -> Self {
         let mut s = Self {
             lang,
-            query: String::new(),
+            query: TextField::new("", 64),
             catalog,
             results: Vec::new(),
             selected: 0,
@@ -4497,7 +4460,8 @@ impl SpotlightPanel {
     fn recompute_results(&mut self) {
         self.results.clear();
         let str_tbl = ui_strings(self.lang);
-        if let Some(calc) = evaluate_calculator_expr(&self.query) {
+        let query = self.query.text();
+        if let Some(calc) = evaluate_calculator_expr(query) {
             self.results.push(SpotlightItem {
                 kind: SpotlightItemKind::Calculator,
                 title: format!("= {calc}"),
@@ -4510,8 +4474,8 @@ impl SpotlightPanel {
             .catalog
             .iter()
             .filter_map(|item| {
-                let s1 = fuzzy_score(&self.query, &item.title);
-                let s2 = fuzzy_score(&self.query, &item.subtitle).map(|v| v - 400);
+                let s1 = fuzzy_score(query, &item.title);
+                let s2 = fuzzy_score(query, &item.subtitle).map(|v| v - 400);
                 let best = match (s1, s2) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (Some(a), None) => Some(a),
@@ -4585,7 +4549,8 @@ impl GlassPanelController for SpotlightPanel {
             0.0,
         );
         let text_rect = UiRect::new(pad + 34.0 * s, pad, inner_w - 40.0 * s, input_h);
-        if self.query.is_empty() {
+        let query = self.query.text();
+        if query.is_empty() {
             c.draw_text(
                 str_tbl.search_placeholder,
                 text_rect,
@@ -4595,18 +4560,40 @@ impl GlassPanelController for SpotlightPanel {
                 0.72,
             );
         } else {
+            if let Some((from, to)) = self.query.selection() {
+                let prefix: String = query.chars().take(from).collect();
+                let upto: String = query.chars().take(to).collect();
+                let x0 = c.measure_text_w(&prefix, FontRole::Title).min(text_rect.w);
+                let x1 = c.measure_text_w(&upto, FontRole::Title).min(text_rect.w);
+                if x1 > x0 {
+                    c.fill_rounded_rect(
+                        UiRect::new(
+                            text_rect.x + x0,
+                            text_rect.y + 9.0 * s,
+                            (x1 - x0).max(2.0 * s),
+                            28.0 * s,
+                        ),
+                        5.0 * s,
+                        c.accent_rgb(),
+                        0.32,
+                    );
+                }
+            }
             c.draw_text(
-                &self.query,
+                query,
                 text_rect,
                 FontRole::Title,
                 TextAlign::Left,
                 c.text_rgb(),
                 0.98,
             );
-            // Crisp caret line right after text
-            let tw = c.measure_text_w(&self.query, FontRole::Title).min(text_rect.w - 4.0);
+            // Crisp caret line at the exact TextField cursor position
+            let before_caret: String = query.chars().take(self.query.cursor()).collect();
+            let tw = c
+                .measure_text_w(&before_caret, FontRole::Title)
+                .min(text_rect.w - 4.0);
             let caret = UiRect::new(
-                text_rect.x + tw + 2.0 * s,
+                text_rect.x + tw + 1.0 * s,
                 text_rect.y + 11.0 * s,
                 1.8 * s,
                 24.0 * s,
@@ -4713,23 +4700,29 @@ impl GlassPanelController for SpotlightPanel {
         if vk == VK_RETURN.0 {
             return self.activate_index(self.selected);
         }
-        if vk == VK_BACK.0 {
-            if self.query.pop().is_some() {
+        let mut clipboard = SystemClipboard;
+        match self
+            .query
+            .key(to_ui_key(vk), current_ui_modifiers(), &mut clipboard)
+        {
+            FieldEvent::Edited => {
                 self.recompute_results();
-                return PanelAction::Redraw;
+                PanelAction::Redraw
             }
-            return PanelAction::None;
+            FieldEvent::Moved => PanelAction::Redraw,
+            FieldEvent::Kept | FieldEvent::Ignored => PanelAction::None,
         }
-        PanelAction::None
     }
 
     fn on_char(&mut self, ch: char) -> bool {
-        if ch.is_control() || self.query.chars().count() >= 64 {
-            return false;
+        match self.query.char(ch) {
+            FieldEvent::Edited => {
+                self.recompute_results();
+                true
+            }
+            FieldEvent::Moved => true,
+            FieldEvent::Kept | FieldEvent::Ignored => false,
         }
-        self.query.push(ch);
-        self.recompute_results();
-        true
     }
 }
 
