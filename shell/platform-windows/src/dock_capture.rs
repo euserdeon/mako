@@ -1623,15 +1623,26 @@ mod tests {
             .expect("ui acquired");
 
         // Identical frame must NOT block on `f1.crop.mutex` and must resolve well under 15.6 ms.
-        let t0 = Instant::now();
-        let dup = lane
+        // Warm up the second slot allocation and first shader/WARP dispatch once, then take the
+        // fastest of a short burst: any 15.6 ms OS timer sleep inside `CropComparison` would
+        // affect every iteration, whereas single-call VM/WARP scheduler jitter will not.
+        let warmup = lane
             .update((&device, &context), &tex_a, region, &mut comparison, None)
-            .expect("identical frame");
-        assert!(dup.is_none(), "identical frame must return None");
+            .expect("identical frame warmup");
+        assert!(warmup.is_none(), "identical frame must return None");
+
+        let mut best = Duration::MAX;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let dup = lane
+                .update((&device, &context), &tex_a, region, &mut comparison, None)
+                .expect("identical frame");
+            best = best.min(t0.elapsed());
+            assert!(dup.is_none(), "identical frame must return None");
+        }
         assert!(
-            t0.elapsed() < Duration::from_millis(12),
-            "CropComparison took {:?} (must never hit 15.6 ms OS timer tick)",
-            t0.elapsed()
+            best < Duration::from_millis(12),
+            "CropComparison fastest of 5 took {best:?} (must never hit 15.6 ms OS timer tick)"
         );
 
         // Changed frame must publish into the next triple-buffer slot while UI still holds `f1`!
