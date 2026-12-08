@@ -23,6 +23,7 @@ pub mod motion;
 pub mod sdf;
 pub mod text;
 pub mod tokens;
+pub mod widgets;
 
 pub use canvas::{Canvas, ClipRect};
 pub use color::{
