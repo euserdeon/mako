@@ -44,47 +44,36 @@ pub fn draw_swatch(
     }
 }
 
-/// Draws an analytic concentric selection/hover/focus ring around a rounded thumbnail tile.
+/// Draws an analytic concentric selection/hover/focus ring with a small gap around a rounded
+/// thumbnail tile, matching macOS System Settings picture choices.
 pub fn draw_thumbnail_ring(
     canvas: &mut Canvas<'_>,
-    rect: RectF,
+    tile: RectF,
     radius: f32,
-    color: u32,
-    width: f32,
+    selected: bool,
+    hovered: bool,
+    tokens: &ThemeTokens,
+    s: f32,
 ) {
-    let outer = RectF::new(
-        rect.x - width,
-        rect.y - width,
-        rect.width + width * 2.0,
-        rect.height + width * 2.0,
-    );
-    let outer_r = radius + width;
-    let clip = canvas.clip.intersect(RenderClip::from_rect_f(RectF::new(
-        outer.x - 1.0,
-        outer.y - 1.0,
-        outer.width + 2.0,
-        outer.height + 2.0,
-    )));
-    let premul_full = straight_to_premul(color);
-    let base_a = ((color >> 24) & 0xFF) as f32 / 255.0;
-    if base_a <= 1e-3 {
+    let (color, inner, outer) = if selected {
+        (tokens.blue, 1.5 * s, 4.5 * s)
+    } else if hovered {
+        (with_alpha(tokens.secondary, 0.45), 1.5 * s, 3.0 * s)
+    } else {
         return;
-    }
-    let rgb = color & 0x00FF_FFFF;
-    for y in clip.y0.max(0)..clip.y1 {
-        for x in clip.x0.max(0)..clip.x1 {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (d_out, _, _) = rounded_rect_sdf(px, py, outer, outer_r);
-            let (d_in, _, _) = rounded_rect_sdf(px, py, rect, radius);
-            let cov = (0.5 - d_out).clamp(0.0, 1.0) * (d_in + 0.5).clamp(0.0, 1.0);
-            if cov > 1e-3 {
-                let idx = y as usize * canvas.width + x as usize;
-                let src = if cov >= 0.999 {
-                    premul_full
-                } else {
-                    straight_to_premul((((cov * base_a * 255.0).round() as u32) << 24) | rgb)
-                };
-                canvas.pixels[idx] = blend_premul_over(canvas.pixels[idx], src);
+    };
+    let area = canvas.clip.intersect(RenderClip::from_rect_f(RectF::new(
+        tile.x - (outer + 1.0),
+        tile.y - (outer + 1.0),
+        tile.width + (outer + 1.0) * 2.0,
+        tile.height + (outer + 1.0) * 2.0,
+    )));
+    for y in area.y0.max(0)..area.y1 {
+        for x in area.x0.max(0)..area.x1 {
+            let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, tile, radius);
+            let coverage = (d - inner + 0.5).min(outer - d + 0.5).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, coverage)));
             }
         }
     }

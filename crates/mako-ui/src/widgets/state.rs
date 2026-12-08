@@ -60,6 +60,8 @@ impl<P> Default for PageHistory<P> {
 }
 
 impl<P> PageHistory<P> {
+    pub const DEFAULT_LIMIT: usize = 64;
+
     pub fn new(limit: usize) -> Self {
         Self {
             back: Vec::new(),
@@ -74,6 +76,17 @@ impl<P> PageHistory<P> {
 
     pub fn can_forward(&self) -> bool {
         !self.forward.is_empty()
+    }
+
+    pub fn can(&self, direction: NavButton) -> bool {
+        match direction {
+            NavButton::Back => self.can_back(),
+            NavButton::Forward => self.can_forward(),
+        }
+    }
+
+    pub fn back_len(&self) -> usize {
+        self.back.len()
     }
 
     /// Records the page being left and clears any Forward history.

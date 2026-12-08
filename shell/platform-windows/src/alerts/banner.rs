@@ -8,8 +8,9 @@ use finder_render::text::{FontFace, TextEngine};
 use shell_core::calendar::{Alert, AlertAction, AlertKind, CalendarStrings};
 use shell_ui::RectF;
 
-use crate::app_kit::paint::{rounded_rect_sdf, with_alpha};
-use crate::app_kit::spring;
+use mako_ui::color::with_alpha;
+use mako_ui::motion::spring_step as spring;
+use mako_ui::sdf::rounded_rect_sdf;
 use crate::calendar::glyphs::{Glyph, mask as glyph_mask};
 
 /// The card, in DIPs.

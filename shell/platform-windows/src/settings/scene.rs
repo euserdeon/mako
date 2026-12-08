@@ -1,30 +1,23 @@
 use std::collections::HashMap;
 
-use finder_core::FinderTheme;
-use finder_render::{
-    icons::{MacIconAtlas, ToolbarIconKind},
-    primitives::{Canvas, ClipRect as RenderClip},
-    text::{FontFace, TextEngine},
-};
 use mako_chrome::TrafficLightRasterCache;
-use shell_core::{
-    AccentColor, Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect,
-};
+use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
+use mako_ui::color::{blend_straight, color_argb, straight_to_premul, with_alpha};
+use mako_ui::geom::{RectF, pill_overlap};
+use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
+use mako_ui::text::{FontFace, TextEngine};
+use mako_ui::tokens::ThemeTokens as Palette;
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::chrome::{draw_nav_pill, draw_traffic_lights};
+pub(super) use mako_ui::widgets::chrome::{Lights, NavState};
+use mako_ui::widgets::segmented::{Segment, draw_segmented, draw_segmented_sized};
+pub(super) use mako_ui::widgets::sidebar::SidebarMotion;
+use mako_ui::widgets::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile};
+use mako_ui::widgets::slider::{SliderLook, draw_slider_track_and_knob};
+use mako_ui::widgets::swatch::{draw_swatch, draw_thumbnail_ring};
+use mako_ui::widgets::switch::{SwitchLook, draw_switch};
+use shell_core::{Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect};
 use shell_ports::SystemFonts;
-use shell_ui::RectF;
-
-use crate::app_kit::chrome::{draw_nav_pill, draw_traffic_lights};
-pub(super) use crate::app_kit::chrome::{Lights, NavState};
-use crate::app_kit::glass::{LensSource, liquid_lens};
-use crate::app_kit::paint::{
-    blend_straight, color_argb, fill_rounded_gradient, inset_rect, pill_overlap, round_corners,
-    rounded_rect_sdf, straight_to_premul, with_alpha,
-};
-use crate::app_kit::palette::Palette;
-use crate::app_kit::segmented::{Segment, draw_segmented};
-pub(super) use crate::app_kit::sidebar::SidebarMotion;
-use crate::app_kit::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile};
-use crate::app_kit::switch::{SwitchLook, draw_switch};
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
@@ -40,6 +33,7 @@ pub(super) struct View {
     pub focused: bool,
     pub lights: Lights,
     pub hovered: Option<Control>,
+    pub pressed: Option<Control>,
     pub keyboard_focus: Option<Control>,
     /// Page history on the toolbar pill.
     pub nav: NavState,
@@ -54,21 +48,14 @@ pub(super) struct View {
 }
 
 /// Spring-driven state of the switch being pressed, dragged or flipped.
-pub(super) type SwitchMotion = crate::app_kit::switch::SwitchMotion<Control>;
+pub(super) type SwitchMotion = mako_ui::widgets::switch::SwitchMotion<Control>;
 
 /// Spring-driven state of a dragged slider knob.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct SliderMotion {
-    pub parameter: SliderId,
-    /// 0 = solid white knob, 1 = liquid lens; overshoots on the way in and out.
-    pub morph: f32,
-    /// Squash and stretch along the drag: positive is wider and flatter.
-    pub stretch: f32,
-}
+pub(super) type SliderMotion = mako_ui::widgets::slider::SliderMotion<SliderId>;
 
 pub(super) struct Scene {
     text: TextEngine,
-    icons: MacIconAtlas,
+    icons: ToolbarIconAtlas,
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(SidebarGlyph, u32), Vec<u8>>,
     lake: IconBitmap,
@@ -78,7 +65,7 @@ impl Scene {
     pub fn new(fonts: &SystemFonts) -> Self {
         Self {
             text: TextEngine::from_system_fonts(fonts),
-            icons: MacIconAtlas::new(),
+            icons: ToolbarIconAtlas::new(),
             traffic_cache: TrafficLightRasterCache::new(),
             glyphs: HashMap::new(),
             lake: lake_preview(),
@@ -94,12 +81,7 @@ impl Scene {
         damage: ScreenRect,
     ) {
         let dark = view.appearance.interface.dark(view.os_dark);
-        let finder = if dark {
-            FinderTheme::dark()
-        } else {
-            FinderTheme::light()
-        };
-        let palette = Palette::new(&finder, dark);
+        let palette = Palette::from_appearance(&view.appearance, view.os_dark);
         let damage = RectF::new(
             damage.x as f32,
             damage.y as f32,
@@ -108,7 +90,7 @@ impl Scene {
         );
         let mut canvas = frame.with_clip(RenderClip::from_rect_f(damage));
         if damage.x < layout.pane.x {
-            self.draw_sidebar(&mut canvas, layout, view, &finder, &palette, backdrop);
+            self.draw_sidebar(&mut canvas, layout, view, &palette, backdrop);
         }
         let mut pane = canvas.with_clip(RenderClip::from_rect_f(layout.pane));
         if !pane.clip.is_empty() {
@@ -121,7 +103,6 @@ impl Scene {
         canvas: &mut Canvas<'_>,
         layout: &Layout,
         view: &View,
-        finder: &FinderTheme,
         palette: &Palette,
         backdrop: bool,
     ) {
@@ -134,16 +115,14 @@ impl Scene {
             column,
             palette,
             backdrop.then_some(view.backdrop_luma),
-            view.appearance.interface.dark(view.os_dark),
             s,
         );
 
-        self.icons.ensure_scale(s);
         draw_traffic_lights(
             canvas,
             &layout.lights,
             &view.lights,
-            finder,
+            palette,
             &mut self.traffic_cache,
         );
         self.draw_search(canvas, layout, palette, s);
@@ -176,7 +155,7 @@ impl Scene {
         // above and edged with a specular rim, so it reads over any wallpaper.
         // No drop shadow: under the sidebar's blur it read as a smudge below the field.
         let radius = search.height * 0.5;
-        fill_rounded_gradient(canvas, search, radius, palette.search_top, palette.search);
+        canvas.fill_rounded_gradient(search, radius, palette.search_top, palette.search);
         canvas.stroke_rounded_rect_specular(
             search,
             radius,
@@ -433,21 +412,8 @@ impl Scene {
             }
             self.draw_mode_tile(&mut content, choice, view, palette, s, dark);
         }
-        if layout.page == Page::Appearance
-            && !RenderClip::from_rect_f(layout.preset_track)
-                .intersect(content.clip)
-                .is_empty()
-        {
-            self.draw_preset_track(&mut content, layout, view, palette, s);
-        }
-        for (control, rect) in &layout.presets {
-            if RenderClip::from_rect_f(*rect)
-                .intersect(content.clip)
-                .is_empty()
-            {
-                continue;
-            }
-            self.draw_preset(&mut content, *control, *rect, view, palette, s);
+        if layout.page == Page::Appearance {
+            self.draw_presets(&mut content, layout, view, palette, s);
         }
         for (index, row) in layout.colors.iter().enumerate() {
             if RenderClip::from_rect_f(row.row)
@@ -568,8 +534,7 @@ impl Scene {
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
         let radius = (9.0 * s).round();
         draw_desktop_thumbnail(canvas, choice.tile, theme, s);
-        round_corners(
-            canvas,
+        canvas.round_corners(
             choice.tile,
             radius,
             straight_to_premul(palette.card),
@@ -708,7 +673,7 @@ impl Scene {
                 ink,
             );
         }
-        round_corners(canvas, rect, radius, straight_to_premul(palette.card));
+        canvas.round_corners(rect, radius, straight_to_premul(palette.card));
         canvas.stroke_rounded_rect_specular(rect, radius, 0x44_FFFFFF, 0x38_000000);
     }
 
@@ -798,7 +763,7 @@ impl Scene {
         }
         let _ = dark;
         // Mask last, so the photo, menu bar and Dock all share the thumbnail's corners.
-        round_corners(canvas, tile, radius, straight_to_premul(palette.card));
+        canvas.round_corners(tile, radius, straight_to_premul(palette.card));
         canvas.stroke_rounded_rect_specular(tile, radius, 0x22_FFFFFF, 0x22_000000);
         draw_thumbnail_ring(
             canvas,
@@ -827,108 +792,60 @@ impl Scene {
         );
     }
 
-    fn draw_preset(
+    fn draw_presets(
         &mut self,
-        canvas: &mut Canvas<'_>,
-        control: Control,
-        rect: RectF,
-        view: &View,
-        palette: &Palette,
-        s: f32,
-    ) {
-        let hovered = view.hovered == Some(control);
-        let focused = view.focused && view.keyboard_focus == Some(control);
-        let (label, selected) = match control {
-            Control::Preset(preset) => (
-                preset.label(),
-                preset.apply(view.appearance.glass) == view.appearance.glass,
-            ),
-            Control::Reset => {
-                // A capsule push button, as Tahoe draws them.
-                let radius = rect.height * 0.5;
-                canvas.draw_rounded_shadow(rect, radius, 1.5 * s, 0.5 * s, palette.button_shadow);
-                canvas.fill_rounded_rect(
-                    rect,
-                    radius,
-                    if hovered {
-                        palette.control_hover
-                    } else {
-                        palette.control
-                    },
-                );
-                canvas.stroke_rounded_rect_specular(rect, radius, palette.button_rim, 0x10_000000);
-                if focused {
-                    canvas.stroke_rounded_rect_specular(rect, radius, palette.blue, palette.blue);
-                }
-                self.text.draw_text_centered(
-                    canvas,
-                    "Reset",
-                    rect,
-                    FontFace::Regular,
-                    (12.0 * s).round(),
-                    palette.primary,
-                );
-                return;
-            }
-            _ => return,
-        };
-        // One segment of the preset control; the track is drawn by `draw_preset_track`.
-        let radius = rect.height * 0.5;
-        if selected {
-            canvas.draw_rounded_shadow(rect, radius, 2.0 * s, 0.5 * s, palette.button_shadow);
-            canvas.fill_rounded_rect(rect, radius, palette.segment);
-            canvas.stroke_rounded_rect_specular(rect, radius, palette.button_rim, 0x0C_000000);
-        } else if hovered {
-            canvas.fill_rounded_rect(rect, radius, palette.segment_hover);
-        }
-        if focused {
-            canvas.stroke_rounded_rect_specular(rect, radius, palette.blue, palette.blue);
-        }
-        self.text.draw_text_centered(
-            canvas,
-            label,
-            rect,
-            if selected {
-                FontFace::Semibold
-            } else {
-                FontFace::Regular
-            },
-            (11.0 * s).round(),
-            palette.primary,
-        );
-    }
-
-    fn draw_preset_track(
-        &self,
         canvas: &mut Canvas<'_>,
         layout: &Layout,
         view: &View,
         palette: &Palette,
         s: f32,
     ) {
-        let track = layout.preset_track;
-        canvas.fill_rounded_rect(track, track.height * 0.5, palette.track_fill);
-        // Hairlines between unselected neighbours, hidden next to the raised segment.
-        let selected = |control: Control| match control {
-            Control::Preset(preset) => preset.apply(view.appearance.glass) == view.appearance.glass,
-            _ => false,
-        };
-        let segments: Vec<_> = layout
-            .presets
-            .iter()
-            .filter(|(control, _)| matches!(control, Control::Preset(_)))
-            .collect();
-        for pair in segments.windows(2) {
-            let ((left, a), (right, _)) = (*pair[0], *pair[1]);
-            if !selected(left) && !selected(right) {
-                canvas.fill_rect(
-                    RectF::new(
-                        a.right().round(),
-                        a.y + 5.0 * s,
-                        s.round().max(1.0),
-                        a.height - 10.0 * s,
-                    ),
-                    palette.segment_divider,
+        if canvas.is_visible(layout.preset_track) {
+            let segments: Vec<Segment<'_>> = layout
+                .presets
+                .iter()
+                .filter_map(|&(control, rect)| match control {
+                    Control::Preset(preset) => Some(Segment {
+                        rect,
+                        label: preset.label(),
+                        selected: preset.apply(view.appearance.glass) == view.appearance.glass,
+                        hovered: view.hovered == Some(control),
+                        focused: view.focused && view.keyboard_focus == Some(control),
+                        dimmed: false,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            draw_segmented_sized(
+                canvas,
+                &mut self.text,
+                layout.preset_track,
+                &segments,
+                11.0,
+                palette,
+                s,
+            );
+        }
+        for &(control, rect) in &layout.presets {
+            if control == Control::Reset && canvas.is_visible(rect) {
+                let hovered = view.hovered == Some(control);
+                let pressed = view.pressed == Some(control) && hovered;
+                let focused = view.focused && view.keyboard_focus == Some(control);
+                draw_button(
+                    canvas,
+                    &mut self.text,
+                    rect,
+                    "Reset",
+                    ButtonVariant::Secondary,
+                    ButtonLook {
+                        hovered,
+                        pressed,
+                        focused,
+                        disabled: false,
+                    },
+                    view.appearance.glass,
+                    palette,
+                    s,
                 );
             }
         }
@@ -1071,21 +988,17 @@ impl Scene {
                 Control::Accent(color) | Control::Tint(color) => color,
                 _ => continue,
             };
-            let selected = color == current;
-            let hovered = view.hovered == Some(control);
-            let (cx, cy) = (rect.center_x(), rect.center_y());
-            if selected {
-                canvas.fill_circle(cx, cy, (9.0 * s).round(), palette.blue);
-                canvas.fill_circle(cx, cy, (7.6 * s).round(), palette.card);
-            } else if hovered {
-                canvas.fill_circle(cx, cy, (8.6 * s).round(), with_alpha(palette.blue, 0.30));
-            }
-            let radius = (6.8 * s).round();
-            draw_color_dot(canvas, cx, cy, radius, color);
-            if !selected && view.focused && view.keyboard_focus == Some(control) {
-                canvas.fill_circle(cx, cy, (9.0 * s).round(), with_alpha(palette.blue, 0.45));
-                draw_color_dot(canvas, cx, cy, radius, color);
-            }
+            draw_swatch(
+                canvas,
+                rect.center_x(),
+                rect.center_y(),
+                color,
+                color == current,
+                view.hovered == Some(control),
+                view.focused && view.keyboard_focus == Some(control),
+                palette,
+                s,
+            );
         }
     }
 
@@ -1166,7 +1079,6 @@ impl Scene {
                 dimmed,
             },
             view.appearance.glass,
-            view.appearance.interface.dark(view.os_dark),
             palette,
             s,
         );
@@ -1217,7 +1129,7 @@ impl Scene {
         // Tahoe slider: a thin capsule track with faint ticks and a white capsule knob that,
         // while dragged, swells into a Liquid Glass lens over the track and springs back.
         let (morph, stretch) = match view.slider_motion {
-            Some(motion) if motion.parameter == row.id => (motion.morph, motion.stretch),
+            Some(motion) if motion.id == row.id => (motion.morph, motion.stretch),
             _ => (0.0, 0.0),
         };
         let rail_h = (4.0 * s).round().max(2.0);
@@ -1246,68 +1158,20 @@ impl Scene {
             (11.0 * s).round(),
             caption_color,
         );
-        // Eighth marks, inner ones only: dots at the very ends sit under the rounded caps and
-        // read as a crooked track.
-        let ticks = 8;
-        for i in 1..ticks {
-            let x = rail.x + rail.width * i as f32 / ticks as f32;
-            canvas.fill_circle(
-                x,
-                rail.bottom() + 5.0 * s,
-                (0.9 * s).max(0.8),
-                fade(with_alpha(palette.secondary, 0.45)),
-            );
-        }
-        canvas.fill_rounded_rect(rail, rail.height * 0.5, palette.track);
-        // Size follows the spring (overshoot included); the stretch squashes it along the
-        // drag like a drop of liquid, keeping roughly the same area.
-        let grow = morph.max(-0.15);
-        let stretch = stretch.clamp(-0.15, 0.25);
-        let knob_w = ((24.0 + 16.0 * grow) * (1.0 + stretch) * s).max(8.0 * s);
-        let knob_h = ((16.0 + 12.0 * grow) / (1.0 + stretch * 0.8) * s).max(8.0 * s);
-        let center_x = rail.x + rail.width * fraction;
-        canvas.fill_rounded_rect(
-            RectF::new(rail.x, rail.y, (center_x - rail.x).max(0.0), rail.height),
-            rail.height * 0.5,
-            fade(palette.blue),
-        );
-        let knob = RectF::new(
-            center_x - knob_w * 0.5,
-            rail.center_y() - knob_h * 0.5,
-            knob_w,
-            knob_h,
-        );
-        let radius = knob_h.min(knob_w) * 0.5;
-        let liquid = morph.clamp(0.0, 1.0);
-        // What the glass refracts is the track as it is *before* the knob's own shadow and
-        // focus ring land under it; sampling those made a dark, unbent pill float inside.
-        let lens_source = (liquid > 0.0).then(|| LensSource::capture(canvas, knob));
-        if view.focused && view.keyboard_focus == Some(Control::Slider(row.id)) {
-            canvas.fill_rounded_rect(
-                inset_rect(knob, -3.0 * s),
-                radius + 3.0 * s,
-                with_alpha(palette.blue, 0.5),
-            );
-        }
-        canvas.draw_rounded_shadow(
-            knob,
-            radius,
-            (3.0 + 3.0 * liquid) * s,
-            (1.0 - 0.5 * liquid) * s,
-            with_alpha(0xFF_000000, 0.26 * (1.0 - liquid) + 0.035 * liquid),
-        );
-        if let Some(source) = lens_source {
-            let dark = view.appearance.interface.dark(view.os_dark);
-            liquid_lens(canvas, knob, source, s, view.appearance.glass, dark);
-        }
-        // The white knob dissolves into the lens, fastest at the start of the press.
-        let solid = (1.0 - liquid).powf(1.6);
-        canvas.fill_rounded_rect(knob, radius, with_alpha(palette.knob, solid));
-        canvas.stroke_rounded_rect_specular(
-            knob,
-            radius,
-            with_alpha(0xFF_FFFFFF, 0.55 - 0.25 * liquid),
-            with_alpha(0xFF_000000, 0.14 * solid + 0.04),
+        draw_slider_track_and_knob(
+            canvas,
+            rail,
+            SliderLook {
+                fraction,
+                morph,
+                stretch,
+                focused: view.focused && view.keyboard_focus == Some(Control::Slider(row.id)),
+                dimmed,
+                ticks: 8,
+            },
+            view.appearance.glass,
+            palette,
+            s,
         );
         let text = row.id.value_text(&view.appearance, view.os_dark);
         self.text.draw_text_right(
@@ -1353,19 +1217,7 @@ impl Scene {
         cy: f32,
         color: u32,
     ) {
-        let mask = self.icons.toolbar_mask(icon, size);
-        let side = mask.len().isqrt();
-        let x = (cx - side as f32 * 0.5).round() as i32;
-        let y = (cy - side as f32 * 0.5).round() as i32;
-        canvas.blit_alpha_mask(mask, side, side, x, y, color);
-    }
-}
-
-fn draw_color_dot(canvas: &mut Canvas<'_>, cx: f32, cy: f32, radius: f32, color: AccentColor) {
-    if color == AccentColor::Multicolor {
-        draw_multicolor(canvas, cx, cy, radius);
-    } else {
-        canvas.fill_circle(cx, cy, radius, 0xFF00_0000 | color.rgb());
+        blit_toolbar_icon(canvas, &mut self.icons, icon, size, cx, cy, color);
     }
 }
 
@@ -1517,40 +1369,6 @@ fn lake_preview() -> IconBitmap {
     IconBitmap::new(WIDTH as u32, HEIGHT as u32, pixels)
 }
 
-fn draw_multicolor(canvas: &mut Canvas<'_>, cx: f32, cy: f32, radius: f32) {
-    let r = radius.max(1.0);
-    for y in (cy - r).floor() as i32..=(cy + r).ceil() as i32 {
-        for x in (cx - r).floor() as i32..=(cx + r).ceil() as i32 {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let coverage = (r + 0.5 - distance).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                let hue = ((dy.atan2(dx) / std::f32::consts::TAU) + 1.0) % 1.0;
-                let [red, green, blue] = hsv(hue, 0.78, 1.0);
-                canvas.blend_pixel(x, y, color_argb(red, green, blue, coverage));
-            }
-        }
-    }
-}
-
-fn hsv(hue: f32, saturation: f32, value: f32) -> [f32; 3] {
-    let h = (hue.fract() + 1.0).fract() * 6.0;
-    let i = h.floor() as i32;
-    let f = h - i as f32;
-    let p = value * (1.0 - saturation);
-    let q = value * (1.0 - saturation * f);
-    let t = value * (1.0 - saturation * (1.0 - f));
-    match i % 6 {
-        0 => [value, t, p],
-        1 => [q, value, p],
-        2 => [p, value, t],
-        3 => [p, q, value],
-        4 => [t, p, value],
-        _ => [value, p, q],
-    }
-}
-
 fn choice_hit(choice: &TileChoice) -> RectF {
     RectF::new(
         choice.tile.x,
@@ -1560,43 +1378,11 @@ fn choice_hit(choice: &TileChoice) -> RectF {
     )
 }
 
-/// macOS selection for picture choices: an accent ring that follows the thumbnail's own
-/// rounded outline at a small gap, computed from its distance field so it stays concentric.
-fn draw_thumbnail_ring(
-    canvas: &mut Canvas<'_>,
-    tile: RectF,
-    radius: f32,
-    selected: bool,
-    hovered: bool,
-    palette: &Palette,
-    s: f32,
-) {
-    let (color, inner, outer) = if selected {
-        (palette.blue, 1.5 * s, 4.5 * s)
-    } else if hovered {
-        (with_alpha(palette.secondary, 0.45), 1.5 * s, 3.0 * s)
-    } else {
-        return;
-    };
-    let area = canvas
-        .clip
-        .intersect(RenderClip::from_rect_f(inset_rect(tile, -(outer + 1.0))));
-    for y in area.y0.max(0)..area.y1 {
-        for x in area.x0.max(0)..area.x1 {
-            let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, tile, radius);
-            let coverage = (d - inner + 0.5).min(outer - d + 0.5).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, coverage)));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_kit::paint::adaptive_veil;
     use mako_chrome::ChromeAnimSnapshot;
+    use mako_ui::color::adaptive_veil;
 
     #[test]
     fn sidebar_veil_thickens_only_where_the_wallpaper_fights_the_theme() {
@@ -1638,12 +1424,7 @@ mod tests {
             let layout = Layout::new(width, 720, 1.0, 0.0, Page::Appearance);
             let search = layout.search;
             for dark in [false, true] {
-                let theme = if dark {
-                    FinderTheme::dark()
-                } else {
-                    FinderTheme::light()
-                };
-                let palette = Palette::new(&theme, dark);
+                let palette = Palette::new(dark);
                 for background in [0xFF_000000, 0xFF_FFFFFF] {
                     let mut frame = vec![background; width as usize * 720];
                     scene.draw_search(
@@ -1720,14 +1501,7 @@ mod tests {
                     layout.lights.close.center_y(),
                 );
                 let dark = interface == InterfaceTheme::Dark;
-                let palette = Palette::new(
-                    &if dark {
-                        FinderTheme::dark()
-                    } else {
-                        FinderTheme::light()
-                    },
-                    dark,
-                );
+                let palette = Palette::new(dark);
                 // One translucent material from the window's left, top and bottom edges
                 // to the content pane: no card nested inside the window.
                 let bottom = layout.pane.height - 2.0;
