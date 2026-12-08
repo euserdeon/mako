@@ -804,7 +804,9 @@ mod windows_finder {
 
     impl FinderApp {
         fn save_config(&mut self, window: &MakoAppWindow) {
-            self.controller.model.config.window_rect = Some(window.window_rect());
+            if !window.is_maximized() {
+                self.controller.model.config.window_rect = Some(window.window_rect());
+            }
             let _ = self.controller.model.config.save(&self.config_path);
         }
 
@@ -870,9 +872,9 @@ mod windows_finder {
                     && !self.os_icons.contains_and_touch(&thumb_key)
                 {
                     let generation = self.active_thumb_gen.load(Ordering::Relaxed);
-                    // 72x72 (~20 KB) stays crisp across List, Columns, Icon & Inspector views
-                    // without ever decoding the same file twice on view switches (< 8 MB at 384 LRU).
-                    const THUMB_SIZE: u32 = 72;
+                    // 128x128 stays crisp across List, Columns, zoomed Icon & Inspector views
+                    // without ever decoding the same file twice on view/zoom changes.
+                    const THUMB_SIZE: u32 = 128;
                     if FileKind::is_previewable_image(&entry.extension)
                         && entry.size_bytes <= MAX_IMAGE_THUMB_BYTES
                         && self.requested_icons.insert(thumb_key.clone())
@@ -929,9 +931,9 @@ mod windows_finder {
                 finder_core::ViewMode::Columns => 2u8,
             };
             let icon_size = if view_mode == finder_core::ViewMode::Icons {
-                64
+                128
             } else {
-                32
+                48
             };
 
             let (start, end) = match view_mode {

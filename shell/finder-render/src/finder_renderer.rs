@@ -740,8 +740,11 @@ impl FinderRenderer {
             return;
         }
 
-        let font_px = (12.5 * s).round();
-        let icon_sz = (18.0 * s).round() as u32;
+        let zoom = (layout.content_scale / s.max(0.01)).clamp(0.75, 2.0);
+        let font_px = (12.5 * s * zoom.clamp(0.85, 1.35)).round();
+        let icon_sz = (18.0 * layout.content_scale)
+            .round()
+            .clamp((14.0 * s).round(), (layout.row_height - 6.0 * s).max(14.0)) as u32;
         let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
 
         for row_l in &layout.list_rows {
@@ -922,8 +925,9 @@ impl FinderRenderer {
             return;
         }
 
-        let icon_sz = (56.0 * s).round() as u32;
-        let font_px = (12.0 * s).round();
+        let zoom = (layout.content_scale / s.max(0.01)).clamp(0.75, 2.0);
+        let icon_sz = layout.icon_size.round().max(14.0) as u32;
+        let font_px = (12.0 * s * zoom.clamp(0.9, 1.15)).round();
         let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
 
         for cell in &layout.icon_cells {
@@ -991,8 +995,11 @@ impl FinderRenderer {
             self.render_status_card(&mut vp, ctx);
             return;
         }
-        let font_px = (12.5 * s).round();
-        let icon_sz = (17.0 * s).round() as u32;
+        let zoom = (layout.content_scale / s.max(0.01)).clamp(0.75, 2.0);
+        let font_px = (12.5 * s * zoom.clamp(0.85, 1.35)).round();
+        let icon_sz = (17.0 * layout.content_scale)
+            .round()
+            .clamp((14.0 * s).round(), (layout.miller_row_height - 6.0 * s).max(14.0)) as u32;
         let chev_sz = (10.0 * s).round() as u32;
         let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
 

@@ -32,7 +32,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RegGetValueW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
     VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT,
@@ -47,14 +47,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
     IDC_SIZENS, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
     MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -397,12 +398,17 @@ pub struct MakoAppWindow {
     vsync_pacer: DwmVsyncPacer,
     anim_active: bool,
     tracking_leave: bool,
+    show_on_loop_start: bool,
     last_system_dark_mode: bool,
     _ole: Option<OleInitGuard>,
 }
 
 impl MakoAppWindow {
     pub fn create(config: &AppWindowConfig) -> Result<Self, PortError> {
+        Self::create_with_visibility(config, true)
+    }
+
+    fn create_with_visibility(config: &AppWindowConfig, show: bool) -> Result<Self, PortError> {
         let ole = OleInitGuard::init();
 
         // SAFETY: Fetches module instance handle.
@@ -520,6 +526,7 @@ impl MakoAppWindow {
             vsync_pacer,
             anim_active: false,
             tracking_leave: false,
+            show_on_loop_start: show,
             last_system_dark_mode: windows_apps_use_dark_theme(),
             _ole: ole,
         };
@@ -541,7 +548,8 @@ impl MakoAppWindow {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             )
         };
-        // Shown by `run_event_loop` once its first frame is drawn (`show_opening`).
+        // Shown by `run_event_loop` once its first frame is drawn (`show_opening`), unless
+        // created hidden for non-intrusive tests (`show == false`).
         Ok(win)
     }
 
@@ -643,8 +651,19 @@ impl MakoAppWindow {
     }
 
     pub fn minimize(&self) {
-        // SAFETY: Standard Win32 minimize.
-        let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+        // SAFETY: Posts native `WM_SYSCOMMAND(SC_MINIMIZE)` asynchronously so Win32 state
+        // transitions never synchronously re-enter `app_wnd_proc` while a handler borrow is active.
+        let posted = unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(SC_MINIMIZE as usize),
+                LPARAM(0),
+            )
+        };
+        if posted.is_err() {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+        }
     }
 
     pub fn focus_and_restore(&self) {
@@ -660,13 +679,21 @@ impl MakoAppWindow {
     }
 
     pub fn toggle_maximize(&self) {
-        // SAFETY: Toggles between maximized and restored window states.
+        // SAFETY: Posts native `WM_SYSCOMMAND` asynchronously so `DefWindowProcW` runs outside
+        // any active `app_wnd_proc` borrow (e.g. traffic-light `WM_LBUTTONUP`) and delivers
+        // `WM_NCCALCSIZE` + `WM_SIZE` cleanly to the handler.
         unsafe {
-            if IsZoomed(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let cmd = if IsZoomed(self.hwnd).as_bool() {
+                SC_RESTORE
             } else {
-                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
-            }
+                SC_MAXIMIZE
+            };
+            let _ = PostMessageW(
+                Some(self.hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(cmd as usize),
+                LPARAM(0),
+            );
         }
     }
 
@@ -765,6 +792,7 @@ impl MakoAppWindow {
     /// Runs the blocking event-driven Win32 message loop (`0%` CPU while idle).
     pub fn run_event_loop<H: AppWindowHandler>(&mut self, handler: &mut H) {
         let hwnd = self.hwnd;
+        let show_on_loop_start = self.show_on_loop_start;
         let ctx = RefCell::new(DynLoopContext {
             window: self,
             handler,
@@ -775,7 +803,7 @@ impl MakoAppWindow {
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
         // First frame while still hidden, then show it.
         // SAFETY: Read-only visibility query.
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if show_on_loop_start && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             {
                 let mut guard = ctx.borrow_mut();
                 let DynLoopContext { window, handler } = &mut *guard;
@@ -912,9 +940,20 @@ unsafe extern "system" fn app_wnd_proc(
         if unsafe { IsZoomed(hwnd).as_bool() } && lparam.0 != 0 {
             // Inset maximized client rect by invisible sizing border so edges never clip off-screen.
             let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
-            let pad = unsafe { GetSystemMetrics(SM_CXPADDEDBORDER) };
-            let bx = unsafe { GetSystemMetrics(SM_CXFRAME) } + pad;
-            let by = unsafe { GetSystemMetrics(SM_CYFRAME) } + pad;
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let (bx, by) = if dpi != 0 {
+                let pad = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
+                (
+                    unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) } + pad,
+                    unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) } + pad,
+                )
+            } else {
+                let pad = unsafe { GetSystemMetrics(SM_CXPADDEDBORDER) };
+                (
+                    unsafe { GetSystemMetrics(SM_CXFRAME) } + pad,
+                    unsafe { GetSystemMetrics(SM_CYFRAME) } + pad,
+                )
+            };
             params.rgrc[0].left += bx;
             params.rgrc[0].top += by;
             params.rgrc[0].right -= bx;
@@ -936,10 +975,19 @@ unsafe extern "system" fn app_wnd_proc(
     }
     let cell = unsafe { &*(raw as *const RefCell<DynLoopContext<'_>>) };
     let Ok(mut context) = cell.try_borrow_mut() else {
-        // Synchronous Win32 notifications can re-enter `app_wnd_proc`; defer wake & VSync
-        // messages so the coalesced `DwmVsyncPacer` pending flag is NEVER stranded at `true`!
-        if matches!(msg, WM_APP_WINDOW_WAKE | WM_APP_WINDOW_VSYNC) {
+        // Synchronous Win32 notifications (e.g. from `ShowWindow` / `SetWindowPos` / WinRT
+        // `BeginDraw`) can re-enter `app_wnd_proc`; defer critical wake, VSync, resize, DPI,
+        // theme, and close messages so they are NEVER silently lost.
+        if matches!(
+            msg,
+            WM_APP_WINDOW_WAKE | WM_APP_WINDOW_VSYNC | WM_SIZE | WM_DPICHANGED | WM_CLOSE
+        ) {
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
+            return LRESULT(0);
+        }
+        if msg == WM_SETTINGCHANGE && is_immersive_color_or_null(lparam) {
+            // SAFETY: `lparam` pointer is transient; re-post `(0, 0)` safely.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -992,6 +1040,7 @@ unsafe extern "system" fn app_wnd_proc(
                 }
                 return LRESULT(1);
             }
+            drop(context);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_PAINT => {
@@ -1000,7 +1049,55 @@ unsafe extern "system" fn app_wnd_proc(
                 .on_event(ctx.window, AppWindowEvent::PaintRequested);
             LRESULT(0)
         }
-        WM_SIZE | WM_DPICHANGED => {
+        WM_SIZE => {
+            if unsafe { IsIconic(hwnd).as_bool() } {
+                return LRESULT(0);
+            }
+            let (w, h, dpi) = ctx.window.client_size_and_dpi();
+            let maximized = ctx.window.is_maximized();
+            ctx.handler.on_event(
+                ctx.window,
+                AppWindowEvent::Resized {
+                    width: w,
+                    height: h,
+                    dpi_scale: dpi,
+                    maximized,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                // SAFETY: `lparam` points to Windows' suggested monitor-DPI screen rect.
+                let suggested = unsafe { *(lparam.0 as *const RECT) };
+                drop(context);
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+                if let Ok(mut re_ctx) = cell.try_borrow_mut() {
+                    let re = &mut *re_ctx;
+                    let (w, h, dpi) = re.window.client_size_and_dpi();
+                    let maximized = re.window.is_maximized();
+                    re.handler.on_event(
+                        re.window,
+                        AppWindowEvent::Resized {
+                            width: w,
+                            height: h,
+                            dpi_scale: dpi,
+                            maximized,
+                        },
+                    );
+                }
+                return LRESULT(0);
+            }
             let (w, h, dpi) = ctx.window.client_size_and_dpi();
             let maximized = ctx.window.is_maximized();
             ctx.handler.on_event(
@@ -1088,7 +1185,10 @@ unsafe extern "system" fn app_wnd_proc(
             );
             LRESULT(0)
         }
-        WM_CAPTURECHANGED => LRESULT(0),
+        WM_CAPTURECHANGED => {
+            drop(context);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_LBUTTONUP => {
             // SAFETY: Releases capture acquired in `WM_LBUTTONDOWN`.
             let _ = unsafe { ReleaseCapture() };
@@ -1226,7 +1326,12 @@ unsafe extern "system" fn app_wnd_proc(
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            // Native edge resizing, caption dragging, double-click maximize, and system commands
+            // pump synchronous messages (`WM_SIZE`, `WM_GETMINMAXINFO`, `WM_PAINT`, `WM_CLOSE`).
+            drop(context);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }
 
@@ -1249,5 +1354,100 @@ mod theme_tests {
         assert!(!is_immersive_color_section(Some("Environment")));
         assert!(!is_immersive_color_section(Some("intl")));
         assert!(!is_immersive_color_section(Some("Policy")));
+    }
+
+    #[test]
+    fn native_syscommand_and_reentrant_resize_reach_app_window_handler() {
+        use windows::Win32::UI::WindowsAndMessaging::SC_CLOSE;
+
+        #[derive(Default)]
+        struct Probe {
+            resizes: Vec<(u32, u32, bool)>,
+            close_requested: bool,
+            did_reentrant_resize: bool,
+        }
+
+        impl AppWindowHandler for Probe {
+            fn chrome_hit_test(&self, _x: f32, _y: f32) -> ChromeHitTarget {
+                ChromeHitTarget::Client
+            }
+
+            fn cursor_shape(&self) -> WinCursor {
+                WinCursor::Arrow
+            }
+
+            fn on_event(&mut self, window: &mut MakoAppWindow, event: AppWindowEvent) {
+                match event {
+                    AppWindowEvent::WorkerWake if !self.did_reentrant_resize => {
+                        self.did_reentrant_resize = true;
+                        // Simulate a synchronous Win32 resize triggered inside an event handler
+                        // (the exact re-entrancy pattern of `ShowWindow` inside `WM_LBUTTONUP`).
+                        // SAFETY: Resizes this test's hidden HWND without activating or showing it.
+                        let _ = unsafe {
+                            SetWindowPos(
+                                window.hwnd,
+                                None,
+                                0,
+                                0,
+                                920,
+                                640,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            )
+                        };
+                    }
+                    AppWindowEvent::Resized {
+                        width,
+                        height,
+                        maximized,
+                        ..
+                    } => {
+                        self.resizes.push((width, height, maximized));
+                    }
+                    AppWindowEvent::CloseRequested => {
+                        self.close_requested = true;
+                        window.request_close();
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let cfg = AppWindowConfig {
+            class_name: "MakoAppWindowTestResize".to_string(),
+            title: "Test".to_string(),
+            initial_rect: ScreenRect::new(0, 0, 720, 480),
+            min_size: (480, 320),
+            dark_mode: true,
+            enable_glass_backdrop: false,
+            accept_drops: false,
+            capabilities: WindowCapabilities::STANDARD,
+        };
+        let mut window = MakoAppWindow::create_with_visibility(&cfg, false)
+            .expect("create hidden MakoAppWindow");
+        let mut probe = Probe::default();
+
+        // SAFETY: Posts a wake (triggering synchronous re-entrant `WM_SIZE`) followed by
+        // `WM_SYSCOMMAND(SC_CLOSE)` (which requires `drop(context)` before `DefWindowProcW`).
+        unsafe {
+            PostMessageW(Some(window.hwnd), WM_APP_WINDOW_WAKE, WPARAM(0), LPARAM(0)).unwrap();
+            PostMessageW(
+                Some(window.hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(SC_CLOSE as usize),
+                LPARAM(0),
+            )
+            .unwrap();
+        }
+        window.run_event_loop(&mut probe);
+
+        assert!(
+            probe.resizes.iter().any(|&(w, h, _)| w == 920 && h == 640),
+            "re-entrant WM_SIZE must reach handler; got {:?}",
+            probe.resizes
+        );
+        assert!(
+            probe.close_requested,
+            "WM_SYSCOMMAND(SC_CLOSE) must drop RefCell borrow before DefWindowProcW"
+        );
     }
 }

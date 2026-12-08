@@ -115,7 +115,10 @@ pub struct QuickLookLayout {
 pub struct FinderLayout {
     pub width: f32,
     pub height: f32,
+    /// Window chrome & UI scale (strictly display DPI; never zoomed by content zoom).
     pub scale: f32,
+    /// Content scale for files/folders (`dpi_scale * user_zoom_scale`).
+    pub content_scale: f32,
 
     // Floating inset Liquid Glass sidebar
     pub sidebar_rect: RectF,
@@ -142,9 +145,11 @@ pub struct FinderLayout {
 
     // Virtualized active view geometry
     pub row_height: f32,
+    pub miller_row_height: f32,
     pub list_rows: Vec<ListRowLayout>,
     pub icon_cells: Vec<IconCellLayout>,
     pub icon_grid_cols: usize,
+    pub icon_size: f32,
     pub icon_cell_height: f32,
     pub miller_columns: Vec<MillerColumnLayout>,
     pub miller_inspector: Option<MillerInspectorLayout>,
@@ -171,8 +176,9 @@ impl FinderLayout {
         content_scroll_y: f32,
         miller_scroll_x: f32,
     ) -> Self {
+        let s = dpi_scale.clamp(0.75, 4.0);
         let zoom = model.config.user_zoom_scale.clamp(0.75, 2.0);
-        let s = (dpi_scale * zoom).clamp(0.75, 4.0);
+        let content_scale = (s * zoom).clamp(0.5, 8.0);
         let w = width.max(480.0);
         let h = height.max(320.0);
 
@@ -441,13 +447,18 @@ impl FinderLayout {
             (status_bar_rect.y - list_header_rect.bottom()).max(20.0),
         );
 
-        // 6. Virtualized View Geometry
-        let row_height = (26.0 * s).round();
+        // 6. Virtualized View Geometry (scaled by `content_scale` so zoom only affects files/folders)
+        let row_height = (26.0 * content_scale).round().max((20.0 * s).round());
+        let miller_row_height = (25.0 * content_scale).round().max((20.0 * s).round());
         let mut list_rows = Vec::new();
         let mut icon_cells = Vec::new();
         let mut icon_grid_cols = 1usize;
-        let icon_cell_w = (108.0 * s).round();
-        let icon_cell_height = (112.0 * s).round();
+        let icon_size = (56.0 * content_scale)
+            .round()
+            .clamp((28.0 * s).round(), (160.0 * s).round());
+        let icon_label_h = (34.0 * s).round();
+        let icon_cell_w = (icon_size + 52.0 * s).round();
+        let icon_cell_height = (icon_size + 22.0 * s + icon_label_h).round();
         let mut miller_columns = Vec::new();
         let mut miller_inspector = None;
         let mut content_total_height = 0.0_f32;
@@ -498,7 +509,7 @@ impl FinderLayout {
                     1,
                 );
                 let cell_spacing_x = avail_w / icon_grid_cols as f32;
-                let icon_sz = (56.0 * s).round();
+                let icon_sz = icon_size;
                 for r in row_start..row_end {
                     let cy = content_viewport.y + pad_y + (r as f32) * icon_cell_height - content_scroll_y;
                     for c in 0..icon_grid_cols {
@@ -518,7 +529,7 @@ impl FinderLayout {
                             cell_rect.x + 6.0 * s,
                             icon_rect.bottom() + (6.0 * s).round(),
                             (cell_rect.width - 12.0 * s).max(24.0),
-                            (34.0 * s).round(),
+                            icon_label_h,
                         );
                         icon_cells.push(IconCellLayout {
                             visible_idx: vis_idx,
@@ -532,7 +543,7 @@ impl FinderLayout {
             ViewMode::Columns => {
                 let col_w = (model.config.miller_column_width * s).round();
                 let mut x = content_viewport.x - miller_scroll_x;
-                let col_row_h = (25.0 * s).round();
+                let col_row_h = miller_row_height;
                 for (col_idx, col) in active_tab.miller_columns.iter().enumerate() {
                     let col_rect = RectF::new(x, content_viewport.y, col_w, content_viewport.height);
                     let divider_rect = RectF::new(col_rect.right() - 4.0 * s, content_viewport.y, 8.0 * s, content_viewport.height);
@@ -682,6 +693,7 @@ impl FinderLayout {
             width: w,
             height: h,
             scale: s,
+            content_scale,
             sidebar_rect,
             sidebar_corner_radius,
             sidebar_resize_handle,
@@ -700,9 +712,11 @@ impl FinderLayout {
             content_viewport,
             status_bar_rect,
             row_height,
+            miller_row_height,
             list_rows,
             icon_cells,
             icon_grid_cols,
+            icon_size,
             icon_cell_height,
             miller_columns,
             miller_inspector,
