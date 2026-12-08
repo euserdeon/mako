@@ -955,6 +955,18 @@ fn bilinear(pixels: &[u32], w: usize, h: usize, fx: f32, fy: f32) -> u32 {
     })
 }
 
+/// Whether `hit` is a button that bounces as it turns something on or off: a day of the alarm
+/// editor, a calendar's box, the stopwatch's Start and Stop, a timer's Start and Pause.
+fn bounces(hit: Hit) -> bool {
+    matches!(
+        hit,
+        Hit::Alarm(AlarmHit::Field(AlarmField::Day(_)))
+            | Hit::CalendarToggle(_)
+            | Hit::Stopwatch(StopwatchHit::Right)
+            | Hit::Timer(TimerHit::Primary(_))
+    )
+}
+
 /// The smallest rectangle holding both.
 fn union(a: RectF, b: RectF) -> RectF {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
@@ -2263,11 +2275,7 @@ impl CalendarApp {
 
     /// Does what a control does when it is clicked, or when Enter is pressed on it.
     fn activate(&mut self, hit: Hit) {
-        // A day of the alarm editor, or a calendar's box, bounces as it turns on or off.
-        if matches!(
-            hit,
-            Hit::Alarm(AlarmHit::Field(AlarmField::Day(_))) | Hit::CalendarToggle(_)
-        ) {
+        if bounces(hit) {
             self.buttons.kick(hit);
         }
         match hit {
@@ -3433,7 +3441,8 @@ impl CalendarApp {
             (key == vk::SPACE && editor.text_field(field).is_none())
                 .then_some(Hit::Alarm(AlarmHit::Field(field)))
         } else {
-            self.state.keyboard_focus
+            // A button that bounces as it turns something on or off bounces once, as it acts.
+            self.state.keyboard_focus.filter(|&hit| !bounces(hit))
         };
         if let Some(hit) = hit.filter(|&hit| animates(hit)) {
             self.buttons.kick(button_key(hit));
@@ -3678,10 +3687,9 @@ impl CalendarApp {
             vk::ESCAPE if self.state.keyboard_focus.take().is_some() => {
                 self.damage = Damage::Full;
             }
-            vk::ENTER | vk::SPACE => match focus {
-                Some(hit) => self.activate(hit),
-                None => self.stopwatch_activate(StopwatchHit::Right),
-            },
+            vk::ENTER | vk::SPACE => {
+                self.activate(focus.unwrap_or(Hit::Stopwatch(StopwatchHit::Right)));
+            }
             KEY_L if running && !mods.ctrl && !mods.alt => {
                 self.stopwatch_activate(StopwatchHit::Left);
             }
@@ -5779,6 +5787,67 @@ mod tests {
     }
 
     #[test]
+    fn the_stopwatchs_glass_buttons_ease_and_start_bounces_once_however_it_is_pressed() {
+        let mut app = clock_app();
+        app.show_section(Section::Stopwatch);
+        settle(&mut app);
+        let right = Hit::Stopwatch(StopwatchHit::Right);
+        let mut now = Instant::now() + Duration::from_secs(10);
+        app.step_motion(now);
+        app.take_damage();
+        assert!(!app.needs_frame(false), "a still window asks for nothing");
+
+        // Under the pointer Start lights up, repainting only around itself, and comes to rest.
+        let at = center(app.layout.stopwatch.as_ref().unwrap().right);
+        app.pointer_moved(at.0, at.1, NO_MODS);
+        let (frames, widest) = run_frames(&mut app, now);
+        assert!(frames > 3, "the light eases in over a few frames: {frames}");
+        assert!(
+            widest < app.size.0 as i32 / 4,
+            "only the button's neighbourhood repaints while it eases: {widest}px"
+        );
+        assert_eq!(app.buttons.motion(right).hover, 1.0);
+        now += Duration::from_secs(10);
+
+        // Clicked, Space on it, Space with nothing focused: each time it bounces, once.
+        let mut peaks = Vec::new();
+        for way in 0..3 {
+            match way {
+                0 => click(&mut app, at),
+                1 => {
+                    app.state.keyboard_focus = Some(right);
+                    app.key(vk::SPACE, NO_MODS);
+                }
+                _ => {
+                    app.state.keyboard_focus = None;
+                    app.key(vk::SPACE, NO_MODS);
+                }
+            }
+            assert_eq!(app.data.stopwatch.is_running(), way != 1);
+            let mut peak = 0.0f32;
+            for _ in 0..90 {
+                now += Duration::from_millis(8);
+                app.step_motion(now);
+                peak = peak.max(app.buttons.motion(right).pop);
+            }
+            peaks.push(peak);
+        }
+        assert!(peaks[0] > 0.1, "it bounces: {peaks:?}");
+        for peak in &peaks[1..] {
+            assert!(
+                (peak - peaks[0]).abs() < 0.02,
+                "the same bounce every way, not two at once: {peaks:?}"
+            );
+        }
+
+        // Stopped, the window is still again.
+        app.key(vk::SPACE, NO_MODS);
+        assert!(!app.data.stopwatch.is_running());
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
     fn the_stopwatch_marks_laps_and_draws_only_while_it_runs_on_show() {
         let mut app = clock_app();
         app.show_section(Section::Stopwatch);
@@ -5814,10 +5883,11 @@ mod tests {
             "the lap under way and two marked"
         );
 
-        // Stopped, it draws no more; Start again runs on from where it was.
+        // Stopped, it draws no more once its button's springs are still; Start again runs on
+        // from where it was.
         let at = center(watch(&app).right);
         click(&mut app, at);
-        app.take_damage();
+        settle(&mut app);
         assert!(!app.needs_frame(false));
         advance(5_000);
         assert_eq!(app.data.stopwatch.elapsed_ms(test_ms()), 22_340);
@@ -6448,7 +6518,8 @@ mod tests {
                         app.key(vk::DOWN, NO_MODS);
                         app.key(vk::DOWN, NO_MODS);
                     } else if let Some(row) = app.layout.world.as_ref().unwrap().rows.get(1) {
-                        let at = center(row.rect);
+                        // Larger, the pointer is on the city's glass "x", turned red.
+                        let at = center(if scale > 1.0 { row.remove } else { row.rect });
                         app.pointer_moved(at.0, at.1, NO_MODS);
                     }
                 }

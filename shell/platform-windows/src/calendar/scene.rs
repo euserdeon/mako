@@ -46,9 +46,10 @@ use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmR
 use super::editor::{Editor, EditorField};
 use super::glyphs::{self, Glyph};
 use super::layout::{EditorHit, EditorLayout, Hit, Layout, MiniMonth, has_add};
+use super::stopwatch::StopwatchHit;
 use super::timeline::Timeline;
-use super::timers::TimerComposer;
-use super::world::{CityPicker, WorldNow};
+use super::timers::{ComposerField, TimerComposer, TimerHit};
+use super::world::{CityPicker, WorldHit, WorldNow};
 use super::year::YearLayout;
 
 mod clocks;
@@ -256,6 +257,12 @@ pub(super) fn animates(hit: Hit) -> bool {
         }
         Hit::Alarm(AlarmHit::Field(field)) => field != AlarmField::Snooze,
         Hit::Alarm(AlarmHit::Row(_)) | Hit::CalendarToggle(_) | Hit::Agenda { .. } => true,
+        Hit::Timer(TimerHit::Composer(field)) => {
+            matches!(field, ComposerField::Start | ComposerField::Preset(_))
+        }
+        Hit::Timer(TimerHit::Primary(_) | TimerHit::Secondary(_)) => true,
+        Hit::Stopwatch(StopwatchHit::Left | StopwatchHit::Right) => true,
+        Hit::World(WorldHit::Row(_) | WorldHit::Remove(_)) => true,
         _ => false,
     }
 }

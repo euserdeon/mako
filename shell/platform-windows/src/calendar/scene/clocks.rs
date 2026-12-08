@@ -25,6 +25,7 @@ use super::super::world::{CityPicker, CityRow, PickerLayout, WorldHit, WorldNow}
 use super::{Scene, View, drop_shadow, focus_ring, section_tile, today_red, visible};
 use crate::app_kit::chrome::blit_toolbar_icon;
 use crate::app_kit::glass::glass_panel;
+use crate::app_kit::glass_button::{ButtonMotion, ButtonTone};
 use crate::app_kit::inflate;
 use crate::app_kit::paint::{blend_straight, straight_to_premul, with_alpha};
 use crate::app_kit::palette::Palette;
@@ -271,7 +272,9 @@ impl Scene {
         );
     }
 
-    /// A card of the list: shadow, fill, a wash under the pointer, rim and focus ring.
+    /// A card of the list: shadow, fill, a wash under the pointer, rim and focus ring. One that
+    /// does something (`hit`) rises a little under the pointer, its shadow growing, and settles
+    /// when pressed, on springs.
     fn draw_card(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -282,19 +285,20 @@ impl Scene {
         s: f32,
     ) {
         let radius = (14.0 * s).round();
-        canvas.draw_rounded_shadow(rect, radius, 6.0 * s, 1.0 * s, palette.panel_shadow);
+        let motion = hit.map_or(ButtonMotion::default(), |hit| view.motion(hit));
+        let lift = (motion.hover - motion.press.max(0.0) * 0.7).clamp(0.0, 1.0);
+        let rest = if hit.is_some() { 0.85 } else { 1.0 };
+        canvas.draw_rounded_shadow(
+            rect,
+            radius,
+            (6.0 + 6.0 * lift) * s,
+            (1.0 + 2.0 * lift) * s,
+            with_alpha(palette.panel_shadow, rest + (1.0 - rest) * lift),
+        );
         canvas.fill_rounded_rect(rect, radius, palette.card);
-        if let Some(hit) = hit
-            && view.hovered(hit)
-        {
-            canvas.fill_rounded_rect(
-                rect,
-                radius,
-                with_alpha(
-                    palette.primary,
-                    if view.pressed(hit) { 0.07 } else { 0.035 },
-                ),
-            );
+        let lit = 0.035 * motion.hover.clamp(0.0, 1.0) + 0.035 * motion.press.max(0.0);
+        if lit > 0.001 {
+            canvas.fill_rounded_rect(rect, radius, with_alpha(palette.primary, lit));
         }
         canvas.stroke_rounded_rect_specular(rect, radius, palette.card_rim, palette.card_rim_low);
         if let Some(hit) = hit
@@ -304,7 +308,8 @@ impl Scene {
         }
     }
 
-    /// A capsule (or, `round`, a circle) of colour with its word, lit under the pointer.
+    /// A Liquid Glass capsule (or, `round`, a circle) with its word: clear glass, or glass with
+    /// the cast of its colour. It lights under the pointer and swells when pressed, on springs.
     #[allow(clippy::too_many_arguments)]
     fn action_button(
         &mut self,
@@ -325,53 +330,26 @@ impl Scene {
         } else {
             (rect.height * 0.5).round()
         };
-        let hovered = enabled && view.hovered(hit);
-        let pressed = enabled && view.pressed(hit);
-        let (fill, ink) = match tone_color(tone, dark) {
-            Some(color) => (
-                with_alpha(
-                    color,
-                    if pressed {
-                        0.36
-                    } else if hovered {
-                        0.27
-                    } else {
-                        0.19
-                    },
-                ),
-                ink_of(color, dark),
-            ),
-            None => (
-                with_alpha(
-                    palette.primary,
-                    if pressed {
-                        0.17
-                    } else if hovered {
-                        0.12
-                    } else if dark {
-                        0.1
-                    } else {
-                        0.07
-                    },
-                ),
-                palette.primary,
-            ),
-        };
-        canvas.fill_rounded_rect(rect, radius, fill);
-        if round {
-            // The thin ring a round button has inside its edge.
-            let inner = inflate(rect, -3.0 * s);
-            canvas.stroke_rounded_rect_specular(inner, inner.width * 0.5, fill, fill);
-        }
-        if view.focused(hit) {
-            focus_ring(canvas, rect, radius, with_alpha(palette.blue, 0.75), s);
-        }
+        let color = tone_color(tone, dark);
+        let drawn = self.glass_button(
+            canvas,
+            rect,
+            radius,
+            hit,
+            color.map_or(ButtonTone::Plain, ButtonTone::Tinted),
+            view.focused(hit),
+            !enabled,
+            view,
+            palette,
+            s,
+        );
+        let ink = color.map_or(palette.primary, |color| ink_of(color, dark));
         let ink = if enabled { ink } else { with_alpha(ink, 0.38) };
         let size = if round { 14.0 } else { 12.5 };
         self.text.draw_text_centered(
             canvas,
             label,
-            rect,
+            drawn,
             FontFace::Semibold,
             (size * s).round(),
             ink,
@@ -925,29 +903,33 @@ impl Scene {
             .iter()
             .any(|&each| view.hovered(each) || view.focused(each));
         if shown {
+            // A drop of clear glass that turns red as the pointer comes onto it.
             let rect = row.remove;
-            let r = rect.width * 0.5;
-            let red = today_red(view.state.dark());
-            let fill = if view.hovered(remove) {
-                with_alpha(red, if view.pressed(remove) { 0.34 } else { 0.24 })
-            } else {
-                with_alpha(palette.primary, 0.08)
-            };
-            canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
-            if view.focused(remove) {
-                focus_ring(canvas, rect, r, with_alpha(palette.blue, 0.75), s);
-            }
+            let dark = view.state.dark();
+            let red = today_red(dark);
+            let toward = view.motion(remove).hover.clamp(0.0, 1.0);
+            let drawn = self.glass_button(
+                canvas,
+                rect,
+                rect.width * 0.5,
+                remove,
+                ButtonTone::Tinted(with_alpha(red, toward)),
+                view.focused(remove),
+                false,
+                view,
+                palette,
+                s,
+            );
             self.blit_glyph(
                 canvas,
                 Glyph::Cross,
                 (14.0 * s).round() as u32,
-                rect.center_x(),
-                rect.center_y(),
-                if view.hovered(remove) {
-                    ink_of(red, view.state.dark())
-                } else {
-                    with_alpha(palette.primary, 0.7)
-                },
+                drawn.center_x(),
+                drawn.center_y(),
+                with_alpha(
+                    blend_straight(palette.primary, ink_of(red, dark), toward),
+                    0.7 + 0.3 * toward,
+                ),
             );
         }
     }

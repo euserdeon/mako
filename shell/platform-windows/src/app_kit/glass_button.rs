@@ -21,6 +21,9 @@ pub(crate) enum ButtonTone {
     Prominent,
     /// Glass with a red cast: Delete.
     Destructive,
+    /// Glass with a cast of a colour of its own: green for Start, orange for Pause. The
+    /// colour's alpha is how much of it there is (none is clear glass), so a cast can fade in.
+    Tinted(u32),
 }
 
 /// Where a button's springs are this frame.
@@ -113,6 +116,15 @@ pub(crate) fn draw_glass_button(
             red,
             (if dark { 0.22 } else { 0.13 }) + (if dark { 0.1 } else { 0.08 }) * hover,
         ),
+        ButtonTone::Tinted(color) => {
+            let lit = if dark { 0x2E_FFFFFF } else { 0x8C_FFFFFF };
+            let clear = mix(palette.glass_tint, lit, hover);
+            let cast = with_alpha(
+                color | 0xFF00_0000,
+                (if dark { 0.26 } else { 0.18 }) + (if dark { 0.1 } else { 0.08 }) * hover,
+            );
+            mix(clear, cast, (color >> 24) as f32 / 255.0)
+        }
     };
     let tint = if look.dimmed {
         with_alpha(tint, 0.55)
@@ -139,6 +151,7 @@ pub(crate) fn draw_glass_button(
     let glow = match (look.tone, dark) {
         (ButtonTone::Plain, false) => with_alpha(palette.primary, 0.035 * hover + 0.06 * held),
         (ButtonTone::Destructive, false) => with_alpha(red, 0.05 * held),
+        (ButtonTone::Tinted(color), false) => with_alpha(color | 0xFF00_0000, 0.05 * held),
         (ButtonTone::Prominent, _) => with_alpha(0xFF_FFFFFF, 0.04 * hover + 0.07 * held),
         _ => with_alpha(0xFF_FFFFFF, 0.06 * hover + 0.1 * held),
     };
@@ -156,12 +169,14 @@ pub(crate) fn draw_glass_button(
     drawn
 }
 
-/// The colour for a button's label: white on accent glass, red on a destructive one.
+/// The colour for a button's label: white on accent glass, red on a destructive one, a tinted
+/// one's colour on it.
 pub(crate) fn button_ink(tone: ButtonTone, palette: &Palette, dark: bool, dimmed: bool) -> u32 {
     let ink = match tone {
         ButtonTone::Plain => palette.primary,
         ButtonTone::Prominent => 0xFF_FFFFFF,
         ButtonTone::Destructive => destructive_red(dark),
+        ButtonTone::Tinted(color) => color | 0xFF00_0000,
     };
     if dimmed { with_alpha(ink, 0.4) } else { ink }
 }
@@ -496,5 +511,45 @@ mod tests {
         );
         assert!(drawn_rects[1].width > rect.width && drawn_rects[1].height > rect.height);
         assert!(drawn_rects[1].x < rect.x && drawn_rects[1].right() > rect.right());
+    }
+
+    #[test]
+    fn a_tinted_button_takes_its_colour_and_none_of_it_is_clear_glass() {
+        let (w, h) = (120usize, 60usize);
+        let palette = Palette::new(&finder_core::FinderTheme::light(), false);
+        let rect = RectF::new(20.0, 16.0, 80.0, 28.0);
+        let green = 0xFF_34C759u32;
+        let draw = |tone| {
+            let mut pixels = vec![0xFF_F2F2F2u32; w * h];
+            let mut canvas = Canvas::new(&mut pixels, w, h);
+            let look = ButtonLook {
+                tone,
+                motion: ButtonMotion::default(),
+                dimmed: false,
+            };
+            let glass = GlassProfile::default();
+            draw_glass_button(&mut canvas, rect, 14.0, look, glass, &palette, false, 1.0);
+            pixels
+        };
+        let tinted = draw(ButtonTone::Tinted(green))[30 * w + 60];
+        let (r, g) = (
+            ((tinted >> 16) & 0xFF) as i32,
+            ((tinted >> 8) & 0xFF) as i32,
+        );
+        assert!(g - r > 20, "green glass is green: {tinted:08X}");
+        assert_eq!(
+            draw(ButtonTone::Tinted(green & 0x00FF_FFFF)),
+            draw(ButtonTone::Plain),
+            "a cast of nothing is clear glass"
+        );
+        assert_eq!(
+            button_ink(
+                ButtonTone::Tinted(green & 0x80FF_FFFF),
+                &palette,
+                false,
+                false
+            ),
+            green
+        );
     }
 }
