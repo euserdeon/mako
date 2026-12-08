@@ -62,6 +62,17 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const SEND_RETRIES: u32 = 25;
 const SEND_RETRY_DELAY: Duration = Duration::from_millis(4);
 
+/// Eases the pane's scroll from `scroll` toward `goal` over `dt` seconds: the same share of
+/// the gap per second at any refresh rate (0.32 of it per frame at 60 Hz). Snaps once close.
+fn scroll_step(scroll: f32, goal: f32, dt: f32) -> f32 {
+    let delta = goal - scroll;
+    if delta.abs() < 0.8 {
+        return goal;
+    }
+    let k = 1.0 - 0.68f32.powf(dt.clamp(0.0, 1.0 / 30.0) * 60.0);
+    scroll + delta * k
+}
+
 /// `%APPDATA%\MakoShell\dock.json`, the file the Dock reads and writes.
 pub fn default_dock_config_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -222,6 +233,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         damage: Damage::Full,
         present_failures: 0,
         scroll_goal: 0.0,
+        scroll_tick: None,
         drag: None,
         pressed: None,
         lights_anim: ChromeAnimation::from_state(&Lights::default().state),
@@ -461,6 +473,8 @@ struct SettingsApp {
     damage: Damage,
     present_failures: u8,
     scroll_goal: f32,
+    /// When the scroll last stepped toward its goal, while it glides.
+    scroll_tick: Option<Instant>,
     drag: Option<Control>,
     pressed: Option<Control>,
     /// Springs behind the traffic lights (the Finder's hover, press and focus motion).
@@ -647,6 +661,10 @@ impl SettingsApp {
     }
 
     fn scroll_by(&mut self, amount: f32) {
+        if self.scroll_goal == self.layout.scroll {
+            // A glide starting from rest times its first step afresh.
+            self.scroll_tick = None;
+        }
         self.scroll_goal = (self.scroll_goal + amount).clamp(0.0, self.layout.max_scroll);
     }
 
@@ -772,14 +790,16 @@ impl SettingsApp {
         }
         self.step_motion();
         if self.scroll_goal != self.layout.scroll {
-            let delta = self.scroll_goal - self.layout.scroll;
-            let next = if delta.abs() < 0.8 {
-                self.scroll_goal
-            } else {
-                self.layout.scroll + delta * 0.32
-            };
+            let now = Instant::now();
+            let dt = self
+                .scroll_tick
+                .map_or(1.0 / 60.0, |then| now.duration_since(then).as_secs_f32());
+            let next = scroll_step(self.layout.scroll, self.scroll_goal, dt);
             self.update_layout(next);
+            self.scroll_tick = (self.scroll_goal != self.layout.scroll).then_some(now);
             self.damage.mark(Damage::Pane);
+        } else {
+            self.scroll_tick = None;
         }
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
@@ -1387,6 +1407,91 @@ mod tests {
         assert!(keyboard.is_moving());
         let (_, peak) = run_switch(&mut keyboard, false);
         assert!(peak > 0.5, "flipping knob turns to glass on the way: {peak}");
+    }
+
+    #[test]
+    fn held_switch_rests_until_dragged_or_released() {
+        let control = Control::ToggleIndicators;
+        let mut physics = SwitchPhysics::default();
+        physics.press(control, false, Some(100.0));
+        assert!(
+            physics.is_moving(),
+            "the knob swells into glass when pressed"
+        );
+        let start = Instant::now();
+        let at = |frame: u64| start + Duration::from_micros(frame * 8_333);
+        let mut frame = 0;
+        while physics.is_moving() {
+            frame += 1;
+            assert!(frame < 240, "a held switch settles into glass");
+            physics.step(at(frame), Some(false));
+        }
+        assert_eq!(physics.morph, 1.0);
+        assert!(
+            !physics.step(at(frame + 1), Some(false)),
+            "held still, a step changes nothing, so it asks for no frame"
+        );
+        assert!(!physics.is_moving());
+
+        // A drag moves it but keeps it held; it stays at rest under the pointer.
+        // (The drag marks the pane dirty, so the window paints it.)
+        assert!(physics.drag(110.0, 16.0, 1.0));
+        assert!(
+            !physics.is_moving(),
+            "held under the pointer it does not animate"
+        );
+        assert!(!physics.step(at(frame + 2), Some(false)));
+        assert!(!physics.is_moving());
+
+        // Long after, the release slides it from where it is, with no jump for the pause.
+        assert_eq!(physics.release(), Some(true));
+        assert!(physics.is_moving(), "released, the knob moves again");
+        let before = physics.position;
+        physics.step(at(frame + 600), Some(true));
+        assert!(
+            (physics.position - before).abs() < 0.02,
+            "first step after a pause is a short one: {before} -> {}",
+            physics.position
+        );
+        let mut frames = 0;
+        while physics.is_moving() {
+            frames += 1;
+            assert!(frames < 120, "settles within a second once let go");
+            physics.step(at(frame + 600 + frames), Some(true));
+        }
+        assert!(
+            physics.motion().is_none(),
+            "settled switch is drawn from its state"
+        );
+    }
+
+    #[test]
+    fn scroll_glides_at_the_same_speed_at_any_refresh_rate() {
+        let run = |hz: u32| {
+            let mut scroll = 0.0;
+            for _ in 0..hz {
+                scroll = scroll_step(scroll, 1000.0, 1.0 / hz as f32);
+            }
+            scroll
+        };
+        let (at_60, at_120, at_240) = (run(60), run(120), run(240));
+        assert!((at_60 - at_120).abs() < 0.5, "{at_60} vs {at_120}");
+        assert!((at_60 - at_240).abs() < 0.5, "{at_60} vs {at_240}");
+        // Partway too: a sixth of a second covers the same ground at 60 and 120 Hz.
+        let mut slow = 0.0;
+        let mut fast = 0.0;
+        for step in 0..20 {
+            if step < 10 {
+                slow = scroll_step(slow, 1000.0, 1.0 / 60.0);
+            }
+            fast = scroll_step(fast, 1000.0, 1.0 / 120.0);
+        }
+        assert!((slow - fast).abs() < 0.5, "{slow} vs {fast}");
+        // 60 Hz keeps today's feel, and the last stretch snaps onto the goal.
+        assert!((scroll_step(0.0, 100.0, 1.0 / 60.0) - 32.0).abs() < 1e-3);
+        assert_eq!(scroll_step(99.5, 100.0, 1.0 / 60.0), 100.0);
+        // A long stall steps at most two 60 Hz frames' worth.
+        assert!(scroll_step(0.0, 100.0, 1.0) < 54.0);
     }
 
     #[test]
