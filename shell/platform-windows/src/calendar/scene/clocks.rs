@@ -24,7 +24,6 @@ use super::super::timers::{
 use super::super::world::{CityPicker, CityRow, PickerLayout, WorldHit, WorldNow};
 use super::{Scene, View, drop_shadow, focus_ring, section_tile, today_red, visible};
 use crate::app_kit::chrome::blit_toolbar_icon;
-use crate::app_kit::glass::glass_panel;
 use crate::app_kit::glass_button::{ButtonMotion, ButtonTone};
 use crate::app_kit::inflate;
 use crate::app_kit::paint::{blend_straight, straight_to_premul, with_alpha};
@@ -288,7 +287,8 @@ impl Scene {
         let motion = hit.map_or(ButtonMotion::default(), |hit| view.motion(hit));
         let lift = (motion.hover - motion.press.max(0.0) * 0.7).clamp(0.0, 1.0);
         let rest = if hit.is_some() { 0.85 } else { 1.0 };
-        canvas.draw_rounded_shadow(
+        drop_shadow(
+            canvas,
             rect,
             radius,
             (6.0 + 6.0 * lift) * s,
@@ -965,7 +965,8 @@ impl Scene {
             if dark { 0x40_000000 } else { 0x1C_000000 },
         );
         let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
-        glass_panel(canvas, card.card, radius, s, state.appearance.glass, tint);
+        self.card_glass
+            .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
         canvas.stroke_rounded_rect_specular(
             card.card,
             radius,

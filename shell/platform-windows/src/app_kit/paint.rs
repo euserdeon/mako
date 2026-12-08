@@ -41,6 +41,33 @@ pub(crate) fn straight_to_premul(argb: u32) -> u32 {
     (a << 24) | channel(16) | channel(8) | channel(0)
 }
 
+/// Mixes two straight-alpha colours, their alpha too.
+pub(crate) fn mix_argb(from: u32, to: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    [24u32, 16, 8, 0].iter().fold(0, |out, &shift| {
+        let a = ((from >> shift) & 0xFF) as f32;
+        let b = ((to >> shift) & 0xFF) as f32;
+        out | (((a + (b - a) * t).round() as u32) << shift)
+    })
+}
+
+/// A shadow under `pane`, cast `drop` pixels down. The renderer leaves the inside of a shadow
+/// empty for the pane to cover, so moving the whole shadow down would show a sliver of page
+/// between the pane's bottom edge and its shadow; this lowers the shape's top instead, and
+/// moves it down no further than the pane's edge still covers.
+pub(crate) fn drop_shadow(
+    canvas: &mut Canvas<'_>,
+    pane: RectF,
+    radius: f32,
+    spread: f32,
+    drop: f32,
+    argb: u32,
+) {
+    let drop = drop.clamp(0.0, pane.height * 0.5);
+    let low = RectF::new(pane.x, pane.y + drop, pane.width, pane.height - drop);
+    canvas.draw_rounded_shadow(low, radius, spread, drop.min(1.0), argb);
+}
+
 /// Signed distance from (`px`, `py`) to a rounded rectangle, negative inside, with the
 /// outward unit normal of the nearest edge.
 pub(crate) fn rounded_rect_sdf(px: f32, py: f32, rect: RectF, radius: f32) -> (f32, f32, f32) {

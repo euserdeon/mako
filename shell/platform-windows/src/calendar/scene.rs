@@ -26,14 +26,15 @@ use shell_ui::RectF;
 use crate::app_kit::chrome::{
     Lights, NavButton, NavState, blit_toolbar_icon, draw_nav_pill, draw_traffic_lights,
 };
-use crate::app_kit::glass::glass_panel;
+use crate::app_kit::glass::GlassKeep;
 use crate::app_kit::glass_button::{
     ButtonLook, ButtonMotion, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
 };
 use crate::app_kit::glass_segmented::{GlassSegment, PillMotion, draw_glass_segmented};
 use crate::app_kit::inflate;
 use crate::app_kit::paint::{
-    blend_straight, inset_rect, pill_overlap, round_corners, straight_to_premul, with_alpha,
+    blend_straight, drop_shadow, inset_rect, pill_overlap, round_corners, straight_to_premul,
+    with_alpha,
 };
 use crate::app_kit::palette::Palette;
 use crate::app_kit::sidebar::{
@@ -325,26 +326,6 @@ fn focus_ring(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, color: u32, s: 
 const FOCUS_RING_GAP: f32 = 1.0;
 const FOCUS_RING_WIDTH: f32 = 2.0;
 
-/// A shadow that falls below a floating pane.
-///
-/// The primitive leaves the inside of its rectangle empty, so that a pane of glass never shows
-/// its own shadow through. Pushing that rectangle down would leave an unshaded strip under the
-/// pane's lower edge; its top comes down instead, which thins the shadow above the pane and keeps
-/// it whole below.
-fn drop_shadow(
-    canvas: &mut Canvas<'_>,
-    pane: RectF,
-    radius: f32,
-    spread: f32,
-    drop: f32,
-    argb: u32,
-) {
-    let drop = drop.clamp(0.0, pane.height * 0.5);
-    let low = RectF::new(pane.x, pane.y + drop, pane.width, pane.height - drop);
-    // Two pixels is as far as the primitive's empty inside stays under the pane.
-    canvas.draw_rounded_shadow(low, radius, spread, drop.min(2.0), argb);
-}
-
 /// An hour's label beside the hours: "09:00", or "9 AM" on a 12-hour clock.
 fn hour_label(hour: u8, h24: bool) -> String {
     if h24 {
@@ -372,6 +353,9 @@ pub(super) struct Scene {
     icons: MacIconAtlas,
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(Glyph, u32), Vec<u8>>,
+    /// The open card's pane of glass (an editor's, or the city picker's), kept while the
+    /// card's buttons move on it.
+    card_glass: GlassKeep,
 }
 
 impl Scene {
@@ -381,7 +365,13 @@ impl Scene {
             icons: MacIconAtlas::new(),
             traffic_cache: TrafficLightRasterCache::new(),
             glyphs: HashMap::new(),
+            card_glass: GlassKeep::default(),
         }
+    }
+
+    /// Lets the open card's kept pane of glass go: what lies under it is changing.
+    pub fn forget_card_glass(&mut self) {
+        self.card_glass.forget();
     }
 
     /// The text engine, for finding the character under the pointer in a field.
@@ -2554,7 +2544,8 @@ impl Scene {
         );
         // A thick pane of glass: the month shows through as blurred colour, never as text.
         let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
-        glass_panel(canvas, card.card, radius, s, state.appearance.glass, tint);
+        self.card_glass
+            .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
         canvas.stroke_rounded_rect_specular(
             card.card,
             radius,
@@ -2882,7 +2873,8 @@ impl Scene {
         // Under the pointer the card rises a little (its shadow grows); pressed, it settles.
         let motion = view.motion(hit);
         let lift = (motion.hover - motion.press.max(0.0) * 0.7).clamp(0.0, 1.0);
-        canvas.draw_rounded_shadow(
+        drop_shadow(
+            canvas,
             row.rect,
             radius,
             (6.0 + 6.0 * lift) * s,
@@ -3044,7 +3036,8 @@ impl Scene {
             if dark { 0x40_000000 } else { 0x1C_000000 },
         );
         let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
-        glass_panel(canvas, card.card, radius, s, state.appearance.glass, tint);
+        self.card_glass
+            .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
         canvas.stroke_rounded_rect_specular(
             card.card,
             radius,

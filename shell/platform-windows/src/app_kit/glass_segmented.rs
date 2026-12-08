@@ -9,7 +9,7 @@ use finder_render::text::{FontFace, TextEngine};
 use shell_core::GlassProfile;
 use shell_ui::RectF;
 
-use super::glass::{LensSource, glass_capsule, liquid_lens};
+use super::glass::{LensSource, glass_capsule, glass_rim, liquid_lens};
 use super::paint::with_alpha;
 use super::palette::Palette;
 use super::spring;
@@ -216,7 +216,13 @@ pub(crate) fn draw_glass_segmented(
     let radius = track.height * 0.5;
     canvas.draw_rounded_shadow(track, radius, 4.0 * s, 1.0 * s, palette.panel_shadow);
     glass_capsule(canvas, track, s, glass, palette.glass_tint);
-    canvas.stroke_rounded_rect_specular(track, radius, palette.panel_rim, palette.panel_rim_low);
+    glass_rim(
+        canvas,
+        track,
+        radius,
+        palette.panel_rim,
+        palette.panel_rim_low,
+    );
     let size = (12.0 * s).round();
     let well = if dark { 0xFF_FFFFFF } else { palette.primary };
     for segment in segments {

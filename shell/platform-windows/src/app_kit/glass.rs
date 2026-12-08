@@ -4,7 +4,7 @@ use finder_render::primitives::{Canvas, ClipRect as RenderClip};
 use shell_core::GlassProfile;
 use shell_ui::RectF;
 
-use super::paint::{lerp_premul, rounded_rect_sdf, straight_to_premul};
+use super::paint::{lerp_premul, mix_argb, rounded_rect_sdf, straight_to_premul, with_alpha};
 
 /// Liquid Glass capsule drawn from the window's own pixels under it: a blur, a lens that pulls
 /// the surroundings in along the bevel, a tint and a light rim. Runs only when the header
@@ -99,6 +99,148 @@ pub(crate) fn glass_panel(
             let index = y as usize * canvas.width + x as usize;
             canvas.pixels[index] = lerp_premul(canvas.pixels[index], out, coverage);
         }
+    }
+}
+
+/// The thin rim of light along the edge of glass drawn by [`glass_panel`], `top` along the top
+/// fading to `bottom` along the bottom. It follows exactly the glass's own outline (the
+/// renderer's rim follows a squircle, which leaves a capsule's ends and a circle's rim off the
+/// glass's edge).
+pub(crate) fn glass_rim(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, top: u32, bottom: u32) {
+    let bounds = RenderClip::from_rect_f(RectF::new(
+        rect.x - 1.5,
+        rect.y - 1.5,
+        rect.width + 3.0,
+        rect.height + 3.0,
+    ))
+    .intersect(canvas.clip);
+    if bounds.is_empty() || rect.width <= 2.0 || rect.height <= 2.0 {
+        return;
+    }
+    let radius = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
+    // Inside this, a pixel is further than the rim's width from the edge.
+    let (keep_x, keep_y) = (rect.width * 0.5 - radius.max(3.0), rect.height * 0.5 - 3.0);
+    for y in bounds.y0..bounds.y1 {
+        let py = y as f32 + 0.5;
+        let color = mix_argb(top, bottom, (py - rect.y) / rect.height);
+        if color >> 24 == 0 {
+            continue;
+        }
+        let dy = (py - rect.center_y()).abs();
+        for x in bounds.x0..bounds.x1 {
+            let px = x as f32 + 0.5;
+            if (px - rect.center_x()).abs() < keep_x && dy < keep_y {
+                continue;
+            }
+            let (d, _, _) = rounded_rect_sdf(px, py, rect, radius);
+            let ring = (1.0 - ((d + 0.55).abs() / 0.85)).clamp(0.0, 1.0);
+            if ring > 0.0 {
+                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, ring)));
+            }
+        }
+    }
+}
+
+/// A card's pane of glass, kept as it was drawn while the card stays where it is. Drawing the
+/// whole card keeps the pane; repainting part of the card copies the kept pane back instead of
+/// blurring what lies under it again, which keeps a button on the card cheap to animate. Any
+/// other repaint draws the glass afresh and lets the kept pane go.
+///
+/// What lies under the card must not have changed when part of it is repainted: [`forget`]
+/// the pane while anything moves under it.
+///
+/// [`forget`]: GlassKeep::forget
+#[derive(Default)]
+pub(crate) struct GlassKeep {
+    kept: Option<KeptPane>,
+}
+
+/// A pane of glass as drawn: what it was drawn for, and its pixels over `region`.
+struct KeptPane {
+    key: PaneKey,
+    region: RenderClip,
+    pixels: Vec<u32>,
+}
+
+/// What a pane of glass was drawn for: its rectangle, corner, scale, tint, glass and frame.
+#[derive(Clone, Copy, PartialEq)]
+struct PaneKey {
+    rect: RectF,
+    radius: f32,
+    s: f32,
+    tint: u32,
+    glass: GlassProfile,
+    frame: (usize, usize),
+}
+
+impl GlassKeep {
+    /// [`glass_panel`], or the pane kept from when the card was last drawn whole.
+    pub(crate) fn panel(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        radius: f32,
+        s: f32,
+        glass: GlassProfile,
+        tint: u32,
+    ) {
+        let key = PaneKey {
+            rect,
+            radius,
+            s,
+            tint,
+            glass,
+            frame: (canvas.width, canvas.height),
+        };
+        let frame = RenderClip::from_rect_f(RectF::new(
+            0.0,
+            0.0,
+            canvas.width as f32,
+            canvas.height as f32,
+        ));
+        let region = RenderClip::from_rect_f(rect).intersect(frame);
+        let part = canvas.clip.intersect(region);
+        if part.is_empty() {
+            return;
+        }
+        let whole = part == region;
+        if !whole
+            && let Some(kept) = self
+                .kept
+                .as_ref()
+                .filter(|kept| kept.key == key && kept.region == region)
+        {
+            let kept_width = (region.x1 - region.x0) as usize;
+            let width = (part.x1 - part.x0) as usize;
+            for y in part.y0..part.y1 {
+                let from = (y - region.y0) as usize * kept_width + (part.x0 - region.x0) as usize;
+                let to = y as usize * canvas.width + part.x0 as usize;
+                canvas.pixels[to..to + width].copy_from_slice(&kept.pixels[from..from + width]);
+            }
+            return;
+        }
+        glass_panel(canvas, rect, radius, s, glass, tint);
+        self.kept = whole.then(|| {
+            let mut pixels = Vec::with_capacity(
+                (region.x1 - region.x0) as usize * (region.y1 - region.y0) as usize,
+            );
+            for y in region.y0..region.y1 {
+                let row = y as usize * canvas.width;
+                pixels.extend_from_slice(
+                    &canvas.pixels[row + region.x0 as usize..row + region.x1 as usize],
+                );
+            }
+            KeptPane {
+                key,
+                region,
+                pixels,
+            }
+        });
+    }
+
+    /// Lets the kept pane go: what lies under the card is changing.
+    pub(crate) fn forget(&mut self) {
+        self.kept = None;
     }
 }
 

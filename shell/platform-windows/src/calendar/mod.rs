@@ -43,7 +43,7 @@ use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::glass_button::ButtonPhysics;
 use crate::app_kit::glass_segmented::PillGlide;
 use crate::app_kit::glide::RectGlide;
-use crate::app_kit::paint::{inset_rect, lerp_premul, rounded_rect_sdf, with_alpha};
+use crate::app_kit::paint::{drop_shadow, inset_rect, lerp_premul, rounded_rect_sdf, with_alpha};
 use crate::app_kit::switch;
 use crate::app_kit::text_field::FieldEvent;
 use crate::app_kit::wallpaper::WallpaperProbe;
@@ -787,7 +787,8 @@ impl CardPop {
             }
             let k = rect.width / self.card().width.max(1.0);
             let s = (self.radius / 16.0).max(0.5);
-            canvas.draw_rounded_shadow(
+            drop_shadow(
+                &mut canvas,
                 rect,
                 self.radius * k,
                 28.0 * s,
@@ -1456,8 +1457,9 @@ impl CalendarApp {
         match outcome {
             EditorOutcome::Kept => {}
             EditorOutcome::Redraw => {
+                let card = self.open_card();
                 self.update_layout();
-                self.damage.mark(Damage::Pane);
+                self.repaint_card(card);
             }
             EditorOutcome::Save => self.close_alarm_editor(Close::Save),
             EditorOutcome::Cancel => self.close_alarm_editor(Close::Discard),
@@ -1534,8 +1536,9 @@ impl CalendarApp {
             self.press = Some(Press::Control(Hit::Alarm(target)));
             false
         };
+        let card = self.open_card();
         self.update_layout();
-        self.damage.mark(Damage::Pane);
+        self.repaint_card(card);
         capture
     }
 
@@ -1762,15 +1765,8 @@ impl CalendarApp {
         let old = self.state.hovered;
         if old != hover {
             self.state.hovered = hover;
-            for hit in [old, hover] {
-                if hit.is_some() {
-                    self.damage.mark(if in_sidebar(hit) {
-                        Damage::Sidebar
-                    } else {
-                        Damage::Pane
-                    });
-                }
-            }
+            self.mark_hit(old);
+            self.mark_hit(hover);
         }
         self.state.nav.hovered = match hover {
             Some(Hit::Nav(button)) => Some(button),
@@ -2178,7 +2174,7 @@ impl CalendarApp {
                 .as_mut()
                 .map(|open| open.editor.activate(EditorField::Delete));
             if let Some(outcome) = outcome {
-                self.editor_outcome(outcome);
+                self.editor_outcome(outcome, true);
             }
             return;
         }
@@ -2234,12 +2230,19 @@ impl CalendarApp {
         });
     }
 
-    fn editor_outcome(&mut self, outcome: EditorOutcome) {
+    /// What the editor's `outcome` asks for; `behind` says whether what changed shows behind
+    /// the card too (a new whole-day event's days and colour, in the week's strip).
+    fn editor_outcome(&mut self, outcome: EditorOutcome, behind: bool) {
         match outcome {
             EditorOutcome::Kept => {}
-            EditorOutcome::Redraw => {
+            EditorOutcome::Redraw if behind => {
                 self.update_layout();
                 self.damage.mark(Damage::Pane);
+            }
+            EditorOutcome::Redraw => {
+                let card = self.open_card();
+                self.update_layout();
+                self.repaint_card(card);
             }
             EditorOutcome::Save => self.close_editor(Close::Save),
             EditorOutcome::Cancel => self.close_editor(Close::Discard),
@@ -2256,11 +2259,14 @@ impl CalendarApp {
             return;
         };
         let was = open.editor.all_day;
+        let shown = |editor: &Editor| (editor.all_day, editor.calendar, editor.start, editor.end);
+        let before = shown(&open.editor);
         let outcome = act(&mut open.editor, &mut self.clipboard);
         if open.editor.all_day != was {
             self.switch.begin(Toggle::AllDay, was);
         }
-        self.editor_outcome(outcome);
+        let behind = shown(&open.editor) != before;
+        self.editor_outcome(outcome, behind);
     }
 
     /// The character of a text field of the editor nearest to `x`.
@@ -2761,7 +2767,7 @@ impl CalendarApp {
                 }
             }
             Some(Press::Switch) if self.switch.drag(x, switch::TRAVEL * s, s) => {
-                self.damage.mark(Damage::Pane);
+                self.mark_switch(self.switch.control);
             }
             _ => {}
         }
@@ -2855,13 +2861,7 @@ impl CalendarApp {
             return ask;
         }
         self.state.pressed = hit;
-        if hit.is_some() {
-            self.damage.mark(if in_sidebar(hit) {
-                Damage::Sidebar
-            } else {
-                Damage::Pane
-            });
-        }
+        self.mark_hit(hit);
         match hit {
             // The sidebar and the days select on press, as on macOS.
             Some(Hit::Section(section)) => self.show_section(section),
@@ -2956,8 +2956,9 @@ impl CalendarApp {
             self.press = Some(Press::Control(Hit::Editor(target)));
             false
         };
+        let card = self.open_card();
         self.update_layout();
-        self.damage.mark(Damage::Pane);
+        self.repaint_card(card);
         capture
     }
 
@@ -2970,11 +2971,7 @@ impl CalendarApp {
             self.damage.mark(Damage::Pane);
         }
         if let Some(was) = self.state.pressed.take() {
-            self.damage.mark(if in_sidebar(Some(was)) {
-                Damage::Sidebar
-            } else {
-                Damage::Pane
-            });
+            self.mark_hit(Some(was));
         }
         let hit = self.layout.hit(x, y);
         match press {
@@ -3449,25 +3446,30 @@ impl CalendarApp {
         }
     }
 
-    /// What to repaint while `hit`'s button moves: the button with room for its swell, shadow
-    /// and glass; on a card of glass, the whole card (it refracts what is around it).
+    /// What to repaint while `hit`'s button moves: the button with room for its swell, its
+    /// shadow and the surroundings its glass bends in. On an editor's card that is only part of
+    /// the card, whose own pane of glass the scene keeps and copies back.
     fn button_area(&self, hit: Hit) -> Option<RectF> {
-        let s = self.layout.scale;
-        match hit {
-            Hit::Editor(_) => self
-                .layout
-                .editor
-                .as_ref()
-                .map(|editor| inflate(editor.card, 24.0 * s)),
-            Hit::Alarm(AlarmHit::Field(_)) => self
-                .layout
-                .alarms
-                .as_ref()?
-                .editor
-                .as_ref()
-                .map(|card| inflate(card.card, 24.0 * s)),
-            _ => self.layout.rect_of(hit).map(|rect| inflate(rect, 20.0 * s)),
-        }
+        let rect = match hit {
+            Hit::Editor(EditorHit::Field(field)) => self.layout.editor.as_ref()?.field(field)?,
+            Hit::Alarm(AlarmHit::Field(field)) => {
+                self.layout.alarms.as_ref()?.editor.as_ref()?.field(field)?
+            }
+            _ => self.layout.rect_of(hit)?,
+        };
+        Some(inflate(rect, 20.0 * self.layout.scale))
+    }
+
+    /// Whether anything moves under the cards (a glide, a fade, a slide, a zoom, a card growing
+    /// open): then the open card's pane of glass is drawn afresh, not copied back.
+    fn backdrop_moves(&self) -> bool {
+        self.card_pop.is_some()
+            || self.selection.is_moving()
+            || self.mini_selection.is_moving()
+            || !self.fades.is_empty()
+            || self.mini_slide.is_some()
+            || self.slide.is_some()
+            || self.zoom.is_some()
     }
 
     /// Starts `rect` of the window, as it is now, fading out over what replaces it (in place of
@@ -3805,6 +3807,8 @@ impl CalendarApp {
             self.damage.mark(Damage::Lights);
         }
         self.lights_tick = self.lights_anim.is_animating().then_some(now);
+        // The switch lets go of its control as it comes to rest: its last frame repaints it too.
+        let moving = self.switch.control;
         let on = match self.switch.control {
             Some(Toggle::AllDay) => self.editor.as_ref().map(|open| open.editor.all_day),
             Some(Toggle::Snooze) => self.alarm_editor.as_ref().map(|editor| editor.snooze),
@@ -3815,7 +3819,7 @@ impl CalendarApp {
             None => None,
         };
         if self.switch.step(now, on) {
-            self.damage.mark(Damage::Pane);
+            self.mark_switch(moving);
         }
         self.state.switch_motion = self.switch.motion();
         if self.sidebar.step(now, &self.layout) {
@@ -3869,7 +3873,8 @@ impl CalendarApp {
 
     /// The buttons' springs and the view switcher's pill: they follow the pointer, and only
     /// what moves is repainted.
-    fn step_buttons(&mut self, now: Instant) {
+    /// Aims the buttons' springs at what is under the pointer and what is held.
+    fn sync_buttons(&mut self) {
         let hovered = self
             .state
             .hovered
@@ -3883,6 +3888,84 @@ impl CalendarApp {
             .filter(|&hit| hovered == Some(hit));
         self.buttons.set_hovered(hovered);
         self.buttons.set_pressed(pressed);
+    }
+
+    /// Marks what changes when the pointer comes onto or leaves `hit`, or presses or lets go
+    /// of it. A button on springs repaints itself as they move, so it only sets them off.
+    fn mark_hit(&mut self, hit: Option<Hit>) {
+        let Some(hit) = hit else {
+            return;
+        };
+        if animates(hit) {
+            self.sync_buttons();
+            return;
+        }
+        // On the open editor's card, only the card changes (a field's well, the focus).
+        let on_card = match hit {
+            Hit::Editor(_) => self.editor.is_some(),
+            Hit::Alarm(AlarmHit::Field(_) | AlarmHit::Previous(_) | AlarmHit::Card) => {
+                self.alarm_editor.is_some()
+            }
+            _ => false,
+        };
+        if on_card {
+            self.repaint_card(self.open_card());
+            return;
+        }
+        self.damage.mark(if in_sidebar(Some(hit)) {
+            Damage::Sidebar
+        } else {
+            Damage::Pane
+        });
+    }
+
+    /// The open editor's card: the event editor's or the alarm editor's.
+    fn open_card(&self) -> Option<RectF> {
+        if self.editor.is_some() {
+            Some(self.layout.editor.as_ref()?.card)
+        } else if self.alarm_editor.is_some() {
+            self.alarm_card()
+        } else {
+            None
+        }
+    }
+
+    /// Repaints what is on the open editor's card, which was `before` the change: its pane of
+    /// glass is copied back, not blurred again. A card that moved, grew or shrank repaints the
+    /// pane.
+    fn repaint_card(&mut self, before: Option<RectF>) {
+        match (before, self.open_card()) {
+            // Within its edge, so the scene sees part of the card and keeps its glass.
+            (Some(was), Some(card)) if was == card => self.damage_area(inset_rect(card, 1.0)),
+            _ => self.damage.mark(Damage::Pane),
+        }
+    }
+
+    /// Marks the switch of `control`, which is moving: only around it.
+    fn mark_switch(&mut self, control: Option<Toggle>) {
+        let rect = match control {
+            Some(Toggle::AllDay) => self
+                .layout
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.field(EditorField::AllDay)),
+            Some(Toggle::Snooze) => self
+                .layout
+                .alarms
+                .as_ref()
+                .and_then(|alarms| alarms.editor.as_ref())
+                .and_then(|card| card.field(AlarmField::Snooze)),
+            Some(Toggle::Alarm(id)) => self.layout.rect_of(Hit::Alarm(AlarmHit::Switch(id))),
+            None => None,
+        };
+        match rect {
+            Some(rect) => self.damage_area(inflate(rect, 20.0 * self.layout.scale)),
+            None => self.damage.mark(Damage::Pane),
+        }
+    }
+
+    fn step_buttons(&mut self, now: Instant) {
+        self.sync_buttons();
         // Each moving button repaints, the frame it comes to rest in too.
         let (mut area, mut pane) = (None::<RectF>, false);
         for hit in self.buttons.moving() {
@@ -4092,6 +4175,9 @@ impl CalendarApp {
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
         self.frame.resize(w * h, 0);
+        if self.backdrop_moves() {
+            self.scene.forget_card_glass();
+        }
         // A card about to grow open is drawn once as it will be, to carry it while it moves.
         let unseen = self
             .card_pop
@@ -4836,16 +4922,24 @@ mod tests {
     fn hover_marks_only_the_side_it_is_on_and_leaves_nothing_to_draw_at_rest() {
         let mut app = app_with(&[]);
         app.take_damage();
+        // A calendar's row eases its light in on springs, repainting only around itself.
         let row = center(app.layout.calendar_rows[0].rect);
         app.pointer_moved(row.0, row.1, NO_MODS);
-        assert_eq!(app.damage, Damage::Sidebar);
-        app.take_damage();
+        assert_eq!(app.damage, Damage::Clean);
+        assert!(app.needs_frame(false));
+        app.step_motion(Instant::now());
+        let area = app.take_damage().unwrap();
+        assert!(
+            (area.x as f32) < app.layout.pane.x && area.width < app.size.0 as i32 / 3,
+            "only around the row, in the sidebar: {area:?}"
+        );
+        settle(&mut app);
         let cell = center(app.layout.cell(TODAY).unwrap());
         app.pointer_moved(cell.0, cell.1, NO_MODS);
         assert_eq!(
             app.damage,
-            Damage::Full,
-            "left the sidebar, entered the page"
+            Damage::Pane,
+            "left the sidebar (its row fades on springs), entered the page"
         );
         app.take_damage();
         app.pointer_moved(cell.0 + 1.0, cell.1, NO_MODS);
@@ -5742,6 +5836,8 @@ mod tests {
         let one = app.layout.timers.as_ref().unwrap().composer.presets[0];
         click(&mut app, center(one));
         let id = app.data.timers[0].id;
+        // The shortcut's glass settles; then only the timer wakes the window.
+        settle(&mut app);
         app.take_damage();
         app.update_watch(false);
         // Its ring loses a pixel every few hundred milliseconds; its seconds, every second.
@@ -6036,6 +6132,84 @@ mod tests {
         let mut lights = Damage::Lights;
         lights.mark(Damage::Live);
         assert_eq!(lights, Damage::Full);
+    }
+
+    /// A glass button in an open editor eases, and is pressed, by repainting only around
+    /// the editor's card, and the frame those small repaints leave is the frame a whole
+    /// repaint draws: no lag from repainting the pane, and nothing left behind.
+    #[test]
+    fn an_editors_buttons_repaint_only_their_card_and_match_a_whole_frame() {
+        type Open = fn(&mut CalendarApp);
+        type Pick = fn(&CalendarApp) -> Option<shell_ui::RectF>;
+        let cases: [(Open, Pick, bool); 2] = [
+            (
+                |app| {
+                    app.show_section(Section::Alarms);
+                    app.new_alarm();
+                },
+                |app| {
+                    let editor = app.layout.alarms.as_ref()?.editor.as_ref()?;
+                    editor.field(AlarmField::Day(Weekday::Monday))
+                },
+                true,
+            ),
+            (
+                |app| app.new_event_at(Date::new(2026, 12, 16).at(14, 0)),
+                |app| app.layout.editor.as_ref()?.field(EditorField::Repeat),
+                false,
+            ),
+        ];
+        for (open, pick, click) in cases {
+            let mut app = app_with(&[]);
+            app.set_focused(true);
+            open(&mut app);
+            let start = Instant::now();
+            run_frames(&mut app, start);
+            let _ = app.take_damage();
+            let (w, h, _) = app.size;
+            let whole = ScreenRect::new(0, 0, w as i32, h as i32);
+            app.render(whole, true);
+            let card = app.open_card().expect("an editor is open");
+            let (x, y) = center(pick(&app).expect("the button is laid out"));
+            app.pointer_moved(x, y, NO_MODS);
+            if click {
+                app.pressed(x, y, NO_MODS, false);
+                app.released(x, y);
+            }
+            let reach = inflate(card, 24.0 * app.layout.scale);
+            let mut now = start + Duration::from_secs(5);
+            let mut frames = 0;
+            while app.needs_frame(false) {
+                now += Duration::from_millis(8);
+                app.step_motion(now);
+                if let Some(rect) = app.take_damage() {
+                    assert!(
+                        rect.x as f32 >= reach.x
+                            && rect.y as f32 >= reach.y
+                            && (rect.x + rect.width) as f32 <= reach.x + reach.width
+                            && (rect.y + rect.height) as f32 <= reach.y + reach.height,
+                        "{rect:?} reaches past the card {card:?}"
+                    );
+                    app.render(rect, true);
+                }
+                frames += 1;
+                assert!(frames < 400, "the buttons never came to rest");
+            }
+            assert!(frames > 1, "the button eased");
+            let partial = app.frame.clone();
+            app.render(whole, true);
+            let stale = partial
+                .iter()
+                .zip(&app.frame)
+                .filter(|&(a, b)| {
+                    (0..4).any(|byte| {
+                        let (a, b) = ((a >> (byte * 8)) & 0xFF, (b >> (byte * 8)) & 0xFF);
+                        a.abs_diff(b) > 3
+                    })
+                })
+                .count();
+            assert_eq!(stale, 0, "pixels the small repaints left behind");
+        }
     }
 
     /// Renders the Calendar offscreen to PNGs for visual review (no window is created):

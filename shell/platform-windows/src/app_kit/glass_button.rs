@@ -7,8 +7,8 @@ use finder_render::primitives::Canvas;
 use shell_core::GlassProfile;
 use shell_ui::RectF;
 
-use super::glass::glass_panel;
-use super::paint::with_alpha;
+use super::glass::{glass_panel, glass_rim};
+use super::paint::{drop_shadow, mix_argb as mix, with_alpha};
 use super::palette::Palette;
 use super::spring;
 
@@ -52,16 +52,6 @@ pub(crate) const fn destructive_red(dark: bool) -> u32 {
     if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
 }
 
-/// Mixes two straight-alpha colours, their alpha too.
-fn mix(from: u32, to: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    [24u32, 16, 8, 0].iter().fold(0, |out, &shift| {
-        let a = ((from >> shift) & 0xFF) as f32;
-        let b = ((to >> shift) & 0xFF) as f32;
-        out | (((a + (b - a) * t).round() as u32) << shift)
-    })
-}
-
 /// How much a button grows, in pixels each way, for `amount` (1 = a full press).
 fn swell(rect: RectF, amount: f32, s: f32) -> (f32, f32) {
     let dw = (rect.width * 0.09).min(5.0 * s) * amount;
@@ -101,30 +91,36 @@ pub(crate) fn draw_glass_button(
     );
     let radius = (radius + dh.min(dw)).clamp(0.0, drawn.width.min(drawn.height) * 0.5);
 
-    let red = destructive_red(dark);
-    let tint = match look.tone {
-        ButtonTone::Plain => {
-            let lit = if dark { 0x2E_FFFFFF } else { 0x8C_FFFFFF };
-            mix(palette.glass_tint, lit, hover)
-        }
+    // A destructive button is glass with a red cast. `cast` is the colour of coloured glass and
+    // `amount` how much of it there is (none on clear or accent glass).
+    let tone = match look.tone {
+        ButtonTone::Destructive => ButtonTone::Tinted(destructive_red(dark)),
+        tone => tone,
+    };
+    let (cast, amount) = match tone {
+        ButtonTone::Tinted(color) => (color | 0xFF00_0000, (color >> 24) as f32 / 255.0),
+        _ => (0xFF_FFFFFF, 0.0),
+    };
+    let clear = mix(
+        palette.glass_tint,
+        if dark { 0x2E_FFFFFF } else { 0x8C_FFFFFF },
+        hover,
+    );
+    let tint = match tone {
         ButtonTone::Prominent => {
             let base = with_alpha(palette.blue, if dark { 0.86 } else { 0.9 });
             let lit = with_alpha(palette.blue_hover, if dark { 0.9 } else { 0.94 });
             mix(base, lit, hover)
         }
-        ButtonTone::Destructive => with_alpha(
-            red,
-            (if dark { 0.22 } else { 0.13 }) + (if dark { 0.1 } else { 0.08 }) * hover,
-        ),
-        ButtonTone::Tinted(color) => {
-            let lit = if dark { 0x2E_FFFFFF } else { 0x8C_FFFFFF };
-            let clear = mix(palette.glass_tint, lit, hover);
-            let cast = with_alpha(
-                color | 0xFF00_0000,
-                (if dark { 0.26 } else { 0.18 }) + (if dark { 0.1 } else { 0.08 }) * hover,
-            );
-            mix(clear, cast, (color >> 24) as f32 / 255.0)
+        ButtonTone::Tinted(_) => {
+            let strength = if dark {
+                0.26 + 0.1 * hover
+            } else {
+                0.18 + 0.08 * hover
+            };
+            mix(clear, with_alpha(cast, strength), amount)
         }
+        _ => clear,
     };
     let tint = if look.dimmed {
         with_alpha(tint, 0.55)
@@ -134,7 +130,8 @@ pub(crate) fn draw_glass_button(
 
     // It floats a little higher under the pointer and settles into the page when held.
     let lift = (hover - held * 0.6).max(0.0);
-    canvas.draw_rounded_shadow(
+    drop_shadow(
+        canvas,
         drawn,
         radius,
         (4.0 + 3.0 * lift) * s,
@@ -142,30 +139,50 @@ pub(crate) fn draw_glass_button(
         with_alpha(palette.panel_shadow, 0.75 + 0.25 * lift),
     );
     // Held, the glass thickens: it bends its surroundings harder and its rim catches more light.
+    // Coloured glass keeps its colour out to its edge: it bends and lights its bevel less, so
+    // the bevel does not pull the page's white into a ring around the colour.
     let mut profile = glass;
-    profile.refraction_strength *= 1.0 + 0.7 * held;
-    profile.rim_light_intensity *= 1.0 + 0.35 * hover + 0.5 * held;
+    profile.refraction_strength *= (1.0 + 0.7 * held) * (1.0 - 0.6 * amount);
+    profile.rim_light_intensity *= (1.0 + 0.35 * hover + 0.5 * held) * (1.0 - 0.65 * amount);
     glass_panel(canvas, drawn, radius, s, profile, tint);
 
-    // Light gathers in the glass under the pointer, and more where it is held.
-    let glow = match (look.tone, dark) {
-        (ButtonTone::Plain, false) => with_alpha(palette.primary, 0.035 * hover + 0.06 * held),
-        (ButtonTone::Destructive, false) => with_alpha(red, 0.05 * held),
-        (ButtonTone::Tinted(color), false) => with_alpha(color | 0xFF00_0000, 0.05 * held),
-        (ButtonTone::Prominent, _) => with_alpha(0xFF_FFFFFF, 0.04 * hover + 0.07 * held),
-        _ => with_alpha(0xFF_FFFFFF, 0.06 * hover + 0.1 * held),
+    // Light gathers in the glass under the pointer, and more where it is held; coloured glass
+    // deepens in its own colour.
+    let glow = match tone {
+        ButtonTone::Prominent => with_alpha(0xFF_FFFFFF, 0.04 * hover + 0.07 * held),
+        ButtonTone::Tinted(_) if amount > 0.5 => with_alpha(cast, 0.05 * hover + 0.08 * held),
+        _ if dark => with_alpha(0xFF_FFFFFF, 0.06 * hover + 0.1 * held),
+        _ => with_alpha(palette.primary, 0.035 * hover + 0.06 * held),
     };
     if glow >> 24 != 0 {
         canvas.fill_rounded_rect(drawn, radius, glow);
     }
-    let (rim, rim_low) = match look.tone {
+    // The rim: white on accent glass; on coloured glass, a lighter and a deeper shade of its
+    // colour, never a white ring.
+    let (rim, rim_low) = match tone {
         ButtonTone::Prominent => (
             with_alpha(0xFF_FFFFFF, 0.42 + 0.15 * hover),
             with_alpha(0xFF_000000, 0.1),
         ),
-        _ => (palette.panel_rim, palette.panel_rim_low),
+        _ => {
+            let (top, low) = if dark {
+                (
+                    with_alpha(mix(cast, 0xFF_FFFFFF, 0.4), 0.5 + 0.15 * hover),
+                    with_alpha(cast, 0.3),
+                )
+            } else {
+                (
+                    with_alpha(mix(cast, 0xFF_FFFFFF, 0.6), 0.6),
+                    with_alpha(mix(cast, 0xFF_000000, 0.15), 0.3),
+                )
+            };
+            (
+                mix(palette.panel_rim, top, amount),
+                mix(palette.panel_rim_low, low, amount),
+            )
+        }
     };
-    canvas.stroke_rounded_rect_specular(drawn, radius, rim, rim_low);
+    glass_rim(canvas, drawn, radius, rim, rim_low);
     drawn
 }
 
@@ -551,5 +568,35 @@ mod tests {
             ),
             green
         );
+    }
+
+    #[test]
+    fn a_lifted_buttons_shadow_starts_right_under_it_with_no_pale_gap() {
+        let (w, h) = (120usize, 70usize);
+        let palette = Palette::new(&finder_core::FinderTheme::light(), false);
+        let rect = RectF::new(20.0, 16.0, 80.0, 28.0);
+        let page = 0xFF_F2F2F2u32;
+        let mut pixels = vec![page; w * h];
+        let mut canvas = Canvas::new(&mut pixels, w, h);
+        let look = ButtonLook {
+            tone: ButtonTone::Plain,
+            motion: ButtonMotion {
+                hover: 1.0,
+                press: 0.0,
+                pop: 0.0,
+            },
+            dimmed: false,
+        };
+        let glass = GlassProfile::default();
+        let drawn = draw_glass_button(&mut canvas, rect, 14.0, look, glass, &palette, false, 1.0);
+        let below = drawn.bottom().ceil() as usize;
+        for y in below..below + 3 {
+            let pixel = pixels[y * w + 60];
+            assert!(
+                (pixel & 0xFF) + 2 < (page & 0xFF),
+                "the row {} px under the button is shaded: {pixel:08X}",
+                y - below
+            );
+        }
     }
 }
