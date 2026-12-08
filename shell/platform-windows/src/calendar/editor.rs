@@ -90,6 +90,9 @@ pub(super) struct Editor {
     pub focus: EditorField,
     /// Showing "delete which?" in place of the buttons.
     pub confirm_delete: bool,
+    /// Where its card was moved to by hand, in DIPs from the window's corner: it stays there
+    /// while the editor is open.
+    pub placed: Option<(f32, f32)>,
     lang: Language,
     h24: bool,
 }
@@ -116,6 +119,7 @@ impl Editor {
             repeats: false,
             focus: EditorField::Title,
             confirm_delete: false,
+            placed: None,
             lang,
             h24,
         }

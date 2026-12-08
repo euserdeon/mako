@@ -26,7 +26,7 @@ use shell_ui::RectF;
 use crate::app_kit::chrome::{
     Lights, NavButton, NavState, blit_toolbar_icon, draw_nav_pill, draw_traffic_lights,
 };
-use crate::app_kit::glass::GlassKeep;
+use crate::app_kit::glass::{GlassKeep, glass_rim};
 use crate::app_kit::glass_button::{
     ButtonLook, ButtonMotion, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
 };
@@ -2525,28 +2525,13 @@ impl Scene {
         let dark = state.dark();
         let strings = view.strings;
         let radius = (16.0 * s).round();
-        // A wide, faint shadow under a tight one: the card floats over the month.
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            44.0 * s,
-            14.0 * s,
-            if dark { 0x50_000000 } else { 0x26_000000 },
-        );
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            7.0 * s,
-            1.5 * s,
-            if dark { 0x40_000000 } else { 0x1C_000000 },
-        );
+        card_shadow(canvas, card.card, radius, s, dark, false, 1.0);
         // A thick pane of glass: the month shows through as blurred colour, never as text.
         let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
         self.card_glass
             .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
-        canvas.stroke_rounded_rect_specular(
+        glass_rim(
+            canvas,
             card.card,
             radius,
             palette.panel_rim,
@@ -3019,26 +3004,12 @@ impl Scene {
         let dark = state.dark();
         let strings = view.strings;
         let radius = (18.0 * s).round();
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            48.0 * s,
-            16.0 * s,
-            if dark { 0x58_000000 } else { 0x2A_000000 },
-        );
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            7.0 * s,
-            1.5 * s,
-            if dark { 0x40_000000 } else { 0x1C_000000 },
-        );
+        card_shadow(canvas, card.card, radius, s, dark, true, 1.0);
         let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
         self.card_glass
             .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
-        canvas.stroke_rounded_rect_specular(
+        glass_rim(
+            canvas,
             card.card,
             radius,
             palette.panel_rim,
@@ -3319,6 +3290,42 @@ fn chooser_value(editor: &Editor, field: EditorField, view: &View<'_>) -> (Strin
             Some(view.data.calendar_color(editor.calendar)),
         ),
     }
+}
+
+/// The shadows under an editor's card, `alpha` of them: a wide, faint one under a tight one,
+/// so the card floats over the page. The alarm editor's, a sheet over the pane, is deeper.
+pub(super) fn card_shadow(
+    canvas: &mut Canvas<'_>,
+    card: RectF,
+    radius: f32,
+    s: f32,
+    dark: bool,
+    alarm: bool,
+    alpha: f32,
+) {
+    let (spread, drop, wide) = match (alarm, dark) {
+        (true, true) => (48.0, 16.0, 0x58_000000),
+        (true, false) => (48.0, 16.0, 0x2A_000000),
+        (false, true) => (44.0, 14.0, 0x50_000000),
+        (false, false) => (44.0, 14.0, 0x26_000000),
+    };
+    let tight = if dark { 0x40_000000 } else { 0x1C_000000 };
+    drop_shadow(
+        canvas,
+        card,
+        radius,
+        spread * s,
+        drop * s,
+        with_alpha(wide, alpha),
+    );
+    drop_shadow(
+        canvas,
+        card,
+        radius,
+        7.0 * s,
+        1.5 * s,
+        with_alpha(tight, alpha),
+    );
 }
 
 #[cfg(test)]

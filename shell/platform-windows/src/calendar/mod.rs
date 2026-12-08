@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use finder_render::primitives::{Canvas, ClipRect as RenderClip};
+use finder_render::primitives::Canvas;
 use mako_chrome::{ChromeAction, ChromeAnimation};
 use shell_core::calendar::cities::City;
 use shell_core::calendar::{
@@ -43,7 +43,8 @@ use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::glass_button::ButtonPhysics;
 use crate::app_kit::glass_segmented::PillGlide;
 use crate::app_kit::glide::RectGlide;
-use crate::app_kit::paint::{drop_shadow, inset_rect, lerp_premul, rounded_rect_sdf, with_alpha};
+use crate::app_kit::paint::{inset_rect, rounded_rect_sdf};
+use crate::app_kit::sidebar::SidebarMotion;
 use crate::app_kit::switch;
 use crate::app_kit::text_field::FieldEvent;
 use crate::app_kit::wallpaper::WallpaperProbe;
@@ -68,7 +69,7 @@ use self::layout::{
 };
 use self::scene::{
     ClockView, DragView, MiniSlide, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates,
-    button_key,
+    button_key, card_shadow,
 };
 use self::stopwatch::{LAP_H, StopwatchHit, has_current_lap};
 use self::timeline::{SNAP_MINUTES, STRIP_LANES, scroll_to_minute};
@@ -482,6 +483,8 @@ enum Press {
     SearchText,
     /// The editor's switch: it can be dragged across.
     Switch,
+    /// The event editor's card between its controls, pressed at `(x, y)`: a drag moves it.
+    Card { x: f32, y: f32 },
     /// A timed event among the hours: a click opens it, a drag moves it, or, by its lower
     /// edge, changes when it ends.
     Block {
@@ -619,12 +622,15 @@ impl ZoomState {
             .min(ry + rh)
             .min(now.bottom().ceil().max(0.0) as usize);
         let (sx_scale, sy_scale) = (rw as f32 / now.width, rh as f32 / now.height);
+        // The column each pixel takes its colour from, worked out once for every row.
+        let columns: Vec<usize> = (x0..x1)
+            .map(|x| (((x as f32 + 0.5 - now.x) * sx_scale) as usize).min(rw - 1))
+            .collect();
         for y in y0..y1 {
             let sy = (((y as f32 + 0.5 - now.y) * sy_scale) as usize).min(rh - 1);
             let src_row = &self.pixels[sy * rw..(sy + 1) * rw];
-            let row = &mut frame[y * stride..(y + 1) * stride];
-            for (x, dst) in row.iter_mut().enumerate().take(x1).skip(x0) {
-                let sx = (((x as f32 + 0.5 - now.x) * sx_scale) as usize).min(rw - 1);
+            let row = &mut frame[y * stride + x0..y * stride + x1.max(x0)];
+            for (dst, &sx) in row.iter_mut().zip(&columns) {
                 *dst = over(src_row[sx], *dst, alpha);
             }
         }
@@ -646,7 +652,16 @@ struct CardPop {
     opening: bool,
     /// The veil the alarm editor lays over the pane, faded with the card.
     veil: Option<u32>,
-    shadow: u32,
+    /// Whose shadows it casts (the alarm editor's or the event editor's), and in which theme.
+    alarm: bool,
+    dark: bool,
+    scale: f32,
+    /// How far it is carried from where it rests, in whole pixels: the card dragged.
+    shift: (f32, f32),
+    /// The card over its own shadows, premultiplied, with `margin` pixels of shadow around
+    /// it: laid in one pass each frame.
+    sprite: Vec<u32>,
+    margin: usize,
     /// 0 = gone into its origin, 1 = open.
     progress: f32,
     velocity: f32,
@@ -674,7 +689,12 @@ impl CardPop {
             origin,
             opening,
             veil: None,
-            shadow: 0,
+            alarm: false,
+            dark: false,
+            scale: 1.0,
+            shift: (0.0, 0.0),
+            sprite: Vec::new(),
+            margin: 0,
             progress: if opening { 0.0 } else { 1.0 },
             velocity: 0.0,
             last: None,
@@ -705,6 +725,28 @@ impl CardPop {
                     .push(scale_premul(px, (0.5 - d).clamp(0.0, 1.0)));
             }
         }
+        self.build_sprite();
+    }
+
+    /// Draws the card's shadows once, as they are at rest, and lays the card over them.
+    fn build_sprite(&mut self) {
+        let (_, _, w, h) = self.region;
+        let m = (52.0 * self.scale).ceil() as usize;
+        let (sw, sh) = (w + 2 * m, h + 2 * m);
+        let mut sprite = vec![0u32; sw * sh];
+        {
+            let mut canvas = Canvas::new(&mut sprite, sw, sh);
+            let card = RectF::new(m as f32, m as f32, w as f32, h as f32);
+            let (s, dark, alarm) = (self.scale, self.dark, self.alarm);
+            card_shadow(&mut canvas, card, self.radius, s, dark, alarm, 1.0);
+        }
+        for (y, src) in self.pixels.chunks_exact(w.max(1)).enumerate().take(h) {
+            let row = &mut sprite[(y + m) * sw + m..(y + m) * sw + m + w];
+            for (dst, &px) in row.iter_mut().zip(src) {
+                *dst = over(px, *dst, 256);
+            }
+        }
+        (self.sprite, self.margin) = (sprite, m);
     }
 
     /// Advances to `now`; `false` once it is open, or gone.
@@ -748,8 +790,8 @@ impl CardPop {
         let card = self.card();
         let (ox, oy) = self.origin;
         let rect = RectF::new(
-            ox + (card.x - ox) * sx,
-            oy + (card.y - oy) * sy,
+            ox + (card.x - ox) * sx + self.shift.0,
+            oy + (card.y - oy) * sy + self.shift.1,
             (card.width * sx).max(1.0),
             (card.height * sy).max(1.0),
         );
@@ -763,10 +805,16 @@ impl CardPop {
 
     /// What it covers now and at rest, with room for its shadow.
     fn bounds(&self, s: f32) -> RectF {
-        inflate(union(self.card(), self.placed().0), 48.0 * s)
+        inflate(union(self.card(), self.placed().0), 52.0 * s)
     }
 
-    /// Lays the card (its veil and shadow first) over `frame`, `w` by `h`, inside `clip`.
+    /// What it covers where it is now, with room for its shadow.
+    fn placed_bounds(&self, s: f32) -> RectF {
+        inflate(self.placed().0, 52.0 * s)
+    }
+
+    /// Lays the card over `frame`, `w` by `h`, inside `clip`: its veil first, then its
+    /// shadows and itself, in one pass, scaled as it is.
     fn composite(&self, frame: &mut [u32], w: usize, h: usize, clip: ScreenRect, pane: RectF) {
         let (rect, alpha) = self.placed();
         if alpha <= 0.0 {
@@ -778,45 +826,85 @@ impl CardPop {
             clip.width as f32,
             clip.height as f32,
         );
-        {
-            let mut whole = Canvas::new(frame, w, h);
-            let mut canvas = whole.with_clip(RenderClip::from_rect_f(clip_rect));
-            if let Some(veil) = self.veil {
-                let mut veiled = canvas.with_clip(RenderClip::from_rect_f(pane));
-                veiled.fill_rect(pane, with_alpha(veil, alpha));
-            }
-            let k = rect.width / self.card().width.max(1.0);
-            let s = (self.radius / 16.0).max(0.5);
-            drop_shadow(
-                &mut canvas,
-                rect,
-                self.radius * k,
-                28.0 * s,
-                9.0 * s,
-                with_alpha(self.shadow, alpha),
-            );
+        if let Some(veil) = self.veil {
+            let shade = ((veil >> 24) as f32 * alpha).round() as u32;
+            fill_shade(frame, w, h, intersect(pane, clip_rect), shade);
         }
         let (_, _, rw, rh) = self.region;
-        if self.pixels.len() != rw * rh || rw == 0 || rh == 0 {
+        let m = self.margin;
+        let (sw, sh) = (rw + 2 * m, rh + 2 * m);
+        if self.sprite.len() != sw * sh || rw == 0 || rh == 0 {
             return;
         }
-        let x0 = (clip.x.max(0) as f32).max(rect.x.floor()).max(0.0) as usize;
-        let y0 = (clip.y.max(0) as f32).max(rect.y.floor()).max(0.0) as usize;
-        let x1 = ((clip.x + clip.width).max(0) as usize)
-            .min(rect.right().ceil().max(0.0) as usize)
-            .min(w);
-        let y1 = ((clip.y + clip.height).max(0) as usize)
-            .min(rect.bottom().ceil().max(0.0) as usize)
-            .min(h);
-        let (scale_x, scale_y) = (rw as f32 / rect.width, rh as f32 / rect.height);
-        let strength = (alpha * 256.0) as u32;
+        // The shadows grow and shrink with the card.
+        let (kx, ky) = (rect.width / rw as f32, rect.height / rh as f32);
+        let sprite = RectF::new(
+            rect.x - m as f32 * kx,
+            rect.y - m as f32 * ky,
+            sw as f32 * kx,
+            sh as f32 * ky,
+        );
+        let x0 = clip_rect.x.max(sprite.x.floor()).max(0.0) as usize;
+        let y0 = clip_rect.y.max(sprite.y.floor()).max(0.0) as usize;
+        let x1 = (clip_rect.right().min(sprite.right().ceil()).max(0.0) as usize).min(w);
+        let y1 = (clip_rect.bottom().min(sprite.bottom().ceil()).max(0.0) as usize).min(h);
+        let strength = (alpha * 256.0).round() as u32;
+        // At its own size and on whole pixels (at rest, or carried), it is copied as it is.
+        let exact = kx == 1.0 && ky == 1.0 && sprite.x.fract() == 0.0 && sprite.y.fract() == 0.0;
+        // Where each column falls in the sprite, and how far between two of its pixels.
+        let columns: Vec<(i64, u32)> = if exact {
+            Vec::new()
+        } else {
+            (x0..x1)
+                .map(|x| {
+                    let fx = (x as f32 + 0.5 - sprite.x) / kx - 0.5;
+                    let left = fx.floor();
+                    (left as i64, ((fx - left) * 256.0) as u32)
+                })
+                .collect()
+        };
         for y in y0..y1 {
-            let fy = (y as f32 + 0.5 - rect.y) * scale_y - 0.5;
-            for x in x0..x1 {
-                let fx = (x as f32 + 0.5 - rect.x) * scale_x - 0.5;
-                let px = bilinear(&self.pixels, rw, rh, fx, fy);
+            let row = &mut frame[y * w..(y + 1) * w];
+            if exact {
+                let sy = y as i64 - sprite.y as i64;
+                if !(0..sh as i64).contains(&sy) {
+                    continue;
+                }
+                let src = &self.sprite[sy as usize * sw..(sy as usize + 1) * sw];
+                for (x, dst) in row.iter_mut().enumerate().take(x1).skip(x0) {
+                    let sx = x as i64 - sprite.x as i64;
+                    if let Some(&px) = usize::try_from(sx).ok().and_then(|sx| src.get(sx))
+                        && px >> 24 != 0
+                    {
+                        *dst = over(px, *dst, strength);
+                    }
+                }
+                continue;
+            }
+            // Between pixels: each takes the four around where it falls, mixed.
+            let fy = (y as f32 + 0.5 - sprite.y) / ky - 0.5;
+            let top = fy.floor();
+            let (sy, ty) = (top as i64, ((fy - top) * 256.0) as u32);
+            let line = |sy: i64| {
+                usize::try_from(sy)
+                    .ok()
+                    .filter(|&sy| sy < sh)
+                    .map(|sy| &self.sprite[sy * sw..(sy + 1) * sw])
+            };
+            let (upper, lower) = (line(sy), line(sy + 1));
+            if upper.is_none() && lower.is_none() {
+                continue;
+            }
+            let tap = |line: Option<&[u32]>, sx: i64| {
+                line.zip(usize::try_from(sx).ok())
+                    .and_then(|(line, sx)| line.get(sx).copied())
+                    .unwrap_or(0)
+            };
+            for (dst, &(sx, tx)) in row[x0..x1.max(x0)].iter_mut().zip(&columns) {
+                let top = mix_packed(tap(upper, sx), tap(upper, sx + 1), tx);
+                let bottom = mix_packed(tap(lower, sx), tap(lower, sx + 1), tx);
+                let px = mix_packed(top, bottom, ty);
                 if px >> 24 != 0 {
-                    let dst = &mut frame[y * w + x];
                     *dst = over(px, *dst, strength);
                 }
             }
@@ -892,6 +980,7 @@ impl Fade {
         if keep <= 0.004 || stride == 0 || self.pixels.len() != rw * rh {
             return;
         }
+        let mix = (keep * 256.0).round() as u32;
         let rows = frame.len() / stride;
         let x0 = (clip.x.max(0) as usize).max(rx);
         let y0 = (clip.y.max(0) as usize).max(ry);
@@ -905,10 +994,73 @@ impl Fade {
             let old = &self.pixels[(y - ry) * rw..(y - ry + 1) * rw];
             for x in x0..x1 {
                 let dst = &mut frame[y * stride + x];
-                *dst = lerp_premul(*dst, old[x - rx], keep);
+                *dst = mix_packed(*dst, old[x - rx], mix);
             }
         }
     }
+}
+
+/// What a frame draws afresh, and the part of the window it shows: that, and what moves over
+/// the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameDamage {
+    show: ScreenRect,
+    draw: Option<ScreenRect>,
+}
+
+/// `r` in whole pixels inside a window `w` by `h`; `None` when none of it is.
+fn screen_rect(r: RectF, w: i32, h: i32) -> Option<ScreenRect> {
+    let (x0, y0) = (
+        (r.x.floor() as i32).clamp(0, w),
+        (r.y.floor() as i32).clamp(0, h),
+    );
+    let (x1, y1) = (
+        (r.right().ceil() as i32).clamp(0, w),
+        (r.bottom().ceil() as i32).clamp(0, h),
+    );
+    (x1 > x0 && y1 > y0).then(|| ScreenRect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The pixels of `rect` in `pixels` (`w` a row), row after row.
+fn rows_of(pixels: &[u32], w: usize, rect: ScreenRect) -> Vec<u32> {
+    let (x0, x1) = (
+        rect.x.max(0) as usize,
+        ((rect.x + rect.width).max(0) as usize).min(w),
+    );
+    let rows = pixels.len() / w.max(1);
+    let (y0, y1) = (
+        rect.y.max(0) as usize,
+        ((rect.y + rect.height).max(0) as usize).min(rows),
+    );
+    let mut out = Vec::with_capacity(x1.saturating_sub(x0) * y1.saturating_sub(y0));
+    for y in y0..y1 {
+        out.extend_from_slice(&pixels[y * w + x0..y * w + x1.max(x0)]);
+    }
+    out
+}
+
+/// Puts back what `rows_of` took from `rect`.
+fn put_rows(pixels: &mut [u32], w: usize, rect: ScreenRect, kept: &[u32]) {
+    let (x0, x1) = (
+        rect.x.max(0) as usize,
+        ((rect.x + rect.width).max(0) as usize).min(w),
+    );
+    let width = x1.saturating_sub(x0);
+    if width == 0 {
+        return;
+    }
+    let y0 = rect.y.max(0) as usize;
+    for (i, row) in kept.chunks_exact(width).enumerate() {
+        let y = y0 + i;
+        pixels[y * w + x0..y * w + x1].copy_from_slice(row);
+    }
+}
+
+fn union_screen(a: ScreenRect, b: ScreenRect) -> ScreenRect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    ScreenRect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 /// The small month's selected-day circle on its day's `cell`.
@@ -928,32 +1080,46 @@ fn scale_premul(px: u32, by: f32) -> u32 {
     })
 }
 
-/// `pixels` (`w` by `h`, premultiplied) sampled between pixels at `(fx, fy)`; clear outside.
-fn bilinear(pixels: &[u32], w: usize, h: usize, fx: f32, fy: f32) -> u32 {
-    if fx < -1.0 || fy < -1.0 || fx > w as f32 || fy > h as f32 {
-        return 0;
+/// `from` and `to` (premultiplied) mixed by `t`/256, the four channels at once.
+fn mix_packed(from: u32, to: u32, t: u32) -> u32 {
+    let t = t.min(256);
+    let keep = 256 - t;
+    let rb = (((from & 0x00FF_00FF) * keep + (to & 0x00FF_00FF) * t) >> 8) & 0x00FF_00FF;
+    let ag = (((from >> 8) & 0x00FF_00FF) * keep + ((to >> 8) & 0x00FF_00FF) * t) & 0xFF00_FF00;
+    rb | ag
+}
+
+/// Two channels held 16 bits apart, each held to 255.
+fn saturate_lanes(v: u32) -> u32 {
+    (v | (((v & 0x0100_0100) >> 8) * 0xFF)) & 0x00FF_00FF
+}
+
+/// Darkens `rect` of `frame` (`w` by `h`), as black at `shade`/255 laid over it.
+fn fill_shade(frame: &mut [u32], w: usize, h: usize, rect: RectF, shade: u32) {
+    if shade == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
     }
-    let (x0, y0) = (fx.floor(), fy.floor());
-    let (tx, ty) = (fx - x0, fy - y0);
-    let at = |x: f32, y: f32| -> u32 {
-        if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
-            0
-        } else {
-            pixels[y as usize * w + x as usize]
+    let x0 = (rect.x.floor().max(0.0) as usize).min(w);
+    let x1 = (rect.right().ceil().max(0.0) as usize).clamp(x0, w);
+    let y0 = (rect.y.floor().max(0.0) as usize).min(h);
+    let y1 = (rect.bottom().ceil().max(0.0) as usize).clamp(y0, h);
+    let black = shade.min(255) << 24;
+    for y in y0..y1 {
+        for px in &mut frame[y * w + x0..y * w + x1] {
+            *px = over(black, *px, 256);
         }
-    };
-    let (a, b, c, d) = (
-        at(x0, y0),
-        at(x0 + 1.0, y0),
-        at(x0, y0 + 1.0),
-        at(x0 + 1.0, y0 + 1.0),
-    );
-    [24u32, 16, 8, 0].iter().fold(0, |out, &shift| {
-        let channel = |px: u32| ((px >> shift) & 0xFF) as f32;
-        let top = channel(a) + (channel(b) - channel(a)) * tx;
-        let bottom = channel(c) + (channel(d) - channel(c)) * tx;
-        out | (((top + (bottom - top) * ty).round().clamp(0.0, 255.0) as u32) << shift)
-    })
+    }
+}
+
+/// The part `a` and `b` share; empty (no width or height) when they do not meet.
+fn intersect(a: RectF, b: RectF) -> RectF {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    RectF::new(
+        x,
+        y,
+        (a.right().min(b.right()) - x).max(0.0),
+        (a.bottom().min(b.bottom()) - y).max(0.0),
+    )
 }
 
 /// Whether `hit` is a button that bounces as it turns something on or off: a day of the alarm
@@ -979,17 +1145,19 @@ fn union(a: RectF, b: RectF) -> RectF {
     )
 }
 
-/// `src` (premultiplied) at `alpha`/256 over `dst`.
+/// `src` (premultiplied) at `alpha`/256 over `dst`, the four channels at once.
 fn over(src: u32, dst: u32, alpha: u32) -> u32 {
-    let src_a = ((src >> 24) * alpha) >> 8;
-    let keep = 255 - src_a;
-    let mut out = 0;
-    for shift in [24u32, 16, 8, 0] {
-        let s = (((src >> shift) & 0xFF) * alpha) >> 8;
-        let d = ((dst >> shift) & 0xFF) * keep / 255;
-        out |= (s + d).min(255) << shift;
+    let alpha = alpha.min(256);
+    let (mut s_rb, mut s_ag) = (src & 0x00FF_00FF, (src >> 8) & 0x00FF_00FF);
+    if alpha < 256 {
+        s_rb = ((s_rb * alpha) >> 8) & 0x00FF_00FF;
+        s_ag = ((s_ag * alpha) >> 8) & 0x00FF_00FF;
     }
-    out
+    // What of `dst` shows through: all of it under a clear pixel.
+    let keep = 256 - (s_ag >> 16);
+    let d_rb = (((dst & 0x00FF_00FF) * keep) >> 8) & 0x00FF_00FF;
+    let d_ag = ((((dst >> 8) & 0x00FF_00FF) * keep) >> 8) & 0x00FF_00FF;
+    saturate_lanes(s_rb + d_rb) | (saturate_lanes(s_ag + d_ag) << 8)
 }
 
 struct OpenEditor {
@@ -1064,6 +1232,13 @@ struct CalendarApp {
     area: Option<RectF>,
     /// An editor's card growing open or shrinking shut.
     card_pop: Option<CardPop>,
+    /// The event editor's card carried under the pointer: drawn once, moved as pixels.
+    card_drag: Option<CardPop>,
+    /// The page as drawn, under what moves over it (a card on its way, a fade, a zoom): those
+    /// are laid over a copy of it, so the page is not drawn again while they move.
+    base: Vec<u32>,
+    /// Part of the window where only what moves over the page changed.
+    overlay: Option<RectF>,
     /// The selected day's tile on the month, and its circle on the small month.
     selection: RectGlide<Date>,
     mini_selection: RectGlide<Date>,
@@ -1200,6 +1375,9 @@ impl CalendarApp {
             pill: PillGlide::default(),
             area: None,
             card_pop: None,
+            card_drag: None,
+            base: Vec::new(),
+            overlay: None,
             selection: RectGlide::default(),
             mini_selection: RectGlide::default(),
             fades: Vec::new(),
@@ -1331,6 +1509,7 @@ impl CalendarApp {
             }
             _ => {
                 let mut pop = CardPop::new(card, radius, origin, opening);
+                (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
                 if !opening {
                     // The card as it is on screen now.
                     let (w, h, _) = self.size;
@@ -1344,12 +1523,7 @@ impl CalendarApp {
         };
         pop.origin = origin;
         pop.veil = alarm.then_some(if dark { 0x38_000000 } else { 0x14_000000 });
-        pop.shadow = match (alarm, dark) {
-            (true, true) => 0x58_000000,
-            (true, false) => 0x2A_000000,
-            (false, true) => 0x50_000000,
-            (false, false) => 0x26_000000,
-        };
+        (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
         let bounds = pop.bounds(s);
         self.card_pop = Some(pop);
         if alarm {
@@ -2101,7 +2275,7 @@ impl CalendarApp {
     fn open_editor(&mut self, editor: Editor, anchor: Date) {
         self.switch = SwitchPhysics::default();
         self.state.switch_motion = None;
-        self.state.keyboard_focus = None;
+        let focused = self.state.keyboard_focus.take().is_some();
         self.state.drag = None;
         self.state.time_drag = None;
         self.press = None;
@@ -2119,7 +2293,9 @@ impl CalendarApp {
         }
         self.editor = Some(OpenEditor { editor, anchor });
         self.update_layout();
-        self.damage = Damage::Full;
+        // The sidebar changes only when a focus ring left it.
+        self.damage
+            .mark(if focused { Damage::Full } else { Damage::Pane });
         if let Some((card, origin)) = self.editor_card() {
             self.begin_pop(card, origin, true);
         }
@@ -2186,6 +2362,7 @@ impl CalendarApp {
     }
 
     fn close_editor(&mut self, how: Close) {
+        self.drop_card();
         if let Some((card, origin)) = self.editor_card() {
             self.begin_pop(card, origin, false);
         }
@@ -2228,6 +2405,68 @@ impl CalendarApp {
         } else {
             Close::Save
         });
+    }
+
+    /// Carries the event editor's card `(dx, dy)` from where it rests, kept inside the window.
+    /// It is drawn once and moved as pixels, so it keeps up with the pointer.
+    fn drag_card(&mut self, dx: f32, dy: f32) {
+        let s = self.layout.scale;
+        let Some(card) = self.layout.editor.as_ref().map(|layout| layout.card) else {
+            return;
+        };
+        if self.editor.is_none() || self.card_pop.is_some() {
+            return;
+        }
+        let (w, h, _) = self.size;
+        if self.card_drag.is_none() {
+            if self.frame.len() != (w * h) as usize {
+                return;
+            }
+            let origin = (card.center_x(), card.center_y());
+            let mut drag = CardPop::new(card, (16.0 * s).round(), origin, true);
+            (drag.progress, drag.dark, drag.scale) = (1.0, self.state.dark(), s);
+            drag.capture(&self.frame, w as usize);
+            // The page where it rested is drawn again, without it.
+            self.damage_area(drag.bounds(s));
+            self.card_drag = Some(drag);
+        }
+        let margin = (12.0 * s).round();
+        let reach = |from: f32, size: f32, room: f32| {
+            let low = margin - from;
+            (low, (room - margin - size - from).max(low))
+        };
+        let (low_x, high_x) = reach(card.x, card.width, w as f32);
+        let (low_y, high_y) = reach(card.y, card.height, h as f32);
+        let shift = (
+            dx.clamp(low_x, high_x).round(),
+            dy.clamp(low_y, high_y).round(),
+        );
+        if let Some(drag) = &mut self.card_drag
+            && drag.shift != shift
+        {
+            let before = drag.placed_bounds(s);
+            drag.shift = shift;
+            let after = drag.placed_bounds(s);
+            self.compose_area(union(before, after));
+        }
+    }
+
+    /// Sets the carried card down where it is: the editor stays there while it is open.
+    fn drop_card(&mut self) {
+        let Some(drag) = self.card_drag.take() else {
+            return;
+        };
+        let s = self.layout.scale;
+        let rect = drag.placed().0;
+        if let Some(open) = self.editor.as_mut() {
+            open.editor.placed = Some((rect.x / s, rect.y / s));
+        }
+        self.update_layout();
+        // Where it was carried, the card itself is drawn again.
+        self.damage_area(drag.placed_bounds(s));
+        if let Some(card) = self.open_card() {
+            self.damage_area(inflate(card, 52.0 * s));
+        }
     }
 
     /// What the editor's `outcome` asks for; `behind` says whether what changed shows behind
@@ -2769,9 +3008,19 @@ impl CalendarApp {
             Some(Press::Switch) if self.switch.drag(x, switch::TRAVEL * s, s) => {
                 self.mark_switch(self.switch.control);
             }
+            Some(Press::Card {
+                x: from_x,
+                y: from_y,
+            }) => {
+                let far = (x - from_x).abs().max((y - from_y).abs()) > DRAG_SLOP * s;
+                if self.card_drag.is_some() || far {
+                    self.drag_card(x - from_x, y - from_y);
+                }
+            }
             _ => {}
         }
-        if self.state.drag.is_none() && self.state.time_drag.is_none() {
+        // A card carried over the page hovers nothing under it.
+        if self.state.drag.is_none() && self.state.time_drag.is_none() && self.card_drag.is_none() {
             let hover = self.layout.hit(x, y);
             self.set_hovered(hover);
             // In the picker, the city under the pointer is the one Enter adds.
@@ -2821,7 +3070,7 @@ impl CalendarApp {
         if self.editor.is_some() {
             match hit {
                 Some(Hit::Editor(target)) => {
-                    ask.capture = self.editor_pressed(target, x, mods, double)
+                    ask.capture = self.editor_pressed(target, (x, y), mods, double)
                 }
                 // The second press of the double click that opened the editor.
                 _ if double => {}
@@ -2923,12 +3172,16 @@ impl CalendarApp {
     fn editor_pressed(
         &mut self,
         target: EditorHit,
-        x: f32,
+        (x, y): (f32, f32),
         mods: WinModifiers,
         double: bool,
     ) -> bool {
         let field = match target {
-            EditorHit::Card => return false,
+            // Between its controls, the card can be picked up and moved.
+            EditorHit::Card => {
+                self.press = Some(Press::Card { x, y });
+                return true;
+            }
             EditorHit::Field(field) | EditorHit::Previous(field) => field,
         };
         let index = self.field_index(field, x);
@@ -3018,6 +3271,10 @@ impl CalendarApp {
             Some(
                 Press::Text(_) | Press::AlarmText(_) | Press::ComposerText(_) | Press::SearchText,
             ) => ask.release = true,
+            Some(Press::Card { .. }) => {
+                ask.release = true;
+                self.drop_card();
+            }
             Some(Press::Switch) if self.switch.control == Some(Toggle::Snooze) => {
                 ask.release = true;
                 let decided = self.switch.release();
@@ -3070,6 +3327,7 @@ impl CalendarApp {
     /// The pointer was taken away mid-press (another window, Alt+Tab).
     fn press_cancelled(&mut self) {
         self.press = None;
+        self.drop_card();
         self.switch.cancel();
         self.state.nav.pressed = None;
         let dragged = self.state.drag.take().is_some() | self.state.time_drag.take().is_some();
@@ -3544,8 +3802,9 @@ impl CalendarApp {
         }
         if !self.fades.is_empty() {
             for fade in &mut self.fades {
+                // What it fades over is drawn already: only the fade is laid again.
                 let rect = fade.rect();
-                self.area = Some(self.area.map_or(rect, |area| union(area, rect)));
+                self.overlay = Some(self.overlay.map_or(rect, |area| union(area, rect)));
                 let _ = fade.step(now);
             }
             self.fades
@@ -3556,6 +3815,42 @@ impl CalendarApp {
     /// Adds `rect` to what is repainted next.
     fn damage_area(&mut self, rect: RectF) {
         self.area = Some(self.area.map_or(rect, |area| union(area, rect)));
+    }
+
+    /// Adds `rect` to what is shown again next, where only what moves over the page changed:
+    /// it is laid over the page as drawn.
+    fn compose_area(&mut self, rect: RectF) {
+        self.overlay = Some(self.overlay.map_or(rect, |area| union(area, rect)));
+    }
+
+    /// The strip of the sidebar its gliding pills cover, `before` and `after` a step; `None`
+    /// while the selection has no place yet.
+    fn pill_band(&self, before: SidebarMotion, after: SidebarMotion) -> Option<RectF> {
+        let model = self.layout.section_rows.first()?.rect;
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        for motion in [before, after] {
+            let selection = motion.selection_y?;
+            let hover = (motion.hover_alpha > 0.0).then_some(motion.hover_y);
+            for y in std::iter::once(selection).chain(hover) {
+                (top, bottom) = (top.min(y), bottom.max(y));
+            }
+        }
+        // A label turns white as a pill covers any of its row: the rows a pill touches are
+        // drawn whole.
+        let half = model.height * 1.5 + 2.0 * self.layout.scale;
+        Some(RectF::new(
+            0.0,
+            top - half,
+            self.layout.pane.x,
+            bottom - top + 2.0 * half,
+        ))
+    }
+
+    /// The window right of the sidebar, as `Damage::Pane` repaints it.
+    fn pane_rect(&self) -> RectF {
+        let (w, h, _) = self.size;
+        let x = self.layout.pane.x.floor().max(0.0);
+        RectF::new(x, 0.0, (w as f32 - x).max(0.0), h as f32)
     }
 
     /// A key in the Alarms section, with no editor open.
@@ -3775,6 +4070,7 @@ impl CalendarApp {
         // The leaving page was laid out for the old size, as was a card on its way.
         self.slide = None;
         self.card_pop = None;
+        self.card_drag = None;
         self.mini_slide = None;
         self.refresh();
         self.sidebar.snap(&self.layout);
@@ -3822,8 +4118,13 @@ impl CalendarApp {
             self.mark_switch(moving);
         }
         self.state.switch_motion = self.switch.motion();
+        let before = self.sidebar.motion();
         if self.sidebar.step(now, &self.layout) {
-            self.damage.mark(Damage::Sidebar);
+            // Only the strip the pills glide over is drawn again, not the whole sidebar.
+            match self.pill_band(before, self.sidebar.motion()) {
+                Some(band) => self.damage_area(band),
+                None => self.damage.mark(Damage::Sidebar),
+            }
         }
         self.state.sidebar = self.sidebar.motion();
         if let Some(slide) = &mut self.slide {
@@ -3836,7 +4137,8 @@ impl CalendarApp {
             if !zoom.step(now) {
                 self.zoom = None;
             }
-            self.damage.mark(Damage::Pane);
+            // The new page under it is drawn: only the old one moves.
+            self.compose_area(self.pane_rect());
         }
         self.step_buttons(now);
         if let Some(slide) = &mut self.mini_slide {
@@ -3858,15 +4160,18 @@ impl CalendarApp {
             let before = pop.bounds(s);
             let moving = pop.step(now);
             let area = union(before, pop.bounds(s));
-            let veiled = pop.veil.is_some();
+            let (veiled, opening) = (pop.veil.is_some(), pop.opening);
+            // The page under it stays as drawn: only the card (and its veil) moves over it.
+            let reach = if veiled { self.pane_rect() } else { area };
+            self.compose_area(reach);
             if !moving {
-                // At rest the editor itself is drawn again (or nothing, once it closed).
                 self.card_pop = None;
-            }
-            if veiled {
-                self.damage.mark(Damage::Pane);
-            } else {
-                self.damage_area(area);
+                // Open, the editor itself is drawn into the page.
+                if opening && veiled {
+                    self.damage.mark(Damage::Pane);
+                } else if opening {
+                    self.damage_area(area);
+                }
             }
         }
     }
@@ -4021,7 +4326,7 @@ impl CalendarApp {
 
     fn needs_paint(&self) -> bool {
         self.present_failures < PRESENT_ATTEMPTS
-            && (self.damage != Damage::Clean || self.area.is_some())
+            && (self.damage != Damage::Clean || self.area.is_some() || self.overlay.is_some())
     }
 
     /// Re-reads how bright the wallpaper is behind the sidebar.
@@ -4120,31 +4425,27 @@ impl CalendarApp {
     }
 
     /// The part of the window to redraw, when there is one.
+    #[cfg(test)]
     fn take_damage(&mut self) -> Option<ScreenRect> {
+        self.take_frame().map(|frame| frame.show)
+    }
+
+    /// What the next frame draws afresh and what it shows, when it changes anything.
+    fn take_frame(&mut self) -> Option<FrameDamage> {
         let (w, h, _) = self.size;
         let (w, h) = (w as i32, h as i32);
         let pane_x = self.layout.pane.x as i32;
-        let area = self.area.take().and_then(|r| {
-            let (x0, y0) = (
-                (r.x.floor() as i32).clamp(0, w),
-                (r.y.floor() as i32).clamp(0, h),
-            );
-            let (x1, y1) = (
-                (r.right().ceil() as i32).clamp(0, w),
-                (r.bottom().ceil() as i32).clamp(0, h),
-            );
-            (x1 > x0 && y1 > y0).then(|| ScreenRect::new(x0, y0, x1 - x0, y1 - y0))
-        });
-        let damage = self.take_whole_damage(w, h, pane_x);
-        match (damage, area) {
-            (Some(a), Some(b)) => {
-                let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-                let x1 = (a.x + a.width).max(b.x + b.width);
-                let y1 = (a.y + a.height).max(b.y + b.height);
-                Some(ScreenRect::new(x0, y0, x1 - x0, y1 - y0))
-            }
+        let area = self.area.take().and_then(|r| screen_rect(r, w, h));
+        let overlay = self.overlay.take().and_then(|r| screen_rect(r, w, h));
+        let draw = match (self.take_whole_damage(w, h, pane_x), area) {
+            (Some(a), Some(b)) => Some(union_screen(a, b)),
             (damage, area) => damage.or(area),
-        }
+        };
+        let show = match (draw, overlay) {
+            (Some(a), Some(b)) => union_screen(a, b),
+            (draw, overlay) => draw.or(overlay)?,
+        };
+        Some(FrameDamage { show, draw })
     }
 
     /// The part of the window `damage` names, taking it.
@@ -4170,36 +4471,74 @@ impl CalendarApp {
         })
     }
 
-    /// Draws `rect` of the window into the frame.
+    /// Draws `rect` of the window into the frame, all of it afresh.
+    #[cfg(test)]
     fn render(&mut self, rect: ScreenRect, backdrop: bool) {
+        let frame = FrameDamage {
+            show: rect,
+            draw: Some(rect),
+        };
+        self.render_frame(frame, backdrop);
+    }
+
+    /// Draws what `damage` names afresh into the page, then lays what moves over the page on
+    /// a copy of it in the frame; returns the part of the window that changed.
+    fn render_frame(&mut self, damage: FrameDamage, backdrop: bool) -> ScreenRect {
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
+        let whole = ScreenRect::new(0, 0, w as i32, h as i32);
         self.frame.resize(w * h, 0);
+        let mut draw = damage.draw;
+        if self.base.len() != w * h {
+            // A page never drawn is drawn whole.
+            self.base.resize(w * h, 0);
+            draw = Some(whole);
+        }
         if self.backdrop_moves() {
             self.scene.forget_card_glass();
         }
-        // A card about to grow open is drawn once as it will be, to carry it while it moves.
+        // A card about to grow open is drawn once as it will be, to carry it while it moves;
+        // the page is drawn again without it, and it starts growing only now, from nothing,
+        // so the time this took is not a jump in its growth.
         let unseen = self
             .card_pop
             .as_ref()
             .filter(|pop| pop.opening && pop.pixels.is_empty())
             .map(CardPop::screen_region);
+        if let Some(rect) = draw {
+            let editors = self.card_pop.is_none() && self.card_drag.is_none();
+            self.draw_frame(rect, backdrop, editors);
+        }
         if let Some(region) = unseen {
+            // Drawn with the card on it to take the card, then put back as it was.
+            let kept = rows_of(&self.base, w, region);
             self.draw_frame(region, backdrop, true);
             if let Some(pop) = &mut self.card_pop {
-                pop.capture(&self.frame, w);
+                pop.capture(&self.base, w);
+                (pop.progress, pop.velocity, pop.last) = (0.0, 0.0, None);
             }
+            put_rows(&mut self.base, w, region, &kept);
+            draw = Some(draw.map_or(region, |draw| union_screen(draw, region)));
         }
-        self.draw_frame(rect, backdrop, self.card_pop.is_none());
+        let show = draw.map_or(damage.show, |draw| union_screen(draw, damage.show));
+        let x0 = show.x.clamp(0, w as i32) as usize;
+        let y0 = show.y.clamp(0, h as i32) as usize;
+        let x1 = (show.x + show.width).clamp(x0 as i32, w as i32) as usize;
+        let y1 = (show.y + show.height).clamp(y0 as i32, h as i32) as usize;
+        for row in (y0..y1).map(|y| y * w) {
+            self.frame[row + x0..row + x1].copy_from_slice(&self.base[row + x0..row + x1]);
+        }
+        let show = ScreenRect::new(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
         if let Some(zoom) = &self.zoom {
-            zoom.composite(&mut self.frame, w, rect);
+            zoom.composite(&mut self.frame, w, show);
         }
         for fade in &self.fades {
-            fade.composite(&mut self.frame, w, rect);
+            fade.composite(&mut self.frame, w, show);
         }
-        if let Some(pop) = &self.card_pop {
-            pop.composite(&mut self.frame, w, h, rect, self.layout.pane);
+        for card in [&self.card_pop, &self.card_drag].into_iter().flatten() {
+            card.composite(&mut self.frame, w, h, show, self.layout.pane);
         }
+        show
     }
 
     /// Draws `rect` of the window into the frame, the editors' cards too when `editors`.
@@ -4264,7 +4603,7 @@ impl CalendarApp {
             },
         };
         self.scene.draw(
-            &mut Canvas::new(&mut self.frame, w, h),
+            &mut Canvas::new(&mut self.base, w, h),
             &self.layout,
             &view,
             backdrop,
@@ -4281,7 +4620,7 @@ impl CalendarApp {
             return;
         }
         self.step_motion(Instant::now());
-        let Some(rect) = self.take_damage() else {
+        let Some(damage) = self.take_frame() else {
             return;
         };
         let dark = self.state.dark();
@@ -4289,7 +4628,7 @@ impl CalendarApp {
             window.set_dark_mode(dark);
             self.host_dark = dark;
         }
-        self.render(rect, window.has_glass_backdrop());
+        let rect = self.render_frame(damage, window.has_glass_backdrop());
         let (w, h, _) = self.size;
         match window.present_rects(w, h, &self.frame, &[rect]) {
             Ok(()) => self.present_failures = 0,
@@ -5544,6 +5883,183 @@ mod tests {
         run_frames(&mut app, now + Duration::from_secs(5));
         assert!(app.card_pop.is_none());
         assert!(!app.needs_frame(false));
+    }
+
+    /// Paints `app` frame by frame, as the window does, until it is still; returns what each
+    /// frame drew afresh into the page.
+    fn paint_frames(app: &mut CalendarApp, mut now: Instant) -> Vec<Option<ScreenRect>> {
+        let mut drawn = Vec::new();
+        while app.needs_frame(false) {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            if let Some(damage) = app.take_frame() {
+                drawn.push(damage.draw);
+                app.render_frame(damage, true);
+            }
+            assert!(
+                drawn.len() < 400,
+                "the window never stopped asking for frames"
+            );
+        }
+        drawn
+    }
+
+    /// The frame on show is the one a whole repaint draws: nothing left behind.
+    fn assert_matches_a_whole_repaint(app: &mut CalendarApp) {
+        let shown = app.frame.clone();
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        let stale: Vec<(usize, usize)> = shown
+            .iter()
+            .zip(&app.frame)
+            .enumerate()
+            .filter(|&(_, (a, b))| {
+                (0..4).any(|byte| ((a >> (byte * 8)) & 0xFF).abs_diff((b >> (byte * 8)) & 0xFF) > 3)
+            })
+            .map(|(i, _)| (i % w as usize, i / w as usize))
+            .collect();
+        let corners = stale.iter().fold(
+            (usize::MAX, usize::MAX, 0, 0),
+            |(x0, y0, x1, y1), &(x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+        );
+        assert!(
+            stale.is_empty(),
+            "{} pixels the frames left behind, in {corners:?}",
+            stale.len()
+        );
+    }
+
+    #[test]
+    fn a_card_grows_and_shrinks_over_the_page_drawn_once_and_lands_as_it_is_drawn() {
+        for alarm in [false, true] {
+            let mut app = app_with(&[]);
+            let day = Date::new(2026, 12, 16);
+            if alarm {
+                app.show_section(Section::Alarms);
+            } else {
+                app.select(day);
+            }
+            let start = Instant::now();
+            run_frames(&mut app, start);
+            let (w, h, _) = app.size;
+            app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+            let _ = app.take_frame();
+            if alarm {
+                app.new_alarm();
+            } else {
+                app.new_event(day);
+            }
+            // The first frame draws the page and takes the card: it has not grown yet, so the
+            // time that took is not a jump in its growth.
+            let now = start + Duration::from_secs(5);
+            app.step_motion(now);
+            let first = app.take_frame().unwrap();
+            assert!(first.draw.is_some());
+            app.render_frame(first, true);
+            assert_eq!(app.card_pop.as_ref().unwrap().progress, 0.0);
+            let drawn = paint_frames(&mut app, now);
+            let (last, moving) = drawn.split_last().unwrap();
+            assert!(
+                moving.iter().all(Option::is_none),
+                "alarm={alarm}: the page is drawn again while the card moves: {moving:?}"
+            );
+            assert!(last.is_some(), "landed, the editor is drawn into the page");
+            assert_matches_a_whole_repaint(&mut app);
+            // Shut, the page is drawn once without it and the card shrinks over it.
+            app.key(vk::ESCAPE, NO_MODS);
+            assert!(app.card_pop.is_some());
+            let drawn = paint_frames(&mut app, now + Duration::from_secs(5));
+            assert!(drawn[0].is_some());
+            assert!(
+                drawn[1..].iter().all(Option::is_none),
+                "alarm={alarm}: {drawn:?}"
+            );
+            assert_matches_a_whole_repaint(&mut app);
+        }
+    }
+
+    #[test]
+    fn a_section_fades_over_the_next_drawn_once_and_the_sidebar_redraws_only_its_pills() {
+        let mut app = app_with(&[]);
+        let start = Instant::now();
+        run_frames(&mut app, start);
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        let _ = app.take_frame();
+        app.show_section(Section::Alarms);
+        let drawn = paint_frames(&mut app, start + Duration::from_secs(5));
+        assert!(drawn[0].is_some());
+        let pane_x = app.layout.pane.x.ceil() as i32;
+        for rect in drawn[1..].iter().flatten() {
+            assert!(
+                rect.x + rect.width <= pane_x && rect.height < h as i32 / 3,
+                "only a strip of the sidebar is drawn while the pane fades: {rect:?}"
+            );
+        }
+        assert_matches_a_whole_repaint(&mut app);
+    }
+
+    #[test]
+    fn the_event_editors_card_is_carried_by_its_background_and_stays_where_it_is_put() {
+        let mut app = app_with(&[]);
+        let day = Date::new(2026, 12, 16);
+        app.select(day);
+        let start = Instant::now();
+        run_frames(&mut app, start);
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        app.new_event(day);
+        paint_frames(&mut app, start + Duration::from_secs(5));
+        let open = app.layout.editor.as_ref().unwrap();
+        let (card, save) = (open.card, open.field(EditorField::Save).unwrap());
+        let (x, y) = (card.x + 6.0, card.center_y());
+        assert_eq!(app.layout.hit(x, y), Some(Hit::Editor(EditorHit::Card)));
+        assert!(
+            app.pressed(x, y, NO_MODS, false).capture,
+            "held while it is carried"
+        );
+        // A wobble of the hand is a click, not a drag.
+        app.pointer_moved(x + 1.0, y, NO_MODS);
+        assert!(app.card_drag.is_none());
+        // Picked up: where it rested is drawn once, without it.
+        app.pointer_moved(x - 150.0, y - 40.0, NO_MODS);
+        assert!(app.card_drag.is_some());
+        let first = app.take_frame().unwrap();
+        assert!(first.draw.is_some());
+        app.render_frame(first, true);
+        // Carried, it is laid over the page as it was drawn: nothing is drawn again.
+        for step in 1..=10 {
+            app.pointer_moved(x - 150.0 - step as f32 * 5.0, y - 40.0, NO_MODS);
+            let frame = app.take_frame().unwrap();
+            assert_eq!(frame.draw, None);
+            app.render_frame(frame, true);
+        }
+        app.released(x - 200.0, y - 40.0);
+        assert!(app.card_drag.is_none());
+        let open = app.layout.editor.as_ref().unwrap();
+        assert_eq!((open.card.x, open.card.y), (card.x - 200.0, card.y - 40.0));
+        let moved = open.field(EditorField::Save).unwrap();
+        assert_eq!(
+            (moved.x, moved.y),
+            (save.x - 200.0, save.y - 40.0),
+            "its controls go with it"
+        );
+        let frame = app.take_frame().unwrap();
+        app.render_frame(frame, true);
+        assert_matches_a_whole_repaint(&mut app);
+        // Flung far off, it stays inside the window.
+        let card_now = app.layout.editor.as_ref().unwrap().card;
+        let (x, y) = (card_now.x + 6.0, card_now.center_y());
+        app.pressed(x, y, NO_MODS, false);
+        app.pointer_moved(x - 5000.0, y + 5000.0, NO_MODS);
+        app.released(x - 5000.0, y + 5000.0);
+        let kept = app.layout.editor.as_ref().unwrap().card;
+        assert!(kept.x >= 0.0 && kept.bottom() <= h as f32, "{kept:?}");
+        // Opened again, it is back by its day.
+        app.key(vk::ESCAPE, NO_MODS);
+        run_frames(&mut app, start + Duration::from_secs(20));
+        app.new_event(day);
+        assert_eq!(app.layout.editor.as_ref().unwrap().card, card);
     }
 
     #[test]

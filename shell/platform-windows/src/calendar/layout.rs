@@ -1155,6 +1155,8 @@ fn editor_layout(
         None => pane.x + ((pane.width - card_w) * 0.5).round(),
     };
     let y = anchor.map_or((height - card_h) * 0.5, |cell| cell.y - (24.0 * s).round());
+    // Moved by hand, it stays where it was put (inside the window still).
+    let (x, y) = editor.placed.map_or((x, y), |(x, y)| (x * s, y * s));
     let x = x
         .clamp(margin, (width - card_w - margin).max(margin))
         .round();
