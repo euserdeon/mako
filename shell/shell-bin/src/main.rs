@@ -322,6 +322,12 @@ mod windows_app {
         Spotlight,
     }
 
+    /// Whether an animation tick renders the Dock: it moves, it moved on the last tick (the
+    /// settled frame), or something woke the Dock itself.
+    fn dock_needs_frame(dock_moving: bool, dock_was_moving: bool, dock_frame_owed: bool) -> bool {
+        dock_moving || dock_was_moving || dock_frame_owed
+    }
+
     struct DockApp {
         shell_pid: u32,
         config_path: PathBuf,
@@ -362,6 +368,11 @@ mod windows_app {
         menu_app_id: Option<String>,
         is_hovering: bool,
         is_animating: bool,
+        /// Something woke the Dock itself (not only the menu bar or a window settle): the next
+        /// tick renders it even if its springs are already at rest.
+        dock_frame_owed: bool,
+        /// The Dock moved on the last tick, so the tick after it lands the settled frame.
+        dock_was_moving: bool,
         hit_region_mode: HitRegionMode,
         anim_telemetry: DockAnimTelemetry,
         /// Every window open now, on every display (`my_windows` keeps the ones shown here).
@@ -638,6 +649,8 @@ mod windows_app {
                 menu_app_id: None,
                 is_hovering: false,
                 is_animating: false,
+                dock_frame_owed: false,
+                dock_was_moving: false,
                 hit_region_mode: HitRegionMode::Unset,
                 anim_telemetry: DockAnimTelemetry::new(),
                 windows,
@@ -1203,7 +1216,7 @@ mod windows_app {
                 }
             }
             if needs_anim {
-                self.wake_animation(window);
+                self.wake_bar_animation(window);
             }
         }
 
@@ -1706,7 +1719,15 @@ mod windows_app {
             }
         }
 
+        /// Wakes the animation loop for the Dock: the next tick renders it.
         fn wake_animation(&mut self, window: &mut LayeredDockWindow) {
+            self.dock_frame_owed = true;
+            self.wake_bar_animation(window);
+        }
+
+        /// Wakes the animation loop for the menu bar or a window settle only: a still Dock is
+        /// not rendered again on its ticks.
+        fn wake_bar_animation(&mut self, window: &mut LayeredDockWindow) {
             if !self.is_animating {
                 let now = Instant::now();
                 self.last_tick = now;
@@ -2132,7 +2153,16 @@ mod windows_app {
                             self.window_rect.height as u32,
                         ),
                     ) || sliding;
-                    self.render_and_present(window);
+                    // Only the Dock's own motion renders it: a tick that only the menu bar or a
+                    // window settle needs leaves a still Dock alone.
+                    if dock_needs_frame(
+                        dock_moving,
+                        self.dock_was_moving,
+                        std::mem::take(&mut self.dock_frame_owed),
+                    ) {
+                        self.render_and_present(window);
+                    }
+                    self.dock_was_moving = dock_moving;
                     let bar_moving =
                         self.top_bar
                             .step_and_present(dt, &self.theme, self.battery, &self.network);
@@ -2167,7 +2197,9 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::LiveFrameReady => {
-                    if !self.is_animating
+                    // While the Dock renders on ticks they present the backdrop; while only the
+                    // menu bar animates, the Dock's glass still follows what lies behind it.
+                    if (!self.is_animating || !self.dock_was_moving)
                         && let Err(error) = window.present_gpu_backdrop()
                     {
                         diag_log(&error.to_string());
@@ -2496,7 +2528,7 @@ mod windows_app {
                             .window_settle
                             .on_window_released(hwnd_raw, &bars, self.shell_pid)
                         {
-                            self.wake_animation(window);
+                            self.wake_bar_animation(window);
                         }
                     }
                     self.update_top_bar_window_context(window);
@@ -2564,7 +2596,7 @@ mod windows_app {
                         bar.present(&self.theme, self.battery, &self.network);
                     }
                     if wake {
-                        self.wake_animation(window);
+                        self.wake_bar_animation(window);
                     }
                 }
                 // Control Center's Appearance switch, applied at once while it stays open.
@@ -2587,7 +2619,7 @@ mod windows_app {
                         }
                     }
                     if wake {
-                        self.wake_animation(window);
+                        self.wake_bar_animation(window);
                     }
                 }
                 DockWindowEvent::MenuBarMouseLeave { monitor_idx } => {
@@ -2605,7 +2637,7 @@ mod windows_app {
                         bar.present(&self.theme, self.battery, &self.network);
                     }
                     if wake {
-                        self.wake_animation(window);
+                        self.wake_bar_animation(window);
                     }
                 }
                 DockWindowEvent::MenuBarClick {
@@ -2642,7 +2674,7 @@ mod windows_app {
                         bar.present(&self.theme, self.battery, &self.network);
                     }
                     if wake {
-                        self.wake_animation(window);
+                        self.wake_bar_animation(window);
                     }
                 }
                 DockWindowEvent::SpotlightHotkey => {
@@ -2870,7 +2902,7 @@ mod windows_app {
                 worker.request_basic_refresh();
             }
             if self.top_bar.any_animating() {
-                self.wake_animation(window);
+                self.wake_bar_animation(window);
             }
         }
     }
@@ -3212,5 +3244,31 @@ mod windows_app {
         // Its windows go into the main Dock again.
         app.icon_targets.remove_other(app.monitor.screen_rect);
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::dock_needs_frame;
+
+        #[test]
+        fn still_dock_is_not_rendered_for_bar_only_ticks() {
+            assert!(!dock_needs_frame(false, false, false));
+        }
+
+        #[test]
+        fn moving_dock_is_rendered() {
+            assert!(dock_needs_frame(true, false, false));
+            assert!(dock_needs_frame(true, true, false));
+        }
+
+        #[test]
+        fn settled_frame_lands_after_the_dock_stops() {
+            assert!(dock_needs_frame(false, true, false));
+        }
+
+        #[test]
+        fn dock_wake_owes_a_frame() {
+            assert!(dock_needs_frame(false, false, true));
+        }
     }
 }
