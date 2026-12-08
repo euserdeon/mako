@@ -26,7 +26,7 @@ use shell_ui::RectF;
 use crate::app_kit::chrome::{
     Lights, NavButton, NavState, blit_toolbar_icon, draw_nav_pill, draw_traffic_lights,
 };
-use crate::app_kit::glass::{GlassKeep, glass_rim};
+use crate::app_kit::glass::{Frost, GlassKeep, glass_rim};
 use crate::app_kit::glass_button::{
     ButtonLook, ButtonMotion, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
 };
@@ -374,6 +374,27 @@ impl Scene {
         self.card_glass.forget();
     }
 
+    /// Keeps `page`, `w` by `h`, blurred over `pane` for the card's glass to be drawn from while
+    /// it is carried over it; a page already held is kept.
+    pub fn hold_card_page(
+        &mut self,
+        page: &[u32],
+        (w, h): (usize, usize),
+        layout: &Layout,
+        view: &View<'_>,
+    ) {
+        if !self.card_glass.holds_page() {
+            let glass = view.state.appearance.glass;
+            let frost = Frost::under(page, w, h, layout.pane, layout.scale, glass);
+            self.card_glass.hold_page(frost);
+        }
+    }
+
+    /// The card's glass is drawn from what is under it again.
+    pub fn let_card_page_go(&mut self) {
+        self.card_glass.let_page_go();
+    }
+
     /// The text engine, for finding the character under the pointer in a field.
     pub fn text(&mut self) -> &mut TextEngine {
         &mut self.text
@@ -483,6 +504,35 @@ impl Scene {
         if !pane.clip.is_empty() {
             self.draw_pane(&mut pane, layout, view, &palette);
         }
+    }
+
+    /// The event editor's card alone over `frame`, inside `damage` and the pane: its glass
+    /// is drawn from what `frame` holds under it, so a card being carried shows what it is
+    /// over.
+    pub fn draw_editor_over(
+        &mut self,
+        frame: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        damage: ScreenRect,
+    ) {
+        let (Some(editor), Some(card)) = (view.editor, layout.editor.as_ref()) else {
+            return;
+        };
+        let palette = Self::palette(view.state);
+        let damage = RectF::new(
+            damage.x as f32,
+            damage.y as f32,
+            damage.width as f32,
+            damage.height as f32,
+        );
+        let mut canvas = frame.with_clip(RenderClip::from_rect_f(damage));
+        let mut pane = canvas.with_clip(RenderClip::from_rect_f(layout.pane));
+        if pane.clip.is_empty() {
+            return;
+        }
+        self.icons.ensure_scale(layout.scale);
+        self.draw_editor(&mut pane, card, editor, view, &palette, layout.scale);
     }
 
     fn draw_sidebar(

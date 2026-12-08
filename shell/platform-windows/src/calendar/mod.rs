@@ -637,6 +637,17 @@ impl ZoomState {
     }
 }
 
+/// What [`CalendarApp::draw_frame`] draws, and where.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// The page into the base, without the editors' cards (one is on its way over it).
+    Page,
+    /// The page into the base, as it is.
+    PageAndEditors,
+    /// The event editor's card being carried, over the frame.
+    CarriedCard,
+}
+
 /// An editor's card of glass fading in as it grows a touch to its size, or fading out as it
 /// closes, on a spring that does not swing past. It is carried as pixels (the card drawn once),
 /// so the page under it is not drawn again while it moves.
@@ -656,8 +667,6 @@ struct CardPop {
     alarm: bool,
     dark: bool,
     scale: f32,
-    /// How far it is carried from where it rests, in whole pixels: the card dragged.
-    shift: (f32, f32),
     /// The card over its own shadows, premultiplied, with `margin` pixels of shadow around
     /// it: laid in one pass each frame.
     sprite: Vec<u32>,
@@ -693,7 +702,6 @@ impl CardPop {
             alarm: false,
             dark: false,
             scale: 1.0,
-            shift: (0.0, 0.0),
             sprite: Vec::new(),
             margin: 0,
             progress: if opening { 0.0 } else { 1.0 },
@@ -785,8 +793,8 @@ impl CardPop {
         let card = self.card();
         let (w, h) = ((card.width * k).max(1.0), (card.height * k).max(1.0));
         let rect = RectF::new(
-            card.x + (card.width - w) * 0.5 + self.shift.0,
-            card.y + (card.height - h) * 0.5 + self.shift.1,
+            card.x + (card.width - w) * 0.5,
+            card.y + (card.height - h) * 0.5,
             w,
             h,
         );
@@ -805,11 +813,6 @@ impl CardPop {
     /// What it covers now and at rest, with room for its shadow.
     fn bounds(&self, s: f32) -> RectF {
         inflate(union(self.card(), self.placed().0), 52.0 * s)
-    }
-
-    /// What it covers where it is now, with room for its shadow.
-    fn placed_bounds(&self, s: f32) -> RectF {
-        inflate(self.placed().0, 52.0 * s)
     }
 
     /// Lays the card over `frame`, `w` by `h`, inside `clip`: its veil first, then its
@@ -1231,8 +1234,9 @@ struct CalendarApp {
     area: Option<RectF>,
     /// An editor's card growing open or shrinking shut.
     card_pop: Option<CardPop>,
-    /// The event editor's card carried under the pointer: drawn once, moved as pixels.
-    card_drag: Option<CardPop>,
+    /// The event editor's card carried under the pointer, by where it rested when picked up.
+    /// It is drawn afresh over the page at each step, so its glass shows what it is over.
+    card_drag: Option<RectF>,
     /// The page as drawn, under what moves over it (a card on its way, a fade, a zoom): those
     /// are laid over a copy of it, so the page is not drawn again while they move.
     base: Vec<u32>,
@@ -2394,8 +2398,9 @@ impl CalendarApp {
         });
     }
 
-    /// Carries the event editor's card `(dx, dy)` from where it rests, kept inside the window.
-    /// It is drawn once and moved as pixels, so it keeps up with the pointer.
+    /// Carries the event editor's card `(dx, dy)` from where it rested, kept inside the window.
+    /// The page is drawn once without it; the card is drawn afresh over a copy of the page at
+    /// each step, so its glass shows what it is over as it goes.
     fn drag_card(&mut self, dx: f32, dy: f32) {
         let s = self.layout.scale;
         let Some(card) = self.layout.editor.as_ref().map(|layout| layout.card) else {
@@ -2404,54 +2409,45 @@ impl CalendarApp {
         if self.editor.is_none() || self.card_pop.is_some() {
             return;
         }
-        let (w, h, _) = self.size;
-        if self.card_drag.is_none() {
-            if self.frame.len() != (w * h) as usize {
-                return;
+        let from = match self.card_drag {
+            Some(from) => from,
+            None => {
+                // The page where it rested is drawn again, without it.
+                self.damage_area(inflate(card, 52.0 * s));
+                self.card_drag = Some(card);
+                card
             }
-            let mut drag = CardPop::new(card, (16.0 * s).round(), true);
-            (drag.progress, drag.dark, drag.scale) = (1.0, self.state.dark(), s);
-            drag.capture(&self.frame, w as usize);
-            // The page where it rested is drawn again, without it.
-            self.damage_area(drag.bounds(s));
-            self.card_drag = Some(drag);
-        }
+        };
+        let (w, h, _) = self.size;
         let margin = (12.0 * s).round();
         let reach = |from: f32, size: f32, room: f32| {
             let low = margin - from;
             (low, (room - margin - size - from).max(low))
         };
-        let (low_x, high_x) = reach(card.x, card.width, w as f32);
-        let (low_y, high_y) = reach(card.y, card.height, h as f32);
-        let shift = (
-            dx.clamp(low_x, high_x).round(),
-            dy.clamp(low_y, high_y).round(),
-        );
-        if let Some(drag) = &mut self.card_drag
-            && drag.shift != shift
-        {
-            let before = drag.placed_bounds(s);
-            drag.shift = shift;
-            let after = drag.placed_bounds(s);
-            self.compose_area(union(before, after));
-        }
-    }
-
-    /// Sets the carried card down where it is: the editor stays there while it is open.
-    fn drop_card(&mut self) {
-        let Some(drag) = self.card_drag.take() else {
+        let (low_x, high_x) = reach(from.x, from.width, w as f32);
+        let (low_y, high_y) = reach(from.y, from.height, h as f32);
+        let x = from.x + dx.clamp(low_x, high_x).round();
+        let y = from.y + dy.clamp(low_y, high_y).round();
+        if (x, y) == (card.x, card.y) {
             return;
-        };
-        let s = self.layout.scale;
-        let rect = drag.placed().0;
+        }
         if let Some(open) = self.editor.as_mut() {
-            open.editor.placed = Some((rect.x / s, rect.y / s));
+            open.editor.placed = Some((x / s, y / s));
         }
         self.update_layout();
-        // Where it was carried, the card itself is drawn again.
-        self.damage_area(drag.placed_bounds(s));
+        let after = self.open_card().unwrap_or(card);
+        self.compose_area(inflate(union(card, after), 52.0 * s));
+    }
+
+    /// Sets the carried card down where it is: the editor stays there while it is open, drawn
+    /// into the page again.
+    fn drop_card(&mut self) {
+        if self.card_drag.take().is_none() {
+            return;
+        }
+        self.scene.let_card_page_go();
         if let Some(card) = self.open_card() {
-            self.damage_area(inflate(card, 52.0 * s));
+            self.damage_area(inflate(card, 52.0 * self.layout.scale));
         }
     }
 
@@ -4057,6 +4053,7 @@ impl CalendarApp {
         self.slide = None;
         self.card_pop = None;
         self.card_drag = None;
+        self.scene.let_card_page_go();
         self.mini_slide = None;
         self.refresh();
         self.sidebar.snap(&self.layout);
@@ -4492,13 +4489,19 @@ impl CalendarApp {
             .filter(|pop| pop.opening && pop.pixels.is_empty())
             .map(CardPop::screen_region);
         if let Some(rect) = draw {
-            let editors = self.card_pop.is_none() && self.card_drag.is_none();
-            self.draw_frame(rect, backdrop, editors);
+            let pass = if self.card_pop.is_none() && self.card_drag.is_none() {
+                Pass::PageAndEditors
+            } else {
+                Pass::Page
+            };
+            self.draw_frame(rect, backdrop, pass);
+            // The page under a carried card changed: its glass is blurred from it afresh.
+            self.scene.let_card_page_go();
         }
         if let Some(region) = unseen {
             // Drawn with the card on it to take the card, then put back as it was.
             let kept = rows_of(&self.base, w, region);
-            self.draw_frame(region, backdrop, true);
+            self.draw_frame(region, backdrop, Pass::PageAndEditors);
             if let Some(pop) = &mut self.card_pop {
                 pop.capture(&self.base, w);
                 (pop.progress, pop.velocity, pop.last) = (0.0, 0.0, None);
@@ -4521,14 +4524,20 @@ impl CalendarApp {
         for fade in &self.fades {
             fade.composite(&mut self.frame, w, show);
         }
-        for card in [&self.card_pop, &self.card_drag].into_iter().flatten() {
+        if let Some(card) = &self.card_pop {
             card.composite(&mut self.frame, w, h, show, self.layout.pane);
+        }
+        if self.card_drag.is_some() {
+            // Its glass is drawn from the page as it is under it now.
+            self.draw_frame(show, backdrop, Pass::CarriedCard);
         }
         show
     }
 
-    /// Draws `rect` of the window into the frame, the editors' cards too when `editors`.
-    fn draw_frame(&mut self, rect: ScreenRect, backdrop: bool, editors: bool) {
+    /// Draws `rect` of the window as `pass` says: the page into `base`, with or without the
+    /// editors' cards, or the carried card over the frame.
+    fn draw_frame(&mut self, rect: ScreenRect, backdrop: bool, pass: Pass) {
+        let editors = pass != Pass::Page;
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
         let width = self.layout.grid.width;
@@ -4554,7 +4563,10 @@ impl CalendarApp {
                 .map(|open| &open.editor),
             slide,
             runtime: &self.runtime,
-            alarm_editor: self.alarm_editor.as_ref().filter(|_| editors),
+            alarm_editor: self
+                .alarm_editor
+                .as_ref()
+                .filter(|_| pass == Pass::PageAndEditors),
             buttons: &self.buttons,
             pill: self.pill.motion(),
             // At rest the marks are drawn on their days, as ever.
@@ -4588,6 +4600,15 @@ impl CalendarApp {
                 picker: self.picker.as_ref(),
             },
         };
+        if pass == Pass::CarriedCard {
+            // The page under it stays put while it is carried: blurred once, not at each step.
+            self.scene
+                .hold_card_page(&self.base, (w, h), &self.layout, &view);
+            let mut frame = Canvas::new(&mut self.frame, w, h);
+            self.scene
+                .draw_editor_over(&mut frame, &self.layout, &view, rect);
+            return;
+        }
         self.scene.draw(
             &mut Canvas::new(&mut self.base, w, h),
             &self.layout,
@@ -5998,8 +6019,21 @@ mod tests {
     }
 
     #[test]
-    fn the_event_editors_card_is_carried_by_its_background_and_stays_where_it_is_put() {
+    fn the_event_editors_card_is_carried_over_the_page_with_live_glass_and_stays_where_it_is_put() {
+        for interface in [
+            shell_core::InterfaceTheme::Light,
+            shell_core::InterfaceTheme::Dark,
+        ] {
+            carry_the_event_editors_card(interface);
+        }
+    }
+
+    fn carry_the_event_editors_card(interface: shell_core::InterfaceTheme) {
         let mut app = app_with(&[]);
+        app.set_appearance(Appearance {
+            interface,
+            ..Appearance::default()
+        });
         let day = Date::new(2026, 12, 16);
         app.select(day);
         let start = Instant::now();
@@ -6025,13 +6059,17 @@ mod tests {
         let first = app.take_frame().unwrap();
         assert!(first.draw.is_some());
         app.render_frame(first, true);
-        // Carried, it is laid over the page as it was drawn: nothing is drawn again.
+        // Carried, it is drawn over the page as it was drawn: the page is not drawn again.
         for step in 1..=10 {
             app.pointer_moved(x - 150.0 - step as f32 * 5.0, y - 40.0, NO_MODS);
             let frame = app.take_frame().unwrap();
             assert_eq!(frame.draw, None);
             app.render_frame(frame, true);
         }
+        // Its glass shows what it is over now, as the page drawn with the card there does.
+        let carried = app.card_drag.take();
+        assert_matches_a_whole_repaint(&mut app);
+        app.card_drag = carried;
         app.released(x - 200.0, y - 40.0);
         assert!(app.card_drag.is_none());
         let open = app.layout.editor.as_ref().unwrap();

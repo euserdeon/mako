@@ -144,6 +144,13 @@ pub(crate) fn draw_glass_button(
     let mut profile = glass;
     profile.refraction_strength *= (1.0 + 0.7 * held) * (1.0 - 0.6 * amount);
     profile.rim_light_intensity *= (1.0 + 0.35 * hover + 0.5 * held) * (1.0 - 0.65 * amount);
+    // Clear glass on a light page is near white already: lit fully, its bevel runs out to a
+    // flat white band along its top, so it catches only a glint. Coloured glass keeps its
+    // light in step with how much colour it has.
+    let clear_on_light = !dark && tone != ButtonTone::Prominent;
+    if clear_on_light {
+        profile.rim_light_intensity *= 0.1 + 0.9 * amount;
+    }
     glass_panel(canvas, drawn, radius, s, profile, tint);
 
     // Light gathers in the glass under the pointer, and more where it is held; coloured glass
@@ -181,6 +188,12 @@ pub(crate) fn draw_glass_button(
                 mix(palette.panel_rim_low, low, amount),
             )
         }
+    };
+    // On clear glass over a light page the rim is a faint line, not a white edge.
+    let rim = if clear_on_light {
+        with_alpha(rim, 0.4 + 0.6 * amount)
+    } else {
+        rim
     };
     glass_rim(canvas, drawn, radius, rim, rim_low);
     drawn
