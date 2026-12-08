@@ -45,9 +45,13 @@ use crate::app_kit::text_field::FieldStyle;
 use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmRow};
 use super::editor::{Editor, EditorField};
 use super::glyphs::{self, Glyph};
-use super::layout::{EditorHit, EditorLayout, Hit, Layout, MiniMonth};
+use super::layout::{EditorHit, EditorLayout, Hit, Layout, MiniMonth, has_add};
 use super::timeline::Timeline;
+use super::timers::TimerComposer;
+use super::world::{CityPicker, WorldNow};
 use super::year::YearLayout;
+
+mod clocks;
 
 /// A switch of the window, which the switch's springs move one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +205,18 @@ pub(super) struct View<'a> {
     pub mini_selection: Option<RectF>,
     /// The small month that was turned away from, sliding out.
     pub mini_slide: Option<MiniSlide<'a>>,
+    /// The timer, the stopwatch and the world clock.
+    pub clocks: ClockView<'a>,
+}
+
+/// What the Timer, Stopwatch and World Clock sections are drawn from.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClockView<'a> {
+    /// Now, to the millisecond (since the Unix epoch).
+    pub now_ms: u64,
+    pub composer: Option<&'a TimerComposer>,
+    pub world: Option<WorldNow>,
+    pub picker: Option<&'a CityPicker>,
 }
 
 impl View<'_> {
@@ -825,9 +841,12 @@ impl Scene {
         let s = layout.scale;
         canvas.fill_rect(layout.pane, palette.background);
         self.draw_toolbar(canvas, layout, view, palette, s);
-        if layout.section == Section::Alarms {
-            self.draw_alarms(canvas, layout, view, palette, s);
-            return;
+        match layout.section {
+            Section::Alarms => return self.draw_alarms(canvas, layout, view, palette, s),
+            Section::Timer => return self.draw_timers(canvas, layout, view, palette, s),
+            Section::Stopwatch => return self.draw_stopwatch(canvas, layout, view, palette, s),
+            Section::WorldClock => return self.draw_world(canvas, layout, view, palette, s),
+            Section::Calendar => {}
         }
         match layout.view {
             CalendarView::Month => self.draw_month(canvas, layout, view, palette, s),
@@ -897,32 +916,34 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
-        let add = self.glass_button(
-            canvas,
-            layout.add,
-            layout.add.height * 0.5,
-            Hit::Add,
-            ButtonTone::Plain,
-            view.focused(Hit::Add),
-            false,
-            view,
-            palette,
-            s,
-        );
-        blit_toolbar_icon(
-            canvas,
-            &mut self.icons,
-            ToolbarIconKind::PlusSmall,
-            (13.0 * s).round() as u32,
-            add.center_x(),
-            add.center_y(),
-            with_alpha(palette.primary, 0.82),
-        );
-        // The Alarms section has no views and no periods: "+" and its name.
-        if layout.section == Section::Alarms {
+        if has_add(layout.section) {
+            let add = self.glass_button(
+                canvas,
+                layout.add,
+                layout.add.height * 0.5,
+                Hit::Add,
+                ButtonTone::Plain,
+                view.focused(Hit::Add),
+                false,
+                view,
+                palette,
+                s,
+            );
+            blit_toolbar_icon(
+                canvas,
+                &mut self.icons,
+                ToolbarIconKind::PlusSmall,
+                (13.0 * s).round() as u32,
+                add.center_x(),
+                add.center_y(),
+                with_alpha(palette.primary, 0.82),
+            );
+        }
+        // The other sections have no views and no periods: "+" and their name.
+        if layout.section != Section::Calendar {
             self.text.draw_text_in_rect(
                 canvas,
-                view.strings.sections[Section::Alarms.index()],
+                view.strings.sections[layout.section.index()],
                 layout.title,
                 FontFace::Semibold,
                 (26.0 * s).round(),
@@ -3359,6 +3380,7 @@ mod tests {
                     alarms: &[],
                     alarms_scroll: 0.0,
                     alarm_editor: None,
+                    clocks: super::super::layout::ClockContent::default(),
                 },
             );
             let state = ViewState {
@@ -3393,6 +3415,7 @@ mod tests {
                 selection: None,
                 mini_selection: None,
                 mini_slide: None,
+                clocks: ClockView::default(),
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(
@@ -3517,6 +3540,7 @@ mod tests {
                     alarms: &[],
                     alarms_scroll: 0.0,
                     alarm_editor: None,
+                    clocks: super::super::layout::ClockContent::default(),
                 },
             );
             let mut state = ViewState::new(
@@ -3554,6 +3578,7 @@ mod tests {
                 selection: None,
                 mini_selection: None,
                 mini_slide: None,
+                clocks: ClockView::default(),
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(

@@ -92,6 +92,27 @@ pub struct CalendarStrings {
     /// Before how long until an event: "Em 15 min".
     pub in_prefix: &'static str,
     pub tomorrow: &'static str,
+
+    // The timer, the stopwatch and the world clock.
+    pub start: &'static str,
+    pub pause: &'static str,
+    pub resume: &'static str,
+    pub paused: &'static str,
+    pub no_timers: &'static str,
+    pub no_timers_hint: &'static str,
+    /// What the timer's duration field shows while empty.
+    pub duration_placeholder: &'static str,
+    pub lap: &'static str,
+    pub reset: &'static str,
+    pub add_city: &'static str,
+    pub search_city: &'static str,
+    pub no_cities: &'static str,
+    pub no_cities_hint: &'static str,
+    pub no_results: &'static str,
+    pub yesterday: &'static str,
+    /// A city whose clock reads as the local one: "Hoje, mesmo horário".
+    pub same_time: &'static str,
+    pub remove: &'static str,
 }
 
 pub const CALENDAR_PT_BR: CalendarStrings = CalendarStrings {
@@ -166,6 +187,23 @@ pub const CALENDAR_PT_BR: CalendarStrings = CalendarStrings {
     now: "Agora",
     in_prefix: "Em",
     tomorrow: "Amanhã",
+    start: "Iniciar",
+    pause: "Pausar",
+    resume: "Retomar",
+    paused: "Pausado",
+    no_timers: "Nenhum timer",
+    no_timers_hint: "Escolha um tempo acima e clique em Iniciar.",
+    duration_placeholder: "mm:ss",
+    lap: "Volta",
+    reset: "Zerar",
+    add_city: "Adicionar cidade",
+    search_city: "Buscar cidade ou país",
+    no_cities: "Nenhuma cidade",
+    no_cities_hint: "Clique em + para adicionar uma.",
+    no_results: "Nenhuma cidade encontrada",
+    yesterday: "Ontem",
+    same_time: "mesmo horário",
+    remove: "Remover",
 };
 
 pub const CALENDAR_EN_US: CalendarStrings = CalendarStrings {
@@ -240,6 +278,23 @@ pub const CALENDAR_EN_US: CalendarStrings = CalendarStrings {
     now: "Now",
     in_prefix: "In",
     tomorrow: "Tomorrow",
+    start: "Start",
+    pause: "Pause",
+    resume: "Resume",
+    paused: "Paused",
+    no_timers: "No timers",
+    no_timers_hint: "Pick a time above and click Start.",
+    duration_placeholder: "mm:ss",
+    lap: "Lap",
+    reset: "Reset",
+    add_city: "Add City",
+    search_city: "Search city or country",
+    no_cities: "No cities",
+    no_cities_hint: "Click + to add one.",
+    no_results: "No city found",
+    yesterday: "Yesterday",
+    same_time: "same time",
+    remove: "Remove",
 };
 
 pub const fn calendar_strings(lang: Language) -> &'static CalendarStrings {

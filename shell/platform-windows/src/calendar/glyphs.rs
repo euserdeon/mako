@@ -11,6 +11,8 @@ pub(crate) enum Glyph {
     Stopwatch,
     Globe,
     Check,
+    /// The "x" that takes something away.
+    Cross,
 }
 
 /// Rasterizes a white alpha mask for a glyph at the requested physical size.
@@ -76,6 +78,16 @@ fn distance(kind: Glyph, x: f32, y: f32, stroke: f32) -> f32 {
             segment(x, y, -0.46, 0.04, -0.12, 0.38).min(segment(x, y, -0.12, 0.38, 0.50, -0.36))
                 - stroke * 1.5
         }
+        Glyph::Cross => {
+            segment(x.abs(), y, 0.36, -0.36, 0.0, 0.0).min(segment(
+                x.abs(),
+                y,
+                0.0,
+                0.0,
+                0.36,
+                0.36,
+            )) - stroke * 1.3
+        }
     }
 }
 
@@ -92,6 +104,7 @@ mod tests {
             Glyph::Stopwatch,
             Glyph::Globe,
             Glyph::Check,
+            Glyph::Cross,
         ] {
             for size in [12, 15, 23, 30] {
                 let mask = mask(glyph, size);

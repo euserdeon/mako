@@ -7,8 +7,12 @@ mod editor;
 pub(crate) mod glyphs;
 mod layout;
 mod scene;
+mod stopwatch;
 mod timeline;
+mod timers;
+mod world;
 mod year;
+mod zones;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +23,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use finder_render::primitives::{Canvas, ClipRect as RenderClip};
 use mako_chrome::{ChromeAction, ChromeAnimation};
+use shell_core::calendar::cities::City;
 use shell_core::calendar::{
     CalendarData, CalendarStrings, CalendarView, DEFAULT_CALENDAR_COLORS, Date, DateTime, ItemId,
-    MINUTES_PER_DAY, MonthPage, Occurrence, Runtime, Section, TimeGrid, TimeOfDay, Weekday,
-    calendar_strings, day_agenda, marked_days, month_grid, store,
+    MINUTES_PER_DAY, MonthPage, Occurrence, Runtime, Section, TimeGrid, TimeOfDay, TimerState,
+    Weekday, WorldClock, calendar_strings, day_agenda, marked_days, month_grid, store,
 };
 use shell_core::{
     Appearance, DockConfig, Language, MonitorMetrics, ScreenRect, UiStrings, ui_strings,
@@ -40,6 +45,7 @@ use crate::app_kit::glass_segmented::PillGlide;
 use crate::app_kit::glide::RectGlide;
 use crate::app_kit::paint::{inset_rect, lerp_premul, rounded_rect_sdf, with_alpha};
 use crate::app_kit::switch;
+use crate::app_kit::text_field::FieldEvent;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_kit::{inflate, spring};
 use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
@@ -58,12 +64,19 @@ use crate::{
 use self::alarms::{AlarmEditor, AlarmField, AlarmHit};
 use self::editor::{DeleteScope, Editor, EditorField, EditorOutcome, default_start};
 use self::layout::{
-    Content, EditorHit, EditorLayout, Hit, Layout, MiniMonth, VIEWS, section_ready,
+    ClockContent, Content, EditorHit, EditorLayout, Hit, Layout, MiniMonth, VIEWS, section_ready,
 };
 use self::scene::{
-    DragView, MiniSlide, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates, button_key,
+    ClockView, DragView, MiniSlide, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates,
+    button_key,
 };
+use self::stopwatch::{LAP_H, StopwatchHit, has_current_lap};
 use self::timeline::{SNAP_MINUTES, STRIP_LANES, scroll_to_minute};
+use self::timers::{
+    ComposerField, ComposerLayout, PRESETS, RING, RING_WIDTH, TimerAction, TimerComposer, TimerHit,
+};
+use self::world::{CityPicker, PickerOutcome, WorldHit, WorldNow};
+use self::zones::ZoneOffset;
 
 /// The Liquid Glass switch's springs: "all day" in the event editor, each alarm's, and the
 /// alarm editor's snooze. One moves at a time.
@@ -82,12 +95,15 @@ const WHEEL_STEP: f32 = 48.0;
 const HOUR_STEP: f32 = timeline::HOUR_H;
 /// The hour the day and week views open on.
 const FIRST_HOUR: i64 = 7;
+const KEY_L: u16 = 0x4C;
 const KEY_N: u16 = 0x4E;
 const KEY_T: u16 = 0x54;
 const KEY_1: u16 = 0x31;
 /// Telling the Dock the data changed: how often and how long to wait while its pipe is busy.
 const DOCK_RETRIES: u32 = 25;
 const DOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
+/// The shortest wait for a running timer's next change, in milliseconds.
+const LIVE_STEP_MS: u64 = 16;
 
 /// `%APPDATA%\MakoShell\calendar.json`, the file the Calendar app writes.
 pub fn default_calendar_data_path() -> PathBuf {
@@ -189,13 +205,17 @@ struct WatchState {
     stopped: bool,
     /// Wake every minute: the "now" line is on show.
     minutes: bool,
+    /// Wake at this moment (milliseconds since the Unix epoch): a running timer's next second,
+    /// or its ring's next step. The thread clears it once it woke the window for it.
+    deadline_ms: Option<u64>,
 }
 
 type Watch = Arc<(Mutex<WatchState>, Condvar)>;
 
 /// Wakes the window when the date changes, so "today" moves at midnight with the window
-/// idle; and every minute while the hours of today are on show, for the "now" line. It looks
-/// again at least once an hour: the clock may be set, the PC may sleep.
+/// idle; every minute while the hours of today are on show, for the "now" line; and when a
+/// running timer on show next changes. It looks again at least once an hour: the clock may be
+/// set, the PC may sleep.
 struct DayWatch {
     shared: Watch,
     thread: Option<JoinHandle<()>>,
@@ -216,14 +236,24 @@ impl DayWatch {
                     let elapsed = u64::from(now.hour) * 3600
                         + u64::from(now.minute) * 60
                         + u64::from(now.second);
-                    let wait = if state.minutes {
+                    let mut wait = if state.minutes {
                         Duration::from_millis((60 - u64::from(now.second.min(59))) * 1000 + 50)
                     } else {
                         Duration::from_secs((86_400 - elapsed.min(86_399)).min(3600) + 1)
                     };
+                    if let Some(deadline) = state.deadline_ms {
+                        let left = deadline.saturating_sub(unix_ms_now()).max(5);
+                        wait = wait.min(Duration::from_millis(left));
+                    }
                     state = signal.wait_timeout(state, wait).unwrap().0;
                     let (today, time) = clock();
-                    if today != last.0 || (state.minutes && time != last.1) {
+                    let due = state
+                        .deadline_ms
+                        .is_some_and(|deadline| unix_ms_now() >= deadline);
+                    if due {
+                        state.deadline_ms = None;
+                    }
+                    if due || today != last.0 || (state.minutes && time != last.1) {
                         wake.wake();
                     }
                     last = (today, time);
@@ -340,6 +370,7 @@ pub fn run_calendar_app() -> Result<(), PortError> {
         .and_then(|path| store::peek::<Runtime>(path).ok())
         .unwrap_or_default();
     app.runtime_path = runtime_path;
+    app.settle_timers();
     if new_file {
         app.save();
     }
@@ -378,17 +409,54 @@ enum Damage {
     Lights,
     /// The sidebar column (its pills glide).
     Sidebar,
+    /// What a running stopwatch or timer changes: its readout, its ring.
+    Live,
     Full,
 }
 
 impl Damage {
     fn mark(&mut self, next: Self) {
-        if *self == Self::Clean {
-            *self = next;
-        } else if *self != next {
-            *self = Self::Full;
-        }
+        *self = match (*self, next) {
+            (Self::Clean, next) => next,
+            (now, next) if now == next => now,
+            // What runs is inside the pane.
+            (Self::Live, Self::Pane) | (Self::Pane, Self::Live) => Self::Pane,
+            _ => Self::Full,
+        };
     }
+}
+
+/// The whole pixels that cover `rect`.
+fn outer(rect: RectF) -> ScreenRect {
+    let (x, y) = (rect.x.floor() as i32, rect.y.floor() as i32);
+    ScreenRect::new(
+        x,
+        y,
+        rect.right().ceil() as i32 - x,
+        rect.bottom().ceil() as i32 - y,
+    )
+}
+
+/// Up and down from card to card: the card after (or before) `at` among `rows`, staying
+/// among them; the first (or the last) when none has the keyboard.
+fn next_row(rows: &[ItemId], at: Option<ItemId>, down: bool) -> Option<ItemId> {
+    let last = rows.len().checked_sub(1)?;
+    let at = at.and_then(|id| rows.iter().position(|&row| row == id));
+    let next = match (at, down) {
+        (Some(i), true) => (i + 1).min(last),
+        (Some(i), false) => i.saturating_sub(1),
+        (None, true) => 0,
+        (None, false) => last,
+    };
+    Some(rows[next])
+}
+
+/// Moves `scroll` by `by` DIPs, between 0 and `max`; whether it moved.
+fn scroll_by(scroll: &mut f32, by: f32, max: f32) -> bool {
+    let next = (*scroll + by).clamp(0.0, max.max(0.0));
+    let moved = next != *scroll;
+    *scroll = next;
+    moved
 }
 
 /// What the pointer went down on, kept until it is let go.
@@ -408,6 +476,10 @@ enum Press {
     Text(EditorField),
     /// A text field of the alarm editor.
     AlarmText(AlarmField),
+    /// A text field of the card that starts a timer.
+    ComposerText(ComposerField),
+    /// The city picker's search field.
+    SearchText,
     /// The editor's switch: it can be dragged across.
     Switch,
     /// A timed event among the hours: a click opens it, a drag moves it, or, by its lower
@@ -1000,6 +1072,18 @@ struct CalendarApp {
     runtime_path: Option<PathBuf>,
     /// Whether choosing an alarm's sound plays it (never in tests).
     sounds: bool,
+    /// Milliseconds since the Unix epoch: the system's, or a chosen moment in a test.
+    now_ms: fn() -> u64,
+    /// A time zone's offset from UTC: Windows', or a fixed table in a test.
+    zones: ZoneOffset,
+    /// The card that starts a timer.
+    composer: TimerComposer,
+    /// How far the timers, the laps and the cities are scrolled, in DIPs.
+    timers_scroll: f32,
+    laps_scroll: f32,
+    world_scroll: f32,
+    /// The card that finds a city to add, while it is open.
+    picker: Option<CityPicker>,
 }
 
 fn in_sidebar(hit: Option<Hit>) -> bool {
@@ -1056,9 +1140,11 @@ impl CalendarApp {
                 alarms: &[],
                 alarms_scroll: 0.0,
                 alarm_editor: None,
+                clocks: ClockContent::default(),
             },
         );
         let period = period_start(state.view, today, state.week_start);
+        let composer = TimerComposer::for_data(&data);
         let mut app = Self {
             inbox: None,
             data_path,
@@ -1114,6 +1200,13 @@ impl CalendarApp {
             runtime: Runtime::default(),
             runtime_path: None,
             sounds: false,
+            now_ms: unix_ms_now,
+            zones: zones::zone_offset,
+            composer,
+            timers_scroll: 0.0,
+            laps_scroll: 0.0,
+            world_scroll: 0.0,
+            picker: None,
         };
         app.refresh();
         app
@@ -1141,6 +1234,26 @@ impl CalendarApp {
             if self.section == Section::Alarms {
                 self.damage.mark(Damage::Pane);
             }
+            self.settle_timers();
+        }
+    }
+
+    /// Timers the shell rang go back to their whole duration, ready to start again.
+    fn settle_timers(&mut self) {
+        let mut settled = false;
+        for timer in &mut self.data.timers {
+            if let TimerState::Running { ends_at_ms } = timer.state
+                && self.runtime.timers_done.get(&timer.id) == Some(&ends_at_ms)
+            {
+                timer.reset();
+                settled = true;
+            }
+        }
+        if settled {
+            self.save();
+            if self.section == Section::Timer {
+                self.damage.mark(Damage::Pane);
+            }
         }
     }
 
@@ -1153,7 +1266,7 @@ impl CalendarApp {
             .find(|stored| stored.id == timer)
         {
             stored.reset();
-            stored.start(unix_ms_now());
+            stored.start((self.now_ms)());
             self.save();
             self.damage.mark(Damage::Pane);
         }
@@ -1469,6 +1582,16 @@ impl CalendarApp {
             alarms: &self.data.alarms,
             alarms_scroll: self.alarms_scroll,
             alarm_editor: self.alarm_editor.as_ref(),
+            clocks: ClockContent {
+                timers: &self.data.timers,
+                timers_scroll: self.timers_scroll,
+                laps: self.data.stopwatch.laps.len(),
+                lap_under_way: has_current_lap(&self.data.stopwatch),
+                laps_scroll: self.laps_scroll,
+                cities: &self.data.world_clocks,
+                world_scroll: self.world_scroll,
+                picker: self.picker.as_ref(),
+            },
         };
         let mut layout = Layout::new(w, h, scale, self.section, &content(self.agenda_scroll));
         let scroll = self.agenda_scroll.clamp(0.0, layout.agenda_max_scroll);
@@ -1478,6 +1601,18 @@ impl CalendarApp {
         self.agenda_scroll = scroll;
         if let Some(timeline) = &layout.timeline {
             self.hours_scroll = self.hours_scroll.clamp(0.0, timeline.max_scroll);
+        }
+        if let Some(timers) = &layout.timers {
+            self.timers_scroll = self.timers_scroll.clamp(0.0, timers.max_scroll);
+        }
+        if let Some(stopwatch) = &layout.stopwatch {
+            self.laps_scroll = self.laps_scroll.clamp(0.0, stopwatch.max_scroll);
+        }
+        if let Some(world) = &layout.world {
+            self.world_scroll = self.world_scroll.clamp(0.0, world.max_scroll);
+            if let (Some(picker), Some(card)) = (self.picker.as_mut(), &world.picker) {
+                picker.scroll = picker.scroll.clamp(0.0, card.max_scroll);
+            }
         }
         self.layout = layout;
         self.rehover();
@@ -1526,16 +1661,81 @@ impl CalendarApp {
                 .alarms
                 .iter()
                 .any(|alarm| alarm.is_active(&self.runtime)),
+            // The cities' clocks, and the picker's.
+            Section::WorldClock => !self.data.world_clocks.is_empty() || self.picker.is_some(),
             _ => false,
         }
     }
 
-    /// Asks the clock thread for a wake each minute while the "now" line is on show.
+    /// When a running timer on show next changes, in milliseconds since the Unix epoch: its
+    /// next second, or the next pixel its ring loses.
+    fn next_live_change(&self, now_ms: u64) -> Option<u64> {
+        let list = self.layout.timers.as_ref()?;
+        let circumference = std::f32::consts::TAU * (RING - RING_WIDTH) * 0.5 * self.layout.scale;
+        self.data
+            .timers
+            .iter()
+            .filter(|timer| {
+                list.row(timer.id).is_some_and(|row| {
+                    row.rect.bottom() > list.area.y && row.rect.y < list.area.bottom()
+                })
+            })
+            .filter_map(|timer| {
+                let TimerState::Running { ends_at_ms } = timer.state else {
+                    return None;
+                };
+                let left = ends_at_ms.checked_sub(now_ms).filter(|&left| left > 0)?;
+                let second = ends_at_ms - (left.div_ceil(1000) - 1) * 1000;
+                let step =
+                    ((timer.duration_ms as f32 / circumference.max(1.0)) as u64).max(LIVE_STEP_MS);
+                let ring = ends_at_ms - (left - 1) / step * step;
+                Some(second.min(ring))
+            })
+            .min()
+    }
+
+    /// Whether the stopwatch runs on show: it redraws every frame.
+    fn stopwatch_live(&self) -> bool {
+        self.section == Section::Stopwatch && self.data.stopwatch.is_running()
+    }
+
+    /// What a running stopwatch or the running timers change on screen.
+    fn live_rect(&self) -> Option<RectF> {
+        match self.section {
+            Section::Stopwatch => self
+                .layout
+                .stopwatch
+                .as_ref()
+                .map(|watch| watch.live_rect()),
+            Section::Timer => self
+                .layout
+                .timers
+                .as_ref()?
+                .rows_rect(self.layout.scale, |id| {
+                    self.data
+                        .timer(id)
+                        .is_some_and(|timer| matches!(timer.state, TimerState::Running { .. }))
+                }),
+            _ => None,
+        }
+    }
+
+    /// Asks the clock thread for a wake each minute while the "now" line is on show, and at
+    /// a running timer's next change while the timers are; nothing while minimized.
     fn update_watch(&mut self, minimized: bool) {
-        let want = !self.closing && !minimized && self.shows_now();
-        if want != self.minute_ticks {
-            self.minute_ticks = want;
-            self.watch.0.lock().unwrap().minutes = want;
+        let awake = !self.closing && !minimized;
+        let minutes = awake && self.shows_now();
+        let deadline = if awake {
+            self.next_live_change((self.now_ms)())
+        } else {
+            None
+        };
+        self.minute_ticks = minutes;
+        let mut state = self.watch.0.lock().unwrap();
+        if state.minutes != minutes || state.deadline_ms != deadline {
+            state.minutes = minutes;
+            state.deadline_ms = deadline;
+            drop(state);
             self.watch.1.notify_all();
         }
     }
@@ -1825,6 +2025,7 @@ impl CalendarApp {
             self.mini_slide = None;
             self.fades.clear();
             self.begin_fade(FadeKind::Section, pane);
+            self.picker = None;
             self.state.keyboard_focus = None;
             self.section = section;
             self.update_layout();
@@ -2080,6 +2281,8 @@ impl CalendarApp {
             Hit::MiniDay(day) | Hit::Day(day) | Hit::More(day) => self.select(day),
             Hit::CalendarToggle(id) => self.toggle_calendar(id),
             Hit::Add if self.section == Section::Alarms => self.new_alarm(),
+            Hit::Add if self.section == Section::Timer => self.focus_composer(),
+            Hit::Add if self.section == Section::WorldClock => self.open_picker(),
             Hit::Add => self.new_event(self.state.selected),
             Hit::View(view) => self.show_view(view),
             Hit::Today => self.go_today(),
@@ -2126,6 +2329,329 @@ impl CalendarApp {
             Hit::Alarm(AlarmHit::Field(field)) => {
                 self.with_alarm_editor(|editor, _| editor.activate(field));
             }
+            Hit::Timer(hit) => self.timer_activate(hit),
+            Hit::Stopwatch(hit) => self.stopwatch_activate(hit),
+            Hit::World(hit) => self.world_activate(hit),
+        }
+    }
+
+    /// "+" and Ctrl+N in the Timer section: the duration field takes the keyboard, its text
+    /// selected.
+    fn focus_composer(&mut self) {
+        self.composer.duration.select_all();
+        self.state.keyboard_focus = Some(Hit::Timer(TimerHit::Composer(ComposerField::Duration)));
+        self.damage = Damage::Full;
+    }
+
+    /// Start on the composer, or Enter in it: a timer of the duration typed. Text that is no
+    /// duration shows red, and the field takes the keyboard.
+    fn start_composed(&mut self) {
+        match self.composer.duration_ms() {
+            Some(duration) => self.make_timer(duration),
+            None => {
+                self.composer.invalid = true;
+                self.composer.duration.select_all();
+                self.state.keyboard_focus =
+                    Some(Hit::Timer(TimerHit::Composer(ComposerField::Duration)));
+                self.damage = Damage::Full;
+            }
+        }
+    }
+
+    /// A timer of `duration_ms` running from now, at the top of the list.
+    fn make_timer(&mut self, duration_ms: u64) {
+        let now = (self.now_ms)();
+        self.composer.invalid = false;
+        self.composer.make(&mut self.data, duration_ms, now);
+        self.timers_scroll = 0.0;
+        self.save();
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    /// A timer's button, or a control of the composer.
+    fn timer_activate(&mut self, hit: TimerHit) {
+        let now = (self.now_ms)();
+        let id = match hit {
+            TimerHit::Composer(ComposerField::Duration | ComposerField::Label) => {
+                self.state.keyboard_focus = Some(Hit::Timer(hit));
+                self.damage = Damage::Full;
+                return;
+            }
+            TimerHit::Composer(ComposerField::Start) => return self.start_composed(),
+            TimerHit::Composer(ComposerField::Preset(index)) => {
+                if let Some(&minutes) = PRESETS.get(index) {
+                    self.make_timer(minutes * 60_000);
+                }
+                return;
+            }
+            TimerHit::Row(_) => return,
+            TimerHit::Primary(id) | TimerHit::Secondary(id) => id,
+        };
+        let Some(timer) = self.data.timer(id) else {
+            return;
+        };
+        let (primary, secondary) = timers::actions(timer, now);
+        let action = if matches!(hit, TimerHit::Primary(_)) {
+            primary
+        } else {
+            secondary
+        };
+        if action == TimerAction::Delete {
+            self.delete_timer(id);
+        } else if timers::act(&mut self.data, id, action, now) {
+            self.save();
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Takes a timer away; the keyboard goes on to the next one.
+    fn delete_timer(&mut self, id: ItemId) {
+        let rows: Vec<ItemId> = self.data.timers.iter().map(|timer| timer.id).collect();
+        if !timers::act(&mut self.data, id, TimerAction::Delete, (self.now_ms)()) {
+            return;
+        }
+        if let Some(Hit::Timer(
+            TimerHit::Primary(focused) | TimerHit::Secondary(focused) | TimerHit::Row(focused),
+        )) = self.state.keyboard_focus
+            && focused == id
+        {
+            let at = rows.iter().position(|&row| row == id).unwrap_or(0);
+            let left: Vec<ItemId> = self.data.timers.iter().map(|timer| timer.id).collect();
+            self.state.keyboard_focus = left
+                .get(at.min(left.len().saturating_sub(1)))
+                .map(|&next| Hit::Timer(TimerHit::Primary(next)));
+        }
+        self.save();
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    /// The stopwatch's buttons: Lap or Reset, and Start or Stop.
+    fn stopwatch_activate(&mut self, hit: StopwatchHit) {
+        let now = (self.now_ms)();
+        let watch = &mut self.data.stopwatch;
+        match hit {
+            StopwatchHit::Left if watch.is_running() => watch.lap(now),
+            StopwatchHit::Left => {
+                watch.reset();
+                self.laps_scroll = 0.0;
+            }
+            StopwatchHit::Right if watch.is_running() => watch.pause(now),
+            StopwatchHit::Right => watch.start(now),
+        }
+        // At zero the left button is gone: the keyboard moves to Start.
+        if !has_current_lap(&self.data.stopwatch)
+            && self.state.keyboard_focus == Some(Hit::Stopwatch(StopwatchHit::Left))
+        {
+            self.state.keyboard_focus = Some(Hit::Stopwatch(StopwatchHit::Right));
+        }
+        self.save();
+        self.update_layout();
+        self.damage.mark(Damage::Pane);
+    }
+
+    fn world_activate(&mut self, hit: WorldHit) {
+        match hit {
+            WorldHit::Remove(id) => self.remove_city(id),
+            WorldHit::Result(index) => {
+                let city = self
+                    .picker
+                    .as_ref()
+                    .and_then(|picker| picker.results.get(index).copied());
+                if let Some(city) = city {
+                    self.add_city(city, false);
+                }
+            }
+            WorldHit::Row(_) | WorldHit::Search | WorldHit::Card => {}
+        }
+    }
+
+    fn open_picker(&mut self) {
+        self.picker = Some(CityPicker::new(self.lang));
+        self.state.keyboard_focus = None;
+        self.press = None;
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    fn close_picker(&mut self) {
+        if self.picker.take().is_some() {
+            self.press = None;
+            self.update_layout();
+            self.damage = Damage::Full;
+        }
+    }
+
+    /// Puts `city` on the world clock (a city already on it is only shown) and closes the
+    /// picker; with `keyboard`, the city's card takes the keyboard.
+    fn add_city(&mut self, city: &'static City, keyboard: bool) {
+        let known = self
+            .data
+            .world_clocks
+            .iter()
+            .find(|clock| clock.city == city.name_en)
+            .map(|clock| clock.id);
+        let id = known.unwrap_or_else(|| {
+            let id = self.data.new_id();
+            self.data.world_clocks.push(WorldClock {
+                id,
+                city: city.name_en.to_string(),
+                zone: city.zone.to_string(),
+            });
+            id
+        });
+        if known.is_none() {
+            self.save();
+        }
+        self.picker = None;
+        self.press = None;
+        self.update_layout();
+        if keyboard {
+            self.state.keyboard_focus = Some(Hit::World(WorldHit::Row(id)));
+        }
+        self.reveal_card(Hit::World(WorldHit::Row(id)));
+        self.damage = Damage::Full;
+    }
+
+    /// Takes a city off the world clock; the keyboard goes on to the next one.
+    fn remove_city(&mut self, id: ItemId) {
+        let Some(at) = self
+            .data
+            .world_clocks
+            .iter()
+            .position(|clock| clock.id == id)
+        else {
+            return;
+        };
+        self.data.world_clocks.remove(at);
+        if let Some(Hit::World(WorldHit::Row(focused) | WorldHit::Remove(focused))) =
+            self.state.keyboard_focus
+            && focused == id
+        {
+            let left = &self.data.world_clocks;
+            self.state.keyboard_focus = left
+                .get(at.min(left.len().saturating_sub(1)))
+                .map(|clock| Hit::World(WorldHit::Row(clock.id)));
+        }
+        self.save();
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    /// Scrolls the timers or the cities just enough to show the card of `hit`.
+    fn reveal_card(&mut self, hit: Hit) {
+        let s = self.layout.scale;
+        match hit {
+            Hit::Timer(TimerHit::Primary(id) | TimerHit::Secondary(id) | TimerHit::Row(id)) => {
+                let Some(list) = self.layout.timers.as_ref() else {
+                    return;
+                };
+                let Some(row) = list.row(id) else {
+                    return;
+                };
+                let scroll = list.scroll_showing(row.rect, self.timers_scroll, s);
+                if scroll != self.timers_scroll {
+                    self.timers_scroll = scroll;
+                    self.update_layout();
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            Hit::World(WorldHit::Row(id) | WorldHit::Remove(id)) => {
+                let Some(list) = self.layout.world.as_ref() else {
+                    return;
+                };
+                let Some(row) = list.row(id) else {
+                    return;
+                };
+                let scroll = list.scroll_showing(row.rect, self.world_scroll, s);
+                if scroll != self.world_scroll {
+                    self.world_scroll = scroll;
+                    self.update_layout();
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The character of a text field of the composer nearest to `x`.
+    fn composer_index(&mut self, field: ComposerField, x: f32) -> Option<usize> {
+        let s = self.layout.scale;
+        let rect = ComposerLayout::text_rect(self.layout.timers.as_ref()?.composer.field(field), s);
+        let style = Scene::clock_field_style(
+            field == ComposerField::Duration,
+            &Scene::palette(&self.state),
+            s,
+        );
+        let text = self.composer.text_field(field)?;
+        Some(text.index_at(self.scene.text(), rect, x, &style))
+    }
+
+    /// The character of the city picker's search nearest to `x`.
+    fn search_index(&mut self, x: f32) -> Option<usize> {
+        let s = self.layout.scale;
+        let rect = self.layout.world.as_ref()?.picker.as_ref()?.search_text(s);
+        let style = Scene::clock_field_style(false, &Scene::palette(&self.state), s);
+        let text = &self.picker.as_ref()?.query;
+        Some(text.index_at(self.scene.text(), rect, x, &style))
+    }
+
+    /// A press on a text field of the composer: the caret goes there (a double click picks
+    /// the word), and a drag selects.
+    fn composer_pressed(&mut self, field: ComposerField, x: f32, mods: WinModifiers, double: bool) {
+        let index = self.composer_index(field, x);
+        self.state.keyboard_focus = Some(Hit::Timer(TimerHit::Composer(field)));
+        if let (Some(text), Some(index)) = (self.composer.text_field_mut(field), index) {
+            if double {
+                text.select_word(index);
+            } else {
+                text.move_to(index, mods.shift);
+            }
+        }
+        self.press = Some(Press::ComposerText(field));
+        self.damage = Damage::Full;
+    }
+
+    /// A press on the picker's search field.
+    fn search_pressed(&mut self, x: f32, mods: WinModifiers, double: bool) {
+        let index = self.search_index(x);
+        if let (Some(picker), Some(index)) = (self.picker.as_mut(), index) {
+            if double {
+                picker.query.select_word(index);
+            } else {
+                picker.query.move_to(index, mods.shift);
+            }
+        }
+        self.press = Some(Press::SearchText);
+        self.damage.mark(Damage::Pane);
+    }
+
+    /// What a key or a character did in the city picker.
+    fn picker_outcome(&mut self, outcome: PickerOutcome, keyboard: bool) {
+        match outcome {
+            PickerOutcome::Kept => {}
+            PickerOutcome::Redraw => {
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            PickerOutcome::Moved => {
+                // The highlighted city comes into sight.
+                let s = self.layout.scale;
+                let card = self
+                    .layout
+                    .world
+                    .as_ref()
+                    .and_then(|world| world.picker.as_ref());
+                if let (Some(picker), Some(card)) = (self.picker.as_mut(), card) {
+                    picker.scroll = card.scroll_showing(picker.highlighted, picker.scroll, s);
+                }
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            PickerOutcome::Close => self.close_picker(),
+            PickerOutcome::Add(city) => self.add_city(city, keyboard),
         }
     }
 
@@ -2210,6 +2736,22 @@ impl CalendarApp {
                     self.damage.mark(Damage::Pane);
                 }
             }
+            Some(Press::ComposerText(field)) => {
+                if let Some(index) = self.composer_index(field, x)
+                    && let Some(text) = self.composer.text_field_mut(field)
+                    && text.move_to(index, true)
+                {
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            Some(Press::SearchText) => {
+                if let Some(index) = self.search_index(x)
+                    && let Some(picker) = self.picker.as_mut()
+                    && picker.query.move_to(index, true)
+                {
+                    self.damage.mark(Damage::Pane);
+                }
+            }
             Some(Press::Switch) if self.switch.drag(x, switch::TRAVEL * s, s) => {
                 self.damage.mark(Damage::Pane);
             }
@@ -2218,6 +2760,14 @@ impl CalendarApp {
         if self.state.drag.is_none() && self.state.time_drag.is_none() {
             let hover = self.layout.hit(x, y);
             self.set_hovered(hover);
+            // In the picker, the city under the pointer is the one Enter adds.
+            if let (Some(Hit::World(WorldHit::Result(index))), Some(picker)) =
+                (hover, self.picker.as_mut())
+                && picker.highlighted != index
+            {
+                picker.highlighted = index;
+                self.damage.mark(Damage::Pane);
+            }
         }
         let lights = &mut self.state.lights.state;
         let changed =
@@ -2277,6 +2827,25 @@ impl CalendarApp {
             }
             return ask;
         }
+        if self.picker.is_some() {
+            match hit {
+                Some(Hit::World(WorldHit::Search)) => {
+                    self.search_pressed(x, mods, double);
+                    ask.capture = true;
+                }
+                Some(target @ Hit::World(WorldHit::Result(_))) => {
+                    self.state.pressed = Some(target);
+                    self.press = Some(Press::Control(target));
+                    self.damage.mark(Damage::Pane);
+                }
+                Some(Hit::World(WorldHit::Card)) => {}
+                // The second press of the double click that opened the picker.
+                _ if double => {}
+                // A click outside only puts the picker away.
+                _ => self.close_picker(),
+            }
+            return ask;
+        }
         self.state.pressed = hit;
         if hit.is_some() {
             self.damage.mark(if in_sidebar(hit) {
@@ -2323,6 +2892,12 @@ impl CalendarApp {
                     x,
                     y,
                 });
+                ask.capture = true;
+            }
+            Some(Hit::Timer(TimerHit::Composer(
+                field @ (ComposerField::Duration | ComposerField::Label),
+            ))) => {
+                self.composer_pressed(field, x, mods, double);
                 ask.capture = true;
             }
             Some(hit) => {
@@ -2435,7 +3010,9 @@ impl CalendarApp {
                     None => self.open_event(event, start, day),
                 }
             }
-            Some(Press::Text(_) | Press::AlarmText(_)) => ask.release = true,
+            Some(
+                Press::Text(_) | Press::AlarmText(_) | Press::ComposerText(_) | Press::SearchText,
+            ) => ask.release = true,
             Some(Press::Switch) if self.switch.control == Some(Toggle::Snooze) => {
                 ask.release = true;
                 let decided = self.switch.release();
@@ -2505,9 +3082,12 @@ impl CalendarApp {
         if self.state.drag.is_some() || self.state.time_drag.is_some() || delta == 0.0 {
             return;
         }
-        if self.section == Section::Alarms {
-            self.alarms_wheel(x, y, delta, sideways);
-            return;
+        match self.section {
+            Section::Alarms => return self.alarms_wheel(x, y, delta, sideways),
+            Section::Timer | Section::Stopwatch | Section::WorldClock => {
+                return self.clocks_wheel(x, y, delta, sideways);
+            }
+            Section::Calendar => {}
         }
         if self.editor.is_some() {
             // Over a date, a time or a chooser, the wheel steps it.
@@ -2594,6 +3174,105 @@ impl CalendarApp {
         }
     }
 
+    /// The wheel in the Timer, Stopwatch and World Clock sections: it scrolls the list under
+    /// the pointer; over the timer's duration a notch is a minute more or less.
+    fn clocks_wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
+        if sideways {
+            return;
+        }
+        let by = -delta * WHEEL_STEP;
+        if let Some(picker) = self.picker.as_mut() {
+            let card = self
+                .layout
+                .world
+                .as_ref()
+                .and_then(|world| world.picker.as_ref())
+                .filter(|card| card.list.contains(x, y));
+            if let Some(card) = card
+                && scroll_by(&mut picker.scroll, by, card.max_scroll)
+            {
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            return;
+        }
+        let duration = Some(Hit::Timer(TimerHit::Composer(ComposerField::Duration)));
+        if self.section == Section::Timer && self.layout.hit(x, y) == duration {
+            // A touchpad's small steps add up to a notch.
+            self.wheel += delta;
+            if self.wheel.abs() >= 1.0 {
+                self.composer.step(self.wheel > 0.0);
+                self.wheel = 0.0;
+                self.damage.mark(Damage::Pane);
+            }
+            return;
+        }
+        if self
+            .clock_list()
+            .is_some_and(|(area, _)| area.contains(x, y))
+        {
+            self.scroll_clock_list(by);
+        }
+    }
+
+    /// The list the Timer, Stopwatch or World Clock section scrolls: where it is (pixels) and
+    /// how far it can scroll (DIPs).
+    fn clock_list(&self) -> Option<(RectF, f32)> {
+        match self.section {
+            Section::Timer => self
+                .layout
+                .timers
+                .as_ref()
+                .map(|list| (list.area, list.max_scroll)),
+            Section::Stopwatch => self
+                .layout
+                .stopwatch
+                .as_ref()
+                .map(|watch| (watch.laps, watch.max_scroll)),
+            Section::WorldClock => self
+                .layout
+                .world
+                .as_ref()
+                .map(|list| (list.area, list.max_scroll)),
+            _ => None,
+        }
+    }
+
+    /// Scrolls the section's list by `by` DIPs.
+    fn scroll_clock_list(&mut self, by: f32) {
+        let Some((_, max)) = self.clock_list() else {
+            return;
+        };
+        let scroll = match self.section {
+            Section::Timer => &mut self.timers_scroll,
+            Section::Stopwatch => &mut self.laps_scroll,
+            Section::WorldClock => &mut self.world_scroll,
+            _ => return,
+        };
+        if scroll_by(scroll, by, max) {
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Page Up and Page Down scroll the section's list by what shows of it, Home and End to
+    /// its ends; up and down by a line where they do not move the keyboard.
+    fn page_clock_list(&mut self, key: u16) {
+        let Some((area, max)) = self.clock_list() else {
+            return;
+        };
+        let page = (area.height / self.layout.scale - LAP_H).max(LAP_H);
+        let by = match key {
+            vk::PAGE_UP => -page,
+            vk::PAGE_DOWN => page,
+            vk::HOME => -max,
+            vk::END => max,
+            vk::UP => -LAP_H,
+            _ => LAP_H,
+        };
+        self.scroll_clock_list(by);
+    }
+
     /// Tab's next (or previous) stop among the window's controls.
     fn focus_step(&mut self, back: bool) {
         let order = self.layout.focus_order();
@@ -2616,6 +3295,10 @@ impl CalendarApp {
         if let Hit::Alarm(AlarmHit::Row(id) | AlarmHit::Switch(id)) = order[next] {
             let row = self.layout.rect_of(Hit::Alarm(AlarmHit::Row(id)));
             self.reveal_alarm(row);
+        }
+        // So does a timer or a city.
+        if matches!(order[next], Hit::Timer(_) | Hit::World(_)) {
+            self.reveal_card(order[next]);
         }
         // An event scrolled out of the hours comes into them.
         if let Hit::Block { event, start, .. } = order[next] {
@@ -2657,9 +3340,22 @@ impl CalendarApp {
             self.with_alarm_editor(|editor, clipboard| editor.key(key, mods, clipboard));
             return;
         }
-        if self.section == Section::Alarms {
-            self.alarms_key(key, mods);
+        if self.picker.is_some() {
+            // The picker takes every key while it is open; Tab stays in its search.
+            if key != vk::TAB
+                && let Some(picker) = self.picker.as_mut()
+            {
+                let outcome = picker.key(key, mods, &mut self.clipboard);
+                self.picker_outcome(outcome, true);
+            }
             return;
+        }
+        match self.section {
+            Section::Alarms => return self.alarms_key(key, mods),
+            Section::Timer => return self.timers_key(key, mods),
+            Section::Stopwatch => return self.stopwatch_key(key, mods),
+            Section::WorldClock => return self.world_key(key, mods),
+            Section::Calendar => {}
         }
         let selected = self.state.selected;
         match key {
@@ -2902,9 +3598,163 @@ impl CalendarApp {
         }
     }
 
+    /// A key in the Timer section. In the duration or the name, the field takes it; Enter
+    /// starts the timer, and up and down step the duration by a minute.
+    fn timers_key(&mut self, key: u16, mods: WinModifiers) {
+        let focus = self.state.keyboard_focus;
+        if let Some(Hit::Timer(TimerHit::Composer(
+            field @ (ComposerField::Duration | ComposerField::Label),
+        ))) = focus
+        {
+            match key {
+                vk::TAB => self.focus_step(mods.shift),
+                vk::ESCAPE => {
+                    self.state.keyboard_focus = None;
+                    self.damage = Damage::Full;
+                }
+                vk::ENTER => self.start_composed(),
+                vk::UP | vk::DOWN if field == ComposerField::Duration => {
+                    self.composer.step(key == vk::UP);
+                    self.damage.mark(Damage::Pane);
+                }
+                _ => {
+                    if self.composer.key(field, key, mods, &mut self.clipboard)
+                        != FieldEvent::Ignored
+                    {
+                        self.damage.mark(Damage::Pane);
+                    }
+                }
+            }
+            return;
+        }
+        let focused_timer = match focus {
+            Some(Hit::Timer(TimerHit::Primary(id) | TimerHit::Row(id))) => Some((id, false)),
+            Some(Hit::Timer(TimerHit::Secondary(id))) => Some((id, true)),
+            _ => None,
+        };
+        match key {
+            vk::TAB => self.focus_step(mods.shift),
+            vk::ESCAPE if self.state.keyboard_focus.take().is_some() => {
+                self.damage = Damage::Full;
+            }
+            vk::ENTER | vk::SPACE => match focus {
+                Some(hit) => self.activate(hit),
+                None if key == vk::ENTER => self.focus_composer(),
+                None => {}
+            },
+            vk::DELETE | vk::BACKSPACE => {
+                if let Some((id, _)) = focused_timer {
+                    self.delete_timer(id);
+                }
+            }
+            // Up and down go from timer to timer, on the same button.
+            vk::UP | vk::DOWN => {
+                let rows: Vec<ItemId> = self.data.timers.iter().map(|timer| timer.id).collect();
+                let at = focused_timer.map(|(id, _)| id);
+                if let Some(next) = next_row(&rows, at, key == vk::DOWN) {
+                    let hit = Hit::Timer(if focused_timer.is_some_and(|(_, other)| other) {
+                        TimerHit::Secondary(next)
+                    } else {
+                        TimerHit::Primary(next)
+                    });
+                    self.state.keyboard_focus = Some(hit);
+                    self.reveal_card(hit);
+                    self.damage = Damage::Full;
+                }
+            }
+            vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => self.page_clock_list(key),
+            KEY_N if mods.ctrl => self.focus_composer(),
+            _ => {}
+        }
+    }
+
+    /// A key in the Stopwatch section: Space (or Enter) starts and stops it, L marks a lap,
+    /// Delete resets it once stopped; up and down scroll the laps.
+    fn stopwatch_key(&mut self, key: u16, mods: WinModifiers) {
+        let focus = self.state.keyboard_focus;
+        let running = self.data.stopwatch.is_running();
+        match key {
+            vk::TAB => self.focus_step(mods.shift),
+            vk::ESCAPE if self.state.keyboard_focus.take().is_some() => {
+                self.damage = Damage::Full;
+            }
+            vk::ENTER | vk::SPACE => match focus {
+                Some(hit) => self.activate(hit),
+                None => self.stopwatch_activate(StopwatchHit::Right),
+            },
+            KEY_L if running && !mods.ctrl && !mods.alt => {
+                self.stopwatch_activate(StopwatchHit::Left);
+            }
+            vk::DELETE | vk::BACKSPACE if !running && has_current_lap(&self.data.stopwatch) => {
+                self.stopwatch_activate(StopwatchHit::Left);
+            }
+            vk::UP | vk::DOWN | vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => {
+                self.page_clock_list(key);
+            }
+            _ => {}
+        }
+    }
+
+    /// A key in the World Clock section: up and down go from city to city, Delete takes one
+    /// away, Enter or Ctrl+N finds one to add.
+    fn world_key(&mut self, key: u16, mods: WinModifiers) {
+        let focus = self.state.keyboard_focus;
+        let focused_city = match focus {
+            Some(Hit::World(WorldHit::Row(id) | WorldHit::Remove(id))) => Some(id),
+            _ => None,
+        };
+        match key {
+            vk::TAB => self.focus_step(mods.shift),
+            vk::ESCAPE if self.state.keyboard_focus.take().is_some() => {
+                self.damage = Damage::Full;
+            }
+            vk::ENTER | vk::SPACE => match focus {
+                Some(Hit::World(WorldHit::Row(_))) => {}
+                Some(hit) => self.activate(hit),
+                None if key == vk::ENTER => self.open_picker(),
+                None => {}
+            },
+            vk::DELETE | vk::BACKSPACE => {
+                if let Some(id) = focused_city {
+                    self.remove_city(id);
+                }
+            }
+            vk::UP | vk::DOWN => {
+                let rows: Vec<ItemId> = self
+                    .data
+                    .world_clocks
+                    .iter()
+                    .map(|clock| clock.id)
+                    .collect();
+                if let Some(next) = next_row(&rows, focused_city, key == vk::DOWN) {
+                    let hit = Hit::World(WorldHit::Row(next));
+                    self.state.keyboard_focus = Some(hit);
+                    self.reveal_card(hit);
+                    self.damage = Damage::Full;
+                }
+            }
+            vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => self.page_clock_list(key),
+            KEY_N if mods.ctrl => self.open_picker(),
+            _ => {}
+        }
+    }
+
     fn typed(&mut self, ch: char) {
         if self.alarm_editor.is_some() {
             self.with_alarm_editor(|editor, _| editor.char(ch));
+            return;
+        }
+        if let Some(picker) = self.picker.as_mut() {
+            let outcome = picker.char(ch);
+            self.picker_outcome(outcome, true);
+            return;
+        }
+        if self.section == Section::Timer {
+            if let Some(Hit::Timer(TimerHit::Composer(field))) = self.state.keyboard_focus
+                && self.composer.char(field, ch) != FieldEvent::Ignored
+            {
+                self.damage.mark(Damage::Pane);
+            }
             return;
         }
         self.with_editor(|editor, _| editor.char(ch));
@@ -3054,6 +3904,9 @@ impl CalendarApp {
         if let Some(area) = area {
             self.damage_area(area);
         }
+        if self.stopwatch_live() {
+            self.damage.mark(Damage::Live);
+        }
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
@@ -3071,6 +3924,7 @@ impl CalendarApp {
                 || self.lights_anim.is_animating()
                 || self.slide.is_some()
                 || self.zoom.is_some()
+                || self.stopwatch_live()
                 || self.needs_paint())
     }
 
@@ -3105,6 +3959,16 @@ impl CalendarApp {
     fn handle_inbox(&mut self, window: &SettingsWindow) {
         self.sample_wallpaper(window);
         self.refresh_today();
+        // The clock thread's wake for a running timer: its next second, or its ring's step.
+        if self.section == Section::Timer
+            && self
+                .data
+                .timers
+                .iter()
+                .any(|timer| matches!(timer.state, TimerState::Running { .. }))
+        {
+            self.damage.mark(Damage::Live);
+        }
         let messages: Vec<CalendarMessage> = self
             .inbox
             .as_ref()
@@ -3149,6 +4013,7 @@ impl CalendarApp {
     fn close(&mut self, window: &SettingsWindow) {
         self.dismiss_editor();
         self.dismiss_alarm_editor();
+        self.picker = None;
         // Remembered as it was when last a plain window, not maximized or minimized.
         if !window.is_minimized() && !window.is_maximized() {
             let rect = window.window_rect();
@@ -3205,6 +4070,10 @@ impl CalendarApp {
                     r.bottom().ceil() as i32 - r.y.floor() as i32,
                 )
             }
+            Damage::Live => match self.live_rect() {
+                Some(live) => outer(live),
+                None => ScreenRect::new(pane_x, 0, w - pane_x, h),
+            },
             Damage::Sidebar => ScreenRect::new(0, 0, (self.layout.pane.x.ceil() as i32).min(w), h),
             Damage::Full => ScreenRect::new(0, 0, w, h),
         })
@@ -3244,6 +4113,7 @@ impl CalendarApp {
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
         let width = self.layout.grid.width;
+        let now_ms = (self.now_ms)();
         let slide = self.slide.as_ref().map(|slide| Slide {
             layout: &slide.layout,
             page: &slide.page,
@@ -3289,6 +4159,15 @@ impl CalendarApp {
                     arriving_dx: (slide.direction * (1.0 - slide.progress) * width).round(),
                 }
             }),
+            clocks: ClockView {
+                now_ms,
+                composer: Some(&self.composer),
+                world: Some(WorldNow {
+                    utc_ms: now_ms,
+                    zones: self.zones,
+                }),
+                picker: self.picker.as_ref(),
+            },
         };
         self.scene.draw(
             &mut Canvas::new(&mut self.frame, w, h),
@@ -3375,13 +4254,28 @@ impl SettingsWindowHandler for CalendarApp {
                 .is_some_and(|open| open.editor.text_field(field).is_some())
         };
         match (self.press, self.state.hovered) {
-            (Some(Press::Text(_) | Press::AlarmText(_)), _) => WinCursor::Text,
+            (
+                Some(
+                    Press::Text(_)
+                    | Press::AlarmText(_)
+                    | Press::ComposerText(_)
+                    | Press::SearchText,
+                ),
+                _,
+            ) => WinCursor::Text,
             (Some(Press::Block { resize: true, .. }), _) => WinCursor::ResizeNs,
             (Some(_), _) => WinCursor::Arrow,
             (_, Some(Hit::Editor(EditorHit::Field(field)))) if over_text(field) => WinCursor::Text,
             (_, Some(Hit::Alarm(AlarmHit::Field(AlarmField::Time | AlarmField::Label)))) => {
                 WinCursor::Text
             }
+            (
+                _,
+                Some(
+                    Hit::Timer(TimerHit::Composer(ComposerField::Duration | ComposerField::Label))
+                    | Hit::World(WorldHit::Search),
+                ),
+            ) => WinCursor::Text,
             (_, Some(Hit::BlockEnd { .. })) => WinCursor::ResizeNs,
             _ => WinCursor::Arrow,
         }
@@ -3404,11 +4298,15 @@ impl SettingsWindowHandler for CalendarApp {
                 let ask = self.pressed(x, y, mods, true);
                 self.apply_ask(window, ask);
             }
-            // The mouse's side buttons turn the page, as in a browser.
-            SettingsWindowEvent::MouseDown { button: 3, .. } if self.editor.is_none() => {
+            // The mouse's side buttons turn the calendar's page, as in a browser.
+            SettingsWindowEvent::MouseDown { button: 3, .. }
+                if self.editor.is_none() && self.section == Section::Calendar =>
+            {
                 self.turn(-1);
             }
-            SettingsWindowEvent::MouseDown { button: 4, .. } if self.editor.is_none() => {
+            SettingsWindowEvent::MouseDown { button: 4, .. }
+                if self.editor.is_none() && self.section == Section::Calendar =>
+            {
                 self.turn(1);
             }
             SettingsWindowEvent::MouseUp {
@@ -3477,7 +4375,11 @@ impl SettingsWindowHandler for CalendarApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell_core::calendar::{Alarm, Event, Repeat, RepeatUnit, WeekdaySet, occurrences};
+    use shell_core::calendar::cities::find_city;
+    use shell_core::calendar::{
+        Alarm, Event, Repeat, RepeatUnit, Stopwatch, StopwatchState, Timer, WeekdaySet, occurrences,
+    };
+    use std::cell::Cell;
 
     const TODAY: Date = Date::new(2026, 12, 7);
     const NO_MODS: WinModifiers = WinModifiers {
@@ -4677,6 +5579,395 @@ mod tests {
         }
     }
 
+    /// 10:30 on `TODAY` in Brasília (13:30 UTC), in milliseconds since the Unix epoch.
+    const NOW_MS: u64 = 1_796_650_200_000;
+
+    thread_local! {
+        /// The test's clock, to the millisecond: each test moves its own.
+        static TEST_MS: Cell<u64> = const { Cell::new(NOW_MS) };
+    }
+
+    fn test_ms() -> u64 {
+        TEST_MS.with(Cell::get)
+    }
+
+    fn set_now(ms: u64) {
+        TEST_MS.with(|now| now.set(ms));
+    }
+
+    fn advance(ms: u64) {
+        TEST_MS.with(|now| now.set(now.get() + ms));
+    }
+
+    /// Brasília locally (UTC−3), and the zones of a few cities, all off daylight saving.
+    fn test_zones(zone: Option<&str>, _: u64) -> Option<i32> {
+        match zone {
+            None | Some("E. South America Standard Time") => Some(-180),
+            Some("Tokyo Standard Time") => Some(540),
+            Some("GMT Standard Time") => Some(0),
+            Some("Pacific Standard Time") => Some(-480),
+            Some("India Standard Time") => Some(330),
+            _ => None,
+        }
+    }
+
+    /// Brasília locally; every other zone as Windows has it at that moment.
+    fn snapshot_zones(zone: Option<&str>, utc_ms: u64) -> Option<i32> {
+        match zone {
+            None => Some(-180),
+            zone => zones::zone_offset(zone, utc_ms),
+        }
+    }
+
+    /// An app on the test's millisecond clock and zones.
+    fn clock_app() -> CalendarApp {
+        set_now(NOW_MS);
+        let mut app = app_with(&[]);
+        app.now_ms = test_ms;
+        app.zones = test_zones;
+        app
+    }
+
+    fn timer_button(app: &CalendarApp, id: ItemId, primary: bool) -> (f32, f32) {
+        let row = app.layout.timers.as_ref().unwrap().row(id).unwrap();
+        center(if primary { row.primary } else { row.secondary })
+    }
+
+    fn deadline(app: &CalendarApp) -> Option<u64> {
+        app.watch.0.lock().unwrap().deadline_ms
+    }
+
+    #[test]
+    fn a_timer_starts_from_its_card_or_a_shortcut_and_its_buttons_follow_it() {
+        let mut app = clock_app();
+        app.show_section(Section::Timer);
+        let duration = Some(Hit::Timer(TimerHit::Composer(ComposerField::Duration)));
+
+        // "+" puts the keyboard in the duration with its text selected: typing replaces it.
+        let at = center(app.layout.add);
+        click(&mut app, at);
+        assert_eq!(app.state.keyboard_focus, duration);
+        type_text(&mut app, "1:30");
+        app.key(vk::TAB, NO_MODS);
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::Timer(TimerHit::Composer(ComposerField::Label)))
+        );
+        type_text(&mut app, "Chá");
+        app.key(vk::ENTER, NO_MODS);
+        let tea = app.data.timers[0].clone();
+        assert_eq!((tea.label.as_str(), tea.duration_ms), ("Chá", 90_000));
+        assert_eq!(
+            tea.state,
+            TimerState::Running {
+                ends_at_ms: NOW_MS + 90_000
+            }
+        );
+        assert_eq!(app.composer.label.text(), "", "the name is for one timer");
+
+        // A shortcut starts one at once, on top.
+        let five = app.layout.timers.as_ref().unwrap().composer.presets[1];
+        click(&mut app, center(five));
+        assert_eq!(app.data.timers.len(), 2);
+        assert_eq!(app.data.timers[0].duration_ms, 5 * 60_000);
+
+        // Text that is no duration turns red and keeps the keyboard; an edit clears it.
+        app.composer.duration.set_text("abc");
+        let start = app.layout.timers.as_ref().unwrap().composer.start;
+        click(&mut app, center(start));
+        assert!(app.composer.invalid);
+        assert_eq!(app.data.timers.len(), 2);
+        assert_eq!(app.state.keyboard_focus, duration);
+        type_text(&mut app, "2");
+        assert!(!app.composer.invalid);
+        app.key(vk::UP, NO_MODS);
+        assert_eq!(app.composer.duration.text(), "03:00");
+        app.key(vk::ESCAPE, NO_MODS);
+        assert_eq!(app.state.keyboard_focus, None);
+
+        // Pause keeps what is left; Resume runs it out from now; Cancel stops it whole.
+        advance(30_000);
+        let at = timer_button(&app, tea.id, true);
+        click(&mut app, at);
+        assert_eq!(
+            app.data.timer(tea.id).unwrap().state,
+            TimerState::Paused {
+                remaining_ms: 60_000
+            }
+        );
+        advance(10_000);
+        let at = timer_button(&app, tea.id, true);
+        click(&mut app, at);
+        assert_eq!(
+            app.data.timer(tea.id).unwrap().state,
+            TimerState::Running {
+                ends_at_ms: test_ms() + 60_000
+            }
+        );
+        let at = timer_button(&app, tea.id, false);
+        click(&mut app, at);
+        assert_eq!(app.data.timer(tea.id).unwrap().state, TimerState::Idle);
+        // Stopped, its other button deletes it; Delete does it from the keyboard.
+        let at = timer_button(&app, tea.id, false);
+        click(&mut app, at);
+        assert!(app.data.timer(tea.id).is_none());
+        app.key(vk::DOWN, NO_MODS);
+        let left = app.data.timers[0].id;
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::Timer(TimerHit::Primary(left)))
+        );
+        app.key(vk::DELETE, NO_MODS);
+        assert!(app.data.timers.is_empty());
+        assert_eq!(app.state.keyboard_focus, None);
+    }
+
+    #[test]
+    fn running_timers_wake_the_window_only_at_their_next_change_and_only_on_show() {
+        let mut app = clock_app();
+        app.show_section(Section::Timer);
+        settle(&mut app);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), None, "no timer, no wake");
+        assert!(!app.needs_frame(false));
+
+        let one = app.layout.timers.as_ref().unwrap().composer.presets[0];
+        click(&mut app, center(one));
+        let id = app.data.timers[0].id;
+        app.take_damage();
+        app.update_watch(false);
+        // Its ring loses a pixel every few hundred milliseconds; its seconds, every second.
+        let next = deadline(&app).unwrap();
+        assert!(next > NOW_MS && next <= NOW_MS + 1000, "{}", next - NOW_MS);
+        assert!(
+            !app.needs_frame(false),
+            "a timer draws on a wake, not every frame"
+        );
+        // That wake redraws the running timer's card, not the pane.
+        app.damage = Damage::Live;
+        let live = app.take_damage().unwrap();
+        let card = app.layout.timers.as_ref().unwrap().row(id).unwrap().rect;
+        assert!(live.y <= card.y as i32 && live.y + live.height >= card.bottom() as i32);
+        assert!((live.height as f32) < card.height * 1.5, "{live:?}");
+
+        // Minimized, or in another section, nothing wakes it.
+        app.update_watch(true);
+        assert_eq!(deadline(&app), None);
+        app.show_section(Section::Alarms);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), None);
+        app.show_section(Section::Timer);
+        // Paused, it does not change.
+        let at = timer_button(&app, id, true);
+        click(&mut app, at);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), None);
+        // Run out, the last wake is its end; then nothing.
+        let at = timer_button(&app, id, true);
+        click(&mut app, at);
+        advance(59_900);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), Some(NOW_MS + 60_000));
+        advance(100);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), None);
+        assert!(app.data.timers[0].is_finished(test_ms()));
+        // The shell rang it: it goes back to its whole minute.
+        app.runtime.timers_done.insert(id, NOW_MS + 60_000);
+        app.settle_timers();
+        assert_eq!(app.data.timers[0].state, TimerState::Idle);
+    }
+
+    #[test]
+    fn the_stopwatch_marks_laps_and_draws_only_while_it_runs_on_show() {
+        let mut app = clock_app();
+        app.show_section(Section::Stopwatch);
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+        let watch = |app: &CalendarApp| app.layout.stopwatch.clone().unwrap();
+        assert!(!watch(&app).left_enabled, "nothing to lap or reset at zero");
+
+        app.key(vk::SPACE, NO_MODS);
+        assert!(app.data.stopwatch.is_running());
+        assert!(
+            app.needs_frame(false),
+            "running on show, it draws every frame"
+        );
+        assert!(!app.needs_frame(true), "minimized, it does not");
+        // Each frame redraws the readout and the lap under way only.
+        app.take_damage();
+        app.step_motion(Instant::now());
+        let live = app.take_damage().unwrap();
+        let layout = watch(&app);
+        assert_eq!(live, outer(layout.live_rect()));
+        assert!((live.height as f32) < layout.laps.bottom() - layout.readout.y);
+
+        advance(12_340);
+        app.key(KEY_L, NO_MODS);
+        advance(10_000);
+        let at = center(watch(&app).left);
+        click(&mut app, at);
+        assert_eq!(app.data.stopwatch.laps, vec![12_340, 22_340]);
+        assert_eq!(
+            watch(&app).rows.len(),
+            3,
+            "the lap under way and two marked"
+        );
+
+        // Stopped, it draws no more; Start again runs on from where it was.
+        let at = center(watch(&app).right);
+        click(&mut app, at);
+        app.take_damage();
+        assert!(!app.needs_frame(false));
+        advance(5_000);
+        assert_eq!(app.data.stopwatch.elapsed_ms(test_ms()), 22_340);
+        let at = center(watch(&app).right);
+        click(&mut app, at);
+        // Off screen it keeps counting, without drawing.
+        app.show_section(Section::Timer);
+        settle(&mut app);
+        assert!(!app.needs_frame(false), "it keeps counting without drawing");
+        advance(1_000);
+        assert_eq!(app.data.stopwatch.elapsed_ms(test_ms()), 23_340);
+        app.show_section(Section::Stopwatch);
+        app.key(vk::SPACE, NO_MODS);
+        // Delete resets it once stopped.
+        app.key(vk::DELETE, NO_MODS);
+        assert_eq!(app.data.stopwatch, Stopwatch::default());
+        assert_eq!(app.state.keyboard_focus, None);
+    }
+
+    #[test]
+    fn cities_are_added_by_search_once_and_taken_away() {
+        let mut app = clock_app();
+        app.show_section(Section::WorldClock);
+        app.update_watch(false);
+        assert!(!app.minute_ticks, "no city, no clock to move");
+
+        // "+" opens the picker: typing finds, Enter adds the highlighted city.
+        let at = center(app.layout.add);
+        click(&mut app, at);
+        assert!(app.picker.is_some());
+        app.update_watch(false);
+        assert!(app.minute_ticks, "the picker shows the cities' time");
+        type_text(&mut app, "tóq");
+        app.key(vk::ENTER, NO_MODS);
+        assert!(app.picker.is_none());
+        assert_eq!(app.data.world_clocks.len(), 1);
+        let tokyo = app.data.world_clocks[0].clone();
+        assert_eq!(
+            (tokyo.city.as_str(), tokyo.zone.as_str()),
+            ("Tokyo", "Tokyo Standard Time")
+        );
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::World(WorldHit::Row(tokyo.id)))
+        );
+
+        // A click on a result adds it, and leaves no focus ring.
+        app.key(KEY_N, CTRL);
+        type_text(&mut app, "londres");
+        let card = app.layout.world.as_ref().unwrap().picker.clone().unwrap();
+        click(&mut app, center(card.row(0).unwrap()));
+        assert_eq!(app.data.world_clocks.len(), 2);
+        assert_eq!(app.data.world_clocks[1].city, "London");
+        assert_eq!(app.state.keyboard_focus, None);
+        // A city already on the clock is not added twice.
+        app.key(KEY_N, CTRL);
+        type_text(&mut app, "tokyo");
+        app.key(vk::ENTER, NO_MODS);
+        assert_eq!(app.data.world_clocks.len(), 2);
+        // A click outside the picker, or Esc, puts it away.
+        app.key(KEY_N, CTRL);
+        let outside = (app.layout.pane.x + 4.0, app.layout.pane.bottom() - 4.0);
+        click(&mut app, outside);
+        assert!(app.picker.is_none());
+        app.key(KEY_N, CTRL);
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.picker.is_none());
+
+        // Delete takes away the city with the keyboard, which moves on to the next.
+        app.key(vk::DOWN, NO_MODS);
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::World(WorldHit::Row(tokyo.id)))
+        );
+        app.key(vk::DELETE, NO_MODS);
+        let london = app.data.world_clocks[0].id;
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::World(WorldHit::Row(london)))
+        );
+        let remove = app
+            .layout
+            .world
+            .as_ref()
+            .unwrap()
+            .row(london)
+            .unwrap()
+            .remove;
+        click(&mut app, center(remove));
+        assert!(app.data.world_clocks.is_empty());
+        app.update_watch(false);
+        assert!(!app.minute_ticks);
+    }
+
+    #[test]
+    fn the_wheel_and_the_page_keys_scroll_a_clock_list_only_over_it() {
+        let mut app = clock_app();
+        for name in [
+            "São Paulo",
+            "Lisbon",
+            "New York",
+            "Los Angeles",
+            "Tokyo",
+            "Sydney",
+            "New Delhi",
+            "London",
+            "Paris",
+        ] {
+            let city = find_city(name).unwrap();
+            let id = app.data.new_id();
+            app.data.world_clocks.push(WorldClock {
+                id,
+                city: city.name_en.into(),
+                zone: city.zone.into(),
+            });
+        }
+        app.show_section(Section::WorldClock);
+        let max = app.layout.world.as_ref().unwrap().max_scroll;
+        assert!(max > WHEEL_STEP, "{max}");
+        // Over the sidebar the wheel does nothing; over the cities it scrolls them.
+        app.wheel(20.0, 300.0, -1.0, false);
+        assert_eq!(app.world_scroll, 0.0);
+        let area = app.layout.world.as_ref().unwrap().area;
+        app.wheel(area.center_x(), area.center_y(), -1.0, false);
+        assert_eq!(app.world_scroll, WHEEL_STEP);
+        app.key(vk::END, NO_MODS);
+        assert_eq!(app.world_scroll, max);
+        app.key(vk::PAGE_UP, NO_MODS);
+        assert!(app.world_scroll < max);
+        app.key(vk::HOME, NO_MODS);
+        assert_eq!(app.world_scroll, 0.0);
+    }
+
+    #[test]
+    fn live_damage_stays_live_with_the_pane_and_widens_with_anything_else() {
+        let mut damage = Damage::Clean;
+        damage.mark(Damage::Live);
+        damage.mark(Damage::Live);
+        assert_eq!(damage, Damage::Live);
+        damage.mark(Damage::Pane);
+        assert_eq!(damage, Damage::Pane);
+        damage.mark(Damage::Live);
+        assert_eq!(damage, Damage::Pane);
+        damage.mark(Damage::Sidebar);
+        assert_eq!(damage, Damage::Full);
+        let mut lights = Damage::Lights;
+        lights.mark(Damage::Live);
+        assert_eq!(lights, Damage::Full);
+    }
+
     /// Renders the Calendar offscreen to PNGs for visual review (no window is created):
     /// `MAKO_CALENDAR_SNAPSHOT_DIR=<dir> cargo test -p platform-windows calendar_snapshot -- --ignored`
     #[test]
@@ -4911,6 +6202,83 @@ mod tests {
                 (1040, 700),
                 "alarm-pop",
             ),
+            (
+                "light-timer",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "timer",
+            ),
+            (
+                "dark-timer-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "timer",
+            ),
+            (
+                "dark-timer-empty",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (880, 560),
+                "timer-empty",
+            ),
+            (
+                "light-stopwatch-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                (1040, 700),
+                "stopwatch",
+            ),
+            (
+                "dark-stopwatch",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "stopwatch",
+            ),
+            (
+                "light-stopwatch-zero",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (880, 560),
+                "stopwatch-zero",
+            ),
+            (
+                "light-world",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "world",
+            ),
+            (
+                "dark-world-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "world",
+            ),
+            (
+                "dark-world-picker-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                (1040, 700),
+                "world-picker",
+            ),
+            (
+                "light-world-picker",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (880, 560),
+                "world-picker",
+            ),
+            (
+                "light-world-empty-en",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (880, 560),
+                "world-empty",
+            ),
         ] {
             let (w, h) = (
                 (size.0 as f32 * scale).round() as u32,
@@ -4958,7 +6326,7 @@ mod tests {
             if shot == "month" && scale == 1.5 {
                 data.calendars[2].visible = false;
             }
-            let lang = if shot == "english" {
+            let lang = if matches!(shot, "english" | "world-empty") {
                 Language::EnUs
             } else {
                 Language::PtBr
@@ -4983,7 +6351,107 @@ mod tests {
             );
             app.set_focused(true);
             app.sidebar.snap(&app.layout);
+            set_now(NOW_MS);
+            app.now_ms = test_ms;
+            app.zones = snapshot_zones;
+            let show = |app: &mut CalendarApp, section: Section| {
+                app.show_section(section);
+                app.sidebar.snap(&app.layout);
+                app.state.sidebar = app.sidebar.motion();
+            };
             match shot {
+                "timer" | "timer-empty" => {
+                    if shot == "timer" {
+                        for (label, minutes, state) in [
+                            (
+                                "Chá",
+                                5,
+                                TimerState::Running {
+                                    ends_at_ms: NOW_MS + 192_000,
+                                },
+                            ),
+                            (
+                                "Pão no forno",
+                                45,
+                                TimerState::Paused {
+                                    remaining_ms: 31 * 60_000 + 5_000,
+                                },
+                            ),
+                            (
+                                "",
+                                10,
+                                TimerState::Running {
+                                    ends_at_ms: NOW_MS - 5_000,
+                                },
+                            ),
+                            ("Ovos cozidos", 9, TimerState::Idle),
+                        ] {
+                            let id = app.data.new_id();
+                            app.data.timers.push(Timer {
+                                id,
+                                label: label.into(),
+                                duration_ms: minutes * 60_000,
+                                state,
+                                sound: 1,
+                            });
+                        }
+                    }
+                    show(&mut app, Section::Timer);
+                    if scale > 1.0 {
+                        app.focus_composer();
+                    } else {
+                        let preset = app.layout.timers.as_ref().unwrap().composer.presets[2];
+                        app.pointer_moved(preset.center_x(), preset.center_y(), NO_MODS);
+                    }
+                }
+                "stopwatch" | "stopwatch-zero" => {
+                    if shot == "stopwatch" {
+                        app.data.stopwatch = Stopwatch {
+                            state: StopwatchState::Running {
+                                started_ms: NOW_MS - 83_450,
+                                carried_ms: 0,
+                            },
+                            laps: vec![21_300, 40_120, 62_870],
+                        };
+                    }
+                    show(&mut app, Section::Stopwatch);
+                    if shot == "stopwatch" && scale == 1.0 {
+                        app.key(vk::TAB, NO_MODS);
+                    }
+                }
+                "world" | "world-picker" | "world-empty" => {
+                    if shot != "world-empty" {
+                        for name in [
+                            "São Paulo",
+                            "Lisbon",
+                            "New York",
+                            "Los Angeles",
+                            "Tokyo",
+                            "Sydney",
+                            "New Delhi",
+                        ] {
+                            let city = find_city(name).unwrap();
+                            let id = app.data.new_id();
+                            app.data
+                                .world_clocks
+                                .push(shell_core::calendar::WorldClock {
+                                    id,
+                                    city: city.name_en.into(),
+                                    zone: city.zone.into(),
+                                });
+                        }
+                    }
+                    show(&mut app, Section::WorldClock);
+                    if shot == "world-picker" {
+                        app.open_picker();
+                        type_text(&mut app, "sa");
+                        app.key(vk::DOWN, NO_MODS);
+                        app.key(vk::DOWN, NO_MODS);
+                    } else if let Some(row) = app.layout.world.as_ref().unwrap().rows.get(1) {
+                        let at = center(row.rect);
+                        app.pointer_moved(at.0, at.1, NO_MODS);
+                    }
+                }
                 "editor" | "confirm" => {
                     let day = Date::new(2026, 12, 16);
                     if shot == "confirm" {
