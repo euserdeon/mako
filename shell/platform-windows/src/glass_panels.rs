@@ -178,9 +178,19 @@ struct PanelCanvas<'a> {
     /// Nothing is drawn outside these buffer pixels (left, top, right, bottom) when set: content
     /// inside glass still growing, or sliding out of its box.
     clip: Option<[f32; 4]>,
+    /// Every box this drawing asked about the pointer being over (`over`): what it shows of the
+    /// pointer is how the pointer stands to these, and nothing else.
+    hot: Vec<UiRect>,
 }
 
 impl<'a> PanelCanvas<'a> {
+    /// Whether the pointer `pt` is over `r`. A drawing asks here, not of the point itself, so
+    /// that the panel knows which moves of the pointer change nothing it drew.
+    fn over(&mut self, pt: Option<(f32, f32)>, r: UiRect) -> bool {
+        self.hot.push(r);
+        pt.is_some_and(|(x, y)| r.contains(x, y))
+    }
+
     /// One pixel of ink at `cov` coverage, `alpha` opaque times the canvas's `ink`.
     fn plot(&mut self, px: i32, py: i32, cov: f32, rgb: (u8, u8, u8), alpha: f32) {
         if let Some([x0, y0, x1, y1]) = self.clip {
@@ -807,6 +817,8 @@ struct PanelRuntime<'a> {
     scrub_targets: &'a [BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
     hover_pt: Option<(f32, f32)>,
+    /// The boxes the last drawing asked about the pointer being over (`PanelCanvas::over`).
+    hover_zones: Vec<UiRect>,
     last_hover_render: Instant,
     dragging: bool,
     outcome: PanelOutcome,
@@ -1114,14 +1126,27 @@ impl PanelRuntime<'_> {
                 accent: xrgb_to_rgb(self.palette.accent),
                 ink: 1.0,
                 clip,
+                hot: {
+                    let mut hot = std::mem::take(&mut self.hover_zones);
+                    hot.clear();
+                    hot
+                },
             };
             self.controller.draw(&mut canvas, self.hover_pt);
+            self.hover_zones = canvas.hot;
         }
     }
 
     fn inside_card(&self, lx: f32, ly: f32) -> bool {
         lx >= 0.0 && lx <= self.cap_w && ly >= 0.0 && ly <= self.cap_h
     }
+}
+
+/// Whether a drawing that asked about the pointer over `zones` comes out the same with the
+/// pointer at `a` as at `b`: both over the same ones of them.
+fn hover_draws_alike(zones: &[UiRect], a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> bool {
+    let over = |pt: Option<(f32, f32)>, r: &UiRect| pt.is_some_and(|(x, y)| r.contains(x, y));
+    zones.iter().all(|r| over(a, r) == over(b, r))
 }
 
 static PANEL_CLASS_REG: OnceLock<()> = OnceLock::new();
@@ -1280,10 +1305,17 @@ unsafe extern "system" fn panel_wnd_proc(
                 return LRESULT(0);
             }
             let next_hover = rt.inside_card(lx, ly).then_some((lx, ly));
-            if next_hover != rt.hover_pt
-                && (next_hover.is_none()
-                    || rt.in_frames
-                    || rt.last_hover_render.elapsed() >= Duration::from_millis(16))
+            if next_hover == rt.hover_pt {
+                return LRESULT(0);
+            }
+            if hover_draws_alike(&rt.hover_zones, rt.hover_pt, next_hover) {
+                // Still over what it was over: the panel hears of the move (its springs may
+                // follow the pointer), but nothing it drew has changed, so nothing is redrawn.
+                rt.hover_pt = next_hover;
+                rt.controller.on_hover(next_hover);
+            } else if next_hover.is_none()
+                || rt.in_frames
+                || rt.last_hover_render.elapsed() >= Duration::from_millis(16)
             {
                 rt.hover_pt = next_hover;
                 rt.last_hover_render = Instant::now();
@@ -1295,9 +1327,12 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSELEAVE => {
             rt.tracking_leave = false;
             if rt.hover_pt.is_some() && !rt.dragging {
+                let alike = hover_draws_alike(&rt.hover_zones, rt.hover_pt, None);
                 rt.hover_pt = None;
                 rt.controller.on_hover(None);
-                rt.redraw();
+                if !alike {
+                    rt.redraw();
+                }
             }
             return LRESULT(0);
         }
@@ -1711,6 +1746,7 @@ fn run_glass_panel<'a>(
         scrub_targets,
         scrub_current,
         hover_pt: None,
+        hover_zones: Vec::new(),
         last_hover_render: Instant::now(),
         dragging: false,
         outcome: PanelOutcome::Closed,
@@ -1934,7 +1970,7 @@ impl GlassPanelController for BatteryPanel {
             let r = UiRect::new(pad + idx as f32 * (btn_w + gap), btn_y, btn_w, btn_h);
             self.mode_rects[idx] = (r, *mode);
             let active = self.status.power_mode == *mode;
-            let hovered = hover_pt.is_some_and(|(hx, hy)| r.contains(hx, hy));
+            let hovered = c.over(hover_pt, r);
             if active {
                 c.fill_rounded_rect(r, 9.0 * s, c.accent_rgb(), 0.92);
                 c.draw_text(label, r, FontRole::Small, TextAlign::Center, (255, 255, 255), 0.98);
@@ -2060,7 +2096,7 @@ impl NetworkPanel {
         c.draw_divider(pad, pad + inner_w, y);
         let srect = UiRect::new(pad - 4.0 * s, y + 10.0 * s, inner_w + 8.0 * s, 28.0 * s);
         self.settings_rect = srect;
-        if hover_pt.is_some_and(|(hx, hy)| srect.contains(hx, hy)) {
+        if c.over(hover_pt, srect) {
             c.fill_rounded_rect(srect, 8.0 * s, c.hover_rgb(), c.hover_alpha());
         }
         c.draw_text(
@@ -2156,7 +2192,7 @@ impl GlassPanelController for NetworkPanel {
             for net in self.status.available_networks.iter().take(6) {
                 let row = UiRect::new(pad - 4.0 * s, y, inner_w + 8.0 * s, 30.0 * s);
                 self.net_rects.push((row, net.ssid.clone()));
-                let hovered = hover_pt.is_some_and(|(hx, hy)| row.contains(hx, hy));
+                let hovered = c.over(hover_pt, row);
                 if hovered {
                     c.fill_rounded_rect(row, 8.0 * s, c.hover_rgb(), c.hover_alpha());
                 }
@@ -2212,7 +2248,7 @@ impl GlassPanelController for NetworkPanel {
         c.draw_divider(pad, pad + inner_w, y + 4.0 * s);
         let srect = UiRect::new(pad - 4.0 * s, y + 10.0 * s, inner_w + 8.0 * s, 28.0 * s);
         self.settings_rect = srect;
-        if hover_pt.is_some_and(|(hx, hy)| srect.contains(hx, hy)) {
+        if c.over(hover_pt, srect) {
             c.fill_rounded_rect(srect, 8.0 * s, c.hover_rgb(), c.hover_alpha());
         }
         c.draw_text(
@@ -4712,7 +4748,7 @@ impl GlassPanelController for SpotlightPanel {
             let row = UiRect::new(pad - 4.0 * s, y, inner_w + 8.0 * s, 42.0 * s);
             self.row_rects.push(row);
             let is_sel = idx == self.selected;
-            let is_hov = hover_pt.is_some_and(|(hx, hy)| row.contains(hx, hy));
+            let is_hov = c.over(hover_pt, row);
             if is_sel {
                 c.fill_rounded_rect(row, 10.0 * s, c.accent_rgb(), 0.90);
             } else if is_hov {
@@ -4923,7 +4959,7 @@ impl GlassPanelController for AboutMakoPanel {
         }
 
         self.close_btn = UiRect::new(170.0 * s - 56.0 * s, 278.0 * s - 46.0 * s, 112.0 * s, 30.0 * s);
-        let hov = hover_pt.is_some_and(|(hx, hy)| self.close_btn.contains(hx, hy));
+        let hov = c.over(hover_pt, self.close_btn);
         c.draw_card(self.close_btn, 9.0 * s, hov);
         c.draw_text(
             str_tbl.close_btn,
@@ -5037,7 +5073,7 @@ impl GlassPanelController for InfoCardPanel {
         }
 
         self.close_btn = UiRect::new(dw * s * 0.5 - 56.0 * s, dh * s - 46.0 * s, 112.0 * s, 30.0 * s);
-        let hov = hover_pt.is_some_and(|(hx, hy)| self.close_btn.contains(hx, hy));
+        let hov = c.over(hover_pt, self.close_btn);
         c.draw_card(self.close_btn, 9.0 * s, hov);
         c.draw_text(
             &self.close_label,
@@ -5159,7 +5195,7 @@ impl GlassPanelController for ForceQuitPanel {
                 let r = UiRect::new(list_box.x + 6.0 * s, y, list_box.w - 12.0 * s, 31.0 * s);
                 self.row_rects.push(r);
                 let is_sel = idx == self.selected;
-                let hov = hover_pt.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                let hov = c.over(hover_pt, r);
                 if is_sel {
                     c.fill_rounded_rect(r, 8.0 * s, c.accent_rgb(), 0.90);
                 } else if hov {
@@ -5191,7 +5227,7 @@ impl GlassPanelController for ForceQuitPanel {
         self.quit_btn = UiRect::new(pad + inner_w - 156.0 * s, btn_y, 156.0 * s, 32.0 * s);
         self.cancel_btn = UiRect::new(self.quit_btn.x - 104.0 * s, btn_y, 94.0 * s, 32.0 * s);
 
-        let cancel_hov = hover_pt.is_some_and(|(hx, hy)| self.cancel_btn.contains(hx, hy));
+        let cancel_hov = c.over(hover_pt, self.cancel_btn);
         c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov);
         c.draw_text(
             str_tbl.cancel_btn,
@@ -5340,7 +5376,7 @@ impl GlassPanelController for ConfirmPanel {
         self.ok_btn = UiRect::new(pad + inner_w - 116.0 * s, btn_y, 116.0 * s, 32.0 * s);
         self.cancel_btn = UiRect::new(self.ok_btn.x - 108.0 * s, btn_y, 98.0 * s, 32.0 * s);
 
-        let cancel_hov = hover_pt.is_some_and(|(hx, hy)| self.cancel_btn.contains(hx, hy));
+        let cancel_hov = c.over(hover_pt, self.cancel_btn);
         c.draw_card(self.cancel_btn, 9.0 * s, cancel_hov);
         c.draw_text(
             &self.cancel_label,
@@ -6067,6 +6103,75 @@ mod tests {
         assert_eq!(ms_to_next_second(1500), 1 + SECOND_SLACK_MS);
     }
 
+    /// `panel` drawn at 1x with the pointer at `pointer`: its pixels, and the boxes it asked
+    /// about the pointer being over.
+    fn drawn_with_pointer(
+        panel: &mut dyn GlassPanelController,
+        pointer: Option<(f32, f32)>,
+    ) -> (Vec<u32>, Vec<UiRect>) {
+        let (dw, dh) = panel.size_dip();
+        let (w, h) = (dw.round() as usize, dh.round() as usize);
+        let mut buf = vec![0u32; w * h];
+        let mut fonts = PanelFonts::new(1.0);
+        let mut canvas = PanelCanvas {
+            buf: &mut buf,
+            w,
+            h,
+            ox: 0.0,
+            oy: 0.0,
+            scale: 1.0,
+            dark: true,
+            fonts: &mut fonts,
+            accent: (10, 132, 255),
+            ink: 1.0,
+            clip: None,
+            hot: Vec::new(),
+        };
+        panel.draw(&mut canvas, pointer);
+        let hot = canvas.hot;
+        (buf, hot)
+    }
+
+    #[test]
+    fn a_pointer_moving_over_the_same_things_changes_nothing_a_panel_drew() {
+        let centre = |r: &UiRect| (r.cx(), r.cy());
+        let mut panels: Vec<Box<dyn GlassPanelController>> = vec![
+            Box::new(BatteryPanel::new(
+                BatteryStatus::default(),
+                Language::default(),
+            )),
+            Box::new(NetworkPanel::new(
+                NetworkStatus::default(),
+                Language::default(),
+            )),
+        ];
+        for panel in &mut panels {
+            let panel = panel.as_mut();
+            let (away, zones) = drawn_with_pointer(panel, None);
+            assert!(!zones.is_empty(), "the panel shows the pointer somewhere");
+            // Clear of every box, wherever: the same drawing, and known to be without drawing.
+            let (dw, dh) = panel.size_dip();
+            let clear: Vec<(f32, f32)> = [(0.5, 0.5), (dw - 0.5, 0.5), (0.5, dh - 0.5)]
+                .into_iter()
+                .filter(|&(x, y)| zones.iter().all(|r| !r.contains(x, y)))
+                .collect();
+            assert!(!clear.is_empty());
+            for &at in &clear {
+                assert!(hover_draws_alike(&zones, None, Some(at)));
+                assert!(drawn_with_pointer(panel, Some(at)).0 == away);
+            }
+            // Onto a box and about inside it: one new drawing, then the same one again.
+            let zone = zones[zones.len() - 1];
+            let (cx, cy) = centre(&zone);
+            assert!(!hover_draws_alike(&zones, None, Some((cx, cy))));
+            let (over, over_zones) = drawn_with_pointer(panel, Some((cx, cy)));
+            assert!(over != away, "the pointer shows over the box");
+            let nearby = (cx + 1.0, cy + 1.0);
+            assert!(hover_draws_alike(&over_zones, Some((cx, cy)), Some(nearby)));
+            assert!(drawn_with_pointer(panel, Some(nearby)).0 == over);
+        }
+    }
+
     #[test]
     fn scrubbing_finds_the_bar_item_under_the_pointer_but_not_the_open_one() {
         use shell_core::menu_bar::TopBarSystemItem;
@@ -6567,6 +6672,7 @@ mod tests {
                 ink: 1.0,
                 // Content shows only inside the glass while it pours out or gathers back.
                 clip: shaped.map(|_| tile_bounds(&body)),
+                hot: Vec::new(),
             };
             panel.draw(&mut canvas, None);
         }
@@ -6945,6 +7051,7 @@ mod tests {
                 accent: (10, 132, 255),
                 ink: 1.0,
                 clip: None,
+                hot: Vec::new(),
             };
             panel.draw(&mut canvas, None);
         }
