@@ -5,13 +5,16 @@
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::calendar::{
     Alarm, CalendarInfo, CalendarView, Date, DateTime, ItemId, MonthChip, MonthPage, Occurrence,
-    Section, TimeGrid, Weekday, month_grid,
+    Section, TimeGrid, Timer, Weekday, WorldClock, month_grid,
 };
 use shell_ui::RectF;
 
 use super::alarms::{AlarmEditor, AlarmHit, AlarmsLayout};
 use super::editor::{Editor, EditorField};
+use super::stopwatch::{StopwatchHit, StopwatchLayout};
 use super::timeline::Timeline;
+use super::timers::{TimerHit, TimersLayout};
+use super::world::{CityPicker, WorldHit, WorldLayout};
 use super::year::YearLayout;
 use crate::app_kit::chrome::NavButton;
 use crate::app_kit::sidebar::SidebarRows;
@@ -19,7 +22,19 @@ use crate::app_kit::switch;
 
 /// Sections that are built: the others show in the sidebar, dimmed, until they are.
 pub(super) const fn section_ready(section: Section) -> bool {
-    matches!(section, Section::Calendar | Section::Alarms)
+    matches!(
+        section,
+        Section::Calendar
+            | Section::Alarms
+            | Section::Timer
+            | Section::Stopwatch
+            | Section::WorldClock
+    )
+}
+
+/// Whether a section's toolbar has "+": the stopwatch has nothing to add.
+pub(super) const fn has_add(section: Section) -> bool {
+    !matches!(section, Section::Stopwatch)
 }
 
 /// Whether a view keeps the selected day's agenda beside its page. A week and a year need the
@@ -109,6 +124,11 @@ pub(super) enum Hit {
     Editor(EditorHit),
     /// The Alarms section: its cards, their switches and the alarm editor.
     Alarm(AlarmHit),
+    /// The Timer section: the card that starts one, and the timers.
+    Timer(TimerHit),
+    Stopwatch(StopwatchHit),
+    /// The World Clock section: the cities and the card that finds one.
+    World(WorldHit),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +257,23 @@ pub(super) struct Content<'a> {
     pub alarms: &'a [Alarm],
     pub alarms_scroll: f32,
     pub alarm_editor: Option<&'a AlarmEditor>,
+    /// The timer, the stopwatch and the world clock.
+    pub clocks: ClockContent<'a>,
+}
+
+/// What the Timer, Stopwatch and World Clock sections are laid out from. Scrolls are in DIPs.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClockContent<'a> {
+    pub timers: &'a [Timer],
+    pub timers_scroll: f32,
+    /// How many laps were marked, and whether one is under way (the stopwatch is not at zero).
+    pub laps: usize,
+    pub lap_under_way: bool,
+    pub laps_scroll: f32,
+    /// The cities on the world clock.
+    pub cities: &'a [WorldClock],
+    pub world_scroll: f32,
+    pub picker: Option<&'a CityPicker>,
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +319,9 @@ pub(super) struct Layout {
     pub editor: Option<EditorLayout>,
     /// The Alarms section's list and editor, while it is on show.
     pub alarms: Option<AlarmsLayout>,
+    pub timers: Option<TimersLayout>,
+    pub stopwatch: Option<StopwatchLayout>,
+    pub world: Option<WorldLayout>,
 }
 
 /// The parts of the window that only its size decides, in DIPs.
@@ -649,13 +689,14 @@ impl Layout {
             };
             editor_layout(editor, anchor, pane, w * scale, h * scale, scale)
         });
+        // The sections other than the calendar: everything under the title.
+        let area = RectF::new(
+            frame.column_width + CONTENT_MARGIN,
+            CONTENT_TOP,
+            (w - frame.column_width - CONTENT_MARGIN * 2.0).max(1.0),
+            (h - CONTENT_TOP - CONTENT_MARGIN).max(1.0),
+        );
         let alarms = (section == Section::Alarms).then(|| {
-            let area = RectF::new(
-                frame.column_width + CONTENT_MARGIN,
-                CONTENT_TOP,
-                (w - frame.column_width - CONTENT_MARGIN * 2.0).max(1.0),
-                (h - CONTENT_TOP - CONTENT_MARGIN).max(1.0),
-            );
             AlarmsLayout::new(
                 area,
                 content.alarms,
@@ -664,6 +705,22 @@ impl Layout {
                 pane,
                 scale,
             )
+        });
+        let clocks = &content.clocks;
+        let timers = (section == Section::Timer)
+            .then(|| TimersLayout::new(area, clocks.timers, clocks.timers_scroll, scale));
+        let stopwatch = (section == Section::Stopwatch).then(|| {
+            StopwatchLayout::new(
+                area,
+                clocks.laps,
+                clocks.lap_under_way,
+                clocks.laps_scroll,
+                scale,
+            )
+        });
+        let world = (section == Section::WorldClock).then(|| {
+            let ids: Vec<ItemId> = clocks.cities.iter().map(|city| city.id).collect();
+            WorldLayout::new(area, &ids, clocks.world_scroll, clocks.picker, pane, scale)
         });
 
         Self {
@@ -701,6 +758,9 @@ impl Layout {
             agenda_max_scroll,
             editor,
             alarms,
+            timers,
+            stopwatch,
+            world,
         }
     }
 
@@ -768,8 +828,12 @@ impl Layout {
 
     /// What is at a point, topmost first.
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        if self.section == Section::Alarms {
-            return self.alarms_hit(x, y);
+        match self.section {
+            Section::Alarms => return self.alarms_hit(x, y),
+            Section::Timer | Section::Stopwatch | Section::WorldClock => {
+                return self.clock_hit(x, y);
+            }
+            Section::Calendar => {}
         }
         if let Some(editor) = &self.editor
             && editor.card.contains(x, y)
@@ -864,6 +928,31 @@ impl Layout {
         alarms.hit(x, y).map(Hit::Alarm)
     }
 
+    /// The Timer, Stopwatch and World Clock sections: the city picker's card over everything,
+    /// then the sidebar, the "+" and the section's own controls.
+    fn clock_hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some(world) = &self.world
+            && world
+                .picker
+                .as_ref()
+                .is_some_and(|card| card.card.contains(x, y))
+        {
+            return world.hit(x, y).map(Hit::World);
+        }
+        if x < self.pane.x {
+            return self.sidebar_hit(x, y);
+        }
+        if has_add(self.section) && self.add.contains(x, y) {
+            return Some(Hit::Add);
+        }
+        match self.section {
+            Section::Timer => self.timers.as_ref()?.hit(x, y).map(Hit::Timer),
+            Section::Stopwatch => self.stopwatch.as_ref()?.hit(x, y).map(Hit::Stopwatch),
+            Section::WorldClock => self.world.as_ref()?.hit(x, y).map(Hit::World),
+            _ => None,
+        }
+    }
+
     fn sidebar_hit(&self, x: f32, y: f32) -> Option<Hit> {
         if let Some(row) = self
             .section_rows
@@ -938,15 +1027,33 @@ impl Layout {
             Hit::YearMonth(month) => self.year.as_ref()?.month(month).map(|month| month.title),
             Hit::YearDay(day) => self.year.as_ref()?.day(day),
             Hit::Alarm(hit) => self.alarms.as_ref()?.rect_of(hit),
+            Hit::Timer(hit) => self.timers.as_ref()?.rect_of(hit),
+            Hit::Stopwatch(hit) => Some(self.stopwatch.as_ref()?.rect_of(hit)),
+            Hit::World(hit) => self.world.as_ref()?.rect_of(hit),
             _ => None,
         }
     }
 
     /// What Tab walks through while the editor is closed, in order.
     pub fn focus_order(&self) -> Vec<Hit> {
+        if let Some(stopwatch) = &self.stopwatch {
+            return stopwatch
+                .focus_order()
+                .into_iter()
+                .map(Hit::Stopwatch)
+                .collect();
+        }
         let mut order = vec![Hit::Add];
         if let Some(alarms) = &self.alarms {
             order.extend(alarms.focus_order().into_iter().map(Hit::Alarm));
+            return order;
+        }
+        if let Some(timers) = &self.timers {
+            order.extend(timers.focus_order().into_iter().map(Hit::Timer));
+            return order;
+        }
+        if let Some(world) = &self.world {
+            order.extend(world.focus_order().into_iter().map(Hit::World));
             return order;
         }
         order.extend(VIEWS.iter().map(|&view| Hit::View(view)));
@@ -1232,6 +1339,7 @@ mod tests {
                 alarms: &[],
                 alarms_scroll: 0.0,
                 alarm_editor: None,
+                clocks: ClockContent::default(),
             },
         )
     }
@@ -1372,8 +1480,10 @@ mod tests {
             hit(layout.section_rows[1].rect),
             Some(Hit::Section(Section::Alarms))
         );
-        // Sections not built yet take no clicks.
-        assert_eq!(hit(layout.section_rows[2].rect), None);
+        // Every section takes clicks.
+        for (row, section) in layout.section_rows.iter().zip(Section::ALL) {
+            assert_eq!(hit(row.rect), Some(Hit::Section(section)));
+        }
         assert_eq!(hit(layout.mini.prev), Some(Hit::MiniPrev));
         assert_eq!(hit(layout.mini.next), Some(Hit::MiniNext));
         let (date, rect) = layout.mini.days[8];

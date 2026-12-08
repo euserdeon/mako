@@ -232,6 +232,24 @@ impl Timer {
     pub fn reset(&mut self) {
         self.state = TimerState::Idle;
     }
+
+    /// Whether it ran out: it was running and its end came.
+    pub const fn is_finished(&self, now_ms: u64) -> bool {
+        matches!(self.state, TimerState::Running { ends_at_ms } if ends_at_ms <= now_ms)
+    }
+
+    /// Whether it is counting down now.
+    pub const fn is_counting(&self, now_ms: u64) -> bool {
+        matches!(self.state, TimerState::Running { ends_at_ms } if ends_at_ms > now_ms)
+    }
+
+    /// How much of it is left, from 1 (all of it) to 0.
+    pub fn left(&self, now_ms: u64) -> f32 {
+        if self.duration_ms == 0 {
+            return 0.0;
+        }
+        (self.remaining_ms(now_ms) as f64 / self.duration_ms as f64).clamp(0.0, 1.0) as f32
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -614,5 +632,26 @@ mod tests {
         assert_eq!(data.events[0].repeat, Repeat::default());
         let runtime: Runtime = serde_json::from_str("{}").unwrap();
         assert_eq!(runtime, Runtime::default());
+    }
+
+    #[test]
+    fn a_timer_counts_down_pauses_and_finishes() {
+        let mut timer = Timer {
+            duration_ms: 60_000,
+            ..Timer::default()
+        };
+        assert_eq!(timer.left(0), 1.0);
+        assert!(!timer.is_counting(0) && !timer.is_finished(0));
+        timer.start(1_000);
+        assert!(timer.is_counting(31_000));
+        assert_eq!(timer.left(31_000), 0.5);
+        timer.pause(31_000);
+        assert_eq!(timer.remaining_ms(90_000), 30_000);
+        assert!(!timer.is_counting(90_000));
+        timer.start(100_000);
+        assert!(timer.is_finished(130_000) && !timer.is_counting(130_000));
+        assert_eq!(timer.left(140_000), 0.0);
+        timer.reset();
+        assert_eq!(timer.remaining_ms(140_000), 60_000);
     }
 }

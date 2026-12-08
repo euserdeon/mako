@@ -5,6 +5,8 @@
 //! test as on the desktop.
 
 pub mod alerts;
+pub mod cities;
+pub mod clocks;
 pub mod date;
 pub mod model;
 pub mod month_view;
