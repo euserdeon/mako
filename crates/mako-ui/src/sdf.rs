@@ -143,7 +143,7 @@ impl<K: Eq + Hash + Copy> GlyphCache<K> {
         size: u32,
         rasterize: impl FnOnce(K, u32) -> Vec<u8>,
     ) -> &[u8] {
-        let clamped = size.clamp(8, 64);
+        let clamped = size.clamp(6, 128);
         let cache_key = (key, clamped);
         if !self.entries.contains_key(&cache_key) {
             if self.entries.len() >= self.max_entries {
