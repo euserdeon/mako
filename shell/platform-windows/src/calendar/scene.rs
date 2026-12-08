@@ -220,13 +220,33 @@ fn chip_ink(color: u32, dark: bool) -> u32 {
     }
 }
 
+/// The keyboard focus ring: one band of `color` just clear of `rect`, concentric with its
+/// rounded outline (a circle around a round button), so it reads on a filled control too.
 fn focus_ring(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, color: u32, s: f32) {
-    let width = (2.0 * s).round().max(2.0) as i32;
-    for step in 1..=width {
-        let by = step as f32;
-        canvas.stroke_rounded_rect_specular(inflate(rect, by), radius + by, color, color);
+    let (gap, outer) = (FOCUS_RING_GAP * s, (FOCUS_RING_GAP + FOCUS_RING_WIDTH) * s);
+    let radius = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
+    let area = canvas
+        .clip
+        .intersect(RenderClip::from_rect_f(inflate(rect, outer + 1.0)));
+    for y in area.y0.max(0)..area.y1 {
+        for x in area.x0.max(0)..area.x1 {
+            let (d, _, _) = crate::app_kit::paint::rounded_rect_sdf(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                rect,
+                radius,
+            );
+            let coverage = (d - gap + 0.5).min(outer - d + 0.5).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, coverage)));
+            }
+        }
     }
 }
+
+/// How far the focus ring stands off its control, and how wide it is, in DIPs.
+const FOCUS_RING_GAP: f32 = 1.0;
+const FOCUS_RING_WIDTH: f32 = 2.0;
 
 /// A shadow that falls below a floating pane.
 ///
@@ -3196,6 +3216,38 @@ mod tests {
                 // The editor's card covers the month with glass that is all but opaque.
                 assert_eq!(alpha(card.card.center_x(), card.card.center_y()), 0xFF);
             }
+        }
+    }
+
+    #[test]
+    fn the_focus_ring_is_round_around_a_round_button_and_clear_of_it() {
+        for s in [1.0f32, 1.5, 2.0] {
+            let side = (40.0 * s) as usize + 20;
+            let mut frame = vec![0u32; side * side];
+            let mut canvas = Canvas::new(&mut frame, side, side);
+            let d = (34.0 * s).round();
+            let c = side as f32 * 0.5;
+            let button = RectF::new(c - d * 0.5, c - d * 0.5, d, d);
+            focus_ring(&mut canvas, button, d * 0.5, 0xFF_0A84FF, s);
+            let alpha = |x: f32, y: f32| frame[y as usize * side + x as usize] >> 24;
+            let r = d * 0.5;
+            let middle = r + (FOCUS_RING_GAP + FOCUS_RING_WIDTH * 0.5) * s;
+            // Across and on the diagonal, the band is as far from the centre: a circle.
+            let diagonal = middle / std::f32::consts::SQRT_2;
+            for (x, y) in [
+                (c + middle, c),
+                (c - middle, c),
+                (c, c + middle),
+                (c + diagonal, c + diagonal),
+                (c - diagonal, c - diagonal),
+            ] {
+                assert!(alpha(x, y) > 0xC0, "scale {s}: ring at ({x}, {y})");
+            }
+            // Inside the button nothing is drawn (the button shows), nor far outside.
+            assert_eq!(alpha(c, c), 0, "scale {s}");
+            assert_eq!(alpha(c + r * 0.6, c + r * 0.6), 0, "scale {s}");
+            let past = middle + FOCUS_RING_WIDTH * s + 2.0;
+            assert_eq!(alpha(c + past, c), 0, "scale {s}");
         }
     }
 
