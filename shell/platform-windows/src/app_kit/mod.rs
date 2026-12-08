@@ -8,6 +8,7 @@ pub(crate) mod clipboard;
 pub(crate) mod glass;
 pub(crate) mod glass_button;
 pub(crate) mod glass_segmented;
+pub(crate) mod glide;
 pub(crate) mod paint;
 pub(crate) mod palette;
 pub(crate) mod sdf;

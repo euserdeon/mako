@@ -45,7 +45,7 @@ use crate::app_kit::text_field::FieldStyle;
 use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmRow};
 use super::editor::{Editor, EditorField};
 use super::glyphs::{self, Glyph};
-use super::layout::{EditorHit, EditorLayout, Hit, Layout};
+use super::layout::{EditorHit, EditorLayout, Hit, Layout, MiniMonth};
 use super::timeline::Timeline;
 use super::year::YearLayout;
 
@@ -166,6 +166,15 @@ pub(super) struct Slide<'a> {
     pub arriving_dx: f32,
 }
 
+/// The small month that is leaving while another slides in.
+#[derive(Clone, Copy)]
+pub(super) struct MiniSlide<'a> {
+    pub mini: &'a MiniMonth,
+    pub marks: &'a [(Date, u32)],
+    pub leaving_dx: f32,
+    pub arriving_dx: f32,
+}
+
 /// Everything one frame is drawn from.
 pub(super) struct View<'a> {
     pub state: &'a ViewState,
@@ -186,6 +195,12 @@ pub(super) struct View<'a> {
     pub buttons: &'a ButtonPhysics<Hit>,
     /// The view switcher's selection pill, where it is gliding; `None` puts it on the view.
     pub pill: Option<PillMotion>,
+    /// The month's selected-day tile, where it is gliding; `None` draws it on the day.
+    pub selection: Option<RectF>,
+    /// The small month's selected-day circle, likewise.
+    pub mini_selection: Option<RectF>,
+    /// The small month that was turned away from, sliding out.
+    pub mini_slide: Option<MiniSlide<'a>>,
 }
 
 impl View<'_> {
@@ -560,16 +575,15 @@ impl Scene {
         s: f32,
     ) {
         let mini = &layout.mini;
-        let dark = view.state.dark();
-        let (month, year) = month_title(mini.month, view.ui);
-        self.text.draw_text_in_rect(
-            canvas,
-            &format!("{month} {year}"),
-            mini.title,
-            FontFace::Semibold,
-            (12.5 * s).round(),
-            palette.primary,
-        );
+        // Turned, the old month slides out as the new one slides in, its name too.
+        match view.mini_slide {
+            Some(slide) => {
+                let mut title = canvas.with_clip(RenderClip::from_rect_f(mini.title));
+                self.draw_mini_title(&mut title, slide.mini, slide.leaving_dx, view, palette, s);
+                self.draw_mini_title(&mut title, mini, slide.arriving_dx, view, palette, s);
+            }
+            None => self.draw_mini_title(canvas, mini, 0.0, view, palette, s),
+        }
         for (hit, rect, icon) in [
             (Hit::MiniPrev, mini.prev, ToolbarIconKind::Back),
             (Hit::MiniNext, mini.next, ToolbarIconKind::Forward),
@@ -606,7 +620,72 @@ impl Scene {
                 with_alpha(palette.secondary, 0.75),
             );
         }
-        for &(date, rect) in &mini.days {
+        match view.mini_slide {
+            Some(slide) => {
+                let (top, bottom) = (mini.days[0].1, mini.days[41].1);
+                let grid = inflate(
+                    RectF::new(
+                        top.x,
+                        top.y,
+                        bottom.right() - top.x,
+                        bottom.bottom() - top.y,
+                    ),
+                    3.0 * s,
+                );
+                let mut days = canvas.with_clip(RenderClip::from_rect_f(grid));
+                let leaving = (slide.mini, slide.marks, slide.leaving_dx, false);
+                self.draw_mini_days(&mut days, leaving, view, palette, s);
+                let arriving = (mini, view.marks, slide.arriving_dx, false);
+                self.draw_mini_days(&mut days, arriving, view, palette, s);
+            }
+            None => {
+                // The selected day's circle glides from day to day.
+                if let Some(circle) = view.mini_selection {
+                    canvas.fill_rounded_rect(
+                        circle,
+                        circle.width.min(circle.height) * 0.5,
+                        with_alpha(palette.primary, 0.16),
+                    );
+                }
+                self.draw_mini_days(canvas, (mini, view.marks, 0.0, true), view, palette, s);
+            }
+        }
+    }
+
+    /// A small month's name, `dx` pixels from where it is laid out.
+    fn draw_mini_title(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        mini: &MiniMonth,
+        dx: f32,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let (month, year) = month_title(mini.month, view.ui);
+        self.text.draw_text_in_rect(
+            canvas,
+            &format!("{month} {year}"),
+            shifted(mini.title, dx),
+            FontFace::Semibold,
+            (12.5 * s).round(),
+            palette.primary,
+        );
+    }
+
+    /// A small month's days with their marks, `dx` pixels from where they are laid out; `live`
+    /// is the month the pointer acts on (the one at rest).
+    fn draw_mini_days(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        (mini, marks, dx, live): (&MiniMonth, &[(Date, u32)], f32, bool),
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let dark = view.state.dark();
+        for &(date, cell) in &mini.days {
+            let rect = shifted(cell, dx);
             let in_month = date.month == mini.month.month && date.year == mini.month.year;
             let today = date == view.state.today;
             let selected = date == view.state.selected;
@@ -618,8 +697,10 @@ impl Scene {
                 }
                 canvas.fill_circle(cx, cy, radius, today_red(dark));
             } else if selected {
-                canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.16));
-            } else if view.hovered(Hit::MiniDay(date)) {
+                if !(live && view.mini_selection.is_some()) {
+                    canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.16));
+                }
+            } else if live && view.hovered(Hit::MiniDay(date)) {
                 canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.07));
             }
             let color = if today {
@@ -642,7 +723,7 @@ impl Scene {
                 (11.5 * s).round(),
                 color,
             );
-            if let Some(&(_, mark)) = view.marks.iter().find(|(day, _)| *day == date) {
+            if let Some(&(_, mark)) = marks.iter().find(|(day, _)| *day == date) {
                 let dot = if today {
                     0xFF_FFFFFF
                 } else if in_month {
@@ -1042,6 +1123,15 @@ impl Scene {
                     );
                 }
                 None => {
+                    // The selected day's tile glides from day to day under the page.
+                    if let Some(tile) = view.selection {
+                        let dark = view.state.dark();
+                        inner.fill_rounded_rect(
+                            tile,
+                            (8.0 * s).round().min(tile.width.min(tile.height) * 0.5),
+                            with_alpha(palette.blue, if dark { 0.26 } else { 0.13 }),
+                        );
+                    }
                     self.draw_month_page(&mut inner, layout, view.page, view, palette, 0.0, true)
                 }
             }
@@ -1089,11 +1179,14 @@ impl Scene {
             let tile_radius = (8.0 * s).round();
             let dropping = live && state.drag.is_some_and(|drag| drag.target == Some(date));
             if date == state.selected {
-                canvas.fill_rounded_rect(
-                    tile,
-                    tile_radius,
-                    with_alpha(palette.blue, if dark { 0.26 } else { 0.13 }),
-                );
+                // Gliding, the tile is drawn under the page instead.
+                if !(live && view.selection.is_some()) {
+                    canvas.fill_rounded_rect(
+                        tile,
+                        tile_radius,
+                        with_alpha(palette.blue, if dark { 0.26 } else { 0.13 }),
+                    );
+                }
             } else if live && view.hovered(Hit::Day(date)) && state.drag.is_none() {
                 canvas.fill_rounded_rect(tile, tile_radius, with_alpha(palette.primary, 0.04));
             }
@@ -3301,6 +3394,9 @@ mod tests {
                 alarm_editor: None,
                 buttons: &ButtonPhysics::default(),
                 pill: None,
+                selection: None,
+                mini_selection: None,
+                mini_slide: None,
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(
@@ -3459,6 +3555,9 @@ mod tests {
                 alarm_editor: None,
                 buttons: &ButtonPhysics::default(),
                 pill: None,
+                selection: None,
+                mini_selection: None,
+                mini_slide: None,
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(

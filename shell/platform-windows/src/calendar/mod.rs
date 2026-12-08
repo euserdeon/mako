@@ -37,7 +37,8 @@ use crate::app_kit::chrome::NavButton;
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::glass_button::ButtonPhysics;
 use crate::app_kit::glass_segmented::PillGlide;
-use crate::app_kit::paint::{rounded_rect_sdf, with_alpha};
+use crate::app_kit::glide::RectGlide;
+use crate::app_kit::paint::{inset_rect, lerp_premul, rounded_rect_sdf, with_alpha};
 use crate::app_kit::switch;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_kit::{inflate, spring};
@@ -56,9 +57,11 @@ use crate::{
 
 use self::alarms::{AlarmEditor, AlarmField, AlarmHit};
 use self::editor::{DeleteScope, Editor, EditorField, EditorOutcome, default_start};
-use self::layout::{Content, EditorHit, EditorLayout, Hit, Layout, VIEWS, section_ready};
+use self::layout::{
+    Content, EditorHit, EditorLayout, Hit, Layout, MiniMonth, VIEWS, section_ready,
+};
 use self::scene::{
-    DragView, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates, button_key,
+    DragView, MiniSlide, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates, button_key,
 };
 use self::timeline::{SNAP_MINUTES, STRIP_LANES, scroll_to_minute};
 
@@ -748,6 +751,100 @@ impl CardPop {
     }
 }
 
+/// What a fading part of the window was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FadeKind {
+    /// The pane, after another section was chosen.
+    Section,
+    /// The agenda, after another day was selected.
+    Agenda,
+}
+
+/// The small month that is leaving, and the spring that slides the new one in.
+struct MiniSlideState {
+    mini: MiniMonth,
+    marks: Vec<(Date, u32)>,
+    /// +1 when the new month is later (it comes in from the right), -1 when earlier.
+    direction: f32,
+    progress: f32,
+    velocity: f32,
+    last: Option<Instant>,
+}
+
+/// The small month's name and days, as laid out.
+fn mini_bounds(mini: &MiniMonth) -> RectF {
+    let last = mini.days[41].1;
+    RectF::new(
+        mini.days[0].1.x,
+        mini.title.y,
+        last.right() - mini.days[0].1.x,
+        last.bottom() - mini.title.y,
+    )
+}
+
+/// A part of the window as it was, fading out over what replaced it, on a spring.
+struct Fade {
+    kind: FadeKind,
+    pixels: Vec<u32>,
+    region: Region,
+    progress: f32,
+    velocity: f32,
+    last: Option<Instant>,
+}
+
+impl Fade {
+    const STIFFNESS: f32 = 420.0;
+
+    fn step(&mut self, now: Instant) -> bool {
+        ease_to_one(
+            &mut self.progress,
+            &mut self.velocity,
+            &mut self.last,
+            now,
+            Self::STIFFNESS,
+        )
+    }
+
+    fn rect(&self) -> RectF {
+        let (x, y, w, h) = self.region;
+        RectF::new(x as f32, y as f32, w as f32, h as f32)
+    }
+
+    /// Mixes the old pixels into `frame` (`stride` pixels a row) inside `clip`: a crossfade,
+    /// so translucent glass stays as translucent as it is.
+    fn composite(&self, frame: &mut [u32], stride: usize, clip: ScreenRect) {
+        let p = self.progress.clamp(0.0, 1.0);
+        let keep = (1.0 - p).powf(1.6);
+        let (rx, ry, rw, rh) = self.region;
+        if keep <= 0.004 || stride == 0 || self.pixels.len() != rw * rh {
+            return;
+        }
+        let rows = frame.len() / stride;
+        let x0 = (clip.x.max(0) as usize).max(rx);
+        let y0 = (clip.y.max(0) as usize).max(ry);
+        let x1 = ((clip.x + clip.width).max(0) as usize)
+            .min(rx + rw)
+            .min(stride);
+        let y1 = ((clip.y + clip.height).max(0) as usize)
+            .min(ry + rh)
+            .min(rows);
+        for y in y0..y1 {
+            let old = &self.pixels[(y - ry) * rw..(y - ry + 1) * rw];
+            for x in x0..x1 {
+                let dst = &mut frame[y * stride + x];
+                *dst = lerp_premul(*dst, old[x - rx], keep);
+            }
+        }
+    }
+}
+
+/// The small month's selected-day circle on its day's `cell`.
+fn mini_circle(cell: RectF, s: f32) -> RectF {
+    let (cx, cy) = (cell.center_x().round(), cell.center_y().round());
+    let r = (cell.width.min(cell.height) * 0.5 - s).floor().max(1.0);
+    RectF::new(cx - r, cy - r, r * 2.0, r * 2.0)
+}
+
 /// Every channel of a premultiplied pixel times `by`.
 fn scale_premul(px: u32, by: f32) -> u32 {
     if by >= 1.0 {
@@ -882,6 +979,13 @@ struct CalendarApp {
     area: Option<RectF>,
     /// An editor's card growing open or shrinking shut.
     card_pop: Option<CardPop>,
+    /// The selected day's tile on the month, and its circle on the small month.
+    selection: RectGlide<Date>,
+    mini_selection: RectGlide<Date>,
+    /// Parts of the window as they were, fading out over what replaced them.
+    fades: Vec<Fade>,
+    /// The small month turned away from, sliding out.
+    mini_slide: Option<MiniSlideState>,
     wallpaper: WallpaperProbe,
     clipboard: SystemClipboard,
     /// What the clock thread is asked for, and what it was last asked.
@@ -997,6 +1101,10 @@ impl CalendarApp {
             pill: PillGlide::default(),
             area: None,
             card_pop: None,
+            selection: RectGlide::default(),
+            mini_selection: RectGlide::default(),
+            fades: Vec::new(),
+            mini_slide: None,
             wallpaper: WallpaperProbe::default(),
             clipboard: SystemClipboard,
             watch: Arc::new((Mutex::new(WatchState::default()), Condvar::new())),
@@ -1517,6 +1625,15 @@ impl CalendarApp {
         if self.state.selected == day && self.period == start && self.mini == month {
             return;
         }
+        if self.state.selected != day && self.layout.has_agenda {
+            // The day's agenda crossfades into the new day's.
+            self.begin_fade(FadeKind::Agenda, self.layout.agenda);
+        }
+        // A day of another month turns the small month too.
+        let mini_leaving = (self.mini != month).then(|| {
+            let direction = (month.to_days() - self.mini.to_days()).signum() as f32;
+            ((self.layout.mini.clone(), self.marks.clone()), direction)
+        });
         self.state.selected = day;
         self.agenda_scroll = 0.0;
         self.mini = month;
@@ -1525,7 +1642,28 @@ impl CalendarApp {
             self.period = start;
         }
         self.refresh();
+        if let Some((leaving, direction)) = mini_leaving {
+            self.begin_mini_slide(leaving, direction);
+        }
         self.damage = Damage::Full;
+    }
+
+    /// Slides the small month that was on show (`leaving`) out, and the new one in from the
+    /// side it comes from (`direction` +1 for a later month).
+    fn begin_mini_slide(&mut self, leaving: (MiniMonth, Vec<(Date, u32)>), direction: f32) {
+        if self.section != Section::Calendar || direction == 0.0 {
+            return;
+        }
+        let (mini, marks) = leaving;
+        self.mini_slide = Some(MiniSlideState {
+            mini,
+            marks,
+            direction,
+            progress: 0.0,
+            velocity: 0.0,
+            last: None,
+        });
+        self.damage_area(inflate(mini_bounds(&self.layout.mini), 4.0));
     }
 
     /// Turns the page to the period that `day` is in, without changing the selected day.
@@ -1658,8 +1796,10 @@ impl CalendarApp {
     }
 
     fn turn_mini(&mut self, months: i64) {
+        let leaving = (self.layout.mini.clone(), self.marks.clone());
         self.mini = self.mini.add_months(months).first_of_month();
         self.refresh();
+        self.begin_mini_slide(leaving, months.signum() as f32);
         self.damage.mark(Damage::Sidebar);
     }
 
@@ -1677,9 +1817,14 @@ impl CalendarApp {
 
     fn show_section(&mut self, section: Section) {
         if section_ready(section) && self.section != section {
+            // What the pane showed fades out over the new section.
+            let pane = self.layout.pane;
             self.dismiss_editor();
             self.dismiss_alarm_editor();
             self.card_pop = None;
+            self.mini_slide = None;
+            self.fades.clear();
+            self.begin_fade(FadeKind::Section, pane);
             self.state.keyboard_focus = None;
             self.section = section;
             self.update_layout();
@@ -2617,6 +2762,87 @@ impl CalendarApp {
         }
     }
 
+    /// Starts `rect` of the window, as it is now, fading out over what replaces it (in place of
+    /// a fade of the same kind still running).
+    fn begin_fade(&mut self, kind: FadeKind, rect: RectF) {
+        self.fades.retain(|fade| fade.kind != kind);
+        let Some((pixels, region)) = self.snapshot_of(rect) else {
+            return;
+        };
+        self.fades.push(Fade {
+            kind,
+            pixels,
+            region,
+            progress: 0.0,
+            velocity: 0.0,
+            last: None,
+        });
+    }
+
+    /// The frame's pixels inside `rect`, when the frame has been drawn.
+    fn snapshot_of(&self, rect: RectF) -> Option<(Vec<u32>, Region)> {
+        let (w, h, _) = self.size;
+        let (w, h) = (w as usize, h as usize);
+        if self.frame.len() != w * h || w == 0 {
+            return None;
+        }
+        let x0 = (rect.x.floor().max(0.0) as usize).min(w);
+        let y0 = (rect.y.floor().max(0.0) as usize).min(h);
+        let x1 = (rect.right().ceil().max(0.0) as usize).min(w);
+        let y1 = (rect.bottom().ceil().max(0.0) as usize).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
+        for row in y0..y1 {
+            pixels.extend_from_slice(&self.frame[row * w + x0..row * w + x1]);
+        }
+        Some((pixels, (x0, y0, x1 - x0, y1 - y0)))
+    }
+
+    /// The selected day's tile and circle glide to the day selected; the fades run out.
+    fn step_marks(&mut self, now: Instant) {
+        let s = self.layout.scale;
+        let selected = self.state.selected;
+        let calendar = self.section == Section::Calendar;
+        let month = (calendar && self.state.view == CalendarView::Month && self.slide.is_none())
+            .then(|| self.layout.cell(selected))
+            .flatten()
+            .map(|cell| (selected, inset_rect(cell, (2.0 * s).round())));
+        let mini = (calendar && self.mini_slide.is_none())
+            .then(|| {
+                self.layout
+                    .mini
+                    .days
+                    .iter()
+                    .find(|(day, _)| *day == selected)
+            })
+            .flatten()
+            .map(|&(day, cell)| (day, mini_circle(cell, s)));
+        for (glide, mark) in [
+            (&mut self.selection, month),
+            (&mut self.mini_selection, mini),
+        ] {
+            let before = glide.drawn();
+            glide.aim(mark);
+            if glide.step(now) {
+                for rect in [before, glide.drawn()].into_iter().flatten() {
+                    let rect = inflate(rect, 2.0 * s);
+                    self.area = Some(self.area.map_or(rect, |area| union(area, rect)));
+                }
+            }
+        }
+        if !self.fades.is_empty() {
+            for fade in &mut self.fades {
+                let rect = fade.rect();
+                self.area = Some(self.area.map_or(rect, |area| union(area, rect)));
+                let _ = fade.step(now);
+            }
+            self.fades
+                .retain(|fade| (1.0 - fade.progress).abs() > 0.002 || fade.velocity.abs() > 0.02);
+        }
+    }
+
     /// Adds `rect` to what is repainted next.
     fn damage_area(&mut self, rect: RectF) {
         self.area = Some(self.area.map_or(rect, |area| union(area, rect)));
@@ -2686,6 +2912,7 @@ impl CalendarApp {
         // The leaving page was laid out for the old size, as was a card on its way.
         self.slide = None;
         self.card_pop = None;
+        self.mini_slide = None;
         self.refresh();
         self.sidebar.snap(&self.layout);
         self.state.sidebar = self.sidebar.motion();
@@ -2747,6 +2974,20 @@ impl CalendarApp {
             self.damage.mark(Damage::Pane);
         }
         self.step_buttons(now);
+        if let Some(slide) = &mut self.mini_slide {
+            let moving = ease_to_one(
+                &mut slide.progress,
+                &mut slide.velocity,
+                &mut slide.last,
+                now,
+                SlideState::STIFFNESS,
+            );
+            if !moving {
+                self.mini_slide = None;
+            }
+            self.damage_area(inflate(mini_bounds(&self.layout.mini), 4.0));
+        }
+        self.step_marks(now);
         if let Some(pop) = &mut self.card_pop {
             let s = self.layout.scale;
             let before = pop.bounds(s);
@@ -2819,6 +3060,10 @@ impl CalendarApp {
                 || self.buttons.is_moving()
                 || self.pill.is_moving()
                 || self.card_pop.is_some()
+                || self.selection.is_moving()
+                || self.mini_selection.is_moving()
+                || !self.fades.is_empty()
+                || self.mini_slide.is_some()
                 || self.sidebar.is_moving(&self.layout)
                 || self.lights_anim.is_animating()
                 || self.slide.is_some()
@@ -2983,6 +3228,9 @@ impl CalendarApp {
         if let Some(zoom) = &self.zoom {
             zoom.composite(&mut self.frame, w, rect);
         }
+        for fade in &self.fades {
+            fade.composite(&mut self.frame, w, rect);
+        }
         if let Some(pop) = &self.card_pop {
             pop.composite(&mut self.frame, w, h, rect, self.layout.pane);
         }
@@ -3017,6 +3265,27 @@ impl CalendarApp {
             alarm_editor: self.alarm_editor.as_ref().filter(|_| editors),
             buttons: &self.buttons,
             pill: self.pill.motion(),
+            // At rest the marks are drawn on their days, as ever.
+            selection: self
+                .selection
+                .is_moving()
+                .then(|| self.selection.drawn())
+                .flatten(),
+            mini_selection: self
+                .mini_selection
+                .is_moving()
+                .then(|| self.mini_selection.drawn())
+                .flatten(),
+            mini_slide: self.mini_slide.as_ref().map(|slide| {
+                let days = &self.layout.mini.days;
+                let width = days[6].1.right() - days[0].1.x;
+                MiniSlide {
+                    mini: &slide.mini,
+                    marks: &slide.marks,
+                    leaving_dx: (-slide.direction * slide.progress * width).round(),
+                    arriving_dx: (slide.direction * (1.0 - slide.progress) * width).round(),
+                }
+            }),
         };
         self.scene.draw(
             &mut Canvas::new(&mut self.frame, w, h),
@@ -4298,6 +4567,90 @@ mod tests {
         assert!(!app.needs_frame(false));
     }
 
+    #[test]
+    fn the_selected_days_tile_and_circle_glide_to_the_next_day_and_stop() {
+        let mut app = app_with(&[]);
+        let start = Instant::now();
+        run_frames(&mut app, start);
+        let from = app.state.selected;
+        assert!(!app.selection.is_moving());
+        app.key(vk::RIGHT, NO_MODS);
+        let to = app.state.selected;
+        assert_eq!(to, from.add_days(1));
+        let mut now = start + Duration::from_secs(1);
+        app.step_motion(now);
+        assert!(app.selection.is_moving() && app.mini_selection.is_moving());
+        let cell = app.layout.cell(to).unwrap();
+        let tile = inset_rect(cell, (2.0 * app.layout.scale).round());
+        let mut widest = 0.0f32;
+        while app.selection.is_moving() {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            let _ = app.take_damage();
+            widest = widest.max(app.selection.drawn().unwrap().width);
+            assert!(
+                now < start + Duration::from_secs(3),
+                "the tile never landed"
+            );
+        }
+        assert!(widest > tile.width, "it stretches as it glides: {widest}");
+        assert_eq!(
+            app.selection.drawn(),
+            Some(tile),
+            "it lands exactly on the day"
+        );
+        let mini = app
+            .layout
+            .mini
+            .days
+            .iter()
+            .find(|(day, _)| *day == to)
+            .unwrap()
+            .1;
+        run_frames(&mut app, now);
+        assert_eq!(
+            app.mini_selection.drawn(),
+            Some(mini_circle(mini, app.layout.scale))
+        );
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn a_section_change_the_agenda_and_the_small_month_fade_and_then_rest() {
+        let mut app = app_with(&[("Café", Date::new(2026, 12, 7), 9)]);
+        let (w, h, _) = app.size;
+        let whole = ScreenRect::new(0, 0, w as i32, h as i32);
+        app.render(whole, true);
+        let start = Instant::now();
+        // Another day: its agenda crossfades in.
+        app.select(app.state.selected.add_days(1));
+        assert!(app.fades.iter().any(|fade| fade.kind == FadeKind::Agenda));
+        // The small month turned: the old one slides out to the left, the new one in.
+        app.turn_mini(1);
+        let slide = app.mini_slide.as_ref().expect("the small month slides");
+        assert_eq!(slide.direction, 1.0, "later months come from the right");
+        run_frames(&mut app, start);
+        assert!(app.fades.is_empty() && app.mini_slide.is_none());
+        // Another section: the pane fades over the new one.
+        app.render(whole, true);
+        app.show_section(Section::Alarms);
+        assert_eq!(app.fades.len(), 1);
+        assert_eq!(app.fades[0].kind, FadeKind::Section);
+        let mut now = start + Duration::from_secs(2);
+        for _ in 0..4 {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            if let Some(rect) = app.take_damage() {
+                app.render(rect, true);
+            }
+        }
+        let midway = app.fades[0].progress;
+        assert!(midway > 0.05 && midway < 0.98, "{midway}");
+        run_frames(&mut app, now);
+        assert!(app.fades.is_empty());
+        assert!(!app.needs_frame(false));
+    }
+
     /// Runs the buttons' springs (and the view switcher's pill) until they are still.
     fn settle_buttons(app: &mut CalendarApp) {
         let mut now = Instant::now();
@@ -4526,6 +4879,20 @@ mod tests {
                 1.0,
                 (1040, 700),
                 "today-press",
+            ),
+            (
+                "light-select-glide",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "select-glide",
+            ),
+            (
+                "dark-mini-turn-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                (1040, 700),
+                "mini-turn",
             ),
             (
                 "light-editor-pop",
@@ -4776,6 +5143,21 @@ mod tests {
                     app.released(week.0, week.1);
                     app.zoom = None;
                     step_buttons_for(&mut app, 9);
+                }
+                "select-glide" | "mini-turn" => {
+                    // A week later: the tile glides down and the agenda crossfades; or the small
+                    // month turns, its days drifting away as they fade.
+                    app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+                    app.step_motion(Instant::now());
+                    if shot == "select-glide" {
+                        app.key(vk::DOWN, NO_MODS);
+                    } else {
+                        app.turn_mini(1);
+                    }
+                    let start = Instant::now();
+                    for frame in 1..=5 {
+                        app.step_motion(start + Duration::from_millis(8 * frame));
+                    }
                 }
                 "editor-pop" => {
                     app.new_event_at(Date::new(2026, 12, 16).at(14, 0));
