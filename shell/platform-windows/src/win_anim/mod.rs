@@ -151,7 +151,9 @@ impl DockIconTargets {
         }
     }
 
-    /// The Dock's glass moved or changed size (hover, magnification, animation).
+    /// Where the main Dock draws now: its glass, and its icons where they rise above it
+    /// (magnified, bouncing). It moves with hover, magnification and the slide. Screen copies
+    /// of window animations leave it out (`hole_rect`).
     pub fn set_glass(&self, glass: ScreenRect) {
         if let Ok(mut map) = self.0.write() {
             map.glass = glass;

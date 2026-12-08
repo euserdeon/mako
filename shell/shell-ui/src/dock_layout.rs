@@ -829,6 +829,27 @@ impl DockRenderScene {
         self.tooltip = None;
     }
 
+    /// Everything the Dock draws, in canvas pixels: its glass, every icon (a magnified or a
+    /// bouncing one rises above the glass) and the tooltip. A window animation's screen copy
+    /// leaves all of it out: a part left in shows a stale Dock around the real one.
+    pub fn drawn_bounds(&self) -> RectF {
+        let rects = std::iter::once(self.pill_rect)
+            .chain(self.icons.iter().map(|slot| slot.rect))
+            .chain(self.tooltip.as_ref().map(|tip| tip.rect))
+            .filter(|rect| rect.width > 0.0 && rect.height > 0.0);
+        rects
+            .reduce(|a, b| {
+                let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                RectF::new(
+                    x,
+                    y,
+                    a.right().max(b.right()) - x,
+                    a.bottom().max(b.bottom()) - y,
+                )
+            })
+            .unwrap_or_default()
+    }
+
     /// How far `shift_down` must move the Dock for all of it to be out of its canvas.
     pub fn slide_travel(&self) -> f32 {
         let top = self
@@ -875,6 +896,76 @@ mod tests {
         let mut still = rest.clone();
         still.shift_down(0.0);
         assert_eq!(still, rest, "at rest nothing moves");
+    }
+
+    #[test]
+    fn what_the_dock_draws_takes_in_icons_that_rise_above_its_glass() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        model.sync_windows(&[], 0);
+        let theme = DockTheme::light();
+        let mut ui = DockUiState::new();
+        let canvas = DockUiState::required_canvas_size(model.items().len(), true, &theme, 1920);
+        let settle = |ui: &mut DockUiState, frames: usize| {
+            for _ in 0..frames {
+                ui.step(
+                    1.0 / 60.0,
+                    model.items(),
+                    model.pinned_count(),
+                    model.has_separator(),
+                    &theme,
+                    canvas,
+                );
+            }
+            ui.build_scene(
+                model.items(),
+                model.pinned_count(),
+                model.has_separator(),
+                &theme,
+                canvas,
+            )
+        };
+        let covers = |bounds: RectF, rect: RectF| {
+            bounds.x <= rect.x + 1e-3
+                && bounds.y <= rect.y + 1e-3
+                && bounds.right() >= rect.right() - 1e-3
+                && bounds.bottom() >= rect.bottom() - 1e-3
+        };
+        let rest = settle(&mut ui, 90);
+        let bounds = rest.drawn_bounds();
+        assert!(covers(bounds, rest.pill_rect));
+        assert!(rest.icons.iter().all(|slot| covers(bounds, slot.rect)));
+
+        // Under the pointer the icons grow out of the top of the glass.
+        let icon = rest.icons[1].rect;
+        ui.set_hover(Some((icon.center_x(), icon.center_y())));
+        let hovered = settle(&mut ui, 90);
+        let bounds = hovered.drawn_bounds();
+        assert!(
+            hovered
+                .icons
+                .iter()
+                .any(|slot| slot.rect.y < hovered.pill_rect.y),
+            "a magnified icon rises above the glass"
+        );
+        assert!(bounds.y < hovered.pill_rect.y);
+        assert!(hovered.icons.iter().all(|slot| covers(bounds, slot.rect)));
+        if let Some(tip) = &hovered.tooltip {
+            assert!(covers(bounds, tip.rect));
+        }
+
+        // A launching icon bounces above it too.
+        ui.set_hover(None);
+        settle(&mut ui, 90);
+        ui.start_launch_bounce(1);
+        let bouncing = settle(&mut ui, 12);
+        assert!(bouncing.icons[1].rect.y < bouncing.pill_rect.y);
+        assert!(covers(bouncing.drawn_bounds(), bouncing.icons[1].rect));
+
+        assert_eq!(
+            DockRenderScene::default().drawn_bounds(),
+            RectF::default(),
+            "nothing laid out, nothing drawn"
+        );
     }
 
     #[test]

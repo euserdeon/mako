@@ -1433,6 +1433,21 @@ mod windows_app {
             )
         }
 
+        /// Where the Dock draws on screen: its glass and every icon, a magnified or a bouncing
+        /// one above the glass included. Window animations leave it out of their screen copies,
+        /// or the copy shows the Dock as it was around the real one.
+        fn drawn_screen_rect(&self) -> ScreenRect {
+            let drawn = self.scene.drawn_bounds();
+            let (x0, y0) = (drawn.x.floor() as i32, drawn.y.floor() as i32);
+            let (x1, y1) = (drawn.right().ceil() as i32, drawn.bottom().ceil() as i32);
+            ScreenRect::new(
+                self.window_rect.x + x0,
+                self.window_rect.y + y0,
+                x1 - x0,
+                y1 - y0,
+            )
+        }
+
         fn sync_icon_targets(&self) {
             let mut by_window = HashMap::with_capacity(self.model.items().len() * 2);
             let mut by_app = HashMap::with_capacity(self.model.items().len());
@@ -1453,7 +1468,7 @@ mod windows_app {
             );
             if self.is_main() {
                 self.icon_targets
-                    .update(by_window, by_app, pill_center, self.glass_screen_rect());
+                    .update(by_window, by_app, pill_center, self.drawn_screen_rect());
             } else {
                 self.icon_targets.update_other(
                     self.monitor.screen_rect,
@@ -1639,9 +1654,10 @@ mod windows_app {
                 }
                 self.install_gpu_hit_region(window, false);
                 // Every frame, hover and animation included: window animations keep screen
-                // copies out from under the glass wherever it is (the main Dock's).
+                // copies out of the Dock wherever it draws (the main Dock's), its icons above the
+                // glass too.
                 if self.is_main() {
-                    self.icon_targets.set_glass(self.glass_screen_rect());
+                    self.icon_targets.set_glass(self.drawn_screen_rect());
                 }
                 if !self.is_hovering && !self.is_animating && self.slide.value() == 0.0 {
                     self.sync_icon_targets();
