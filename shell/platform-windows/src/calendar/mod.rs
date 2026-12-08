@@ -637,9 +637,9 @@ impl ZoomState {
     }
 }
 
-/// An editor's card of glass growing out of what it was opened from, or shrinking back into it
-/// as it closes, on a spring. It is carried as pixels (the card drawn once), so only it and
-/// what is under it repaint while it moves.
+/// An editor's card of glass fading in as it grows a touch to its size, or fading out as it
+/// closes, on a spring that does not swing past. It is carried as pixels (the card drawn once),
+/// so the page under it is not drawn again while it moves.
 struct CardPop {
     /// The card's pixels, premultiplied, clear outside its rounded corners; empty until the
     /// card is first drawn.
@@ -647,9 +647,9 @@ struct CardPop {
     /// Where the card is at rest, in whole pixels.
     region: Region,
     radius: f32,
-    /// The point it grows out of and shrinks into.
-    origin: (f32, f32),
     opening: bool,
+    /// Its size while it fades out (a card closed before it had grown keeps its size).
+    closing_size: f32,
     /// The veil the alarm editor lays over the pane, faded with the card.
     veil: Option<u32>,
     /// Whose shadows it casts (the alarm editor's or the event editor's), and in which theme.
@@ -662,19 +662,20 @@ struct CardPop {
     /// it: laid in one pass each frame.
     sprite: Vec<u32>,
     margin: usize,
-    /// 0 = gone into its origin, 1 = open.
+    /// 0 = not there, 1 = open.
     progress: f32,
     velocity: f32,
     last: Option<Instant>,
 }
 
 impl CardPop {
-    /// Opening, it overshoots a touch, like a drop landing; closing, it goes quickly.
-    const OPEN_STIFFNESS: f32 = 360.0;
-    const OPEN_ZETA: f32 = 0.74;
+    /// Both ways it eases without swinging past; closing, it goes quicker.
+    const OPEN_STIFFNESS: f32 = 400.0;
     const CLOSE_STIFFNESS: f32 = 640.0;
+    /// How big it starts as it fades in.
+    const START_SIZE: f32 = 0.96;
 
-    fn new(card: RectF, radius: f32, origin: (f32, f32), opening: bool) -> Self {
+    fn new(card: RectF, radius: f32, opening: bool) -> Self {
         let (x0, y0) = (card.x.floor().max(0.0), card.y.floor().max(0.0));
         let (x1, y1) = (card.right().ceil().max(x0), card.bottom().ceil().max(y0));
         Self {
@@ -686,8 +687,8 @@ impl CardPop {
                 (y1 - y0) as usize,
             ),
             radius,
-            origin,
             opening,
+            closing_size: 1.0,
             veil: None,
             alarm: false,
             dark: false,
@@ -755,10 +756,10 @@ impl CardPop {
             now.duration_since(last).as_secs_f32().min(0.05)
         });
         self.last = Some(now);
-        let (target, stiffness, zeta) = if self.opening {
-            (1.0, Self::OPEN_STIFFNESS, Self::OPEN_ZETA)
+        let (target, stiffness) = if self.opening {
+            (1.0, Self::OPEN_STIFFNESS)
         } else {
-            (0.0, Self::CLOSE_STIFFNESS, 1.0)
+            (0.0, Self::CLOSE_STIFFNESS)
         };
         let mut left = dt;
         while left > 0.0 {
@@ -768,7 +769,7 @@ impl CardPop {
                 &mut self.velocity,
                 target,
                 stiffness,
-                zeta,
+                1.0,
                 h,
             );
             left -= h;
@@ -776,31 +777,29 @@ impl CardPop {
         (target - self.progress).abs() > 0.002 || self.velocity.abs() > 0.02
     }
 
-    /// Where the card is drawn now, and how opaque: scaled about its origin, a little wider
-    /// and flatter while it grows fast (its volume kept), taller as it settles back.
+    /// Where the card is drawn now, and how opaque. Opening, it fades in as it grows a touch
+    /// to its size about its own centre; closing, it only fades.
     fn placed(&self) -> (RectF, f32) {
-        let x = self.progress;
-        let k = if self.opening {
-            0.84 + 0.16 * x
-        } else {
-            0.92 + 0.08 * x
-        };
-        let stretch = (self.velocity * 0.008).clamp(-0.04, 0.04);
-        let (sx, sy) = (k * (1.0 + stretch), k / (1.0 + stretch));
+        let x = self.progress.clamp(0.0, 1.0);
+        let k = self.size();
         let card = self.card();
-        let (ox, oy) = self.origin;
+        let (w, h) = ((card.width * k).max(1.0), (card.height * k).max(1.0));
         let rect = RectF::new(
-            ox + (card.x - ox) * sx + self.shift.0,
-            oy + (card.y - oy) * sy + self.shift.1,
-            (card.width * sx).max(1.0),
-            (card.height * sy).max(1.0),
+            card.x + (card.width - w) * 0.5 + self.shift.0,
+            card.y + (card.height - h) * 0.5 + self.shift.1,
+            w,
+            h,
         );
-        let alpha = if self.opening {
-            (x * 1.7).clamp(0.0, 1.0)
+        (rect, x)
+    }
+
+    /// Its size now, against its size at rest.
+    fn size(&self) -> f32 {
+        if self.opening {
+            Self::START_SIZE + (1.0 - Self::START_SIZE) * self.progress.clamp(0.0, 1.0)
         } else {
-            x.clamp(0.0, 1.0).powf(1.4)
-        };
-        (rect, alpha)
+            self.closing_size
+        }
     }
 
     /// What it covers now and at rest, with room for its shadow.
@@ -1476,16 +1475,11 @@ impl CalendarApp {
         self.state.switch_motion = None;
         self.state.keyboard_focus = None;
         self.press = None;
-        // It grows out of the alarm's card, or out of "+" for a new one.
-        let origin = editor
-            .id
-            .and_then(|id| self.layout.rect_of(Hit::Alarm(AlarmHit::Row(id))))
-            .unwrap_or(self.layout.add);
         self.alarm_editor = Some(editor);
         self.update_layout();
         self.damage = Damage::Full;
         if let Some(card) = self.alarm_card() {
-            self.begin_pop(card, (origin.center_x(), origin.center_y()), true);
+            self.begin_pop(card, true);
         }
     }
 
@@ -1494,21 +1488,22 @@ impl CalendarApp {
         Some(self.layout.alarms.as_ref()?.editor.as_ref()?.card)
     }
 
-    /// Starts a card growing open out of `origin`, or shrinking shut into it, from the card
-    /// that is there (`card`, laid out). A card closing before it was fully open keeps the
-    /// pixels it was carried by and turns back where it is.
-    fn begin_pop(&mut self, card: RectF, origin: (f32, f32), opening: bool) {
+    /// Starts the card that is there (`card`, laid out) fading in, or out. A card closing
+    /// before it was fully open keeps the pixels it was carried by, and its size, and fades
+    /// out from where it was.
+    fn begin_pop(&mut self, card: RectF, opening: bool) {
         let dark = self.state.dark();
         let s = self.layout.scale;
         let alarm = self.section == Section::Alarms;
         let radius = (if alarm { 18.0 } else { 16.0 } * s).round();
         let mut pop = match self.card_pop.take() {
             Some(mut pop) if !opening && !pop.pixels.is_empty() => {
+                pop.closing_size = pop.size();
                 pop.opening = false;
                 pop
             }
             _ => {
-                let mut pop = CardPop::new(card, radius, origin, opening);
+                let mut pop = CardPop::new(card, radius, opening);
                 (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
                 if !opening {
                     // The card as it is on screen now.
@@ -1521,7 +1516,6 @@ impl CalendarApp {
                 pop
             }
         };
-        pop.origin = origin;
         pop.veil = alarm.then_some(if dark { 0x38_000000 } else { 0x14_000000 });
         (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
         let bounds = pop.bounds(s);
@@ -1578,13 +1572,8 @@ impl CalendarApp {
     }
 
     fn close_alarm_editor(&mut self, how: Close) {
-        if let (Some(card), Some(editor)) = (self.alarm_card(), self.alarm_editor.as_ref()) {
-            // It shrinks back into its alarm's card (or where the card was).
-            let origin = editor
-                .id
-                .and_then(|id| self.layout.rect_of(Hit::Alarm(AlarmHit::Row(id))))
-                .unwrap_or(card);
-            self.begin_pop(card, (origin.center_x(), origin.center_y()), false);
+        if let Some(card) = self.alarm_card().filter(|_| self.alarm_editor.is_some()) {
+            self.begin_pop(card, false);
         }
         let Some(editor) = self.alarm_editor.take() else {
             return;
@@ -2296,16 +2285,14 @@ impl CalendarApp {
         // The sidebar changes only when a focus ring left it.
         self.damage
             .mark(if focused { Damage::Full } else { Damage::Pane });
-        if let Some((card, origin)) = self.editor_card() {
-            self.begin_pop(card, origin, true);
+        if let Some(card) = self.editor_card() {
+            self.begin_pop(card, true);
         }
     }
 
-    /// The event editor's card, and the point it grows out of: the day it points at.
-    fn editor_card(&self) -> Option<(RectF, (f32, f32))> {
-        let card = self.layout.editor.as_ref()?;
-        let from = card.anchor.unwrap_or(card.card);
-        Some((card.card, (from.center_x(), from.center_y())))
+    /// The event editor's card, where it is laid out.
+    fn editor_card(&self) -> Option<RectF> {
+        Some(self.layout.editor.as_ref()?.card)
     }
 
     /// Opens the editor on a new event on `day`.
@@ -2363,8 +2350,8 @@ impl CalendarApp {
 
     fn close_editor(&mut self, how: Close) {
         self.drop_card();
-        if let Some((card, origin)) = self.editor_card() {
-            self.begin_pop(card, origin, false);
+        if let Some(card) = self.editor_card() {
+            self.begin_pop(card, false);
         }
         let Some(open) = self.editor.take() else {
             return;
@@ -2422,8 +2409,7 @@ impl CalendarApp {
             if self.frame.len() != (w * h) as usize {
                 return;
             }
-            let origin = (card.center_x(), card.center_y());
-            let mut drag = CardPop::new(card, (16.0 * s).round(), origin, true);
+            let mut drag = CardPop::new(card, (16.0 * s).round(), true);
             (drag.progress, drag.dark, drag.scale) = (1.0, self.state.dark(), s);
             drag.capture(&self.frame, w as usize);
             // The page where it rested is drawn again, without it.
@@ -5838,26 +5824,28 @@ mod tests {
     }
 
     #[test]
-    fn an_editors_card_grows_out_of_its_day_shrinks_back_and_stops() {
+    fn an_editors_card_fades_in_growing_a_touch_fades_out_and_stops() {
         let mut app = app_with(&[]);
         let (w, h, _) = app.size;
         let whole = ScreenRect::new(0, 0, w as i32, h as i32);
         app.render(whole, true);
         let day = Date::new(2026, 12, 16);
         app.new_event(day);
-        let pop = app.card_pop.as_ref().expect("the card grows open");
-        let cell = app.layout.cell(day).unwrap();
-        assert_eq!(pop.origin, (cell.center_x(), cell.center_y()));
+        let pop = app.card_pop.as_ref().expect("the card fades in");
         let (start_rect, start_alpha) = pop.placed();
         let card = app.layout.editor.as_ref().unwrap().card;
-        assert!(start_rect.width < card.width * 0.9 && start_alpha == 0.0);
+        // It starts a touch smaller, about its own centre, where it will be: not out of its day.
+        assert_eq!(start_alpha, 0.0);
+        assert!((start_rect.width / card.width - CardPop::START_SIZE).abs() < 0.01);
+        assert!((start_rect.center_x() - card.center_x()).abs() < 1.0);
+        assert!((start_rect.center_y() - card.center_y()).abs() < 1.0);
         // The first frame draws the card once, then carries it.
         let rect = app.take_damage().unwrap();
         app.render(rect, true);
         assert!(!app.card_pop.as_ref().unwrap().pixels.is_empty());
         let start = Instant::now();
         let mut now = start;
-        let mut largest = 0.0f32;
+        let (mut largest, mut alpha) = (0.0f32, 0.0f32);
         while app.card_pop.is_some() {
             now += Duration::from_millis(8);
             app.step_motion(now);
@@ -5865,23 +5853,33 @@ mod tests {
                 app.render(rect, true);
             }
             if let Some(pop) = &app.card_pop {
-                largest = largest.max(pop.placed().0.width);
+                let (rect, now_alpha) = pop.placed();
+                assert!(now_alpha >= alpha, "it only fades in");
+                (largest, alpha) = (largest.max(rect.width), now_alpha);
             }
             assert!(
                 now < start + Duration::from_secs(2),
                 "the card never opened"
             );
         }
-        assert!(largest > card.width, "it lands with a little overshoot");
+        assert!(
+            largest <= card.width + 0.01,
+            "it does not swing past its size"
+        );
         assert!(app.editor.is_some());
         run_frames(&mut app, now);
-        // Escape closes it: it shrinks back into its day, fading, and the window is still.
+        // Escape closes it: it only fades out, where it is, and the window is still.
         app.key(vk::ESCAPE, NO_MODS);
         assert!(app.editor.is_none());
-        let pop = app.card_pop.as_ref().expect("the card shrinks shut");
+        let pop = app.card_pop.as_ref().expect("the card fades out");
         assert!(!pop.opening && !pop.pixels.is_empty());
-        run_frames(&mut app, now + Duration::from_secs(5));
-        assert!(app.card_pop.is_none());
+        let mut now = now + Duration::from_secs(5);
+        while let Some(pop) = &app.card_pop {
+            assert_eq!(pop.placed().0, card, "closing, it keeps its place and size");
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+        }
+        run_frames(&mut app, now);
         assert!(!app.needs_frame(false));
     }
 
@@ -6063,15 +6061,13 @@ mod tests {
     }
 
     #[test]
-    fn the_alarm_editor_grows_out_of_add_and_a_card_closing_mid_way_turns_back() {
+    fn the_alarm_editor_fades_in_and_a_card_closing_mid_way_fades_out_from_where_it_was() {
         let mut app = app_with(&[]);
         app.show_section(Section::Alarms);
         let (w, h, _) = app.size;
         app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
         app.new_alarm();
-        let add = app.layout.add;
-        let pop = app.card_pop.as_ref().expect("the alarm editor grows open");
-        assert_eq!(pop.origin, (add.center_x(), add.center_y()));
+        let pop = app.card_pop.as_ref().expect("the alarm editor fades in");
         assert!(pop.veil.is_some(), "the veil behind it fades in with it");
         let rect = app.take_damage().unwrap();
         app.render(rect, true);
@@ -6081,10 +6077,15 @@ mod tests {
         }
         let midway = app.card_pop.as_ref().unwrap().progress;
         assert!(midway > 0.1 && midway < 0.95, "{midway}");
+        let placed = app.card_pop.as_ref().unwrap().placed();
         app.key(vk::ESCAPE, NO_MODS);
         let pop = app.card_pop.as_ref().unwrap();
         assert!(!pop.opening);
-        assert_eq!(pop.progress, midway, "it turns back from where it was");
+        assert_eq!(
+            pop.placed(),
+            placed,
+            "it fades out from where it was, with no jump"
+        );
         run_frames(&mut app, start + Duration::from_secs(1));
         assert!(app.card_pop.is_none() && app.alarm_editor.is_none());
         assert!(!app.needs_frame(false));
