@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 
+use mako_chrome::{ChromeHitTarget, ChromeLayout, TrafficLightMetrics};
 use shell_core::ScreenRect;
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -12,12 +13,7 @@ use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
-    ScreenToClient, SelectObject, ValidateRect,
-};
+use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,9 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
-    IDC_SIZENS, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTCAPTION, HTCLIENT, IDC_ARROW,
+    IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
     MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
     SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
@@ -44,6 +39,7 @@ use windows::core::{BOOL, PCWSTR};
 
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
+use crate::gdi_dib::DibSurface;
 use crate::tracker::to_wide_null;
 use crate::window::DwmVsyncPacer;
 
@@ -54,8 +50,8 @@ const SMOKE_TIMER_ID: usize = 2;
 
 pub(crate) use crate::app_window::{WinCursor, WinModifiers};
 use crate::app_window::{
-    WindowButtonKind, is_immersive_color_or_null, vk, window_button_query_message,
-    windows_apps_use_dark_theme,
+    WindowButtonKind, apply_golden_gate_frame, is_immersive_color_or_null, map_chrome_hit_to_ht,
+    vk, window_button_query_message, windows_apps_use_dark_theme,
 };
 
 /// High-level events dispatched by `SettingsWindow`.
@@ -112,111 +108,6 @@ impl SettingsWakeHandle {
         if self.0 != 0 {
             // SAFETY: `PostMessageW` is thread-safe and delivers `WM_APP_SETTINGS_WAKE` asynchronously.
             let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_APP_SETTINGS_WAKE, WPARAM(0), LPARAM(0)) };
-        }
-    }
-}
-
-struct WindowDib {
-    mem_dc: HDC,
-    bitmap: HBITMAP,
-    old_obj: HGDIOBJ,
-    bits: *mut u32,
-    width: u32,
-    height: u32,
-}
-
-impl WindowDib {
-    fn new(width: u32, height: u32) -> Result<Self, PortError> {
-        let w = width.max(1);
-        let h = height.max(1);
-        // SAFETY: Creates a screen-compatible memory DC.
-        let mem_dc = unsafe { CreateCompatibleDC(None) };
-        if mem_dc.is_invalid() {
-            return Err(PortError::OsError {
-                op: "CreateCompatibleDC",
-                message: "returned null HDC".to_string(),
-            });
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut raw_bits: *mut c_void = std::ptr::null_mut();
-        // SAFETY: Allocates a reusable 32-bit top-down BGRA DIB section.
-        let bitmap =
-            unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0) }
-                .map_err(|e| {
-                    let _ = unsafe { DeleteDC(mem_dc) };
-                    PortError::OsError {
-                        op: "CreateDIBSection",
-                        message: e.to_string(),
-                    }
-                })?;
-        if raw_bits.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                let _ = DeleteDC(mem_dc);
-            }
-            return Err(PortError::OsError {
-                op: "CreateDIBSection",
-                message: "null pixel pointer".to_string(),
-            });
-        }
-        // SAFETY: Selects our DIB into `mem_dc`; restored on Drop.
-        let old_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
-        Ok(Self {
-            mem_dc,
-            bitmap,
-            old_obj,
-            bits: raw_bits.cast::<u32>(),
-            width: w,
-            height: h,
-        })
-    }
-
-    fn copy_rect(&mut self, src: &[u32], src_w: usize, rect: ScreenRect) {
-        let x0 = rect.x.max(0) as usize;
-        let y0 = rect.y.max(0) as usize;
-        let x1 = (rect.right().min(self.width as i32)).max(0) as usize;
-        let y1 = (rect.bottom().min(self.height as i32)).max(0) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let dw = self.width as usize;
-        // SAFETY: `self.bits` covers `self.width * self.height` valid `u32` elements.
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, dw * (self.height as usize)) };
-        let span = x1 - x0;
-        for y in y0..y1 {
-            let s_off = y * src_w + x0;
-            let d_off = y * dw + x0;
-            if s_off + span <= src.len() && d_off + span <= dst.len() {
-                dst[d_off..d_off + span].copy_from_slice(&src[s_off..s_off + span]);
-            }
-        }
-    }
-}
-
-impl Drop for WindowDib {
-    fn drop(&mut self) {
-        // SAFETY: Releases GDI bitmap and DC cleanly.
-        unsafe {
-            if !self.mem_dc.is_invalid() {
-                if !self.old_obj.is_invalid() {
-                    let _ = SelectObject(self.mem_dc, self.old_obj);
-                }
-                let _ = DeleteDC(self.mem_dc);
-            }
-            if !self.bitmap.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-            }
         }
     }
 }
@@ -290,14 +181,12 @@ thread_local! {
 }
 
 /// macOS Tahoe window corner radius, in DIPs.
-const SETTINGS_CORNER_RADIUS: f32 = 26.0;
-/// `DWMWA_COLOR_NONE`: no window border.
-const DWMWA_COLOR_NONE_VALUE: u32 = 0xFFFF_FFFE;
+const SETTINGS_CORNER_RADIUS: f32 = mako_ui::CornerRadius::WINDOW;
 
 pub struct SettingsWindow {
     hwnd: HWND,
     settings: bool,
-    dib: Option<WindowDib>,
+    dib: Option<DibSurface>,
     host_backdrop: Option<HostBackdrop>,
     backdrop_mask: Vec<u32>,
     backdrop_mask_ready: bool,
@@ -429,37 +318,8 @@ impl SettingsWindow {
                 std::mem::size_of_val(&corner_pref) as u32,
             )
         };
-        if settings
-            && host_backdrop.is_some()
-            && std::env::var_os("MAKO_SETTINGS_SYSTEM_FRAME").is_none()
-            && crate::settings_shadow::attach(hwnd, SETTINGS_CORNER_RADIUS, dark_mode)
-        {
-            // Our own rounded clip shapes the window, so DWM's frame (its small corner, dark
-            // edge and shadow) is switched off and our own macOS shadow sits beneath instead.
-            let policy = windows::Win32::Graphics::Dwm::DWMNCRP_DISABLED;
-            // SAFETY: Optional DWM attribute on this thread's window.
-            let _ = unsafe {
-                DwmSetWindowAttribute(
-                    hwnd,
-                    windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY,
-                    (&policy as *const windows::Win32::Graphics::Dwm::DWMNCRENDERINGPOLICY)
-                        .cast::<c_void>(),
-                    std::mem::size_of_val(&policy) as u32,
-                )
-            };
-        }
         if settings && host_backdrop.is_some() {
-            // Drop the 1px DWM outline that would trace the smaller system corner.
-            let none = DWMWA_COLOR_NONE_VALUE;
-            // SAFETY: Optional DWM attribute on this thread's window (Windows 11+).
-            let _ = unsafe {
-                DwmSetWindowAttribute(
-                    hwnd,
-                    windows::Win32::Graphics::Dwm::DWMWA_BORDER_COLOR,
-                    (&none as *const u32).cast::<c_void>(),
-                    std::mem::size_of_val(&none) as u32,
-                )
-            };
+            apply_golden_gate_frame(hwnd, SETTINGS_CORNER_RADIUS, dark_mode);
         }
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_SETTINGS_VSYNC);
         let mut win = Self {
@@ -664,11 +524,11 @@ impl SettingsWindow {
                 });
         }
         let needs_alloc = match self.dib {
-            Some(ref d) => d.width != width || d.height != height,
+            Some(ref d) => d.width() != width || d.height() != height,
             None => true,
         };
         if needs_alloc {
-            self.dib = Some(WindowDib::new(width, height)?);
+            self.dib = Some(DibSurface::new(width, height)?);
         }
         let dib = self.dib.as_mut().expect("DIB allocated");
 
@@ -685,20 +545,7 @@ impl SettingsWindow {
                 continue;
             }
             dib.copy_rect(pixels, width as usize, r);
-            // SAFETY: Blits only the dirty rectangle from our offscreen DIBSection.
-            let _ = unsafe {
-                BitBlt(
-                    hdc,
-                    r.x,
-                    r.y,
-                    r.width,
-                    r.height,
-                    Some(dib.mem_dc),
-                    r.x,
-                    r.y,
-                    SRCCOPY,
-                )
-            };
+            dib.blit_rect(hdc, r);
         }
         // SAFETY: Releases DC acquired from `GetDC`.
         let _ = unsafe { ReleaseDC(Some(self.hwnd), hdc) };
@@ -870,38 +717,18 @@ unsafe extern "system" fn settings_wnd_proc(
             let w = (rc.right - rc.left) as f32;
             let h = (rc.bottom - rc.top) as f32;
 
-            // Only allow 8-edge resize borders when not maximized.
+            // Only allow 8-edge resize borders when not maximized (delegated to `mako-chrome`).
             let maximized = unsafe { IsZoomed(hwnd).as_bool() };
-            if !maximized {
-                let b = 6.0_f32;
-                let on_l = lx < b;
-                let on_r = lx >= w - b;
-                let on_t = ly < b;
-                let on_b = ly >= h - b;
-                if on_t && on_l {
-                    return LRESULT(HTTOPLEFT as isize);
-                }
-                if on_t && on_r {
-                    return LRESULT(HTTOPRIGHT as isize);
-                }
-                if on_b && on_l {
-                    return LRESULT(HTBOTTOMLEFT as isize);
-                }
-                if on_b && on_r {
-                    return LRESULT(HTBOTTOMRIGHT as isize);
-                }
-                if on_l {
-                    return LRESULT(HTLEFT as isize);
-                }
-                if on_r {
-                    return LRESULT(HTRIGHT as isize);
-                }
-                if on_t {
-                    return LRESULT(HTTOP as isize);
-                }
-                if on_b {
-                    return LRESULT(HTBOTTOM as isize);
-                }
+            if !maximized
+                && let Some(edge) = ChromeLayout::hit_test_resize_edge_bounds(
+                    w,
+                    h,
+                    TrafficLightMetrics::MACOS_STANDARD.resize_border,
+                    lx,
+                    ly,
+                )
+            {
+                return LRESULT(map_chrome_hit_to_ht(ChromeHitTarget::Resize(edge)));
             }
 
             let mut client = POINT { x: sx, y: sy };

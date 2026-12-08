@@ -37,6 +37,8 @@ pub mod finder_ipc;
 #[cfg(windows)]
 pub mod finder_window;
 #[cfg(windows)]
+mod gdi_dib;
+#[cfg(windows)]
 pub mod glass_menu;
 #[cfg(windows)]
 pub mod glass_panels;

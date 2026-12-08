@@ -23,10 +23,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP,
-    HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
-    ScreenToClient, SelectObject, ValidateRect,
+    ClientToScreen, GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, ReleaseDC, ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -63,9 +61,42 @@ use windows::core::{BOOL, PCWSTR, w};
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dpi::primary_monitor_metrics;
+use crate::gdi_dib::DibSurface;
 use crate::ole_drag::OleInitGuard;
 use crate::tracker::to_wide_null;
 use crate::window::DwmVsyncPacer;
+
+const DWMWA_COLOR_NONE_VALUE: u32 = 0xFFFF_FFFE;
+
+/// Attaches Mako's Golden Gate 26dp layered shadow and disables Windows' smaller 8dp DWM
+/// non-client border/frame so the WinRT rounded clip shapes the window cleanly.
+pub(crate) fn apply_golden_gate_frame(hwnd: HWND, corner_radius_dip: f32, dark_mode: bool) {
+    if std::env::var_os("MAKO_SETTINGS_SYSTEM_FRAME").is_none()
+        && crate::settings_shadow::attach(hwnd, corner_radius_dip, dark_mode)
+    {
+        let policy = windows::Win32::Graphics::Dwm::DWMNCRP_DISABLED;
+        // SAFETY: Optional DWM attribute on this thread's window.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY,
+                (&policy as *const windows::Win32::Graphics::Dwm::DWMNCRENDERINGPOLICY)
+                    .cast::<c_void>(),
+                std::mem::size_of_val(&policy) as u32,
+            )
+        };
+    }
+    let none = DWMWA_COLOR_NONE_VALUE;
+    // SAFETY: Drops the 1px Win11 border that would trace the smaller system corner.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_BORDER_COLOR,
+            (&none as *const u32).cast::<c_void>(),
+            std::mem::size_of_val(&none) as u32,
+        )
+    };
+}
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_WINDOW_WAKE: u32 = 0x8000 + 24;
@@ -176,6 +207,9 @@ pub struct AppWindowConfig {
     pub min_size: (i32, i32),
     pub dark_mode: bool,
     pub enable_glass_backdrop: bool,
+    /// Uses macOS 27 Golden Gate 26dp corners + custom layered shadow (`SettingsShadow`) +
+    /// vibrant wallpaper backdrop instead of Windows 11's smaller DWM border.
+    pub golden_gate_frame: bool,
     pub accept_drops: bool,
     pub capabilities: WindowCapabilities,
 }
@@ -189,6 +223,7 @@ impl Default for AppWindowConfig {
             min_size: (480, 320),
             dark_mode: true,
             enable_glass_backdrop: true,
+            golden_gate_frame: true,
             accept_drops: false,
             capabilities: WindowCapabilities::STANDARD,
         }
@@ -242,6 +277,10 @@ pub enum AppWindowEvent {
     FocusChanged(bool),
     /// Windows switched between light and dark app mode.
     SystemThemeChanged(bool),
+    /// The desktop wallpaper changed.
+    WallpaperChanged,
+    /// The user finished moving or resizing the window.
+    MoveFinished,
     ExternalDrop(Vec<PathBuf>),
     WorkerWake,
     AnimationTick,
@@ -281,116 +320,12 @@ impl AppWakeHandle {
     }
 }
 
-struct WindowDib {
-    mem_dc: HDC,
-    bitmap: HBITMAP,
-    old_obj: HGDIOBJ,
-    bits: *mut u32,
-    width: u32,
-    height: u32,
-}
-
-impl WindowDib {
-    fn new(width: u32, height: u32) -> Result<Self, PortError> {
-        let w = width.max(1);
-        let h = height.max(1);
-        // SAFETY: Creates a screen-compatible memory DC.
-        let mem_dc = unsafe { CreateCompatibleDC(None) };
-        if mem_dc.is_invalid() {
-            return Err(PortError::OsError {
-                op: "CreateCompatibleDC",
-                message: "returned null HDC".to_string(),
-            });
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut raw_bits: *mut c_void = std::ptr::null_mut();
-        // SAFETY: Allocates a reusable 32-bit top-down BGRA DIB section.
-        let bitmap =
-            unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0) }
-                .map_err(|e| {
-                    let _ = unsafe { DeleteDC(mem_dc) };
-                    PortError::OsError {
-                        op: "CreateDIBSection",
-                        message: e.to_string(),
-                    }
-                })?;
-        if raw_bits.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                let _ = DeleteDC(mem_dc);
-            }
-            return Err(PortError::OsError {
-                op: "CreateDIBSection",
-                message: "null pixel pointer".to_string(),
-            });
-        }
-        // SAFETY: Selects our DIB into `mem_dc`; restored on Drop.
-        let old_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
-        Ok(Self {
-            mem_dc,
-            bitmap,
-            old_obj,
-            bits: raw_bits.cast::<u32>(),
-            width: w,
-            height: h,
-        })
-    }
-
-    fn copy_rect(&mut self, src: &[u32], src_w: usize, rect: ScreenRect) {
-        let x0 = rect.x.max(0) as usize;
-        let y0 = rect.y.max(0) as usize;
-        let x1 = (rect.right().min(self.width as i32)).max(0) as usize;
-        let y1 = (rect.bottom().min(self.height as i32)).max(0) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let dw = self.width as usize;
-        // SAFETY: `self.bits` covers `self.width * self.height` valid `u32` elements.
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, dw * (self.height as usize)) };
-        let span = x1 - x0;
-        for y in y0..y1 {
-            let s_off = y * src_w + x0;
-            let d_off = y * dw + x0;
-            if s_off + span <= src.len() && d_off + span <= dst.len() {
-                dst[d_off..d_off + span].copy_from_slice(&src[s_off..s_off + span]);
-            }
-        }
-    }
-}
-
-impl Drop for WindowDib {
-    fn drop(&mut self) {
-        // SAFETY: Releases GDI bitmap and DC cleanly.
-        unsafe {
-            if !self.mem_dc.is_invalid() {
-                if !self.old_obj.is_invalid() {
-                    let _ = SelectObject(self.mem_dc, self.old_obj);
-                }
-                let _ = DeleteDC(self.mem_dc);
-            }
-            if !self.bitmap.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-            }
-        }
-    }
-}
-
 /// Standardized native borderless Win32 window host for Mako desktop applications.
 pub struct MakoAppWindow {
     hwnd: HWND,
     min_size: (i32, i32),
-    dib: Option<WindowDib>,
+    golden_gate_frame: bool,
+    dib: Option<DibSurface>,
     host_backdrop: Option<HostBackdrop>,
     backdrop_mask: Vec<u32>,
     backdrop_mask_ready: bool,
@@ -490,7 +425,7 @@ impl MakoAppWindow {
                 ScreenRect::new(0, 0, cw, ch),
                 &dxgi,
                 config.dark_mode,
-                false,
+                config.golden_gate_frame,
             ) {
                 Ok(backdrop) => (glass_hwnd, Some(backdrop)),
                 Err(_) => {
@@ -514,10 +449,14 @@ impl MakoAppWindow {
                 std::mem::size_of_val(&corner_pref) as u32,
             )
         };
+        if config.golden_gate_frame && host_backdrop.is_some() {
+            apply_golden_gate_frame(hwnd, mako_ui::CornerRadius::WINDOW, config.dark_mode);
+        }
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC);
         let mut win = Self {
             hwnd,
             min_size: (min_w, min_h),
+            golden_gate_frame: config.golden_gate_frame,
             dib: None,
             host_backdrop,
             backdrop_mask: Vec::new(),
@@ -646,7 +585,26 @@ impl MakoAppWindow {
             )
         };
         if let Some(ref mut hb) = self.host_backdrop {
-            let _ = hb.set_window_theme(dark, false);
+            let _ = hb.set_window_theme(dark, self.golden_gate_frame);
+        }
+        if self.golden_gate_frame {
+            crate::settings_shadow::set_dark(self.hwnd, dark);
+        }
+    }
+
+    fn update_window_corners(&mut self) {
+        if !self.golden_gate_frame {
+            return;
+        }
+        let maximized = self.is_maximized();
+        let dpi = self.client_size_and_dpi().2;
+        let radius = if maximized {
+            0.0
+        } else {
+            (mako_ui::CornerRadius::WINDOW * dpi).round()
+        };
+        if let Some(ref mut hb) = self.host_backdrop {
+            let _ = hb.set_corner_radius(radius);
         }
     }
 
@@ -732,6 +690,7 @@ impl MakoAppWindow {
         if width == 0 || height == 0 || dirty_rects.is_empty() {
             return Ok(());
         }
+        self.update_window_corners();
         if let Some(ref mut hb) = self.host_backdrop {
             let rect = ScreenRect::new(0, 0, width as i32, height as i32);
             return hb
@@ -748,11 +707,11 @@ impl MakoAppWindow {
                 });
         }
         let needs_alloc = match self.dib {
-            Some(ref d) => d.width != width || d.height != height,
+            Some(ref d) => d.width() != width || d.height() != height,
             None => true,
         };
         if needs_alloc {
-            self.dib = Some(WindowDib::new(width, height)?);
+            self.dib = Some(DibSurface::new(width, height)?);
         }
         let dib = self.dib.as_mut().expect("DIB allocated");
 
@@ -769,20 +728,7 @@ impl MakoAppWindow {
                 continue;
             }
             dib.copy_rect(pixels, width as usize, r);
-            // SAFETY: Blits only the dirty rectangle from our offscreen DIBSection.
-            let _ = unsafe {
-                BitBlt(
-                    hdc,
-                    r.x,
-                    r.y,
-                    r.width,
-                    r.height,
-                    Some(dib.mem_dc),
-                    r.x,
-                    r.y,
-                    SRCCOPY,
-                )
-            };
+            dib.blit_rect(hdc, r);
         }
         // SAFETY: Releases DC acquired from `GetDC`.
         let _ = unsafe { ReleaseDC(Some(self.hwnd), hdc) };
@@ -879,7 +825,7 @@ fn signed_hi_word(v: isize) -> i32 {
     ((v >> 16) as i16) as i32
 }
 
-fn map_chrome_hit_to_ht(hit: ChromeHitTarget) -> isize {
+pub(crate) fn map_chrome_hit_to_ht(hit: ChromeHitTarget) -> isize {
     match hit {
         ChromeHitTarget::Resize(ResizeEdge::TopLeft) => HTTOPLEFT as isize,
         ChromeHitTarget::Resize(ResizeEdge::TopRight) => HTTOPRIGHT as isize,
@@ -935,6 +881,8 @@ unsafe extern "system" fn app_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Keep attached Golden Gate shadow synchronized with this window (no-op if none attached).
+    crate::settings_shadow::observe(hwnd, msg, wparam.0);
     // Remove standard non-client titlebar while keeping DWM shadow, rounded corners & Aero Snap!
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
         if unsafe { IsZoomed(hwnd).as_bool() } && lparam.0 != 0 {
@@ -1115,6 +1063,12 @@ unsafe extern "system" fn app_wnd_proc(
             if let Some(ref mut hb) = ctx.window.host_backdrop {
                 let _ = hb.refresh_transparency();
             }
+            if wparam.0
+                == windows::Win32::UI::WindowsAndMessaging::SPI_SETDESKWALLPAPER.0 as usize
+            {
+                ctx.handler
+                    .on_event(ctx.window, AppWindowEvent::WallpaperChanged);
+            }
             if is_immersive_color_or_null(lparam) {
                 let dark = windows_apps_use_dark_theme();
                 if dark != ctx.window.last_system_dark_mode {
@@ -1123,6 +1077,11 @@ unsafe extern "system" fn app_wnd_proc(
                         .on_event(ctx.window, AppWindowEvent::SystemThemeChanged(dark));
                 }
             }
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => {
+            ctx.handler
+                .on_event(ctx.window, AppWindowEvent::MoveFinished);
             LRESULT(0)
         }
         WM_ACTIVATE => {
@@ -1419,6 +1378,7 @@ mod theme_tests {
             min_size: (480, 320),
             dark_mode: true,
             enable_glass_backdrop: false,
+            golden_gate_frame: false,
             accept_drops: false,
             capabilities: WindowCapabilities::STANDARD,
         };

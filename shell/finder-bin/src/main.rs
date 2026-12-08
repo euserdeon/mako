@@ -1800,6 +1800,7 @@ mod windows_finder {
                         self.render_if_dirty(window);
                     }
                 }
+                FinderWindowEvent::WallpaperChanged | FinderWindowEvent::MoveFinished => {}
                 FinderWindowEvent::MouseMove { x, y, mods } => {
                     let effects = self.controller.handle_input(UiInput::PointerMove {
                         x,
