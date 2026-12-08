@@ -9,6 +9,15 @@ use finder_core::{
 };
 use finder_ui::{DirtyRegion, FinderController, FinderHitTarget};
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
+use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
+use mako_ui::geom::{inset_rect, pill_overlap};
+use mako_ui::glass_surface::glass_capsule;
+use mako_ui::icons::ToolbarIconAtlas;
+use mako_ui::tokens::ThemeTokens;
+use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
+use mako_ui::widgets::segmented::{IconSegment, draw_icon_segmented};
+use mako_ui::widgets::sidebar::draw_sidebar_pills;
 use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
@@ -32,6 +41,7 @@ pub struct FinderRenderContext<'a> {
 pub struct FinderRenderer {
     pub text: TextEngine,
     pub icons: MacIconAtlas,
+    pub toolbar_icons: ToolbarIconAtlas,
     pub traffic_cache: TrafficLightRasterCache,
 }
 
@@ -46,7 +56,17 @@ impl FinderRenderer {
         Self {
             text: TextEngine::from_system_fonts(fonts),
             icons: MacIconAtlas::new(),
+            toolbar_icons: ToolbarIconAtlas::new(),
             traffic_cache: TrafficLightRasterCache::new(),
+        }
+    }
+
+    fn tokens_for(model: &finder_core::FinderModel) -> ThemeTokens {
+        let dark = model.theme.mode == finder_core::FinderThemeMode::Dark;
+        let base = ThemeTokens::new(dark);
+        match model.appearance.accent {
+            shell_core::AccentColor::Multicolor => base,
+            accent => base.with_accent(accent.rgb()),
         }
     }
 
@@ -88,10 +108,15 @@ impl FinderRenderer {
         let mut canvas = Canvas::new(&mut dst_bgra[..total], width, height);
 
         if effective_dirty == DirtyRegion::FULL {
+            let right_pane = RectF::new(
+                layout.sidebar_rect.right(),
+                0.0,
+                (width as f32 - layout.sidebar_rect.right()).max(0.0),
+                height as f32,
+            );
             if ctx.glass_backdrop {
                 canvas.clear_rect(RectF::new(0.0, 0.0, width as f32, height as f32));
-                canvas.fill_rect(layout.main_rect, theme.content_bg);
-                canvas.fill_rect(layout.status_bar_rect, theme.content_bg);
+                canvas.fill_rect(right_pane, theme.content_bg);
             } else {
                 canvas.fill_rect(RectF::new(0.0, 0.0, width as f32, height as f32), theme.window_bg);
             }
@@ -112,36 +137,32 @@ impl FinderRenderer {
         }
 
         if effective_dirty.contains(DirtyRegion::SIDEBAR) {
-            let r = RectF::new(0.0, 0.0, layout.sidebar_rect.right() + 12.0 * s, height as f32);
+            let r = layout.sidebar_rect;
             let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
             let mut sub = canvas.with_clip(clip);
-            if ctx.glass_backdrop {
-                sub.clear_rect(r);
-            } else {
-                sub.fill_rect(r, theme.window_bg);
-            }
             self.render_sidebar(&mut sub, ctx);
             push_clip_rect(&mut present_rects, clip);
         } else if effective_dirty.contains(DirtyRegion::TRAFFIC_LIGHTS) {
-            // Fast micro-repaint strictly for the ~84x28 traffic light cluster: avoids redrawing
-            // the entire floating sidebar shadow, rounded card, icons, and labels at 120 Hz.
             let pad = (5.0 * s).ceil();
             let grp = layout.traffic_lights.group_rect;
             let r = RectF::new(
-                (grp.x - pad).max(layout.sidebar_rect.x + 2.0 * s),
-                (grp.y - pad).max(layout.sidebar_rect.y + 2.0 * s),
+                (grp.x - pad).max(0.0),
+                (grp.y - pad).max(0.0),
                 grp.width + pad * 2.0,
                 grp.height + pad * 2.0,
             );
             let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
             if !clip.is_empty() {
+                let tokens = Self::tokens_for(model);
                 let sidebar_fill = if ctx.glass_backdrop {
-                    match theme.mode {
-                        finder_core::FinderThemeMode::Dark => 0x54_24242C,
-                        finder_core::FinderThemeMode::Light => 0x6E_FFFFFF,
-                    }
+                    let panel = adaptive_veil(tokens.panel, tokens.dark, model.backdrop_luma);
+                    let t = ((grp.center_y() - layout.sidebar_rect.y)
+                        / layout.sidebar_rect.height.max(1.0))
+                    .clamp(0.0, 1.0);
+                    let sheen = (1.0 - t).powi(2) * tokens.panel_sheen;
+                    blend_straight(panel, 0xFF_FFFFFF, sheen)
                 } else {
-                    theme.sidebar_bg
+                    tokens.sidebar
                 };
                 let premul_bg = mako_chrome::straight_to_premul(sidebar_fill);
                 let sub = canvas.with_clip(clip);
@@ -178,11 +199,7 @@ impl FinderRenderer {
             let r = RectF::new(layout.toolbar.rect.x, 0.0, layout.toolbar.rect.width, top_h);
             let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
             let mut sub = canvas.with_clip(clip);
-            if ctx.glass_backdrop {
-                sub.clear_rect(r);
-            } else {
-                sub.fill_rect(r, theme.window_bg);
-            }
+            sub.fill_rect(r, theme.content_bg);
             self.render_toolbar(&mut sub, ctx);
             push_clip_rect(&mut present_rects, clip);
         }
@@ -213,15 +230,15 @@ impl FinderRenderer {
         let layout = &ctrl.layout;
         let model = &ctrl.model;
         let theme = &model.theme;
+        let tokens = Self::tokens_for(model);
         let s = layout.scale;
 
         draw_sidebar(
             canvas,
             layout.sidebar_rect,
-            layout.sidebar_corner_radius,
             s,
-            theme,
-            ctx.glass_backdrop,
+            &tokens,
+            ctx.glass_backdrop.then_some(model.backdrop_luma),
         );
 
         // Standardized macOS Traffic Lights rendered directly by `mako-chrome`
@@ -244,10 +261,28 @@ impl FinderRenderer {
             &mut self.traffic_cache,
         );
 
-        // Scrollable Sidebar Sections (Favorites, OneDrive, Locations, Tags)
+        // Scrollable Sidebar Sections with Golden Gate gliding selection & hover pills
         let active_loc = &model.active_tab().location;
         let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
         let mut sb_canvas = canvas.with_clip(ClipRect::from_rect_f(layout.sidebar_scroll_viewport));
+
+        let motion = ctrl.sidebar_motion();
+        let selection_y = motion.selection_y.or_else(|| {
+            layout.sidebar_sections.iter().find_map(|sec_layout| {
+                let section = model.sidebar_sections.get(sec_layout.section_idx)?;
+                sec_layout.items.iter().find_map(|item_layout| {
+                    let item = section.items.get(item_layout.item_idx)?;
+                    (item.location == *active_loc).then_some(item_layout.rect.center_y())
+                })
+            })
+        });
+        if let Some(model_rect) = layout
+            .sidebar_sections
+            .iter()
+            .find_map(|sec| sec.items.first().map(|it| it.rect))
+        {
+            draw_sidebar_pills(&mut sb_canvas, model_rect, &motion, selection_y, &tokens, s);
+        }
 
         let header_px = (11.0 * s).round();
         let item_px = (13.0 * s).round();
@@ -280,16 +315,19 @@ impl FinderRenderer {
                     continue;
                 };
                 let is_active = item.location == *active_loc;
-                let is_hovered = ctrl.hovered
-                    == FinderHitTarget::SidebarItem {
-                        section_idx: item_layout.section_idx,
-                        item_idx: item_layout.item_idx,
-                    };
                 let is_drop = matches!(
                     drag_target,
                     Some(DropTarget::SidebarItem { section_idx, item_idx, .. })
                     if *section_idx == item_layout.section_idx && *item_idx == item_layout.item_idx
                 );
+                let covered = selection_y.map_or(0.0, |y| {
+                    pill_overlap(
+                        item_layout.rect.y,
+                        item_layout.rect.height,
+                        y,
+                        item_layout.rect.height * 0.5,
+                    )
+                });
 
                 if is_drop {
                     sb_canvas.fill_rounded_rect(item_layout.rect, 7.0 * s, theme.drop_target_fill);
@@ -299,10 +337,6 @@ impl FinderRenderer {
                         theme.drop_target_ring,
                         theme.drop_target_ring,
                     );
-                } else if is_active {
-                    sb_canvas.fill_rounded_rect(item_layout.rect, 7.0 * s, theme.sidebar_item_active_bg);
-                } else if is_hovered {
-                    sb_canvas.fill_rounded_rect(item_layout.rect, 7.0 * s, theme.sidebar_item_hover_bg);
                 }
 
                 // Icon or Colored Tag Dot
@@ -317,11 +351,12 @@ impl FinderRenderer {
                         let mask_side = mask.len().isqrt();
                         let ix = (icon_cx - mask_side as f32 * 0.5).round() as i32;
                         let iy = (icon_cy - mask_side as f32 * 0.5).round() as i32;
-                        let tint = if is_active {
-                            theme.text_primary
+                        let base_tint = if is_active {
+                            tokens.blue
                         } else {
                             theme.sidebar_icon_tint
                         };
+                        let tint = blend_straight(base_tint, 0xFF_FFFFFF, covered);
                         sb_canvas.blit_alpha_mask(mask, mask_side, mask_side, ix, iy, tint);
                     }
                 }
@@ -343,21 +378,21 @@ impl FinderRenderer {
                     (item_layout.rect.right() - text_x - right_badge_pad).max(20.0),
                     item_layout.rect.height,
                 );
-                let face = if is_active {
+                let face = if is_active || covered > 0.5 {
                     FontFace::Semibold
                 } else {
                     FontFace::Regular
                 };
+                let label_color = blend_straight(theme.sidebar_item_text, 0xFF_FFFFFF, covered);
                 self.text.draw_text_in_rect(
                     &mut sb_canvas,
                     &item.label,
                     text_rect,
                     face,
                     item_px,
-                    theme.sidebar_item_text,
+                    label_color,
                 );
 
-                // Live drive connection indicator dot on the right edge of the sidebar row.
                 if let Some(state) = drive_state {
                     let dot_x = item_layout.rect.right() - (11.0 * s).round();
                     let dot_y = item_layout.rect.center_y();
@@ -365,10 +400,15 @@ impl FinderRenderer {
                         DriveConnectionState::Connecting => {
                             let pulse = 0.45 + 0.55 * (0.5 + 0.5 * ctrl.spinner_phase.sin());
                             let a = ((pulse * 255.0).round() as u32).min(255);
-                            sb_canvas.fill_circle(dot_x, dot_y, (3.6 * s).round(), (a << 24) | 0x0A84FF);
+                            sb_canvas.fill_circle(
+                                dot_x,
+                                dot_y,
+                                (3.6 * s).round(),
+                                (a << 24) | (tokens.blue & 0x00FF_FFFF),
+                            );
                         }
                         DriveConnectionState::Failed(_) => {
-                            sb_canvas.fill_circle(dot_x, dot_y, (3.6 * s).round(), 0xFF_FF453A);
+                            sb_canvas.fill_circle(dot_x, dot_y, (3.6 * s).round(), tokens.destructive);
                         }
                         DriveConnectionState::Ready => {}
                     }
@@ -382,133 +422,146 @@ impl FinderRenderer {
         let layout = &ctrl.layout;
         let model = &ctrl.model;
         let theme = &model.theme;
+        let tokens = Self::tokens_for(model);
         let s = layout.scale;
         let tb = &layout.toolbar;
         let tab = model.active_tab();
         let glyph_sz = (14.0 * s).round() as u32;
 
-        // 1. Back / Forward Liquid Glass Pill Capsule
-        let pill_bg = if ctx.glass_backdrop {
-            match theme.mode {
-                finder_core::FinderThemeMode::Dark => 0x66_2C2C36,
-                finder_core::FinderThemeMode::Light => 0x88_FFFFFF,
-            }
-        } else {
-            theme.toolbar_pill_bg
+        // 1. Back / Forward Golden Gate Liquid Glass Pill Capsule (shared with Settings & Calendar)
+        let nav_state = NavState {
+            can_back: tab.can_go_back(),
+            can_forward: tab.can_go_forward(),
+            hovered: match ctrl.hovered {
+                FinderHitTarget::ToolbarBack => Some(NavButton::Back),
+                FinderHitTarget::ToolbarForward => Some(NavButton::Forward),
+                _ => None,
+            },
+            pressed: match ctrl.pressed {
+                FinderHitTarget::ToolbarBack => Some(NavButton::Back),
+                FinderHitTarget::ToolbarForward => Some(NavButton::Forward),
+                _ => None,
+            },
+            focused: None,
         };
-        let pill_r = tb.nav_pill.height * 0.5;
-        canvas.fill_rounded_rect(tb.nav_pill, pill_r, pill_bg);
-        if ctrl.hovered == FinderHitTarget::ToolbarBack && tab.can_go_back() {
-            canvas.fill_rounded_rect(tb.back_btn, pill_r, theme.toolbar_pill_hover_bg);
-        }
-        if ctrl.hovered == FinderHitTarget::ToolbarForward && tab.can_go_forward() {
-            canvas.fill_rounded_rect(tb.forward_btn, pill_r, theme.toolbar_pill_hover_bg);
-        }
-        canvas.stroke_rounded_rect_specular(
+        draw_nav_pill(
+            canvas,
+            &mut self.toolbar_icons,
             tb.nav_pill,
-            pill_r,
-            theme.toolbar_pill_border_top,
-            theme.toolbar_pill_border_bottom,
-        );
-        // Subtle vertical divider inside < | > capsule
-        canvas.fill_rect(
-            RectF::new(tb.nav_pill.center_x(), tb.nav_pill.y + 7.0 * s, 1.0, tb.nav_pill.height - 14.0 * s),
-            theme.divider_hairline,
+            tb.back_btn,
+            tb.forward_btn,
+            nav_state,
+            model.appearance.glass,
+            &tokens,
+            s,
         );
 
-        let back_col = if tab.can_go_back() {
-            theme.toolbar_icon_color
-        } else {
-            theme.toolbar_icon_disabled
-        };
-        let fwd_col = if tab.can_go_forward() {
-            theme.toolbar_icon_color
-        } else {
-            theme.toolbar_icon_disabled
-        };
-        self.draw_toolbar_icon(canvas, ToolbarIconKind::Back, tb.back_btn, glyph_sz, back_col);
-        self.draw_toolbar_icon(canvas, ToolbarIconKind::Forward, tb.forward_btn, glyph_sz, fwd_col);
-
-        // 2. Directory Title (bold crisp typography matching screenshot)
+        // 2. Directory Title (Golden Gate 16pt Semibold)
         let title = tab.title();
         self.text.draw_text_in_rect(
             canvas,
             &title,
             tb.title_rect,
             FontFace::Semibold,
-            (15.0 * s).round(),
-            theme.text_primary,
+            (16.0 * s).round(),
+            tokens.primary,
         );
 
-        // 3. View Switcher Liquid Glass Pills (Icons, List, Columns)
-        for (btn, mode, icon_kind, hit_target) in [
-            (tb.view_icons_btn, ViewMode::Icons, ToolbarIconKind::ViewIcons, FinderHitTarget::ToolbarViewIcons),
-            (tb.view_list_btn, ViewMode::List, ToolbarIconKind::ViewList, FinderHitTarget::ToolbarViewList),
-            (tb.view_columns_btn, ViewMode::Columns, ToolbarIconKind::ViewColumns, FinderHitTarget::ToolbarViewColumns),
-        ] {
-            let active = model.config.view_mode == mode;
-            let hovered = ctrl.hovered == hit_target;
-            let bg = if active {
-                theme.toolbar_pill_active_bg
-            } else if hovered {
-                theme.toolbar_pill_hover_bg
-            } else {
-                pill_bg
-            };
-            let r = btn.height * 0.5;
-            canvas.fill_rounded_rect(btn, r, bg);
-            canvas.stroke_rounded_rect_specular(
-                btn,
-                r,
-                theme.toolbar_pill_border_top,
-                theme.toolbar_pill_border_bottom,
-            );
-            let icon_col = if active {
-                theme.text_primary
-            } else {
-                theme.toolbar_icon_color
-            };
-            self.draw_toolbar_icon(canvas, icon_kind, btn, glyph_sz, icon_col);
-        }
+        // 3. View Switcher Golden Gate Segmented Control (Icons | List | Columns)
+        let view_segments = [
+            IconSegment {
+                rect: tb.view_icons_btn,
+                icon: ToolbarIconKind::ViewIcons,
+                selected: model.config.view_mode == ViewMode::Icons,
+                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewIcons,
+                focused: false,
+                dimmed: false,
+            },
+            IconSegment {
+                rect: tb.view_list_btn,
+                icon: ToolbarIconKind::ViewList,
+                selected: model.config.view_mode == ViewMode::List,
+                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewList,
+                focused: false,
+                dimmed: false,
+            },
+            IconSegment {
+                rect: tb.view_columns_btn,
+                icon: ToolbarIconKind::ViewColumns,
+                selected: model.config.view_mode == ViewMode::Columns,
+                hovered: ctrl.hovered == FinderHitTarget::ToolbarViewColumns,
+                focused: false,
+                dimmed: false,
+            },
+        ];
+        draw_icon_segmented(
+            canvas,
+            &mut self.toolbar_icons,
+            tb.view_track,
+            &view_segments,
+            13.5,
+            &tokens,
+            s,
+        );
 
         // 4. Action 3-Segment Liquid Glass Capsule (Share/Open, Tag, More ...)
-        let act_r = tb.action_pill.height * 0.5;
-        canvas.fill_rounded_rect(tb.action_pill, act_r, theme.toolbar_pill_bg);
+        let act_r = (tb.action_pill.height * 0.5).round();
+        canvas.draw_rounded_shadow(tb.action_pill, act_r, 5.0 * s, 1.0 * s, tokens.panel_shadow);
+        glass_capsule(
+            canvas,
+            tb.action_pill,
+            s,
+            model.appearance.glass,
+            tokens.glass_tint,
+        );
+        canvas.stroke_rounded_rect_specular(
+            tb.action_pill,
+            act_r,
+            tokens.panel_rim,
+            tokens.panel_rim_low,
+        );
         for (btn, hit_t) in [
             (tb.action_share_btn, FinderHitTarget::ToolbarActionShare),
             (tb.action_tag_btn, FinderHitTarget::ToolbarActionTag),
             (tb.action_more_btn, FinderHitTarget::ToolbarActionMore),
         ] {
-            if ctrl.hovered == hit_t {
-                canvas.fill_rounded_rect(btn, act_r, theme.toolbar_pill_hover_bg);
+            if ctrl.hovered == hit_t || ctrl.pressed == hit_t {
+                let pressed = ctrl.pressed == hit_t && ctrl.hovered == hit_t;
+                let well = inset_rect(btn, 3.0 * s);
+                canvas.fill_rounded_rect(
+                    well,
+                    (well.height * 0.5).round(),
+                    with_alpha(tokens.primary, if pressed { 0.16 } else { 0.08 }),
+                );
+            }
+        }
+        let icon_tint = with_alpha(tokens.primary, 0.84);
+        self.draw_toolbar_icon(canvas, ToolbarIconKind::Share, tb.action_share_btn, glyph_sz, icon_tint);
+        self.draw_toolbar_icon(canvas, ToolbarIconKind::Tag, tb.action_tag_btn, glyph_sz, icon_tint);
+        self.draw_toolbar_icon(canvas, ToolbarIconKind::More, tb.action_more_btn, glyph_sz, icon_tint);
+
+        // 5. Expandable Search Golden Gate Capsule
+        let search_r = (tb.search_pill.height * 0.5).round();
+        if tab.search_active {
+            canvas.fill_rounded_rect(tb.search_pill, search_r, tokens.search);
+            canvas.focus_ring(tb.search_pill, search_r, with_alpha(tokens.blue, 0.75), s);
+        } else {
+            canvas.fill_rounded_gradient(
+                tb.search_pill,
+                search_r,
+                tokens.search_top,
+                tokens.search,
+            );
+            if ctrl.hovered == FinderHitTarget::ToolbarSearch {
+                canvas.fill_rounded_rect(tb.search_pill, search_r, with_alpha(tokens.primary, 0.06));
             }
         }
         canvas.stroke_rounded_rect_specular(
-            tb.action_pill,
-            act_r,
-            theme.toolbar_pill_border_top,
-            theme.toolbar_pill_border_bottom,
+            tb.search_pill,
+            search_r,
+            tokens.search_rim,
+            tokens.search_rim_low,
         );
-        self.draw_toolbar_icon(canvas, ToolbarIconKind::Share, tb.action_share_btn, glyph_sz, theme.toolbar_icon_color);
-        self.draw_toolbar_icon(canvas, ToolbarIconKind::Tag, tb.action_tag_btn, glyph_sz, theme.toolbar_icon_color);
-        self.draw_toolbar_icon(canvas, ToolbarIconKind::More, tb.action_more_btn, glyph_sz, theme.toolbar_icon_color);
-
-        // 5. Expandable Search Liquid Glass Capsule
-        let search_r = tb.search_pill.height * 0.5;
-        let search_bg = if tab.search_active {
-            theme.input_bg
-        } else if ctrl.hovered == FinderHitTarget::ToolbarSearch {
-            theme.toolbar_pill_hover_bg
-        } else {
-            theme.toolbar_pill_bg
-        };
-        canvas.fill_rounded_rect(tb.search_pill, search_r, search_bg);
-        let (sb_top, sb_bot) = if tab.search_active {
-            (theme.input_border_focus, theme.input_border_focus)
-        } else {
-            (theme.toolbar_pill_border_top, theme.toolbar_pill_border_bottom)
-        };
-        canvas.stroke_rounded_rect_specular(tb.search_pill, search_r, sb_top, sb_bot);
 
         let expanded = tb.search_pill.width > tb.search_pill.height + 12.0;
         if expanded {
@@ -1247,26 +1300,24 @@ impl FinderRenderer {
             );
 
             if let Some(btn) = layout.status_action_btn {
+                let tokens = Self::tokens_for(&ctrl.model);
                 let hovered = ctrl.hovered == FinderHitTarget::StatusActionButton;
-                let bg = if hovered {
-                    0xFF_1E88FF
-                } else {
-                    theme.row_selected_focused_bg
-                };
-                canvas.fill_rounded_rect(btn, btn.height * 0.5, bg);
-                canvas.stroke_rounded_rect_specular(
-                    btn,
-                    btn.height * 0.5,
-                    theme.toolbar_pill_border_top,
-                    theme.toolbar_pill_border_bottom,
-                );
-                self.text.draw_text_centered(
+                let pressed = ctrl.pressed == FinderHitTarget::StatusActionButton && hovered;
+                draw_button(
                     canvas,
-                    "Try Again",
+                    &mut self.text,
                     btn,
-                    FontFace::Semibold,
-                    (12.5 * s).round(),
-                    0xFF_FFFFFF,
+                    "Try Again",
+                    ButtonVariant::Primary,
+                    ButtonLook {
+                        hovered,
+                        pressed,
+                        focused: false,
+                        disabled: false,
+                    },
+                    ctrl.model.appearance.glass,
+                    &tokens,
+                    s,
                 );
             }
         } else {
@@ -1307,26 +1358,24 @@ impl FinderRenderer {
             );
 
             if let Some(btn) = layout.status_action_btn {
+                let tokens = Self::tokens_for(&ctrl.model);
                 let hovered = ctrl.hovered == FinderHitTarget::StatusActionButton;
-                let bg = if hovered {
-                    theme.toolbar_pill_hover_bg
-                } else {
-                    theme.toolbar_pill_bg
-                };
-                canvas.fill_rounded_rect(btn, btn.height * 0.5, bg);
-                canvas.stroke_rounded_rect_specular(
-                    btn,
-                    btn.height * 0.5,
-                    theme.toolbar_pill_border_top,
-                    theme.toolbar_pill_border_bottom,
-                );
-                self.text.draw_text_centered(
+                let pressed = ctrl.pressed == FinderHitTarget::StatusActionButton && hovered;
+                draw_button(
                     canvas,
-                    "Cancel",
+                    &mut self.text,
                     btn,
-                    FontFace::Semibold,
-                    (12.0 * s).round(),
-                    theme.text_primary,
+                    "Cancel",
+                    ButtonVariant::Secondary,
+                    ButtonLook {
+                        hovered,
+                        pressed,
+                        focused: false,
+                        disabled: false,
+                    },
+                    ctrl.model.appearance.glass,
+                    &tokens,
+                    s,
                 );
             }
         }
@@ -1706,9 +1755,9 @@ mod tests {
         };
         let _ = renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut buf);
 
-        // Top-left outer inset outside sidebar card stays transparent for live DComp blur
-        assert_eq!(buf[2 * w + 2] >> 24, 0);
-        // Inside sidebar card is translucent (live desktop shines through)
+        // Edge-to-edge Golden Gate sidebar stays translucent from the top-left corner to its right edge
+        let top_left_alpha = buf[2 * w + 2] >> 24;
+        assert!(top_left_alpha > 0 && top_left_alpha < 255, "top-left sidebar alpha was {top_left_alpha}");
         let sb_x = (ctrl.layout.sidebar_rect.center_x()) as usize;
         let sb_y = (ctrl.layout.sidebar_rect.bottom() - 20.0) as usize;
         let sb_alpha = buf[sb_y * w + sb_x] >> 24;

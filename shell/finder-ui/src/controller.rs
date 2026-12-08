@@ -13,6 +13,7 @@ use finder_core::{
 use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
 };
+use mako_ui::widgets::sidebar::{SidebarMotion, SidebarPhysics, SidebarRows};
 use shell_ui::RectF;
 
 use crate::hit_test::{FinderHitTarget, hit_test};
@@ -235,6 +236,28 @@ struct MarqueeDrag {
     current: (f32, f32),
 }
 
+/// Adapter exposing Finder's sidebar rows to `mako_ui::widgets::sidebar::SidebarPhysics`.
+struct FinderSidebarRows<'a> {
+    layout: &'a FinderLayout,
+    active: Option<(usize, usize)>,
+}
+
+impl SidebarRows<Option<(usize, usize)>> for FinderSidebarRows<'_> {
+    fn current(&self) -> Option<(usize, usize)> {
+        self.active
+    }
+
+    fn row_center(&self, page: Option<(usize, usize)>) -> Option<f32> {
+        let (sec_idx, item_idx) = page?;
+        self.layout
+            .sidebar_sections
+            .iter()
+            .find(|s| s.section_idx == sec_idx)
+            .and_then(|s| s.items.iter().find(|it| it.item_idx == item_idx))
+            .map(|it| it.rect.center_y())
+    }
+}
+
 /// Complete Finder UI controller combining `FinderModel`, `FinderLayout`, smooth scrollers,
 /// hover states, drag/resize gestures, and dirty-region invalidation.
 pub struct FinderController {
@@ -244,6 +267,8 @@ pub struct FinderController {
     pub content_scroll: SmoothScroller,
     pub miller_scroll_x: SmoothScroller,
     pub hovered: FinderHitTarget,
+    pub pressed: FinderHitTarget,
+    pub sidebar_physics: SidebarPhysics<Option<(usize, usize)>>,
     pub chrome: WindowChromeState,
     pub chrome_anim: ChromeAnimation,
     pub cursor_shape: CursorShape,
@@ -270,6 +295,8 @@ impl FinderController {
             content_scroll: SmoothScroller::new(),
             miller_scroll_x: SmoothScroller::new(),
             hovered: FinderHitTarget::None,
+            pressed: FinderHitTarget::None,
+            sidebar_physics: SidebarPhysics::default(),
             chrome: WindowChromeState::new(WindowCapabilities::STANDARD),
             chrome_anim: ChromeAnimation::from_state(&WindowChromeState::new(
                 WindowCapabilities::STANDARD,
@@ -287,7 +314,40 @@ impl FinderController {
             layout_samples_us: Vec::new(),
         };
         ctrl.recompute_layout();
+        ctrl.snap_sidebar_physics();
         ctrl
+    }
+
+    fn active_sidebar_index(model: &FinderModel) -> Option<(usize, usize)> {
+        let active_loc = &model.active_tab().location;
+        for (sec_idx, section) in model.sidebar_sections.iter().enumerate() {
+            for (item_idx, item) in section.items.iter().enumerate() {
+                if item.location == *active_loc {
+                    return Some((sec_idx, item_idx));
+                }
+            }
+        }
+        None
+    }
+
+    fn sidebar_rows_view(&self) -> FinderSidebarRows<'_> {
+        FinderSidebarRows {
+            layout: &self.layout,
+            active: Self::active_sidebar_index(&self.model),
+        }
+    }
+
+    fn snap_sidebar_physics(&mut self) {
+        let rows = FinderSidebarRows {
+            layout: &self.layout,
+            active: Self::active_sidebar_index(&self.model),
+        };
+        self.sidebar_physics.snap(&rows);
+    }
+
+    /// Current gliding sidebar pill motion for `FinderRenderer`.
+    pub fn sidebar_motion(&self) -> SidebarMotion {
+        self.sidebar_physics.motion()
     }
 
     pub fn set_perf_trace(&mut self, enabled: bool) {
@@ -314,11 +374,12 @@ impl FinderController {
             || self.content_scroll.is_animating()
             || self.miller_scroll_x.is_animating()
             || self.chrome_anim.is_animating()
+            || self.sidebar_physics.is_moving(&self.sidebar_rows_view())
             || self.model.active_tab().is_loading
             || self.model.any_drive_connecting()
     }
 
-    /// Advances smooth scroll springs, Liquid Glass traffic light springs, and connecting spinners.
+    /// Advances smooth scroll springs, Liquid Glass traffic light springs, sidebar pills, and spinners.
     pub fn step_animations(&mut self, dt: f32) -> bool {
         let mut moving = false;
         let mut layout_dirty = false;
@@ -341,6 +402,18 @@ impl FinderController {
             moving = true;
             self.dirty = self.dirty.union(DirtyRegion::TRAFFIC_LIGHTS);
         }
+        if layout_dirty {
+            self.recompute_layout();
+            self.snap_sidebar_physics();
+        }
+        let rows = FinderSidebarRows {
+            layout: &self.layout,
+            active: Self::active_sidebar_index(&self.model),
+        };
+        if self.sidebar_physics.step_dt(dt, &rows) {
+            moving = true;
+            self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
+        }
         let tab_loading = self.model.active_tab().is_loading;
         let drive_connecting = self.model.any_drive_connecting();
         if tab_loading || drive_connecting {
@@ -352,9 +425,6 @@ impl FinderController {
             if drive_connecting {
                 self.dirty = self.dirty.union(DirtyRegion::SIDEBAR);
             }
-        }
-        if layout_dirty {
-            self.recompute_layout();
         }
         moving
     }
@@ -453,6 +523,7 @@ impl FinderController {
                 self.viewport_height = height;
                 self.dpi_scale = dpi_scale;
                 self.recompute_layout();
+                self.snap_sidebar_physics();
                 self.mark_dirty(DirtyRegion::FULL);
             }
             UiInput::FocusChanged(focused) => {
@@ -472,6 +543,8 @@ impl FinderController {
                 }
                 if self.hovered != FinderHitTarget::None || chrome_dirty {
                     self.hovered = FinderHitTarget::None;
+                    self.pressed = FinderHitTarget::None;
+                    self.sidebar_physics.set_hovered(None);
                     self.cursor_shape = CursorShape::Arrow;
                     self.mark_dirty(DirtyRegion::SIDEBAR.union(DirtyRegion::TOOLBAR).union(DirtyRegion::CONTENT));
                 }
@@ -636,6 +709,14 @@ impl FinderController {
                 dirty
             };
             self.hovered = next_hover;
+            let sb_hover = match next_hover {
+                FinderHitTarget::SidebarItem {
+                    section_idx,
+                    item_idx,
+                } => Some(Some((section_idx, item_idx))),
+                _ => None,
+            };
+            self.sidebar_physics.set_hovered(sb_hover);
             self.mark_dirty(dirty);
         }
     }
@@ -659,6 +740,10 @@ impl FinderController {
         }
 
         let hit = hit_test(&self.layout, x, y);
+        if button == MouseButton::Left {
+            self.pressed = hit;
+            self.mark_dirty(region_for_hit(hit));
+        }
 
         // Commit inline rename if clicking anywhere outside the row being renamed.
         if self.model.rename.is_some() {
@@ -684,6 +769,7 @@ impl FinderController {
                 && self.model.close_tab(idx)
             {
                 self.recompute_layout();
+                self.snap_sidebar_physics();
                 self.mark_dirty(DirtyRegion::FULL);
             }
             return;
@@ -694,6 +780,7 @@ impl FinderController {
             FinderHitTarget::QuickLookClose | FinderHitTarget::QuickLookScrim => {
                 self.model.quick_look = None;
                 self.recompute_layout();
+                self.snap_sidebar_physics();
                 self.mark_dirty(DirtyRegion::FULL);
             }
             FinderHitTarget::QuickLookOpen => {
@@ -817,10 +904,12 @@ impl FinderController {
                 self.model.active_tab = idx;
                 self.content_scroll.jump_to(0.0);
                 self.recompute_layout();
+                self.snap_sidebar_physics();
                 self.mark_dirty(DirtyRegion::FULL);
             }
             FinderHitTarget::TabClose(idx) if self.model.close_tab(idx) => {
                 self.recompute_layout();
+                self.snap_sidebar_physics();
                 self.mark_dirty(DirtyRegion::FULL);
             }
             FinderHitTarget::NewTabButton => {
@@ -832,6 +921,7 @@ impl FinderController {
                     location: loc,
                 });
                 self.recompute_layout();
+                self.snap_sidebar_physics();
                 self.mark_dirty(DirtyRegion::FULL);
             }
             FinderHitTarget::ListColumnHeader(col) => {
@@ -983,6 +1073,10 @@ impl FinderController {
         if button != MouseButton::Left {
             return;
         }
+        let was_pressed = std::mem::replace(&mut self.pressed, FinderHitTarget::None);
+        if was_pressed != FinderHitTarget::None {
+            self.mark_dirty(region_for_hit(was_pressed));
+        }
         if self.chrome.is_capturing() {
             let upd = self.chrome.on_pointer_up(&self.layout.traffic_lights, x, y);
             if upd.dirty {
@@ -1033,6 +1127,10 @@ impl FinderController {
             } else if !mods.ctrl && !mods.shift {
                 // Click without drag on an already-selected multi-selection collapses to that single item.
                 let hit = hit_test(&self.layout, x, y);
+        if button == MouseButton::Left {
+            self.pressed = hit;
+            self.mark_dirty(region_for_hit(hit));
+        }
                 if let FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) = hit
                     && self.model.active_tab().selection.len() > 1
                 {
@@ -2419,5 +2517,61 @@ mod tests {
             mods: Modifiers::default(),
         });
         assert!(confirm.contains(&FinderEffect::CloseWindow));
+    }
+
+    #[test]
+    fn sidebar_pill_glides_and_settles_to_zero_idle() {
+        let mut ctrl = sample_controller();
+        ctrl.model.sidebar_sections = vec![finder_core::SidebarSection {
+            title: "Favorites".to_string(),
+            items: vec![
+                finder_core::SidebarItem {
+                    id: "home".to_string(),
+                    label: "Home".to_string(),
+                    icon: finder_core::SidebarIconKind::Home,
+                    location: FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon")),
+                },
+                finder_core::SidebarItem {
+                    id: "docs".to_string(),
+                    label: "Documents".to_string(),
+                    icon: finder_core::SidebarIconKind::Documents,
+                    location: FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Documents")),
+                },
+            ],
+        }];
+        ctrl.recompute_layout();
+        ctrl.snap_sidebar_physics();
+        assert!(!ctrl.is_animating(), "initial Finder controller must idle at 0%");
+
+        // Hover over the second sidebar row so the hover pill starts gliding.
+        let target_rect = ctrl
+            .layout
+            .sidebar_sections
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .nth(1)
+            .map(|it| it.rect)
+            .expect("at least 2 sidebar items");
+        let _ = ctrl.handle_input(UiInput::PointerMove {
+            x: target_rect.center_x(),
+            y: target_rect.center_y(),
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.is_animating(), "hovering a sidebar row must animate the hover pill");
+
+        // Step animation clock until settled.
+        for _ in 0..180 {
+            let _ = ctrl.step_animations(1.0 / 120.0);
+        }
+        assert!(ctrl.sidebar_motion().hover_alpha > 0.9);
+        assert!(!ctrl.is_animating(), "hovered sidebar pill must settle to 0% idle");
+
+        // Leave sidebar and settle back to 0% idle.
+        let _ = ctrl.handle_input(UiInput::PointerLeave);
+        for _ in 0..180 {
+            let _ = ctrl.step_animations(1.0 / 120.0);
+        }
+        assert!(ctrl.sidebar_motion().hover_alpha < 0.01);
+        assert!(!ctrl.is_animating(), "sidebar pill must settle back to 0% idle");
     }
 }
