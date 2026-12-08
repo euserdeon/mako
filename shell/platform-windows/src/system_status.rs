@@ -922,6 +922,28 @@ mod brightness_tests {
     use super::*;
 
     #[test]
+    fn the_desktops_own_windows_are_told_by_class_and_nothing_else_is() {
+        let wide = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+        for name in DESKTOP_SHELL_CLASSES {
+            assert!(is_desktop_shell_class(&wide(name)), "{name}");
+        }
+        // As the name was matched before: whole, and to the letter's case.
+        for name in [
+            "",
+            "Progma",
+            "Progman2",
+            "progman",
+            "Chrome_WidgetWin_1",
+            "WorkerW ",
+            "Shell_TrayWnd_",
+        ] {
+            assert!(!is_desktop_shell_class(&wide(name)), "{name:?}");
+        }
+        // A name that is not text at all is no shell's either.
+        assert!(!is_desktop_shell_class(&[0xD800, 0x0050]));
+    }
+
+    #[test]
     fn a_power_plan_is_read_by_its_guid_and_ones_own_plan_counts_as_balanced() {
         assert_eq!(power_mode_of(&GUID_POWER_SAVER), PowerMode::PowerSaver);
         assert_eq!(power_mode_of(&GUID_HIGH_PERF), PowerMode::HighPerformance);
@@ -1346,6 +1368,25 @@ pub struct MonitorWindowContext {
     pub has_focused_window: bool,
 }
 
+/// The window classes of Windows' own desktop and taskbars, which are no app's window.
+const DESKTOP_SHELL_CLASSES: [&str; 7] = [
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "EdgeUiInputTopWndClass",
+    "ApplicationManager_ImmersiveShellWindow",
+];
+
+/// Whether `class` (a window class name, UTF-16) is one of `DESKTOP_SHELL_CLASSES`. Compared
+/// as it stands: no `String` is made for each window looked at.
+fn is_desktop_shell_class(class: &[u16]) -> bool {
+    DESKTOP_SHELL_CLASSES.iter().any(|name| {
+        name.len() == class.len() && name.bytes().map(u16::from).eq(class.iter().copied())
+    })
+}
+
 pub fn probe_monitors_window_context(
     monitors: &[MonitorEntry],
     bar_height_dip: f32,
@@ -1374,39 +1415,10 @@ pub fn probe_monitors_window_context(
             return BOOL(1);
         }
 
-        // Ignore cloaked UWP/virtual-desktop windows.
-        let mut cloaked = 0u32;
-        if unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&mut cloaked as *mut u32).cast::<c_void>(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        }
-        .is_ok()
-            && cloaked != 0
-        {
-            return BOOL(1);
-        }
-
-        // Ignore Windows desktop shells & taskbars.
-        let mut cls_buf = [0u16; 64];
-        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) }.max(0) as usize;
-        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "Windows.UI.Core.CoreWindow"
-                | "EdgeUiInputTopWndClass"
-                | "ApplicationManager_ImmersiveShellWindow"
-        ) {
-            return BOOL(1);
-        }
-
+        // A window is left out for any one of these reasons, whichever is found first, so the
+        // cheap ones go first: this runs for every window on the desktop, ten times a second
+        // under a fullscreen app, and asking DWM whether a window is cloaked is a call across
+        // processes.
         let mut rc = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
             return BOOL(1);
@@ -1425,6 +1437,29 @@ pub fn probe_monitors_window_context(
         else {
             return BOOL(1);
         };
+
+        // Ignore Windows desktop shells & taskbars.
+        let mut cls_buf = [0u16; 64];
+        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) }.max(0) as usize;
+        if is_desktop_shell_class(&cls_buf[..cls_len.min(cls_buf.len())]) {
+            return BOOL(1);
+        }
+
+        // Ignore cloaked UWP/virtual-desktop windows.
+        let mut cloaked = 0u32;
+        if unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
         let mon = ctx.monitors[idx];
         let sr = mon.metrics.screen_rect;
         let bar_h = (ctx.bar_height_dip * mon.metrics.dpi_scale).round() as i32;
@@ -2364,6 +2399,25 @@ impl SystemStatusWorker {
             .snapshot
             .lock()
             .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// The battery and the network alone, as `snapshot` has them: what the top bar shows. A
+    /// whole snapshot copies Spotlight's catalogue and the album cover with it.
+    pub fn battery_and_network(&self) -> (BatteryStatus, NetworkStatus) {
+        self.shared
+            .snapshot
+            .lock()
+            .map(|g| (g.battery, g.network.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Spotlight's catalogue alone, as `snapshot` has it.
+    pub fn spotlight_catalog(&self) -> Vec<SpotlightItem> {
+        self.shared
+            .snapshot
+            .lock()
+            .map(|g| g.spotlight_catalog.clone())
             .unwrap_or_default()
     }
 

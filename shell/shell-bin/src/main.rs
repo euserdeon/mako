@@ -2577,12 +2577,12 @@ mod windows_app {
                 }
                 DockWindowEvent::SystemStatusReady => {
                     if !self.top_bar.is_empty()
-                        && let Some(snap) = self.status_worker.as_ref().map(|w| w.snapshot())
+                        && let Some((battery, network)) =
+                            self.status_worker.as_ref().map(|w| w.battery_and_network())
                     {
-                        let changed =
-                            snap.battery != self.battery || snap.network.kind != self.network.kind;
-                        self.battery = snap.battery;
-                        self.network = snap.network;
+                        let changed = battery != self.battery || network.kind != self.network.kind;
+                        self.battery = battery;
+                        self.network = network;
                         if changed {
                             self.top_bar.relayout_all(
                                 self.resolved_lang(),
@@ -2855,7 +2855,6 @@ mod windows_app {
             let lang = self.resolved_lang();
             let use_24h = self.resolved_24h();
             let worker = self.status_worker.as_ref()?;
-            let snap = worker.snapshot();
 
             match modal {
                 DeferredTopBarModal::Spotlight => {
@@ -2864,12 +2863,13 @@ mod windows_app {
                         is_primary: true,
                         hmon_raw: 0,
                     });
+                    let spotlight_catalog = worker.spotlight_catalog();
                     worker.request_spotlight_refresh(self.model.pinned().to_vec(), lang);
                     Some(TopBarModalJob::Spotlight {
                         monitor: primary,
                         theme: Box::new(self.theme.clone()),
                         lang,
-                        spotlight_catalog: snap.spotlight_catalog,
+                        spotlight_catalog,
                         dcomp_ctx,
                         capture_source,
                     })
@@ -2884,6 +2884,7 @@ mod windows_app {
                         .get(monitor_idx)
                         .map(|b| (b.monitor, b.scrub_targets()))?;
                     // Kick async background refreshes so subsequent panel opens are always fresh.
+                    let snap = worker.snapshot();
                     worker.request_network_scan();
                     worker.request_control_center_refresh(monitor.hmon_raw, lang);
                     Some(TopBarModalJob::BarItem(Box::new(BarItemJob {
