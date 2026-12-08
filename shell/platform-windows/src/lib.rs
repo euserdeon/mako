@@ -74,7 +74,7 @@ pub mod single_instance;
 pub mod system_status;
 #[cfg(windows)]
 pub mod taskbar;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod test_png;
 #[cfg(windows)]
 pub mod tracker;

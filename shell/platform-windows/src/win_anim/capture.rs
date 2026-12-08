@@ -586,7 +586,7 @@ pub(crate) fn frame_coverage(
                 mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize),
                 w as usize * 4,
             );
-            drawn += line.chunks_exact(4).filter(|px| px[3] > 0).count();
+            drawn += line.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
         }
         context.Unmap(&staging, 0);
         Some(drawn as f32 / (w * h) as f32)
