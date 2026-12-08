@@ -36,7 +36,8 @@ use windows::Win32::Devices::Display::{
     GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM,
+    CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HLOCAL, HWND, LPARAM, LocalFree, PROPERTYKEY,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -68,7 +69,8 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Power::{
-    GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState,
+    GetSystemPowerStatus, PowerGetActiveScheme, PowerSetActiveScheme, SYSTEM_POWER_STATUS,
+    SetSuspendState,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RegCloseKey,
@@ -110,9 +112,9 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     pid: 14,
 };
 
-const GUID_POWER_SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
-const GUID_BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
-const GUID_HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+const GUID_POWER_SAVER: GUID = GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
+const GUID_BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+const GUID_HIGH_PERF: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
 
 /// Local wall-clock snapshot from Win32 `GetLocalTime`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,34 +300,38 @@ pub fn query_battery_status() -> BatteryStatus {
     query_battery_status_fast(query_active_power_mode())
 }
 
+/// The power plan in use, read from the power API itself (well under a millisecond, where
+/// running `powercfg` cost a process, a console host and a virus scan every time).
 pub fn query_active_power_mode() -> PowerMode {
-    let Ok(out) = Command::new("powercfg")
-        .args(["/getactivescheme"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+    let mut scheme: *mut GUID = std::ptr::null_mut();
+    // SAFETY: The call allocates the GUID it writes `scheme` to; it is freed below.
+    if unsafe { PowerGetActiveScheme(None, &mut scheme) } != ERROR_SUCCESS || scheme.is_null() {
         return PowerMode::Balanced;
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    if stdout.contains(GUID_POWER_SAVER) {
-        PowerMode::PowerSaver
-    } else if stdout.contains(GUID_HIGH_PERF) {
-        PowerMode::HighPerformance
-    } else {
-        PowerMode::Balanced
+    }
+    // SAFETY: `scheme` points at the GUID the call allocated, freed once read.
+    let mode = power_mode_of(unsafe { &*scheme });
+    // SAFETY: As above; nothing reads `scheme` after this.
+    let _ = unsafe { LocalFree(Some(HLOCAL(scheme.cast()))) };
+    mode
+}
+
+/// The power mode a power plan is: one of the user's own counts as Balanced.
+fn power_mode_of(scheme: &GUID) -> PowerMode {
+    match *scheme {
+        GUID_POWER_SAVER => PowerMode::PowerSaver,
+        GUID_HIGH_PERF => PowerMode::HighPerformance,
+        _ => PowerMode::Balanced,
     }
 }
 
 pub fn set_power_mode(mode: PowerMode) {
-    let guid = match mode {
+    let scheme = match mode {
         PowerMode::PowerSaver => GUID_POWER_SAVER,
         PowerMode::Balanced => GUID_BALANCED,
         PowerMode::HighPerformance => GUID_HIGH_PERF,
     };
-    let _ = Command::new("powercfg")
-        .args(["/setactive", guid])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    // SAFETY: `scheme` lives across the call, which only reads it.
+    let _ = unsafe { PowerSetActiveScheme(None, Some(&scheme)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -340,12 +346,14 @@ pub fn query_network_status(include_nearby: bool) -> NetworkStatus {
     let mut client = HANDLE::default();
     // SAFETY: Opens read-only WLAN handle; closed cleanly via `WlanCloseHandle` below.
     let open_rc = unsafe { WlanOpenHandle(2, None, &mut negotiated_ver, &mut client) };
+    let mut wlan_answered = false;
     if open_rc == 0 && !client.is_invalid() {
         let mut iface_list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         // SAFETY: Valid WLAN client handle.
         if unsafe { WlanEnumInterfaces(client, None, &mut iface_list_ptr) } == 0
             && !iface_list_ptr.is_null()
         {
+            wlan_answered = true;
             // SAFETY: Pointer returned by `WlanEnumInterfaces` with `dwNumberOfItems` entries.
             let num_ifaces = unsafe { (*iface_list_ptr).dwNumberOfItems } as usize;
             if num_ifaces > 0 {
@@ -443,8 +451,12 @@ pub fn query_network_status(include_nearby: bool) -> NetworkStatus {
         .sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal_pct.cmp(&a.signal_pct)));
     status.available_networks.truncate(10);
 
-    // Also query WinRT Wi-Fi radio state if WLAN didn't already confirm enabled.
+    // Also query WinRT Wi-Fi radio state if WLAN didn't already confirm enabled. When WLAN
+    // answered and lists no adapter at all (a wired desktop) there is no Wi-Fi radio to ask
+    // about, and asking every refresh costs a WinRT round trip for nothing.
+    let no_wifi_adapter = wlan_answered && !status.wifi_supported;
     if !status.wifi_enabled
+        && !no_wifi_adapter
         && let Some((avail, on)) = query_radio_state(RadioKind::WiFi)
     {
         status.wifi_supported = status.wifi_supported || avail;
@@ -908,6 +920,20 @@ impl Drop for BrightnessTarget {
 #[cfg(test)]
 mod brightness_tests {
     use super::*;
+
+    #[test]
+    fn a_power_plan_is_read_by_its_guid_and_ones_own_plan_counts_as_balanced() {
+        assert_eq!(power_mode_of(&GUID_POWER_SAVER), PowerMode::PowerSaver);
+        assert_eq!(power_mode_of(&GUID_HIGH_PERF), PowerMode::HighPerformance);
+        assert_eq!(power_mode_of(&GUID_BALANCED), PowerMode::Balanced);
+        let own = GUID::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        assert_eq!(power_mode_of(&own), PowerMode::Balanced);
+        // The same plans as `powercfg /list` prints them.
+        assert_eq!(
+            format!("{GUID_POWER_SAVER:?}").to_ascii_lowercase(),
+            "a1841308-3541-4fab-bc81-f71556f20b4a"
+        );
+    }
 
     #[test]
     fn a_wide_cover_is_cropped_to_its_centre_square() {
