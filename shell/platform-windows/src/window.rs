@@ -4,8 +4,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use shell_core::{DockTheme, Language, ScreenRect, TopBarItemId, ui_strings};
+use shell_core::{DockTheme, DockThemeMode, Language, ScreenRect, TopBarItemId, ui_strings};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -23,7 +24,7 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetActiveWindow, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -46,12 +47,15 @@ use crate::appbar::{AppBarNotice, WM_APP_APPBAR_CALLBACK};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::CaptureSource;
 use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
-use crate::glass_menu::{GlassMenuEntry, GlassMenuIcon, show_glass_context_menu_with_capture};
+use crate::glass_menu::{
+    GlassMenuEntry, GlassMenuIcon, WM_APP_DISMISS_POPUP, show_glass_context_menu_with_capture,
+};
 use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
 use crate::icons::WM_APP_ICON_READY;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_controller::{
-    TopBarEffect, TopBarModalJob, WM_APP_MENUBAR_SET_ACTIVE, decode_top_bar_item,
+    TopBarEffect, TopBarModalJob, WM_APP_MENUBAR_SET_ACTIVE, WM_APP_MENUBAR_SET_THEME,
+    decode_theme_mode, decode_top_bar_item,
 };
 use crate::menu_bar_window::{
     MENUBAR_EV_APPBAR_POSCHANGED, MENUBAR_EV_CLICK, MENUBAR_EV_LEAVE, MENUBAR_EV_LIVE_FRAME,
@@ -154,6 +158,10 @@ pub enum DockWindowEvent {
         monitor_idx: usize,
         active: Option<TopBarItemId>,
     },
+    /// Control Center's Appearance switch picked `mode`; the panel stays open.
+    MenuBarSetTheme {
+        mode: DockThemeMode,
+    },
     CloseRequested,
 }
 
@@ -170,8 +178,6 @@ pub enum ContextMenuAction {
     PinItem,
     UnpinItem,
     CloseWindow,
-    OpenPreferences,
-    ToggleMenuBar,
     ToggleTheme,
     OpenSettings,
     ToggleReplaceTaskbar,
@@ -185,7 +191,6 @@ pub struct ContextMenuState {
     pub item_state: Option<(bool, bool)>,
     pub replace_taskbar: bool,
     pub autostart_enabled: bool,
-    pub menu_bar_enabled: bool,
     pub lang: Language,
 }
 
@@ -197,6 +202,17 @@ struct PendingContextMenu {
     state: ContextMenuState,
     dcomp_ctx: Option<Rc<DCompContext>>,
     capture_source: Option<CaptureSource>,
+    /// When the right-click asked for it.
+    asked_at: Instant,
+}
+
+/// How long a Dock menu asked for while a popup was open waits for that popup to close; past
+/// this the click is long gone, and a menu appearing then would come out of nowhere.
+const CONTEXT_MENU_PATIENCE: Duration = Duration::from_millis(1500);
+
+/// Whether a Dock menu asked for at `asked_at` still opens `now`.
+fn context_menu_still_wanted(asked_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(asked_at) < CONTEXT_MENU_PATIENCE
 }
 
 /// Callback interface implemented by `shell-bin` to drive the Win32 Dock window safely.
@@ -882,9 +898,16 @@ impl LayeredDockWindow {
         self.hwnd
     }
 
-    /// One of the Dock's menus is open (the Dock must not hide under it).
+    /// One of the Dock's menus is open, or about to open as the top-bar popup it was asked for
+    /// over closes (the Dock must not hide under it).
     pub fn context_menu_open(&self) -> bool {
-        self.context_menu_open
+        self.context_menu_open || self.pending_context_menu.is_some()
+    }
+
+    /// A Dock menu was asked for and opens as soon as the popup open now has closed: the Dock
+    /// keeps the hover it dropped for it.
+    pub fn context_menu_pending(&self) -> bool {
+        self.pending_context_menu.is_some()
     }
 
     /// Takes the Dock off the screen once auto-hide has slid it away, or puts it back before
@@ -958,9 +981,37 @@ impl LayeredDockWindow {
         self.pending_top_bar_modal = true;
     }
 
+    /// Closes the top-bar panel or menu open now, if there is one, as a click anywhere else
+    /// would: at once for something to open in its place, or `animated`, with its own closing
+    /// motion, when its item was clicked again. Popups keep no hold on the mouse, so the Dock
+    /// and the bar hear such clicks.
+    pub fn dismiss_popup(&self, animated: bool) {
+        // SAFETY: Reads this thread's active window and posts it a message it may ignore.
+        unsafe {
+            let active = GetActiveWindow();
+            if !active.is_invalid() && active != self.hwnd && active != self.input_hwnd {
+                let _ = PostMessageW(
+                    Some(active),
+                    WM_APP_DISMISS_POPUP,
+                    WPARAM(usize::from(animated)),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     /// Invisible, never-activating HWND that receives clicks over the Dock's hit region.
     pub fn input_hwnd(&self) -> HWND {
         self.input_hwnd
+    }
+
+    /// Puts the Dock back above the apps when Windows let one above it (`z_order`), and tells
+    /// whether it had to: shown or slid away, it then comes back over them, never behind.
+    pub fn keep_on_top(&self) -> bool {
+        // The window that takes the clicks last: it stays over the one that draws.
+        let drawn = crate::z_order::keep_on_top(self.hwnd);
+        let clicked = crate::z_order::keep_on_top(self.input_hwnd);
+        drawn || clicked
     }
 
     /// Raw HWND of the topmost Dock visual surface (keeps the animation overlay right behind it).
@@ -1326,7 +1377,10 @@ impl LayeredDockWindow {
         state: ContextMenuState,
     ) -> bool {
         if self.context_menu_open {
-            return false;
+            // A top-bar panel is open: it keeps no hold on the mouse, so the Dock heard the
+            // click. It closes, as a click anywhere else closes it, and the menu opens once it has
+            // (`run_event_loop`).
+            self.dismiss_popup(false);
         }
         self.pending_context_menu = Some(PendingContextMenu {
             anchor: (anchor_x, anchor_top_y),
@@ -1339,8 +1393,16 @@ impl LayeredDockWindow {
                 .gpu_glass
                 .as_deref()
                 .and_then(GpuDockGlass::capture_source),
+            asked_at: Instant::now(),
         });
         true
+    }
+
+    /// The Dock menu to open now, if a right-click asked for one recently enough.
+    fn take_context_menu(&mut self) -> Option<PendingContextMenu> {
+        self.pending_context_menu
+            .take()
+            .filter(|menu| context_menu_still_wanted(menu.asked_at, Instant::now()))
     }
 
     pub fn set_context_menu_theme(&mut self, theme: &DockTheme) {
@@ -1375,41 +1437,49 @@ impl LayeredDockWindow {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let pending = ctx.borrow_mut().window.pending_context_menu.take();
-            if let Some(menu) = pending {
-                let theme_update = Rc::new(RefCell::new(None));
-                {
-                    let mut context = ctx.borrow_mut();
-                    context.window.context_menu_open = true;
-                    context.window.menu_theme_update = Some(theme_update.clone());
-                    context.window.refresh_pacer();
-                }
-                // The popup pumps messages from this thread. Run it with no handler or window
-                // borrow held so Dock animation/input can still process queued messages.
-                let action = menu.show(&theme_update);
-                let mut context = ctx.borrow_mut();
-                let WndProcContext { window, handler } = &mut *context;
-                window.context_menu_open = false;
-                window.menu_theme_update = None;
-                window.refresh_pacer();
-                if let Some(action) = action {
-                    handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
-                }
-            }
-            let modal_job = {
-                let mut context = ctx.borrow_mut();
-                let WndProcContext { window, handler } = &mut *context;
-                if std::mem::take(&mut window.pending_top_bar_modal) && !window.context_menu_open {
-                    let job = handler.take_top_bar_modal(window);
-                    if job.is_some() {
-                        window.context_menu_open = true;
+            // A popup can ask for the next as it closes (a Dock menu right-clicked for while a
+            // top-bar panel was open): run them one after another, with no message in between.
+            loop {
+                let pending = ctx.borrow_mut().window.take_context_menu();
+                if let Some(menu) = pending {
+                    let theme_update = Rc::new(RefCell::new(None));
+                    {
+                        let mut context = ctx.borrow_mut();
+                        context.window.context_menu_open = true;
+                        context.window.menu_theme_update = Some(theme_update.clone());
+                        context.window.refresh_pacer();
                     }
-                    job
-                } else {
-                    None
+                    // The popup pumps messages from this thread. Run it with no handler or window
+                    // borrow held so Dock animation/input can still process queued messages.
+                    let action = menu.show(&theme_update);
+                    let mut context = ctx.borrow_mut();
+                    let WndProcContext { window, handler } = &mut *context;
+                    window.context_menu_open = false;
+                    window.menu_theme_update = None;
+                    window.refresh_pacer();
+                    if let Some(action) = action {
+                        handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
+                    }
+                    continue;
                 }
-            };
-            if let Some(job) = modal_job {
+                let modal_job = {
+                    let mut context = ctx.borrow_mut();
+                    let WndProcContext { window, handler } = &mut *context;
+                    if std::mem::take(&mut window.pending_top_bar_modal)
+                        && !window.context_menu_open
+                    {
+                        let job = handler.take_top_bar_modal(window);
+                        if job.is_some() {
+                            window.context_menu_open = true;
+                        }
+                        job
+                    } else {
+                        None
+                    }
+                };
+                let Some(job) = modal_job else {
+                    break;
+                };
                 // Runs completely OUTSIDE `ctx.borrow_mut()` so Dock/bar/hotkey messages pump
                 // cleanly during modal top-bar menus & panels with ZERO re-entrancy stalls!
                 let effect = job.run();
@@ -1438,6 +1508,7 @@ impl PendingContextMenu {
             state,
             dcomp_ctx,
             capture_source,
+            asked_at: _,
         } = self;
         const CMD_PIN: u32 = 1001;
         const CMD_UNPIN: u32 = 1002;
@@ -1446,8 +1517,6 @@ impl PendingContextMenu {
         const CMD_REPLACE_TASKBAR: u32 = 1005;
         const CMD_AUTOSTART: u32 = 1006;
         const CMD_EXIT: u32 = 1007;
-        const CMD_PREFS: u32 = 1008;
-        const CMD_MENUBAR: u32 = 1009;
         const CMD_SETTINGS: u32 = 1010;
         let s = ui_strings(state.lang);
 
@@ -1486,22 +1555,6 @@ impl PendingContextMenu {
         }
 
         entries.push(GlassMenuEntry::Item {
-            id: CMD_PREFS,
-            label: s.dock_menu_preferences.to_string(),
-            icon: GlassMenuIcon::Settings,
-            shortcut_text: None,
-            checked: false,
-            destructive: false,
-        });
-        entries.push(GlassMenuEntry::Item {
-            id: CMD_MENUBAR,
-            label: s.dock_menu_top_bar.to_string(),
-            icon: GlassMenuIcon::Taskbar,
-            shortcut_text: None,
-            checked: state.menu_bar_enabled,
-            destructive: false,
-        });
-        entries.push(GlassMenuEntry::Item {
             id: CMD_REPLACE_TASKBAR,
             label: s.dock_menu_replace_taskbar.to_string(),
             icon: GlassMenuIcon::Taskbar,
@@ -1527,7 +1580,7 @@ impl PendingContextMenu {
         });
         entries.push(GlassMenuEntry::Item {
             id: CMD_SETTINGS,
-            label: "Settings...".to_string(),
+            label: s.dock_menu_settings.to_string(),
             icon: GlassMenuIcon::Settings,
             shortcut_text: None,
             checked: false,
@@ -1557,8 +1610,6 @@ impl PendingContextMenu {
             CMD_PIN => Some(ContextMenuAction::PinItem),
             CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
             CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
-            CMD_PREFS => Some(ContextMenuAction::OpenPreferences),
-            CMD_MENUBAR => Some(ContextMenuAction::ToggleMenuBar),
             CMD_THEME => Some(ContextMenuAction::ToggleTheme),
             CMD_SETTINGS => Some(ContextMenuAction::OpenSettings),
             CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
@@ -1977,6 +2028,13 @@ unsafe extern "system" fn dock_wnd_proc(
             );
             return LRESULT(0);
         }
+        WM_APP_MENUBAR_SET_THEME => {
+            if let Some(mode) = decode_theme_mode(wparam.0) {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::MenuBarSetTheme { mode });
+            }
+            return LRESULT(0);
+        }
         WM_APP_ANIM_VSYNC => {
             ctx.window.vsync_pacer.clear_pending();
             let glass_moved = ctx
@@ -2101,6 +2159,38 @@ unsafe extern "system" fn dock_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dock_menu_asked_for_behind_a_popup_opens_only_while_the_click_is_fresh() {
+        let asked = Instant::now();
+        let after = |ms: u64| asked + Duration::from_millis(ms);
+        // The top-bar panel takes a moment to gather back: the menu still opens after it.
+        assert!(context_menu_still_wanted(asked, asked));
+        assert!(context_menu_still_wanted(asked, after(400)));
+        assert!(context_menu_still_wanted(asked, after(1499)));
+        // A popup that stayed open long after the click: no menu out of nowhere.
+        assert!(!context_menu_still_wanted(asked, after(1500)));
+        assert!(!context_menu_still_wanted(asked, after(10_000)));
+        // A clock that reads earlier than the click still counts as at once.
+        assert!(context_menu_still_wanted(after(5), asked));
+    }
+
+    #[test]
+    fn the_dismiss_message_is_its_own() {
+        // Posted to whatever popup is active: it must not mean anything else to a Mako window.
+        for other in [
+            WM_APP_ANIM_VSYNC,
+            WM_APP_DOCK_IPC,
+            WM_APP_LIVE_FRAME,
+            WM_APP_ICON_READY,
+            WM_APP_STATUS_READY,
+            WM_APP_APPBAR_CALLBACK,
+            crate::menu_bar_controller::WM_APP_MENUBAR_SET_ACTIVE,
+            crate::menu_bar_controller::WM_APP_MENUBAR_SET_THEME,
+        ] {
+            assert_ne!(WM_APP_DISMISS_POPUP, other);
+        }
+    }
 
     #[test]
     fn dock_click_gating_emits_only_for_press_and_release_on_an_icon() {

@@ -132,7 +132,7 @@ pub(crate) struct SharedCrop {
 }
 
 impl SharedCrop {
-    fn new(device: &ID3D11Device, size: (u32, u32), bind_rt: bool) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device, size: (u32, u32), bind_rt: bool) -> Result<Self> {
         let mut texture = None;
         let bind_flags = if bind_rt {
             (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
@@ -184,6 +184,16 @@ impl SharedCrop {
             handle: handle.0 as isize,
             size,
         })
+    }
+
+    /// The texture, on the device that made it.
+    pub(crate) fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+
+    /// The keyed mutex both devices take (key 0) around a write or a read (`CropLock`).
+    pub(crate) fn mutex(&self) -> &IDXGIKeyedMutex {
+        &self.mutex
     }
 
     pub(crate) fn open(&self, device: &ID3D11Device) -> Result<ID3D11Texture2D> {
@@ -529,19 +539,38 @@ impl CaptureClient {
 
 pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
 
+/// A frame of the window-animation overlay handed to the capture (`CaptureSource::feed_overlay`).
+/// The overlay is left out of DWM's shared visual, which takes in a window shown or moved only
+/// when it is rebuilt, and each rebuild stalls the crops ~100 ms: more than half an activation,
+/// the part where the window moves most. Its frames reach the crops through this instead, drawn
+/// over the desktop as soon as they are presented.
+#[derive(Clone)]
+pub(crate) struct OverlayFeed {
+    /// The overlay's frame, written on the overlay's device under the crop's keyed mutex.
+    pub(crate) crop: Arc<SharedCrop>,
+    /// Where the crop's texel (0, 0) is on screen.
+    pub(crate) origin: (i32, i32),
+    /// The parts written for this frame (screen px): where the crops are on the overlay.
+    pub(crate) rects: Vec<ScreenRect>,
+}
+
 pub(crate) struct State {
     clients: [Option<CaptureClient>; MAX_CAPTURE_CLIENTS],
     next_generation: u64,
     pub(crate) refresh_epoch: u64,
     pub(crate) wallpaper_epoch: u64,
     pub(crate) stop: bool,
-    /// Windows left out of the capture for a while (the window animation overlay during a
-    /// Genie, which must not show in the Dock's own glass).
+    /// Windows left out of the capture besides the clients: the window-animation overlay, whose
+    /// frames reach the crops through `overlay_feed` instead.
     pub(crate) transient_excluded: Vec<isize>,
     /// Bumped by every change of `transient_excluded`.
     pub(crate) transient_epoch: u64,
     /// The newest `transient_epoch` the worker has committed to DWM.
     pub(crate) committed_transient_epoch: u64,
+    /// The overlay's newest frame while an animation is on it (`CaptureSource::feed_overlay`).
+    pub(crate) overlay_feed: Option<OverlayFeed>,
+    /// Bumped by every frame handed over and by the feed's end.
+    pub(crate) overlay_feed_serial: u64,
 }
 
 impl State {
@@ -555,6 +584,8 @@ impl State {
             transient_excluded: Vec::new(),
             transient_epoch: 0,
             committed_transient_epoch: 0,
+            overlay_feed: None,
+            overlay_feed_serial: 0,
         }
     }
 
@@ -623,6 +654,63 @@ impl CaptureSource {
         let shared = &self.0.shared;
         if let Ok(mut state) = shared.state.lock() {
             state.refresh_epoch = state.refresh_epoch.wrapping_add(1);
+            drop(state);
+            shared.notify();
+        }
+    }
+
+    /// Whether `other` is this same capture.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Where the crops are on screen now (the Dock's glass, the menu bar, open menus).
+    pub(crate) fn client_regions(&self) -> Vec<ScreenRect> {
+        self.0.shared.state.lock().map_or_else(
+            |_| Vec::new(),
+            |state| {
+                state
+                    .requests()
+                    .into_iter()
+                    .flatten()
+                    .map(|request| request.requested)
+                    .collect()
+            },
+        )
+    }
+
+    /// Hands the window-animation overlay's newest frame to the capture, which draws it over the
+    /// desktop in every crop it reaches (`OverlayFeed`). `rects` are the parts written. Only the
+    /// shared-visual backend takes it: Desktop Duplication sees the overlay on screen.
+    pub(crate) fn feed_overlay(
+        &self,
+        crop: &Arc<SharedCrop>,
+        origin: (i32, i32),
+        rects: Vec<ScreenRect>,
+    ) {
+        if self.0.backend != CaptureBackend::DwmVisual {
+            return;
+        }
+        let shared = &self.0.shared;
+        if let Ok(mut state) = shared.state.lock() {
+            state.overlay_feed = Some(OverlayFeed {
+                crop: Arc::clone(crop),
+                origin,
+                rects,
+            });
+            state.overlay_feed_serial = state.overlay_feed_serial.wrapping_add(1);
+            drop(state);
+            shared.notify();
+        }
+    }
+
+    /// The overlay went: its frames leave the crops (`OverlayFeed`).
+    pub(crate) fn end_overlay_feed(&self) {
+        let shared = &self.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && state.overlay_feed.take().is_some()
+        {
+            state.overlay_feed_serial = state.overlay_feed_serial.wrapping_add(1);
             drop(state);
             shared.notify();
         }

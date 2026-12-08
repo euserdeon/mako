@@ -160,6 +160,13 @@ impl EdgeTrigger {
         // SAFETY: Shows or hides this module's own window without activating it.
         let _ = unsafe { ShowWindow(self.hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
     }
+
+    /// Puts the strip back above the apps when Windows let one above it (`z_order`), and tells
+    /// whether it had to: under an app it no longer feels the pointer, and the Dock it calls
+    /// would never come back.
+    pub fn keep_on_top(&self) -> bool {
+        crate::z_order::keep_on_top(self.hwnd)
+    }
 }
 
 impl Drop for EdgeTrigger {

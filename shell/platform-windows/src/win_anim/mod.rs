@@ -14,6 +14,7 @@ mod watchdog;
 #[cfg(test)]
 mod genie_geometry;
 mod capture;
+mod glass_feed;
 mod hooks;
 mod launch;
 pub(crate) mod opening;
@@ -37,15 +38,14 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG,
-    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    SPI_GETANIMATION, SPI_SETANIMATION, SPIF_SENDCHANGE, SystemParametersInfoW, TranslateMessage,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, QS_ALLINPUT, SPI_GETANIMATION, SPI_SETANIMATION, SPIF_SENDCHANGE,
+    SystemParametersInfoW, TranslateMessage, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::PCWSTR;
 
 use crate::DockLaunchTrace;
-use crate::dock_capture::CaptureSource;
+use crate::dock_capture::{CaptureSource, intersection};
 use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
 use crate::glass_menu::HighResTimer;
 use crate::probe_dwm_visual::capture_log;
@@ -53,14 +53,14 @@ use crate::taskbar::update_recovery_min_animate;
 use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
 
 use capture::{
-    BackdropCapturer, CachedSnapshot, GpuTexture, LiveWindowCapture, PendingWgcSession, SnapshotCache,
-    copy_window_frame_to_gpu, create_winrt_d3d_device, extended_frame_bounds,
-    is_fullscreen_or_game, is_window_cloaked, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
-    screen_crop_to_gpu,
+    BackdropCapturer, CachedSnapshot, GpuTexture, LiveWindowCapture, PendingWgcSession,
+    SnapshotCache, copy_window_frame_to_gpu, create_winrt_d3d_device, extended_frame_bounds,
+    glass_crop_to_gpu, is_fullscreen_or_game, is_window_cloaked, monitor_bounds_for_hwnd,
+    monitor_bounds_for_rect, raw_window_rect, screen_crop_to_gpu,
 };
 use hooks::{AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events};
 use renderer::{
-    ActivationToken, ActiveAnimation, AnimKind, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
+    ActivationToken, ActiveAnimation, AnimKind, GlassPatch, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
     MAX_OVERLAY_WIDTH, OverlayRenderer, activate_start_rect, union_screen_rects,
 };
 
@@ -1048,9 +1048,9 @@ fn worker_main(
             break;
         }
 
-        // The Dock's glass must never see a copy of itself on the overlay (`shell_glass`).
+        // The Dock's glass must never see a copy of itself on the overlay (`shell_glass`); it
+        // gets the overlay's frames from its capture, a Genie's excepted (`GlassFeed`).
         renderer.set_shell_glass(targets.glass());
-        // ...nor a Genie going into it (`sync_glass_exclusion`).
         renderer.set_glass_capture(targets.glass_capture());
 
         // 4. Drain WinEvent hooks delivered during `pump_messages()`.
@@ -1177,6 +1177,7 @@ fn worker_main(
                 secondary_attached_at: None,
                 backdrop_tex: None,
                 backdrop_rect: ScreenRect::default(),
+                glass_patch: None,
                 activation: None,
                 on_restore: None,
                 restore_fired: false,
@@ -1339,15 +1340,19 @@ const OPEN_WINDOW_CAPTURE_WAIT: Duration = Duration::from_millis(40);
 
 const VBLANK_WAKE_MARGIN: Duration = Duration::from_micros(700);
 
+/// Pumps this thread's messages, delivering the `SetWinEventHook` callbacks and the overlay's
+/// messages, for at most `msg_wait::FRAME_PUMP_BUDGET`: a queue that never empties must not
+/// stall the animation. What is left comes on the next cycle.
 fn pump_messages() {
-    let mut msg = MSG::default();
-    // SAFETY: Standard Win32 STA message pump delivering `SetWinEventHook` and window messages.
-    unsafe {
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    // No quit is posted to this worker (one would be posted again for the next pump).
+    let _ = crate::msg_wait::pump_for_frame(|msg| {
+        // SAFETY: Standard Win32 STA dispatch of this thread's own message.
+        unsafe {
+            let _ = TranslateMessage(msg);
+            DispatchMessageW(msg);
         }
-    }
+        true
+    });
 }
 
 fn wait_next_cycle(
@@ -1480,6 +1485,7 @@ fn launch_dock_minimize(
         secondary_attached_at: None,
         backdrop_tex: None,
         backdrop_rect: ScreenRect::default(),
+        glass_patch: None,
         activation: None,
         on_restore: None,
         restore_fired: false,
@@ -1855,6 +1861,7 @@ fn start_caption_hold(
         secondary_attached_at: None,
         backdrop_tex: None,
         backdrop_rect: ScreenRect::default(),
+        glass_patch: None,
         activation: None,
         on_restore: None,
         restore_fired: false,
@@ -1922,6 +1929,7 @@ fn handle_dock_restore(
         secondary_attached_at: None,
         backdrop_tex: None,
         backdrop_rect: ScreenRect::default(),
+        glass_patch: None,
         activation,
         on_restore: Some(on_restore),
         restore_fired: false,
@@ -2106,6 +2114,7 @@ fn handle_hook_event(
                 secondary_attached_at: None,
                 backdrop_tex: None,
                 backdrop_rect: ScreenRect::default(),
+                glass_patch: None,
                 activation: None,
                 on_restore: None,
                 restore_fired: false,
@@ -2226,6 +2235,7 @@ fn handle_hook_event(
                 secondary_attached_at: None,
                 backdrop_tex: None,
                 backdrop_rect: ScreenRect::default(),
+                glass_patch: None,
                 activation: None,
                 on_restore: None,
                 restore_fired: false,
@@ -2297,6 +2307,7 @@ fn handle_hook_event(
                     secondary_attached_at: None,
                     backdrop_tex: None,
                     backdrop_rect: ScreenRect::default(),
+                    glass_patch: None,
                     activation: None,
                     on_restore: None,
                     restore_fired: false,
@@ -2336,6 +2347,7 @@ fn handle_hook_event(
                     secondary_attached_at: None,
                     backdrop_tex: Some(prewarmed),
                     backdrop_rect: new_rc,
+                    glass_patch: None,
                     activation: None,
                     on_restore: None,
                     restore_fired: false,
@@ -2803,6 +2815,7 @@ fn poll_in_flight_captures(
                             secondary_attached_at: None,
                             backdrop_tex: Some(btex),
                             backdrop_rect: *new_rc,
+                            glass_patch: None,
                             activation: None,
                             on_restore: None,
                             restore_fired: false,
@@ -2942,6 +2955,7 @@ fn start_open_animation(
         secondary_attached_at: None,
         backdrop_tex: Some(backdrop),
         backdrop_rect: ext_rc,
+        glass_patch: None,
         activation: None,
         on_restore: None,
         restore_fired: false,
@@ -3029,14 +3043,12 @@ fn show_launched_window(
         Some(window)
             if !is_fullscreen_or_game(hwnd, window, monitor_bounds_for_hwnd(hwnd)) =>
         {
-            launch::plan_show(cover.as_ref().map(|c| c.2), window)
+            launch::plan_show(cover.as_ref().map(|c| c.rect), window)
         }
         _ => launch::ShowPlan::Plain("fullscreen or no frame bounds"),
     };
     schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
-    let (launch::ShowPlan::Animate, Some(window), Some((_, screen, cover_rect, monitor))) =
-        (&plan, window, cover)
-    else {
+    let (launch::ShowPlan::Animate, Some(window), Some(cover)) = (&plan, window, cover) else {
         if let launch::ShowPlan::Plain(reason) = plan {
             capture_log(&format!(
                 "launch: app={} hwnd={raw:#x} opened plain: {reason}",
@@ -3050,9 +3062,7 @@ fn show_launched_window(
     let frame = first
         .texture
         .filter(|_| extended_frame_bounds(hwnd) == Some(window));
-    let animated = frame.is_some_and(|tex| {
-        launch::animate(raw, window, tex, (screen, cover_rect, monitor), renderer)
-    });
+    let animated = frame.is_some_and(|tex| launch::animate(raw, window, tex, cover, renderer));
     capture_log(&format!(
         "launch: app={} hwnd={raw:#x} showed {} ms after its ask, {}          (first frame after {} ms, {} empty before it, {:.0}% drawn)",
         pending.app_id,
@@ -3105,8 +3115,8 @@ fn activate_window(
         return None;
     };
     // A window still coming forward is already in front: drop its animation before copying
-    // the screen, and take the overlay off it (the Dock's glass sees the overlay, so a screen
-    // copy would too). Something else animating (a minimize) would be frozen into the copy.
+    // the screen, and take the overlay off it (a screen copy would have it in). Something else
+    // animating (a minimize) would be frozen into the copy.
     renderer.cancel_activations();
     if !renderer.ready_for_screen_copy() {
         capture_log(&format!("genie: activate hwnd={raw:#x} plain: another animation is on screen"));
@@ -3141,6 +3151,10 @@ fn activate_window(
         on_activate();
         return None;
     };
+    // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
+    // would see the real window, already in front under the overlay, at its final size: no
+    // animation in the glass. What the glass saw there before fills that part instead.
+    let glass_patch = activation_glass_patch(renderer, target.ext_rc);
 
     let started_at = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,
@@ -3156,6 +3170,7 @@ fn activate_window(
         secondary_attached_at: None,
         backdrop_tex: Some(screen_tex),
         backdrop_rect: target.ext_rc,
+        glass_patch,
         activation: None,
         on_restore: None,
         // Activated right below, once frame 0 is on screen; the overlay then waits for it.
@@ -3175,6 +3190,29 @@ fn activate_window(
         if started_at.is_some() { "presented" } else { "NOT presented" }
     ));
     started_at
+}
+
+/// How long an activation waits for the Dock's glass capture to hand over what it sees.
+const ACTIVATE_GLASS_PATCH_WAIT: Duration = Duration::from_millis(24);
+
+/// What the Dock's glass sees behind itself where a window coming forward (or an app opening)
+/// overlaps it (`GlassPatch`), or `None` when they do not meet or it does not arrive in time.
+fn activation_glass_patch(renderer: &OverlayRenderer, window: ScreenRect) -> Option<GlassPatch> {
+    let hole = renderer.shell_glass_hole()?;
+    if intersection(hole, window).is_empty() {
+        return None;
+    }
+    let source = renderer.glass_capture()?;
+    let dcomp = renderer.dcomp();
+    let (tex, rect) = glass_crop_to_gpu(
+        dcomp.device(),
+        dcomp.immediate_context(),
+        source,
+        renderer.overlay_hwnd(),
+        hole,
+        ACTIVATE_GLASS_PATCH_WAIT,
+    )?;
+    Some(GlassPatch { tex, rect })
 }
 
 /// The window's bounds and monitor when bringing it forward should animate: an app window that
@@ -3342,7 +3380,7 @@ mod smoke {
     use super::*;
     use std::sync::mpsc;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetMessageW, PostThreadMessageW, SW_MINIMIZE,
+        CreateWindowExW, DestroyWindow, GetMessageW, MSG, PostThreadMessageW, SW_MINIMIZE,
         ShowWindowAsync, WINDOW_EX_STYLE, WM_QUIT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;

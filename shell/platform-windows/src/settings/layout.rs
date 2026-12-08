@@ -1,7 +1,7 @@
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::{
-    AccentColor, Appearance, DockAppsScope, DockDisplays, DockHideMode, DockPreferences, GlassMode,
-    GlassParameter, GlassPreset, InterfaceTheme,
+    AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
+    DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme, LanguagePreference,
 };
 use shell_ui::RectF;
 
@@ -13,6 +13,7 @@ pub(super) enum Page {
     #[default]
     Appearance,
     DesktopDock,
+    MenuBar,
 }
 
 impl Page {
@@ -20,11 +21,12 @@ impl Page {
         match self {
             Self::Appearance => "Appearance",
             Self::DesktopDock => "Desktop & Dock",
+            Self::MenuBar => "Menu Bar",
         }
     }
 
     fn from_title(title: &str) -> Option<Self> {
-        [Self::Appearance, Self::DesktopDock]
+        [Self::Appearance, Self::DesktopDock, Self::MenuBar]
             .into_iter()
             .find(|page| page.title() == title)
     }
@@ -200,22 +202,42 @@ pub(super) enum Control {
     DockDisplays(DockDisplays),
     /// `Show apps from`: what each display's Dock lists.
     DockApps(DockAppsScope),
+    /// Menu Bar → `Show menu bar`.
+    MenuBarShow,
+    /// Menu Bar → `Automatically hide the menu bar`: in full screen (`true`) or never.
+    MenuBarHide(bool),
+    /// Menu Bar → `Show menu bar on`: every display (`true`) or the main one.
+    MenuBarDisplays(bool),
+    /// Menu Bar → `Show battery`.
+    MenuBarBattery(BatteryDisplayMode),
+    /// Menu Bar → `Show battery percentage`.
+    MenuBarBatteryPercentage,
+    /// Menu Bar → `Clock`: Windows' own format (`None`), or 24-hour (`Some(true)`) / 12-hour.
+    MenuBarClock(Option<bool>),
+    /// Menu Bar → `Language` of the menu bar and the Dock's menus.
+    MenuBarLanguage(LanguagePreference),
+    /// Menu Bar → Spotlight on Alt+Space.
+    SpotlightHotkey,
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum NavButton {
-    Back,
-    Forward,
-}
+pub(super) use crate::app_kit::chrome::NavButton;
 
 impl Control {
     /// A switch's state, `(on, dimmed)`: `None` for controls that are not switches.
     pub fn toggle_state(self, appearance: &Appearance) -> Option<(bool, bool)> {
         let anims = appearance.animations;
         let dock = appearance.dock;
+        let bar = appearance.menu_bar;
         Some(match self {
             Self::ToggleAnimations => (anims.enabled, false),
+            Self::MenuBarShow => (bar.enabled, false),
+            // Only a bar that shows its battery can print the percentage beside it.
+            Self::MenuBarBatteryPercentage => (
+                bar.show_battery_percentage,
+                !bar.enabled || bar.show_battery == BatteryDisplayMode::Never,
+            ),
+            Self::SpotlightHotkey => (bar.search_hotkey_enabled, false),
             Self::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
@@ -226,15 +248,7 @@ impl Control {
 }
 
 /// Size of the iOS 26 / Tahoe switch: a capsule track holding a capsule knob.
-pub(super) mod switch {
-    pub const TRACK_WIDTH: f32 = 50.0;
-    pub const TRACK_HEIGHT: f32 = 24.0;
-    pub const KNOB_WIDTH: f32 = 30.0;
-    pub const KNOB_HEIGHT: f32 = 20.0;
-    pub const INSET: f32 = 2.0;
-    /// How far the knob's centre travels from off to on.
-    pub const TRAVEL: f32 = TRACK_WIDTH - INSET * 2.0 - KNOB_WIDTH;
-}
+pub(super) use crate::app_kit::switch;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowButton {
@@ -251,6 +265,9 @@ pub(super) enum CardKind {
     Material,
     Dock,
     Windows,
+    MenuBar,
+    MenuBarControls,
+    Spotlight,
 }
 
 #[derive(Clone)]
@@ -684,7 +701,7 @@ impl Layout {
             ));
 
             y
-        } else {
+        } else if page == Page::DesktopDock {
             let mut y = 68.0;
             sections.push(("Dock", RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
@@ -852,6 +869,147 @@ impl Layout {
             cards.push((
                 CardKind::Windows,
                 RectF::new(content_x, windows_top, card_w, y - windows_top),
+            ));
+            y
+        } else {
+            // Menu Bar, after macOS Tahoe's own pane; Mako's bar has the options below.
+            let mut toggle = |control, label, subtitle: &'static str, divider, y: &mut f32| {
+                let height = if subtitle.is_empty() {
+                    TOGGLE_ROW_HEIGHT
+                } else {
+                    TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
+                };
+                toggles.push(ToggleRow {
+                    control,
+                    label,
+                    subtitle,
+                    rect: RectF::new(inner_x, *y, inner_w, height),
+                    divider,
+                    enabled: true,
+                });
+                *y += height;
+            };
+            let mut y = 68.0;
+            sections.push(("Menu Bar", RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let bar_top = y;
+            toggle(
+                Control::MenuBarShow,
+                "Show menu bar",
+                "App menus, status and Control Center along the top of the screen",
+                false,
+                &mut y,
+            );
+            for (label, choices) in [
+                (
+                    "Automatically hide the menu bar",
+                    &[
+                        (Control::MenuBarHide(true), "In Full Screen"),
+                        (Control::MenuBarHide(false), "Never"),
+                    ][..],
+                ),
+                (
+                    "Show menu bar on",
+                    &[
+                        (Control::MenuBarDisplays(false), "Main Display"),
+                        (Control::MenuBarDisplays(true), "All Displays"),
+                    ][..],
+                ),
+            ] {
+                let (row, bottom) = segmented_row(label, choices, inner_x, y, inner_w, true, true);
+                segmented.push(row);
+                y = bottom;
+            }
+            y += 6.0;
+            cards.push((
+                CardKind::MenuBar,
+                RectF::new(content_x, bar_top, card_w, y - bar_top),
+            ));
+
+            y += 16.0;
+            sections.push(("Menu Bar Controls", RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let controls_top = y;
+            let (row, bottom) = segmented_row(
+                "Show battery",
+                &[
+                    (
+                        Control::MenuBarBattery(BatteryDisplayMode::Auto),
+                        "Automatic",
+                    ),
+                    (
+                        Control::MenuBarBattery(BatteryDisplayMode::Always),
+                        "Always",
+                    ),
+                    (Control::MenuBarBattery(BatteryDisplayMode::Never), "Never"),
+                ],
+                inner_x,
+                y,
+                inner_w,
+                true,
+                false,
+            );
+            segmented.push(row);
+            y = bottom;
+            toggle(
+                Control::MenuBarBatteryPercentage,
+                "Show battery percentage",
+                "",
+                true,
+                &mut y,
+            );
+            for (label, choices) in [
+                (
+                    "Clock",
+                    &[
+                        (Control::MenuBarClock(None), "Automatic"),
+                        (Control::MenuBarClock(Some(false)), "12-Hour"),
+                        (Control::MenuBarClock(Some(true)), "24-Hour"),
+                    ][..],
+                ),
+                (
+                    "Language",
+                    &[
+                        (
+                            Control::MenuBarLanguage(LanguagePreference::Auto),
+                            "Automatic",
+                        ),
+                        (
+                            Control::MenuBarLanguage(LanguagePreference::EnUs),
+                            "English",
+                        ),
+                        (
+                            Control::MenuBarLanguage(LanguagePreference::PtBr),
+                            "Portugu\u{ea}s",
+                        ),
+                    ][..],
+                ),
+            ] {
+                let (row, bottom) = segmented_row(label, choices, inner_x, y, inner_w, true, true);
+                segmented.push(row);
+                y = bottom;
+            }
+            y += 6.0;
+            cards.push((
+                CardKind::MenuBarControls,
+                RectF::new(content_x, controls_top, card_w, y - controls_top),
+            ));
+
+            y += 16.0;
+            sections.push(("Spotlight", RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let spotlight_top = y;
+            toggle(
+                Control::SpotlightHotkey,
+                "Open Spotlight with Alt+Space",
+                "Search apps, files and folders from anywhere",
+                false,
+                &mut y,
+            );
+            y += 6.0;
+            cards.push((
+                CardKind::Spotlight,
+                RectF::new(content_x, spotlight_top, card_w, y - spotlight_top),
             ));
             y
         };
@@ -1392,6 +1550,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn menu_bar_opens_from_the_sidebar_with_every_bar_option() {
+        for dpi in [1.0, 1.5, 2.0] {
+            let (width, height) = ((780.0 * dpi) as u32, (720.0 * dpi) as u32);
+            let appearance = Layout::new(width, height, dpi, 0.0, Page::Appearance);
+            let row = appearance
+                .sidebar_rows
+                .iter()
+                .find(|row| row.label == "Menu Bar")
+                .unwrap();
+            assert_eq!(
+                appearance.page_at(row.rect.center_x(), row.rect.center_y()),
+                Some(Page::MenuBar)
+            );
+
+            let bar = Layout::new(width, height, dpi, 0.0, Page::MenuBar);
+            let active: Vec<_> = bar
+                .sidebar_rows
+                .iter()
+                .filter(|row| row.active)
+                .map(|row| row.label)
+                .collect();
+            assert_eq!(active, vec!["Menu Bar"]);
+            assert!(bar.interface.is_empty() && bar.sliders.is_empty() && bar.colors.is_empty());
+            let controls: Vec<_> = bar.controls.iter().map(|&(control, _)| control).collect();
+            for wanted in [
+                Control::MenuBarShow,
+                Control::MenuBarHide(true),
+                Control::MenuBarHide(false),
+                Control::MenuBarDisplays(false),
+                Control::MenuBarDisplays(true),
+                Control::MenuBarBattery(BatteryDisplayMode::Auto),
+                Control::MenuBarBattery(BatteryDisplayMode::Always),
+                Control::MenuBarBattery(BatteryDisplayMode::Never),
+                Control::MenuBarBatteryPercentage,
+                Control::MenuBarClock(None),
+                Control::MenuBarClock(Some(false)),
+                Control::MenuBarClock(Some(true)),
+                Control::MenuBarLanguage(LanguagePreference::Auto),
+                Control::MenuBarLanguage(LanguagePreference::EnUs),
+                Control::MenuBarLanguage(LanguagePreference::PtBr),
+                Control::SpotlightHotkey,
+            ] {
+                assert_eq!(
+                    controls
+                        .iter()
+                        .filter(|&&control| control == wanted)
+                        .count(),
+                    1,
+                    "{wanted:?} is interactive once"
+                );
+                let rect = bar.controls.iter().find(|(c, _)| *c == wanted).unwrap().1;
+                assert!(rect.width > 0.0 && rect.height > 0.0);
+                if bar.viewport.contains(rect.center_x(), rect.center_y()) {
+                    assert_eq!(bar.hit(rect.center_x(), rect.center_y()), Some(wanted));
+                }
+            }
+            // Every row sits inside its card.
+            for row in &bar.segmented {
+                let (x, y) = (row.track.center_x(), row.track.center_y());
+                assert!(
+                    bar.cards.iter().any(|(_, card)| card.contains(x, y)),
+                    "{} is inside a card",
+                    row.label
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn menu_bar_switches_read_the_bar_settings() {
+        let mut appearance = Appearance::default();
+        assert_eq!(
+            Control::MenuBarShow.toggle_state(&appearance),
+            Some((true, false))
+        );
+        assert_eq!(
+            Control::SpotlightHotkey.toggle_state(&appearance),
+            Some((true, false))
+        );
+        assert_eq!(
+            Control::MenuBarBatteryPercentage.toggle_state(&appearance),
+            Some((false, false))
+        );
+        // No battery shown, or no bar at all: the percentage switch dims.
+        appearance.menu_bar.show_battery = BatteryDisplayMode::Never;
+        assert_eq!(
+            Control::MenuBarBatteryPercentage.toggle_state(&appearance),
+            Some((false, true))
+        );
+        appearance.menu_bar.show_battery = BatteryDisplayMode::Always;
+        appearance.menu_bar.enabled = false;
+        assert_eq!(
+            Control::MenuBarShow.toggle_state(&appearance),
+            Some((false, false))
+        );
+        assert_eq!(
+            Control::MenuBarBatteryPercentage.toggle_state(&appearance),
+            Some((false, true))
+        );
+        // Segments are not switches.
+        assert_eq!(Control::MenuBarClock(None).toggle_state(&appearance), None);
     }
 
     #[test]

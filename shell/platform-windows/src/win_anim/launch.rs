@@ -22,7 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::capture::{
     GpuTexture, monitor_bounds_for_hwnd, screen_crop_to_gpu, work_area_for_hwnd,
 };
-use super::renderer::{ActiveAnimation, AnimKind, Hold, HoldWatch, OverlayRenderer, activate_start_rect};
+use super::renderer::{
+    ActiveAnimation, AnimKind, Hold, HoldWatch, LaunchCover, OverlayRenderer, activate_start_rect,
+};
 use crate::probe_dwm_visual::capture_log;
 
 /// How long the screen copy may cover the work area waiting for the window to show. The app
@@ -108,8 +110,7 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
     let hwnd = HWND(raw as *mut c_void);
     let monitor = monitor_bounds_for_hwnd(hwnd);
     let work = work_area_for_hwnd(hwnd);
-    // The overlay is not excluded from capture (the Dock's glass sees it): it must be off
-    // screen for the copy.
+    // A screen copy would have the overlay in: it must be off screen for the copy.
     if !renderer.ready_for_screen_copy() {
         capture_log(&format!("launch: hwnd={raw:#x} not covered: another animation is on screen"));
         return false;
@@ -118,6 +119,10 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
         capture_log(&format!("launch: hwnd={raw:#x} not covered: no screen copy"));
         return false;
     };
+    // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
+    // would see the window at its final size, shown under the cover: what the glass saw there
+    // before fills that part, as when a window comes forward.
+    let glass_patch = super::activation_glass_patch(renderer, work);
     let now = Instant::now();
     let presented = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,
@@ -134,6 +139,7 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
         secondary_attached_at: None,
         backdrop_tex: Some(screen),
         backdrop_rect: work,
+        glass_patch,
         activation: None,
         on_restore: None,
         restore_fired: true,
@@ -189,10 +195,9 @@ pub(super) fn animate(
     raw: isize,
     window: ScreenRect,
     window_tex: GpuTexture,
-    cover: (GpuTexture, ScreenRect, ScreenRect),
+    cover: LaunchCover,
     renderer: &mut OverlayRenderer,
 ) -> bool {
-    let (screen, cover_rect, monitor) = cover;
     let hwnd = HWND(raw as *mut c_void);
     // SAFETY: Read-only maximized query.
     let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
@@ -204,14 +209,15 @@ pub(super) fn animate(
             started: false,
             started_at: now,
             duration: AnimKind::ScaleActivate.duration(),
-            monitor_bounds: monitor,
+            monitor_bounds: cover.monitor,
             src_rect: window,
             dst_rect: activate_start_rect(window, maximized),
             primary_tex: window_tex,
             secondary_tex: None,
             secondary_attached_at: None,
-            backdrop_tex: Some(screen),
-            backdrop_rect: cover_rect,
+            backdrop_tex: Some(cover.screen),
+            backdrop_rect: cover.rect,
+            glass_patch: cover.glass_patch,
             activation: None,
             on_restore: None,
             // The window is already up under the overlay: the handoff only confirms it.
@@ -272,6 +278,7 @@ mod tests {
     fn only_mako_window_classes_may_ask_for_a_cover() {
         assert!(is_mako_class("MakoFinderWindow"));
         assert!(is_mako_class("MakoSettingsWindow"));
+        assert!(is_mako_class("MakoCalendarWindow"));
         assert!(!is_mako_class("MakoWinAnimOverlay"));
         assert!(!is_mako_class("Chrome_WidgetWin_1"));
         assert!(!is_mako_class("makofinderwindow"));

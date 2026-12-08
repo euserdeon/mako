@@ -1,0 +1,18 @@
+[package]
+name = "calendar-bin"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mako-calendar"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+shell-ipc.workspace = true
+shell-ports.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+platform-windows.workspace = true

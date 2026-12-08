@@ -33,9 +33,65 @@ pub(crate) struct MenuMaterial {
     bead: [f32; 4],
     optics: [f32; 4],
     material: [f32; 4],
+    tiles_info: [f32; 4],
+    tiles: [[f32; 4]; MAX_GLASS_TILES],
+    tile_fx: [[f32; 4]; MAX_GLASS_TILES],
+}
+
+/// The most separate glass pieces one surface draws (`menu_glass.hlsl`'s `tiles`).
+pub(crate) const MAX_GLASS_TILES: usize = 12;
+
+/// One separate piece of glass, in the surface's pixels: a rounded rectangle that refracts,
+/// shades and casts its shadow on its own. `lift` (`0..=1`) brightens it, as when hovered.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GlassTile {
+    pub(crate) center: [f32; 2],
+    pub(crate) half_size: [f32; 2],
+    pub(crate) radius: f32,
+    pub(crate) lift: f32,
+}
+
+/// How separate glass pieces flow together (`MenuMaterial::with_tile_flow`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TileFlow {
+    /// Pieces within this many pixels of each other melt into one liquid (a smooth union),
+    /// bridging the gaps between them.
+    pub(crate) blend: f32,
+    /// How far (`0..=1`) the pieces have become one sheet: a rounded rectangle over all of
+    /// them, shaped and lit as one piece of glass.
+    pub(crate) sheet: f32,
+    /// The sheet's corner radius in pixels (as round as it can be: a droplet, a capsule).
+    pub(crate) sheet_radius: f32,
 }
 
 impl MenuMaterial {
+    /// The glass as `tiles`, separate pieces, in place of the single body; at most
+    /// `MAX_GLASS_TILES`, and an empty list keeps the body.
+    pub(crate) fn with_tiles(mut self, tiles: &[GlassTile]) -> Self {
+        let count = tiles.len().min(MAX_GLASS_TILES);
+        self.tiles_info = [count as f32, 0.0, 0.0, 0.0];
+        for (i, tile) in tiles.iter().take(count).enumerate() {
+            self.tiles[i] = [
+                tile.center[0],
+                tile.center[1],
+                tile.half_size[0],
+                tile.half_size[1],
+            ];
+            let radius = tile.radius.min(tile.half_size[0]).min(tile.half_size[1]);
+            self.tile_fx[i] = [radius, tile.lift.clamp(0.0, 1.0), 0.0, 0.0];
+        }
+        self
+    }
+
+    /// How the pieces flow together as they pour out of a droplet or gather back into it; the
+    /// default, at rest, keeps them apart.
+    pub(crate) fn with_tile_flow(mut self, flow: TileFlow) -> Self {
+        self.tiles_info[1] = flow.blend.max(0.0);
+        self.tiles_info[2] = flow.sheet.clamp(0.0, 1.0);
+        self.tiles_info[3] = flow.sheet_radius.max(0.0);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         body: GlassShape,
@@ -56,15 +112,30 @@ impl MenuMaterial {
         Self {
             body: shape(body),
             stem: meniscus,
-            geometry: [scale, body.corner_radius, blur_scale, u8::from(theme.mode.is_dark()).into()],
+            geometry: [
+                scale,
+                body.corner_radius,
+                blur_scale,
+                u8::from(theme.mode.is_dark()).into(),
+            ],
             hover,
             lighting: [-0.707_106_77, -0.707_106_77, highlight[0], highlight[1]],
             tint: palette.tint,
             selection: [accent.r, accent.g, accent.b, SELECTION_OPACITY],
             morph_fx,
             bead,
-            optics: [profile.ior + 0.02, profile.refraction_strength, profile.bevel_width * (28.0 / 24.0), profile.chromatic_dispersion * (0.28 / 0.18)],
-            material: [profile.saturation_boost, profile.rim_light_intensity, profile.shadow_strength, u8::from(theme.mode.is_dynamic()).into()],
+            optics: [
+                profile.ior + 0.02,
+                profile.refraction_strength,
+                profile.bevel_width * (28.0 / 24.0),
+                profile.chromatic_dispersion * (0.28 / 0.18),
+            ],
+            material: [
+                profile.saturation_boost,
+                profile.rim_light_intensity,
+                profile.shadow_strength,
+                u8::from(theme.mode.is_dynamic()).into(),
+            ],
             ..Self::default()
         }
     }
@@ -179,6 +250,20 @@ impl MenuShader {
 
     pub(super) fn capture_source(&self) -> Option<CaptureSource> {
         self.capture.as_ref().map(DockCapture::source)
+    }
+
+    /// The window moved its top-left to (`x`, `y`) on screen, at the same size: the glass
+    /// refracts what is under it there, from the next crop on (the last one is drawn where it
+    /// was meanwhile).
+    pub(crate) fn move_to(&mut self, x: i32, y: i32) {
+        if (self.rect.x, self.rect.y) == (x, y) {
+            return;
+        }
+        self.rect.x = x;
+        self.rect.y = y;
+        if let Some(capture) = &self.capture {
+            capture.request(self.rect, (self.rect.width as u32, self.rect.height as u32));
+        }
     }
 
     pub(crate) fn present(
@@ -366,10 +451,10 @@ impl MenuShader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use shell_core::{AccentColor, Appearance, DockThemeMode, GlassParameter};
     use crate::menu_styler::MenuPalette;
+    use shell_core::{AccentColor, Appearance, DockThemeMode, GlassParameter};
     use tidal_glass::math::Vec2;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
     use windows::Win32::Graphics::Direct3D11::{
@@ -380,14 +465,14 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
-    struct HeadlessMenuGpu {
+    pub(crate) struct HeadlessMenuGpu {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         program: Program,
     }
 
     impl HeadlessMenuGpu {
-        fn new() -> Result<Self> {
+        pub(crate) fn new() -> Result<Self> {
             let mut device = None;
             let mut context = None;
             // SAFETY: Headless D3D11 device creation without any HWND or swap chain.
@@ -422,8 +507,7 @@ mod tests {
             let device = device.ok_or(E_FAIL)?;
             let context = context.ok_or(E_FAIL)?;
             let (vs, ps) = menu_shaders()?;
-            let program =
-                Program::from_shaders(&device, vs, ps, size_of::<MenuMaterial>() as u32)?;
+            let program = Program::from_shaders(&device, vs, ps, size_of::<MenuMaterial>() as u32)?;
             Ok(Self {
                 device,
                 context,
@@ -431,7 +515,7 @@ mod tests {
             })
         }
 
-        fn render(
+        pub(crate) fn render(
             &self,
             size: (u32, u32),
             backdrop_bgra: &[u32],
@@ -442,7 +526,9 @@ mod tests {
             material.crop = [0.0, 0.0, w as f32, h as f32];
             material.sampling = [1.0 / w as f32, 1.0 / h as f32, 0.0, 1.0];
 
-            let make_srv_tex = |pixels: &[u32]| -> Result<windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView> {
+            let make_srv_tex = |pixels: &[u32]| -> Result<
+                windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+            > {
                 let mut tex = None;
                 let mut srv = None;
                 let init = D3D11_SUBRESOURCE_DATA {
@@ -464,7 +550,9 @@ mod tests {
                                 Quality: 0,
                             },
                             Usage: D3D11_USAGE_DEFAULT,
-                            BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            BindFlags:
+                                windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0
+                                    as u32,
                             ..Default::default()
                         },
                         Some(&init),
@@ -552,10 +640,8 @@ mod tests {
                     .PSSetConstantBuffers(0, Some(&[Some(self.program.constants.clone())]));
                 self.context
                     .PSSetSamplers(0, Some(&[Some(self.program.sampler.clone())]));
-                self.context.PSSetShaderResources(
-                    0,
-                    Some(&[Some(desktop_srv), Some(fg_srv)]),
-                );
+                self.context
+                    .PSSetShaderResources(0, Some(&[Some(desktop_srv), Some(fg_srv)]));
                 self.context.Draw(3, 0);
                 self.context.PSSetShaderResources(0, Some(&[None, None]));
                 self.context.OMSetRenderTargets(None, None);
@@ -566,7 +652,11 @@ mod tests {
                     .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 for y in 0..h as usize {
                     let src_row = std::slice::from_raw_parts(
-                        mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize).cast::<u32>(),
+                        mapped
+                            .pData
+                            .cast::<u8>()
+                            .add(y * mapped.RowPitch as usize)
+                            .cast::<u32>(),
                         w as usize,
                     );
                     out[y * w as usize..(y + 1) * w as usize].copy_from_slice(src_row);
@@ -643,28 +733,53 @@ mod tests {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
         let size = (128, 120);
         let body = GlassShape::rounded(Vec2::new(64.0, 60.0), Vec2::new(40.0, 36.0), 16.0, 4.0);
-        let backdrop: Vec<_> = (0..size.1).flat_map(|y| (0..size.0).map(move |x| {
-            0xFF00_0000 | (((x * 23 + y * 5) % 165) << 16)
-                | (((x * 7 + y * 31) % 190) << 8) | ((x * 13 + y * 7) % 225)
-        })).collect();
+        let backdrop: Vec<_> = (0..size.1)
+            .flat_map(|y| {
+                (0..size.0).map(move |x| {
+                    0xFF00_0000
+                        | (((x * 23 + y * 5) % 165) << 16)
+                        | (((x * 7 + y * 31) % 190) << 8)
+                        | ((x * 13 + y * 7) % 225)
+                })
+            })
+            .collect();
         let foreground = vec![0; backdrop.len()];
         let render = |appearance| {
             let theme = DockTheme::light().with_appearance(appearance, false);
             let palette = MenuPalette::for_dock_theme(&theme);
-            let material = MenuMaterial::new(body, [0.0; 4], [1.0, 1.0, 0.0, 0.0],
-                [0.0; 4], [64.0, 60.0, 30.0, 12.0], [8.0, 1.0], 1.0, &theme, &palette);
+            let material = MenuMaterial::new(
+                body,
+                [0.0; 4],
+                [1.0, 1.0, 0.0, 0.0],
+                [0.0; 4],
+                [64.0, 60.0, 30.0, 12.0],
+                [8.0, 1.0],
+                1.0,
+                &theme,
+                &palette,
+            );
             gpu.render(size, &backdrop, &foreground, material).unwrap()
         };
         let base = render(Appearance::default());
         for parameter in GlassParameter::ALL {
             let mut appearance = Appearance::default();
             parameter.set_fraction(&mut appearance.glass, 0.0);
-            assert_ne!(base, render(appearance), "{parameter:?} did not change the menu");
+            assert_ne!(
+                base,
+                render(appearance),
+                "{parameter:?} did not change the menu"
+            );
         }
         let mut appearance = Appearance::default();
         appearance.glass.tint_color = AccentColor::Purple;
         assert_ne!(base, render(appearance));
-        assert_ne!(base, render(Appearance { accent: AccentColor::Green, ..Appearance::default() }));
+        assert_ne!(
+            base,
+            render(Appearance {
+                accent: AccentColor::Green,
+                ..Appearance::default()
+            })
+        );
     }
 
     #[test]
@@ -702,10 +817,7 @@ mod tests {
         //    strong monotonic translucency slope, and >= 4.5 WCAG contrast for #0A0C10 text.
         let mut centers = Vec::new();
         for shade in [0x00u8, 0x20, 0x40, 0x60, 0xFF] {
-            let bg = 0xFF00_0000
-                | ((shade as u32) << 16)
-                | ((shade as u32) << 8)
-                | (shade as u32);
+            let bg = 0xFF00_0000 | ((shade as u32) << 16) | ((shade as u32) << 8) | (shade as u32);
             let pixels = gpu
                 .render((w, h), &vec![bg; (w * h) as usize], &empty_fg, light_mat)
                 .expect("offscreen render");
@@ -734,7 +846,9 @@ mod tests {
                     .max()
                     .unwrap();
                 let top_left_corner = (0..8usize)
-                    .map(|k| unpremul_r(pixels[(pad as usize + k) * w as usize + (pad as usize + k)]))
+                    .map(|k| {
+                        unpremul_r(pixels[(pad as usize + k) * w as usize + (pad as usize + k)])
+                    })
                     .max()
                     .unwrap();
                 let bottom_right_corner = (0..8usize)
@@ -794,8 +908,9 @@ mod tests {
                 // Verify wide diffuse shadow below the capsule and exact 0 alpha at window border.
                 let under_shadow =
                     unpack(pixels[(h as usize - pad as usize + 4) * w as usize + (w as usize / 2)]);
-                let far_shadow =
-                    unpack(pixels[(h as usize - pad as usize + 14) * w as usize + (w as usize / 2)]);
+                let far_shadow = unpack(
+                    pixels[(h as usize - pad as usize + 14) * w as usize + (w as usize / 2)],
+                );
                 let border_px = unpack(pixels[(h as usize - 1) * w as usize + (w as usize / 2)]);
                 assert!(
                     under_shadow.3 >= 50,
@@ -808,7 +923,10 @@ mod tests {
                     under_shadow.3,
                     far_shadow.3
                 );
-                assert_eq!(border_px.3, 0, "shadow must reach exact 0 before window edge");
+                assert_eq!(
+                    border_px.3, 0,
+                    "shadow must reach exact 0 before window edge"
+                );
             }
         }
         let c20 = centers[1].1;
@@ -953,7 +1071,9 @@ mod tests {
             let strip_w = w * scenes.len() as u32;
             let mut strip = vec![0xFF_000000u32; (strip_w * h) as usize];
             for (idx, bg) in scenes.iter().enumerate() {
-                let rendered = gpu.render((w, h), bg, &empty_fg, hover_mat).expect("preview");
+                let rendered = gpu
+                    .render((w, h), bg, &empty_fg, hover_mat)
+                    .expect("preview");
                 for y in 0..h as usize {
                     for x in 0..w as usize {
                         let (br, bgc, bb, _) = unpack(bg[y * w as usize + x]);
@@ -1087,8 +1207,14 @@ mod tests {
         assert_eq!(open_frames[6].meniscus, [0.0; 4]);
         assert_eq!(open_frames[6].bead, [0.0; 4]);
         for cf in &close_frames {
-            assert_eq!(cf.meniscus, [0.0; 4], "close must never recreate Dock meniscus");
-            assert_eq!(cf.bead, [0.0; 4], "close must never spawn Dock droplet/pearl");
+            assert_eq!(
+                cf.meniscus, [0.0; 4],
+                "close must never recreate Dock meniscus"
+            );
+            assert_eq!(
+                cf.bead, [0.0; 4],
+                "close must never spawn Dock droplet/pearl"
+            );
         }
         // Verify smooth C-infinity acceleration (width increases monotonically until gentle settle).
         for win in all_open_frames[..16].windows(2) {
@@ -1162,7 +1288,8 @@ mod tests {
                     // pixels below `dock_lip_y + 3` must NEVER leak a rectangular glass band over the Dock.
                     if frame.meniscus[2] > 0.15 {
                         let check_y = (dock_lip_y as usize + 5).min(h as usize - 1);
-                        let (_, _, _, below_a) = unpack(rendered[check_y * w as usize + (w as usize / 2)]);
+                        let (_, _, _, below_a) =
+                            unpack(rendered[check_y * w as usize + (w as usize / 2)]);
                         assert_eq!(
                             below_a, 0,
                             "no glass band may ever leak below dock_lip_y (col={col}, alpha={below_a})"
@@ -1193,6 +1320,87 @@ mod tests {
             let _ = std::fs::create_dir_all(out_dir);
             write_bmp(&out_dir.join("unified_open_grid.bmp"), ow, oh, &open_grid);
             write_bmp(&out_dir.join("unified_close_grid.bmp"), cw, ch, &close_grid);
+        }
+    }
+
+    /// Renders a settled menu over a desktop-like backdrop (wallpaper, a dark editor and a white
+    /// document) in every material, to compare them by eye:
+    /// `MAKO_MENU_SNAPSHOT_DIR=<dir> cargo test -p platform-windows menu_material_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn menu_material_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_MENU_SNAPSHOT_DIR").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let (w, h) = (560u32, 320u32);
+        let backdrop: Vec<u32> = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    let line = y % 18 >= 6 && y % 18 < 12 && (x * 7 + y * 3) % 97 < 70;
+                    let (r, g, b) = if y < 44 {
+                        let t = x as f32 / w as f32;
+                        (
+                            (120.0 + 120.0 * t) as u32,
+                            (80.0 + 40.0 * t) as u32,
+                            (210.0 - 150.0 * t) as u32,
+                        )
+                    } else if x < w / 2 {
+                        if line && (x / 40) % 3 == 0 {
+                            (86, 156, 214)
+                        } else if line {
+                            (206, 210, 218)
+                        } else {
+                            (30, 31, 34)
+                        }
+                    } else if line {
+                        (32, 32, 32)
+                    } else {
+                        (255, 255, 255)
+                    };
+                    0xFF00_0000 | (r << 16) | (g << 8) | b
+                })
+            })
+            .collect();
+        let foreground = vec![0; backdrop.len()];
+        let body = GlassShape::rounded(Vec2::new(280.0, 172.0), Vec2::new(150.0, 118.0), 12.0, 4.0);
+        for (theme_name, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+            let palette = MenuPalette::for_dock_theme(&theme);
+            for (material_name, standard) in [("standard", 1.0), ("dock", 0.0)] {
+                let material = MenuMaterial::new(
+                    body,
+                    [0.0; 4],
+                    [1.0, 1.0, 0.0, standard],
+                    [0.0; 4],
+                    [280.0, 120.0, 140.0, 12.0],
+                    [8.0, 0.0],
+                    1.0,
+                    &theme,
+                    &palette,
+                );
+                let out = gpu
+                    .render((w, h), &backdrop, &foreground, material)
+                    .unwrap();
+                let rgb: Vec<u8> = out
+                    .iter()
+                    .zip(&backdrop)
+                    .flat_map(|(&px, &bg)| {
+                        let a = (px >> 24) as f32 / 255.0;
+                        [16u32, 8, 0].map(|shift| {
+                            let fg = ((px >> shift) & 0xFF) as f32;
+                            let under = ((bg >> shift) & 0xFF) as f32;
+                            (fg + under * (1.0 - a)).round().clamp(0.0, 255.0) as u8
+                        })
+                    })
+                    .collect();
+                std::fs::write(
+                    dir.join(format!("menu-{material_name}-{theme_name}.png")),
+                    crate::test_png::encode_png(w, h, &rgb),
+                )
+                .unwrap();
+            }
         }
     }
 }

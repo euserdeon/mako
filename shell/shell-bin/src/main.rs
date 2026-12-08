@@ -28,10 +28,10 @@ mod windows_app {
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
     use platform_windows::{
-        AppBarNotice, AsyncWindowTracker, BarItemJob, ContextMenuAction, ContextMenuState,
-        DockIconTargets, DockIpcServer, DockLaunchTrace, DockWakeHandle, DockWindowEvent,
-        DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay, LayeredDockWindow,
-        MonitorEntry, PreferencesDraft, SingleInstanceGuard, SpotlightHotkeyGuard,
+        AlertLook, AlertService, AppBarNotice, AsyncWindowTracker, BarItemJob, ContextMenuAction,
+        ContextMenuState, DockIconTargets, DockIpcServer, DockLaunchTrace, DockWakeHandle,
+        DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay,
+        LayeredDockWindow, MonitorEntry, SingleInstanceGuard, SpotlightHotkeyGuard,
         SystemStatusWorker, TaskbarReplacementGuard, TopBarEffect, TopBarModalJob, TopMenuBarHost,
         Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
         WinEventHookGuard, WindowAnimator, WindowShadowGuard, WindowTopSettleAnimator,
@@ -40,9 +40,9 @@ mod windows_app {
         open_shell_target, primary_monitor_metrics, probe_monitors_window_context,
         query_battery_status_fast, resolve_active_app, restore_leftover_taskbar_state,
         run_probe_dwm_visual, set_autostart_enabled, shell_diag, shutdown_recovery_watchdog,
-        spawn_launch_app, spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_settings,
-        system_prefers_24h_clock, system_ui_language, wait_answering_messages,
-        windows_apps_use_dark_theme,
+        spawn_launch_app, spawn_notify_calendar, spawn_notify_settings,
+        spawn_open_or_launch_finder, spawn_open_settings, system_prefers_24h_clock,
+        system_ui_language, wait_answering_messages, windows_apps_use_dark_theme,
     };
     use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
     use shell_core::dock_visibility::NEAR_EDGE_DIPS;
@@ -320,7 +320,6 @@ mod windows_app {
             item_id: TopBarItemId,
         },
         Spotlight,
-        Preferences,
     }
 
     struct DockApp {
@@ -449,6 +448,8 @@ mod windows_app {
     /// The services the shell runs once, held by the Dock on the main display.
     struct MainServices {
         window_animator: WindowAnimator,
+        /// Rings the Calendar's alarms, timers and event alerts, the app open or not.
+        alerts: Option<AlertService>,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
         // 3) restore Windows taskbar synchronously so no worker can re-hide it during exit.
         win_hooks: Option<WinEventHookGuard>,
@@ -536,9 +537,7 @@ mod windows_app {
 
     /// The Dock's look for these settings.
     fn dock_theme(appearance: Appearance, os_dark: bool) -> DockTheme {
-        DockTheme::from_mode(appearance.glass_mode(os_dark))
-            .with_overrides(appearance.dock.icon_size, appearance.dock.magnification)
-            .with_appearance(appearance, os_dark)
+        DockTheme::from_appearance(appearance, os_dark)
     }
 
     /// The size of a Dock window: room for the largest Dock Settings offers (see
@@ -1248,6 +1247,47 @@ mod windows_app {
             }
         }
 
+        /// Settings → Menu Bar changed. Every Dock follows its language (their menus use it);
+        /// the main Dock, which owns the bars, rebuilds or relays them out live.
+        fn apply_menu_bar(&mut self, next: MenuBarConfig, window: &mut LayeredDockWindow) {
+            let previous = std::mem::replace(&mut self.menu_bar_cfg, next);
+            if previous == next || !self.is_main() {
+                return;
+            }
+            if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor) {
+                // Bars come and go with their appbar strips, so the Dock re-measures too.
+                self.rebuild_top_bars(window);
+                self.refresh_geometry_and_buffers();
+                self.render_and_present(window);
+                return;
+            }
+            if previous.search_hotkey_enabled != next.search_hotkey_enabled {
+                self.spotlight_hotkey = if next.search_hotkey_enabled {
+                    SpotlightHotkeyGuard::register(window.hwnd()).ok()
+                } else {
+                    None
+                };
+            }
+            if !next.enabled || self.top_bar.is_empty() {
+                return;
+            }
+            let (_, next_ms) = self
+                .top_bar
+                .update_clock(self.resolved_lang(), self.resolved_24h());
+            window.schedule_clock_timer(next_ms);
+            self.top_bar.relayout_all(
+                self.resolved_lang(),
+                &self.active_app,
+                self.battery,
+                &self.menu_bar_cfg,
+            );
+            if previous.auto_hide_fullscreen != next.auto_hide_fullscreen {
+                self.update_top_bar_window_context(window);
+            }
+            self.top_bar
+                .present_all(&self.theme, self.battery, &self.network);
+        }
+
         fn open_finder_at(&self, path: PathBuf) {
             let ipc_mode = if self.theme.mode.is_dark() {
                 IpcThemeMode::Dark
@@ -1292,41 +1332,8 @@ mod windows_app {
                     self.apply_appearance(appearance, window);
                     spawn_notify_settings(appearance);
                 }
-                TopBarEffect::ApplyPreferences(draft) => {
-                    let bar_changed = draft.menu_bar.enabled != self.menu_bar_cfg.enabled
-                        || draft.menu_bar.multi_monitor != self.menu_bar_cfg.multi_monitor;
-                    let taskbar_changed = draft.replace_taskbar != self.replace_taskbar;
-                    self.menu_bar_cfg = draft.menu_bar;
-                    if taskbar_changed {
-                        self.toggle_replace_taskbar(window);
-                    }
-                    let _ = set_autostart_enabled(draft.autostart);
-                    if draft.theme_mode != self.theme.mode {
-                        let mut appearance = self.appearance;
-                        appearance.glass.style = GlassMode::fixed(draft.theme_mode);
-                        self.apply_appearance(appearance, window);
-                        spawn_notify_settings(appearance);
-                    }
-                    if bar_changed || taskbar_changed {
-                        self.rebuild_top_bars(window);
-                        self.refresh_geometry_and_buffers();
-                        self.render_and_present(window);
-                    } else if self.menu_bar_cfg.enabled {
-                        let (_, next_ms) = self
-                            .top_bar
-                            .update_clock(self.resolved_lang(), self.resolved_24h());
-                        window.schedule_clock_timer(next_ms);
-                        self.top_bar.relayout_all(
-                            self.resolved_lang(),
-                            &self.active_app,
-                            self.battery,
-                            &self.menu_bar_cfg,
-                        );
-                        self.top_bar
-                            .present_all(&self.theme, self.battery, &self.network);
-                    }
-                    self.save_config();
-                }
+                // Mako's own Preferences are Settings (Menu Bar and the rest).
+                TopBarEffect::OpenSettings => spawn_open_settings(),
                 TopBarEffect::OpenFinderAt(path) => {
                     self.open_finder_at(path);
                 }
@@ -1718,7 +1725,7 @@ mod windows_app {
                 self.reserve_appbar,
                 self.replace_taskbar,
             );
-            cfg.menu_bar = self.menu_bar_cfg.clone();
+            // `set_appearance` writes the menu bar too (Settings → Menu Bar).
             cfg.set_appearance(self.appearance, mode);
             if let Err(err) = cfg.save(&self.config_path) {
                 diag_log(&format!("saving dock config failed: {err}"));
@@ -1732,6 +1739,7 @@ mod windows_app {
         }
 
         fn apply_appearance(&mut self, appearance: Appearance, window: &mut LayeredDockWindow) {
+            let appearance_changed = self.appearance != appearance;
             let now_dark = appearance.interface.dark(self.os_dark);
             let next_mode = appearance.glass_mode(self.os_dark);
             let previous_mode = self.theme.mode;
@@ -1742,10 +1750,22 @@ mod windows_app {
                 if let DockRole::Main(main) = &mut self.role {
                     main.window_animator.apply_settings(appearance.animations);
                     self.settings_save_after = Some(Instant::now() + Duration::from_millis(180));
+                    // Whoever changed it (Settings, the Dock's menu, the top bar), an open
+                    // Calendar follows: theme, accent, glass and language.
+                    spawn_notify_calendar(appearance);
                 }
             }
             let theme = dock_theme(appearance, self.os_dark);
             if let DockRole::Main(main) = &mut self.role {
+                // Alarm banners dress as the Dock does.
+                if (appearance_changed || self.theme != theme)
+                    && let Some(alerts) = &main.alerts
+                {
+                    alerts.set_look(AlertLook {
+                        appearance,
+                        theme: theme.clone(),
+                    });
+                }
                 main.menu_styler.set_dark_mode(now_dark);
                 for other in &main.others {
                     other.tell(DockNote::Appearance {
@@ -1772,6 +1792,7 @@ mod windows_app {
             if previous_hide != self.appearance.dock.hide_mode {
                 self.apply_hide_mode(window);
             }
+            self.apply_menu_bar(appearance.menu_bar, window);
             let dock = self.appearance.dock;
             if previous_dock.displays != dock.displays {
                 self.reconcile_other_docks();
@@ -1835,6 +1856,23 @@ mod windows_app {
             }
             self.look_for_cover();
             self.update_visibility(window);
+        }
+
+        /// Puts the Dock, its edge strip and the top bars back above the apps when Windows let
+        /// one above them (`platform_windows`'s `z_order`): under an app the strip no longer
+        /// feels the pointer, and the Dock would come back behind it. Plain reads unless it
+        /// happened.
+        fn keep_on_top(&self, window: &LayeredDockWindow) {
+            let dock = window.keep_on_top();
+            let edge = self.edge.as_ref().is_some_and(EdgeTrigger::keep_on_top);
+            let bars = self.top_bar.keep_on_top();
+            if dock || edge || bars {
+                diag_log(&format!(
+                    "z-order: an app was above Mako's always-on-top windows at {:?} (dock \
+                     {dock}, edge strip {edge}, top bars {bars}); back on top",
+                    self.monitor.screen_rect
+                ));
+            }
         }
 
         /// Looks again at what lies over the Dock and at full-screen apps on its display.
@@ -1904,6 +1942,7 @@ mod windows_app {
             if !hide {
                 // Shown again (still slid away, it comes in from the edge), and clickable now.
                 window.set_hidden(false);
+                self.keep_on_top(window);
                 self.install_reveal_hit_region(window);
                 if let Some(at) = self.reveal_trace {
                     diag_log(&format!(
@@ -1997,6 +2036,9 @@ mod windows_app {
                         self.update_top_bar_window_context(window);
                     }
                 }
+                // The right-click dropped the hover for its menu, which opens once the top-bar
+                // panel it was asked for over has closed: the icons stay relaxed meanwhile.
+                DockWindowEvent::MouseMove(..) if window.context_menu_pending() => {}
                 DockWindowEvent::MouseMove(lx, ly) => {
                     // Coalesce high-frequency mouse moves (125–1000 Hz) into DwmFlush VSync ticks
                     // instead of choking the message queue, EXCEPT render Frame #1 immediately on
@@ -2332,7 +2374,6 @@ mod windows_app {
                         item_state,
                         replace_taskbar: self.replace_taskbar,
                         autostart_enabled: is_autostart_enabled(),
-                        menu_bar_enabled: self.menu_bar_cfg.enabled,
                         lang: self.resolved_lang(),
                     };
 
@@ -2382,20 +2423,6 @@ mod windows_app {
                                 let win_id = self.window_here(idx, win_id);
                                 self.close_window(win_id);
                             }
-                        }
-                        // The top menu bar and its Preferences belong to the main Dock.
-                        ContextMenuAction::OpenPreferences | ContextMenuAction::ToggleMenuBar
-                            if !self.is_main() => {}
-                        ContextMenuAction::OpenPreferences => {
-                            self.pending_modal = Some(DeferredTopBarModal::Preferences);
-                            window.queue_top_bar_modal();
-                        }
-                        ContextMenuAction::ToggleMenuBar => {
-                            self.menu_bar_cfg.enabled = !self.menu_bar_cfg.enabled;
-                            self.rebuild_top_bars(window);
-                            self.save_config();
-                            self.refresh_geometry_and_buffers();
-                            self.render_and_present(window);
                         }
                         ContextMenuAction::ToggleReplaceTaskbar => {
                             self.toggle_replace_taskbar(window);
@@ -2540,6 +2567,10 @@ mod windows_app {
                         self.wake_animation(window);
                     }
                 }
+                // Control Center's Appearance switch, applied at once while it stays open.
+                DockWindowEvent::MenuBarSetTheme { mode } => {
+                    self.apply_top_bar_effect(TopBarEffect::SetTheme(mode), window);
+                }
                 DockWindowEvent::MenuBarMouseMove {
                     monitor_idx,
                     local_x,
@@ -2585,11 +2616,21 @@ mod windows_app {
                     if let Some(bar) = self.top_bar.bars.get(monitor_idx)
                         && let Some(item_id) = bar.layout.hit_test(local_x, local_y)
                     {
-                        self.pending_modal = Some(DeferredTopBarModal::Item {
-                            monitor_idx,
-                            item_id,
-                        });
-                        window.queue_top_bar_modal();
+                        // With a popup open, the click closes it, as one anywhere else does: on
+                        // its own item that is all it does, and on another that one opens in
+                        // its place.
+                        let popup_open = window.context_menu_open();
+                        let its_own = popup_open && bar.ui.active == Some(item_id);
+                        if popup_open {
+                            window.dismiss_popup(its_own);
+                        }
+                        if !its_own {
+                            self.pending_modal = Some(DeferredTopBarModal::Item {
+                                monitor_idx,
+                                item_id,
+                            });
+                            window.queue_top_bar_modal();
+                        }
                     }
                 }
                 DockWindowEvent::MenuBarLiveFrame { monitor_idx } => {
@@ -2621,10 +2662,19 @@ mod windows_app {
                     // Only the newest live edit from Settings matters; Finder's other messages
                     // never touch the Dock's Liquid Glass theme.
                     let mut preview = None;
+                    let mut calendar = false;
                     while let Ok(message) = main.ipc_rx.try_recv() {
-                        if let FinderMessage::AppearancePreview { appearance } = message {
-                            preview = Some(appearance);
+                        match message {
+                            FinderMessage::AppearancePreview { appearance } => {
+                                preview = Some(appearance);
+                            }
+                            FinderMessage::CalendarChanged => calendar = true,
+                            _ => {}
                         }
+                    }
+                    // The Calendar saved: its alarms are armed again from the file.
+                    if calendar && let Some(alerts) = &main.alerts {
+                        alerts.reload();
                     }
                     if let Some(mut appearance) = preview {
                         appearance.glass = appearance.glass.sanitize();
@@ -2678,6 +2728,8 @@ mod windows_app {
                     self.update_visibility(window);
                 }
                 DockWindowEvent::WindowsMoved => {
+                    // The app that came forward may have landed above the Dock itself.
+                    self.keep_on_top(window);
                     self.look_for_cover();
                     self.update_visibility(window);
                     // A window moved to another display: it leaves this Dock for that one.
@@ -2767,29 +2819,9 @@ mod windows_app {
                     worker.request_spotlight_refresh(self.model.pinned().to_vec(), lang);
                     Some(TopBarModalJob::Spotlight {
                         monitor: primary,
-                        theme: self.theme.clone(),
+                        theme: Box::new(self.theme.clone()),
                         lang,
                         spotlight_catalog: snap.spotlight_catalog,
-                        dcomp_ctx,
-                        capture_source,
-                    })
-                }
-                DeferredTopBarModal::Preferences => {
-                    let primary = self.monitors.first().copied().unwrap_or(MonitorEntry {
-                        metrics: self.monitor,
-                        is_primary: true,
-                        hmon_raw: 0,
-                    });
-                    Some(TopBarModalJob::Preferences {
-                        monitor: primary,
-                        theme: self.theme.clone(),
-                        lang,
-                        initial: PreferencesDraft {
-                            theme_mode: self.theme.mode,
-                            menu_bar: self.menu_bar_cfg.clone(),
-                            replace_taskbar: self.replace_taskbar,
-                            autostart: is_autostart_enabled(),
-                        },
                         dcomp_ctx,
                         capture_source,
                     })
@@ -2819,9 +2851,7 @@ mod windows_app {
                         all_windows: self.windows.as_ref().clone(),
                         shell_pid: self.shell_pid,
                         pinned_apps: self.model.pinned().to_vec(),
-                        menu_bar_cfg: self.menu_bar_cfg.clone(),
-                        replace_taskbar: self.replace_taskbar,
-                        autostart: is_autostart_enabled(),
+                        menu_bar_cfg: self.menu_bar_cfg,
                         battery: snap.battery,
                         network: snap.network,
                         control_center: snap.control_center,
@@ -2879,7 +2909,7 @@ mod windows_app {
             .replace_taskbar_override
             .unwrap_or(config.replace_taskbar);
 
-        let menu_bar_cfg = config.menu_bar.clone();
+        let menu_bar_cfg = config.menu_bar;
         let system_lang = system_ui_language();
         let system_24h = system_prefers_24h_clock();
 
@@ -2980,6 +3010,14 @@ mod windows_app {
         let (request_tx, requests) = mpsc::channel();
         let main = MainServices {
             window_animator,
+            alerts: AlertService::start(
+                AlertLook {
+                    appearance,
+                    theme: theme.clone(),
+                },
+                // The banners are carved from the Dock's glass.
+                window.capture_source(),
+            ),
             win_hooks,
             window_sync,
             others: Vec::new(),

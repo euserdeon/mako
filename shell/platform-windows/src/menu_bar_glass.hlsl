@@ -12,6 +12,8 @@ cbuffer MenuBarConstants : register(b0) {
     float4 pill_fx;    // pill_alpha (0..1), dark_ink (0..1), content_opacity (0..1), dark_theme (0..1)
     float4 crop;       // crop origin relative to bar (x, y), crop size (w, h)
     float4 sampling;   // inv_tex_w, inv_tex_h, rotation, has_desktop (0 or 1)
+    float4 material;   // the glass settings: blur scale, tint amount, saturation, unused
+    float4 tint;       // the glass settings' tint colour (sRGB), unused
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -53,10 +55,14 @@ float4 menubar_pixel(float4 position : SV_Position) : SV_Target {
     // 1. Contextual translucent frosted surface (strictly invisible when `frost_mix == 0`).
     if (frost_mix > 0.002) {
         float3 surface_rgb = dark_theme ? float3(0.11, 0.125, 0.155) : float3(0.95, 0.965, 0.99);
+        // The user's glass settings, as the Dock and the menus follow them (all zero: defaults).
+        bool tuned = material.x > 0.0;
+        float blur_scale = tuned ? material.x : 1.0;
+        float saturation = tuned ? material.z : 1.0;
         float veil_alpha = (dark_theme ? 0.62 : 0.56) * frost_mix;
         if (sampling.w > 0.5) {
             // Smooth 5-tap frosted Gaussian blur of the live desktop strip behind the bar.
-            float blur = 4.2 * dpi;
+            float blur = 4.2 * dpi * blur_scale;
             float2 d = float2(blur * 0.58, blur * 0.45);
             float3 c0 = sample_desktop(p);
             float3 c1 = sample_desktop(p + float2( d.x,  d.y))
@@ -65,9 +71,9 @@ float4 menubar_pixel(float4 position : SV_Position) : SV_Target {
                       + sample_desktop(p + float2(-d.x, -d.y));
             float3 blurred = c0 * 0.32 + c1 * 0.17;
             float lum = dot(blurred, float3(0.2126, 0.7152, 0.0722));
-            blurred = saturate(lerp(lum, blurred, 1.16));
-            float tint_amt = dark_theme ? 0.36 : 0.46;
-            surface_rgb = lerp(blurred, surface_rgb, tint_amt);
+            blurred = saturate(lerp(lum, blurred, 1.16 * saturation));
+            float tint_amt = tuned ? material.y : (dark_theme ? 0.36 : 0.46);
+            surface_rgb = lerp(blurred, tuned ? tint.rgb : surface_rgb, tint_amt);
             veil_alpha = 0.86 * frost_mix;
         }
 

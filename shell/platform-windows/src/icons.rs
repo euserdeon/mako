@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -584,10 +584,37 @@ fn extract_icon_from_window(id: WindowId) -> Option<IconBitmap> {
     None
 }
 
+/// One of Mako's own apps, named by file name alone (`mako-calendar.exe`), as it sits in `dir`.
+///
+/// Only bare `mako-` names qualify: a pin such as `calc.exe` keeps meaning the system's.
+fn beside(dir: &Path, exec: &str) -> Option<PathBuf> {
+    let name = exec.trim().trim_matches('"');
+    let mut parts = Path::new(name).components();
+    let bare = matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none();
+    let ours = name
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mako-"));
+    if !bare || !ours {
+        return None;
+    }
+    let path = dir.join(name);
+    path.is_file().then_some(path)
+}
+
+/// The full path of a Mako app pinned by file name alone: they live beside the Dock's own
+/// executable, wherever the user keeps the folder, and not on `PATH`.
+pub(crate) fn companion_exe(exec: &str) -> Option<String> {
+    let own = std::env::current_exe().ok()?;
+    beside(own.parent()?, exec).map(|path| path.to_string_lossy().into_owned())
+}
+
 fn resolve_exec_path(exec_path: &str) -> Option<String> {
     let trimmed = exec_path.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;
+    }
+    if let Some(companion) = companion_exe(trimmed) {
+        return Some(companion);
     }
     if Path::new(trimmed).exists() {
         return Some(trimmed.to_string());
@@ -922,6 +949,32 @@ pub(crate) fn downscale_area_premul(src: IconBitmap, max_side: u32) -> IconBitma
 mod tests {
     use super::*;
     use shell_ports::WindowTracker;
+
+    #[test]
+    fn only_a_bare_mako_name_resolves_beside_the_dock() {
+        let dir = std::env::temp_dir().join(format!("mako-beside-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for name in ["mako-calendar.exe", "calc.exe"] {
+            std::fs::write(dir.join(name), b"").expect("temp file");
+        }
+
+        assert_eq!(
+            beside(&dir, "mako-calendar.exe"),
+            Some(dir.join("mako-calendar.exe"))
+        );
+        assert_eq!(
+            beside(&dir, "\"MAKO-Calendar.exe\" "),
+            Some(dir.join("MAKO-Calendar.exe"))
+        );
+        // Not ours, not there, or not a bare name: left to the usual lookup.
+        assert_eq!(beside(&dir, "calc.exe"), None);
+        assert_eq!(beside(&dir, "mako-missing.exe"), None);
+        assert_eq!(beside(&dir, r"sub\mako-calendar.exe"), None);
+        assert_eq!(beside(&dir, r"C:\mako-calendar.exe"), None);
+        assert_eq!(beside(&dir, ""), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn packaged_icon_fast_path_skips_shell_lookup_for_unpackaged_executables() {

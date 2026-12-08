@@ -22,8 +22,8 @@ use shell_core::{
     ActiveAppInfo, BatteryStatus, DockTheme, Language, MenuBarConfig, NetworkStatus, ScreenRect,
     TopBarItemId, TopBarMenuKind, TopBarSystemItem, format_menu_bar_clock,
 };
-use shell_ui::{MENU_BAR_HEIGHT_DIP, MenuBarLayout, MenuBarUiState};
-use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use shell_ui::{MENU_BAR_HEIGHT_DIP, MenuBarLayout, MenuBarUiState, RectF};
+use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
@@ -33,12 +33,9 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL, FW_SEMIBOLD,
-    GetDC, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT, ValidateRect,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
+    HDC, HGDIOBJ, ReleaseDC, SelectObject, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -57,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, Result, s, w};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CaptureFrame, CaptureSource, CropLock, DockCapture};
+use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile_source};
 use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
@@ -65,10 +62,12 @@ use crate::menu_bar_icons::{
     blend_over, draw_battery_icon, draw_control_center_icon, draw_mako_shark_icon,
     draw_network_icon, draw_search_icon, plot_ink_pixel, premul_argb, sd_rounded_box,
 };
+use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::system_status::{LocalClockNow, MonitorWindowContext};
 use crate::taskbar::{TopBarAppBarGuard, WM_APP_TOPBAR_APPBAR};
 use crate::tracker::to_wide_null;
+use crate::ui_text::{self, Align, TextStyle};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LUMA_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -98,6 +97,28 @@ struct MenuBarShaderConstants {
     pill_fx: [f32; 4],
     crop: [f32; 4],
     sampling: [f32; 4],
+    /// The glass settings: blur scale, tint amount, saturation (`menu_bar_glass.hlsl`).
+    material: [f32; 4],
+    /// The glass settings' tint colour.
+    tint: [f32; 4],
+}
+
+impl MenuBarShaderConstants {
+    /// The user's glass settings for the bar's frost, as the Dock and the menus follow them:
+    /// its blur, its tint's strength and colour, and its saturation.
+    fn glass_settings(theme: &DockTheme) -> ([f32; 4], [f32; 4]) {
+        let palette = MenuPalette::for_dock_theme(theme);
+        let default_blur = if theme.mode.is_dark() { 0.78 } else { 1.20 };
+        let blur_scale = (theme.gpu_blur_dips() / default_blur).clamp(0.25, 3.0);
+        let base_tint = if theme.mode.is_dark() { 0.36 } else { 0.46 };
+        let level = theme.tint_level - theme.mode.default_tint_level();
+        let tint_amount = (base_tint + level * 0.55).clamp(0.05, 0.95);
+        let [r, g, b, _] = palette.tint;
+        (
+            [blur_scale, tint_amount, theme.glass.saturation_boost, 0.0],
+            [r, g, b, 0.0],
+        )
+    }
 }
 
 static BAR_SHADERS: OnceLock<Result<(ID3DBlob, ID3DBlob, ID3DBlob)>> = OnceLock::new();
@@ -153,7 +174,8 @@ struct GpuMenuBarPresenter {
     luma_write_idx: usize,
     last_luma_dispatch: Option<Instant>,
     overlay: Texture,
-    crops: [Option<RenderCrop>; 2],
+    /// One per capture buffer (`CROP_SLOTS`): a frame names the buffer it arrived in.
+    crops: [Option<RenderCrop>; CROP_SLOTS],
     backdrop: Option<BarCrop>,
     rect: ScreenRect,
     uploaded: Option<MenuBarShaderConstants>,
@@ -247,7 +269,7 @@ impl GpuMenuBarPresenter {
             luma_write_idx: 0,
             last_luma_dispatch: None,
             overlay,
-            crops: [None, None],
+            crops: std::array::from_fn(|_| None),
             backdrop: None,
             rect,
             uploaded: None,
@@ -488,145 +510,26 @@ impl GpuMenuBarPresenter {
     }
 }
 
-/// Reusable GDI font + persistent scratch DIB text rasterizer (ZERO per-label GDI allocations!).
+/// The bar's two text styles; glyphs come from the thread's shared text engine (`ui_text`).
 struct BarFontSet {
-    mem_dc: HDC,
-    regular: HFONT,
-    semibold: HFONT,
-    scratch_bmp: HBITMAP,
-    scratch_old: HGDIOBJ,
-    scratch_bits: *mut u32,
-    scratch_w: usize,
-    scratch_h: usize,
+    regular: TextStyle,
+    semibold: TextStyle,
 }
 
 impl BarFontSet {
     fn new(dpi_scale: f32) -> Self {
-        let mem_dc = unsafe { CreateCompatibleDC(None) };
-        let height_px = -((13.0 * dpi_scale).round() as i32).max(11);
-        let mk_font = |weight: i32| {
-            let f = unsafe {
-                CreateFontW(
-                    height_px,
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_TT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-                    w!("Segoe UI Variable Text"),
-                )
-            };
-            if !f.is_invalid() {
-                f
-            } else {
-                unsafe {
-                    CreateFontW(
-                        height_px,
-                        0,
-                        0,
-                        0,
-                        weight,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET,
-                        OUT_TT_PRECIS,
-                        CLIP_DEFAULT_PRECIS,
-                        ANTIALIASED_QUALITY,
-                        DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-                        w!("Segoe UI"),
-                    )
-                }
-            }
-        };
         Self {
-            mem_dc,
-            regular: mk_font(FW_NORMAL.0 as i32),
-            semibold: mk_font(FW_SEMIBOLD.0 as i32),
-            scratch_bmp: HBITMAP::default(),
-            scratch_old: HGDIOBJ::default(),
-            scratch_bits: std::ptr::null_mut(),
-            scratch_w: 0,
-            scratch_h: 0,
+            regular: TextStyle::new(false, 13.0, dpi_scale),
+            semibold: TextStyle::new(true, 13.0, dpi_scale),
         }
     }
 
-    fn ensure_scratch(&mut self, min_w: usize, min_h: usize) -> bool {
-        if self.mem_dc.is_invalid() {
-            return false;
-        }
-        if !self.scratch_bits.is_null() && self.scratch_w >= min_w && self.scratch_h >= min_h {
-            return true;
-        }
-        let next_w = min_w.max(self.scratch_w).max(256);
-        let next_h = min_h.max(self.scratch_h).max(40);
-        if !self.scratch_bmp.is_invalid() {
-            unsafe {
-                if !self.scratch_old.is_invalid() {
-                    let _ = SelectObject(self.mem_dc, self.scratch_old);
-                }
-                let _ = DeleteObject(HGDIOBJ(self.scratch_bmp.0));
-            }
-            self.scratch_bmp = HBITMAP::default();
-            self.scratch_old = HGDIOBJ::default();
-            self.scratch_bits = std::ptr::null_mut();
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: next_w as i32,
-                biHeight: -(next_h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut raw_bits: *mut c_void = std::ptr::null_mut();
-        let Ok(bmp) = (unsafe {
-            CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
-        }) else {
-            return false;
-        };
-        if raw_bits.is_null() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(bmp.0)) };
-            return false;
-        }
-        let old = unsafe { SelectObject(self.mem_dc, HGDIOBJ(bmp.0)) };
-        self.scratch_bmp = bmp;
-        self.scratch_old = old;
-        self.scratch_bits = raw_bits.cast::<u32>();
-        self.scratch_w = next_w;
-        self.scratch_h = next_h;
-        true
+    fn style(&self, bold: bool) -> TextStyle {
+        if bold { self.semibold } else { self.regular }
     }
 
     fn measure_width(&self, text: &str, bold: bool) -> f32 {
-        if text.is_empty() || self.mem_dc.is_invalid() {
-            return 0.0;
-        }
-        let font = if bold { self.semibold } else { self.regular };
-        let old = unsafe { SelectObject(self.mem_dc, HGDIOBJ(font.0)) };
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut rc = RECT::default();
-        unsafe {
-            DrawTextW(
-                self.mem_dc,
-                &mut wide,
-                &mut rc,
-                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let _ = SelectObject(self.mem_dc, old);
-        }
-        (rc.right - rc.left) as f32
+        ui_text::measure(text, self.style(bold))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -643,96 +546,39 @@ impl BarFontSet {
         alpha_scale: f32,
         shadow_alpha: f32,
     ) {
-        if text.is_empty() || self.mem_dc.is_invalid() {
+        if text.is_empty() {
             return;
         }
-        let font = if bold { self.semibold } else { self.regular };
-        let old_f = unsafe { SelectObject(self.mem_dc, HGDIOBJ(font.0)) };
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut rc = RECT::default();
-        unsafe {
-            DrawTextW(
-                self.mem_dc,
-                &mut wide,
-                &mut rc,
-                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-            );
-        }
-        let tw = (rc.right - rc.left).max(1) as usize + 2;
-        let th = (rc.bottom - rc.top).max(1) as usize + 2;
-        if !self.ensure_scratch(tw, th) {
-            let _ = unsafe { SelectObject(self.mem_dc, old_f) };
-            return;
-        }
-        // Re-select font in case `ensure_scratch` recreated the bitmap selection.
-        let _ = unsafe { SelectObject(self.mem_dc, HGDIOBJ(font.0)) };
-        let sw = self.scratch_w;
-        let slice = unsafe { std::slice::from_raw_parts_mut(self.scratch_bits, sw * self.scratch_h) };
-        for row in 0..th {
-            slice[row * sw..row * sw + tw].fill(0);
-        }
-        let mut draw_rc = RECT {
-            left: 1,
-            top: 1,
-            right: tw as i32,
-            bottom: th as i32,
+        let style = self.style(bold);
+        let width = ui_text::measure(text, style).ceil() + 4.0;
+        let rect = |dy: f32| {
+            RectF::new(
+                x as f32,
+                y_center as f32 - style.size_px + dy,
+                width,
+                style.size_px * 2.0,
+            )
         };
-        unsafe {
-            SetBkMode(self.mem_dc, TRANSPARENT);
-            SetTextColor(self.mem_dc, COLORREF(0x00FF_FFFF));
-            DrawTextW(
-                self.mem_dc,
-                &mut wide,
-                &mut draw_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        if shadow_alpha > 0.01 {
+            ui_text::draw_line(
+                buf,
+                (bw, bh),
+                text,
+                rect(1.0),
+                style,
+                Align::Left,
+                ui_text::argb((0, 0, 0), shadow_alpha * alpha_scale),
             );
-            let _ = SelectObject(self.mem_dc, old_f);
         }
-
-        let dst_y0 = y_center - (th as i32) / 2;
-        for row in 0..th {
-            let dy = dst_y0 + row as i32;
-            if dy < 0 || dy >= bh as i32 {
-                continue;
-            }
-            let row_slice = &slice[row * sw..row * sw + tw];
-            for (col, &px_val) in row_slice.iter().enumerate() {
-                let cov_u8 = ((px_val >> 16) & 0xFF)
-                    .max((px_val >> 8) & 0xFF)
-                    .max(px_val & 0xFF) as u8;
-                if cov_u8 == 0 {
-                    continue;
-                }
-                let cov = f32::from(cov_u8) / 255.0;
-                let dx = x + col as i32 - 1;
-                if shadow_alpha > 0.01 {
-                    plot_ink_pixel(buf, bw, bh, dx, dy + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
-                }
-                plot_ink_pixel(buf, bw, bh, dx, dy, cov, rgb, alpha_scale);
-            }
-        }
-    }
-}
-
-impl Drop for BarFontSet {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.mem_dc.is_invalid() && !self.scratch_old.is_invalid() {
-                let _ = SelectObject(self.mem_dc, self.scratch_old);
-            }
-            if !self.scratch_bmp.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.scratch_bmp.0));
-            }
-            if !self.regular.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.regular.0));
-            }
-            if !self.semibold.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.semibold.0));
-            }
-            if !self.mem_dc.is_invalid() {
-                let _ = DeleteDC(self.mem_dc);
-            }
-        }
+        ui_text::draw_line(
+            buf,
+            (bw, bh),
+            text,
+            rect(0.0),
+            style,
+            Align::Left,
+            ui_text::argb(rgb, alpha_scale),
+        );
     }
 }
 
@@ -1348,6 +1194,7 @@ impl MonitorMenuBar {
         };
 
         if let Some(gpu) = &mut self.gpu {
+            let (material, tint) = MenuBarShaderConstants::glass_settings(theme);
             let constants = MenuBarShaderConstants {
                 canvas: [
                     self.rect.width as f32,
@@ -1364,6 +1211,8 @@ impl MonitorMenuBar {
                 ],
                 crop: [0.0; 4],
                 sampling: [0.0; 4],
+                material,
+                tint,
             };
             let _ = gpu.present(if need_upload { Some(&self.fg_buf) } else { None }, constants);
             return;
@@ -1519,6 +1368,17 @@ impl TopMenuBarHost {
 
     pub fn is_empty(&self) -> bool {
         self.bars.is_empty()
+    }
+
+    /// Puts each bar back above the apps when Windows let one above it (`z_order`), and tells
+    /// whether it had to.
+    pub fn keep_on_top(&self) -> bool {
+        let mut raised = false;
+        for bar in &self.bars {
+            // Every bar, not only up to the first that had fallen.
+            raised |= crate::z_order::keep_on_top(bar.hwnd);
+        }
+        raised
     }
 
     pub fn destroy_all(&mut self) {

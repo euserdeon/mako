@@ -1153,7 +1153,18 @@ fn decode_pdf_page_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBit
         message: e.to_string(),
     })?;
 
-    // Decode the tiny in-memory PNG/BMP stream via WIC into premultiplied BGRA.
+    decode_wic_bytes_scaled(&encoded, dst_w, dst_h)
+}
+
+/// Decodes an encoded image held in memory (PNG, JPEG, BMP, ...) via WIC into a premultiplied
+/// BGRA `IconBitmap` fitted within `max_w` x `max_h`. COM must be initialised on this thread.
+pub(crate) fn decode_wic_bytes_scaled(
+    encoded: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Result<IconBitmap, PortError> {
+    // SAFETY: WIC objects created and used on this thread only, over a borrowed byte slice
+    // that outlives the stream.
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(
@@ -1167,7 +1178,7 @@ fn decode_pdf_page_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBit
             message: e.to_string(),
         })?;
         wic_stream
-            .InitializeFromMemory(&encoded)
+            .InitializeFromMemory(encoded)
             .map_err(|e| PortError::OsError {
                 op: "WIC::InitializeFromMemory",
                 message: e.to_string(),
@@ -1186,7 +1197,7 @@ fn decode_pdf_page_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBit
             op: "Cast(IWICBitmapSource)",
             message: e.to_string(),
         })?;
-        wic_source_to_scaled_bitmap(&factory, &source, dst_w, dst_h)
+        wic_source_to_scaled_bitmap(&factory, &source, max_w, max_h)
     }
 }
 

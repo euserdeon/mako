@@ -1,0 +1,3339 @@
+//! Drawing of the Calendar window: the sidebar, the toolbar, the page of the view on show (a
+//! month, the hours of a week or a day, a year) with its events, the selected day's agenda and
+//! the event editor's glass card.
+
+use std::collections::HashMap;
+
+use finder_core::FinderTheme;
+use finder_render::{
+    icons::{MacIconAtlas, ToolbarIconKind},
+    primitives::{Canvas, ClipRect as RenderClip},
+    text::{FontFace, TextEngine},
+};
+use mako_chrome::TrafficLightRasterCache;
+use shell_core::calendar::alerts::{alarm_sound_name, rings_in};
+use shell_core::calendar::text::{
+    alarm_days, day_and_month, format_time, month_title, occurrence_span, period_title,
+};
+use shell_core::calendar::{
+    ALERT_CHOICES, CalendarData, CalendarStrings, CalendarView, Date, DateTime, ItemId, MonthChip,
+    MonthPage, RepeatUnit, Runtime, Section, TimeOfDay, TimedBlock, Weekday,
+};
+use shell_core::{AccentColor, Appearance, Language, ScreenRect, UiStrings};
+use shell_ports::SystemFonts;
+use shell_ui::RectF;
+
+use crate::app_kit::chrome::{
+    Lights, NavButton, NavState, blit_toolbar_icon, draw_nav_pill, draw_traffic_lights,
+};
+use crate::app_kit::glass::{glass_capsule, glass_panel};
+use crate::app_kit::inflate;
+use crate::app_kit::paint::{
+    blend_straight, inset_rect, pill_overlap, round_corners, straight_to_premul, with_alpha,
+};
+use crate::app_kit::palette::Palette;
+use crate::app_kit::segmented::{Segment, draw_segmented};
+use crate::app_kit::sidebar::{
+    SidebarMotion, draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile,
+};
+use crate::app_kit::switch::{SwitchLook, SwitchMotion, draw_switch};
+use crate::app_kit::text_field::FieldStyle;
+
+use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmRow};
+use super::editor::{Editor, EditorField};
+use super::glyphs::{self, Glyph};
+use super::layout::{EditorHit, EditorLayout, Hit, Layout};
+use super::timeline::Timeline;
+use super::year::YearLayout;
+
+/// A switch of the window, which the switch's springs move one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Toggle {
+    /// "All day" in the event editor.
+    AllDay,
+    /// An alarm's own switch, in its card.
+    Alarm(ItemId),
+    /// "Snooze" in the alarm editor.
+    Snooze,
+}
+
+/// What the window shows that is the app's own to keep between frames.
+pub(super) struct ViewState {
+    pub appearance: Appearance,
+    pub os_dark: bool,
+    pub focused: bool,
+    pub lights: Lights,
+    /// The sidebar's selection and hover pills.
+    pub sidebar: SidebarMotion,
+    /// How bright the wallpaper behind the sidebar is (0..=1), once known.
+    pub backdrop_luma: Option<f32>,
+    pub nav: NavState,
+    pub hovered: Option<Hit>,
+    pub pressed: Option<Hit>,
+    pub keyboard_focus: Option<Hit>,
+    pub h24: bool,
+    pub week_start: Weekday,
+    pub today: Date,
+    /// The time, to the minute: where the hours of today draw their "now" line.
+    pub now: TimeOfDay,
+    pub selected: Date,
+    pub view: CalendarView,
+    /// The switch whose knob is moving or liquid.
+    pub switch_motion: Option<SwitchMotion<Toggle>>,
+    pub drag: Option<DragView>,
+    pub time_drag: Option<TimeDrag>,
+}
+
+impl ViewState {
+    pub fn new(appearance: Appearance, os_dark: bool, today: Date) -> Self {
+        Self {
+            appearance,
+            os_dark,
+            focused: false,
+            lights: Lights::default(),
+            sidebar: SidebarMotion::default(),
+            backdrop_luma: None,
+            nav: NavState {
+                can_back: true,
+                can_forward: true,
+                ..NavState::default()
+            },
+            hovered: None,
+            pressed: None,
+            keyboard_focus: None,
+            h24: true,
+            week_start: Weekday::Sunday,
+            today,
+            now: TimeOfDay::default(),
+            selected: today,
+            view: CalendarView::Month,
+            switch_motion: None,
+            drag: None,
+            time_drag: None,
+        }
+    }
+
+    pub fn dark(&self) -> bool {
+        self.appearance.interface.dark(self.os_dark)
+    }
+}
+
+/// An event being dragged to another day.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DragView {
+    pub event: ItemId,
+    pub start: DateTime,
+    /// The day under the pointer.
+    pub target: Option<Date>,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// A timed event being dragged among the hours: moved, or its lower edge pulled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TimeDrag {
+    pub event: ItemId,
+    /// The occurrence it was picked up by.
+    pub start: DateTime,
+    /// Where it would be let go now.
+    pub from: DateTime,
+    pub to: DateTime,
+    /// Only its end moves.
+    pub resize: bool,
+}
+
+/// How an event's bar is lit.
+#[derive(Clone, Copy)]
+struct BarLook {
+    editing: bool,
+    hovered: bool,
+    /// Less than 1 for the piece of an event that is being dragged away.
+    fade: f32,
+    dark: bool,
+}
+
+/// The page that is leaving while another slides in.
+#[derive(Clone, Copy)]
+pub(super) struct Slide<'a> {
+    pub layout: &'a Layout,
+    pub page: &'a MonthPage,
+    /// Where the leaving page is drawn, in pixels from its place.
+    pub leaving_dx: f32,
+    /// Where the arriving page is drawn, in pixels from its place.
+    pub arriving_dx: f32,
+}
+
+/// Everything one frame is drawn from.
+pub(super) struct View<'a> {
+    pub state: &'a ViewState,
+    pub data: &'a CalendarData,
+    pub strings: &'static CalendarStrings,
+    pub ui: &'static UiStrings,
+    /// First day of the period on show.
+    pub period: Date,
+    pub page: &'a MonthPage,
+    /// Days of the sidebar's small month that have events, each with a colour.
+    pub marks: &'a [(Date, u32)],
+    pub editor: Option<&'a Editor>,
+    pub slide: Option<Slide<'a>>,
+    /// What the shell rang: one-time alarms that rang are off.
+    pub runtime: &'a Runtime,
+    pub alarm_editor: Option<&'a AlarmEditor>,
+}
+
+impl View<'_> {
+    fn hovered(&self, hit: Hit) -> bool {
+        self.state.hovered == Some(hit)
+    }
+
+    fn pressed(&self, hit: Hit) -> bool {
+        self.state.pressed == Some(hit) && self.state.hovered == Some(hit)
+    }
+
+    fn focused(&self, hit: Hit) -> bool {
+        self.state.focused && self.state.keyboard_focus == Some(hit)
+    }
+}
+
+/// Today's marker, as on every calendar: red, whatever the accent colour.
+const fn today_red(dark: bool) -> u32 {
+    if dark { 0xFF_FF453A } else { 0xFF_FF3B30 }
+}
+
+/// A sidebar section's tile: its glyph and colour.
+const fn section_tile(section: Section) -> (Glyph, u32) {
+    match section {
+        Section::Calendar => (Glyph::Calendar, 0xFF_FF3B30),
+        Section::Alarms => (Glyph::Alarm, 0xFF_FF9500),
+        Section::Timer => (Glyph::Timer, 0xFF_34C759),
+        Section::Stopwatch => (Glyph::Stopwatch, 0xFF_5E5CE6),
+        Section::WorldClock => (Glyph::Globe, 0xFF_0A84FF),
+    }
+}
+
+/// Text on an event's pastel bar: its calendar's colour, deep enough to read.
+fn chip_ink(color: u32, dark: bool) -> u32 {
+    if dark {
+        blend_straight(color, 0xFF_FFFFFF, 0.55)
+    } else {
+        blend_straight(color, 0xFF_000000, 0.45)
+    }
+}
+
+fn focus_ring(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, color: u32, s: f32) {
+    let width = (2.0 * s).round().max(2.0) as i32;
+    for step in 1..=width {
+        let by = step as f32;
+        canvas.stroke_rounded_rect_specular(inflate(rect, by), radius + by, color, color);
+    }
+}
+
+/// A shadow that falls below a floating pane.
+///
+/// The primitive leaves the inside of its rectangle empty, so that a pane of glass never shows
+/// its own shadow through. Pushing that rectangle down would leave an unshaded strip under the
+/// pane's lower edge; its top comes down instead, which thins the shadow above the pane and keeps
+/// it whole below.
+fn drop_shadow(
+    canvas: &mut Canvas<'_>,
+    pane: RectF,
+    radius: f32,
+    spread: f32,
+    drop: f32,
+    argb: u32,
+) {
+    let drop = drop.clamp(0.0, pane.height * 0.5);
+    let low = RectF::new(pane.x, pane.y + drop, pane.width, pane.height - drop);
+    // Two pixels is as far as the primitive's empty inside stays under the pane.
+    canvas.draw_rounded_shadow(low, radius, spread, drop.min(2.0), argb);
+}
+
+/// An hour's label beside the hours: "09:00", or "9 AM" on a 12-hour clock.
+fn hour_label(hour: u8, h24: bool) -> String {
+    if h24 {
+        return format!("{hour:02}:00");
+    }
+    let twelve = match hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    format!("{twelve} {}", if hour < 12 { "AM" } else { "PM" })
+}
+
+fn shifted(rect: RectF, dx: f32) -> RectF {
+    RectF::new(rect.x + dx, rect.y, rect.width, rect.height)
+}
+
+fn visible(canvas: &Canvas<'_>, rect: RectF) -> bool {
+    !RenderClip::from_rect_f(rect)
+        .intersect(canvas.clip)
+        .is_empty()
+}
+
+pub(super) struct Scene {
+    text: TextEngine,
+    icons: MacIconAtlas,
+    traffic_cache: TrafficLightRasterCache,
+    glyphs: HashMap<(Glyph, u32), Vec<u8>>,
+}
+
+impl Scene {
+    pub fn new(fonts: &SystemFonts) -> Self {
+        Self {
+            text: TextEngine::from_system_fonts(fonts),
+            icons: MacIconAtlas::new(),
+            traffic_cache: TrafficLightRasterCache::new(),
+            glyphs: HashMap::new(),
+        }
+    }
+
+    /// The text engine, for finding the character under the pointer in a field.
+    pub fn text(&mut self) -> &mut TextEngine {
+        &mut self.text
+    }
+
+    /// How the editor's text fields are drawn, and so how a click in one is read.
+    pub fn field_style(field: EditorField, palette: &Palette, s: f32) -> FieldStyle {
+        let title = field == EditorField::Title;
+        FieldStyle {
+            face: if title {
+                FontFace::Semibold
+            } else {
+                FontFace::Regular
+            },
+            size_px: ((if title { 17.0 } else { 12.5 }) * s).round(),
+            text: palette.primary,
+            placeholder: with_alpha(palette.secondary, 0.6),
+            selection: with_alpha(palette.blue, 0.34),
+            caret: palette.blue,
+        }
+    }
+
+    /// How the alarm editor's text fields are drawn: the time large, the name as any field.
+    pub fn alarm_field_style(field: AlarmField, palette: &Palette, s: f32) -> FieldStyle {
+        let time = field == AlarmField::Time;
+        FieldStyle {
+            face: if time {
+                FontFace::Semibold
+            } else {
+                FontFace::Regular
+            },
+            size_px: ((if time { 34.0 } else { 12.5 }) * s).round(),
+            text: palette.primary,
+            placeholder: with_alpha(palette.secondary, 0.6),
+            selection: with_alpha(palette.blue, 0.34),
+            caret: palette.blue,
+        }
+    }
+
+    /// Where a text field of the alarm editor draws `text`: the time in the middle of its
+    /// well, the name from the left.
+    pub fn alarm_text_rect(
+        &mut self,
+        field: AlarmField,
+        rect: RectF,
+        text: &str,
+        style: &FieldStyle,
+        s: f32,
+    ) -> RectF {
+        let inner = AlarmEditorLayout::text_rect(rect, s);
+        if field != AlarmField::Time {
+            return inner;
+        }
+        // Room for the text, the field's own inset each side and the caret.
+        let width = (self.text.measure_width(text, style.face, style.size_px) + 8.0 + 4.0 * s)
+            .min(inner.width);
+        RectF::new(
+            (inner.center_x() - width * 0.5).round(),
+            inner.y,
+            width,
+            inner.height,
+        )
+    }
+
+    pub fn palette(state: &ViewState) -> Palette {
+        let dark = state.dark();
+        let finder = if dark {
+            FinderTheme::dark()
+        } else {
+            FinderTheme::light()
+        };
+        let palette = Palette::new(&finder, dark);
+        match state.appearance.accent {
+            // Multicolor keeps the system blue, as an app without a tint of its own does.
+            AccentColor::Multicolor => palette,
+            accent => palette.with_accent(accent.rgb(), dark),
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        frame: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        backdrop: bool,
+        damage: ScreenRect,
+    ) {
+        let dark = view.state.dark();
+        let finder = if dark {
+            FinderTheme::dark()
+        } else {
+            FinderTheme::light()
+        };
+        let palette = Self::palette(view.state);
+        let damage = RectF::new(
+            damage.x as f32,
+            damage.y as f32,
+            damage.width as f32,
+            damage.height as f32,
+        );
+        let mut canvas = frame.with_clip(RenderClip::from_rect_f(damage));
+        self.icons.ensure_scale(layout.scale);
+        if damage.x < layout.pane.x {
+            self.draw_sidebar(&mut canvas, layout, view, &finder, &palette, backdrop);
+        }
+        let mut pane = canvas.with_clip(RenderClip::from_rect_f(layout.pane));
+        if !pane.clip.is_empty() {
+            self.draw_pane(&mut pane, layout, view, &palette);
+        }
+    }
+
+    fn draw_sidebar(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        finder: &FinderTheme,
+        palette: &Palette,
+        backdrop: bool,
+    ) {
+        let s = layout.scale;
+        let dark = view.state.dark();
+        let mut column = canvas.with_clip(RenderClip::from_rect_f(layout.column));
+        let canvas = &mut column;
+        draw_sidebar_material(
+            canvas,
+            layout.column,
+            palette,
+            backdrop.then_some(view.state.backdrop_luma),
+            dark,
+            s,
+        );
+        draw_traffic_lights(
+            canvas,
+            &layout.lights,
+            &view.state.lights,
+            finder,
+            &mut self.traffic_cache,
+        );
+
+        let motion = view.state.sidebar;
+        let selection_y = motion.selection_y.or_else(|| {
+            layout
+                .section_rows
+                .iter()
+                .find(|row| row.section == layout.section)
+                .map(|row| row.rect.center_y())
+        });
+        // Every row shares one x, width and height: the pills are drawn from the first.
+        if let Some(model) = layout.section_rows.first().map(|row| row.rect) {
+            draw_sidebar_pills(canvas, model, &motion, selection_y, palette, s);
+        }
+        for row in &layout.section_rows {
+            let (glyph, color) = section_tile(row.section);
+            let icon_size = (21.0 * s).round();
+            let icon = RectF::new(
+                row.rect.x + (9.0 * s).round(),
+                row.rect.center_y() - icon_size * 0.5,
+                icon_size,
+                icon_size,
+            );
+            draw_sidebar_tile(canvas, icon, color, s);
+            self.blit_glyph(
+                canvas,
+                glyph,
+                (15.0 * s).round() as u32,
+                icon.center_x(),
+                icon.center_y(),
+                0xFF_FFFFFF,
+            );
+            // As in the context menu, a label turns white as the gliding pill covers it.
+            let covered = selection_y.map_or(0.0, |y| {
+                pill_overlap(row.rect.y, row.rect.height, y, row.rect.height * 0.5)
+            });
+            // Sections that are not built yet keep their colours; only their labels recede.
+            let resting = if row.ready {
+                palette.primary
+            } else {
+                with_alpha(palette.primary, 0.5)
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                view.strings.sections[row.section.index()],
+                RectF::new(
+                    row.rect.x + (35.0 * s).round(),
+                    row.rect.y,
+                    row.rect.width - (40.0 * s).round(),
+                    row.rect.height,
+                ),
+                if row.section == layout.section {
+                    FontFace::Semibold
+                } else {
+                    FontFace::Regular
+                },
+                (13.5 * s).round(),
+                blend_straight(resting, 0xFF_FFFFFF, covered),
+            );
+        }
+        // The small month and the calendars belong to the Calendar section.
+        if layout.section == Section::Calendar {
+            self.draw_mini_month(canvas, layout, view, palette, s);
+            self.draw_calendar_list(canvas, layout, view, palette, s);
+        }
+    }
+
+    fn draw_mini_month(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let mini = &layout.mini;
+        let dark = view.state.dark();
+        let (month, year) = month_title(mini.month, view.ui);
+        self.text.draw_text_in_rect(
+            canvas,
+            &format!("{month} {year}"),
+            mini.title,
+            FontFace::Semibold,
+            (12.5 * s).round(),
+            palette.primary,
+        );
+        for (hit, rect, icon) in [
+            (Hit::MiniPrev, mini.prev, ToolbarIconKind::Back),
+            (Hit::MiniNext, mini.next, ToolbarIconKind::Forward),
+        ] {
+            if view.hovered(hit) {
+                canvas.fill_rounded_rect(
+                    rect,
+                    (6.0 * s).round(),
+                    with_alpha(palette.primary, if view.pressed(hit) { 0.16 } else { 0.08 }),
+                );
+            }
+            blit_toolbar_icon(
+                canvas,
+                &mut self.icons,
+                icon,
+                (10.0 * s).round() as u32,
+                rect.center_x(),
+                rect.center_y(),
+                with_alpha(palette.primary, 0.7),
+            );
+        }
+        let first = usize::from(view.state.week_start.index());
+        for (col, rect) in mini.weekdays.iter().enumerate() {
+            self.text.draw_text_centered(
+                canvas,
+                view.ui.weekdays_letter[(first + col) % 7],
+                *rect,
+                FontFace::Regular,
+                (10.5 * s).round(),
+                with_alpha(palette.secondary, 0.75),
+            );
+        }
+        for &(date, rect) in &mini.days {
+            let in_month = date.month == mini.month.month && date.year == mini.month.year;
+            let today = date == view.state.today;
+            let selected = date == view.state.selected;
+            let (cx, cy) = (rect.center_x().round(), rect.center_y().round());
+            let radius = (rect.width.min(rect.height) * 0.5 - s).floor();
+            if today {
+                if selected {
+                    canvas.fill_circle(cx, cy, radius + 2.0 * s, with_alpha(today_red(dark), 0.3));
+                }
+                canvas.fill_circle(cx, cy, radius, today_red(dark));
+            } else if selected {
+                canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.16));
+            } else if view.hovered(Hit::MiniDay(date)) {
+                canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.07));
+            }
+            let color = if today {
+                0xFF_FFFFFF
+            } else if in_month {
+                palette.primary
+            } else {
+                with_alpha(palette.secondary, 0.42)
+            };
+            let number = RectF::new(rect.x, rect.y - s, rect.width, rect.height);
+            self.text.draw_text_centered(
+                canvas,
+                &date.day.to_string(),
+                number,
+                if today {
+                    FontFace::Semibold
+                } else {
+                    FontFace::Regular
+                },
+                (11.5 * s).round(),
+                color,
+            );
+            if let Some(&(_, mark)) = view.marks.iter().find(|(day, _)| *day == date) {
+                let dot = if today {
+                    0xFF_FFFFFF
+                } else if in_month {
+                    mark
+                } else {
+                    with_alpha(mark, 0.45)
+                };
+                canvas.fill_circle(cx, cy + (8.0 * s).round(), (1.5 * s).max(1.25), dot);
+            }
+        }
+    }
+
+    fn draw_calendar_list(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        if layout.calendar_rows.is_empty() {
+            return;
+        }
+        self.text.draw_text_in_rect(
+            canvas,
+            view.strings.calendars,
+            layout.calendars_title,
+            FontFace::Semibold,
+            (11.0 * s).round(),
+            with_alpha(palette.secondary, 0.85),
+        );
+        for row in &layout.calendar_rows {
+            let Some(calendar) = view.data.calendar(row.id) else {
+                continue;
+            };
+            let hit = Hit::CalendarToggle(row.id);
+            let radius = (6.0 * s).round();
+            if view.hovered(hit) {
+                canvas.fill_rounded_rect(
+                    row.rect,
+                    radius,
+                    with_alpha(palette.primary, if view.pressed(hit) { 0.12 } else { 0.06 }),
+                );
+            }
+            if view.focused(hit) {
+                focus_ring(
+                    canvas,
+                    inset_rect(row.rect, 2.0 * s),
+                    radius,
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+            let corner = (4.0 * s).round();
+            if calendar.visible {
+                canvas.fill_rounded_rect(row.check, corner, calendar.color);
+                self.blit_glyph(
+                    canvas,
+                    Glyph::Check,
+                    (row.check.width - 2.0 * s).round() as u32,
+                    row.check.center_x(),
+                    row.check.center_y(),
+                    0xFF_FFFFFF,
+                );
+            } else {
+                canvas.stroke_rounded_rect_specular(
+                    row.check,
+                    corner,
+                    calendar.color,
+                    calendar.color,
+                );
+                canvas.stroke_rounded_rect_specular(
+                    inset_rect(row.check, 1.0),
+                    (corner - 1.0).max(1.0),
+                    calendar.color,
+                    calendar.color,
+                );
+            }
+            self.text.draw_text_in_rect(
+                canvas,
+                &calendar.name,
+                row.label,
+                FontFace::Regular,
+                (13.0 * s).round(),
+                if calendar.visible {
+                    palette.primary
+                } else {
+                    with_alpha(palette.primary, 0.55)
+                },
+            );
+        }
+    }
+
+    fn draw_pane(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+    ) {
+        let s = layout.scale;
+        canvas.fill_rect(layout.pane, palette.background);
+        self.draw_toolbar(canvas, layout, view, palette, s);
+        if layout.section == Section::Alarms {
+            self.draw_alarms(canvas, layout, view, palette, s);
+            return;
+        }
+        match layout.view {
+            CalendarView::Month => self.draw_month(canvas, layout, view, palette, s),
+            CalendarView::Week | CalendarView::Day => {
+                self.draw_timeline(canvas, layout, view, palette, s)
+            }
+            CalendarView::Year => self.draw_year(canvas, layout, view, palette, s),
+        }
+        if layout.has_agenda {
+            self.draw_agenda(canvas, layout, view, palette, s);
+        }
+        if let Some(drag) = view.state.drag {
+            self.draw_drag(canvas, layout, view, drag, s);
+        }
+        if let (Some(editor), Some(card)) = (view.editor, layout.editor.as_ref()) {
+            self.draw_editor(canvas, card, editor, view, palette, s);
+        }
+    }
+
+    /// A Liquid Glass capsule button, lit under the pointer.
+    #[allow(clippy::too_many_arguments)]
+    fn glass_button(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        hit: Hit,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let radius = (rect.height * 0.5).round();
+        canvas.draw_rounded_shadow(rect, radius, 5.0 * s, 1.0 * s, palette.panel_shadow);
+        glass_capsule(
+            canvas,
+            rect,
+            s,
+            view.state.appearance.glass,
+            palette.glass_tint,
+        );
+        canvas.stroke_rounded_rect_specular(rect, radius, palette.panel_rim, palette.panel_rim_low);
+        if view.hovered(hit) {
+            let well = inset_rect(rect, 3.0 * s);
+            canvas.fill_rounded_rect(
+                well,
+                (well.height * 0.5).round(),
+                with_alpha(palette.primary, if view.pressed(hit) { 0.16 } else { 0.08 }),
+            );
+        }
+        if view.focused(hit) {
+            focus_ring(canvas, rect, radius, with_alpha(palette.blue, 0.75), s);
+        }
+    }
+
+    fn draw_toolbar(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        self.glass_button(canvas, layout.add, Hit::Add, view, palette, s);
+        blit_toolbar_icon(
+            canvas,
+            &mut self.icons,
+            ToolbarIconKind::PlusSmall,
+            (13.0 * s).round() as u32,
+            layout.add.center_x(),
+            layout.add.center_y(),
+            with_alpha(palette.primary, 0.82),
+        );
+        // The Alarms section has no views and no periods: "+" and its name.
+        if layout.section == Section::Alarms {
+            self.text.draw_text_in_rect(
+                canvas,
+                view.strings.sections[Section::Alarms.index()],
+                layout.title,
+                FontFace::Semibold,
+                (26.0 * s).round(),
+                palette.primary,
+            );
+            return;
+        }
+
+        let segments: Vec<Segment<'_>> = layout
+            .view_segments
+            .iter()
+            .enumerate()
+            .map(|(index, &(kind, rect))| Segment {
+                rect,
+                label: view.strings.views[index],
+                selected: kind == view.state.view,
+                hovered: view.hovered(Hit::View(kind)),
+                focused: view.focused(Hit::View(kind)),
+                dimmed: false,
+            })
+            .collect();
+        draw_segmented(
+            canvas,
+            &mut self.text,
+            layout.view_track,
+            &segments,
+            palette,
+            s,
+        );
+
+        self.glass_button(canvas, layout.today, Hit::Today, view, palette, s);
+        self.text.draw_text_centered(
+            canvas,
+            view.strings.today,
+            layout.today,
+            FontFace::Regular,
+            (12.5 * s).round(),
+            with_alpha(palette.primary, 0.9),
+        );
+
+        draw_nav_pill(
+            canvas,
+            &mut self.icons,
+            layout.nav_pill,
+            layout.nav_back,
+            layout.nav_forward,
+            view.state.nav,
+            view.state.appearance.glass,
+            palette,
+            s,
+        );
+        for (button, half) in [
+            (NavButton::Back, layout.nav_back),
+            (NavButton::Forward, layout.nav_forward),
+        ] {
+            if view.focused(Hit::Nav(button)) {
+                let well = inset_rect(half, 3.0 * s);
+                focus_ring(
+                    canvas,
+                    well,
+                    (well.height * 0.5).round(),
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+        }
+
+        // The period on show: the month (or the day, or the year) in full weight, the year
+        // beside it, lighter.
+        let (main, beside) = period_title(
+            view.state.view,
+            view.period,
+            view.state.week_start,
+            view.ui,
+            view.strings,
+        );
+        let size = (26.0 * s).round();
+        let main_width = self.text.measure_width(&main, FontFace::Semibold, size);
+        self.text.draw_text_in_rect(
+            canvas,
+            &main,
+            layout.title,
+            FontFace::Semibold,
+            size,
+            palette.primary,
+        );
+        if beside.is_empty() {
+            return;
+        }
+        let beside_x = layout.title.x + main_width + (8.0 * s).round();
+        self.text.draw_text_in_rect(
+            canvas,
+            &beside,
+            RectF::new(
+                beside_x,
+                layout.title.y,
+                (layout.title.right() - beside_x).max(1.0),
+                layout.title.height,
+            ),
+            FontFace::Regular,
+            size,
+            with_alpha(palette.secondary, 0.9),
+        );
+    }
+
+    fn draw_month(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let first = usize::from(view.state.week_start.index());
+        for (col, rect) in layout.weekdays.iter().enumerate() {
+            let day = (first + col) % 7;
+            let weekend = day == 0 || day == 6;
+            self.text.draw_text_right(
+                canvas,
+                view.ui.weekdays_short[day],
+                RectF::new(rect.x, rect.y, (rect.width - 9.0 * s).max(1.0), rect.height),
+                FontFace::Regular,
+                (11.5 * s).round(),
+                with_alpha(palette.secondary, if weekend { 0.6 } else { 0.9 }),
+            );
+        }
+
+        let top = layout.cells[0].1.y;
+        let weeks = RectF::new(
+            layout.grid.x,
+            top,
+            layout.grid.width,
+            layout.cells[41].1.bottom() - top,
+        );
+        if !visible(canvas, weeks) {
+            return;
+        }
+        let radius = (12.0 * s).round();
+        canvas.fill_rect(weeks, palette.card);
+        {
+            let mut inner = canvas.with_clip(RenderClip::from_rect_f(weeks));
+            match view.slide {
+                Some(slide) => {
+                    self.draw_month_page(
+                        &mut inner,
+                        slide.layout,
+                        slide.page,
+                        view,
+                        palette,
+                        slide.leaving_dx,
+                        false,
+                    );
+                    self.draw_month_page(
+                        &mut inner,
+                        layout,
+                        view.page,
+                        view,
+                        palette,
+                        slide.arriving_dx,
+                        false,
+                    );
+                }
+                None => {
+                    self.draw_month_page(&mut inner, layout, view.page, view, palette, 0.0, true)
+                }
+            }
+        }
+        round_corners(
+            canvas,
+            weeks,
+            radius,
+            straight_to_premul(palette.background),
+        );
+        canvas.stroke_rounded_rect_specular(weeks, radius, palette.card_rim, palette.card_rim_low);
+    }
+
+    /// One month's days and events, `dx` pixels from where they are laid out. `live` is the
+    /// page the pointer acts on (the one at rest).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_month_page(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        page: &MonthPage,
+        view: &View<'_>,
+        palette: &Palette,
+        dx: f32,
+        live: bool,
+    ) {
+        let s = layout.scale;
+        let dark = view.state.dark();
+        let state = view.state;
+        let line = palette.separator;
+        let hairline = s.round().max(1.0);
+        for (index, &(date, cell)) in layout.cells.iter().enumerate() {
+            let rect = shifted(cell, dx);
+            if !visible(canvas, rect) {
+                continue;
+            }
+            let in_month = date.month == page.month.month && date.year == page.month.year;
+            if matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday) {
+                canvas.fill_rect(
+                    rect,
+                    with_alpha(palette.primary, if dark { 0.045 } else { 0.028 }),
+                );
+            }
+            let tile = inset_rect(rect, (2.0 * s).round());
+            let tile_radius = (8.0 * s).round();
+            let dropping = live && state.drag.is_some_and(|drag| drag.target == Some(date));
+            if date == state.selected {
+                canvas.fill_rounded_rect(
+                    tile,
+                    tile_radius,
+                    with_alpha(palette.blue, if dark { 0.26 } else { 0.13 }),
+                );
+            } else if live && view.hovered(Hit::Day(date)) && state.drag.is_none() {
+                canvas.fill_rounded_rect(tile, tile_radius, with_alpha(palette.primary, 0.04));
+            }
+            if dropping {
+                canvas.fill_rounded_rect(
+                    tile,
+                    tile_radius,
+                    with_alpha(palette.blue, if dark { 0.22 } else { 0.12 }),
+                );
+                focus_ring(
+                    canvas,
+                    inset_rect(tile, 2.0 * s),
+                    tile_radius,
+                    with_alpha(palette.blue, 0.8),
+                    s,
+                );
+            }
+            if live && view.focused(Hit::Day(date)) {
+                focus_ring(
+                    canvas,
+                    inset_rect(tile, 2.0 * s),
+                    tile_radius,
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+            if index % 7 < 6 {
+                canvas.fill_rect(
+                    RectF::new(rect.right() - hairline, rect.y, hairline, rect.height),
+                    line,
+                );
+            }
+            if index < 35 {
+                canvas.fill_rect(
+                    RectF::new(rect.x, rect.bottom() - hairline, rect.width, hairline),
+                    line,
+                );
+            }
+
+            // The day's number, top right; today's in its red circle.
+            let badge = (22.0 * s).round();
+            let number = RectF::new(
+                rect.right() - badge - (6.0 * s).round(),
+                rect.y + (4.0 * s).round(),
+                badge,
+                badge,
+            );
+            let today = date == state.today;
+            if today {
+                canvas.fill_circle(
+                    number.center_x(),
+                    number.center_y(),
+                    badge * 0.5,
+                    today_red(dark),
+                );
+            }
+            self.text.draw_text_centered(
+                canvas,
+                &date.day.to_string(),
+                number,
+                if today {
+                    FontFace::Semibold
+                } else {
+                    FontFace::Regular
+                },
+                (12.5 * s).round(),
+                if today {
+                    0xFF_FFFFFF
+                } else if in_month {
+                    palette.primary
+                } else {
+                    with_alpha(palette.secondary, 0.5)
+                },
+            );
+            if date.day == 1 {
+                // The first of a month says which month it is.
+                self.text.draw_text_right(
+                    canvas,
+                    view.ui.months_short[usize::from(date.month.clamp(1, 12)) - 1],
+                    RectF::new(
+                        rect.x + 6.0 * s,
+                        number.y,
+                        (number.x - rect.x - 9.0 * s).max(1.0),
+                        number.height,
+                    ),
+                    FontFace::Regular,
+                    (11.5 * s).round(),
+                    with_alpha(palette.secondary, if in_month { 0.9 } else { 0.5 }),
+                );
+            }
+        }
+
+        let small = (11.5 * s).round();
+        let radius = (5.0 * s).round();
+        for placed in &layout.chips {
+            let rect = shifted(placed.rect, dx);
+            if !visible(canvas, rect) {
+                continue;
+            }
+            let chip = placed.chip;
+            let Some(event) = view.data.event(chip.event) else {
+                continue;
+            };
+            let color = view.data.calendar_color(event.calendar);
+            let same = |id: ItemId, start: DateTime| id == chip.event && start == chip.start;
+            let editing = view
+                .editor
+                .is_some_and(|editor| editor.id == Some(chip.event) && editor.opened == chip.start);
+            let dragged = state.drag.is_some_and(|drag| same(drag.event, drag.start));
+            let hovered = live
+                && state.drag.is_none()
+                && matches!(state.hovered, Some(Hit::Chip { event, start, .. }) if same(event, start));
+            // The piece being dragged stays where it was, faded, while its copy follows the
+            // pointer.
+            let fade = if dragged { 0.35 } else { 1.0 };
+            if chip.bar {
+                let look = BarLook {
+                    editing,
+                    hovered,
+                    fade,
+                    dark,
+                };
+                self.draw_bar(canvas, rect, &chip, &event.title, color, look, s);
+                continue;
+            }
+            if editing {
+                canvas.fill_rounded_rect(rect, radius, color);
+            } else if hovered {
+                canvas.fill_rounded_rect(rect, radius, with_alpha(palette.primary, 0.08));
+            }
+            canvas.fill_circle(
+                rect.x + (7.0 * s).round(),
+                rect.center_y(),
+                3.5 * s,
+                if editing {
+                    0xFF_FFFFFF
+                } else {
+                    with_alpha(color, fade)
+                },
+            );
+            let time = format_time(chip.start.time, state.h24);
+            let time_size = (10.5 * s).round();
+            let time_width = self.text.measure_width(&time, FontFace::Regular, time_size);
+            // The time gives way to the title when the day is narrow.
+            let shows_time = rect.width >= time_width + 76.0 * s;
+            if shows_time {
+                self.text.draw_text_right(
+                    canvas,
+                    &time,
+                    RectF::new(rect.x, rect.y, (rect.width - 5.0 * s).max(1.0), rect.height),
+                    FontFace::Regular,
+                    time_size,
+                    if editing {
+                        0xE0_FFFFFF
+                    } else {
+                        with_alpha(palette.secondary, 0.85 * fade)
+                    },
+                );
+            }
+            let title_x = rect.x + (14.0 * s).round();
+            let title_end = if shows_time {
+                rect.right() - time_width - 10.0 * s
+            } else {
+                rect.right() - 4.0 * s
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                &event.title,
+                RectF::new(title_x, rect.y, (title_end - title_x).max(1.0), rect.height),
+                FontFace::Regular,
+                small,
+                if editing {
+                    0xFF_FFFFFF
+                } else {
+                    with_alpha(palette.primary, fade)
+                },
+            );
+        }
+
+        for &(day, hidden, more) in &layout.more {
+            let rect = shifted(more, dx);
+            if !visible(canvas, rect) {
+                continue;
+            }
+            let hovered = live && view.hovered(Hit::More(day));
+            if hovered {
+                canvas.fill_rounded_rect(rect, radius, with_alpha(palette.primary, 0.08));
+            }
+            self.text.draw_text_in_rect(
+                canvas,
+                &format!("+{hidden} {}", view.strings.more),
+                RectF::new(
+                    rect.x + 5.0 * s,
+                    rect.y,
+                    (rect.width - 8.0 * s).max(1.0),
+                    rect.height,
+                ),
+                FontFace::Semibold,
+                (10.5 * s).round(),
+                with_alpha(palette.secondary, if hovered { 1.0 } else { 0.85 }),
+            );
+        }
+    }
+
+    /// An event's pastel bar with its title on it. An end the event goes on past is cut
+    /// square, flush with the cell.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bar(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        chip: &MonthChip,
+        title: &str,
+        color: u32,
+        look: BarLook,
+        s: f32,
+    ) {
+        let radius = (5.0 * s).round();
+        let fill = if look.editing {
+            color
+        } else {
+            let base = if look.dark { 0.36 } else { 0.22 };
+            with_alpha(
+                color,
+                (base + if look.hovered { 0.1 } else { 0.0 }) * look.fade,
+            )
+        };
+        let mut body = rect;
+        if !chip.opens {
+            body.x -= radius + 1.0;
+            body.width += radius + 1.0;
+        }
+        if !chip.closes {
+            body.width += radius + 1.0;
+        }
+        let mut bar = canvas.with_clip(RenderClip::from_rect_f(rect));
+        bar.fill_rounded_rect(body, radius, fill);
+        let ink = if look.editing {
+            0xFF_FFFFFF
+        } else {
+            with_alpha(chip_ink(color, look.dark), look.fade)
+        };
+        self.text.draw_text_in_rect(
+            &mut bar,
+            title,
+            RectF::new(
+                rect.x + 6.0 * s,
+                rect.y,
+                (rect.width - 10.0 * s).max(1.0),
+                rect.height,
+            ),
+            FontFace::Semibold,
+            (11.0 * s).round(),
+            ink,
+        );
+    }
+
+    /// The week or the day by the hour: the days' names, then a card that holds the strip of
+    /// whole-day events and, under it, the hours.
+    fn draw_timeline(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let Some(timeline) = layout.timeline.as_ref() else {
+            return;
+        };
+        let leaving = view
+            .slide
+            .and_then(|slide| Some((slide.layout.timeline.as_ref()?, slide)));
+        // The days' names slide with their days, over the pane's own background.
+        let names = RectF::new(
+            timeline.strip.x,
+            timeline.area.y,
+            timeline.area.right() - timeline.strip.x,
+            timeline.strip.y - timeline.area.y,
+        );
+        {
+            let mut row = canvas.with_clip(RenderClip::from_rect_f(names));
+            if !row.clip.is_empty() {
+                match leaving {
+                    Some((old, slide)) => {
+                        self.draw_day_names(&mut row, old, view, palette, slide.leaving_dx, false);
+                        self.draw_day_names(
+                            &mut row,
+                            timeline,
+                            view,
+                            palette,
+                            slide.arriving_dx,
+                            false,
+                        );
+                    }
+                    None => self.draw_day_names(&mut row, timeline, view, palette, 0.0, true),
+                }
+            }
+        }
+
+        let card = RectF::new(
+            timeline.area.x,
+            timeline.strip.y,
+            timeline.area.width,
+            timeline.area.bottom() - timeline.strip.y,
+        );
+        if !visible(canvas, card) {
+            return;
+        }
+        let radius = (12.0 * s).round();
+        let hairline = s.round().max(1.0);
+        canvas.fill_rect(card, palette.card);
+        {
+            let mut inner = canvas.with_clip(RenderClip::from_rect_f(card));
+            let days = RectF::new(
+                timeline.strip.x,
+                card.y,
+                card.right() - timeline.strip.x,
+                card.height,
+            );
+            {
+                let mut region = inner.with_clip(RenderClip::from_rect_f(days));
+                match leaving {
+                    Some((old, slide)) => {
+                        self.draw_hours_page(
+                            &mut region,
+                            old,
+                            view,
+                            palette,
+                            slide.leaving_dx,
+                            false,
+                        );
+                        self.draw_hours_page(
+                            &mut region,
+                            timeline,
+                            view,
+                            palette,
+                            slide.arriving_dx,
+                            false,
+                        );
+                    }
+                    None => self.draw_hours_page(&mut region, timeline, view, palette, 0.0, true),
+                }
+            }
+            // What never slides: the hours' labels, the line under the strip and the one
+            // between the labels and the days.
+            self.draw_gutter(&mut inner, timeline, view, palette, s);
+            inner.fill_rect(
+                RectF::new(card.x, timeline.view.y, card.width, hairline),
+                palette.separator,
+            );
+            inner.fill_rect(
+                RectF::new(timeline.strip.x, card.y, hairline, card.height),
+                palette.separator,
+            );
+        }
+        round_corners(canvas, card, radius, straight_to_premul(palette.background));
+        canvas.stroke_rounded_rect_specular(card, radius, palette.card_rim, palette.card_rim_low);
+    }
+
+    /// Each day's name and number over its column, `dx` pixels from its place; today's
+    /// number in its red circle, the selected day's lit.
+    fn draw_day_names(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        timeline: &Timeline,
+        view: &View<'_>,
+        palette: &Palette,
+        dx: f32,
+        live: bool,
+    ) {
+        let s = timeline.scale;
+        let state = view.state;
+        let dark = state.dark();
+        // A day alone writes its weekday in full, from the left; a week centres each name.
+        let single = timeline.headers.len() == 1;
+        let size = (13.0 * s).round();
+        let badge = (24.0 * s).round();
+        let gap = (6.0 * s).round();
+        for &(date, header) in &timeline.headers {
+            let rect = shifted(header, dx);
+            if !visible(canvas, rect) {
+                continue;
+            }
+            let hit = Hit::DayHeader(date);
+            let tile = inset_rect(rect, (4.0 * s).round());
+            let tile_radius = (8.0 * s).round();
+            if live && !single && view.hovered(hit) {
+                canvas.fill_rounded_rect(
+                    tile,
+                    tile_radius,
+                    with_alpha(palette.primary, if view.pressed(hit) { 0.1 } else { 0.05 }),
+                );
+            }
+            if live && view.focused(hit) {
+                focus_ring(canvas, tile, tile_radius, with_alpha(palette.blue, 0.75), s);
+            }
+            let weekday = usize::from(date.weekday().index());
+            let name = if single {
+                view.ui.weekdays_full[weekday]
+            } else {
+                view.ui.weekdays_short[weekday]
+            };
+            let number = date.day.to_string();
+            let today = date == state.today;
+            let selected = !single && date == state.selected;
+            let weekend = matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday);
+            let name_w = self.text.measure_width(name, FontFace::Regular, size);
+            let number_w = self
+                .text
+                .measure_width(&number, FontFace::Semibold, size)
+                .max(badge);
+            let x = if single {
+                rect.x + (12.0 * s).round()
+            } else {
+                (rect.center_x() - (name_w + gap + number_w) * 0.5).round()
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                name,
+                RectF::new(x, rect.y, name_w + 2.0 * s, rect.height),
+                FontFace::Regular,
+                size,
+                if today {
+                    today_red(dark)
+                } else {
+                    with_alpha(palette.secondary, if weekend { 0.6 } else { 0.9 })
+                },
+            );
+            let center = (x + name_w + gap + number_w * 0.5).round();
+            let cy = rect.center_y().round();
+            if today {
+                canvas.fill_circle(center, cy, badge * 0.5, today_red(dark));
+            } else if selected {
+                canvas.fill_circle(
+                    center,
+                    cy,
+                    badge * 0.5,
+                    with_alpha(palette.blue, if dark { 0.3 } else { 0.16 }),
+                );
+            }
+            self.text.draw_text_centered(
+                canvas,
+                &number,
+                RectF::new(center - badge * 0.5, cy - badge * 0.5, badge, badge),
+                FontFace::Semibold,
+                size,
+                if today { 0xFF_FFFFFF } else { palette.primary },
+            );
+        }
+    }
+
+    /// The column left of the days: the strip's caption and each hour's label, with the time
+    /// in red where the "now" line is.
+    fn draw_gutter(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        timeline: &Timeline,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let state = view.state;
+        let ink = with_alpha(palette.secondary, 0.85);
+        let right_pad = (8.0 * s).round();
+        let label = timeline.strip_label;
+        let room = (label.width - right_pad - (4.0 * s).round()).max(1.0);
+        // The caption shrinks to fit the gutter rather than run under the days.
+        let mut size = (10.5 * s).round();
+        let width = self
+            .text
+            .measure_width(view.strings.all_day_short, FontFace::Regular, size);
+        if width > room {
+            size = (size * room / width).max(8.5 * s).floor();
+        }
+        self.text.draw_text_right(
+            canvas,
+            view.strings.all_day_short,
+            RectF::new(
+                label.x,
+                label.y + (4.0 * s).round(),
+                (label.width - right_pad).max(1.0),
+                (19.0 * s).round(),
+            ),
+            FontFace::Regular,
+            size,
+            ink,
+        );
+
+        let gutter = RectF::new(
+            timeline.area.x,
+            timeline.view.y,
+            timeline.strip.x - timeline.area.x,
+            timeline.view.height,
+        );
+        let mut hours = canvas.with_clip(RenderClip::from_rect_f(gutter));
+        let size = (10.5 * s).round();
+        let line_h = (14.0 * s).round();
+        let now = timeline
+            .columns
+            .iter()
+            .any(|&(date, _)| date == state.today)
+            .then(|| timeline.y_of(state.now.minutes() as f32).round());
+        let text_rect = |y: f32| {
+            RectF::new(
+                gutter.x,
+                (y - line_h * 0.5).round(),
+                (gutter.width - right_pad).max(1.0),
+                line_h,
+            )
+        };
+        for hour in 0..24u8 {
+            let y = timeline.y_of(f32::from(hour) * 60.0).round();
+            // The time now takes the place of an hour it would cover.
+            if now.is_some_and(|now| (now - y).abs() < line_h) {
+                continue;
+            }
+            self.text.draw_text_right(
+                &mut hours,
+                &hour_label(hour, state.h24),
+                text_rect(y),
+                FontFace::Regular,
+                size,
+                ink,
+            );
+        }
+        if let Some(y) = now {
+            self.text.draw_text_right(
+                &mut hours,
+                &format_time(state.now, state.h24),
+                text_rect(y),
+                FontFace::Semibold,
+                size,
+                today_red(state.dark()),
+            );
+        }
+    }
+
+    /// One page of days by the hour, `dx` pixels from where it is laid out: the strip of
+    /// whole-day events, the hours and their events, the "now" line. `live` is the page the
+    /// pointer acts on (the one at rest).
+    fn draw_hours_page(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        timeline: &Timeline,
+        view: &View<'_>,
+        palette: &Palette,
+        dx: f32,
+        live: bool,
+    ) {
+        let s = timeline.scale;
+        let state = view.state;
+        let dark = state.dark();
+        let hairline = s.round().max(1.0);
+        let week = timeline.columns.len() > 1;
+        let Some(&(_, last)) = timeline.columns.last() else {
+            return;
+        };
+        let left = timeline.columns[0].1.x + dx;
+        let right = last.right() + dx;
+
+        // The days: weekends tinted, the selected day of a week lit, a line between days.
+        for (col, &(date, column)) in timeline.columns.iter().enumerate() {
+            let whole = shifted(
+                RectF::new(
+                    column.x,
+                    timeline.strip.y,
+                    column.width,
+                    column.bottom() - timeline.strip.y,
+                ),
+                dx,
+            );
+            if !visible(canvas, whole) {
+                continue;
+            }
+            if week && matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday) {
+                canvas.fill_rect(
+                    whole,
+                    with_alpha(palette.primary, if dark { 0.045 } else { 0.028 }),
+                );
+            }
+            if week && date == state.selected {
+                canvas.fill_rect(
+                    whole,
+                    with_alpha(palette.blue, if dark { 0.1 } else { 0.05 }),
+                );
+            }
+            if live && state.drag.is_some_and(|drag| drag.target == Some(date)) {
+                canvas.fill_rect(
+                    whole,
+                    with_alpha(palette.blue, if dark { 0.16 } else { 0.09 }),
+                );
+            }
+            if col > 0 {
+                canvas.fill_rect(
+                    RectF::new(whole.x, whole.y, hairline, whole.height),
+                    palette.separator,
+                );
+            }
+        }
+
+        // A new whole-day event, before it is saved: its days in the strip, in its colour.
+        if live
+            && let Some(editor) = view.editor
+            && editor.id.is_none()
+            && editor.all_day
+        {
+            let color = view.data.calendar_color(editor.calendar);
+            for &(date, cell) in &timeline.strip_cells {
+                if date >= editor.start.date && date <= editor.end.date {
+                    canvas.fill_rounded_rect(
+                        inset_rect(cell, (3.0 * s).round()),
+                        (6.0 * s).round(),
+                        with_alpha(color, if dark { 0.4 } else { 0.28 }),
+                    );
+                }
+            }
+        }
+
+        // The strip: whole-day events as bars, as on the month page.
+        for placed in &timeline.bars {
+            let rect = shifted(placed.rect, dx);
+            if !visible(canvas, rect) {
+                continue;
+            }
+            let chip = placed.chip;
+            let Some(event) = view.data.event(chip.event) else {
+                continue;
+            };
+            let same = |id: ItemId, start: DateTime| id == chip.event && start == chip.start;
+            let look = BarLook {
+                editing: view.editor.is_some_and(|editor| {
+                    editor.id == Some(chip.event) && editor.opened == chip.start
+                }),
+                hovered: live
+                    && state.drag.is_none()
+                    && matches!(state.hovered, Some(Hit::Chip { event, start, .. }) if same(event, start)),
+                fade: if state.drag.is_some_and(|drag| same(drag.event, drag.start)) {
+                    0.35
+                } else {
+                    1.0
+                },
+                dark,
+            };
+            let color = view.data.calendar_color(event.calendar);
+            self.draw_bar(canvas, rect, &chip, &event.title, color, look, s);
+            if live
+                && state.focused
+                && matches!(state.keyboard_focus, Some(Hit::Chip { event, start, .. }) if same(event, start))
+            {
+                focus_ring(
+                    canvas,
+                    rect,
+                    (5.0 * s).round(),
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+        }
+        for &(day, hidden, more) in &timeline.more {
+            let rect = shifted(more, dx);
+            if !visible(canvas, rect) {
+                continue;
+            }
+            let hovered = live && view.hovered(Hit::More(day));
+            if hovered {
+                canvas.fill_rounded_rect(
+                    rect,
+                    (5.0 * s).round(),
+                    with_alpha(palette.primary, 0.08),
+                );
+            }
+            self.text.draw_text_in_rect(
+                canvas,
+                &format!("+{hidden} {}", view.strings.more),
+                RectF::new(
+                    rect.x + 5.0 * s,
+                    rect.y,
+                    (rect.width - 8.0 * s).max(1.0),
+                    rect.height,
+                ),
+                FontFace::Semibold,
+                (10.5 * s).round(),
+                with_alpha(palette.secondary, if hovered { 1.0 } else { 0.85 }),
+            );
+        }
+
+        // The hours, which scroll under the strip.
+        let mut hours = canvas.with_clip(RenderClip::from_rect_f(timeline.view));
+        if hours.clip.is_empty() {
+            return;
+        }
+        for hour in 0..=24u8 {
+            let y = timeline.y_of(f32::from(hour) * 60.0).round();
+            hours.fill_rect(
+                RectF::new(left, y, right - left, hairline),
+                palette.separator,
+            );
+        }
+        for placed in &timeline.blocks {
+            let rect = shifted(placed.rect, dx);
+            if !visible(&hours, rect) {
+                continue;
+            }
+            let block = placed.block;
+            let Some(event) = view.data.event(block.event) else {
+                continue;
+            };
+            let same = |id: ItemId, start: DateTime| id == block.event && start == block.start;
+            let look = BarLook {
+                editing: view.editor.is_some_and(|editor| {
+                    editor.id == Some(block.event) && editor.opened == block.start
+                }),
+                hovered: live
+                    && state.drag.is_none()
+                    && state.time_drag.is_none()
+                    && matches!(
+                        state.hovered,
+                        Some(Hit::Block { event, start, .. } | Hit::BlockEnd { event, start, .. })
+                            if same(event, start)
+                    ),
+                fade: if state
+                    .time_drag
+                    .is_some_and(|drag| same(drag.event, drag.start))
+                {
+                    0.35
+                } else {
+                    1.0
+                },
+                dark,
+            };
+            let color = view.data.calendar_color(event.calendar);
+            self.draw_block(&mut hours, rect, &block, &event.title, color, look, view, s);
+            if live
+                && state.focused
+                && matches!(state.keyboard_focus, Some(Hit::Block { event, start, .. }) if same(event, start))
+            {
+                focus_ring(
+                    &mut hours,
+                    rect,
+                    (5.0 * s).round(),
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+        }
+
+        // Now: a red line across today, faint across the rest of the week.
+        if let Some(&(_, column)) = timeline
+            .columns
+            .iter()
+            .find(|&&(date, _)| date == state.today)
+        {
+            let red = today_red(dark);
+            let y = timeline.y_of(state.now.minutes() as f32).round();
+            let thick = (1.5 * s).round().max(1.0);
+            if week {
+                hours.fill_rect(
+                    RectF::new(left, y, right - left, hairline),
+                    with_alpha(red, 0.4),
+                );
+            }
+            let column = shifted(column, dx);
+            hours.fill_rect(
+                RectF::new(column.x, y - (thick * 0.5).floor(), column.width, thick),
+                red,
+            );
+            hours.fill_circle(column.x + (4.0 * s).round(), y, (4.0 * s).round(), red);
+        }
+
+        if !live {
+            return;
+        }
+        // An event being dragged, where it would land, with when it would be.
+        let ghost = state
+            .time_drag
+            .and_then(|drag| {
+                let event = view.data.event(drag.event)?;
+                Some((
+                    drag.from,
+                    drag.to,
+                    event.title.clone(),
+                    view.data.calendar_color(event.calendar),
+                    true,
+                ))
+            })
+            // A new event, before it is saved, where it would go.
+            .or_else(|| {
+                let editor = view
+                    .editor
+                    .filter(|editor| editor.id.is_none() && !editor.all_day)?;
+                let title = editor.title.text().trim();
+                Some((
+                    editor.start,
+                    editor.end.max(editor.start.add_minutes(15)),
+                    if title.is_empty() {
+                        view.strings.new_event.to_string()
+                    } else {
+                        title.to_string()
+                    },
+                    view.data.calendar_color(editor.calendar),
+                    false,
+                ))
+            });
+        if let Some((from, to, title, color, lifted)) = ghost {
+            let radius = (5.0 * s).round();
+            for (index, rect) in timeline.span_rects(from, to).into_iter().enumerate() {
+                if lifted {
+                    drop_shadow(&mut hours, rect, radius, 10.0 * s, 3.0 * s, 0x40_000000);
+                }
+                hours.fill_rounded_rect(
+                    rect,
+                    radius,
+                    if lifted {
+                        color
+                    } else {
+                        with_alpha(color, 0.85)
+                    },
+                );
+                if index > 0 {
+                    continue;
+                }
+                let text_x = rect.x + (7.0 * s).round();
+                let text_w = (rect.right() - text_x - (4.0 * s).round()).max(1.0);
+                let line = (15.0 * s).round();
+                let mut text = hours.with_clip(RenderClip::from_rect_f(rect));
+                self.text.draw_text_in_rect(
+                    &mut text,
+                    &title,
+                    RectF::new(text_x, rect.y + (2.0 * s).round(), text_w, line),
+                    FontFace::Semibold,
+                    (11.5 * s).round(),
+                    0xFF_FFFFFF,
+                );
+                self.text.draw_text_in_rect(
+                    &mut text,
+                    &format!(
+                        "{} \u{2013} {}",
+                        format_time(from.time, state.h24),
+                        format_time(to.time, state.h24)
+                    ),
+                    RectF::new(text_x, rect.y + (2.0 * s).round() + line, text_w, line),
+                    FontFace::Regular,
+                    (10.5 * s).round(),
+                    0xE0_FFFFFF,
+                );
+            }
+        }
+    }
+
+    /// A timed event's piece among the hours: a pastel block with its calendar's colour down
+    /// the left, its title and, when there is room, when it starts.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_block(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        block: &TimedBlock,
+        title: &str,
+        color: u32,
+        look: BarLook,
+        view: &View<'_>,
+        s: f32,
+    ) {
+        let radius = (5.0 * s).round();
+        // A piece the event goes on past (into the next day, or from the last) is cut square.
+        let mut body = rect;
+        if !block.opens {
+            body.y -= radius + 1.0;
+            body.height += radius + 1.0;
+        }
+        if !block.closes {
+            body.height += radius + 1.0;
+        }
+        let mut clip = canvas.with_clip(RenderClip::from_rect_f(rect));
+        let fill = if look.editing {
+            color
+        } else {
+            let base = if look.dark { 0.3 } else { 0.18 };
+            with_alpha(
+                color,
+                (base + if look.hovered { 0.08 } else { 0.0 }) * look.fade,
+            )
+        };
+        clip.fill_rounded_rect(body, radius, fill);
+        let edge = (3.0 * s).round().max(2.0);
+        if !look.editing {
+            let mut left = clip.with_clip(RenderClip::from_rect_f(RectF::new(
+                rect.x,
+                rect.y,
+                edge,
+                rect.height,
+            )));
+            left.fill_rounded_rect(body, radius, with_alpha(color, look.fade));
+        }
+        let ink = if look.editing {
+            0xFF_FFFFFF
+        } else {
+            with_alpha(chip_ink(color, look.dark), look.fade)
+        };
+        let text_x = rect.x + edge + (4.0 * s).round();
+        let text_w = (rect.right() - text_x - (3.0 * s).round()).max(1.0);
+        let line = (15.0 * s).round();
+        // A short piece holds its title alone, in the middle.
+        let title_y = if rect.height < line + 4.0 * s {
+            rect.y + ((rect.height - line) * 0.5).round()
+        } else {
+            rect.y + (2.0 * s).round()
+        };
+        self.text.draw_text_in_rect(
+            &mut clip,
+            title,
+            RectF::new(text_x, title_y, text_w, line),
+            FontFace::Semibold,
+            (11.5 * s).round(),
+            ink,
+        );
+        if block.opens && rect.height >= line * 2.0 + 4.0 * s {
+            self.text.draw_text_in_rect(
+                &mut clip,
+                &format_time(block.start.time, view.state.h24),
+                RectF::new(text_x, title_y + line, text_w, line),
+                FontFace::Regular,
+                (10.5 * s).round(),
+                if look.editing {
+                    0xE0_FFFFFF
+                } else {
+                    with_alpha(ink, 0.8)
+                },
+            );
+        }
+    }
+
+    /// The year: twelve small months on a card.
+    fn draw_year(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let Some(year) = layout.year.as_ref() else {
+            return;
+        };
+        let card = year.area;
+        if !visible(canvas, card) {
+            return;
+        }
+        let radius = (12.0 * s).round();
+        canvas.fill_rect(card, palette.card);
+        {
+            let mut inner = canvas.with_clip(RenderClip::from_rect_f(card));
+            let leaving = view
+                .slide
+                .and_then(|slide| Some((slide.layout.year.as_ref()?, slide)));
+            match leaving {
+                Some((old, slide)) => {
+                    self.draw_year_page(&mut inner, old, view, palette, slide.leaving_dx, false);
+                    self.draw_year_page(&mut inner, year, view, palette, slide.arriving_dx, false);
+                }
+                None => self.draw_year_page(&mut inner, year, view, palette, 0.0, true),
+            }
+        }
+        round_corners(canvas, card, radius, straight_to_premul(palette.background));
+        canvas.stroke_rounded_rect_specular(card, radius, palette.card_rim, palette.card_rim_low);
+    }
+
+    /// One year's months, `dx` pixels from where they are laid out: each month's name (red
+    /// for this month), its weekdays and its days, with a dot on the days that have events.
+    fn draw_year_page(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        year: &YearLayout,
+        view: &View<'_>,
+        palette: &Palette,
+        dx: f32,
+        live: bool,
+    ) {
+        let s = year.scale;
+        let state = view.state;
+        let dark = state.dark();
+        let first = usize::from(state.week_start.index());
+        let title_size = (15.0 * s).round();
+        let letter_size = (9.5 * s).round();
+        let day_size = (11.0 * s).round();
+        for month in &year.months {
+            if !visible(canvas, shifted(month.rect, dx)) {
+                continue;
+            }
+            let hit = Hit::YearMonth(month.month);
+            let title = shifted(month.title, dx);
+            let current =
+                month.month.year == state.today.year && month.month.month == state.today.month;
+            let (name, _) = month_title(month.month, view.ui);
+            let name_w = self
+                .text
+                .measure_width(name, FontFace::Semibold, title_size);
+            let pill = RectF::new(
+                title.x - (6.0 * s).round(),
+                title.y + (1.0 * s).round(),
+                name_w + (12.0 * s).round(),
+                title.height - (2.0 * s).round(),
+            );
+            let hovered = live && view.hovered(hit);
+            if hovered {
+                canvas.fill_rounded_rect(
+                    pill,
+                    (pill.height * 0.5).round(),
+                    with_alpha(palette.primary, if view.pressed(hit) { 0.12 } else { 0.06 }),
+                );
+            }
+            if live && view.focused(hit) {
+                focus_ring(
+                    canvas,
+                    pill,
+                    (pill.height * 0.5).round(),
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+            self.text.draw_text_in_rect(
+                canvas,
+                name,
+                RectF::new(
+                    title.x,
+                    title.y,
+                    title.width.max(name_w + 2.0),
+                    title.height,
+                ),
+                FontFace::Semibold,
+                title_size,
+                if current {
+                    today_red(dark)
+                } else if hovered {
+                    palette.blue
+                } else {
+                    palette.primary
+                },
+            );
+            for (col, rect) in month.weekdays.iter().enumerate() {
+                self.text.draw_text_centered(
+                    canvas,
+                    view.ui.weekdays_letter[(first + col) % 7],
+                    shifted(*rect, dx),
+                    FontFace::Regular,
+                    letter_size,
+                    with_alpha(palette.secondary, 0.7),
+                );
+            }
+            for &(date, cell) in &month.days {
+                if date.year != month.month.year || date.month != month.month.month {
+                    continue;
+                }
+                let rect = shifted(cell, dx);
+                let (cx, cy) = (rect.center_x().round(), rect.center_y().round());
+                let radius = (rect.width.min(rect.height) * 0.5 - s).floor().max(2.0);
+                let today = date == state.today;
+                let selected = date == state.selected;
+                if today {
+                    if selected {
+                        canvas.fill_circle(
+                            cx,
+                            cy,
+                            radius + 2.0 * s,
+                            with_alpha(today_red(dark), 0.3),
+                        );
+                    }
+                    canvas.fill_circle(cx, cy, radius, today_red(dark));
+                } else if selected {
+                    canvas.fill_circle(
+                        cx,
+                        cy,
+                        radius,
+                        with_alpha(palette.blue, if dark { 0.34 } else { 0.18 }),
+                    );
+                } else if live && view.hovered(Hit::YearDay(date)) {
+                    canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.08));
+                }
+                let weekend = matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday);
+                self.text.draw_text_centered(
+                    canvas,
+                    &date.day.to_string(),
+                    RectF::new(rect.x, rect.y - s, rect.width, rect.height),
+                    if today {
+                        FontFace::Semibold
+                    } else {
+                        FontFace::Regular
+                    },
+                    day_size,
+                    if today {
+                        0xFF_FFFFFF
+                    } else if weekend {
+                        with_alpha(palette.primary, 0.6)
+                    } else {
+                        palette.primary
+                    },
+                );
+                if let Some(mark) = year.mark(date) {
+                    canvas.fill_circle(
+                        cx,
+                        cy + (radius * 0.72).round(),
+                        (1.5 * s).max(1.25),
+                        if today { 0xFF_FFFFFF } else { mark },
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_agenda(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        if !visible(canvas, layout.agenda) {
+            return;
+        }
+        let state = view.state;
+        let radius = (12.0 * s).round();
+        canvas.fill_rounded_rect(layout.agenda, radius, palette.card);
+        canvas.stroke_rounded_rect_specular(
+            layout.agenda,
+            radius,
+            palette.card_rim,
+            palette.card_rim_low,
+        );
+        let day = state.selected;
+        self.text.draw_text_in_rect(
+            canvas,
+            view.ui.weekdays_full[usize::from(day.weekday().index())],
+            layout.agenda_title,
+            FontFace::Semibold,
+            (15.0 * s).round(),
+            if day == state.today {
+                today_red(state.dark())
+            } else {
+                palette.primary
+            },
+        );
+        let date = day_and_month(day, view.ui, view.strings);
+        let date = match view.strings.lang {
+            Language::PtBr => format!("{date} de {}", day.year),
+            Language::EnUs => format!("{date}, {}", day.year),
+        };
+        self.text.draw_text_in_rect(
+            canvas,
+            &date,
+            layout.agenda_subtitle,
+            FontFace::Regular,
+            (12.0 * s).round(),
+            with_alpha(palette.secondary, 0.9),
+        );
+        let rule_y = layout.agenda_view.y - (5.0 * s).round();
+        canvas.fill_rect(
+            RectF::new(
+                layout.agenda_title.x,
+                rule_y,
+                layout.agenda_title.width,
+                s.round().max(1.0),
+            ),
+            palette.separator,
+        );
+
+        let mut list = canvas.with_clip(RenderClip::from_rect_f(layout.agenda_view));
+        if layout.agenda_rows.is_empty() {
+            self.text.draw_text_centered(
+                &mut list,
+                view.strings.no_events,
+                RectF::new(
+                    layout.agenda_view.x,
+                    layout.agenda_view.y,
+                    layout.agenda_view.width,
+                    (64.0 * s).min(layout.agenda_view.height),
+                ),
+                FontFace::Regular,
+                (13.0 * s).round(),
+                with_alpha(palette.secondary, 0.7),
+            );
+            return;
+        }
+        for row in &layout.agenda_rows {
+            if !visible(&list, row.rect) {
+                continue;
+            }
+            let occurrence = row.occurrence;
+            let Some(event) = view.data.event(occurrence.event) else {
+                continue;
+            };
+            let hit = Hit::Agenda {
+                event: occurrence.event,
+                start: occurrence.start,
+            };
+            let color = view.data.calendar_color(event.calendar);
+            let corner = (8.0 * s).round();
+            let editing = view.editor.is_some_and(|editor| {
+                editor.id == Some(occurrence.event) && editor.opened == occurrence.start
+            });
+            if editing {
+                list.fill_rounded_rect(row.rect, corner, with_alpha(color, 0.2));
+            } else if view.hovered(hit) {
+                list.fill_rounded_rect(
+                    row.rect,
+                    corner,
+                    with_alpha(palette.primary, if view.pressed(hit) { 0.1 } else { 0.055 }),
+                );
+            }
+            if view.focused(hit) {
+                focus_ring(
+                    &mut list,
+                    inset_rect(row.rect, 2.0 * s),
+                    corner,
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+            let bar_w = (3.5 * s).round().max(3.0);
+            list.fill_rounded_rect(
+                RectF::new(
+                    row.rect.x + (7.0 * s).round(),
+                    row.rect.y + (7.0 * s).round(),
+                    bar_w,
+                    row.rect.height - (14.0 * s).round(),
+                ),
+                bar_w * 0.5,
+                color,
+            );
+            let text_x = row.rect.x + (18.0 * s).round();
+            let text_w = (row.rect.right() - text_x - 8.0 * s).max(1.0);
+            self.text.draw_text_in_rect(
+                &mut list,
+                &event.title,
+                RectF::new(
+                    text_x,
+                    row.rect.y + (6.0 * s).round(),
+                    text_w,
+                    (18.0 * s).round(),
+                ),
+                FontFace::Semibold,
+                (13.0 * s).round(),
+                palette.primary,
+            );
+            let mut detail = occurrence_span(
+                occurrence.start,
+                occurrence.end,
+                event.all_day,
+                day,
+                state.h24,
+                view.strings,
+            );
+            if !event.location.is_empty() {
+                detail.push_str("  ·  ");
+                detail.push_str(&event.location);
+            }
+            self.text.draw_text_in_rect(
+                &mut list,
+                &detail,
+                RectF::new(
+                    text_x,
+                    row.rect.y + (24.0 * s).round(),
+                    text_w,
+                    (16.0 * s).round(),
+                ),
+                FontFace::Regular,
+                (11.5 * s).round(),
+                with_alpha(palette.secondary, 0.9),
+            );
+        }
+    }
+
+    /// The copy of a dragged event that follows the pointer.
+    fn draw_drag(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        drag: DragView,
+        s: f32,
+    ) {
+        let Some(event) = view.data.event(drag.event) else {
+            return;
+        };
+        let color = view.data.calendar_color(event.calendar);
+        let width = (layout.day_width() - (10.0 * s).round()).max(24.0 * s);
+        let rect = RectF::new(
+            (drag.x - width * 0.5).round(),
+            (drag.y - 10.0 * s).round(),
+            width,
+            (20.0 * s).round(),
+        );
+        let radius = (6.0 * s).round();
+        drop_shadow(canvas, rect, radius, 12.0 * s, 4.0 * s, 0x50_000000);
+        canvas.fill_rounded_rect(rect, radius, color);
+        self.text.draw_text_in_rect(
+            canvas,
+            &event.title,
+            RectF::new(
+                rect.x + 7.0 * s,
+                rect.y,
+                (rect.width - 12.0 * s).max(1.0),
+                rect.height,
+            ),
+            FontFace::Semibold,
+            (11.0 * s).round(),
+            0xFF_FFFFFF,
+        );
+    }
+
+    fn draw_editor(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        card: &EditorLayout,
+        editor: &Editor,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let state = view.state;
+        let dark = state.dark();
+        let strings = view.strings;
+        let radius = (16.0 * s).round();
+        // A wide, faint shadow under a tight one: the card floats over the month.
+        drop_shadow(
+            canvas,
+            card.card,
+            radius,
+            44.0 * s,
+            14.0 * s,
+            if dark { 0x50_000000 } else { 0x26_000000 },
+        );
+        drop_shadow(
+            canvas,
+            card.card,
+            radius,
+            7.0 * s,
+            1.5 * s,
+            if dark { 0x40_000000 } else { 0x1C_000000 },
+        );
+        // A thick pane of glass: the month shows through as blurred colour, never as text.
+        let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
+        glass_panel(canvas, card.card, radius, s, state.appearance.glass, tint);
+        canvas.stroke_rounded_rect_specular(
+            card.card,
+            radius,
+            palette.panel_rim,
+            palette.panel_rim_low,
+        );
+        let mut inner = canvas.with_clip(RenderClip::from_rect_f(card.card));
+        let canvas = &mut inner;
+
+        let line = with_alpha(palette.primary, if dark { 0.14 } else { 0.1 });
+        canvas.fill_rect(card.rule, line);
+        canvas.fill_rect(card.button_rule, line);
+        let well = with_alpha(palette.primary, if dark { 0.1 } else { 0.06 });
+        let well_hover = with_alpha(palette.primary, if dark { 0.15 } else { 0.1 });
+        let ring = with_alpha(palette.blue, 0.8);
+        let red = today_red(dark);
+
+        for &(field, rect) in &card.labels {
+            let label = match field {
+                EditorField::AllDay => strings.all_day,
+                EditorField::StartDate => strings.starts,
+                EditorField::EndDate => strings.ends,
+                EditorField::Repeat => strings.repeat,
+                EditorField::Alert => strings.alert,
+                EditorField::Calendar => strings.calendar,
+                EditorField::Location => strings.location,
+                EditorField::Notes => strings.notes,
+                _ => continue,
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                label,
+                rect,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                with_alpha(palette.primary, 0.78),
+            );
+        }
+        if let Some(prompt) = card.prompt {
+            self.text.draw_text_in_rect(
+                canvas,
+                strings.delete_which,
+                prompt,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                palette.primary,
+            );
+        }
+
+        for &(field, rect) in &card.fields {
+            let active = card.active.contains(&field);
+            let focused = state.focused && active && editor.focus == field;
+            let hovered = active
+                && matches!(
+                    state.hovered,
+                    Some(Hit::Editor(EditorHit::Field(id) | EditorHit::Previous(id))) if id == field
+                );
+            let box_radius = (7.0 * s).round();
+            match field {
+                EditorField::Title => {
+                    let color = view.data.calendar_color(editor.calendar);
+                    canvas.fill_circle(
+                        rect.x + (12.0 * s).round(),
+                        rect.center_y(),
+                        5.0 * s,
+                        color,
+                    );
+                    if let Some(text) = editor.text_field(field) {
+                        text.draw(
+                            &mut self.text,
+                            canvas,
+                            EditorLayout::text_rect(field, rect, s),
+                            &Self::field_style(field, palette, s),
+                            focused,
+                            strings.new_event,
+                        );
+                    }
+                }
+                EditorField::AllDay => {
+                    let motion = state
+                        .switch_motion
+                        .filter(|motion| motion.control == Toggle::AllDay);
+                    let (position, morph, stretch) = motion
+                        .map_or((if editor.all_day { 1.0 } else { 0.0 }, 0.0, 0.0), |m| {
+                            (m.position, m.morph, m.stretch)
+                        });
+                    draw_switch(
+                        canvas,
+                        rect,
+                        SwitchLook {
+                            position,
+                            morph,
+                            stretch,
+                            hovered,
+                            focused,
+                            dimmed: !active,
+                        },
+                        state.appearance.glass,
+                        dark,
+                        palette,
+                        s,
+                    );
+                }
+                EditorField::StartDate
+                | EditorField::StartTime
+                | EditorField::EndDate
+                | EditorField::EndTime
+                | EditorField::Location
+                | EditorField::Notes => {
+                    canvas.fill_rounded_rect(
+                        rect,
+                        box_radius,
+                        if hovered || focused { well_hover } else { well },
+                    );
+                    if focused {
+                        focus_ring(canvas, rect, box_radius, ring, s);
+                    }
+                    if let Some(text) = editor.text_field(field) {
+                        text.draw(
+                            &mut self.text,
+                            canvas,
+                            EditorLayout::text_rect(field, rect, s),
+                            &Self::field_style(field, palette, s),
+                            focused,
+                            "",
+                        );
+                    }
+                }
+                EditorField::Repeat | EditorField::Alert | EditorField::Calendar => {
+                    canvas.fill_rounded_rect(
+                        rect,
+                        box_radius,
+                        if hovered { well_hover } else { well },
+                    );
+                    if focused {
+                        focus_ring(canvas, rect, box_radius, ring, s);
+                    }
+                    let previous = EditorLayout::previous_zone(rect);
+                    let next = EditorLayout::next_zone(rect);
+                    let on_previous =
+                        state.hovered == Some(Hit::Editor(EditorHit::Previous(field)));
+                    let on_next = state.hovered == Some(Hit::Editor(EditorHit::Field(field)));
+                    for (zone, icon, lit) in [
+                        (previous, ToolbarIconKind::Back, on_previous),
+                        (next, ToolbarIconKind::Forward, on_next),
+                    ] {
+                        blit_toolbar_icon(
+                            canvas,
+                            &mut self.icons,
+                            icon,
+                            (9.0 * s).round() as u32,
+                            zone.center_x(),
+                            zone.center_y(),
+                            with_alpha(palette.primary, if lit && active { 0.9 } else { 0.5 }),
+                        );
+                    }
+                    let (value, dot) = chooser_value(editor, field, view);
+                    let size = (12.5 * s).round();
+                    let room = (next.x - previous.right()).max(1.0);
+                    let dot_room = if dot.is_some() { 14.0 * s } else { 0.0 };
+                    let shown = self.text.ellipsize(
+                        &value,
+                        FontFace::Regular,
+                        size,
+                        (room - dot_room).max(1.0),
+                    );
+                    let width = self.text.measure_width(&shown, FontFace::Regular, size);
+                    let start = (previous.right() + (room - width - dot_room) * 0.5).round();
+                    if let Some(color) = dot {
+                        canvas.fill_circle(start + 4.0 * s, rect.center_y(), 4.0 * s, color);
+                    }
+                    self.text.draw_text_in_rect(
+                        canvas,
+                        &shown,
+                        RectF::new(start + dot_room, rect.y, width + 2.0 * s, rect.height),
+                        FontFace::Regular,
+                        size,
+                        palette.primary,
+                    );
+                }
+                EditorField::Delete
+                | EditorField::Cancel
+                | EditorField::Save
+                | EditorField::DeleteThis
+                | EditorField::DeleteAll => {
+                    let capsule = (rect.height * 0.5).round();
+                    let (label, fill, ink, face) = match field {
+                        EditorField::Save => (
+                            strings.save,
+                            if hovered {
+                                palette.blue_hover
+                            } else {
+                                palette.blue
+                            },
+                            0xFF_FFFFFF,
+                            FontFace::Semibold,
+                        ),
+                        EditorField::Cancel => (
+                            strings.cancel,
+                            if hovered { well_hover } else { well },
+                            palette.primary,
+                            FontFace::Regular,
+                        ),
+                        other => (
+                            match other {
+                                EditorField::DeleteThis => strings.delete_this,
+                                EditorField::DeleteAll => strings.delete_all,
+                                _ => strings.delete,
+                            },
+                            with_alpha(red, if hovered { 0.22 } else { 0.13 }),
+                            red,
+                            FontFace::Regular,
+                        ),
+                    };
+                    canvas.fill_rounded_rect(rect, capsule, fill);
+                    if focused {
+                        focus_ring(canvas, rect, capsule, ring, s);
+                    }
+                    self.text.draw_text_centered(
+                        canvas,
+                        label,
+                        rect,
+                        face,
+                        (12.5 * s).round(),
+                        ink,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Alarms section: a card for each alarm, or a word on how to add one, and the alarm
+    /// editor's card over them.
+    fn draw_alarms(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let Some(list) = layout.alarms.as_ref() else {
+            return;
+        };
+        let dark = view.state.dark();
+        if let Some([tile, title, hint]) = list.empty {
+            let (glyph, color) = section_tile(Section::Alarms);
+            let radius = (12.0 * s).round();
+            canvas.draw_rounded_shadow(tile, radius, 4.0 * s, 1.0 * s, 0x2A_000000);
+            canvas.fill_rounded_rect(tile, radius, color);
+            canvas.stroke_rounded_rect_specular(tile, radius, 0x55_FFFFFF, 0x1A_000000);
+            self.blit_glyph(
+                canvas,
+                glyph,
+                (32.0 * s).round() as u32,
+                tile.center_x(),
+                tile.center_y(),
+                0xFF_FFFFFF,
+            );
+            self.text.draw_text_centered(
+                canvas,
+                view.strings.no_alarms,
+                title,
+                FontFace::Semibold,
+                (17.0 * s).round(),
+                palette.primary,
+            );
+            self.text.draw_text_centered(
+                canvas,
+                view.strings.no_alarms_hint,
+                hint,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                palette.secondary,
+            );
+        }
+        {
+            // The cards scroll under the title; their focus ring may stand out of the list.
+            let mut clipped =
+                canvas.with_clip(RenderClip::from_rect_f(inflate(list.area, 4.0 * s)));
+            let now = DateTime {
+                date: view.state.today,
+                time: view.state.now,
+            };
+            for row in &list.rows {
+                if visible(&clipped, inflate(row.rect, 4.0 * s)) {
+                    self.draw_alarm_row(&mut clipped, row, now, view, palette, s);
+                }
+            }
+        }
+        if let (Some(editor), Some(card)) = (view.alarm_editor, list.editor.as_ref()) {
+            // Like a sheet: what is behind recedes a little.
+            canvas.fill_rect(layout.pane, if dark { 0x38_000000 } else { 0x14_000000 });
+            self.draw_alarm_editor(canvas, card, editor, view, palette, s);
+        }
+    }
+
+    fn draw_alarm_row(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        row: &AlarmRow,
+        now: DateTime,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let Some(alarm) = view.data.alarm(row.id) else {
+            return;
+        };
+        let state = view.state;
+        let dark = state.dark();
+        let active = alarm.is_active(view.runtime);
+        let hit = Hit::Alarm(AlarmHit::Row(row.id));
+        let switch_hit = Hit::Alarm(AlarmHit::Switch(row.id));
+        let radius = (14.0 * s).round();
+        canvas.draw_rounded_shadow(row.rect, radius, 6.0 * s, 1.0 * s, palette.panel_shadow);
+        canvas.fill_rounded_rect(row.rect, radius, palette.card);
+        if view.hovered(hit) {
+            canvas.fill_rounded_rect(
+                row.rect,
+                radius,
+                with_alpha(
+                    palette.primary,
+                    if view.pressed(hit) { 0.07 } else { 0.035 },
+                ),
+            );
+        }
+        canvas.stroke_rounded_rect_specular(
+            row.rect,
+            radius,
+            palette.card_rim,
+            palette.card_rim_low,
+        );
+        if view.focused(hit) {
+            focus_ring(canvas, row.rect, radius, with_alpha(palette.blue, 0.75), s);
+        }
+
+        // An alarm that is off keeps its time, faded.
+        let ink = if active {
+            palette.primary
+        } else {
+            with_alpha(palette.primary, 0.42)
+        };
+        let sub = if active {
+            palette.secondary
+        } else {
+            with_alpha(palette.secondary, 0.62)
+        };
+        let time = format_time(alarm.time, state.h24);
+        let (main, suffix) = match time.rsplit_once(' ') {
+            Some((main, suffix)) if !state.h24 => (main.to_string(), suffix.to_string()),
+            _ => (time.clone(), String::new()),
+        };
+        let size = (40.0 * s).round();
+        self.text
+            .draw_text_in_rect(canvas, &main, row.time, FontFace::Regular, size, ink);
+        if !suffix.is_empty() {
+            // "AM" small, on the time's line.
+            let small = (17.0 * s).round();
+            let x = row.time.x + self.text.measure_width(&main, FontFace::Regular, size) + 4.0 * s;
+            self.text.draw_text_in_rect(
+                canvas,
+                &suffix,
+                RectF::new(
+                    x,
+                    row.time.y + (size - small) * 0.3,
+                    (row.time.right() - x).max(1.0),
+                    row.time.height,
+                ),
+                FontFace::Regular,
+                small,
+                ink,
+            );
+        }
+
+        let name = if alarm.label.trim().is_empty() {
+            view.strings.alarm
+        } else {
+            alarm.label.trim()
+        };
+        let days = alarm_days(alarm.days, state.week_start, view.ui, view.strings);
+        let detail_size = (12.5 * s).round();
+        let detail = self.text.ellipsize(
+            &format!("{name} · {days}"),
+            FontFace::Regular,
+            detail_size,
+            row.detail.width,
+        );
+        self.text.draw_text_in_rect(
+            canvas,
+            &detail,
+            row.detail,
+            FontFace::Regular,
+            detail_size,
+            sub,
+        );
+
+        // When it rings next, while it is on; "Snooze" while it waits out one.
+        let rings = if !active {
+            None
+        } else if view.runtime.snoozed.contains_key(&row.id) {
+            Some((
+                view.strings.snoozed.to_string(),
+                section_tile(Section::Alarms).1,
+            ))
+        } else {
+            alarm
+                .next_ring(view.runtime, now)
+                .map(|ring| (rings_in(now.minutes_until(ring), view.strings), sub))
+        };
+        if let Some((text, color)) = rings {
+            self.text.draw_text_right(
+                canvas,
+                &text,
+                row.rings,
+                FontFace::Regular,
+                (11.5 * s).round(),
+                color,
+            );
+        }
+
+        let motion = state
+            .switch_motion
+            .filter(|motion| motion.control == Toggle::Alarm(row.id));
+        let (position, morph, stretch) = motion
+            .map_or((if active { 1.0 } else { 0.0 }, 0.0, 0.0), |m| {
+                (m.position, m.morph, m.stretch)
+            });
+        draw_switch(
+            canvas,
+            row.switch,
+            SwitchLook {
+                position,
+                morph,
+                stretch,
+                hovered: view.hovered(switch_hit),
+                focused: view.focused(switch_hit),
+                dimmed: false,
+            },
+            state.appearance.glass,
+            dark,
+            palette,
+            s,
+        );
+    }
+
+    /// The alarm editor: a card of glass in the middle of the pane.
+    fn draw_alarm_editor(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        card: &AlarmEditorLayout,
+        editor: &AlarmEditor,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let state = view.state;
+        let dark = state.dark();
+        let strings = view.strings;
+        let radius = (18.0 * s).round();
+        drop_shadow(
+            canvas,
+            card.card,
+            radius,
+            48.0 * s,
+            16.0 * s,
+            if dark { 0x58_000000 } else { 0x2A_000000 },
+        );
+        drop_shadow(
+            canvas,
+            card.card,
+            radius,
+            7.0 * s,
+            1.5 * s,
+            if dark { 0x40_000000 } else { 0x1C_000000 },
+        );
+        let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
+        glass_panel(canvas, card.card, radius, s, state.appearance.glass, tint);
+        canvas.stroke_rounded_rect_specular(
+            card.card,
+            radius,
+            palette.panel_rim,
+            palette.panel_rim_low,
+        );
+        let mut inner = canvas.with_clip(RenderClip::from_rect_f(card.card));
+        let canvas = &mut inner;
+
+        self.text.draw_text_centered(
+            canvas,
+            if editor.id.is_some() {
+                strings.alarm
+            } else {
+                strings.new_alarm
+            },
+            card.heading,
+            FontFace::Semibold,
+            (14.5 * s).round(),
+            palette.primary,
+        );
+        let line = with_alpha(palette.primary, if dark { 0.14 } else { 0.1 });
+        canvas.fill_rect(card.rule, line);
+        let well = with_alpha(palette.primary, if dark { 0.1 } else { 0.06 });
+        let well_hover = with_alpha(palette.primary, if dark { 0.15 } else { 0.1 });
+        let ring = with_alpha(palette.blue, 0.8);
+        let red = today_red(dark);
+        for &(field, rect) in &card.labels {
+            let label = match field {
+                AlarmField::Label => strings.label,
+                AlarmField::Sound => strings.sound,
+                AlarmField::Snooze => strings.snooze,
+                _ => continue,
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                label,
+                rect,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                with_alpha(palette.primary, 0.78),
+            );
+        }
+
+        for &(field, rect) in &card.fields {
+            let focused = state.focused && editor.focus == field;
+            let hovered = matches!(
+                state.hovered,
+                Some(Hit::Alarm(AlarmHit::Field(id) | AlarmHit::Previous(id))) if id == field
+            );
+            match field {
+                AlarmField::Time | AlarmField::Label => {
+                    let box_radius =
+                        (if field == AlarmField::Time { 12.0 } else { 7.0 } * s).round();
+                    canvas.fill_rounded_rect(
+                        rect,
+                        box_radius,
+                        if hovered || focused { well_hover } else { well },
+                    );
+                    if focused {
+                        focus_ring(canvas, rect, box_radius, ring, s);
+                    }
+                    if let Some(text) = editor.text_field(field) {
+                        let style = Self::alarm_field_style(field, palette, s);
+                        let at = self.alarm_text_rect(field, rect, text.text(), &style, s);
+                        text.draw(
+                            &mut self.text,
+                            canvas,
+                            at,
+                            &style,
+                            focused,
+                            if field == AlarmField::Label {
+                                strings.alarm
+                            } else {
+                                ""
+                            },
+                        );
+                    }
+                }
+                AlarmField::Day(day) => {
+                    let on = editor.days.contains(day);
+                    let r = rect.width * 0.5;
+                    let fill = match (on, hovered) {
+                        (true, true) => palette.blue_hover,
+                        (true, false) => palette.blue,
+                        (false, true) => well_hover,
+                        (false, false) => well,
+                    };
+                    canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
+                    if focused {
+                        focus_ring(canvas, rect, r, ring, s);
+                    }
+                    self.text.draw_text_centered(
+                        canvas,
+                        view.ui.weekdays_short[usize::from(day.index())],
+                        rect,
+                        if on {
+                            FontFace::Semibold
+                        } else {
+                            FontFace::Regular
+                        },
+                        (11.0 * s).round(),
+                        if on { 0xFF_FFFFFF } else { palette.primary },
+                    );
+                }
+                AlarmField::Sound => {
+                    let box_radius = (7.0 * s).round();
+                    canvas.fill_rounded_rect(
+                        rect,
+                        box_radius,
+                        if hovered { well_hover } else { well },
+                    );
+                    if focused {
+                        focus_ring(canvas, rect, box_radius, ring, s);
+                    }
+                    let previous = AlarmEditorLayout::previous_zone(rect);
+                    let next = AlarmEditorLayout::next_zone(rect);
+                    let on_previous = state.hovered == Some(Hit::Alarm(AlarmHit::Previous(field)));
+                    let on_next = state.hovered == Some(Hit::Alarm(AlarmHit::Field(field)));
+                    for (zone, icon, lit) in [
+                        (previous, ToolbarIconKind::Back, on_previous),
+                        (next, ToolbarIconKind::Forward, on_next),
+                    ] {
+                        blit_toolbar_icon(
+                            canvas,
+                            &mut self.icons,
+                            icon,
+                            (9.0 * s).round() as u32,
+                            zone.center_x(),
+                            zone.center_y(),
+                            with_alpha(palette.primary, if lit { 0.9 } else { 0.5 }),
+                        );
+                    }
+                    let between = RectF::new(
+                        previous.right(),
+                        rect.y,
+                        (next.x - previous.right()).max(1.0),
+                        rect.height,
+                    );
+                    self.text.draw_text_centered(
+                        canvas,
+                        &alarm_sound_name(editor.sound, strings),
+                        between,
+                        FontFace::Regular,
+                        (12.5 * s).round(),
+                        palette.primary,
+                    );
+                }
+                AlarmField::Snooze => {
+                    let motion = state
+                        .switch_motion
+                        .filter(|motion| motion.control == Toggle::Snooze);
+                    let (position, morph, stretch) = motion
+                        .map_or((if editor.snooze { 1.0 } else { 0.0 }, 0.0, 0.0), |m| {
+                            (m.position, m.morph, m.stretch)
+                        });
+                    draw_switch(
+                        canvas,
+                        rect,
+                        SwitchLook {
+                            position,
+                            morph,
+                            stretch,
+                            hovered,
+                            focused,
+                            dimmed: false,
+                        },
+                        state.appearance.glass,
+                        dark,
+                        palette,
+                        s,
+                    );
+                }
+                AlarmField::Delete | AlarmField::Cancel | AlarmField::Save => {
+                    let capsule = (rect.height * 0.5).round();
+                    let (label, fill, ink, face) = match field {
+                        AlarmField::Save => (
+                            strings.save,
+                            if hovered {
+                                palette.blue_hover
+                            } else {
+                                palette.blue
+                            },
+                            0xFF_FFFFFF,
+                            FontFace::Semibold,
+                        ),
+                        AlarmField::Cancel => (
+                            strings.cancel,
+                            if hovered { well_hover } else { well },
+                            palette.primary,
+                            FontFace::Regular,
+                        ),
+                        _ => (
+                            strings.delete,
+                            with_alpha(red, if hovered { 0.22 } else { 0.13 }),
+                            red,
+                            FontFace::Regular,
+                        ),
+                    };
+                    canvas.fill_rounded_rect(rect, capsule, fill);
+                    if focused {
+                        focus_ring(canvas, rect, capsule, ring, s);
+                    }
+                    self.text.draw_text_centered(
+                        canvas,
+                        label,
+                        rect,
+                        face,
+                        (12.5 * s).round(),
+                        ink,
+                    );
+                }
+            }
+        }
+    }
+
+    fn blit_glyph(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        glyph: Glyph,
+        size: u32,
+        cx: f32,
+        cy: f32,
+        color: u32,
+    ) {
+        let mask = self
+            .glyphs
+            .entry((glyph, size))
+            .or_insert_with(|| glyphs::mask(glyph, size));
+        let side = size as i32;
+        let x = (cx - side as f32 * 0.5).round() as i32;
+        let y = (cy - side as f32 * 0.5).round() as i32;
+        canvas.blit_alpha_mask(mask, size as usize, size as usize, x, y, color);
+    }
+}
+
+/// What a chooser row of the editor says, and the colour dot before it (a calendar's).
+fn chooser_value(editor: &Editor, field: EditorField, view: &View<'_>) -> (String, Option<u32>) {
+    let strings = view.strings;
+    match field {
+        EditorField::Repeat => {
+            let index = match editor.repeat {
+                RepeatUnit::Never => 0,
+                RepeatUnit::Day => 1,
+                RepeatUnit::Week => 2,
+                RepeatUnit::Month => 3,
+                RepeatUnit::Year => 4,
+            };
+            (strings.repeat_units[index].to_string(), None)
+        }
+        EditorField::Alert => {
+            let value = match ALERT_CHOICES
+                .iter()
+                .position(|choice| *choice == editor.alert)
+            {
+                Some(index) => strings.alerts[index].to_string(),
+                // A lead time the file holds that the chooser does not offer.
+                None => format!("{} min", editor.alert.unwrap_or(0)),
+            };
+            (value, None)
+        }
+        _ => (
+            view.data
+                .calendar(editor.calendar)
+                .map(|calendar| calendar.name.clone())
+                .unwrap_or_default(),
+            Some(view.data.calendar_color(editor.calendar)),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::finder_fonts::Win32FontSource;
+    use shell_core::calendar::{Event, TimeGrid, calendar_strings, day_agenda, marked_days};
+    use shell_core::ui_strings;
+    use shell_ports::FontSourcePort;
+
+    use super::super::layout::Content;
+    use super::super::timeline::{STRIP_LANES, scroll_to_minute};
+
+    const DAY: Date = Date::new(2026, 12, 7);
+
+    #[test]
+    fn the_calendar_rasterizes_an_opaque_pane_and_a_translucent_sidebar_offscreen() {
+        let mut data = CalendarData::default();
+        data.ensure_calendars(&[("Pessoal", 0xFF_0A84FF), ("Trabalho", 0xFF_AF52DE)]);
+        let id = data.new_id();
+        data.events.push(Event {
+            id,
+            calendar: data.calendars[0].id,
+            title: "Dentista".into(),
+            start: DAY.at(15, 0),
+            end: DAY.at(16, 0),
+            ..Event::default()
+        });
+        let (w, h, scale) = (1040u32, 700u32, 1.0f32);
+        let page = MonthPage::new(
+            &data,
+            DAY,
+            Weekday::Sunday,
+            Layout::month_lanes(w, h, scale),
+        );
+        let agenda = day_agenda(&data, DAY);
+        let marks = marked_days(&data, page.days[0], page.days[41].add_days(1));
+        let editor = Editor::new_event(&data, DAY.at(9, 0), Language::PtBr, true);
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        for (dark, with_editor) in [(false, false), (true, false), (false, true), (true, true)] {
+            let layout = Layout::new(
+                w,
+                h,
+                scale,
+                Section::Calendar,
+                &Content {
+                    view: CalendarView::Month,
+                    page: &page,
+                    grid: None,
+                    hours_scroll: 0.0,
+                    year: DAY.year,
+                    year_marks: &[],
+                    mini: DAY,
+                    week_start: Weekday::Sunday,
+                    calendars: &data.calendars,
+                    agenda: &agenda,
+                    agenda_scroll: 0.0,
+                    editor: with_editor.then_some((&editor, DAY)),
+                    alarms: &[],
+                    alarms_scroll: 0.0,
+                    alarm_editor: None,
+                },
+            );
+            let state = ViewState {
+                focused: true,
+                ..ViewState::new(
+                    Appearance {
+                        interface: if dark {
+                            shell_core::InterfaceTheme::Dark
+                        } else {
+                            shell_core::InterfaceTheme::Light
+                        },
+                        ..Appearance::default()
+                    },
+                    dark,
+                    DAY,
+                )
+            };
+            let view = View {
+                state: &state,
+                data: &data,
+                strings: calendar_strings(Language::PtBr),
+                ui: ui_strings(Language::PtBr),
+                period: DAY.first_of_month(),
+                page: &page,
+                marks: &marks,
+                editor: with_editor.then_some(&editor),
+                slide: None,
+                runtime: &Runtime::default(),
+                alarm_editor: None,
+            };
+            let mut frame = vec![0u32; (w * h) as usize];
+            scene.draw(
+                &mut Canvas::new(&mut frame, w as usize, h as usize),
+                &layout,
+                &view,
+                true,
+                ScreenRect::new(0, 0, w as i32, h as i32),
+            );
+            let alpha = |x: f32, y: f32| frame[y as usize * w as usize + x as usize] >> 24;
+            // The pane is opaque everywhere; the sidebar lets the desktop through.
+            for (_, cell) in layout.cells {
+                assert_eq!(alpha(cell.center_x(), cell.center_y()), 0xFF, "dark {dark}");
+            }
+            assert_eq!(
+                alpha(layout.agenda.center_x(), layout.agenda.center_y()),
+                0xFF
+            );
+            assert_eq!(alpha(layout.title.x, layout.title.center_y()), 0xFF);
+            let gap = layout.calendar_rows.last().unwrap().rect;
+            assert!(
+                alpha(gap.center_x(), gap.bottom() + 40.0) < 0xFF,
+                "the sidebar is a translucent material (dark {dark})"
+            );
+            // Today's circle is drawn in the month and in the small month.
+            let today = layout.cell(DAY).unwrap();
+            let badge = (today.right() - 17.0, today.y + 15.0);
+            if !with_editor {
+                let px = frame[badge.1 as usize * w as usize + badge.0 as usize];
+                assert!(
+                    (px >> 16) & 0xFF > 0xC0 && (px >> 8) & 0xFF > 0x80,
+                    "white number on today's red circle: {px:08X}"
+                );
+            }
+            if let Some(card) = &layout.editor {
+                // The editor's card covers the month with glass that is all but opaque.
+                assert_eq!(alpha(card.card.center_x(), card.card.center_y()), 0xFF);
+            }
+        }
+    }
+
+    #[test]
+    fn the_hours_and_the_year_rasterize_their_events_today_and_now() {
+        let mut data = CalendarData::default();
+        data.ensure_calendars(&[("Pessoal", 0xFF_0A84FF)]);
+        let id = data.new_id();
+        data.events.push(Event {
+            id,
+            calendar: data.calendars[0].id,
+            title: "Dentista".into(),
+            start: DAY.at(15, 0),
+            end: DAY.at(16, 0),
+            ..Event::default()
+        });
+        let (w, h, scale) = (1040u32, 700u32, 1.0f32);
+        let page = MonthPage::new(&data, DAY, Weekday::Sunday, 0);
+        let marks = marked_days(&data, page.days[0], page.days[41].add_days(1));
+        let year_marks = marked_days(&data, Date::new(2026, 1, 1), Date::new(2027, 1, 1));
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        for (view_kind, dark) in [
+            (CalendarView::Week, false),
+            (CalendarView::Week, true),
+            (CalendarView::Day, false),
+            (CalendarView::Year, true),
+        ] {
+            let grid = match view_kind {
+                CalendarView::Week => Some(TimeGrid::new(&data, DAY.add_days(-1), 7, STRIP_LANES)),
+                CalendarView::Day => Some(TimeGrid::new(&data, DAY, 1, STRIP_LANES)),
+                _ => None,
+            };
+            let agenda = day_agenda(&data, DAY);
+            let layout = Layout::new(
+                w,
+                h,
+                scale,
+                Section::Calendar,
+                &Content {
+                    view: view_kind,
+                    page: &page,
+                    grid: grid.as_ref(),
+                    hours_scroll: scroll_to_minute(9 * 60),
+                    year: 2026,
+                    year_marks: &year_marks,
+                    mini: DAY,
+                    week_start: Weekday::Sunday,
+                    calendars: &data.calendars,
+                    agenda: &agenda,
+                    agenda_scroll: 0.0,
+                    editor: None,
+                    alarms: &[],
+                    alarms_scroll: 0.0,
+                    alarm_editor: None,
+                },
+            );
+            let mut state = ViewState::new(
+                Appearance {
+                    interface: if dark {
+                        shell_core::InterfaceTheme::Dark
+                    } else {
+                        shell_core::InterfaceTheme::Light
+                    },
+                    ..Appearance::default()
+                },
+                dark,
+                DAY,
+            );
+            state.view = view_kind;
+            state.now = TimeOfDay::new(10, 30);
+            let view = View {
+                state: &state,
+                data: &data,
+                strings: calendar_strings(Language::PtBr),
+                ui: ui_strings(Language::PtBr),
+                period: match view_kind {
+                    CalendarView::Week => DAY.add_days(-1),
+                    CalendarView::Year => Date::new(2026, 1, 1),
+                    _ => DAY,
+                },
+                page: &page,
+                marks: &marks,
+                editor: None,
+                slide: None,
+                runtime: &Runtime::default(),
+                alarm_editor: None,
+            };
+            let mut frame = vec![0u32; (w * h) as usize];
+            scene.draw(
+                &mut Canvas::new(&mut frame, w as usize, h as usize),
+                &layout,
+                &view,
+                true,
+                ScreenRect::new(0, 0, w as i32, h as i32),
+            );
+            let at = |x: f32, y: f32| frame[y as usize * w as usize + x as usize];
+            let red = today_red(dark) & 0xFF_FFFF;
+            let reddish = |px: u32| {
+                let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
+                r > 0xC0 && g < 0x70 && b < 0x70
+            };
+            let what = format!("{view_kind:?} dark {dark}");
+            assert_eq!(
+                at(layout.grid.center_x(), layout.grid.bottom() - 4.0) >> 24,
+                0xFF,
+                "{what}"
+            );
+            match view_kind {
+                CalendarView::Week | CalendarView::Day => {
+                    let timeline = layout.timeline.as_ref().unwrap();
+                    // The event's block shows its calendar's colour down its left edge.
+                    let block = timeline.block(id, DAY.at(15, 0)).unwrap();
+                    let edge = at(block.x + 1.0, block.center_y());
+                    assert!(
+                        edge & 0xFF > 0xC0 && (edge >> 16) & 0xFF < 0x40,
+                        "{what}: blue edge {edge:08X}"
+                    );
+                    // The "now" line crosses today's column in red.
+                    let column = timeline.column(DAY).unwrap();
+                    let y = timeline.y_of(10.0 * 60.0 + 30.0).round();
+                    let line = at(column.center_x(), y);
+                    assert!(reddish(line), "{what}: now line {line:08X} (red {red:06X})");
+                    // Today's number sits in its red circle in the day's header.
+                    let header = timeline.header(DAY).unwrap();
+                    let reds = (header.x as usize..header.right() as usize)
+                        .filter(|&x| reddish(at(x as f32, header.center_y())))
+                        .count();
+                    assert!(reds > 6, "{what}: today's circle");
+                }
+                _ => {
+                    let year = layout.year.as_ref().unwrap();
+                    let today = year.day(DAY).unwrap();
+                    let center = at(today.center_x() + 4.0, today.center_y() + 4.0);
+                    assert!(reddish(center), "{what}: today {center:08X}");
+                    // A day with an event and none: a dot, and nothing under the number.
+                    assert!(year.mark(DAY).is_some());
+                }
+            }
+        }
+    }
+}

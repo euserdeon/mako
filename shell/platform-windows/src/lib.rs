@@ -3,9 +3,15 @@
 //! All `unsafe` OS interop is isolated within this crate behind RAII guards and `shell-ports` traits.
 
 #[cfg(windows)]
+mod alerts;
+#[cfg(windows)]
+mod app_kit;
+#[cfg(windows)]
 pub mod app_window;
 #[cfg(windows)]
 pub mod appbar;
+#[cfg(windows)]
+mod calendar;
 #[cfg(windows)]
 mod comp_backdrop;
 #[cfg(windows)]
@@ -53,6 +59,8 @@ mod msg_wait;
 #[cfg(windows)]
 pub mod ole_drag;
 #[cfg(windows)]
+mod panel_glyphs;
+#[cfg(windows)]
 pub mod probe_dwm_visual;
 #[cfg(windows)]
 mod settings;
@@ -66,8 +74,12 @@ pub mod single_instance;
 pub mod system_status;
 #[cfg(windows)]
 pub mod taskbar;
+#[cfg(test)]
+mod test_png;
 #[cfg(windows)]
 pub mod tracker;
+#[cfg(windows)]
+mod ui_text;
 #[cfg(windows)]
 pub mod wallpaper;
 #[cfg(windows)]
@@ -78,7 +90,11 @@ pub mod window;
 mod window_query;
 #[cfg(windows)]
 mod window_shadows;
+#[cfg(windows)]
+mod z_order;
 
+#[cfg(windows)]
+pub use alerts::{AlertLook, AlertService};
 #[cfg(windows)]
 pub use app_window::{
     AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow,
@@ -87,6 +103,8 @@ pub use app_window::{
 };
 #[cfg(windows)]
 pub use appbar::{AppBarNotice, Win32AppBarHost};
+#[cfg(windows)]
+pub use calendar::{default_calendar_data_path, run_calendar_app};
 #[cfg(windows)]
 pub use comp_backdrop::HostBackdrop;
 #[cfg(windows)]
@@ -110,7 +128,7 @@ pub use finder_fs::{
     Win32DirWatcher, Win32FileIconProvider, Win32Filesystem, local_utc_offset_secs,
 };
 #[cfg(windows)]
-pub use finder_ipc::{DockIpcServer, FinderIpcServer, SettingsIpcServer};
+pub use finder_ipc::{CalendarIpcServer, DockIpcServer, FinderIpcServer, SettingsIpcServer};
 #[cfg(windows)]
 pub use finder_window::{
     FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow, FinderWindowCtx,
@@ -122,7 +140,7 @@ pub use glass_menu::{
     show_glass_context_menu, show_glass_menu, show_glass_menu_with_scrub,
 };
 #[cfg(windows)]
-pub use glass_panels::{PanelOutcome, PreferencesDraft};
+pub use glass_panels::PanelOutcome;
 #[cfg(windows)]
 pub use hotkey::{
     EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard, SPOTLIGHT_HOTKEY_ID, SpotlightHotkeyGuard,
@@ -133,8 +151,8 @@ pub use icons::Win32IconProvider;
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
 pub use menu_bar_controller::{
-    BarItemJob, TopBarEffect, TopBarModalJob, TopBarSessionContext, run_preferences_modal,
-    run_spotlight_dialog, run_top_bar_item_session,
+    BarItemJob, TopBarEffect, TopBarModalJob, TopBarSessionContext, run_spotlight_dialog,
+    run_top_bar_item_session,
 };
 #[cfg(windows)]
 pub use menu_bar_window::{BarScrubTarget, MonitorMenuBar, TopMenuBarHost};
@@ -162,7 +180,8 @@ pub use taskbar::{
 #[cfg(windows)]
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
-    spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_settings,
+    spawn_notify_calendar, spawn_notify_settings, spawn_open_calendar, spawn_open_or_launch_finder,
+    spawn_open_settings,
 };
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;

@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
-//! Minimal Dock <-> Finder <-> Settings IPC contract and newline-delimited JSON transport
-//! over per-user Windows named pipes (`\\.\pipe\mako-{finder,dock,settings}-<user>`).
+//! Minimal Dock <-> Finder <-> Settings <-> Calendar IPC contract and newline-delimited JSON
+//! transport over per-user Windows named pipes
+//! (`\\.\pipe\mako-{finder,dock,settings,calendar}-<user>`).
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use shell_core::calendar::{Date, ItemId, Section};
 use shell_core::{Appearance, ScreenRect};
 use thiserror::Error;
 
@@ -66,6 +68,8 @@ pub enum FinderMessage {
         mode: IpcThemeMode,
     },
     Pong,
+    /// The Calendar saved its data: the Dock reads it again and re-arms its alarms.
+    CalendarChanged,
 }
 
 /// Messages sent to the Settings app (`\\.\pipe\mako-settings-<user>`).
@@ -76,6 +80,26 @@ pub enum SettingsMessage {
     Focus,
     /// The Dock changed the appearance itself (for example from its context menu).
     AppearanceChanged { appearance: Appearance },
+}
+
+/// Messages sent to the Calendar app (`\\.\pipe\mako-calendar-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CalendarMessage {
+    /// Bring the existing Calendar window forward (single instance).
+    Focus,
+    /// Show the calendar on a day.
+    ShowDate { date: Date },
+    /// Open an event, as it happens on a day.
+    ShowEvent { event: ItemId, date: Date },
+    /// Open one of the app's sections.
+    ShowSection { section: Section },
+    /// The shell's appearance changed (theme, accent, glass, language, clock).
+    AppearanceChanged { appearance: Appearance },
+    /// The shell rang something and wrote down what it rang: alarms that rang once are off.
+    RuntimeChanged,
+    /// "Repeat" on a timer's banner: start that timer again.
+    RestartTimer { timer: ItemId },
 }
 
 /// Control commands sent from Mako Shell / Settings to the optional `mako-decorator.exe` host.
@@ -138,6 +162,12 @@ pub fn settings_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-settings-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-calendar-<user>`.
+pub fn calendar_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-calendar-{suffix}")
+}
+
 fn current_user() -> String {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -158,6 +188,11 @@ pub fn default_pipe_name() -> String {
 /// Returns `\\.\pipe\mako-settings-<current_user>` using `USERNAME` / `USER` env vars.
 pub fn default_settings_pipe_name() -> String {
     settings_pipe_name_for_user(&current_user())
+}
+
+/// Returns `\\.\pipe\mako-calendar-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_calendar_pipe_name() -> String {
+    calendar_pipe_name_for_user(&current_user())
 }
 
 /// Returns `\\.\pipe\mako-dock-<current_user>` using `USERNAME` / `USER` env vars.
@@ -232,6 +267,11 @@ pub fn send_finder_message(pipe_path: &str, msg: &FinderMessage) -> Result<(), I
 
 /// Sends a single `SettingsMessage` to a listening Settings named pipe.
 pub fn send_settings_message(pipe_path: &str, msg: &SettingsMessage) -> Result<(), IpcError> {
+    send_line(pipe_path, msg)
+}
+
+/// Sends a single `CalendarMessage` to a listening Calendar named pipe.
+pub fn send_calendar_message(pipe_path: &str, msg: &CalendarMessage) -> Result<(), IpcError> {
     send_line(pipe_path, msg)
 }
 
@@ -310,6 +350,37 @@ mod tests {
         assert_eq!(
             settings_pipe_name_for_user("Deon M"),
             r"\\.\pipe\mako-settings-deon_m"
+        );
+    }
+
+    #[test]
+    fn calendar_messages_round_trip_json() {
+        let date = Date::new(2026, 12, 7);
+        for msg in [
+            CalendarMessage::Focus,
+            CalendarMessage::ShowDate { date },
+            CalendarMessage::ShowEvent { event: 42, date },
+            CalendarMessage::ShowSection {
+                section: Section::Alarms,
+            },
+            CalendarMessage::AppearanceChanged {
+                appearance: Appearance::default(),
+            },
+        ] {
+            let line = encode_line(&msg).unwrap();
+            assert_eq!(decode_line::<CalendarMessage>(&line).unwrap(), msg);
+        }
+        assert_eq!(
+            encode_line(&CalendarMessage::ShowSection {
+                section: Section::WorldClock
+            })
+            .unwrap()
+            .trim(),
+            "{\"type\":\"show_section\",\"section\":\"world_clock\"}"
+        );
+        assert_eq!(
+            calendar_pipe_name_for_user("Deon M"),
+            r"\\.\pipe\mako-calendar-deon_m"
         );
     }
 

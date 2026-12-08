@@ -12,6 +12,7 @@ const MAKO_OWN_EXECUTABLES: &[&str] = &[
     "mako-shell",
     "mako-finder",
     "mako-settings",
+    "mako-calendar",
     "mako-decorator",
     "shell-recovery",
 ];

@@ -18,23 +18,42 @@ use shell_core::{Appearance, DockConfig, GlassProfile, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
-use shell_ports::{BackdropProvider, FontSourcePort, PortError};
+use shell_ports::{FontSourcePort, PortError};
 
+use crate::app_kit::sidebar::SidebarRows;
+use crate::app_kit::wallpaper::WallpaperProbe;
+use crate::app_kit::{inflate, spring};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;
 use crate::app_window::vk;
-use crate::settings_window::SettingsWakeHandle;
 use crate::app_window::windows_apps_use_dark_theme;
 use crate::settings_window::{
     SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
 };
 use crate::primary_monitor_metrics;
-use crate::wallpaper::Win32WallpaperBackdrop;
 
 use self::layout::{
     Control, Layout, MinimizeEffect, NavButton, Page, SliderId, WindowButton, switch,
 };
-use self::scene::{Lights, Scene, SidebarMotion, SliderMotion, SwitchMotion, View};
+use self::scene::{Lights, Scene, SliderMotion, View};
+
+/// The Liquid Glass switch's springs, one switch (a `Control`) at a time.
+type SwitchPhysics = crate::app_kit::switch::SwitchPhysics<Control>;
+/// The sidebar's gliding pills, over the rows that open a `Page`.
+type SidebarPhysics = crate::app_kit::sidebar::SidebarPhysics<Page>;
+
+impl SidebarRows<Page> for Layout {
+    fn current(&self) -> Page {
+        self.page
+    }
+
+    fn row_center(&self, page: Page) -> Option<f32> {
+        self.sidebar_rows
+            .iter()
+            .find(|row| row.page == Some(page))
+            .map(|row| row.rect.center_y())
+    }
+}
 
 const PRESENT_ATTEMPTS: u8 = 3;
 /// Writes to `dock.json` happen this long after the last edit when Settings saves itself.
@@ -161,45 +180,6 @@ fn save_appearance(config_path: &Path, appearance: Appearance) {
     });
     if let Err(err) = result {
         eprintln!("saving Mako Settings: {err}");
-    }
-}
-
-/// The decoded desktop wallpaper, loaded off the UI thread, so the sidebar material can
-/// follow how bright the wallpaper is behind it (the host backdrop itself is opaque to us).
-#[derive(Clone, Default)]
-struct WallpaperProbe(Arc<Mutex<Option<Win32WallpaperBackdrop>>>);
-
-impl WallpaperProbe {
-    fn load(&self, wake: SettingsWakeHandle) {
-        let slot = self.0.clone();
-        let _ = thread::Builder::new()
-            .name("mako-settings-wallpaper".into())
-            .spawn(move || {
-                let mut backdrop = Win32WallpaperBackdrop::new();
-                if backdrop.refresh(primary_monitor_metrics()).is_ok() {
-                    *slot.lock().unwrap() = Some(backdrop);
-                    wake.wake();
-                }
-            });
-    }
-
-    /// Mean relative luminance (0..=1) of the wallpaper under `rect` (physical screen pixels).
-    fn luminance(&self, rect: ScreenRect) -> Option<f32> {
-        let guard = self.0.lock().ok()?;
-        let backdrop = guard.as_ref()?;
-        if rect.width <= 0 || rect.height <= 0 {
-            return None;
-        }
-        let mut pixels = vec![0u32; (rect.width * rect.height) as usize];
-        backdrop.sample_rect(rect, &mut pixels);
-        let step = (pixels.len() / 4096).max(1);
-        let (mut sum, mut count) = (0.0f32, 0u32);
-        for px in pixels.iter().step_by(step) {
-            let channel = |shift: u32| ((px >> shift) & 0xFF) as f32 / 255.0;
-            sum += 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
-            count += 1;
-        }
-        (count > 0).then(|| sum / count as f32)
     }
 }
 
@@ -466,298 +446,6 @@ impl KnobPhysics {
     }
 }
 
-/// Springs behind the Liquid Glass switch (iOS 26): pressed, the knob swells into a lens;
-/// it can be dragged across; flipped, it slides over with a small overshoot while still
-/// glass, then condenses back into a solid knob.
-#[derive(Default)]
-struct SwitchPhysics {
-    control: Option<Control>,
-    /// 0 = off, 1 = on.
-    position: f32,
-    velocity: f32,
-    morph: f32,
-    morph_velocity: f32,
-    pressed: bool,
-    /// Where the press began (pointer x, knob position) when it began on the switch itself,
-    /// so the knob can be dragged.
-    grab: Option<(f32, f32)>,
-    dragged: bool,
-    last_step: Option<Instant>,
-}
-
-impl SwitchPhysics {
-    const SETTLE: f32 = 0.004;
-    /// Pointer travel (in DIPs) before a press becomes a drag.
-    const DRAG_SLOP: f32 = 3.0;
-
-    /// Takes over `control`, starting from where its knob is drawn now.
-    fn begin(&mut self, control: Control, on: bool) {
-        if self.control != Some(control) {
-            *self = Self {
-                control: Some(control),
-                position: if on { 1.0 } else { 0.0 },
-                ..Self::default()
-            };
-        }
-    }
-
-    fn press(&mut self, control: Control, on: bool, grab_x: Option<f32>) {
-        self.begin(control, on);
-        self.pressed = true;
-        self.dragged = false;
-        self.grab = grab_x.map(|x| (x, self.position));
-    }
-
-    /// Follows the pointer while the knob is held. `travel` is the knob's run in pixels.
-    fn drag(&mut self, x: f32, travel: f32, scale: f32) -> bool {
-        let Some((x0, from)) = self.grab.filter(|_| self.pressed) else {
-            return false;
-        };
-        if !self.dragged && (x - x0).abs() < Self::DRAG_SLOP * scale {
-            return false;
-        }
-        self.dragged = true;
-        let next = (from + (x - x0) / travel.max(1.0)).clamp(0.0, 1.0);
-        let changed = next != self.position;
-        self.position = next;
-        self.velocity = 0.0;
-        changed
-    }
-
-    /// The press ends: `Some(on)` when it was a drag, which decides by where the knob was
-    /// let go; `None` for a click.
-    fn release(&mut self) -> Option<bool> {
-        let dragged = std::mem::take(&mut self.dragged).then_some(self.position >= 0.5);
-        self.pressed = false;
-        self.grab = None;
-        dragged
-    }
-
-    fn cancel(&mut self) {
-        self.pressed = false;
-        self.dragged = false;
-        self.grab = None;
-    }
-
-    fn morph_target(&self, target: f32) -> f32 {
-        // Glass while held and while it travels; solid once it has landed.
-        if self.pressed || (self.position - target).abs() > 0.12 {
-            1.0
-        } else {
-            0.0
-        }
-    }
-
-    /// A switch stays live from press (or flip) until `step` finds it settled.
-    fn is_moving(&self) -> bool {
-        self.control.is_some()
-    }
-
-    /// Integrates to `now` toward `on`. Returns whether the knob changed.
-    fn step(&mut self, now: Instant, on: Option<bool>) -> bool {
-        let (Some(_), Some(on)) = (self.control, on) else {
-            *self = Self::default();
-            return false;
-        };
-        let dt = self
-            .last_step
-            .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
-            .min(1.0 / 30.0);
-        self.last_step = Some(now);
-        let before = (self.position, self.morph);
-        let target = if on { 1.0 } else { 0.0 };
-        let mut left = dt;
-        while left > 0.0 {
-            let h = left.min(1.0 / 240.0);
-            left -= h;
-            if !self.dragged {
-                spring(&mut self.position, &mut self.velocity, target, 260.0, 0.68, h);
-            }
-            let goal = self.morph_target(target);
-            spring(&mut self.morph, &mut self.morph_velocity, goal, 420.0, 0.62, h);
-        }
-        if !self.pressed && self.settled(target) {
-            *self = Self::default();
-            return true;
-        }
-        (self.position, self.morph) != before
-    }
-
-    fn settled(&self, target: f32) -> bool {
-        (self.position - target).abs() < Self::SETTLE
-            && self.velocity.abs() < 0.01
-            && self.morph.abs() < Self::SETTLE
-            && self.morph_velocity.abs() < 0.01
-    }
-
-    fn motion(&self) -> Option<SwitchMotion> {
-        self.control.map(|control| SwitchMotion {
-            control,
-            position: self.position,
-            morph: self.morph,
-            // Leans into the travel like a drop of liquid.
-            stretch: (self.velocity.abs() * 0.035).min(0.3),
-        })
-    }
-}
-
-fn inflate(rect: shell_ui::RectF, by: f32) -> shell_ui::RectF {
-    shell_ui::RectF::new(rect.x - by, rect.y - by, rect.width + by * 2.0, rect.height + by * 2.0)
-}
-
-/// The sidebar's pills, on the context menu's hover spring: the blue selection glides to the
-/// page on show; a faint pill follows the pointer over rows that open a page.
-#[derive(Default)]
-struct SidebarPhysics {
-    /// Selection centre and velocity (pixels); `None` until laid out, then it snaps.
-    selection: Option<(f32, f32)>,
-    hover_y: f32,
-    hover_velocity: f32,
-    hover_alpha: f32,
-    hover_alpha_velocity: f32,
-    /// The page row under the pointer.
-    hovered: Option<Page>,
-    last_step: Option<Instant>,
-}
-
-impl SidebarPhysics {
-    /// `glass_menu`'s hover spring: stiffness 880, damping 58 (zeta ~0.98, no wobble).
-    const STIFFNESS: f32 = 880.0;
-    const ZETA: f32 = 0.978;
-
-    fn row_center(layout: &Layout, page: Page) -> Option<f32> {
-        layout
-            .sidebar_rows
-            .iter()
-            .find(|row| row.page == Some(page))
-            .map(|row| row.rect.center_y())
-    }
-
-    fn targets(&self, layout: &Layout) -> (Option<f32>, Option<f32>) {
-        let selection = Self::row_center(layout, layout.page);
-        let hover = self
-            .hovered
-            .filter(|&page| page != layout.page)
-            .and_then(|page| Self::row_center(layout, page));
-        (selection, hover)
-    }
-
-    /// Jumps to where the layout says (a resize or DPI change must not glide).
-    fn snap(&mut self, layout: &Layout) {
-        let (selection, hover) = self.targets(layout);
-        self.selection = selection.map(|y| (y, 0.0));
-        if let Some(y) = hover {
-            self.hover_y = y;
-        }
-        self.hover_velocity = 0.0;
-        self.last_step = None;
-    }
-
-    /// Pointer over the sidebar: returns whether the hovered row changed.
-    fn set_hovered(&mut self, page: Option<Page>) -> bool {
-        let changed = self.hovered != page;
-        self.hovered = page;
-        changed
-    }
-
-    fn is_moving(&self, layout: &Layout) -> bool {
-        let (selection, hover) = self.targets(layout);
-        let settled = |x: f32, v: f32, target: f32| (x - target).abs() < 0.3 && v.abs() < 2.0;
-        let selection_settled = match (self.selection, selection) {
-            (Some((y, v)), Some(target)) => settled(y, v, target),
-            (None, Some(_)) => false,
-            _ => true,
-        };
-        let alpha_target = if hover.is_some() { 1.0 } else { 0.0 };
-        let hover_settled = (self.hover_alpha - alpha_target).abs() < 0.004
-            && self.hover_alpha_velocity.abs() < 0.05
-            && (self.hover_alpha < 0.004
-                || hover.is_none_or(|t| settled(self.hover_y, self.hover_velocity, t)));
-        !(selection_settled && hover_settled)
-    }
-
-    /// Integrates to `now`. Returns whether a pill moved.
-    fn step(&mut self, now: Instant, layout: &Layout) -> bool {
-        if !self.is_moving(layout) {
-            self.last_step = None;
-            return false;
-        }
-        let dt = self
-            .last_step
-            .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
-            .min(1.0 / 30.0);
-        self.last_step = Some(now);
-        let (selection, hover) = self.targets(layout);
-        let (mut y, mut v) = match (self.selection, selection) {
-            (Some(current), _) => current,
-            (None, Some(target)) => (target, 0.0),
-            (None, None) => (0.0, 0.0),
-        };
-        let alpha_target = if hover.is_some() { 1.0 } else { 0.0 };
-        if let Some(target) = hover
-            && self.hover_alpha < 0.015
-        {
-            // Appearing from nothing: it fades in on its row rather than sliding from the last.
-            self.hover_y = target;
-            self.hover_velocity = 0.0;
-        }
-        let mut left = dt;
-        while left > 0.0 {
-            let h = left.min(1.0 / 240.0);
-            left -= h;
-            if let Some(target) = selection {
-                spring(&mut y, &mut v, target, Self::STIFFNESS, Self::ZETA, h);
-            }
-            if let Some(target) = hover {
-                spring(
-                    &mut self.hover_y,
-                    &mut self.hover_velocity,
-                    target,
-                    Self::STIFFNESS,
-                    Self::ZETA,
-                    h,
-                );
-            }
-            spring(
-                &mut self.hover_alpha,
-                &mut self.hover_alpha_velocity,
-                alpha_target,
-                Self::STIFFNESS,
-                Self::ZETA,
-                h,
-            );
-        }
-        self.hover_alpha = self.hover_alpha.clamp(0.0, 1.0);
-        self.selection = selection.map(|_| (y, v));
-        if !self.is_moving(layout) {
-            // Land exactly, so the settled frame matches the static drawing.
-            if let (Some((y, v)), Some(target)) = (self.selection.as_mut(), selection) {
-                *y = target;
-                *v = 0.0;
-            }
-            self.hover_alpha = alpha_target;
-            self.hover_alpha_velocity = 0.0;
-            self.last_step = None;
-        }
-        true
-    }
-
-    fn motion(&self) -> SidebarMotion {
-        SidebarMotion {
-            selection_y: self.selection.map(|(y, _)| y),
-            hover_y: self.hover_y,
-            hover_alpha: self.hover_alpha,
-        }
-    }
-}
-
-/// One semi-implicit Euler step of a damped spring (`zeta` < 1 overshoots).
-fn spring(x: &mut f32, v: &mut f32, target: f32, stiffness: f32, zeta: f32, dt: f32) {
-    let damping = 2.0 * zeta * stiffness.sqrt();
-    *v += (stiffness * (target - *x) - damping * *v) * dt;
-    *x += *v * dt;
-}
-
 struct SettingsApp {
     preview: PreviewSender,
     inbox: Receiver<SettingsMessage>,
@@ -875,6 +563,22 @@ impl SettingsApp {
             Control::DockHide(mode) => appearance.dock.hide_mode = mode,
             Control::DockDisplays(displays) => appearance.dock.displays = displays,
             Control::DockApps(scope) => appearance.dock.apps_scope = scope,
+            Control::MenuBarShow => appearance.menu_bar.enabled = !appearance.menu_bar.enabled,
+            Control::MenuBarHide(full_screen) => {
+                appearance.menu_bar.auto_hide_fullscreen = full_screen;
+            }
+            Control::MenuBarDisplays(all) => appearance.menu_bar.multi_monitor = all,
+            Control::MenuBarBattery(mode) => appearance.menu_bar.show_battery = mode,
+            Control::MenuBarBatteryPercentage => {
+                appearance.menu_bar.show_battery_percentage =
+                    !appearance.menu_bar.show_battery_percentage;
+            }
+            Control::MenuBarClock(format) => appearance.menu_bar.clock_24h = format,
+            Control::MenuBarLanguage(language) => appearance.menu_bar.language = language,
+            Control::SpotlightHotkey => {
+                appearance.menu_bar.search_hotkey_enabled =
+                    !appearance.menu_bar.search_hotkey_enabled;
+            }
         });
     }
 
@@ -1361,6 +1065,7 @@ impl SettingsWindowHandler for SettingsApp {
 
 #[cfg(test)]
 mod tests {
+    use super::scene::{SidebarMotion, SwitchMotion};
     use super::*;
 
     #[test]
@@ -1470,6 +1175,30 @@ mod tests {
                 Page::DesktopDock,
             ),
             (
+                "menubar-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                0.0,
+                false,
+                Page::MenuBar,
+            ),
+            (
+                "menubar-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::MenuBar,
+            ),
+            (
+                "menubar-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                0.0,
+                false,
+                Page::MenuBar,
+            ),
+            (
                 "dark-scrolled",
                 shell_core::InterfaceTheme::Dark,
                 1.0,
@@ -1575,63 +1304,10 @@ mod tests {
             }
             std::fs::write(
                 dir.join(format!("settings-{name}.png")),
-                encode_png(w, h, &rgb),
+                crate::test_png::encode_png(w, h, &rgb),
             )
             .unwrap();
         }
-    }
-
-    fn encode_png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
-        fn crc32(bytes: &[u8]) -> u32 {
-            let mut crc = !0u32;
-            for &b in bytes {
-                crc ^= u32::from(b);
-                for _ in 0..8 {
-                    crc = if crc & 1 != 0 {
-                        (crc >> 1) ^ 0xEDB8_8320
-                    } else {
-                        crc >> 1
-                    };
-                }
-            }
-            !crc
-        }
-        fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            let mut body = kind.to_vec();
-            body.extend_from_slice(data);
-            out.extend_from_slice(&body);
-            out.extend_from_slice(&crc32(&body).to_be_bytes());
-        }
-        let mut raw = Vec::with_capacity(rgb.len() + h as usize);
-        for row in rgb.chunks((w * 3) as usize) {
-            raw.push(0);
-            raw.extend_from_slice(row);
-        }
-        let mut z = vec![0x78, 0x01];
-        let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
-        for (i, block) in blocks.iter().enumerate() {
-            z.push(u8::from(i + 1 == blocks.len()));
-            let len = block.len() as u16;
-            z.extend_from_slice(&len.to_le_bytes());
-            z.extend_from_slice(&(!len).to_le_bytes());
-            z.extend_from_slice(block);
-        }
-        let (mut a, mut b) = (1u32, 0u32);
-        for &byte in &raw {
-            a = (a + u32::from(byte)) % 65_521;
-            b = (b + a) % 65_521;
-        }
-        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&w.to_be_bytes());
-        ihdr.extend_from_slice(&h.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-        chunk(&mut out, b"IHDR", &ihdr);
-        chunk(&mut out, b"IDAT", &z);
-        chunk(&mut out, b"IEND", &[]);
-        out
     }
 
     #[test]

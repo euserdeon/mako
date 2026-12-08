@@ -10,19 +10,17 @@ use tidal_glass::tidal_glass::{
     GlassShape, blend_premul_over, pack_premul_argb, render_squircle_mask_band,
 };
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_FAILED,
-    WAIT_OBJECT_0, WPARAM,
+    COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_FAILED, WAIT_OBJECT_0,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DEVMODEW, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, ENUM_CURRENT_SETTINGS,
-    EnumDisplaySettingsW, FF_SWISS, FW_NORMAL, GetDC, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS,
-    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, ValidateRect,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
+    SelectObject, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -36,15 +34,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetMessageW, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
-    IDC_ARROW, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, IsWindow, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -53,7 +51,10 @@ use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::CaptureSource;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
+use crate::msg_wait::{Pump, pump_for_frame};
+use crate::ui_text::{self, Align, TextStyle};
 use crate::window::is_relevant_setting_change;
+use shell_ui::RectF;
 
 #[path = "menu_glass_gpu.rs"]
 pub(crate) mod gpu;
@@ -72,6 +73,79 @@ pub(crate) fn prewarm_shader() {
     gpu::prewarm();
 }
 
+/// Asks a popup to close, as a click outside it would: posted by the Dock to the open top-bar
+/// panel or menu when something opens in its place (`WPARAM` 0: a panel goes at once), or when
+/// its own top-bar item is clicked again (1: it closes as it always does)
+/// (`LayeredDockWindow::dismiss_popup`).
+pub(crate) const WM_APP_DISMISS_POPUP: u32 = 0x8000 + 47;
+
+/// Keeps the foreground inside Mako while one top-bar popup hands over to the next.
+///
+/// Scrubbing along the top bar closes the open menu or panel before the next one is shown. If
+/// the closing popup simply hid, Windows would give the foreground back to the app behind for
+/// those few milliseconds, and its title bar would flash active and inactive on every switch.
+/// Call this just before hiding a popup whose caller hands the foreground back itself
+/// (`GlassBackdropContext::hands_back_foreground`): it parks the foreground on a hidden window of
+/// this thread, which the next popup then takes over, or the caller gives back to the app.
+pub(crate) fn park_foreground_for_next_popup() {
+    thread_local! {
+        static KEEPER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    let hwnd = KEEPER.with(|keeper| {
+        let existing = HWND(keeper.get() as *mut c_void);
+        // SAFETY: Read-only validity check of a window this thread created.
+        if !existing.is_invalid() && unsafe { IsWindow(Some(existing)) }.as_bool() {
+            return Some(existing);
+        }
+        let hmodule = unsafe { GetModuleHandleW(None) }.ok()?;
+        let class_name = w!("MakoShellPopupKeeper");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(popup_keeper_wnd_proc),
+            hInstance: hmodule.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        // SAFETY: Registers (once; later calls fail harmlessly) and creates a never-shown,
+        // zero-size tool window owned by this thread.
+        let created = unsafe {
+            RegisterClassExW(&wc);
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hmodule.into()),
+                None,
+            )
+        }
+        .ok()?;
+        keeper.set(created.0 as isize);
+        Some(created)
+    });
+    if let Some(hwnd) = hwnd {
+        // SAFETY: Mako owns the foreground at this point (the popup being replaced has it), so
+        // moving it to another Mako window is always allowed.
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+    }
+}
+
+unsafe extern "system" fn popup_keeper_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Default handling for the hidden keeper window.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
 pub use shell_ui::glass_menu::{
     AnchorPlacement, GlassMenuEntry, GlassMenuIcon, compute_menu_origin,
 };
@@ -87,7 +161,21 @@ pub struct GlassBackdropContext<'a> {
     pub host_backdrop: Option<&'a HostBackdrop>,
     /// Draws the signature liquid teardrop bridge (`smin_poly` neck) during the open morph.
     /// Enable for liquid chrome surfaces (Dock, Top Bar); keep `false` for standard menus (Finder).
+    /// Only a popup placed above its anchor (the Dock) grows out of it; one placed below it (the
+    /// top bar) fades in.
     pub liquid_droplet: bool,
+    /// Uses the Dock's own clear glass even when the popup only fades in, so every popup of a
+    /// liquid chrome surface (Dock, Top Bar) is carved from the same glass. `false` keeps the
+    /// denser, paper-like frost of standard menus (Finder).
+    pub dock_material: bool,
+    /// The caller hands the foreground back itself once the popup closes (the top bar does, as
+    /// macOS menus never take it from the app). The popup then parks the foreground on a hidden
+    /// Mako window as it hides, instead of letting Windows pass it to whichever window is next,
+    /// which would flash that window active.
+    pub hands_back_foreground: bool,
+    /// Shows the popup at once, without its fade in: it replaces another popup of the same
+    /// glass (scrubbing along the top bar), which macOS also swaps without a transition.
+    pub instant_open: bool,
 }
 
 struct RenderedLabel {
@@ -166,7 +254,7 @@ impl Drop for HighResTimer {
     }
 }
 
-fn primary_refresh_period() -> Duration {
+pub(crate) fn primary_refresh_period() -> Duration {
     let mut dm = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
@@ -245,12 +333,6 @@ impl DibSurface {
         // SAFETY: `self.bits` covers `width * height` valid `u32` pixels.
         unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
     }
-
-    fn pixels(&self) -> &[u32] {
-        let len = (self.width as usize) * (self.height as usize);
-        // SAFETY: `self.bits` covers `width * height` valid `u32` pixels.
-        unsafe { std::slice::from_raw_parts(self.bits, len) }
-    }
 }
 
 impl Drop for DibSurface {
@@ -270,135 +352,40 @@ impl Drop for DibSurface {
     }
 }
 
-struct OwnedFont(HFONT);
+/// A menu text size; glyphs come from the thread's shared text engine (`ui_text`).
+struct OwnedFont(TextStyle);
 
 impl OwnedFont {
     fn create_ui_font(pixel_height: i32) -> Option<Self> {
-        let h = -pixel_height.max(12);
-        // SAFETY: `CreateFontW` returns a GDI font handle freed in `Drop`.
-        let font = unsafe {
-            CreateFontW(
-                h,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_TT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                w!("Segoe UI Variable Text"),
-            )
-        };
-        if !font.is_invalid() {
-            return Some(Self(font));
-        }
-        // SAFETY: Fallback to standard `Segoe UI`.
-        let fallback = unsafe {
-            CreateFontW(
-                h,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_TT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                w!("Segoe UI"),
-            )
-        };
-        if fallback.is_invalid() {
-            None
-        } else {
-            Some(Self(fallback))
-        }
-    }
-}
-
-impl Drop for OwnedFont {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Frees GDI font created by `CreateFontW`.
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.0.0));
-            }
-        }
+        Some(Self(TextStyle::new(
+            false,
+            pixel_height.max(12) as f32,
+            1.0,
+        )))
     }
 }
 
 /// Rasterizes a UTF-8 label once into a crisp grayscale antialiased alpha mask (`0..=255`).
 fn rasterize_label(font: &OwnedFont, text: &str, row_height: i32) -> Option<RenderedLabel> {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.is_empty() {
+    if text.is_empty() {
         return None;
     }
-
-    let tmp_dc = unsafe { CreateCompatibleDC(None) };
-    if tmp_dc.is_invalid() {
-        return None;
-    }
-    let old_font = unsafe { SelectObject(tmp_dc, HGDIOBJ(font.0.0)) };
-    let mut calc_rc = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: row_height,
-    };
-    // SAFETY: Measures single-line label extent.
-    unsafe {
-        let _ = DrawTextW(
-            tmp_dc,
-            &mut wide,
-            &mut calc_rc,
-            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        let _ = SelectObject(tmp_dc, old_font);
-        let _ = DeleteDC(tmp_dc);
-    }
-
-    let w = (calc_rc.right - calc_rc.left + 4).clamp(8, 380) as u32;
-    let h = row_height.max(16) as u32;
-    let mut dib = DibSurface::new(w, h)?;
-    dib.pixels_mut().fill(0);
-
-    // SAFETY: Draws pure white antialiased glyphs onto a black DIB so red channel == exact alpha.
-    unsafe {
-        let old_f = SelectObject(dib.mem_dc, HGDIOBJ(font.0.0));
-        SetBkMode(dib.mem_dc, TRANSPARENT);
-        SetTextColor(dib.mem_dc, COLORREF(0x00FF_FFFF));
-        let mut draw_rc = RECT {
-            left: 1,
-            top: 0,
-            right: w as i32,
-            bottom: h as i32,
-        };
-        let _ = DrawTextW(
-            dib.mem_dc,
-            &mut wide,
-            &mut draw_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        let _ = SelectObject(dib.mem_dc, old_f);
-    }
-
-    let alpha: Vec<u8> = dib
-        .pixels()
-        .iter()
-        .map(|&px| ((px >> 16) & 0xFF) as u8)
-        .collect();
+    let w = (ui_text::measure(text, font.0).ceil() as i32 + 4).clamp(8, 380) as usize;
+    let h = row_height.max(16) as usize;
+    let mut pixels = vec![0u32; w * h];
+    ui_text::draw_line(
+        &mut pixels,
+        (w, h),
+        text,
+        RectF::new(1.0, 0.0, w as f32 - 1.0, h as f32),
+        font.0,
+        Align::Left,
+        0xFFFF_FFFF,
+    );
     Some(RenderedLabel {
-        width: w as usize,
-        height: h as usize,
-        alpha,
+        width: w,
+        height: h,
+        alpha: pixels.iter().map(|&px| (px >> 24) as u8).collect(),
     })
 }
 
@@ -487,7 +474,10 @@ impl MorphTiming {
             && let Some(prev) = self.last
             && self.gap_count < self.gaps_us.len()
         {
-            let gap = now.saturating_duration_since(prev).as_micros().min(u32::MAX as u128) as u32;
+            let gap = now
+                .saturating_duration_since(prev)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
             self.gaps_us[self.gap_count] = gap;
             self.gap_count += 1;
         }
@@ -527,7 +517,10 @@ impl MorphTiming {
             let idx = ((n - 1) * num / den).min(n - 1);
             sorted[idx] as f64 / 1000.0
         };
-        let dropped = sorted[..n].iter().filter(|&&g| g > drop_threshold_us).count();
+        let dropped = sorted[..n]
+            .iter()
+            .filter(|&&g| g > drop_threshold_us)
+            .count();
         (
             at(50, 100),
             at(95, 100),
@@ -546,6 +539,8 @@ struct GlassMenuRuntime {
     capsule_w: f32,
     capsule_h: f32,
     liquid_droplet: bool,
+    /// The Dock's clear glass instead of the standard menu frost (`GlassBackdropContext`).
+    dock_material: bool,
     is_child_submenu: bool,
     any_right_glyph: bool,
     corner_radius: f32,
@@ -569,9 +564,7 @@ struct GlassMenuRuntime {
     dock_origin_x: f32,
     dock_lip_y: f32,
     /// Subtle droplet-from-Dock open springs + fast minimal fade-out close state.
-    morph_lift: Spring1D,
-    morph_w: Spring1D,
-    morph_h: Spring1D,
+    morph: DropletSprings,
     morph_elapsed: f32,
     morph_settled: bool,
     closing: bool,
@@ -615,7 +608,6 @@ struct GlassMenuRuntime {
     nav_horizontal: Option<i32>,
     done: Arc<AtomicBool>,
 }
-
 const SUBMENU_HOVER_OPEN_DELAY: Duration = Duration::from_millis(110);
 const SUBMENU_GRACE_CLOSE_DELAY: Duration = Duration::from_millis(145);
 
@@ -629,7 +621,11 @@ impl GlassMenuRuntime {
         if let MenuPresenter::Live { backdrop, .. } = &mut self.presenter {
             let blur = menu_backdrop_blur(theme, self.liquid_droplet, self.scale);
             let _ = backdrop.set_menu_theme(
-                theme.mode, self.palette.tint, blur, theme.glass.saturation_boost, self.palette.tone_curve,
+                theme.mode,
+                self.palette.tint,
+                blur,
+                theme.glass.saturation_boost,
+                self.palette.tone_curve,
             );
         }
         if let Some(child) = &mut self.active_submenu {
@@ -705,9 +701,9 @@ impl GlassMenuRuntime {
             let snapshot = compute_liquid_morph_frame(LiquidMorphInput {
                 settled: self.morph_settled,
                 elapsed: self.morph_elapsed,
-                lift: self.morph_lift.value,
-                morph_w: self.morph_w.value,
-                morph_h: self.morph_h.value,
+                lift: self.morph.lift.value,
+                morph_w: self.morph.w.value,
+                morph_h: self.morph.h.value,
                 final_cx,
                 base_bottom,
                 capsule_w: self.capsule_w,
@@ -863,22 +859,6 @@ impl GlassMenuRuntime {
             .clamp(0.002, 0.025);
         self.last_tick = now;
 
-        // Smooth C-infinity viscous Liquid Glass springs (`zeta ~= 0.88`, ZERO mid-flight target
-        // jump!): height gently leads width so the droplet naturally unfolds from the Dock lip
-        // into the concentric squircle in one fluid, unhurried Apple-grade motion (~255 ms).
-        const MORPH_LIFT_PARAMS: SpringParams = SpringParams {
-            stiffness: 420.0,
-            damping: 36.0,
-        };
-        const MORPH_H_PARAMS: SpringParams = SpringParams {
-            stiffness: 460.0,
-            damping: 38.0,
-        };
-        const MORPH_W_PARAMS: SpringParams = SpringParams {
-            stiffness: 355.0,
-            damping: 33.5,
-        };
-
         let is_closing = self.closing;
         let was_opening = !is_closing && !self.morph_settled;
         let close_duration = if self.liquid_droplet {
@@ -905,20 +885,10 @@ impl GlassMenuRuntime {
                     moving = true;
                 }
             } else {
-                self.morph_lift.step(dt, MORPH_LIFT_PARAMS);
-                self.morph_h.step(dt, MORPH_H_PARAMS);
-                self.morph_w.step(dt, MORPH_W_PARAMS);
-
-                let lift_done = (1.0 - self.morph_lift.value).abs() < 0.004
-                    && self.morph_lift.velocity.abs() < 0.05;
-                let w_done = (self.capsule_w - self.morph_w.value).abs() < 0.28
-                    && self.morph_w.velocity.abs() < 2.2;
-                let h_done = (self.capsule_h - self.morph_h.value).abs() < 0.28
-                    && self.morph_h.velocity.abs() < 2.2;
-                if self.morph_elapsed >= 0.20 && lift_done && w_done && h_done {
-                    self.morph_lift = Spring1D::new(1.0);
-                    self.morph_w = Spring1D::new(self.capsule_w);
-                    self.morph_h = Spring1D::new(self.capsule_h);
+                if self
+                    .morph
+                    .step(dt, self.morph_elapsed, self.capsule_w, self.capsule_h)
+                {
                     self.morph_settled = true;
                 } else {
                     moving = true;
@@ -1043,15 +1013,11 @@ impl GlassMenuRuntime {
         let morph = if !self.liquid_droplet {
             let cy = self.capsule_y + self.capsule_h * 0.5;
             let alpha = if self.closing {
-                let u = (self.close_elapsed / CLOSE_FADE_DURATION).clamp(0.0, 1.0);
-                let inv = 1.0 - u;
-                inv * inv * inv
+                close_fade_alpha(self.close_elapsed)
             } else if self.morph_settled {
                 1.0
             } else {
-                let u = (self.morph_elapsed / OPEN_FADE_DURATION).clamp(0.0, 1.0);
-                // Smooth S-curve fade-in so the menu glides gently from 0 -> 100% over 220 ms.
-                u * u * (3.0 - 2.0 * u)
+                open_fade_alpha(self.morph_elapsed)
             };
             compute_fade_morph_frame(
                 cx,
@@ -1075,9 +1041,9 @@ impl GlassMenuRuntime {
             compute_liquid_morph_frame(LiquidMorphInput {
                 settled: self.morph_settled,
                 elapsed: self.morph_elapsed,
-                lift: self.morph_lift.value,
-                morph_w: self.morph_w.value,
-                morph_h: self.morph_h.value,
+                lift: self.morph.lift.value,
+                morph_w: self.morph.w.value,
+                morph_h: self.morph.h.value,
                 final_cx: cx,
                 base_bottom,
                 capsule_w: self.capsule_w,
@@ -1089,7 +1055,10 @@ impl GlassMenuRuntime {
             })
         };
         let main_drop = morph.body;
-        let (meniscus, morph_fx, bead) = (morph.meniscus, morph.morph_fx, morph.bead);
+        let (meniscus, mut morph_fx, bead) = (morph.meniscus, morph.morph_fx, morph.bead);
+        if self.dock_material {
+            morph_fx[3] = 0.0;
+        }
         let fade_alpha = morph_fx[0].clamp(0.0, 1.0);
         let cur_cx = main_drop.center.x;
         let cur_w = main_drop.half_size.x * 2.0;
@@ -1249,7 +1218,13 @@ impl GlassMenuRuntime {
             dst.copy_from_slice(&self.base_glass);
         } else {
             let scaled_tint = fallback_tint.map(|[r, g, b, op]| [r, g, b, op * fade_alpha]);
-            draw_fallback_glass(&self.glass_mask, dst, (w, h), scaled_tint, self.theme.glass.rim_light_intensity);
+            draw_fallback_glass(
+                &self.glass_mask,
+                dst,
+                (w, h),
+                scaled_tint,
+                self.theme.glass.rim_light_intensity,
+            );
             if self.morph_settled && !self.closing && self.base_glass.is_empty() {
                 self.base_glass.extend_from_slice(dst);
             }
@@ -1281,7 +1256,8 @@ impl GlassMenuRuntime {
                     continue;
                 }
                 let live_y = live_y_f.round() as i32;
-                let live_text_x = (cur_cx + (text_x_final - cx) * x_spread).round().max(0.0) as usize;
+                let live_text_x =
+                    (cur_cx + (text_x_final - cx) * x_spread).round().max(0.0) as usize;
                 match &row.entry {
                     GlassMenuEntry::Separator => {
                         let sy = live_y + row.height / 2;
@@ -1361,10 +1337,10 @@ impl GlassMenuRuntime {
                             let sc_right_final = self.capsule_x + self.capsule_w
                                 - self.inset
                                 - sc_right_pad * self.scale;
-                            let live_sc_x =
-                                (cur_cx + (sc_right_final - sc_mask.width as f32 - cx) * x_spread)
-                                    .round()
-                                    .max(0.0) as usize;
+                            let live_sc_x = (cur_cx
+                                + (sc_right_final - sc_mask.width as f32 - cx) * x_spread)
+                                .round()
+                                .max(0.0) as usize;
                             let ty = live_y.max(0) as usize;
                             blit_text_mask(
                                 dst,
@@ -1578,6 +1554,9 @@ pub fn show_glass_context_menu(
             capture_source: None,
             host_backdrop: None,
             liquid_droplet: true,
+            dock_material: true,
+            hands_back_foreground: false,
+            instant_open: false,
         },
     )
 }
@@ -1605,6 +1584,9 @@ pub(crate) fn show_glass_context_menu_with_capture(
             capture_source,
             host_backdrop: None,
             liquid_droplet: true,
+            dock_material: true,
+            hands_back_foreground: false,
+            instant_open: false,
         },
         &[],
         None,
@@ -1667,6 +1649,7 @@ fn build_menu_runtime(
     dcomp_ctx: Option<&DCompContext>,
     capture_source: Option<&CaptureSource>,
     liquid_droplet: bool,
+    dock_material: bool,
     is_child_submenu: bool,
     frame_period_us: u32,
     done_flag: Arc<AtomicBool>,
@@ -1788,12 +1771,22 @@ fn build_menu_runtime(
     let win_h = capsule_h + shadow_pad * 2;
 
     let margin = (8.0 * scale).round() as i32;
+    // The droplet rises out of an anchor below the menu (the Dock). A menu hanging below its
+    // anchor (the top bar) fades in instead.
+    let liquid_droplet = liquid_droplet
+        && !matches!(
+            placement_mode,
+            MenuPlacementMode::Anchor {
+                placement: AnchorPlacement::Below
+                    | AnchorPlacement::BelowLeft
+                    | AnchorPlacement::BelowRight,
+                ..
+            }
+        );
     let (cap_x, cap_y, anchor_x, dock_gap) = match placement_mode {
         MenuPlacementMode::Anchor { anchor, placement } => {
             let gap = match placement {
-                AnchorPlacement::Above | AnchorPlacement::Below if liquid_droplet => {
-                    (14.0 * scale).round() as i32
-                }
+                AnchorPlacement::Above if liquid_droplet => (14.0 * scale).round() as i32,
                 AnchorPlacement::Above | AnchorPlacement::Below => (4.0 * scale).round() as i32,
                 AnchorPlacement::BelowLeft | AnchorPlacement::BelowRight => {
                     (4.0 * scale).round() as i32
@@ -1992,23 +1985,10 @@ fn build_menu_runtime(
         (hwnd, MenuPresenter::Layered(dib), None)
     };
 
-    let (morph_lift, morph_w, morph_h) = if liquid_droplet {
-        let mut lift = Spring1D::new(0.0);
-        lift.velocity = 3.0;
-        lift.set_target(1.0);
-        let mut mw = Spring1D::new(38.0 * scale);
-        mw.velocity = 220.0 * scale;
-        mw.set_target(capsule_w as f32);
-        let mut mh = Spring1D::new(34.0 * scale);
-        mh.velocity = 380.0 * scale;
-        mh.set_target(capsule_h as f32);
-        (lift, mw, mh)
+    let morph = if liquid_droplet {
+        DropletSprings::launch(capsule_w as f32, capsule_h as f32, scale)
     } else {
-        (
-            Spring1D::new(1.0),
-            Spring1D::new(capsule_w as f32),
-            Spring1D::new(capsule_h as f32),
-        )
+        DropletSprings::at_rest(capsule_w as f32, capsule_h as f32)
     };
 
     let mut runtime = Box::new(GlassMenuRuntime {
@@ -2019,6 +1999,7 @@ fn build_menu_runtime(
         capsule_w: capsule_w as f32,
         capsule_h: capsule_h as f32,
         liquid_droplet,
+        dock_material,
         is_child_submenu,
         any_right_glyph,
         corner_radius,
@@ -2043,9 +2024,7 @@ fn build_menu_runtime(
         theme: theme.clone(),
         dock_origin_x,
         dock_lip_y,
-        morph_lift,
-        morph_w,
-        morph_h,
+        morph,
         morph_elapsed: 0.0,
         morph_settled: false,
         closing: false,
@@ -2195,6 +2174,7 @@ fn show_glass_menu_impl(
     let dcomp_ctx = backdrop.dcomp_ctx;
     let capture_source = backdrop.capture_source;
     let _host_backdrop = backdrop.host_backdrop;
+    let hands_back_foreground = backdrop.hands_back_foreground;
 
     let t_open_start = Instant::now();
     let _prio_guard = ThreadPriorityGuard::boost_above_normal();
@@ -2211,6 +2191,7 @@ fn show_glass_menu_impl(
         dcomp_ctx,
         capture_source,
         backdrop.liquid_droplet,
+        backdrop.dock_material,
         false,
         frame_period_us,
         Arc::clone(&done_flag),
@@ -2219,6 +2200,9 @@ fn show_glass_menu_impl(
     };
     runtime.scrub_targets = scrub_targets.to_vec();
     runtime.scrub_current = scrub_current;
+    if backdrop.instant_open && !runtime.liquid_droplet {
+        runtime.morph_settled = true;
+    }
     let hwnd = runtime.hwnd;
 
     let rt_ptr = Box::into_raw(runtime);
@@ -2319,6 +2303,7 @@ fn show_glass_menu_impl(
                 dcomp_ctx,
                 shared_capture.as_ref(),
                 false,
+                rt.dock_material,
                 true,
                 frame_period_us,
                 child_done,
@@ -2376,14 +2361,9 @@ fn show_glass_menu_impl(
         };
         let is_animating = parent_anim || child_anim;
         if is_animating {
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                if msg.message == WM_QUIT {
-                    unsafe {
-                        PostQuitMessage(msg.wParam.0 as i32);
-                    }
-                    done_flag.store(true, Ordering::Release);
-                    break;
-                }
+            // Bounded, so a queue that never empties (the pointer moving over the Dock) gives
+            // way to the frame in time.
+            let pumped = pump_for_frame(|msg| {
                 let handled_child = unsafe {
                     let rt = &mut *rt_ptr;
                     if let Some(child) = rt.active_submenu.as_mut()
@@ -2396,16 +2376,16 @@ fn show_glass_menu_impl(
                         false
                     }
                 };
-                if handled_child {
-                    continue;
+                if !handled_child {
+                    unsafe {
+                        let _ = TranslateMessage(msg);
+                        DispatchMessageW(msg);
+                    }
                 }
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                if done_flag.load(Ordering::Acquire) {
-                    break;
-                }
+                !done_flag.load(Ordering::Acquire)
+            });
+            if pumped == Pump::Quit {
+                done_flag.store(true, Ordering::Release);
             }
             if done_flag.load(Ordering::Acquire) {
                 break;
@@ -2427,6 +2407,12 @@ fn show_glass_menu_impl(
             }
 
             if parent_anim && let Some(wh) = dcomp_waitable {
+                // The swap chain is asked first, so queued messages never keep a ready frame
+                // waiting.
+                // SAFETY: `wh` stays valid for the lifetime of the swapchain.
+                if !frame_slot && unsafe { WaitForSingleObject(wh, 0) } == WAIT_OBJECT_0 {
+                    frame_slot = true;
+                }
                 if !frame_slot {
                     let handles = [wh];
                     // SAFETY: `wh` stays valid for the lifetime of the swapchain.
@@ -2472,7 +2458,14 @@ fn show_glass_menu_impl(
                         }
                     }
                 }
-            } else if child_anim && !parent_anim && let Some(cwh) = child_wh {
+            } else if child_anim
+                && !parent_anim
+                && let Some(cwh) = child_wh
+            {
+                // SAFETY: The submenu's swap chain owns `cwh` while it is open.
+                if !child_frame_slot && unsafe { WaitForSingleObject(cwh, 0) } == WAIT_OBJECT_0 {
+                    child_frame_slot = true;
+                }
                 if !child_frame_slot {
                     let handles = [cwh];
                     let wait = unsafe {
@@ -2593,27 +2586,20 @@ fn show_glass_menu_impl(
                     continue;
                 }
             }
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                if msg.message == WM_QUIT {
-                    unsafe {
-                        PostQuitMessage(msg.wParam.0 as i32);
-                    }
-                    done_flag.store(true, Ordering::Release);
-                    break;
-                }
+            let pumped = pump_for_frame(|msg| {
                 unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    let _ = TranslateMessage(msg);
+                    DispatchMessageW(msg);
                 }
-                if done_flag.load(Ordering::Acquire) {
-                    break;
-                }
+                !done_flag.load(Ordering::Acquire)
+            });
+            if pumped == Pump::Quit {
+                done_flag.store(true, Ordering::Release);
             }
             unsafe {
                 let runtime = &mut *rt_ptr;
                 sync_submenu_lifecycle(runtime);
-                if runtime.animating
-                    || runtime.active_submenu.as_ref().is_some_and(|c| c.animating)
+                if runtime.animating || runtime.active_submenu.as_ref().is_some_and(|c| c.animating)
                 {
                     next_frame_at = Instant::now();
                 }
@@ -2669,10 +2655,7 @@ fn show_glass_menu_impl(
     unsafe {
         let _ = ReleaseCapture();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let _ = ShowWindow(hwnd, SW_HIDE);
         let mut reclaimed = Box::from_raw(rt_ptr);
-        reclaimed.destroy_child_submenu_now();
-        reclaimed.log_telemetry();
         let outcome = if let Some(target) = reclaimed.scrub_switch {
             GlassMenuOutcome::ScrubTo(target)
         } else if let Some(delta) = reclaimed.nav_horizontal {
@@ -2682,6 +2665,14 @@ fn show_glass_menu_impl(
         } else {
             GlassMenuOutcome::Dismissed
         };
+        // A top-bar menu hands the foreground to Mako's keeper whatever the outcome: the next
+        // popup takes it from there, or the session gives it back to the app.
+        if hands_back_foreground {
+            park_foreground_for_next_popup();
+        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        reclaimed.destroy_child_submenu_now();
+        reclaimed.log_telemetry();
         drop(reclaimed);
         let _ = DestroyWindow(hwnd);
         outcome
@@ -2797,7 +2788,8 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                         rt.pending_submenu_open = None;
                     } else if !matches!(rt.pending_submenu_open, Some((pending_idx, _)) if pending_idx == idx)
                     {
-                        rt.pending_submenu_open = Some((idx, Instant::now() + SUBMENU_HOVER_OPEN_DELAY));
+                        rt.pending_submenu_open =
+                            Some((idx, Instant::now() + SUBMENU_HOVER_OPEN_DELAY));
                     }
                 } else {
                     rt.pending_submenu_open = None;
@@ -2933,8 +2925,10 @@ unsafe extern "system" fn glass_menu_wnd_proc(
                         _ => {}
                     }
                 }
-            } else if should_dismiss_on_lbutton_up(rt.saw_lbutton_down, rt.is_inside_capsule(lx, ly))
-            {
+            } else if should_dismiss_on_lbutton_up(
+                rt.saw_lbutton_down,
+                rt.is_inside_capsule(lx, ly),
+            ) {
                 rt.begin_close();
             }
             rt.pressed_row = None;
@@ -3095,7 +3089,7 @@ unsafe extern "system" fn glass_menu_wnd_proc(
             }
             return LRESULT(0);
         }
-        WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
+        WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED | WM_APP_DISMISS_POPUP => {
             if !rt.closing {
                 rt.begin_close();
             }
@@ -3126,9 +3120,91 @@ const fn should_activate_on_lbutton_up(
     }
 }
 
-const OPEN_FADE_DURATION: f32 = 0.220;
+/// How long a popup that does not grow as a droplet takes to fade in.
+pub(crate) const OPEN_FADE_DURATION: f32 = 0.220;
+
+// Smooth C-infinity viscous Liquid Glass springs (`zeta ~= 0.88`, ZERO mid-flight target
+// jump!): height gently leads width so the droplet naturally unfolds from the Dock lip
+// into the concentric squircle in one fluid, unhurried Apple-grade motion (~255 ms).
+const MORPH_LIFT_PARAMS: SpringParams = SpringParams {
+    stiffness: 420.0,
+    damping: 36.0,
+};
+const MORPH_H_PARAMS: SpringParams = SpringParams {
+    stiffness: 460.0,
+    damping: 38.0,
+};
+const MORPH_W_PARAMS: SpringParams = SpringParams {
+    stiffness: 355.0,
+    damping: 33.5,
+};
+
+/// The springs of a menu's liquid droplet opening out of the Dock: the lift off the Dock's lip,
+/// and the droplet's width and height.
+#[derive(Clone, Copy)]
+struct DropletSprings {
+    lift: Spring1D,
+    w: Spring1D,
+    h: Spring1D,
+}
+
+impl DropletSprings {
+    /// A small drop fired off towards a `capsule_w` x `capsule_h` capsule.
+    fn launch(capsule_w: f32, capsule_h: f32, scale: f32) -> Self {
+        let mut lift = Spring1D::new(0.0);
+        lift.velocity = 3.0;
+        lift.set_target(1.0);
+        let mut w = Spring1D::new(38.0 * scale);
+        w.velocity = 220.0 * scale;
+        w.set_target(capsule_w);
+        let mut h = Spring1D::new(34.0 * scale);
+        h.velocity = 380.0 * scale;
+        h.set_target(capsule_h);
+        Self { lift, w, h }
+    }
+
+    /// Already at rest at the capsule.
+    fn at_rest(capsule_w: f32, capsule_h: f32) -> Self {
+        Self {
+            lift: Spring1D::new(1.0),
+            w: Spring1D::new(capsule_w),
+            h: Spring1D::new(capsule_h),
+        }
+    }
+
+    /// Advances the springs by `dt`. Once at least 0.2 s have `elapsed` and all three have come
+    /// to rest at the capsule, snaps them there and returns `true`.
+    fn step(&mut self, dt: f32, elapsed: f32, capsule_w: f32, capsule_h: f32) -> bool {
+        self.lift.step(dt, MORPH_LIFT_PARAMS);
+        self.h.step(dt, MORPH_H_PARAMS);
+        self.w.step(dt, MORPH_W_PARAMS);
+        let lift_done = (1.0 - self.lift.value).abs() < 0.004 && self.lift.velocity.abs() < 0.05;
+        let w_done = (capsule_w - self.w.value).abs() < 0.28 && self.w.velocity.abs() < 2.2;
+        let h_done = (capsule_h - self.h.value).abs() < 0.28 && self.h.velocity.abs() < 2.2;
+        if elapsed >= 0.20 && lift_done && w_done && h_done {
+            *self = Self::at_rest(capsule_w, capsule_h);
+            return true;
+        }
+        false
+    }
+}
 const CLOSE_MORPH_DURATION: f32 = 0.110;
-const CLOSE_FADE_DURATION: f32 = 0.120;
+/// How long a popup takes to fade out.
+pub(crate) const CLOSE_FADE_DURATION: f32 = 0.120;
+
+/// A popup's opacity `elapsed` seconds into its fade-in: a smooth S-curve from 0 to 1 over
+/// `OPEN_FADE_DURATION`.
+pub(crate) fn open_fade_alpha(elapsed: f32) -> f32 {
+    let u = (elapsed / OPEN_FADE_DURATION).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// A popup's opacity `elapsed` seconds into its fade-out: quick at first, then easing out to 0
+/// over `CLOSE_FADE_DURATION`.
+pub(crate) fn close_fade_alpha(elapsed: f32) -> f32 {
+    let inv = 1.0 - (elapsed / CLOSE_FADE_DURATION).clamp(0.0, 1.0);
+    inv * inv * inv
+}
 
 /// Pure fade frame at exact final capsule geometry (used for Finder context menus and submenus).
 pub(super) fn compute_fade_morph_frame(
@@ -3332,8 +3408,12 @@ fn draw_live_menu_chrome(
         let row = &mut dst[y * w..(y + 1) * w];
         for (x, dst_px) in row.iter_mut().enumerate() {
             let px = x as f32 + 0.5 - body.center.x;
-            let (d, normal) =
-                sdf_rounded_squircle_with_grad(Vec2::new(px, py), body.half_size, body.corner_radius, 4.0);
+            let (d, normal) = sdf_rounded_squircle_with_grad(
+                Vec2::new(px, py),
+                body.half_size,
+                body.corner_radius,
+                4.0,
+            );
             if d > 0.5 {
                 let d_dip = d / scale;
                 if d_dip > 32.0 {
@@ -3342,7 +3422,8 @@ fn draw_live_menu_chrome(
                 let wide = (1.0 - (d_dip - normal.y * 4.5).max(0.0) / 27.0).clamp(0.0, 1.0);
                 let tight = (1.0 - (d_dip - normal.y * 2.0).max(0.0) / 10.5).clamp(0.0, 1.0);
                 let sh = ((if dark { 0.24 } else { 0.22 }) * wide * wide * wide
-                    + (if dark { 0.14 } else { 0.11 }) * tight * tight) * theme.glass.shadow_strength;
+                    + (if dark { 0.14 } else { 0.11 }) * tight * tight)
+                    * theme.glass.shadow_strength;
                 if sh > 1e-3 {
                     *dst_px = pack_premul_argb(ColorRgb::new(0.0, 0.0, 0.0), sh);
                 }
@@ -3355,7 +3436,9 @@ fn draw_live_menu_chrome(
                 let across = normal.x * key_x + normal.y * key_y;
                 let diag2 = across * across;
                 let rim_t = (1.0 - depth_dip / 1.45).clamp(0.0, 1.0);
-                let spec_a = (if dark { 0.22 } else { 0.34 } + 0.30 * diag2) * rim_t * cov
+                let spec_a = (if dark { 0.22 } else { 0.34 } + 0.30 * diag2)
+                    * rim_t
+                    * cov
                     * theme.glass.rim_light_intensity;
                 let mut px_out = pack_premul_argb(rim_col, spec_a);
                 if !dark {
@@ -3395,7 +3478,10 @@ fn draw_fallback_glass(
                 .min(mask[i + 1]);
             let edge = (coverage - (neighbors >> 24) as f32 / 255.0).max(0.0);
             let base = pack_premul_argb(tint, coverage * opacity);
-            dst[i] = blend_premul_over(base, pack_premul_argb(ColorRgb::WHITE, edge * 0.34 * rim_light));
+            dst[i] = blend_premul_over(
+                base,
+                pack_premul_argb(ColorRgb::WHITE, edge * 0.34 * rim_light),
+            );
         }
     }
 }
@@ -3564,10 +3650,10 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                         - r * 0.26)
                         .abs()
                         - stroke;
-                    let b1 = dist_to_segment(lx, ly, -r * 0.30, r * 0.24, r * 0.56, -r * 0.74)
-                        - stroke;
-                    let b2 = dist_to_segment(lx, ly, r * 0.30, r * 0.24, -r * 0.56, -r * 0.74)
-                        - stroke;
+                    let b1 =
+                        dist_to_segment(lx, ly, -r * 0.30, r * 0.24, r * 0.56, -r * 0.74) - stroke;
+                    let b2 =
+                        dist_to_segment(lx, ly, r * 0.30, r * 0.24, -r * 0.56, -r * 0.74) - stroke;
                     c1.min(c2).min(b1).min(b2)
                 }
                 GlassMenuIcon::Copy | GlassMenuIcon::File => {
@@ -3579,12 +3665,10 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                     );
                     let f_out = front.abs() - stroke;
                     if icon == GlassMenuIcon::Copy {
-                        let b1 =
-                            dist_to_segment(lx, ly, -r * 0.66, -r * 0.74, -r * 0.66, r * 0.40)
-                                - stroke;
-                        let b2 =
-                            dist_to_segment(lx, ly, -r * 0.66, -r * 0.74, r * 0.24, -r * 0.74)
-                                - stroke;
+                        let b1 = dist_to_segment(lx, ly, -r * 0.66, -r * 0.74, -r * 0.66, r * 0.40)
+                            - stroke;
+                        let b2 = dist_to_segment(lx, ly, -r * 0.66, -r * 0.74, r * 0.24, -r * 0.74)
+                            - stroke;
                         f_out.min(b1).min(b2)
                     } else {
                         f_out
@@ -3597,9 +3681,8 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                         r * 0.18,
                         3.0,
                     );
-                    let clip =
-                        dist_to_segment(lx, ly, -r * 0.28, -r * 0.74, r * 0.28, -r * 0.74)
-                            - stroke * 1.3;
+                    let clip = dist_to_segment(lx, ly, -r * 0.28, -r * 0.74, r * 0.28, -r * 0.74)
+                        - stroke * 1.3;
                     (board.abs() - stroke).min(clip)
                 }
                 GlassMenuIcon::Rename => {
@@ -3611,18 +3694,15 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                 }
                 GlassMenuIcon::Trash | GlassMenuIcon::Delete => {
                     let lid =
-                        dist_to_segment(lx, ly, -r * 0.74, -r * 0.52, r * 0.74, -r * 0.52)
-                            - stroke;
+                        dist_to_segment(lx, ly, -r * 0.74, -r * 0.52, r * 0.74, -r * 0.52) - stroke;
                     let left =
-                        dist_to_segment(lx, ly, -r * 0.54, -r * 0.52, -r * 0.44, r * 0.76)
-                            - stroke;
+                        dist_to_segment(lx, ly, -r * 0.54, -r * 0.52, -r * 0.44, r * 0.76) - stroke;
                     let right =
                         dist_to_segment(lx, ly, r * 0.54, -r * 0.52, r * 0.44, r * 0.76) - stroke;
                     let bot =
                         dist_to_segment(lx, ly, -r * 0.44, r * 0.76, r * 0.44, r * 0.76) - stroke;
                     let handle =
-                        dist_to_segment(lx, ly, -r * 0.24, -r * 0.74, r * 0.24, -r * 0.74)
-                            - stroke;
+                        dist_to_segment(lx, ly, -r * 0.24, -r * 0.74, r * 0.24, -r * 0.74) - stroke;
                     lid.min(left).min(right).min(bot).min(handle)
                 }
                 GlassMenuIcon::Terminal => {
@@ -3632,10 +3712,8 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                         r * 0.20,
                         3.0,
                     );
-                    let p1 = dist_to_segment(lx, ly, -r * 0.48, -r * 0.24, -r * 0.16, 0.0)
-                        - stroke;
-                    let p2 =
-                        dist_to_segment(lx, ly, -r * 0.16, 0.0, -r * 0.48, r * 0.24) - stroke;
+                    let p1 = dist_to_segment(lx, ly, -r * 0.48, -r * 0.24, -r * 0.16, 0.0) - stroke;
+                    let p2 = dist_to_segment(lx, ly, -r * 0.16, 0.0, -r * 0.48, r * 0.24) - stroke;
                     let under =
                         dist_to_segment(lx, ly, r * 0.06, r * 0.24, r * 0.46, r * 0.24) - stroke;
                     (frame.abs() - stroke).min(p1).min(p2).min(under)
@@ -3690,8 +3768,10 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                     } else {
                         (rad - r * 0.72).abs() - stroke
                     };
-                    let a1 = dist_to_segment(lx, ly, r * 0.15, -r * 0.72, r * 0.54, -r * 0.72) - stroke;
-                    let a2 = dist_to_segment(lx, ly, r * 0.54, -r * 0.72, r * 0.44, -r * 0.34) - stroke;
+                    let a1 =
+                        dist_to_segment(lx, ly, r * 0.15, -r * 0.72, r * 0.54, -r * 0.72) - stroke;
+                    let a2 =
+                        dist_to_segment(lx, ly, r * 0.54, -r * 0.72, r * 0.44, -r * 0.34) - stroke;
                     arc.min(a1).min(a2)
                 }
                 GlassMenuIcon::Shutdown => {
@@ -3711,7 +3791,8 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                         r * 0.18,
                         3.0,
                     );
-                    let shackle_r = ((lx * lx + (ly + r * 0.28).powi(2)).sqrt() - r * 0.38).abs() - stroke;
+                    let shackle_r =
+                        ((lx * lx + (ly + r * 0.28).powi(2)).sqrt() - r * 0.38).abs() - stroke;
                     let shackle = if ly > -r * 0.24 { 1e3 } else { shackle_r };
                     (body.abs() - stroke).min(shackle)
                 }
@@ -3728,17 +3809,25 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                     frame.abs() - stroke
                 }
                 GlassMenuIcon::Undo => {
-                    let h = dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, r * 0.42, -r * 0.18) - stroke;
-                    let a1 = dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, -r * 0.24, -r * 0.56) - stroke;
-                    let a2 = dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, -r * 0.24, r * 0.20) - stroke;
-                    let v = dist_to_segment(lx, ly, r * 0.42, -r * 0.18, r * 0.42, r * 0.52) - stroke;
+                    let h =
+                        dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, r * 0.42, -r * 0.18) - stroke;
+                    let a1 = dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, -r * 0.24, -r * 0.56)
+                        - stroke;
+                    let a2 =
+                        dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, -r * 0.24, r * 0.20) - stroke;
+                    let v =
+                        dist_to_segment(lx, ly, r * 0.42, -r * 0.18, r * 0.42, r * 0.52) - stroke;
                     h.min(a1).min(a2).min(v)
                 }
                 GlassMenuIcon::Redo => {
-                    let h = dist_to_segment(lx, ly, -r * 0.42, -r * 0.18, r * 0.62, -r * 0.18) - stroke;
-                    let a1 = dist_to_segment(lx, ly, r * 0.62, -r * 0.18, r * 0.24, -r * 0.56) - stroke;
-                    let a2 = dist_to_segment(lx, ly, r * 0.62, -r * 0.18, r * 0.24, r * 0.20) - stroke;
-                    let v = dist_to_segment(lx, ly, -r * 0.42, -r * 0.18, -r * 0.42, r * 0.52) - stroke;
+                    let h =
+                        dist_to_segment(lx, ly, -r * 0.42, -r * 0.18, r * 0.62, -r * 0.18) - stroke;
+                    let a1 =
+                        dist_to_segment(lx, ly, r * 0.62, -r * 0.18, r * 0.24, -r * 0.56) - stroke;
+                    let a2 =
+                        dist_to_segment(lx, ly, r * 0.62, -r * 0.18, r * 0.24, r * 0.20) - stroke;
+                    let v =
+                        dist_to_segment(lx, ly, -r * 0.42, -r * 0.18, -r * 0.42, r * 0.52) - stroke;
                     h.min(a1).min(a2).min(v)
                 }
                 GlassMenuIcon::SelectAll => {
@@ -3757,16 +3846,23 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                     (b.abs() - stroke).min(inner)
                 }
                 GlassMenuIcon::Search => {
-                    let ring = (((lx + r * 0.18).powi(2) + (ly + r * 0.18).powi(2)).sqrt() - r * 0.54).abs() - stroke;
-                    let handle = dist_to_segment(lx, ly, r * 0.22, r * 0.22, r * 0.78, r * 0.78) - stroke;
+                    let ring = (((lx + r * 0.18).powi(2) + (ly + r * 0.18).powi(2)).sqrt()
+                        - r * 0.54)
+                        .abs()
+                        - stroke;
+                    let handle =
+                        dist_to_segment(lx, ly, r * 0.22, r * 0.22, r * 0.78, r * 0.78) - stroke;
                     ring.min(handle)
                 }
                 GlassMenuIcon::Home => {
                     let r1 = dist_to_segment(lx, ly, -r * 0.76, -r * 0.05, 0.0, -r * 0.76) - stroke;
                     let r2 = dist_to_segment(lx, ly, 0.0, -r * 0.76, r * 0.76, -r * 0.05) - stroke;
-                    let l = dist_to_segment(lx, ly, -r * 0.52, -r * 0.16, -r * 0.52, r * 0.72) - stroke;
-                    let ri = dist_to_segment(lx, ly, r * 0.52, -r * 0.16, r * 0.52, r * 0.72) - stroke;
-                    let bot = dist_to_segment(lx, ly, -r * 0.52, r * 0.72, r * 0.52, r * 0.72) - stroke;
+                    let l =
+                        dist_to_segment(lx, ly, -r * 0.52, -r * 0.16, -r * 0.52, r * 0.72) - stroke;
+                    let ri =
+                        dist_to_segment(lx, ly, r * 0.52, -r * 0.16, r * 0.52, r * 0.72) - stroke;
+                    let bot =
+                        dist_to_segment(lx, ly, -r * 0.52, r * 0.72, r * 0.52, r * 0.72) - stroke;
                     r1.min(r2).min(l).min(ri).min(bot)
                 }
                 GlassMenuIcon::Desktop | GlassMenuIcon::Computer => {
@@ -3777,14 +3873,16 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                         3.0,
                     );
                     let stand = dist_to_segment(lx, ly, 0.0, r * 0.42, 0.0, r * 0.78) - stroke;
-                    let base = dist_to_segment(lx, ly, -r * 0.40, r * 0.78, r * 0.40, r * 0.78) - stroke;
+                    let base =
+                        dist_to_segment(lx, ly, -r * 0.40, r * 0.78, r * 0.40, r * 0.78) - stroke;
                     (scr.abs() - stroke).min(stand).min(base)
                 }
                 GlassMenuIcon::Downloads => {
                     let stem = dist_to_segment(lx, ly, 0.0, -r * 0.76, 0.0, r * 0.34) - stroke;
                     let a1 = dist_to_segment(lx, ly, -r * 0.38, -r * 0.02, 0.0, r * 0.36) - stroke;
                     let a2 = dist_to_segment(lx, ly, r * 0.38, -r * 0.02, 0.0, r * 0.36) - stroke;
-                    let tray = dist_to_segment(lx, ly, -r * 0.68, r * 0.74, r * 0.68, r * 0.74) - stroke;
+                    let tray =
+                        dist_to_segment(lx, ly, -r * 0.68, r * 0.74, r * 0.68, r * 0.74) - stroke;
                     stem.min(a1).min(a2).min(tray)
                 }
                 GlassMenuIcon::TileLeft => {
@@ -3834,28 +3932,62 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                 }
                 GlassMenuIcon::Help => {
                     let ring = ((lx * lx + ly * ly).sqrt() - r * 0.84).abs() - stroke;
-                    let top = dist_to_segment(lx, ly, -r * 0.22, -r * 0.36, r * 0.22, -r * 0.36) - stroke;
+                    let top =
+                        dist_to_segment(lx, ly, -r * 0.22, -r * 0.36, r * 0.22, -r * 0.36) - stroke;
                     let mid = dist_to_segment(lx, ly, r * 0.22, -r * 0.36, 0.0, r * 0.05) - stroke;
                     let dot = (lx * lx + (ly - r * 0.42).powi(2)).sqrt() - stroke * 1.1;
                     ring.min(top).min(mid).min(dot)
                 }
                 GlassMenuIcon::ViewIcons => {
-                    let d1 = sdf_rounded_squircle_with_grad(Vec2::new(lx + r * 0.40, ly + r * 0.40), Vec2::new(r * 0.26, r * 0.26), r * 0.08, 2.0).0;
-                    let d2 = sdf_rounded_squircle_with_grad(Vec2::new(lx - r * 0.40, ly + r * 0.40), Vec2::new(r * 0.26, r * 0.26), r * 0.08, 2.0).0;
-                    let d3 = sdf_rounded_squircle_with_grad(Vec2::new(lx + r * 0.40, ly - r * 0.40), Vec2::new(r * 0.26, r * 0.26), r * 0.08, 2.0).0;
-                    let d4 = sdf_rounded_squircle_with_grad(Vec2::new(lx - r * 0.40, ly - r * 0.40), Vec2::new(r * 0.26, r * 0.26), r * 0.08, 2.0).0;
+                    let d1 = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx + r * 0.40, ly + r * 0.40),
+                        Vec2::new(r * 0.26, r * 0.26),
+                        r * 0.08,
+                        2.0,
+                    )
+                    .0;
+                    let d2 = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx - r * 0.40, ly + r * 0.40),
+                        Vec2::new(r * 0.26, r * 0.26),
+                        r * 0.08,
+                        2.0,
+                    )
+                    .0;
+                    let d3 = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx + r * 0.40, ly - r * 0.40),
+                        Vec2::new(r * 0.26, r * 0.26),
+                        r * 0.08,
+                        2.0,
+                    )
+                    .0;
+                    let d4 = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx - r * 0.40, ly - r * 0.40),
+                        Vec2::new(r * 0.26, r * 0.26),
+                        r * 0.08,
+                        2.0,
+                    )
+                    .0;
                     d1.min(d2).min(d3).min(d4)
                 }
                 GlassMenuIcon::ViewList => {
-                    let l1 = dist_to_segment(lx, ly, -r * 0.68, -r * 0.44, r * 0.68, -r * 0.44) - stroke;
+                    let l1 =
+                        dist_to_segment(lx, ly, -r * 0.68, -r * 0.44, r * 0.68, -r * 0.44) - stroke;
                     let l2 = dist_to_segment(lx, ly, -r * 0.68, 0.0, r * 0.68, 0.0) - stroke;
-                    let l3 = dist_to_segment(lx, ly, -r * 0.68, r * 0.44, r * 0.68, r * 0.44) - stroke;
+                    let l3 =
+                        dist_to_segment(lx, ly, -r * 0.68, r * 0.44, r * 0.68, r * 0.44) - stroke;
                     l1.min(l2).min(l3)
                 }
                 GlassMenuIcon::ViewColumns => {
-                    let (f, _) = sdf_rounded_squircle_with_grad(Vec2::new(lx, ly), Vec2::new(r * 0.84, r * 0.66), r * 0.16, 3.0);
-                    let c1 = dist_to_segment(lx, ly, -r * 0.26, -r * 0.60, -r * 0.26, r * 0.60) - stroke;
-                    let c2 = dist_to_segment(lx, ly, r * 0.26, -r * 0.60, r * 0.26, r * 0.60) - stroke;
+                    let (f, _) = sdf_rounded_squircle_with_grad(
+                        Vec2::new(lx, ly),
+                        Vec2::new(r * 0.84, r * 0.66),
+                        r * 0.16,
+                        3.0,
+                    );
+                    let c1 =
+                        dist_to_segment(lx, ly, -r * 0.26, -r * 0.60, -r * 0.26, r * 0.60) - stroke;
+                    let c2 =
+                        dist_to_segment(lx, ly, r * 0.26, -r * 0.60, r * 0.26, r * 0.60) - stroke;
                     (f.abs() - stroke).min(c1).min(c2)
                 }
             };
@@ -3918,8 +4050,7 @@ fn rasterize_submenu_chevron_mask(size: f32) -> RenderedLabel {
             let lx = px as f32 + 0.5 - cx;
             let top =
                 dist_to_segment(lx, ly, -size * 0.28, -size * 0.62, size * 0.34, 0.0) - stroke;
-            let bot =
-                dist_to_segment(lx, ly, size * 0.34, 0.0, -size * 0.28, size * 0.62) - stroke;
+            let bot = dist_to_segment(lx, ly, size * 0.34, 0.0, -size * 0.28, size * 0.62) - stroke;
             let d = top.min(bot);
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov > 1e-3 {
@@ -4000,7 +4131,15 @@ mod tests {
         let mut coverage = vec![u32::MAX; w * h];
         coverage[9 * w + 36] = 0;
         frame[9 * w + 36] = 0;
-        draw_selection(&mut frame, (w, h), body, 9.0, 1.0, SELECTION_BLUE, Some(&coverage));
+        draw_selection(
+            &mut frame,
+            (w, h),
+            body,
+            9.0,
+            1.0,
+            SELECTION_BLUE,
+            Some(&coverage),
+        );
         assert_eq!(frame[9 * w + 36], 0);
     }
     #[test]
@@ -4075,7 +4214,10 @@ mod tests {
         assert_eq!(row_hover_blend(row_top, row_h, 10.0, half_h, 1.0), 0.0);
         assert_eq!(row_hover_blend(row_top, row_h, 54.0, half_h, 1.0), 1.0);
         let mid = row_hover_blend(row_top, row_h, 40.0, half_h, 1.0);
-        assert!((mid - 0.5).abs() < 0.05, "expected smooth 50% midpoint, got {mid}");
+        assert!(
+            (mid - 0.5).abs() < 0.05,
+            "expected smooth 50% midpoint, got {mid}"
+        );
         assert!(row_hover_blend(row_top, row_h, 54.0, half_h, 0.5) < 0.55);
     }
 
@@ -4119,8 +4261,7 @@ mod tests {
 
         // Near right edge -> flips cleanly to the LEFT of `parent`, never overlapping `parent`.
         let parent_right_edge = ScreenRect::new(1650, 300, 220, 300);
-        let (lx, ly) =
-            compute_submenu_origin(parent_right_edge, 420, (160, 210), monitor, 6, 8, 4);
+        let (lx, ly) = compute_submenu_origin(parent_right_edge, 420, (160, 210), monitor, 6, 8, 4);
         assert_eq!(lx, parent_right_edge.x - 160 - 4);
         assert!(lx + 160 <= parent_right_edge.x);
         assert_eq!(ly, 414);

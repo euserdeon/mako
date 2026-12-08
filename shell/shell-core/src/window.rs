@@ -131,6 +131,7 @@ pub fn display_name_from_exe(exe_path: &str, title: &str) -> String {
     let id = normalize_app_id(exe_path, title);
     match id.as_str() {
         "mako-finder" => "Finder".to_string(),
+        "mako-calendar" => "Calendar".to_string(),
         "explorer" => "Explorer".to_string(),
         "msedge" => "Microsoft Edge".to_string(),
         "chrome" => "Google Chrome".to_string(),

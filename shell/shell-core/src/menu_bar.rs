@@ -15,7 +15,9 @@ pub enum BatteryDisplayMode {
 }
 
 /// Persistent configuration for the Mako top menu bar, embedded inside `dock.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Settings → Menu Bar edits it; it travels with [`crate::Appearance`] to the Dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuBarConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -247,6 +249,10 @@ pub struct MediaPlaybackState {
 pub struct ControlCenterState {
     pub wifi_enabled: bool,
     pub wifi_label: String,
+    /// The PC has a Wi-Fi adapter; without one, Control Center shows the wired network instead.
+    pub wifi_supported: bool,
+    /// A wired (Ethernet) connection is up.
+    pub ethernet_connected: bool,
     pub bluetooth_available: bool,
     pub bluetooth_enabled: bool,
     pub dnd_enabled: bool,
@@ -262,6 +268,8 @@ impl Default for ControlCenterState {
         Self {
             wifi_enabled: false,
             wifi_label: String::new(),
+            wifi_supported: false,
+            ethernet_connected: false,
             bluetooth_available: false,
             bluetooth_enabled: false,
             dnd_enabled: false,

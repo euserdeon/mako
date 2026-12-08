@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AccentColor, Appearance, DockPreferences, GlassProfile};
+use crate::{AccentColor, Appearance, DockPreferences, GlassMode, GlassProfile};
 
 /// Visual theme mode for the Dock glass capsule and chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -150,23 +150,54 @@ impl DockTheme {
         self
     }
 
+    /// The theme `appearance` gives the Dock and its chrome, the OS in dark mode or not.
+    pub fn from_appearance(appearance: Appearance, os_dark: bool) -> Self {
+        Self::from_mode(appearance.glass_mode(os_dark))
+            .with_overrides(appearance.dock.icon_size, appearance.dock.magnification)
+            .with_appearance(appearance, os_dark)
+    }
+
     pub fn with_appearance(mut self, appearance: Appearance, os_dark: bool) -> Self {
         let dark = appearance.interface.dark(os_dark);
         self.mode = appearance.glass_mode(os_dark);
-        self.glass = appearance.glass.sanitize();
         self.accent = appearance.accent;
         self.show_indicators = appearance.dock.show_indicators;
-        self.tint_level = self.glass.tint(self.mode);
-        self.pill_specular_intensity *= self.glass.rim_light_intensity;
-        self.pill_shadow_opacity *= self.glass.shadow_strength;
-        self.pill_bevel_width = self.glass.bevel_width;
-        self.pill_refraction_strength *= self.glass.refraction_strength;
-        self.pill_dispersion = self.glass.chromatic_dispersion;
-        self.pill_blur_radius = self.glass.blur_radius.unwrap_or(self.pill_blur_radius);
+        self = self.with_glass(appearance.glass.sanitize());
         let chrome = Self::from_mode(if dark { DockThemeMode::Dark } else { DockThemeMode::Light });
         self.tooltip_bg_argb = chrome.tooltip_bg_argb;
         self.tooltip_border_argb = chrome.tooltip_border_argb;
         self.tooltip_text_argb = chrome.tooltip_text_argb;
+        self
+    }
+
+    /// This theme with its glass in `mode` instead (Control Center's Appearance switch):
+    /// the same glass settings, accent, sizes and chrome, as `from_appearance` gives once the
+    /// glass style is fixed to `mode`.
+    pub fn with_mode(&self, mode: DockThemeMode) -> Self {
+        let mut next = Self::from_mode(mode)
+            .with_overrides(self.base_icon_size, self.max_magnification)
+            .with_glass(GlassProfile {
+                style: GlassMode::fixed(mode),
+                ..self.glass
+            });
+        next.accent = self.accent;
+        next.show_indicators = self.show_indicators;
+        next.tooltip_bg_argb = self.tooltip_bg_argb;
+        next.tooltip_border_argb = self.tooltip_border_argb;
+        next.tooltip_text_argb = self.tooltip_text_argb;
+        next
+    }
+
+    /// The glass settings `glass` on this mode's defaults.
+    fn with_glass(mut self, glass: GlassProfile) -> Self {
+        self.glass = glass;
+        self.tint_level = glass.tint(self.mode);
+        self.pill_specular_intensity *= glass.rim_light_intensity;
+        self.pill_shadow_opacity *= glass.shadow_strength;
+        self.pill_bevel_width = glass.bevel_width;
+        self.pill_refraction_strength *= glass.refraction_strength;
+        self.pill_dispersion = glass.chromatic_dispersion;
+        self.pill_blur_radius = glass.blur_radius.unwrap_or(self.pill_blur_radius);
         self
     }
 
@@ -242,6 +273,45 @@ mod tests {
                 ),
                 (1.0, 3.0, 1.0)
             );
+        }
+    }
+
+    #[test]
+    fn another_glass_mode_keeps_every_other_setting() {
+        let appearance = Appearance {
+            interface: crate::InterfaceTheme::Dark,
+            accent: AccentColor::Pink,
+            glass: GlassProfile {
+                style: GlassMode::MatchSystem,
+                bevel_width: 30.0,
+                rim_light_intensity: 0.7,
+                shadow_strength: 1.3,
+                tint_level: Some(0.4),
+                ..GlassProfile::default()
+            },
+            dock: DockPreferences {
+                icon_size: 56.0,
+                show_indicators: false,
+                ..DockPreferences::default()
+            },
+            ..Appearance::default()
+        };
+        for os_dark in [false, true] {
+            let theme = DockTheme::from_appearance(appearance, os_dark);
+            for mode in [
+                DockThemeMode::Light,
+                DockThemeMode::Dark,
+                DockThemeMode::DynamicLight,
+                DockThemeMode::DynamicDark,
+            ] {
+                let mut fixed = appearance;
+                fixed.glass.style = GlassMode::fixed(mode);
+                assert_eq!(
+                    theme.with_mode(mode),
+                    DockTheme::from_appearance(fixed, os_dark),
+                    "{mode:?}, OS dark {os_dark}"
+                );
+            }
         }
     }
 }

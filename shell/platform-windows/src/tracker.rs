@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 
 use shell_core::{Appearance, WindowId, WindowInfo, normalize_app_id};
 use shell_ipc::{
-    DockMessage, IpcThemeMode, SettingsMessage, default_pipe_name, default_settings_pipe_name,
-    send_dock_message, send_settings_message,
+    CalendarMessage, DockMessage, IpcError, IpcThemeMode, SettingsMessage,
+    default_calendar_pipe_name, default_pipe_name, default_settings_pipe_name,
+    send_calendar_message, send_dock_message, send_settings_message,
 };
 use shell_ports::{AppLauncher, PortError, WindowTracker};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_PIPE_BUSY, HANDLE, HWND, LPARAM, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -212,6 +215,8 @@ pub fn spawn_launch_app(
                 "CoInitializeEx HRESULT=0x{:08X}",
                 com.status.0
             ));
+            // Mako's own apps are pinned by file name alone and sit beside the Dock.
+            let exec = crate::icons::companion_exe(&exec).unwrap_or(exec);
             if launch_through_shell(&exec, &args, Some(trace)).is_err() {
                 focus_return.restore();
             }
@@ -297,6 +302,108 @@ pub fn spawn_notify_settings(appearance: Appearance) {
                 &SettingsMessage::AppearanceChanged { appearance },
             );
         });
+}
+
+/// Opens Mako Calendar: hands `message` to the running instance over its pipe (which brings
+/// it forward), or launches `mako-calendar.exe` from the Dock's own folder and hands it over
+/// once the new instance listens. Runs on a detached worker.
+pub fn spawn_open_calendar(message: CalendarMessage) {
+    grant_foreground_for_click();
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-calendar".into())
+        .spawn(move || {
+            let pipe = default_calendar_pipe_name();
+            if send_calendar_message(&pipe, &message).is_ok() {
+                return;
+            }
+            let Some(exe) = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("mako-calendar.exe"))
+                .filter(|exe| exe.is_file())
+            else {
+                return;
+            };
+            let _com = ComStaGuard::init();
+            let _ = launch_through_shell(&exe.to_string_lossy(), &[], None);
+            if message == CalendarMessage::Focus {
+                return;
+            }
+            // A new instance opens on today: tell it what to show once its pipe is up.
+            for _ in 0..60 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if send_calendar_message(&pipe, &message).is_ok() {
+                    return;
+                }
+            }
+        });
+}
+
+/// The appearance the Calendar has not been told yet, and whether a worker is telling it.
+static CALENDAR_NOTE: Mutex<CalendarNote> = Mutex::new(CalendarNote {
+    pending: None,
+    telling: false,
+});
+
+struct CalendarNote {
+    pending: Option<Appearance>,
+    telling: bool,
+}
+
+impl CalendarNote {
+    /// Leaves `appearance` to be told. Returns whether a worker has to be started for it.
+    fn leave(&mut self, appearance: Appearance) -> bool {
+        self.pending = Some(appearance);
+        !std::mem::replace(&mut self.telling, true)
+    }
+
+    /// The next appearance for the worker to tell; `None` ends the worker.
+    fn take(&mut self) -> Option<Appearance> {
+        let next = self.pending.take();
+        self.telling = next.is_some();
+        next
+    }
+}
+
+fn calendar_note() -> std::sync::MutexGuard<'static, CalendarNote> {
+    CALENDAR_NOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tells an open Calendar window that the appearance changed. With no Calendar running there is
+/// nobody to tell.
+///
+/// A slider dragged in Settings changes the appearance many times a second: one worker tells
+/// them in order and skips to the newest, so the Calendar always ends on the last one.
+pub fn spawn_notify_calendar(appearance: Appearance) {
+    if !calendar_note().leave(appearance) {
+        return;
+    }
+    let worker = std::thread::Builder::new()
+        .name("mako-dock-calendar".into())
+        .spawn(|| {
+            let pipe = default_calendar_pipe_name();
+            loop {
+                let Some(appearance) = calendar_note().take() else {
+                    return;
+                };
+                let message = CalendarMessage::AppearanceChanged { appearance };
+                // The pipe is busy while the Calendar reads another message: try again shortly.
+                for _ in 0..8 {
+                    match send_calendar_message(&pipe, &message) {
+                        Err(IpcError::Io { source, .. })
+                            if source.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(12));
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        });
+    if worker.is_err() {
+        calendar_note().telling = false;
+    }
 }
 
 /// Handoff states shared between `activate_window` and the `WindowAnimator` Genie restore.
@@ -1183,6 +1290,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_calendar_is_told_by_one_worker_and_ends_on_the_newest_appearance() {
+        use shell_core::InterfaceTheme;
+        let with = |interface| Appearance {
+            interface,
+            ..Appearance::default()
+        };
+        let mut note = CalendarNote {
+            pending: None,
+            telling: false,
+        };
+
+        // The first change starts the worker; the ones behind it only replace what is pending.
+        assert!(note.leave(with(InterfaceTheme::Light)));
+        assert!(!note.leave(with(InterfaceTheme::Dark)));
+        assert_eq!(note.take(), Some(with(InterfaceTheme::Dark)));
+        // One that arrives while the worker is sending is picked up by the same worker.
+        assert!(!note.leave(with(InterfaceTheme::Auto)));
+        assert_eq!(note.take(), Some(with(InterfaceTheme::Auto)));
+        // Nothing left: the worker ends, and the next change starts a new one.
+        assert_eq!(note.take(), None);
+        assert!(note.leave(with(InterfaceTheme::Light)));
+    }
 
     #[test]
     fn only_visibility_and_z_order_events_rebuild_the_dock_visual() {

@@ -15,6 +15,7 @@ members = [
     "shell/platform-linux",
     "shell/shell-bin",
     "shell/finder-bin",
+    "shell/calendar-bin",
     "shell/settings-bin",
     "tools/shell-recovery",
     "decorator/decorator-policy",

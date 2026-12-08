@@ -79,7 +79,20 @@ const fn default_true() -> bool {
 }
 
 const fn default_config_version() -> u32 {
-    5
+    6
+}
+
+/// The Calendar app's id in the Dock: its executable's name without the extension.
+const CALENDAR_APP_ID: &str = "mako-calendar";
+
+/// The pin of Mako's own Calendar app. Its executable sits beside the Dock's.
+fn calendar_pin() -> PinnedApp {
+    PinnedApp {
+        id: CALENDAR_APP_ID.to_string(),
+        name: "Calendar".to_string(),
+        exec: "mako-calendar.exe".to_string(),
+        args: Vec::new(),
+    }
 }
 
 const fn default_icon_size() -> f32 {
@@ -112,6 +125,7 @@ impl DockConfig {
                     exec: "msedge.exe".to_string(),
                     args: Vec::new(),
                 },
+                calendar_pin(),
                 PinnedApp {
                     id: "notepad".to_string(),
                     name: "Notepad".to_string(),
@@ -225,6 +239,7 @@ impl DockConfig {
                 reveal_delay_ms: self.reveal_delay_ms,
             }
             .sanitize(),
+            menu_bar: self.menu_bar,
         }
     }
 
@@ -242,12 +257,48 @@ impl DockConfig {
         self.displays = dock.displays;
         self.apps_scope = dock.apps_scope;
         self.reveal_delay_ms = dock.reveal_delay_ms;
+        self.menu_bar = appearance.menu_bar;
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
     }
 
     pub fn to_json_pretty(&self) -> Result<String, CoreError> {
         Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// Brings a `dock.json` written by an older version up to this one. Returns whether it changed.
+    fn migrate(&mut self) -> bool {
+        if self.version >= default_config_version() {
+            return false;
+        }
+        if self.version < 2 && (self.max_magnification - 1.45).abs() < 0.02 {
+            self.max_magnification = default_max_magnification();
+        }
+        if self.version < 3 {
+            self.replace_taskbar = true;
+        }
+        if self.version < 4
+            && let Some(first) = self.pinned.first_mut()
+            && first.id.eq_ignore_ascii_case("explorer")
+        {
+            *first = PinnedApp {
+                id: "mako-finder".to_string(),
+                name: "Finder".to_string(),
+                exec: "mako-finder.exe".to_string(),
+                args: Vec::new(),
+            };
+        }
+        // Version 6 brought the Calendar app. A Dock set up before it gets the pin once, at the
+        // end, so nothing the user arranged moves; unpinning it afterwards sticks.
+        if !self
+            .pinned
+            .iter()
+            .any(|pin| pin.id.eq_ignore_ascii_case(CALENDAR_APP_ID))
+        {
+            self.pinned.push(calendar_pin());
+        }
+        self.version = default_config_version();
+        true
     }
 
     /// Loads `dock.json` from `path`, or writes and returns `default_windows_pins()` if missing.
@@ -258,27 +309,7 @@ impl DockConfig {
                 source,
             })?;
             let (mut cfg, mut migrated) = Self::parse_config(&text)?;
-            if cfg.version < 5 {
-                if cfg.version < 2 && (cfg.max_magnification - 1.45).abs() < 0.02 {
-                    cfg.max_magnification = default_max_magnification();
-                }
-                if cfg.version < 3 {
-                    cfg.replace_taskbar = true;
-                }
-                if cfg.version < 4
-                    && let Some(first) = cfg.pinned.first_mut()
-                    && first.id.eq_ignore_ascii_case("explorer")
-                {
-                    *first = PinnedApp {
-                        id: "mako-finder".to_string(),
-                        name: "Finder".to_string(),
-                        exec: "mako-finder.exe".to_string(),
-                        args: Vec::new(),
-                    };
-                }
-                cfg.version = default_config_version();
-                migrated = true;
-            }
+            migrated |= cfg.migrate();
             if migrated {
                 let _ = cfg.save(path);
             }
@@ -669,6 +700,31 @@ mod tests {
     }
 
     #[test]
+    fn menu_bar_settings_travel_with_the_appearance_and_save_in_dock_json() {
+        let mut config = DockConfig::default_windows_pins();
+        let mut appearance = config.appearance();
+        assert_eq!(appearance.menu_bar, MenuBarConfig::default());
+        appearance.menu_bar.multi_monitor = false;
+        appearance.menu_bar.show_battery = crate::menu_bar::BatteryDisplayMode::Always;
+        appearance.menu_bar.show_battery_percentage = true;
+        appearance.menu_bar.clock_24h = Some(true);
+        appearance.menu_bar.language = crate::i18n::LanguagePreference::EnUs;
+        appearance.menu_bar.search_hotkey_enabled = false;
+        config.set_appearance(appearance, config.theme);
+        assert_eq!(config.menu_bar, appearance.menu_bar);
+        let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(saved.appearance().menu_bar, appearance.menu_bar);
+
+        // Settings and the Dock exchange the appearance as JSON; an older peer that does not
+        // know the menu bar leaves it at its defaults.
+        let mut json = serde_json::to_value(appearance).unwrap();
+        json.as_object_mut().unwrap().remove("menu_bar");
+        let old: Appearance = serde_json::from_value(json).unwrap();
+        assert_eq!(old.menu_bar, MenuBarConfig::default());
+        assert_eq!(old.dock, appearance.dock);
+    }
+
+    #[test]
     fn serialized_settings_keep_interface_separate_from_glass() {
         let config = DockConfig::from_json_str(
             r#"{"theme":"light","system_appearance":"dark","liquid_glass":{"style":"dynamic_light","blur_radius":2.5}}"#,
@@ -890,6 +946,51 @@ mod tests {
         // Unpin closed app -> removed immediately.
         assert!(model.unpin_item(0));
         assert!(model.items().is_empty());
+    }
+
+    #[test]
+    fn an_older_dock_gets_the_calendar_pin_once_and_at_the_end() {
+        let mut cfg = DockConfig::default_windows_pins();
+        cfg.pinned
+            .retain(|pin| !pin.id.eq_ignore_ascii_case(CALENDAR_APP_ID));
+        let before = cfg.pinned.clone();
+        cfg.version = 5;
+
+        assert!(cfg.migrate());
+        assert_eq!(cfg.version, default_config_version());
+        assert_eq!(cfg.pinned[..before.len()], before[..]);
+        assert_eq!(cfg.pinned.len(), before.len() + 1);
+        let added = cfg.pinned.last().expect("the Calendar pin");
+        assert_eq!(added.id, CALENDAR_APP_ID);
+        assert_eq!(added.exec, "mako-calendar.exe");
+
+        // Unpinned by the user afterwards: it is not put back.
+        cfg.pinned.pop();
+        assert!(!cfg.migrate());
+        assert_eq!(cfg.pinned, before);
+    }
+
+    #[test]
+    fn migrating_never_pins_the_calendar_twice() {
+        let mut cfg = DockConfig::default_windows_pins();
+        let before = cfg.pinned.clone();
+        cfg.version = 5;
+
+        assert!(cfg.migrate());
+        assert_eq!(cfg.pinned, before);
+    }
+
+    #[test]
+    fn the_default_dock_has_the_calendar() {
+        let cfg = DockConfig::default_windows_pins();
+        assert_eq!(
+            cfg.pinned
+                .iter()
+                .filter(|pin| pin.id == CALENDAR_APP_ID)
+                .count(),
+            1
+        );
+        assert_eq!(cfg.pinned[0].id, "mako-finder");
     }
 
     #[test]

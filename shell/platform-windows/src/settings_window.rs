@@ -1,7 +1,7 @@
 //! Native borderless Win32 host for Mako Settings: macOS-sized corners and its own shadow
 //! over a DirectComposition `HostBackdrop`, with a dirty-rect `BitBlt` fallback.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -29,18 +29,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
-    IDC_SIZEWE, IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, IsWindowVisible, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CAPTURECHANGED,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    IDC_SIZENS, IDC_SIZEWE, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
+    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR};
 
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
@@ -245,6 +245,50 @@ fn app_icon(module: windows::Win32::Foundation::HMODULE, metric: SYSTEM_METRICS_
     .unwrap_or_default()
 }
 
+/// What tells the window of one of Mako's own apps from another's on this host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AppWindowSpec {
+    /// Win32 window class: the shell's window animations know Mako's apps by it.
+    pub class: &'static str,
+    pub title: &'static str,
+    /// The smallest size the window can be dragged to: pixels, or DIPs when `min_in_dips`.
+    pub min_size: (i32, i32),
+    pub min_in_dips: bool,
+}
+
+impl AppWindowSpec {
+    pub(crate) const SETTINGS: Self = Self {
+        class: "MakoSettingsWindow",
+        title: "Mako Settings",
+        min_size: (680, 420),
+        min_in_dips: false,
+    };
+    pub(crate) const CALENDAR: Self = Self {
+        class: "MakoCalendarWindow",
+        title: "Mako Calendar",
+        min_size: (880, 560),
+        min_in_dips: true,
+    };
+
+    /// The smallest window size in pixels at `dpi`.
+    fn min_track_size(self, dpi: u32) -> (i32, i32) {
+        if !self.min_in_dips {
+            return self.min_size;
+        }
+        let scale = dpi.max(96) as f32 / 96.0;
+        (
+            (self.min_size.0 as f32 * scale).round() as i32,
+            (self.min_size.1 as f32 * scale).round() as i32,
+        )
+    }
+}
+
+thread_local! {
+    /// The app whose window this thread hosts (one per process): `WM_GETMINMAXINFO` arrives
+    /// before the window has its loop context.
+    static HOSTED: Cell<AppWindowSpec> = const { Cell::new(AppWindowSpec::SETTINGS) };
+}
+
 /// macOS Tahoe window corner radius, in DIPs.
 const SETTINGS_CORNER_RADIUS: f32 = 26.0;
 /// `DWMWA_COLOR_NONE`: no window border.
@@ -270,12 +314,23 @@ impl SettingsWindow {
         dark_mode: bool,
         use_backdrop: bool,
     ) -> Result<Self, PortError> {
-        Self::create_window(rect, "Mako Settings", dark_mode, true, use_backdrop)
+        Self::create_app(AppWindowSpec::SETTINGS, rect, dark_mode, use_backdrop)
+    }
+
+    /// The window of one of Mako's own apps: Settings' rounded glass window, shadow and
+    /// animations under `spec`'s class, title and smallest size.
+    pub(crate) fn create_app(
+        spec: AppWindowSpec,
+        rect: ScreenRect,
+        dark_mode: bool,
+        use_backdrop: bool,
+    ) -> Result<Self, PortError> {
+        Self::create_window(spec, rect, dark_mode, true, use_backdrop)
     }
 
     fn create_window(
+        spec: AppWindowSpec,
         rect: ScreenRect,
-        title: &str,
         dark_mode: bool,
         settings: bool,
         use_backdrop: bool,
@@ -286,7 +341,9 @@ impl SettingsWindow {
             message: e.to_string(),
         })?;
 
-        let class_name = w!("MakoSettingsWindow");
+        HOSTED.set(spec);
+        let wide_class = to_wide_null(spec.class);
+        let class_name = PCWSTR(wide_class.as_ptr());
         // SAFETY: Loads standard arrow cursor.
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
         let (icon, icon_small) = (
@@ -304,10 +361,10 @@ impl SettingsWindow {
             lpszClassName: class_name,
             ..Default::default()
         };
-        // SAFETY: Registers the Finder window class once.
+        // SAFETY: Registers the window class once; `wide_class` outlives the call.
         let _ = unsafe { RegisterClassExW(&wc) };
 
-        let wide_title = to_wide_null(title);
+        let wide_title = to_wide_null(spec.title);
         let create_hwnd = |ex_style| {
             // SAFETY: Creates our top-level borderless-client window (`WM_NCCALCSIZE -> 0`).
             unsafe {
@@ -522,6 +579,10 @@ impl SettingsWindow {
 
     pub(crate) fn is_minimized(&self) -> bool {
         unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    pub(crate) fn is_maximized(&self) -> bool {
+        unsafe { IsZoomed(self.hwnd).as_bool() }
     }
 
     #[cfg(test)]
@@ -751,8 +812,12 @@ unsafe extern "system" fn settings_wnd_proc(
     if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
         // SAFETY: `lparam` points to Win32 `MINMAXINFO`.
         let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-        mmi.ptMinTrackSize.x = 680;
-        mmi.ptMinTrackSize.y = 420;
+        // SAFETY: Read-only DPI query on this thread's window.
+        let (min_w, min_h) = HOSTED
+            .get()
+            .min_track_size(unsafe { GetDpiForWindow(hwnd) });
+        mmi.ptMinTrackSize.x = min_w;
+        mmi.ptMinTrackSize.y = min_h;
         return LRESULT(0);
     }
 
@@ -851,6 +916,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 let idc = match ctx.handler.cursor_shape() {
                     WinCursor::Arrow => IDC_ARROW,
                     WinCursor::ResizeEw => IDC_SIZEWE,
+                    WinCursor::ResizeNs => IDC_SIZENS,
                     WinCursor::Text => IDC_IBEAM,
                 };
                 if let Ok(cur) = unsafe { LoadCursorW(None, idc) } {
@@ -1136,6 +1202,13 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowDisplayAffinity, IsWindowVisible, SC_CLOSE, WDA_NONE, WM_SYSCOMMAND,
     };
+
+    #[test]
+    fn the_calendar_window_minimum_grows_with_the_display_scale() {
+        assert_eq!(AppWindowSpec::SETTINGS.min_track_size(144), (680, 420));
+        assert_eq!(AppWindowSpec::CALENDAR.min_track_size(96), (880, 560));
+        assert_eq!(AppWindowSpec::CALENDAR.min_track_size(144), (1320, 840));
+    }
 
     #[test]
     fn native_system_close_reaches_the_hidden_window_handler() {

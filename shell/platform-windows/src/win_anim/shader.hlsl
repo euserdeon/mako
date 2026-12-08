@@ -21,11 +21,13 @@ cbuffer AnimParams : register(b0) {
     float4 backdrop_rect; // x, y, w, h of backdrop patch in physical screen px
     float4 extra;         // x = inv_overlay_w, y = inv_overlay_h, z = reserved, w = reserved
     float4 hole_rect;     // x, y, w, h (screen px) the backdrop leaves clear; w = 0: none
+    float4 patch_rect;    // x, y, w, h (screen px) `tex_patch` covers inside the hole; w = 0: none
 };
 
 Texture2D tex_primary    : register(t0);
 Texture2D tex_secondary  : register(t1);
 Texture2D tex_backdrop   : register(t2);
+Texture2D tex_patch      : register(t3);
 SamplerState samp_aniso  : register(s0);
 
 struct BackdropOut {
@@ -52,6 +54,13 @@ float4 backdrop_ps(BackdropOut i) : SV_Target {
     // really behind it instead of a copy of itself.
     float2 world = i.pos.xy + viewport.xy;
     if (hole_rect.z > 0.0 && all(world >= hole_rect.xy) && all(world < hole_rect.xy + hole_rect.zw)) {
+        // What the glass saw there before the window moved (its own capture, without the Dock):
+        // the glass keeps showing it, with the window growing in over it, instead of the real
+        // window that is already in front under the overlay.
+        if (patch_rect.z > 0.0 && all(world >= patch_rect.xy) && all(world < patch_rect.xy + patch_rect.zw)) {
+            float2 puv = (world - patch_rect.xy) / patch_rect.zw;
+            return float4(tex_patch.Sample(samp_aniso, puv).rgb, 1.0);
+        }
         return float4(0.0, 0.0, 0.0, 0.0);
     }
     float4 bg = tex_backdrop.Sample(samp_aniso, i.uv);

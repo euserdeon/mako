@@ -53,6 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
 
+use crate::dock_capture::{CaptureSource, CropLock};
 use crate::dwm_capture::{
     WakeEvent, WallpaperCompositor, WallpaperGpuTexture, WallpaperLoader,
     create_immutable_bgra_srv,
@@ -756,6 +757,88 @@ pub(crate) fn screen_crop_to_gpu(device: &ID3D11Device, rect: ScreenRect) -> Opt
     }
 }
 
+/// What the Dock's glass sees behind `rect` now (its capture, so without the Dock or the
+/// overlay), copied onto `device`. Subscribes to `source` for one crop and waits up to `wait`
+/// for it: a new crop is cut at once from the capture's last complete frame. `owner` receives
+/// the capture's frame message, which it ignores. `None` when it does not arrive in time or
+/// cannot be shared with `device`.
+pub(crate) fn glass_crop_to_gpu(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    source: &CaptureSource,
+    owner: HWND,
+    rect: ScreenRect,
+    wait: Duration,
+) -> Option<(GpuTexture, ScreenRect)> {
+    if rect.is_empty() {
+        return None;
+    }
+    let client = source.subscribe(owner)?;
+    client.set_suppress_notify(true);
+    client.request(rect, (rect.width as u32, rect.height as u32));
+    let deadline = Instant::now() + wait;
+    let frame = loop {
+        if let Some(Some(frame)) = client.with_frame(false, |frame| frame.cloned()) {
+            break frame;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    drop(client);
+    if frame.rotation != 0 || frame.region.is_empty() {
+        return None;
+    }
+    let (w, h) = frame.crop.size;
+    let shared = frame.crop.open(device).ok()?;
+    let mutex = shared.cast().ok()?;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    let mut srv = None;
+    // SAFETY: A plain texture on `device`; its view is created right after.
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+    }
+    let tex = tex?;
+    // SAFETY: `tex` has shader-resource binding.
+    unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }.ok()?;
+    // The capture worker holds the crop's keyed mutex only while it writes it.
+    let lock = loop {
+        if let Ok(Some(lock)) = CropLock::acquire(&mutex) {
+            break lock;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+    };
+    // SAFETY: Same-size, same-format copy while the shared crop's keyed mutex is held.
+    unsafe { context.CopyResource(&tex, &shared) };
+    drop(lock);
+    Some((
+        GpuTexture {
+            _texture: tex,
+            srv: srv?,
+            bytes: (w as usize) * (h as usize) * 4,
+        },
+        frame.region,
+    ))
+}
+
 /// Wraps a D3D11 device into a WinRT `IDirect3DDevice` for WGC frame pools.
 pub(crate) fn create_winrt_d3d_device(dxgi: &IDXGIDevice) -> windows::core::Result<IDirect3DDevice> {
     // SAFETY: Standard WinRT interop wrapping our live `IDXGIDevice`.
@@ -1124,7 +1207,15 @@ impl BackdropCapturer {
             let out_rtv: ID3D11RenderTargetView = out_rtv?;
             let out_srv: ID3D11ShaderResourceView = out_srv?;
             self.wallpaper_compositor
-                .composite(context, &out_rtv, &desktop_srv, &self.wallpaper_tex, (0, 0), (w, h))
+                .composite(
+                    context,
+                    &out_rtv,
+                    &desktop_srv,
+                    &self.wallpaper_tex,
+                    (0, 0),
+                    (w, h),
+                    None,
+                )
                 .ok()?;
             let gpu_tex = GpuTexture {
                 _texture: out_tex,

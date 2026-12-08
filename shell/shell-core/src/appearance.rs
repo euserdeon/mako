@@ -533,6 +533,9 @@ pub struct Appearance {
     pub animations: WindowAnimationSettings,
     #[serde(default)]
     pub dock: DockPreferences,
+    /// Settings → Menu Bar.
+    #[serde(default)]
+    pub menu_bar: crate::menu_bar::MenuBarConfig,
 }
 
 impl Appearance {

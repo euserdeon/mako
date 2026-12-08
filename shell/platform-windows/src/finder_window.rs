@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
-use shell_core::{DockTheme, DockThemeMode, ScreenRect};
+use shell_core::{Appearance, DockTheme, DockThemeMode, ScreenRect};
 use shell_ports::PortError;
 
 use crate::app_window::{
@@ -134,6 +134,9 @@ pub struct FinderMenuSpec {
     pub show_hidden: bool,
     pub folders_first: bool,
     pub glass_dark_mode: bool,
+    /// The Dock's whole glass settings and whether Windows is dark, read as the menu opens, so
+    /// Finder's menus wear the same glass as the Dock's; `None` keeps `glass_dark_mode` alone.
+    pub glass_appearance: Option<(Appearance, bool)>,
     /// Bitmask for the 7 macOS tag colors (bit 0 = Red .. bit 6 = Gray).
     pub active_tags_mask: u8,
 }
@@ -561,16 +564,23 @@ impl PendingFinderMenu {
             ));
         }
 
-        let theme = DockTheme::from_mode(if spec.glass_dark_mode {
-            DockThemeMode::Dark
-        } else {
-            DockThemeMode::Light
-        });
+        let theme = match spec.glass_appearance {
+            Some((appearance, os_dark)) => DockTheme::from_mode(appearance.glass_mode(os_dark))
+                .with_appearance(appearance, os_dark),
+            None => DockTheme::from_mode(if spec.glass_dark_mode {
+                DockThemeMode::Dark
+            } else {
+                DockThemeMode::Light
+            }),
+        };
         let backdrop = GlassBackdropContext {
             dcomp_ctx: dcomp_ctx.as_deref(),
             capture_source: None,
             host_backdrop: None,
             liquid_droplet: false,
+            dock_material: false,
+            hands_back_foreground: false,
+            instant_open: false,
         };
 
         let cmd = show_glass_menu(

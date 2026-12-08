@@ -14,6 +14,7 @@ pub mod theme;
 pub mod window;
 
 pub mod appearance;
+pub mod calendar;
 
 pub use appearance::{
     AccentColor, Appearance, DockPreferences, GlassMode, GlassParameter, GlassPreset, GlassProfile,

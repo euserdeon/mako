@@ -1,6 +1,7 @@
 //! Menu builder, action dispatcher, and seamless horizontal menu-scrubbing controller
 //! for the Mako top menu bar.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -19,17 +20,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_0, VK_A, VK_C, VK_F, VK_F1, VK_F4, VK_F5, VK_F11, VK_N, VK_O, VK_OEM_MINUS, VK_OEM_PLUS,
     VK_P, VK_S, VK_V, VK_W, VK_X, VK_Y, VK_Z,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetForegroundWindow,
+};
 
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
 use crate::dpi::MonitorEntry;
 use crate::glass_menu::{GlassBackdropContext, GlassMenuOutcome, show_glass_menu_with_scrub};
 use crate::glass_panels::{
-    ForceQuitAppEntry, PanelOutcome, PreferencesDraft, show_about_mako_dialog, show_battery_panel,
+    ForceQuitAppEntry, PanelOutcome, show_about_mako_dialog, show_battery_panel,
     show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel,
-    show_force_quit_dialog, show_info_card_dialog, show_network_panel, show_preferences_dialog,
-    show_spotlight_search,
+    show_force_quit_dialog, show_info_card_dialog, show_network_panel, show_spotlight_search,
 };
 use crate::menu_bar_window::BarScrubTarget;
 use crate::system_status::{
@@ -43,6 +46,25 @@ use crate::system_status::{
 /// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
 /// on a monitor's top menu bar during seamless horizontal menu scrubbing.
 pub const WM_APP_MENUBAR_SET_ACTIVE: u32 = 0x8000 + 43;
+
+/// Message posted by an out-of-borrow `TopBarModalJob` when Control Center's Appearance switch
+/// picks a theme (`WPARAM`: `encode_theme_mode`), applied at once while the panel stays open.
+pub const WM_APP_MENUBAR_SET_THEME: u32 = 0x8000 + 46;
+
+const THEME_MODES: [DockThemeMode; 4] = [
+    DockThemeMode::Light,
+    DockThemeMode::Dark,
+    DockThemeMode::DynamicLight,
+    DockThemeMode::DynamicDark,
+];
+
+pub fn encode_theme_mode(mode: DockThemeMode) -> usize {
+    THEME_MODES.iter().position(|&m| m == mode).unwrap_or(0)
+}
+
+pub fn decode_theme_mode(raw: usize) -> Option<DockThemeMode> {
+    THEME_MODES.get(raw).copied()
+}
 
 pub fn encode_top_bar_item(item: Option<TopBarItemId>) -> isize {
     match item {
@@ -153,7 +175,8 @@ const CMD_HELP_ABOUT: u32 = 803;
 pub enum TopBarEffect {
     None,
     SetTheme(DockThemeMode),
-    ApplyPreferences(PreferencesDraft),
+    /// Open Mako's Settings app, which owns every preference (the menu bar's included).
+    OpenSettings,
     OpenFinderAt(PathBuf),
     LaunchTarget(String),
     QuitMako,
@@ -171,8 +194,6 @@ pub struct TopBarSessionContext<'a> {
     pub shell_pid: u32,
     pub pinned_apps: &'a [PinnedApp],
     pub menu_bar_cfg: &'a MenuBarConfig,
-    pub replace_taskbar: bool,
-    pub autostart: bool,
     pub battery: BatteryStatus,
     pub network: &'a NetworkStatus,
     pub control_center: &'a ControlCenterState,
@@ -196,8 +217,6 @@ pub struct BarItemJob {
     pub shell_pid: u32,
     pub pinned_apps: Vec<PinnedApp>,
     pub menu_bar_cfg: MenuBarConfig,
-    pub replace_taskbar: bool,
-    pub autostart: bool,
     pub battery: BatteryStatus,
     pub network: NetworkStatus,
     pub control_center: ControlCenterState,
@@ -214,17 +233,10 @@ pub enum TopBarModalJob {
     BarItem(Box<BarItemJob>),
     Spotlight {
         monitor: MonitorEntry,
-        theme: DockTheme,
+        /// Boxed, like `BarItem`'s payload, so the job stays small to move.
+        theme: Box<DockTheme>,
         lang: Language,
         spotlight_catalog: Vec<SpotlightItem>,
-        dcomp_ctx: Option<Rc<DCompContext>>,
-        capture_source: Option<CaptureSource>,
-    },
-    Preferences {
-        monitor: MonitorEntry,
-        theme: DockTheme,
-        lang: Language,
-        initial: PreferencesDraft,
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
     },
@@ -248,8 +260,6 @@ impl TopBarModalJob {
                     shell_pid,
                     pinned_apps,
                     menu_bar_cfg,
-                    replace_taskbar,
-                    autostart,
                     battery,
                     network,
                     control_center,
@@ -262,7 +272,11 @@ impl TopBarModalJob {
                     dcomp_ctx: dcomp_ctx.as_deref(),
                     capture_source: capture_source.as_ref(),
                     host_backdrop: None,
+                    // The top bar's popups fade in, in the Dock's glass, without its droplet.
                     liquid_droplet: false,
+                    dock_material: true,
+                    hands_back_foreground: true,
+                    instant_open: false,
                 };
                 let ctx = TopBarSessionContext {
                     monitor,
@@ -275,8 +289,6 @@ impl TopBarModalJob {
                     shell_pid,
                     pinned_apps: &pinned_apps,
                     menu_bar_cfg: &menu_bar_cfg,
-                    replace_taskbar,
-                    autostart,
                     battery,
                     network: &network,
                     control_center: &control_center,
@@ -284,21 +296,25 @@ impl TopBarModalJob {
                     scrub_targets: &scrub_targets,
                     backdrop,
                 };
-                run_top_bar_item_session(initial_item, &ctx, |active_opt| {
+                let notify = |msg: u32, wparam: usize, lparam: isize| {
                     if notify_hwnd_raw != 0 {
                         let hwnd = HWND(notify_hwnd_raw as *mut c_void);
-                        let encoded = encode_top_bar_item(active_opt);
-                        // SAFETY: Thread-safe message to our own Dock HWND to update the active pill.
+                        // SAFETY: Thread-safe message to our own Dock HWND.
                         let _ = unsafe {
-                            PostMessageW(
-                                Some(hwnd),
-                                WM_APP_MENUBAR_SET_ACTIVE,
-                                WPARAM(monitor_idx),
-                                LPARAM(encoded),
-                            )
+                            PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam))
                         };
                     }
-                })
+                };
+                run_top_bar_item_session(
+                    initial_item,
+                    &ctx,
+                    // The active pill follows scrubbing along the bar.
+                    |active_opt| {
+                        let encoded = encode_top_bar_item(active_opt);
+                        notify(WM_APP_MENUBAR_SET_ACTIVE, monitor_idx, encoded);
+                    },
+                    |mode| notify(WM_APP_MENUBAR_SET_THEME, encode_theme_mode(mode), 0),
+                )
             }
             Self::Spotlight {
                 monitor,
@@ -312,47 +328,74 @@ impl TopBarModalJob {
                     dcomp_ctx: dcomp_ctx.as_deref(),
                     capture_source: capture_source.as_ref(),
                     host_backdrop: None,
+                    // The top bar's popups fade in, in the Dock's glass, without its droplet.
                     liquid_droplet: false,
+                    dock_material: true,
+                    hands_back_foreground: true,
+                    instant_open: false,
                 };
                 run_spotlight_dialog(monitor, &theme, lang, spotlight_catalog, backdrop)
-            }
-            Self::Preferences {
-                monitor,
-                theme,
-                lang,
-                initial,
-                dcomp_ctx,
-                capture_source,
-            } => {
-                let backdrop = GlassBackdropContext {
-                    dcomp_ctx: dcomp_ctx.as_deref(),
-                    capture_source: capture_source.as_ref(),
-                    host_backdrop: None,
-                    liquid_droplet: false,
-                };
-                let next = run_preferences_modal(monitor, &theme, lang, initial.clone(), backdrop);
-                if next != initial {
-                    TopBarEffect::ApplyPreferences(next)
-                } else {
-                    TopBarEffect::None
-                }
             }
         }
     }
 }
 
-/// Runs a complete interactive session starting at `initial_item`, supporting instant
-/// zero-click horizontal scrubbing across ALL left menus and right system panels!
+/// Whether `item` opens as the pointer moves onto it while another popup of the bar is open,
+/// or as ← and → move along the bar: the menus and the status menus do, as on macOS.
+/// Spotlight is a button, not a menu; Control Center and the clock's calendar are panels that
+/// open only on a click, and while open they keep the bar's other items from opening under the
+/// pointer too.
+pub(crate) fn scrubs_to(item: TopBarItemId) -> bool {
+    !matches!(
+        item,
+        TopBarItemId::Right(
+            TopBarSystemItem::Search | TopBarSystemItem::ControlCenter | TopBarSystemItem::Clock
+        )
+    )
+}
+
+/// Runs a complete interactive session starting at `initial_item`, moving at once, with no
+/// click, along the bar's menus under the pointer (`scrubs_to`).
+///
+/// `on_theme` applies a theme picked in Control Center at once (the Dock, the bars, Settings),
+/// the panel staying open; the session's later popups use it too.
 pub fn run_top_bar_item_session(
     initial_item: TopBarItemId,
     ctx: &TopBarSessionContext<'_>,
     mut on_active_changed: impl FnMut(Option<TopBarItemId>),
+    on_theme: impl Fn(DockThemeMode),
 ) -> TopBarEffect {
     let mut current = Some(initial_item);
     let mut effect = TopBarEffect::None;
+    // Scrubbing along the bar passes over what opens only on a click.
+    let scrub_targets: Vec<BarScrubTarget> = ctx
+        .scrub_targets
+        .iter()
+        .filter(|t| scrubs_to(t.item_id))
+        .copied()
+        .collect();
 
+    let live_theme = RefCell::new(ctx.theme.clone());
+    let set_theme = |mode: DockThemeMode| {
+        let next = live_theme.borrow().with_mode(mode);
+        *live_theme.borrow_mut() = next;
+        on_theme(mode);
+    };
+    let mut first_popup = true;
     while let Some(item_id) = current.take() {
+        let theme = live_theme.borrow().clone();
+        let ctx = &TopBarSessionContext {
+            theme: &theme,
+            ..*ctx
+        };
         on_active_changed(Some(item_id));
+        // The first popup fades in; scrubbing then swaps popups at once, as macOS swaps menus,
+        // so the glass never blinks out and back between two of them.
+        let backdrop = GlassBackdropContext {
+            instant_open: !first_popup,
+            ..ctx.backdrop
+        };
+        first_popup = false;
         let Some(target) = ctx.scrub_targets.iter().find(|t| t.item_id == item_id) else {
             break;
         };
@@ -370,8 +413,8 @@ pub fn run_top_bar_item_session(
                     ctx.theme,
                     dpi,
                     &entries,
-                    ctx.backdrop,
-                    ctx.scrub_targets,
+                    backdrop,
+                    &scrub_targets,
                     Some(item_id),
                 );
                 match outcome {
@@ -379,7 +422,7 @@ pub fn run_top_bar_item_session(
                         current = Some(next_id);
                     }
                     GlassMenuOutcome::NavigateHorizontal(delta) => {
-                        current = step_scrub_target(ctx.scrub_targets, item_id, delta);
+                        current = step_scrub_target(&scrub_targets, item_id, delta);
                     }
                     GlassMenuOutcome::Selected(cmd) => {
                         on_active_changed(None);
@@ -401,8 +444,8 @@ pub fn run_top_bar_item_session(
                             dpi,
                             fresh,
                             ctx.lang,
-                            ctx.backdrop,
-                            ctx.scrub_targets,
+                            backdrop,
+                            &scrub_targets,
                             Some(item_id),
                         )
                     }
@@ -413,8 +456,8 @@ pub fn run_top_bar_item_session(
                         dpi,
                         ctx.network.clone(),
                         ctx.lang,
-                        ctx.backdrop,
-                        ctx.scrub_targets,
+                        backdrop,
+                        &scrub_targets,
                         Some(item_id),
                     ),
                     TopBarSystemItem::Search => {
@@ -425,30 +468,40 @@ pub fn run_top_bar_item_session(
                             dpi,
                             ctx.spotlight_catalog.to_vec(),
                             ctx.lang,
-                            ctx.backdrop,
+                            backdrop,
                         )
                     }
                     TopBarSystemItem::ControlCenter => show_control_center_panel(
-                        anchor,
+                        // Its glass pours out from under the middle of its icon.
+                        (
+                            target.screen_rect.x + target.screen_rect.width / 2,
+                            target.screen_rect.bottom(),
+                        ),
                         mon_rect,
                         ctx.monitor.hmon_raw,
                         ctx.theme,
                         dpi,
                         ctx.control_center.clone(),
                         ctx.lang,
-                        ctx.backdrop,
-                        ctx.scrub_targets,
+                        backdrop,
+                        &scrub_targets,
                         Some(item_id),
+                        &set_theme,
                     ),
                     TopBarSystemItem::Clock => show_clock_calendar_panel(
                         anchor,
+                        // Its glass pours out from under the middle of the clock.
+                        (
+                            target.screen_rect.x + target.screen_rect.width / 2,
+                            target.screen_rect.bottom(),
+                        ),
                         mon_rect,
                         ctx.theme,
                         dpi,
                         ctx.lang,
                         ctx.use_24h,
-                        ctx.backdrop,
-                        ctx.scrub_targets,
+                        backdrop,
+                        &scrub_targets,
                         Some(item_id),
                     ),
                 };
@@ -457,11 +510,7 @@ pub fn run_top_bar_item_session(
                         current = Some(next_id);
                     }
                     PanelOutcome::NavigateHorizontal(delta) => {
-                        current = step_scrub_target(ctx.scrub_targets, item_id, delta);
-                    }
-                    PanelOutcome::ThemeChanged(next_mode) => {
-                        effect = TopBarEffect::SetTheme(next_mode);
-                        break;
+                        current = step_scrub_target(&scrub_targets, item_id, delta);
                     }
                     PanelOutcome::OpenFinderFolder(path) => {
                         effect = TopBarEffect::OpenFinderAt(PathBuf::from(path));
@@ -478,10 +527,54 @@ pub fn run_top_bar_item_session(
     }
 
     on_active_changed(None);
+    // A launch or a window being opened takes the foreground over from Mako's keeper; anything
+    // else hands it back to the app, as macOS menus never took it away.
+    if matches!(effect, TopBarEffect::None | TopBarEffect::SetTheme(_)) {
+        let app = ctx
+            .active_app
+            .hwnd
+            .map(|id| HWND(id.0 as usize as *mut c_void));
+        hand_foreground_back(ctx.shell_pid, app);
+    }
     effect
 }
 
+/// Gives the foreground back to `app` once a top-bar popup has closed, or to the desktop when
+/// that window is gone, hidden or minimised.
+///
+/// Top-bar popups park the foreground on a hidden Mako window as they close, so it never
+/// bounces through other apps while scrubbing. This acts only while Mako (`shell_pid`) still
+/// holds it, so it never undoes an app the chosen command activated.
+fn hand_foreground_back(shell_pid: u32, app: Option<HWND>) {
+    // SAFETY: Read-only window queries; `SetForegroundWindow` on a stale HWND just fails.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if !foreground.is_invalid() && window_pid(foreground) != shell_pid {
+            return;
+        }
+        let app = app.filter(|&hwnd| {
+            IsWindow(Some(hwnd)).as_bool()
+                && IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+        });
+        if let Some(target) = app.or_else(|| Some(GetShellWindow()).filter(|h| !h.is_invalid())) {
+            let _ = SetForegroundWindow(target);
+        }
+    }
+}
+
+/// The process that owns `hwnd`, or 0 when it is gone.
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: Read-only query; a stale HWND leaves `pid` at 0.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    pid
+}
+
 /// Opens the standalone Spotlight Universal Search floating bar (triggered via `Alt+Space`).
+///
+/// Closed without a choice, it gives the foreground back to the window that had it, rather than
+/// to whichever window Windows would pick next.
 pub fn run_spotlight_dialog(
     monitor: MonitorEntry,
     theme: &DockTheme,
@@ -489,36 +582,34 @@ pub fn run_spotlight_dialog(
     catalog: Vec<SpotlightItem>,
     backdrop: GlassBackdropContext<'_>,
 ) -> TopBarEffect {
-    match show_spotlight_search(
+    let shell_pid = std::process::id();
+    // SAFETY: Read-only query of the window Spotlight opens over.
+    let previous = Some(unsafe { GetForegroundWindow() }).filter(|h| !h.is_invalid());
+    let effect = match show_spotlight_search(
         monitor.metrics.screen_rect,
         theme,
         monitor.metrics.dpi_scale,
         catalog,
         lang,
-        backdrop,
+        GlassBackdropContext {
+            hands_back_foreground: true,
+            ..backdrop
+        },
     ) {
         PanelOutcome::OpenFinderFolder(path) => TopBarEffect::OpenFinderAt(PathBuf::from(path)),
         PanelOutcome::LaunchApp(t) => TopBarEffect::LaunchTarget(t),
         _ => TopBarEffect::None,
+    };
+    // Opened from a top-bar menu (Help > Search), the foreground was already parked on Mako's
+    // hidden keeper, and the top-bar session hands it back once it ends.
+    // SAFETY: Read-only visibility query.
+    let parked = previous.is_some_and(|hwnd| {
+        window_pid(hwnd) == shell_pid && !unsafe { IsWindowVisible(hwnd) }.as_bool()
+    });
+    if matches!(effect, TopBarEffect::None) && !parked {
+        hand_foreground_back(shell_pid, previous);
     }
-}
-
-/// Opens the interactive Liquid Glass Mako Preferences dialog (callable from Mako menu or Dock menu).
-pub fn run_preferences_modal(
-    monitor: MonitorEntry,
-    theme: &DockTheme,
-    lang: Language,
-    initial: PreferencesDraft,
-    backdrop: GlassBackdropContext<'_>,
-) -> PreferencesDraft {
-    show_preferences_dialog(
-        monitor.metrics.screen_rect,
-        theme,
-        monitor.metrics.dpi_scale,
-        initial,
-        lang,
-        backdrop,
-    )
+    effect
 }
 
 fn step_scrub_target(targets: &[BarScrubTarget], current: TopBarItemId, delta: i32) -> Option<TopBarItemId> {
@@ -783,27 +874,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             show_about_mako_dialog(mon_rect, ctx.theme, dpi, info, ctx.lang, ctx.backdrop);
             TopBarEffect::None
         }
-        CMD_MAKO_PREFS => {
-            let initial = PreferencesDraft {
-                theme_mode: ctx.theme.mode,
-                menu_bar: ctx.menu_bar_cfg.clone(),
-                replace_taskbar: ctx.replace_taskbar,
-                autostart: ctx.autostart,
-            };
-            let next = show_preferences_dialog(
-                mon_rect,
-                ctx.theme,
-                dpi,
-                initial.clone(),
-                ctx.lang,
-                ctx.backdrop,
-            );
-            if next != initial {
-                TopBarEffect::ApplyPreferences(next)
-            } else {
-                TopBarEffect::None
-            }
-        }
+        CMD_MAKO_PREFS => TopBarEffect::OpenSettings,
         CMD_MAKO_THEME_LIGHT => TopBarEffect::SetTheme(DockThemeMode::Light),
         CMD_MAKO_THEME_DARK => TopBarEffect::SetTheme(DockThemeMode::Dark),
         CMD_MAKO_THEME_DYN_LIGHT => TopBarEffect::SetTheme(DockThemeMode::DynamicLight),
@@ -1144,6 +1215,35 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         _ => {
             let _ = (VK_F4, IpcThemeMode::Dark);
             TopBarEffect::None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_theme_mode_survives_its_message() {
+        for mode in THEME_MODES {
+            assert_eq!(decode_theme_mode(encode_theme_mode(mode)), Some(mode));
+        }
+        assert_eq!(decode_theme_mode(THEME_MODES.len()), None);
+    }
+
+    #[test]
+    fn only_the_menus_open_under_the_pointer() {
+        for kind in TopBarMenuKind::ALL {
+            assert!(scrubs_to(TopBarItemId::Left(kind)), "{kind:?}");
+        }
+        for (item, scrubs) in [
+            (TopBarSystemItem::Battery, true),
+            (TopBarSystemItem::Network, true),
+            (TopBarSystemItem::Search, false),
+            (TopBarSystemItem::ControlCenter, false),
+            (TopBarSystemItem::Clock, false),
+        ] {
+            assert_eq!(scrubs_to(TopBarItemId::Right(item)), scrubs, "{item:?}");
         }
     }
 }

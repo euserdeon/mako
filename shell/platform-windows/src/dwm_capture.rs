@@ -28,7 +28,7 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIKeyedMutex};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -51,8 +51,8 @@ use windows_numerics::Vector2;
 
 use crate::dcomp::DCompContext;
 use crate::dock_capture::{
-    CaptureOutput, CaptureRegion, CropComparison, CropLane, MAX_CAPTURE_CLIENTS, Shared,
-    output_for, publish_crop,
+    CaptureOutput, CaptureRegion, CropComparison, CropLane, CropLock, MAX_CAPTURE_CLIENTS,
+    OverlayFeed, Shared, SharedCrop, intersection, output_for, publish_crop,
 };
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::dock_launch_log::glass_trace;
@@ -70,9 +70,12 @@ const MAX_TRANSIENT_RETRIES: u32 = 2;
 const WALLPAPER_COMPOSITE_HLSL: &str = r#"
 cbuffer CompositeParams : register(b0) {
     uint4 params; // x = src_left, y = src_top, z = wp_max_x, w = wp_max_y
+    int4 overlay_rect; // desktop texels x0, y0, x1, y1 the overlay's frame covers (empty: none)
+    int4 overlay_origin; // xy = the desktop texel of the frame's texel (0, 0)
 };
 Texture2D<float4> desktop_fg : register(t0);
 Texture2D<float4> wallpaper_bg : register(t1);
+Texture2D<float4> overlay_fg : register(t2);
 
 float4 composite_vs(uint vertex : SV_VertexID) : SV_Position {
     float2 p = float2((vertex << 1) & 2, vertex & 2);
@@ -84,7 +87,13 @@ float4 composite_ps(float4 pos : SV_Position) : SV_Target {
     float4 fg = desktop_fg.Load(int3(src, 0));
     int2 wp = clamp(src, int2(0, 0), int2(params.zw));
     float3 bg = wallpaper_bg.Load(int3(wp, 0)).rgb;
-    return float4(saturate(fg.rgb + bg * (1.0 - fg.a)), 1.0);
+    float3 c = saturate(fg.rgb + bg * (1.0 - fg.a));
+    // The window-animation overlay's frame (premultiplied), over everything.
+    if (all(src >= overlay_rect.xy) && all(src < overlay_rect.zw)) {
+        float4 ov = overlay_fg.Load(int3(src - overlay_origin.xy, 0));
+        c = saturate(ov.rgb + c * (1.0 - ov.a));
+    }
+    return float4(c, 1.0);
 }
 "#;
 
@@ -400,6 +409,19 @@ pub(crate) fn create_immutable_bgra_srv(
 #[derive(Clone, Copy)]
 struct CompositeParams {
     params: [u32; 4],
+    overlay_rect: [i32; 4],
+    overlay_origin: [i32; 4],
+}
+
+/// The window-animation overlay's frame (`OverlayFeed`) as `WallpaperCompositor::composite` draws
+/// it over the desktop.
+#[derive(Clone, Copy)]
+pub(crate) struct OverlayLayer<'a> {
+    pub(crate) srv: &'a ID3D11ShaderResourceView,
+    /// Where it is drawn, in desktop texels: x0, y0, x1, y1.
+    pub(crate) rect: [i32; 4],
+    /// The desktop texel of the frame's texel (0, 0).
+    pub(crate) origin: [i32; 2],
 }
 
 pub(crate) struct WallpaperCompositor {
@@ -445,6 +467,8 @@ impl WallpaperCompositor {
         })
     }
 
+    /// Draws the desktop over the wallpaper into a crop, and `overlay` over both where it covers.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn composite(
         &self,
         context: &ID3D11DeviceContext,
@@ -453,6 +477,7 @@ impl WallpaperCompositor {
         wallpaper: &WallpaperGpuTexture,
         source_origin: (u32, u32),
         crop_size: (u32, u32),
+        overlay: Option<OverlayLayer<'_>>,
     ) -> windows::core::Result<()> {
         let cb_data = CompositeParams {
             params: [
@@ -461,6 +486,9 @@ impl WallpaperCompositor {
                 wallpaper.size.0.saturating_sub(1),
                 wallpaper.size.1.saturating_sub(1),
             ],
+            overlay_rect: overlay.map_or([0; 4], |layer| layer.rect),
+            overlay_origin: overlay
+                .map_or([0; 4], |layer| [layer.origin[0], layer.origin[1], 0, 0]),
         };
         // SAFETY: Worker owns `context` and holds the target crop's keyed mutex.
         // Unbinds SRVs, CB, and RTV unconditionally so `CropComparison` never hits a RTV/SRV hazard.
@@ -490,10 +518,14 @@ impl WallpaperCompositor {
             context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             context.PSSetShaderResources(
                 0,
-                Some(&[Some(desktop_srv.clone()), Some(wallpaper.srv.clone())]),
+                Some(&[
+                    Some(desktop_srv.clone()),
+                    Some(wallpaper.srv.clone()),
+                    overlay.map(|layer| layer.srv.clone()),
+                ]),
             );
             context.Draw(3, 0);
-            context.PSSetShaderResources(0, Some(&[None, None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None]));
             context.PSSetConstantBuffers(0, Some(&[None]));
             context.OMSetRenderTargets(None, None);
         }
@@ -752,6 +784,74 @@ pub(crate) fn exclusion_list(
     list
 }
 
+/// How long the overlay's last frame may stay over the crops after its feed ended.
+const FEED_LINGER_MAX: Duration = Duration::from_millis(300);
+
+/// Whether the overlay's last frame stays over the crops `elapsed` after its feed ended. While
+/// the visual is still being rebuilt (`settling`, or a rebuild `pending`) the desktop under it is
+/// from before the animation (the window it brought forward still behind the others), and
+/// dropping it would show that for a moment. Bounded, so it never stays stale.
+fn keeps_last_feed(elapsed: Duration, settling: bool, pending: bool) -> bool {
+    elapsed < FEED_LINGER_MAX && (settling || pending)
+}
+
+/// The part of the overlay's frame drawn into a crop at `region`: of the parts written
+/// (`OverlayFeed::rects`), the one covering most of it, clipped to it. `None`: it does not reach.
+fn overlay_part(rects: &[ScreenRect], region: ScreenRect) -> Option<ScreenRect> {
+    rects
+        .iter()
+        .map(|rect| intersection(*rect, region))
+        .filter(|part| !part.is_empty())
+        .max_by_key(|part| i64::from(part.width) * i64::from(part.height))
+}
+
+/// The overlay's frame texture (`OverlayFeed`) opened on the capture's device.
+struct OpenedFeed {
+    crop: Arc<SharedCrop>,
+    srv: ID3D11ShaderResourceView,
+    mutex: IDXGIKeyedMutex,
+}
+
+impl OpenedFeed {
+    fn open(device: &ID3D11Device, crop: &Arc<SharedCrop>) -> windows::core::Result<Self> {
+        let texture = crop.open(device)?;
+        let mut srv = None;
+        // SAFETY: The shared texture was made with shader-resource binding (`SharedCrop::new`).
+        unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv))? };
+        Ok(Self {
+            crop: Arc::clone(crop),
+            srv: srv.ok_or(E_FAIL)?,
+            mutex: texture.cast()?,
+        })
+    }
+
+    /// Takes its keyed mutex: the overlay holds it only while it copies a frame in.
+    fn lock(&self) -> Option<CropLock<'_>> {
+        (0..3).find_map(|_| CropLock::acquire(&self.mutex).ok().flatten())
+    }
+
+    /// How `WallpaperCompositor::composite` draws `feed` into a crop at `region` (`bounds`: the
+    /// desktop texture on screen), if it reaches it.
+    fn layer(
+        &self,
+        feed: &OverlayFeed,
+        region: ScreenRect,
+        bounds: ScreenRect,
+    ) -> Option<OverlayLayer<'_>> {
+        let part = overlay_part(&feed.rects, region)?;
+        Some(OverlayLayer {
+            srv: &self.srv,
+            rect: [
+                part.x - bounds.x,
+                part.y - bounds.y,
+                part.right() - bounds.x,
+                part.bottom() - bounds.y,
+            ],
+            origin: [feed.origin.0 - bounds.x, feed.origin.1 - bounds.y],
+        })
+    }
+}
+
 pub(crate) fn dwm_capture_loop(
     adapter: &IDXGIAdapter,
     shared: &Arc<Shared>,
@@ -906,9 +1006,20 @@ pub(crate) fn dwm_capture_loop(
     let mut lanes: [CropLane; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|_| CropLane::default());
     let mut msg = MSG::default();
     // Settle window after a visual refresh (see `REFRESH_SETTLE_WINDOW`) and the newest frame
-    // received inside it.
+    // received inside it. Held frames are copied into their own texture, so `last_desktop`
+    // keeps the last complete frame: a crop requested meanwhile (a menu opening as the previous
+    // one closes) is seeded from it at once instead of waiting for the window to close.
     let mut settle_until: Option<Instant> = None;
     let mut held: Option<(ScreenRect, ID3D11ShaderResourceView)> = None;
+    let mut held_desktop: Option<CachedDesktop> = None;
+    // The window-animation overlay's frames (`OverlayFeed`): the feed serial last drawn into the
+    // crops, its texture opened here, the newest frame seen, the last frame kept over the crops
+    // after the feed ended (`keeps_last_feed`) and where the crops last had the overlay.
+    let mut composited_feed_serial: u64 = 0;
+    let mut opened_feed: Option<OpenedFeed> = None;
+    let mut last_feed: Option<OverlayFeed> = None;
+    let mut lingering: Option<(OverlayFeed, Instant)> = None;
+    let mut overlaid_rects: Vec<ScreenRect> = Vec::new();
 
     loop {
         // Pump any pending WinRT / STA messages on the worker thread.
@@ -920,7 +1031,17 @@ pub(crate) fn dwm_capture_loop(
             }
         }
 
-        let (stop, requests, client_hwnds, refresh_epoch, wallpaper_epoch, transient, transient_epoch) = {
+        let (
+            stop,
+            requests,
+            client_hwnds,
+            refresh_epoch,
+            wallpaper_epoch,
+            transient,
+            transient_epoch,
+            feed,
+            feed_serial,
+        ) = {
             let Ok(state) = shared.state.lock() else {
                 break;
             };
@@ -932,6 +1053,8 @@ pub(crate) fn dwm_capture_loop(
                 state.wallpaper_epoch,
                 state.transient_excluded.clone(),
                 state.transient_epoch,
+                state.overlay_feed.clone(),
+                state.overlay_feed_serial,
             )
         };
         if stop {
@@ -939,7 +1062,7 @@ pub(crate) fn dwm_capture_loop(
         }
 
         // Build complete exclusion list: 1x1 host + extra excluded (e.g. Dock input HWND) +
-        // active clients (Dock + Menu) + transient (the animation overlay during a Genie).
+        // active clients (Dock + Menu) + transient (the window-animation overlay, fed instead).
         let desired_excluded = exclusion_list(
             host_hwnd.0.0 as isize,
             extra_excluded,
@@ -1004,8 +1127,7 @@ pub(crate) fn dwm_capture_loop(
                 // SAFETY: Commits exclusion list / Z-order visual refresh to DWM.
                 let _ = unsafe { dcomp_dev2.Commit() };
                 if hr.is_ok() {
-                    // A window no longer left out goes back into live previews too (the
-                    // overlay must show in the Dock's glass again after a Genie).
+                    // A window no longer left out goes back into live previews too.
                     for &raw in &active_transient {
                         if !desired_excluded.contains(&raw) {
                             let _ = api.set_excluded_from_live_preview(HWND(raw as *mut c_void), false);
@@ -1035,6 +1157,7 @@ pub(crate) fn dwm_capture_loop(
                 wgc = None;
                 last_desktop = None;
                 held = None;
+                held_desktop = None;
                 settle_until = None;
                 for lane in &mut lanes {
                     lane.clear_copied();
@@ -1101,15 +1224,20 @@ pub(crate) fn dwm_capture_loop(
                 }
             }
             if let Some(frame) = latest_frame {
+                let settling = settle_until.is_some_and(|until| Instant::now() < until);
+                let cache = if settling {
+                    &mut held_desktop
+                } else {
+                    &mut last_desktop
+                };
                 if let Ok(surface) = frame.Surface()
                     && let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>()
                     && let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
-                    && let Some((cached_tex, cached_srv)) =
-                        ensure_vram_copy(&device, &mut last_desktop, &tex)
+                    && let Some((cached_tex, cached_srv)) = ensure_vram_copy(&device, cache, &tex)
                 {
                     // SAFETY: Pure GPU VRAM copy before `frame.Close()` returns the WGC buffer.
                     unsafe { context.CopyResource(&cached_tex, &tex) };
-                    if settle_until.is_some_and(|until| Instant::now() < until) {
+                    if settling {
                         held = Some((session.bounds, cached_srv));
                         glass_trace(format_args!("frame held inside refresh settle window"));
                     } else {
@@ -1126,13 +1254,62 @@ pub(crate) fn dwm_capture_loop(
             if let Some(newest) = held.take() {
                 glass_trace(format_args!("settled frame published"));
                 fresh_desktop = Some(newest);
+                // The settled frame is now the last complete one.
+                std::mem::swap(&mut last_desktop, &mut held_desktop);
             }
         }
 
-        // Composite requested regions on the GPU (SrcOver premultiplied WGC over wallpaper).
-        // Runs before `CropComparison::changed()`, so idle static desktop delivers 0 frames,
-        // wallpaper switches on visible desktop deliver 1 frame, and wallpaper switches under
-        // an opaque window deliver 0 wake-ups.
+        // The window-animation overlay's frames (`OverlayFeed`): a new one, or the feed's end,
+        // draws the crops it reaches again from the last complete desktop frame. Its last frame
+        // stays over them while the visual is still being rebuilt (`keeps_last_feed`).
+        let mut layer_changed = feed_serial != composited_feed_serial;
+        if layer_changed {
+            match &feed {
+                Some(newest) => {
+                    lingering = None;
+                    last_feed = Some(newest.clone());
+                }
+                None => {
+                    if let Some(ended) = last_feed.take() {
+                        lingering = Some((ended, Instant::now()));
+                    }
+                }
+            }
+        }
+        if let Some((_, since)) = &lingering
+            && !keeps_last_feed(
+                since.elapsed(),
+                settle_until.is_some(),
+                refresh_epoch != active_refresh_epoch,
+            )
+        {
+            glass_trace(format_args!("overlay feed: last frame left the crops"));
+            lingering = None;
+            layer_changed = true;
+        }
+        let layer_feed = feed.as_ref().or(lingering.as_ref().map(|(last, _)| last));
+        if let Some(layer_feed) = layer_feed
+            && opened_feed
+                .as_ref()
+                .is_none_or(|opened| !Arc::ptr_eq(&opened.crop, &layer_feed.crop))
+        {
+            opened_feed = OpenedFeed::open(&device, &layer_feed.crop).ok();
+        }
+        let layer = layer_feed.zip(opened_feed.as_ref());
+        // Held while the overlay's frame is drawn into the crops; if the overlay is copying one in
+        // right now, the crops it reaches wait for the next pass.
+        let feed_lock = layer.and_then(|(_, opened)| opened.lock());
+        let mut feed_retry = false;
+        let touched: Vec<ScreenRect> = overlaid_rects
+            .iter()
+            .chain(layer_feed.map_or(&[][..], |f| &f.rects[..]))
+            .copied()
+            .collect();
+
+        // Composite requested regions on the GPU (SrcOver premultiplied WGC over wallpaper, and
+        // the overlay's frame over both). Runs before `CropComparison::changed()`, so idle static
+        // desktop delivers 0 frames, wallpaper switches on visible desktop deliver 1 frame, and
+        // wallpaper switches under an opaque window deliver 0 wake-ups.
         if let Some((bounds, desktop_srv)) = fresh_desktop {
             let output = CaptureOutput {
                 bounds,
@@ -1142,6 +1319,11 @@ pub(crate) fn dwm_capture_loop(
                 let Some(region) = request.and_then(|r| CaptureRegion::new(r, output)) else {
                     continue;
                 };
+                let overlay = layer.and_then(|(f, opened)| opened.layer(f, region.screen, bounds));
+                if overlay.is_some() && feed_lock.is_none() {
+                    feed_retry = true;
+                    continue;
+                }
                 if let Ok(Some(frame)) = lanes[slot].update_composited(
                     (&device, &context),
                     region,
@@ -1154,15 +1336,14 @@ pub(crate) fn dwm_capture_loop(
                             &wallpaper_tex,
                             origin,
                             size,
+                            overlay,
                         )
                     },
                 ) {
                     publish_crop(shared, slot, region.request, frame);
                 }
             }
-        } else if held.is_none()
-            && let (Some(session), Some(cached)) = (&wgc, &last_desktop)
-        {
+        } else if let (Some(session), Some(cached)) = (&wgc, &last_desktop) {
             let output = CaptureOutput {
                 bounds: session.bounds,
                 rotation: 0,
@@ -1171,26 +1352,58 @@ pub(crate) fn dwm_capture_loop(
                 let Some(region) = request.and_then(|r| CaptureRegion::new(r, output)) else {
                     continue;
                 };
-                if (wallpaper_changed || lanes[slot].needs_seed(region))
-                    && let Ok(Some(frame)) = lanes[slot].update_composited(
-                        (&device, &context),
-                        region,
-                        &mut comparison,
-                        |rtv, origin, size| {
-                            wallpaper_compositor.composite(
-                                &context,
-                                rtv,
-                                &cached.srv,
-                                &wallpaper_tex,
-                                origin,
-                                size,
-                            )
-                        },
-                    )
-                {
+                let overlay_moved = layer_changed
+                    && touched
+                        .iter()
+                        .any(|rect| !intersection(*rect, region.screen).is_empty());
+                if !(wallpaper_changed || overlay_moved || lanes[slot].needs_seed(region)) {
+                    continue;
+                }
+                let overlay =
+                    layer.and_then(|(f, opened)| opened.layer(f, region.screen, session.bounds));
+                if overlay.is_some() && feed_lock.is_none() {
+                    feed_retry = true;
+                    continue;
+                }
+                if let Ok(Some(frame)) = lanes[slot].update_composited(
+                    (&device, &context),
+                    region,
+                    &mut comparison,
+                    |rtv, origin, size| {
+                        wallpaper_compositor.composite(
+                            &context,
+                            rtv,
+                            &cached.srv,
+                            &wallpaper_tex,
+                            origin,
+                            size,
+                            overlay,
+                        )
+                    },
+                ) {
                     publish_crop(shared, slot, region.request, frame);
                 }
             }
+        }
+
+        if let Some(lock) = feed_lock {
+            // SAFETY: Submits the draws that read the overlay's frame before letting it go.
+            unsafe { context.Flush() };
+            drop(lock);
+        }
+        if !feed_retry {
+            if layer_changed {
+                glass_trace(format_args!(
+                    "overlay feed serial={feed_serial} {}",
+                    if layer_feed.is_some() {
+                        "drawn"
+                    } else {
+                        "cleared"
+                    }
+                ));
+            }
+            composited_feed_serial = feed_serial;
+            overlaid_rects = layer_feed.map_or_else(Vec::new, |f| f.rects.clone());
         }
 
         // Park at 0.00% CPU and 0.00% GPU until a new WGC frame or client change wakes us.
@@ -1208,13 +1421,21 @@ pub(crate) fn dwm_capture_loop(
                 .as_ref()
                 .and(settle_until)
                 .map(|until| until.saturating_duration_since(Instant::now()));
-            let wait_ms = match (refresh_wait, held_wait) {
-                (None, None) => INFINITE,
-                (a, b) => {
-                    let rem = a.into_iter().chain(b).min().unwrap_or_default();
-                    rem.as_millis().clamp(1, 120) as u32
-                }
-            };
+            // The overlay's last frame leaves the crops when the rebuild settles or at the cap.
+            let linger_wait = lingering.as_ref().map(|(_, since)| {
+                let cap = (*since + FEED_LINGER_MAX).saturating_duration_since(Instant::now());
+                settle_until.map_or(cap, |until| {
+                    cap.min(until.saturating_duration_since(Instant::now()))
+                })
+            });
+            let retry_wait = feed_retry.then_some(Duration::from_millis(1));
+            let wait_ms = refresh_wait
+                .into_iter()
+                .chain(held_wait)
+                .chain(linger_wait)
+                .chain(retry_wait)
+                .min()
+                .map_or(INFINITE, |rem| rem.as_millis().clamp(1, 120) as u32);
             let handles = [wake_event.handle()];
             // SAFETY: `wake_event` stays valid for the lifetime of the loop.
             unsafe {
@@ -1248,6 +1469,41 @@ mod tests {
     };
 
     static BG_COLORREF: AtomicU32 = AtomicU32::new(0x00FF_B400); // Cyan #00B4FF
+
+    #[test]
+    fn the_overlays_last_frame_stays_only_while_the_visual_is_rebuilt_and_never_long() {
+        let ms = Duration::from_millis;
+        assert!(
+            keeps_last_feed(ms(0), true, false),
+            "settling: the desktop under it is stale"
+        );
+        assert!(
+            keeps_last_feed(ms(50), false, true),
+            "a rebuild pending: the same"
+        );
+        assert!(
+            !keeps_last_feed(ms(0), false, false),
+            "the desktop is current: it goes at once"
+        );
+        assert!(
+            !keeps_last_feed(FEED_LINGER_MAX, true, true),
+            "never past the cap"
+        );
+    }
+
+    #[test]
+    fn a_crop_takes_the_part_of_the_overlay_that_covers_most_of_it() {
+        let dock = ScreenRect::new(100, 900, 600, 120);
+        let menu = ScreenRect::new(300, 850, 200, 100);
+        assert_eq!(overlay_part(&[menu, dock], dock), Some(dock));
+        assert_eq!(
+            overlay_part(&[menu, dock], ScreenRect::new(0, 950, 150, 40)),
+            Some(ScreenRect::new(100, 950, 50, 40)),
+            "clipped to the crop"
+        );
+        assert_eq!(overlay_part(&[dock], ScreenRect::new(0, 0, 50, 50)), None);
+        assert_eq!(overlay_part(&[], dock), None, "nothing written");
+    }
 
     #[test]
     fn the_exclusion_list_takes_each_window_once_with_transient_ones_last() {
@@ -1697,6 +1953,73 @@ mod tests {
                 "refresh round {round} published a partial composition: {seen:?}"
             );
         }
+
+        // (e) The window-animation overlay's frames reach the crops through its feed, at once and
+        // with no visual refresh; the feed's end gives the crop back to the desktop (no rebuild
+        // pending, so nothing keeps the last frame).
+        let size = (dock_roi.width as u32, dock_roi.height as u32);
+        let feed = Arc::new(SharedCrop::new(&reader_dev, size, false).expect("feed texture"));
+        let green = vec![0xFF00_FF00u32; (size.0 * size.1) as usize];
+        let mut solid = None;
+        // SAFETY: `green` holds `size.0 * size.1` texels and outlives the call.
+        unsafe {
+            reader_dev
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: size.0,
+                        Height: size.1,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Some(&D3D11_SUBRESOURCE_DATA {
+                        pSysMem: green.as_ptr().cast(),
+                        SysMemPitch: size.0 * 4,
+                        SysMemSlicePitch: 0,
+                    }),
+                    Some(&mut solid),
+                )
+                .expect("solid green");
+        }
+        let solid = solid.expect("solid green");
+        {
+            let _lock = CropLock::acquire(feed.mutex())
+                .expect("feed lock")
+                .expect("feed locked");
+            // SAFETY: Same size and format, under the feed's keyed mutex.
+            unsafe {
+                reader_ctx.CopyResource(feed.texture(), &solid);
+                reader_ctx.Flush();
+            }
+        }
+        pump(250);
+        let _ = dock_cap.with_frame(true, |_| {});
+        let fed_at = Instant::now();
+        dock_cap
+            .source()
+            .feed_overlay(&feed, (dock_roi.x, dock_roi.y), vec![dock_roi]);
+        assert_eq!(
+            wait_for_center(&dock_cap, reader, (0, 255, 0), Duration::from_millis(500)),
+            Some((0, 255, 0)),
+            "the overlay's frame reaches the crop through its feed"
+        );
+        assert!(
+            fed_at.elapsed() < Duration::from_millis(150),
+            "the overlay's frame reaches the crop at once, not after a rebuild: {:?}",
+            fed_at.elapsed()
+        );
+        dock_cap.source().end_overlay_feed();
+        assert_eq!(
+            wait_for_center(&dock_cap, reader, (255, 0, 0), Duration::from_millis(600)),
+            Some((255, 0, 0)),
+            "the feed's end gives the crop back to the desktop"
+        );
     }
 
     /// Known issue: a second shared-visual capture started in the same process after the first
@@ -1864,7 +2187,9 @@ mod tests {
                 (&device, &context),
                 region,
                 comparison,
-                |rtv, origin, size| compositor.composite(&context, rtv, &fg.srv, wp, origin, size),
+                |rtv, origin, size| {
+                    compositor.composite(&context, rtv, &fg.srv, wp, origin, size, None)
+                },
             )
             .expect("update_composited")
         };
@@ -1922,5 +2247,100 @@ mod tests {
             run_pass(&mut lane, &mut comparison, &fg_opaque_red, &wp_blue).is_none(),
             "wallpaper change under an opaque window must not wake UI"
         );
+    }
+
+    #[test]
+    fn the_overlays_frame_is_drawn_over_the_desktop_only_where_it_covers_the_crop() {
+        let Some((device, context)) = DCompContext::create_hardware(None) else {
+            return;
+        };
+        let compositor = WallpaperCompositor::new(&device).expect("WallpaperCompositor");
+        let mut comparison = CropComparison::new(&device).expect("CropComparison");
+        let mut lane = CropLane::default();
+        let bgra = |r: u8, g: u8, b: u8, a: u8| u32::from_be_bytes([a, r, g, b]);
+        // A 32 x 32 crop at (12, 8): its centre is desktop texel (28, 24).
+        let region = CaptureRegion::new(
+            crate::dock_capture::CaptureRequest {
+                hwnd: 0,
+                generation: 1,
+                requested: ScreenRect::new(12, 8, 32, 32),
+                capacity: (32, 32),
+            },
+            CaptureOutput {
+                bounds: ScreenRect::new(0, 0, 64, 64),
+                rotation: 0,
+            },
+        )
+        .expect("region");
+        let wallpaper =
+            create_immutable_bgra_srv(&device, 64, 64, &vec![bgra(40, 120, 220, 255); 64 * 64])
+                .expect("wallpaper");
+        let desktop =
+            create_immutable_bgra_srv(&device, 64, 64, &vec![bgra(255, 0, 0, 255); 64 * 64])
+                .expect("desktop");
+        // The overlay's frame: half-transparent premultiplied blue on its left half, opaque green
+        // on its right half.
+        let frame: Vec<u32> = (0..64 * 64)
+            .map(|i| {
+                if i % 64 < 32 {
+                    bgra(0, 0, 100, 128)
+                } else {
+                    bgra(0, 255, 0, 255)
+                }
+            })
+            .collect();
+        let overlay = create_immutable_bgra_srv(&device, 64, 64, &frame).expect("overlay");
+        let layer = |rect: [i32; 4], origin: [i32; 2]| OverlayLayer {
+            srv: &overlay.srv,
+            rect,
+            origin,
+        };
+        let cases = [
+            (
+                layer([12, 8, 44, 40], [0, 0]),
+                (127, 0, 100),
+                "half-transparent over the desktop (premultiplied)",
+            ),
+            (
+                layer([12, 8, 44, 40], [-10, 0]),
+                (0, 255, 0),
+                "read at its own texels: (28, 24) is its (38, 24)",
+            ),
+            (
+                layer([12, 8, 20, 40], [0, 0]),
+                (255, 0, 0),
+                "not drawn outside where it covers",
+            ),
+        ];
+        for (overlay, want, why) in cases {
+            let frame = lane
+                .update_composited(
+                    (&device, &context),
+                    region,
+                    &mut comparison,
+                    |rtv, origin, size| {
+                        compositor.composite(
+                            &context,
+                            rtv,
+                            &desktop.srv,
+                            &wallpaper,
+                            origin,
+                            size,
+                            Some(overlay),
+                        )
+                    },
+                )
+                .expect("update_composited")
+                .expect("a changed crop publishes");
+            let (r, g, b, a) = read_center_rgba(&device, &context, &frame.crop, 32, 32);
+            assert_eq!(a, 255, "{why}");
+            assert!(
+                (i32::from(r) - want.0).abs() <= 1
+                    && (i32::from(g) - want.1).abs() <= 1
+                    && (i32::from(b) - want.2).abs() <= 1,
+                "{why}: got {:?}, want {want:?}",
+                (r, g, b)
+            );
+        }
     }
 }

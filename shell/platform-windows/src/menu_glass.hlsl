@@ -12,6 +12,9 @@ cbuffer MenuGlass : register(b0) {
     float4 bead;       // unified liquid pearl inside/detaching from neck: center.xy, radius, unused
     float4 optics;     // IOR, refraction multiplier, bevel width (DIPs), dispersion
     float4 material;   // saturation, rim, shadow, adaptive mode
+    float4 tiles_info; // tile count (0: the single `body`), blend radius (px), one sheet (0..1), sheet radius (px)
+    float4 tiles[12];  // per tile: center.xy, half-size.xy
+    float4 tile_fx[12]; // per tile: corner radius, lift (0..1), unused, unused
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -108,6 +111,69 @@ float menu_distance(float2 p, out float2 normal) {
     return d;
 }
 
+// Separate glass pieces (a Control Center's modules), each its own lens: the nearest piece gives
+// the distance, its normal and its shape, so every piece refracts, shades and casts its own shadow.
+// As they pour out of one droplet (or gather back into it), `tiles_info.y` > 0 melts the pieces
+// within that many pixels of each other into one liquid, with bridges that stretch and pinch off,
+// and `tiles_info.z` > 0 morphs them toward one sheet over all of them: a rounded rectangle with
+// `tiles_info.w`-pixel corners, shaped and lit as one piece of glass.
+float tiles_distance(float2 p, out float2 normal, out float4 shape, out float lift) {
+    float best = 1.0e6;
+    normal = float2(0.0, -1.0);
+    shape = tiles[0];
+    lift = 0.0;
+    float blend = tiles_info.y;
+    float merged = 1.0e6;
+    float2 merged_n = normal;
+    int count = (int)tiles_info.x;
+    [loop] for (int i = 0; i < 12; i++) {
+        if (i >= count) {
+            break;
+        }
+        float4 tile = tiles[i];
+        float2 n;
+        float d = rounded_distance(p - tile.xy, tile.zw, tile_fx[i].x, true, n);
+        if (d < best) {
+            best = d;
+            normal = n;
+            shape = tile;
+            lift = tile_fx[i].y;
+        }
+        if (blend > 0.05) {
+            merged = smin_with_normal(merged, merged_n, d, n, blend, merged_n);
+        }
+    }
+    float dist = best;
+    if (blend > 0.05) {
+        // Pieces piled on one another swell no more than two merging would.
+        normal = merged_n;
+        dist = max(merged, best - 0.25 * blend);
+    }
+    float sheet = saturate(tiles_info.z);
+    if (sheet > 0.001) {
+        // One sheet over all the pieces, shaped and lit as one, so neither its outline nor its
+        // light shows where the pieces meet.
+        float2 lo = float2(1.0e6, 1.0e6);
+        float2 hi = float2(-1.0e6, -1.0e6);
+        [loop] for (int j = 0; j < 12; j++) {
+            if (j >= count) {
+                break;
+            }
+            lo = min(lo, tiles[j].xy - tiles[j].zw);
+            hi = max(hi, tiles[j].xy + tiles[j].zw);
+        }
+        float4 whole = float4((lo + hi) * 0.5, (hi - lo) * 0.5);
+        float2 whole_n;
+        float whole_d = rounded_distance(
+            p - whole.xy, whole.zw, min(tiles_info.w, min(whole.z, whole.w)), true, whole_n);
+        dist = lerp(dist, whole_d, sheet);
+        float2 n = lerp(normal, whole_n, sheet);
+        normal = n * rsqrt(max(dot(n, n), 0.0001));
+        shape = lerp(shape, whole, sheet);
+    }
+    return dist;
+}
+
 float3 sample_desktop(float2 p) {
     float2 q = clamp(p - crop.xy, 0.5, crop.zw - 0.5);
     if (sampling.z == 1.0) {
@@ -146,7 +212,15 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     float standard_menu = morph_fx.x > 0.0 ? saturate(morph_fx.w) : 0.0;
     float dock_lip_y = stem.y;
     float2 normal;
-    float d = menu_distance(p, normal);
+    float4 shape = body;
+    float lift = 0.0;
+    float d;
+    // An `if`, not `?:`: HLSL's conditional runs both sides, and `tiles_distance` writes `shape`.
+    if (tiles_info.x > 0.5) {
+        d = tiles_distance(p, normal, shape, lift);
+    } else {
+        d = menu_distance(p, normal);
+    }
 
     // One continuous, spatially and temporally smooth optical material field across the entire
     // unified liquid mass (body, neck, capillary meniscus, and pearl) — zero material jumps!
@@ -188,7 +262,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             float bend = (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
             // Smoothly scale optical ray travel with local droplet thickness so small pearls and
             // narrow necks refract proportionally with clean, jewel-like clarity (no dark core).
-            float size_scale = saturate(min(body.z, body.w) / (34.0 * dpi));
+            float size_scale = saturate(min(shape.z, shape.w) / (34.0 * dpi));
             float ray_scale = lerp(0.58, 1.0, lerp(size_scale, 1.0, y_cont));
             float2 offset = -normal * bend * (38.0 * dpi * ray_scale * optics.y);
             float2 center = p + offset;
@@ -197,6 +271,9 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // toward the Dock's crystal clarity as the droplet emerges or re-absorbs.
             float base_blur = lerp(dark ? 2.8 : 3.8, dark ? 3.8 : 4.6, standard_menu);
             float blur = lerp(base_blur, 0.50, edge2) * dpi * lerp(0.45, 1.0, frost_mix) * geometry.z;
+            // Control Center's modules are thicker glass than a menu: more frost behind their
+            // labels, as macOS draws them.
+            blur *= tiles_info.x > 0.5 ? 1.7 : 1.0;
             float2 d_in = float2(0.48, 0.48) * blur;
             float3 middle = sample_desktop(center);
             float3 ring_in = sample_desktop(center + float2( d_in.x,  d_in.y))
@@ -252,6 +329,12 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                     float3 dark_card = float3(0.115, 0.120, 0.138);
                     color = lerp(color, dark_card, 0.34 * standard_menu * frost_mix);
                 }
+                if (tiles_info.x > 0.5) {
+                    // Control Center's white labels stay legible over a bright backdrop: the
+                    // brighter the glass would be, the more it settles toward deep frosted gray.
+                    float bright = smoothstep(0.16, 0.72, dot(color, weights));
+                    color = lerp(color, float3(0.10, 0.105, 0.12), 0.58 * bright * frost_mix);
+                }
             } else {
                 // Boost vibrancy and apply a clean optical transmission lift so dark/mid
                 // backdrops stay responsive and translucent instead of flattening into gray.
@@ -277,11 +360,22 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 float frost = saturate(lerp(0.12, lerp(dock_frost, finder_frost, standard_menu), frost_mix)
                     + 0.13 * dark_backdrop * (1.0 - 0.5 * edge2) * frost_mix
                     + (tint_delta * 0.86 - adaptive * tint.a * 0.45) * frost_mix);
+                bool tiled = tiles_info.x > 0.5;
+                if (tiled) {
+                    // Control Center's modules are the Dock's clear glass, not a menu's paper:
+                    // the backdrop's colour shows through with only a light frost, clearer still
+                    // toward the curved rim, so the pieces read as thick lenses with depth.
+                    float clear_frost = lerp(0.24, 0.10, edge2 * edge);
+                    frost = saturate(lerp(0.10, clear_frost, frost_mix)
+                        + 0.18 * dark_backdrop * (1.0 - 0.5 * edge2) * frost_mix
+                        + tint_delta * 0.86 * frost_mix);
+                    lifted = lerp(vivid, sqrt(max(vivid, 0.0)), 0.12);
+                }
                 color = lerp(lifted, ice_frost, frost);
 
                 // Curved studio softbox reflection computed smoothly over the unified liquid mass
                 // so illumination flows continuously across body, neck, meniscus, and pearl.
-                float2 u_cap = clamp((p - body.xy) / max(body.zw, 22.0 * dpi), -1.15, 1.15);
+                float2 u_cap = clamp((p - shape.xy) / max(shape.zw, 22.0 * dpi), -1.15, 1.15);
                 float diag_tl = u_cap.x * 0.56 + u_cap.y * 0.83;
                 float curved_arc = diag_tl + 0.28 * (u_cap.x * u_cap.x - 0.35)
                     + 0.14 * (u_cap.y * u_cap.y);
@@ -303,8 +397,17 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                     * lerp(0.35, 1.0, frost_mix);
                 color = lerp(color, studio_tint, saturate(studio_light * material.y));
                 color = lerp(color, ice_edge_tint, saturate(fresnel_bevel * lerp(0.65, 1.0, frost_mix) * material.y));
+                if (tiled) {
+                    // Only where the backdrop is too dark for black labels does the clear glass
+                    // frost up, as macOS's adaptive glass does: bright backdrops stay untouched.
+                    float dim = 1.0 - smoothstep(0.40, 0.74, dot(color, weights));
+                    color = lerp(color, ice_frost, 0.62 * dim * frost_mix);
+                }
             }
         }
+
+        // A lifted piece (hovered or pressed) catches more light, as glass raised toward the eye.
+        color = lerp(color, float3(1.0, 1.0, 1.0), lift * (dark ? 0.10 : 0.22));
 
         // Two-layer thick-glass edge optics unified across the entire liquid surface.
         float across = dot(normal, lighting.xy);
@@ -317,7 +420,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float rim_t = saturate(1.0 - depth / (dark ? 1.50 : 1.55));
         float rim_wire = pow(rim_t, 0.78);
         float corner_peak = diag4 * (0.50 + 0.50 * corner) * opp_balance;
-        float outer_gloss = (dark ? 1.0 : 1.32) * ((dark ? 0.26 : 0.46) + corner_peak) * rim_wire;
+        float outer_gloss = (dark ? 1.0 : 1.32) * ((dark ? 0.26 : 0.46) + corner_peak) * rim_wire
+            * (1.0 + 0.8 * lift);
 
         float caustic_t = saturate(1.0 - abs(depth - 5.6) / 4.4);
         float caustic_bell = caustic_t * caustic_t * (3.0 - 2.0 * caustic_t);

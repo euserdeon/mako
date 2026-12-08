@@ -39,10 +39,10 @@ use windows::core::{PCWSTR, s, w};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::CaptureSource;
 use crate::dock_glass::{blob_bytes, compile_source};
-use crate::probe_dwm_visual::capture_log;
 use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
 
 use super::capture::{GpuTexture, extended_frame_bounds, is_window_cloaked};
+use super::glass_feed::GlassFeed;
 
 /// `Send`-safe cancellation token mirroring `ActivationContext::{latest, id}` (B2).
 #[derive(Clone)]
@@ -152,6 +152,15 @@ impl AnimKind {
     }
 }
 
+/// What the Dock's glass saw behind itself before a window came forward (`ScaleActivate`), from
+/// its own capture, so without the Dock: drawn in the screen copy's hole under the glass.
+#[derive(Clone)]
+pub(crate) struct GlassPatch {
+    pub(crate) tex: GpuTexture,
+    /// Where it covers, in screen pixels.
+    pub(crate) rect: ScreenRect,
+}
+
 pub(crate) struct ActiveAnimation {
     pub(crate) hwnd: isize,
     pub(crate) kind: AnimKind,
@@ -166,6 +175,8 @@ pub(crate) struct ActiveAnimation {
     pub(crate) secondary_attached_at: Option<Instant>,
     pub(crate) backdrop_tex: Option<GpuTexture>,
     pub(crate) backdrop_rect: ScreenRect,
+    /// Fills the backdrop's hole under the Dock's glass (`hole_rect`); `None` leaves it clear.
+    pub(crate) glass_patch: Option<GlassPatch>,
     /// Optional Genie Restore handoff state machine (B4).
     pub(crate) activation: Option<ActivationToken>,
     pub(crate) on_restore: Option<Box<dyn FnOnce() + Send>>,
@@ -300,12 +311,26 @@ struct AnimParamsCb {
     extra: [f32; 4],
     /// x, y, w, h (screen px) where the backdrop is not drawn; w = 0: nowhere.
     hole_rect: [f32; 4],
+    /// x, y, w, h (screen px) the glass patch covers inside the hole; w = 0: none.
+    patch_rect: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AnimParamsCb>() == 144);
+const _: () = assert!(size_of::<AnimParamsCb>() == 160);
 
 /// Margin kept clear of a screen copy around the Dock's glass (its edge and shadow).
 const SHELL_GLASS_MARGIN: i32 = 6;
+
+/// The part of a screen copy left out under the Dock's glass: the glass and its margin.
+pub(crate) fn shell_glass_hole(glass: ScreenRect) -> Option<ScreenRect> {
+    (!glass.is_empty()).then(|| {
+        ScreenRect::new(
+            glass.x - SHELL_GLASS_MARGIN,
+            glass.y - SHELL_GLASS_MARGIN,
+            glass.width + 2 * SHELL_GLASS_MARGIN,
+            glass.height + 2 * SHELL_GLASS_MARGIN,
+        )
+    })
+}
 
 /// Scale an activation starts from: a maximized window moves less, as on macOS.
 const ACTIVATE_START_SCALE: f32 = 0.935;
@@ -654,16 +679,21 @@ impl GpuAnimPipeline {
             // A screen copy has the Dock in it, which sits above the overlay: drawn there, the
             // Dock's glass (which sees the overlay) would show a copy of the Dock behind itself.
             // Left out, it sees what is really behind it.
-            hole_rect: if anim.kind == AnimKind::ScaleActivate && !self.shell_glass.is_empty() {
-                let g = self.shell_glass;
-                [
-                    (g.x - SHELL_GLASS_MARGIN) as f32,
-                    (g.y - SHELL_GLASS_MARGIN) as f32,
-                    (g.width + 2 * SHELL_GLASS_MARGIN) as f32,
-                    (g.height + 2 * SHELL_GLASS_MARGIN) as f32,
-                ]
-            } else {
-                [0.0; 4]
+            hole_rect: match shell_glass_hole(self.shell_glass) {
+                Some(h) if anim.kind == AnimKind::ScaleActivate => {
+                    [h.x as f32, h.y as f32, h.width as f32, h.height as f32]
+                }
+                _ => [0.0; 4],
+            },
+            // The hole shows what the glass saw there before, when it was copied in time.
+            patch_rect: match &anim.glass_patch {
+                Some(p) if anim.kind == AnimKind::ScaleActivate && !p.rect.is_empty() => [
+                    p.rect.x as f32,
+                    p.rect.y as f32,
+                    p.rect.width as f32,
+                    p.rect.height as f32,
+                ],
+                _ => [0.0; 4],
             },
         };
 
@@ -703,7 +733,13 @@ impl GpuAnimPipeline {
                 context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
                 // The pixel shader reads `hole_rect`.
                 context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-                context.PSSetShaderResources(2, Some(&[Some(bg.srv.clone())]));
+                context.PSSetShaderResources(
+                    2,
+                    Some(&[
+                        Some(bg.srv.clone()),
+                        anim.glass_patch.as_ref().map(|p| p.tex.srv.clone()),
+                    ]),
+                );
                 context.Draw(4, 0);
             }
 
@@ -733,7 +769,7 @@ impl GpuAnimPipeline {
             );
             context.DrawIndexed(GRID_INDICES as u32, 0, 0);
 
-            context.PSSetShaderResources(0, Some(&[None, None, None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
             context.OMSetRenderTargets(None, None);
         }
     }
@@ -753,19 +789,26 @@ pub(crate) struct OverlayRenderer {
     hidden_at: Option<Instant>,
     idle_since: Option<Instant>,
     anims: [Option<ActiveAnimation>; MAX_CONCURRENT_ANIMS],
-    /// The capture behind the Dock's glass (`sync_glass_exclusion`).
+    /// The capture behind the Dock's glass. The overlay stays out of it (`set_glass_capture`).
     glass_capture: Option<CaptureSource>,
-    /// Whether the overlay is left out of that capture now.
-    glass_excluded: bool,
+    /// Hands each frame to that capture instead, as it is drawn.
+    glass_feed: GlassFeed,
 }
 
-/// How long a Genie's first frame waits for the Dock's capture to leave the overlay out. The
-/// capture worker commits it within a frame or two; past this the Genie starts regardless.
-const GLASS_EXCLUSION_WAIT: Duration = Duration::from_millis(40);
+/// The screen copy held for an app opening from the Dock (`take_launch_cover`).
+pub(crate) struct LaunchCover {
+    pub(crate) screen: GpuTexture,
+    /// Where it covers.
+    pub(crate) rect: ScreenRect,
+    /// The overlay's monitor.
+    pub(crate) monitor: ScreenRect,
+    /// What the Dock's glass saw under itself before (`GlassPatch`).
+    pub(crate) glass_patch: Option<GlassPatch>,
+}
 
-/// Whether the Dock's glass must not see the overlay: a Genie goes into (or comes out of) the
-/// Dock itself, and seeing it again in the glass behind the icons reads as a glitch. Every other
-/// animation stays visible in the glass, as anything on the desktop is.
+/// Whether the Dock's glass must not see the overlay's frames: a Genie goes into (or comes out
+/// of) the Dock itself, and seeing it again in the glass behind the icons reads as a glitch.
+/// Every other animation reaches the glass (`GlassFeed`), as anything on the desktop does.
 pub(crate) fn hides_from_dock_glass<'a>(kinds: impl IntoIterator<Item = &'a AnimKind>) -> bool {
     kinds
         .into_iter()
@@ -797,33 +840,36 @@ impl OverlayRenderer {
             idle_since: None,
             anims: std::array::from_fn(|_| None),
             glass_capture: None,
-            glass_excluded: false,
+            glass_feed: GlassFeed::new(),
         })
     }
 
-    /// The capture behind the Dock's glass, if the Dock has one.
+    /// The capture behind the Dock's glass, if the Dock has one. The overlay is left out of it
+    /// for good (DWM's shared visual would take it in only when rebuilt, each rebuild stalling
+    /// the glass): its frames reach the glass through `glass_feed` as they are drawn.
     pub(crate) fn set_glass_capture(&mut self, source: Option<CaptureSource>) {
+        let same = match (&self.glass_capture, &source) {
+            (Some(current), Some(next)) => current.same_as(next),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.glass_feed.end(self.glass_capture.as_ref());
+        if let Some(source) = &source {
+            source.set_transient_excluded(&[self.overlay_hwnd.0 as isize], Duration::ZERO);
+        }
         self.glass_capture = source;
     }
 
-    /// Leaves the overlay out of the Dock's capture while a Genie is on it and puts it back
-    /// after. `wait` bounds how long to wait for the capture to commit leaving it out (a Genie's
-    /// first frame must not reach the glass).
-    fn sync_glass_exclusion(&mut self, wait: Duration) {
-        let want = hides_from_dock_glass(self.anims.iter().flatten().map(|a| &a.kind));
-        if want == self.glass_excluded {
-            return;
-        }
-        let Some(source) = &self.glass_capture else {
-            return;
-        };
-        self.glass_excluded = want;
-        let overlay = [self.overlay_hwnd.0 as isize];
-        let list: &[isize] = if want { &overlay } else { &[] };
-        let committed = source.set_transient_excluded(list, if want { wait } else { Duration::ZERO });
-        if want && !committed {
-            capture_log("win_anim: the Dock's capture did not leave the Genie out in time");
-        }
+    pub(crate) fn glass_capture(&self) -> Option<&CaptureSource> {
+        self.glass_capture.as_ref()
+    }
+
+    /// Where a screen copy is left out under the Dock's glass now (`hole_rect`), if anywhere.
+    pub(crate) fn shell_glass_hole(&self) -> Option<ScreenRect> {
+        shell_glass_hole(self.pipeline.shell_glass)
     }
 
     pub(crate) fn dcomp(&self) -> &DCompContext {
@@ -899,15 +945,18 @@ impl OverlayRenderer {
 
     /// Takes the screen copy held for an app opening from the Dock, leaving the overlay up so
     /// the caller can put the opening animation in its place without a gap.
-    /// Returns `(hwnd it was put up for, screen copy, where it covers, overlay monitor)`.
-    pub(crate) fn take_launch_cover(&mut self) -> Option<(isize, GpuTexture, ScreenRect, ScreenRect)> {
+    pub(crate) fn take_launch_cover(&mut self) -> Option<LaunchCover> {
         let slot = self.anims.iter_mut().find(|slot| {
             slot.as_ref()
                 .is_some_and(|a| a.hold.is_some_and(|h| h.watch == HoldWatch::Launch))
         })?;
         let anim = slot.take()?;
-        let backdrop = anim.backdrop_tex?;
-        Some((anim.hwnd, backdrop, anim.backdrop_rect, anim.monitor_bounds))
+        Some(LaunchCover {
+            screen: anim.backdrop_tex?,
+            rect: anim.backdrop_rect,
+            monitor: anim.monitor_bounds,
+            glass_patch: anim.glass_patch,
+        })
     }
 
     /// Whether a launch cover is up.
@@ -926,8 +975,7 @@ impl OverlayRenderer {
     }
 
     /// Takes the overlay off screen before a GDI copy of the screen, which would otherwise have
-    /// it in (it is not excluded from capture, so the Dock's glass sees animations). Returns
-    /// `false`, leaving it up, while an animation is still on it.
+    /// it in. Returns `false`, leaving it up, while an animation is still on it.
     pub(crate) fn ready_for_screen_copy(&mut self) -> bool {
         if self.has_active() {
             return false;
@@ -1043,7 +1091,6 @@ impl OverlayRenderer {
         anim.started = true;
         anim.started_at = now;
         self.push_animation(anim);
-        self.sync_glass_exclusion(GLASS_EXCLUSION_WAIT);
         let bounds = self.active_overlay_bounds()?;
         let need_show = !self.visible || self.surface_bounds != bounds;
 
@@ -1109,6 +1156,14 @@ impl OverlayRenderer {
             );
         }
 
+        let shown_to_glass = !hides_from_dock_glass(self.anims.iter().flatten().map(|a| &a.kind));
+        self.glass_feed.copy(
+            (self.dcomp.device(), self.dcomp.immediate_context()),
+            &backbuffer,
+            self.surface_bounds,
+            self.glass_capture.as_ref(),
+            shown_to_glass,
+        );
         drop(rtv);
         drop(backbuffer);
 
@@ -1123,6 +1178,8 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return None;
         }
+        self.glass_feed
+            .publish(self.glass_capture.as_ref(), self.surface_bounds);
         // Frame 0 starts the count: the gap to the first moving frame is part of the motion.
         PRESENTS.swap(0, Ordering::Relaxed);
         WORST_PRESENT_GAP_US.store(0, Ordering::Relaxed);
@@ -1365,10 +1422,6 @@ impl OverlayRenderer {
             return report;
         };
 
-        // A Genie that just finished while another animation goes on gives the overlay back to
-        // the Dock's glass (one that started without frame 0 takes it out).
-        self.sync_glass_exclusion(Duration::ZERO);
-
         // Pass 2: Draw & present active slots.
         let need_show = !self.visible || self.surface_bounds != bounds;
         if !self.ensure_surface(bounds) {
@@ -1425,6 +1478,14 @@ impl OverlayRenderer {
             }
         }
 
+        let shown_to_glass = !hides_from_dock_glass(self.anims.iter().flatten().map(|a| &a.kind));
+        self.glass_feed.copy(
+            (self.dcomp.device(), self.dcomp.immediate_context()),
+            &backbuffer,
+            self.surface_bounds,
+            self.glass_capture.as_ref(),
+            shown_to_glass,
+        );
         drop(rtv);
         drop(backbuffer);
 
@@ -1433,6 +1494,8 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return report;
         }
+        self.glass_feed
+            .publish(self.glass_capture.as_ref(), self.surface_bounds);
         PRESENTS.fetch_add(1, Ordering::Relaxed);
         note_present();
 
@@ -1520,6 +1583,8 @@ impl OverlayRenderer {
     }
 
     fn hide_overlay(&mut self) {
+        // The glass keeps the last frame until its capture has the desktop as it is after it.
+        self.glass_feed.end(self.glass_capture.as_ref());
         if self.visible {
             if let Some(surface) = &self.surface
                 && let Ok(bb) = surface.backbuffer()
@@ -1553,12 +1618,11 @@ impl OverlayRenderer {
         if self.idle_since.is_none() {
             self.idle_since = Some(Instant::now());
         }
-        // Off screen now: the Dock's glass may see the overlay again.
-        self.sync_glass_exclusion(Duration::ZERO);
     }
 
     fn release_surface(&mut self) {
         self.surface = None;
+        self.glass_feed.release();
         self.idle_since = None;
     }
 }
@@ -1839,6 +1903,7 @@ mod tests {
             secondary_attached_at: None,
             backdrop_tex: None,
             backdrop_rect: ScreenRect::default(),
+            glass_patch: None,
             activation: None,
             on_restore: None,
             restore_fired: false,
@@ -1880,6 +1945,7 @@ mod tests {
             secondary_attached_at: None,
             backdrop_tex: None,
             backdrop_rect: ScreenRect::default(),
+            glass_patch: None,
             activation: None,
             on_restore: None,
             restore_fired: false,
@@ -1912,6 +1978,7 @@ mod tests {
             secondary_attached_at: None,
             backdrop_tex: None,
             backdrop_rect: ScreenRect::default(),
+            glass_patch: None,
             activation: None,
             on_restore: None,
             restore_fired: false,
@@ -1947,6 +2014,7 @@ mod tests {
             secondary_attached_at: None,
             backdrop_tex: None,
             backdrop_rect: ScreenRect::default(),
+            glass_patch: None,
             activation: None,
             on_restore: None,
             restore_fired: false,
@@ -2089,6 +2157,7 @@ mod tests {
             secondary_attached_at: None,
             backdrop_tex: Some(screen),
             backdrop_rect: overlay,
+            glass_patch: None,
             activation: None,
             on_restore: None,
             restore_fired: true,
@@ -2117,6 +2186,79 @@ mod tests {
             pixels[((278 - overlay.y) * overlay.width + (150 - overlay.x)) as usize],
             0xFF40_6080,
             "with no Dock known the copy is whole"
+        );
+    }
+
+    #[test]
+    fn the_docks_glass_keeps_what_it_saw_while_a_window_comes_forward() {
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let mut pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+
+        let overlay = ScreenRect::new(100, 200, 96, 96);
+        let now = Instant::now();
+        // The glass saw green behind it before the click; the screen copy has the Dock in it.
+        let patch_rect = ScreenRect::new(124, 264, 52, 28);
+        let mut anim = ActiveAnimation {
+            hwnd: 0x1234,
+            kind: AnimKind::ScaleActivate,
+            started: true,
+            started_at: now,
+            duration: AnimKind::ScaleActivate.duration(),
+            monitor_bounds: overlay,
+            src_rect: ScreenRect::new(110, 210, 8, 8),
+            dst_rect: ScreenRect::new(110, 210, 8, 8),
+            primary_tex: test_texture(device, 8, 8, &[0xFFFF_FFFF; 64]),
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(test_texture(device, 96, 96, &vec![0xFF40_6080; 96 * 96])),
+            backdrop_rect: overlay,
+            glass_patch: Some(GlassPatch {
+                tex: test_texture(device, 52, 28, &vec![0xFF00_C000; 52 * 28]),
+                rect: patch_rect,
+            }),
+            activation: None,
+            on_restore: None,
+            restore_fired: true,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+        pipeline.shell_glass = ScreenRect::new(130, 270, 40, 16);
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
+        let at =
+            |x: i32, y: i32| pixels[((y - overlay.y) * overlay.width + (x - overlay.x)) as usize];
+
+        assert_eq!(
+            at(150, 278),
+            0xFF00_C000,
+            "under the glass: what it saw before"
+        );
+        assert_eq!(at(124, 264), 0xFF00_C000, "across the whole hole");
+        assert_eq!(at(150, 240), 0xFF40_6080, "the screen copy everywhere else");
+
+        // The Dock's glass has moved since (sliding away): beyond the patch the hole stays clear.
+        pipeline.shell_glass = ScreenRect::new(130, 270, 60, 16);
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
+        let at =
+            |x: i32, y: i32| pixels[((y - overlay.y) * overlay.width + (x - overlay.x)) as usize];
+        assert_eq!(at(150, 278), 0xFF00_C000);
+        assert_eq!(at(185, 278), 0, "past the patch the real screen shows");
+
+        // Without a patch the hole is clear, as before.
+        anim.glass_patch = None;
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
+        assert_eq!(
+            pixels[((278 - overlay.y) * overlay.width + (150 - overlay.x)) as usize],
+            0
         );
     }
 
@@ -2163,6 +2305,7 @@ mod tests {
             secondary_attached_at: None,
             backdrop_tex: None,
             backdrop_rect: ScreenRect::default(),
+            glass_patch: None,
             activation: None,
             on_restore: None,
             restore_fired: false,

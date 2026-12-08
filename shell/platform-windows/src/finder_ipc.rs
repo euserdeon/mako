@@ -7,8 +7,9 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use shell_ipc::{
-    DockMessage, FinderMessage, SettingsMessage, decode_line, default_dock_pipe_name,
-    default_pipe_name, default_settings_pipe_name, encode_line,
+    CalendarMessage, DockMessage, FinderMessage, SettingsMessage, decode_line,
+    default_calendar_pipe_name, default_dock_pipe_name, default_pipe_name,
+    default_settings_pipe_name, encode_line,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, WAIT_OBJECT_0,
@@ -258,6 +259,32 @@ impl SettingsIpcServer {
     ) -> Option<Self> {
         let server = PipeServer::start("mako-settings-ipc", pipe_name, move |line, _| {
             if let Ok(msg) = decode_line::<SettingsMessage>(line) {
+                let _ = tx.send(msg);
+                wake.wake();
+            }
+        })?;
+        Some(Self { _server: server })
+    }
+}
+
+/// Background named-pipe server listening on `\\.\pipe\mako-calendar-<user>` for the
+/// Calendar app (single-instance focus, "show this day" from the top bar, appearance changes).
+pub struct CalendarIpcServer {
+    _server: PipeServer,
+}
+
+impl CalendarIpcServer {
+    pub fn start(tx: Sender<CalendarMessage>, wake: SettingsWakeHandle) -> Option<Self> {
+        Self::start_on_pipe(default_calendar_pipe_name(), tx, wake)
+    }
+
+    pub fn start_on_pipe(
+        pipe_name: String,
+        tx: Sender<CalendarMessage>,
+        wake: SettingsWakeHandle,
+    ) -> Option<Self> {
+        let server = PipeServer::start("mako-calendar-ipc", pipe_name, move |line, _| {
+            if let Ok(msg) = decode_line::<CalendarMessage>(line) {
                 let _ = tx.send(msg);
                 wake.wake();
             }

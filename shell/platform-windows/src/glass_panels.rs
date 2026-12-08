@@ -12,59 +12,65 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use shell_core::{
-    BatteryStatus, CalendarMonth, ControlCenterState, DockTheme, DockThemeMode, Language,
-    LanguagePreference, MenuBarConfig, NetworkKind, NetworkStatus, PowerMode, ScreenRect,
-    SpotlightItem, SpotlightItemKind, TopBarItemId, evaluate_calculator_expr,
-    format_calendar_heading, format_remaining_time, fuzzy_score, ui_strings,
+    BatteryStatus, CalendarMonth, ControlCenterState, DockTheme, DockThemeMode, IconBitmap,
+    Language, NetworkKind, NetworkStatus, PowerMode, ScreenRect, SpotlightItem, SpotlightItemKind,
+    TopBarItemId, evaluate_calculator_expr, format_calendar_heading, format_remaining_time,
+    fuzzy_score, ui_strings,
 };
-use shell_ui::{AnchorPlacement, compute_menu_origin};
-use tidal_glass::math::Vec2;
-use tidal_glass::tidal_glass::GlassShape;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use shell_ui::{AnchorPlacement, RectF, compute_menu_origin};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, GetDC, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS,
-    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, ValidateRect,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
+    HDC, HGDIOBJ, ReleaseDC, SelectObject, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_DOWN, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CHAR, WM_CLOSE,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostQuitMessage,
+    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::w;
 
 use crate::dock_capture::CaptureSource;
-use crate::glass_menu::GlassBackdropContext;
-use crate::glass_menu::gpu::{MenuMaterial, MenuShader};
+use crate::glass_menu::gpu::{GlassTile, MAX_GLASS_TILES, MenuMaterial, MenuShader, TileFlow};
+use crate::glass_menu::{
+    CLOSE_FADE_DURATION, GlassBackdropContext, LiquidMorphFrame, OPEN_FADE_DURATION,
+    WM_APP_DISMISS_POPUP, close_fade_alpha, compute_fade_morph_frame, open_fade_alpha,
+    park_foreground_for_next_popup,
+};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
-    draw_battery_icon, draw_mako_shark_icon, draw_search_icon, draw_wifi_arcs, plot_ink_pixel,
-    premul_argb, sd_rounded_box, sd_segment,
+    blend_over, draw_battery_icon, draw_mako_shark_icon, draw_search_icon, draw_wifi_arcs,
+    plot_ink_pixel, premul_argb, sd_rounded_box,
 };
 use crate::menu_bar_window::BarScrubTarget;
 use crate::menu_styler::MenuPalette;
+use crate::msg_wait::{Pump, pump_for_frame};
+use crate::panel_glyphs::{self, PanelGlyph};
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::system_status::{
-    LocalClockNow, MediaCommand, SystemInfoSnapshot, connect_wifi_network, copy_text_to_clipboard,
-    force_terminate_pid, open_shell_target, send_media_command, set_bluetooth_enabled,
-    set_dnd_enabled, set_master_mute, set_master_volume, set_monitor_brightness, set_power_mode,
-    set_wifi_enabled, trigger_windows_notification_center,
+    LocalClockNow, MediaCommand, MediaWatcher, SystemInfoSnapshot, connect_wifi_network,
+    copy_text_to_clipboard, force_terminate_pid, open_shell_target, send_media_command,
+    set_bluetooth_enabled, set_dnd_enabled, set_master_mute, set_master_volume,
+    set_monitor_brightness, set_power_mode, set_wifi_enabled, trigger_windows_notification_center,
 };
+use crate::ui_text::{self, Align, TextStyle};
 
 /// Result returned by top-bar popover panels (supporting live menu scrubbing & theme/pref updates).
 #[derive(Debug, Clone, PartialEq)]
@@ -72,18 +78,8 @@ pub enum PanelOutcome {
     Closed,
     ScrubTo(TopBarItemId),
     NavigateHorizontal(i32),
-    ThemeChanged(DockThemeMode),
     OpenFinderFolder(String),
     LaunchApp(String),
-}
-
-/// Interactive Preferences state edited inside the Liquid Glass Preferences dialog.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PreferencesDraft {
-    pub theme_mode: DockThemeMode,
-    pub menu_bar: MenuBarConfig,
-    pub replace_taskbar: bool,
-    pub autostart: bool,
 }
 
 /// Live app entry displayed in the Force Quit modal.
@@ -96,160 +92,28 @@ pub struct ForceQuitAppEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Reusable Panel Drawing Primitives (GDI text + SDF rounded cards/switches/sliders)
+// Reusable Panel Drawing Primitives (engine text + SDF rounded cards/switches/sliders)
 // ---------------------------------------------------------------------------
 
+/// The panels' type sizes; glyphs come from the thread's shared text engine (`ui_text`).
 struct PanelFonts {
-    mem_dc: HDC,
-    regular: HFONT,
-    semibold: HFONT,
-    bold_title: HFONT,
-    small: HFONT,
-    large_num: HFONT,
-    scratch_bmp: HBITMAP,
-    scratch_old: HGDIOBJ,
-    scratch_bits: *mut u32,
-    scratch_w: usize,
-    scratch_h: usize,
+    scale: f32,
 }
 
 impl PanelFonts {
     fn new(scale: f32) -> Self {
-        let mem_dc = unsafe { CreateCompatibleDC(None) };
-        let mk = |dip: f32, weight: i32| {
-            let h = -((dip * scale).round() as i32).max(10);
-            let f = unsafe {
-                CreateFontW(
-                    h,
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_TT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-                    w!("Segoe UI Variable Text"),
-                )
-            };
-            if !f.is_invalid() {
-                f
-            } else {
-                unsafe {
-                    CreateFontW(
-                        h,
-                        0,
-                        0,
-                        0,
-                        weight,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET,
-                        OUT_TT_PRECIS,
-                        CLIP_DEFAULT_PRECIS,
-                        ANTIALIASED_QUALITY,
-                        DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-                        w!("Segoe UI"),
-                    )
-                }
-            }
-        };
-        Self {
-            mem_dc,
-            regular: mk(13.0, FW_NORMAL.0 as i32),
-            semibold: mk(13.5, FW_SEMIBOLD.0 as i32),
-            bold_title: mk(16.0, FW_BOLD.0 as i32),
-            small: mk(11.5, FW_NORMAL.0 as i32),
-            large_num: mk(22.0, FW_SEMIBOLD.0 as i32),
-            scratch_bmp: HBITMAP::default(),
-            scratch_old: HGDIOBJ::default(),
-            scratch_bits: std::ptr::null_mut(),
-            scratch_w: 0,
-            scratch_h: 0,
-        }
+        Self { scale }
     }
 
-    fn ensure_scratch(&mut self, min_w: usize, min_h: usize) -> bool {
-        if self.mem_dc.is_invalid() {
-            return false;
-        }
-        if !self.scratch_bits.is_null() && self.scratch_w >= min_w && self.scratch_h >= min_h {
-            return true;
-        }
-        let next_w = min_w.max(self.scratch_w).max(512);
-        let next_h = min_h.max(self.scratch_h).max(64);
-        if !self.scratch_bmp.is_invalid() {
-            unsafe {
-                if !self.scratch_old.is_invalid() {
-                    let _ = SelectObject(self.mem_dc, self.scratch_old);
-                }
-                let _ = DeleteObject(HGDIOBJ(self.scratch_bmp.0));
-            }
-            self.scratch_bmp = HBITMAP::default();
-            self.scratch_old = HGDIOBJ::default();
-            self.scratch_bits = std::ptr::null_mut();
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: next_w as i32,
-                biHeight: -(next_h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
+    fn style(&self, role: FontRole) -> TextStyle {
+        let (semibold, dip) = match role {
+            FontRole::Regular => (false, 13.0),
+            FontRole::Semibold => (true, 13.0),
+            FontRole::Title => (true, 15.0),
+            FontRole::Small => (false, 11.0),
+            FontRole::LargeNum => (true, 22.0),
         };
-        let mut raw_bits: *mut c_void = std::ptr::null_mut();
-        let Ok(bmp) = (unsafe {
-            CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
-        }) else {
-            return false;
-        };
-        if raw_bits.is_null() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(bmp.0)) };
-            return false;
-        }
-        let old = unsafe { SelectObject(self.mem_dc, HGDIOBJ(bmp.0)) };
-        self.scratch_bmp = bmp;
-        self.scratch_old = old;
-        self.scratch_bits = raw_bits.cast::<u32>();
-        self.scratch_w = next_w;
-        self.scratch_h = next_h;
-        true
-    }
-}
-
-impl Drop for PanelFonts {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.mem_dc.is_invalid() && !self.scratch_old.is_invalid() {
-                let _ = SelectObject(self.mem_dc, self.scratch_old);
-            }
-            if !self.scratch_bmp.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.scratch_bmp.0));
-            }
-            for f in [
-                self.regular,
-                self.semibold,
-                self.bold_title,
-                self.small,
-                self.large_num,
-            ] {
-                if !f.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(f.0));
-                }
-            }
-            if !self.mem_dc.is_invalid() {
-                let _ = DeleteDC(self.mem_dc);
-            }
-        }
+        TextStyle::new(semibold, dip, self.scale)
     }
 }
 
@@ -307,15 +171,64 @@ struct PanelCanvas<'a> {
     scale: f32,
     dark: bool,
     fonts: &'a mut PanelFonts,
+    /// The accent colour from the user's settings (the menus' selection colour).
+    accent: (u8, u8, u8),
+    /// How opaque everything drawn now is (`0..=1`): a module's content appearing with its glass.
+    ink: f32,
+    /// Nothing is drawn outside these buffer pixels (left, top, right, bottom) when set: content
+    /// inside glass still growing, or sliding out of its box.
+    clip: Option<[f32; 4]>,
 }
 
 impl<'a> PanelCanvas<'a> {
+    /// One pixel of ink at `cov` coverage, `alpha` opaque times the canvas's `ink`.
+    fn plot(&mut self, px: i32, py: i32, cov: f32, rgb: (u8, u8, u8), alpha: f32) {
+        if let Some([x0, y0, x1, y1]) = self.clip {
+            let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+            if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                return;
+            }
+        }
+        plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, alpha * self.ink);
+    }
+
+    /// Runs `draw` with nothing drawn outside `r` (in the canvas's coordinates, at its origin
+    /// now), within any clip already set.
+    fn clipped(&mut self, r: UiRect, draw: impl FnOnce(&mut Self)) {
+        let outer = self.clip;
+        let mut clip = [
+            self.ox + r.x,
+            self.oy + r.y,
+            self.ox + r.right(),
+            self.oy + r.bottom(),
+        ];
+        if let Some([x0, y0, x1, y1]) = outer {
+            clip = [
+                clip[0].max(x0),
+                clip[1].max(y0),
+                clip[2].min(x1),
+                clip[3].min(y1),
+            ];
+        }
+        self.clip = Some(clip);
+        draw(self);
+        self.clip = outer;
+    }
+
     fn text_rgb(&self) -> (u8, u8, u8) {
-        if self.dark { (245, 248, 255) } else { (20, 24, 32) }
+        if self.dark {
+            (245, 245, 247)
+        } else {
+            (29, 29, 31)
+        }
     }
 
     fn muted_rgb(&self) -> (u8, u8, u8) {
-        if self.dark { (182, 192, 208) } else { (88, 96, 112) }
+        if self.dark {
+            (152, 152, 158)
+        } else {
+            (110, 110, 115)
+        }
     }
 
     fn card_rgb(&self) -> (u8, u8, u8) {
@@ -335,7 +248,7 @@ impl<'a> PanelCanvas<'a> {
     }
 
     fn accent_rgb(&self) -> (u8, u8, u8) {
-        (10, 132, 255) // Apple/Mako vivid blue
+        self.accent
     }
 
     fn destructive_rgb(&self) -> (u8, u8, u8) {
@@ -357,7 +270,7 @@ impl<'a> PanelCanvas<'a> {
                 let d = sd_rounded_box(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, hw, hh, rad);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.004 {
-                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, alpha);
+                    self.plot(px, py, cov, rgb, alpha);
                 }
             }
         }
@@ -387,7 +300,7 @@ impl<'a> PanelCanvas<'a> {
                     - thickness * 0.5;
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.004 {
-                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, alpha);
+                    self.plot(px, py, cov, rgb, alpha);
                 }
             }
         }
@@ -414,7 +327,7 @@ impl<'a> PanelCanvas<'a> {
         let rgb = if self.dark { (255, 255, 255) } else { (20, 26, 38) };
         let alpha = if self.dark { 0.13 } else { 0.11 };
         for px in ix0..=ix1 {
-            plot_ink_pixel(self.buf, self.w, self.h, px, py, 1.0, rgb, alpha);
+            self.plot(px, py, 1.0, rgb, alpha);
         }
     }
 
@@ -430,7 +343,7 @@ impl<'a> PanelCanvas<'a> {
                 let d = (px as f32 + 0.5 - gx).hypot(py as f32 + 0.5 - gy) - radius;
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.004 {
-                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, alpha);
+                    self.plot(px, py, cov, rgb, alpha);
                 }
             }
         }
@@ -456,24 +369,6 @@ impl<'a> PanelCanvas<'a> {
         self.fill_circle(knob_cx, r.cy(), knob_r, (255, 255, 255), 0.98);
     }
 
-    fn draw_slider(&mut self, track: UiRect, value_0_100: u8, active: bool) {
-        let r = track.h * 0.5;
-        let bg_rgb = if self.dark { (255, 255, 255) } else { (16, 22, 34) };
-        self.fill_rounded_rect(track, r, bg_rgb, if self.dark { 0.16 } else { 0.12 });
-        let frac = (f32::from(value_0_100.min(100)) / 100.0).clamp(0.0, 1.0);
-        let fill_w = (track.w * frac).max(track.h);
-        if active {
-            let fill_rgb = if self.dark { (245, 248, 255) } else { (255, 255, 255) };
-            let fill_r = UiRect::new(track.x, track.y, fill_w.min(track.w), track.h);
-            self.fill_rounded_rect(fill_r, r, fill_rgb, 0.92);
-            self.stroke_rounded_rect(track, r, 1.0 * self.scale, bg_rgb, 0.18);
-            let knob_r = (track.h * 0.5 - 1.2 * self.scale).max(4.0);
-            let knob_x = (track.x + fill_w - knob_r - 1.2 * self.scale)
-                .clamp(track.x + knob_r + 1.0, track.right() - knob_r - 1.0);
-            self.fill_circle(knob_x, track.cy(), knob_r, (255, 255, 255), 1.0);
-        }
-    }
-
     fn draw_text(
         &mut self,
         text: &str,
@@ -483,224 +378,282 @@ impl<'a> PanelCanvas<'a> {
         rgb: (u8, u8, u8),
         alpha: f32,
     ) {
-        if text.is_empty() || self.fonts.mem_dc.is_invalid() {
-            return;
-        }
-        let font = match role {
-            FontRole::Regular => self.fonts.regular,
-            FontRole::Semibold => self.fonts.semibold,
-            FontRole::Title => self.fonts.bold_title,
-            FontRole::Small => self.fonts.small,
-            FontRole::LargeNum => self.fonts.large_num,
+        let align = match align {
+            TextAlign::Left => Align::Left,
+            TextAlign::Center => Align::Center,
+            TextAlign::Right => Align::Right,
         };
-        let rw = rect.w.ceil().max(4.0) as usize;
-        let rh = rect.h.ceil().max(12.0) as usize;
-        if !self.fonts.ensure_scratch(rw, rh) {
-            return;
-        }
-        let sw = self.fonts.scratch_w;
-        let old_f = unsafe { SelectObject(self.fonts.mem_dc, HGDIOBJ(font.0)) };
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(self.fonts.scratch_bits, sw * self.fonts.scratch_h)
-        };
-        for row in 0..rh {
-            slice[row * sw..row * sw + rw].fill(0);
-        }
-
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: rw as i32,
-            bottom: rh as i32,
-        };
-        let align_flag = match align {
-            TextAlign::Left => DT_LEFT,
-            TextAlign::Center => DT_CENTER,
-            TextAlign::Right => DT_RIGHT,
-        };
-        unsafe {
-            SetBkMode(self.fonts.mem_dc, TRANSPARENT);
-            SetTextColor(self.fonts.mem_dc, COLORREF(0x00FF_FFFF));
-            let _ = DrawTextW(
-                self.fonts.mem_dc,
-                &mut wide,
-                &mut rc,
-                align_flag | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-            let _ = SelectObject(self.fonts.mem_dc, old_f);
-        }
-
-        let dst_x0 = (self.ox + rect.x).round() as i32;
-        let dst_y0 = (self.oy + rect.y).round() as i32;
-        for row in 0..rh {
-            let dy = dst_y0 + row as i32;
-            if dy < 0 || dy >= self.h as i32 {
-                continue;
-            }
-            let row_slice = &slice[row * sw..row * sw + rw];
-            for (col, &px_val) in row_slice.iter().enumerate() {
-                let cov_u8 = ((px_val >> 16) & 0xFF)
-                    .max((px_val >> 8) & 0xFF)
-                    .max(px_val & 0xFF) as u8;
-                if cov_u8 == 0 {
-                    continue;
-                }
-                let cov = f32::from(cov_u8) / 255.0;
-                plot_ink_pixel(
-                    self.buf,
-                    self.w,
-                    self.h,
-                    dst_x0 + col as i32,
-                    dy,
-                    cov,
-                    rgb,
-                    alpha,
-                );
-            }
-        }
+        let rect = RectF::new(self.ox + rect.x, self.oy + rect.y, rect.w, rect.h);
+        let clip = self
+            .clip
+            .map(|[x0, y0, x1, y1]| RectF::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)));
+        ui_text::draw_line_clipped(
+            self.buf,
+            (self.w, self.h),
+            text,
+            rect,
+            clip,
+            self.fonts.style(role),
+            align,
+            ui_text::argb(rgb, alpha * self.ink),
+        );
     }
 
     fn measure_text_w(&self, text: &str, role: FontRole) -> f32 {
-        if text.is_empty() || self.fonts.mem_dc.is_invalid() {
-            return 0.0;
-        }
-        let font = match role {
-            FontRole::Regular => self.fonts.regular,
-            FontRole::Semibold => self.fonts.semibold,
-            FontRole::Title => self.fonts.bold_title,
-            FontRole::Small => self.fonts.small,
-            FontRole::LargeNum => self.fonts.large_num,
-        };
-        let old = unsafe { SelectObject(self.fonts.mem_dc, HGDIOBJ(font.0)) };
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut rc = RECT::default();
-        unsafe {
-            DrawTextW(
-                self.fonts.mem_dc,
-                &mut wide,
-                &mut rc,
-                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let _ = SelectObject(self.fonts.mem_dc, old);
-        }
-        (rc.right - rc.left) as f32
+        ui_text::measure(text, self.fonts.style(role))
     }
 
-    fn draw_media_glyph(&mut self, cx: f32, cy: f32, kind: MediaCommand, playing: bool, rgb: (u8, u8, u8)) {
+    /// A title over a secondary line, centered as a pair in `r`.
+    fn draw_two_lines(&mut self, r: UiRect, title: &str, sub: &str) {
         let s = self.scale;
+        let top = r.cy() - 17.0 * s;
+        self.draw_text(
+            title,
+            UiRect::new(r.x, top, r.w, 18.0 * s),
+            FontRole::Semibold,
+            TextAlign::Left,
+            self.text_rgb(),
+            1.0,
+        );
+        self.draw_text(
+            sub,
+            UiRect::new(r.x, top + 18.0 * s, r.w, 16.0 * s),
+            FontRole::Small,
+            TextAlign::Left,
+            self.muted_rgb(),
+            1.0,
+        );
+    }
+
+    /// A procedural glyph (`panel_glyphs`) `size` pixels square, centered on `(cx, cy)`.
+    fn draw_glyph(
+        &mut self,
+        kind: PanelGlyph,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        let side = size.round().max(6.0) as u32;
+        self.draw_mask(&panel_glyphs::mask(kind, side), side, cx, cy, rgb, alpha);
+    }
+
+    /// A glyph's alpha mask, `side` pixels square, centered on `cx`, `cy`.
+    fn draw_mask(
+        &mut self,
+        mask: &[u8],
+        side: u32,
+        cx: f32,
+        cy: f32,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        let x0 = (self.ox + cx - side as f32 * 0.5).round() as i32;
+        let y0 = (self.oy + cy - side as f32 * 0.5).round() as i32;
+        for (i, &a) in mask.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            let (x, y) = ((i as u32 % side) as i32, (i as u32 / side) as i32);
+            self.plot(x0 + x, y0 + y, f32::from(a) / 255.0, rgb, alpha);
+        }
+    }
+
+    /// A circle with a soft edge `blur` pixels wide on each side (a shadow, a glow).
+    fn fill_soft_circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        blur: f32,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+    ) {
         let gx = self.ox + cx;
         let gy = self.oy + cy;
-        let r = 6.0 * s;
-        let min_x = (gx - r - 2.0).floor() as i32;
-        let max_x = (gx + r + 2.0).ceil() as i32;
-        let min_y = (gy - r - 2.0).floor() as i32;
-        let max_y = (gy + r + 2.0).ceil() as i32;
-        for py in min_y.max(0)..=max_y.min(self.h as i32 - 1) {
-            for px in min_x.max(0)..=max_x.min(self.w as i32 - 1) {
-                let lx = (px as f32 + 0.5 - gx) / s;
-                let ly = (py as f32 + 0.5 - gy) / s;
-                let cov = match kind {
-                    MediaCommand::PlayPause if playing => {
-                        let b1 = sd_rounded_box(lx + 2.2, ly, 1.3, 4.5, 0.5);
-                        let b2 = sd_rounded_box(lx - 2.2, ly, 1.3, 4.5, 0.5);
-                        (0.5 - b1.min(b2) * s).clamp(0.0, 1.0)
+        let blur = blur.max(0.5);
+        let reach = radius + blur;
+        let min_x = ((gx - reach).floor() as i32 - 1).max(0);
+        let max_x = ((gx + reach).ceil() as i32 + 1).min(self.w as i32 - 1);
+        let min_y = ((gy - reach).floor() as i32 - 1).max(0);
+        let max_y = ((gy + reach).ceil() as i32 + 1).min(self.h as i32 - 1);
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let dist = (px as f32 + 0.5 - gx).hypot(py as f32 + 0.5 - gy);
+                let t = ((reach - dist) / (2.0 * blur)).clamp(0.0, 1.0);
+                let cov = t * t * (3.0 - 2.0 * t);
+                if cov > 0.004 {
+                    self.plot(px, py, cov, rgb, alpha);
+                }
+            }
+        }
+    }
+
+    /// A Control Center toggle's disc: a frosted glass bubble with a lit rim when off (`on` 0),
+    /// a solid white disc lifted by its shadow when on (1). `lift` (hover) brightens the bubble.
+    fn draw_glass_disc(&mut self, cx: f32, cy: f32, radius: f32, on: f32, lift: f32) {
+        let s = self.scale;
+        let on = on.clamp(0.0, 1.0);
+        let lift = lift.clamp(0.0, 1.0);
+        let shadow = if self.dark { 0.34 } else { 0.16 } * (0.30 + 0.70 * on);
+        self.fill_soft_circle(
+            cx,
+            cy + 1.6 * s,
+            radius + 0.4 * s,
+            3.0 * s,
+            (0, 0, 0),
+            shadow,
+        );
+
+        let gx = self.ox + cx;
+        let gy = self.oy + cy;
+        let off_a = if self.dark { 0.13 } else { 0.42 };
+        let body_a = (off_a + (1.0 - off_a) * on + 0.10 * lift * (1.0 - on)).min(1.0);
+        let rim_w = 1.4 * s;
+        let min_x = ((gx - radius).floor() as i32 - 1).max(0);
+        let max_x = ((gx + radius).ceil() as i32 + 1).min(self.w as i32 - 1);
+        let min_y = ((gy - radius).floor() as i32 - 1).max(0);
+        let max_y = ((gy + radius).ceil() as i32 + 1).min(self.h as i32 - 1);
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let (dx, dy) = (px as f32 + 0.5 - gx, py as f32 + 0.5 - gy);
+                let dist = dx.hypot(dy);
+                let d = dist - radius;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.004 {
+                    continue;
+                }
+                let (nx, ny) = (dx / radius.max(1.0), dy / radius.max(1.0));
+                // The body: lighter at the top, as glass lit from above.
+                let sheen = (0.5 - 0.5 * ny).clamp(0.0, 1.0);
+                let shade = mix_rgb((236, 239, 246), (255, 255, 255), 1.0 - (1.0 - sheen) * on);
+                let a = body_a * (0.84 + 0.16 * sheen);
+                self.plot(px, py, cov, shade, a);
+                // The rim: a bright line lit from the top left, as on a thick glass bead.
+                let rim = (1.0 - (-d).max(0.0) / rim_w).clamp(0.0, 1.0);
+                if rim > 0.0 {
+                    let lit = (-(nx * 0.5 + ny * 0.86)).clamp(0.0, 1.0);
+                    let rim_a = rim * (0.28 + 0.62 * lit) * (1.0 - 0.75 * on);
+                    self.plot(px, py, cov, (255, 255, 255), rim_a);
+                    if !self.dark {
+                        // The bubble's lower edge, so it reads on light glass.
+                        let low = rim * ny.max(0.0) * 0.14 * (1.0 - on);
+                        self.plot(px, py, cov, (0, 0, 0), low);
                     }
-                    MediaCommand::PlayPause => {
-                        // Right-pointing play triangle
-                        if (-3.0..=4.5).contains(&lx) && ly.abs() <= (4.5 - lx) * 0.62 {
-                            1.0
-                        } else {
-                            0.0
+                }
+            }
+        }
+    }
+
+    /// A Control Center slider: a thin capsule track (thicker by `grow`, `0..=1`), white up to
+    /// a round white knob at `value` (`0..=1`). `track` is the hit area: the track runs along its
+    /// middle, the knob's center inset by `KNOB` from either end.
+    fn draw_thin_slider(&mut self, track: UiRect, value: f32, grow: f32, enabled: bool) {
+        let s = self.scale;
+        let grow = grow.clamp(0.0, 1.0);
+        let h = (6.0 + 4.0 * grow) * s;
+        let r = h * 0.5;
+        let bar = UiRect::new(track.x, track.cy() - r, track.w, h);
+        let dim = if enabled { 1.0 } else { 0.45 };
+        let (bg, bg_a) = if self.dark {
+            ((255, 255, 255), 0.20)
+        } else {
+            ((0, 0, 0), 0.11)
+        };
+        self.fill_rounded_rect(bar, r, bg, bg_a * dim);
+        let inset = ControlCenterPanel::KNOB * s;
+        let knob_x = track.x + inset + value.clamp(0.0, 1.0) * (track.w - 2.0 * inset);
+        let fill = UiRect::new(track.x, bar.y, (knob_x - track.x).max(h), h);
+        let fill_a = if self.dark { 0.96 } else { 1.0 };
+        self.fill_rounded_rect(fill, r, (255, 255, 255), fill_a * dim);
+        if enabled {
+            let knob_r = (ControlCenterPanel::KNOB + 1.5 * grow) * s;
+            let shadow = if self.dark { 0.38 } else { 0.20 };
+            self.fill_soft_circle(
+                knob_x,
+                track.cy() + 1.2 * s,
+                knob_r,
+                2.6 * s,
+                (0, 0, 0),
+                shadow,
+            );
+            self.fill_circle(knob_x, track.cy(), knob_r, (255, 255, 255), 1.0);
+            if !self.dark {
+                self.stroke_circle(knob_x, track.cy(), knob_r, (0, 0, 0), 0.06);
+            }
+        }
+    }
+
+    /// The outline of a circle, one pixel wide.
+    fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, rgb: (u8, u8, u8), alpha: f32) {
+        let gx = self.ox + cx;
+        let gy = self.oy + cy;
+        let half = 0.5 * self.scale.max(1.0);
+        let min_x = ((gx - radius).floor() as i32 - 2).max(0);
+        let max_x = ((gx + radius).ceil() as i32 + 2).min(self.w as i32 - 1);
+        let min_y = ((gy - radius).floor() as i32 - 2).max(0);
+        let max_y = ((gy + radius).ceil() as i32 + 2).min(self.h as i32 - 1);
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let d = ((px as f32 + 0.5 - gx).hypot(py as f32 + 0.5 - gy) - radius).abs() - half;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.004 {
+                    self.plot(px, py, cov, rgb, alpha);
+                }
+            }
+        }
+    }
+
+    /// `bitmap` scaled (area-averaged) into `r`, with rounded corners.
+    fn draw_bitmap_rounded(&mut self, bitmap: &IconBitmap, r: UiRect, radius: f32) {
+        let (bw, bh) = (bitmap.width as usize, bitmap.height as usize);
+        if bw == 0 || bh == 0 || bitmap.bgra_premul.len() < bw * bh || r.w < 1.0 || r.h < 1.0 {
+            return;
+        }
+        let x0 = (self.ox + r.x).round() as i32;
+        let y0 = (self.oy + r.y).round() as i32;
+        let (dw, dh) = (r.w.round() as i32, r.h.round() as i32);
+        for dy in 0..dh {
+            let py = y0 + dy;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            let sy0 = dy as usize * bh / dh as usize;
+            let sy1 = ((dy as usize + 1) * bh / dh as usize).max(sy0 + 1).min(bh);
+            for dx in 0..dw {
+                let px = x0 + dx;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let d = sd_rounded_box(
+                    dx as f32 + 0.5 - r.w * 0.5,
+                    dy as f32 + 0.5 - r.h * 0.5,
+                    r.w * 0.5,
+                    r.h * 0.5,
+                    radius,
+                );
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let sx0 = dx as usize * bw / dw as usize;
+                let sx1 = ((dx as usize + 1) * bw / dw as usize).max(sx0 + 1).min(bw);
+                let mut sum = [0u32; 4];
+                for sy in sy0..sy1 {
+                    for &p in &bitmap.bgra_premul[sy * bw + sx0..sy * bw + sx1] {
+                        for (i, acc) in sum.iter_mut().enumerate() {
+                            *acc += (p >> (i * 8)) & 0xFF;
                         }
                     }
-                    MediaCommand::Next => {
-                        let bar = sd_rounded_box(lx - 4.0, ly, 0.9, 4.0, 0.4);
-                        let tri: f32 = if (-4.2..=2.4).contains(&lx) && ly.abs() <= (2.4 - lx) * 0.58 {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        tri.max((0.5 - bar * s).clamp(0.0, 1.0))
-                    }
-                    MediaCommand::Previous => {
-                        let bar = sd_rounded_box(lx + 4.0, ly, 0.9, 4.0, 0.4);
-                        let tri: f32 = if (-2.4..=4.2).contains(&lx) && ly.abs() <= (lx + 2.4) * 0.58 {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        tri.max((0.5 - bar * s).clamp(0.0, 1.0))
-                    }
-                };
-                if cov > 0.01 {
-                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, 0.95);
                 }
-            }
-        }
-    }
-
-    fn draw_sun_glyph(&mut self, cx: f32, cy: f32, rgb: (u8, u8, u8)) {
-        let s = self.scale;
-        self.fill_circle(cx, cy, 3.0 * s, rgb, 0.92);
-        let gx = self.ox + cx;
-        let gy = self.oy + cy;
-        for i in 0..8 {
-            let ang = i as f32 * std::f32::consts::FRAC_PI_4;
-            let (si, co) = ang.sin_cos();
-            let ax = gx + co * 4.5 * s;
-            let ay = gy + si * 4.5 * s;
-            let bx = gx + co * 6.4 * s;
-            let by = gy + si * 6.4 * s;
-            let min_x = ax.min(bx).floor() as i32 - 2;
-            let max_x = ax.max(bx).ceil() as i32 + 2;
-            let min_y = ay.min(by).floor() as i32 - 2;
-            let max_y = ay.max(by).ceil() as i32 + 2;
-            for py in min_y.max(0)..=max_y.min(self.h as i32 - 1) {
-                for px in min_x.max(0)..=max_x.min(self.w as i32 - 1) {
-                    let d = sd_segment(px as f32 + 0.5, py as f32 + 0.5, ax, ay, bx, by) - 0.75 * s;
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    if cov > 0.01 {
-                        plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, 0.90);
-                    }
+                let n = ((sy1 - sy0) * (sx1 - sx0)) as f32;
+                let mut out = 0u32;
+                for (i, acc) in sum.iter().enumerate() {
+                    let v = (*acc as f32 / n * cov * self.ink).round().clamp(0.0, 255.0) as u32;
+                    out |= v << (i * 8);
                 }
-            }
-        }
-    }
-
-    fn draw_speaker_glyph(&mut self, cx: f32, cy: f32, muted: bool, rgb: (u8, u8, u8)) {
-        let s = self.scale;
-        let gx = self.ox + cx;
-        let gy = self.oy + cy;
-        let min_x = (gx - 7.5 * s).floor() as i32;
-        let max_x = (gx + 7.5 * s).ceil() as i32;
-        let min_y = (gy - 6.5 * s).floor() as i32;
-        let max_y = (gy + 6.5 * s).ceil() as i32;
-        for py in min_y.max(0)..=max_y.min(self.h as i32 - 1) {
-            for px in min_x.max(0)..=max_x.min(self.w as i32 - 1) {
-                let lx = (px as f32 + 0.5 - gx) / s;
-                let ly = (py as f32 + 0.5 - gy) / s;
-                let body = sd_rounded_box(lx + 3.2, ly, 1.6, 2.2, 0.4);
-                let cone: f32 = if (-2.2..=1.2).contains(&lx) && ly.abs() <= 2.0 + (lx + 2.2) * 0.85 {
-                    1.0
-                } else {
-                    0.0
-                };
-                let mut cov = cone.max((0.5 - body * s).clamp(0.0, 1.0));
-                if muted {
-                    let sl = sd_segment(lx, ly, -4.5, -4.5, 5.0, 5.0) - 0.8;
-                    cov = cov.max((0.5 - sl * s).clamp(0.0, 1.0));
-                } else if lx > 1.5 {
-                    let dist = (lx - 0.5).hypot(ly);
-                    let w1 = (dist - 3.2).abs() - 0.65;
-                    let w2 = (dist - 5.4).abs() - 0.65;
-                    if ly.abs() < lx * 0.95 {
-                        cov = cov.max((0.5 - w1.min(w2) * s).clamp(0.0, 1.0));
-                    }
-                }
-                if cov > 0.01 {
-                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, 0.92);
-                }
+                blend_over(&mut self.buf[py as usize * self.w + px as usize], out);
             }
         }
     }
@@ -737,12 +690,55 @@ trait GlassPanelController {
     fn supports_scrub(&self) -> bool {
         true
     }
+    /// The panel's corner radius: concentric with its inner modules, as macOS draws them.
+    fn corner_radius_dip(&self) -> f32 {
+        16.0
+    }
+    /// The panel's glass as separate pieces, in pixels from the card's top-left, written into
+    /// `out`; returns how many. None, the default, keeps one card of glass.
+    fn glass_tiles(&self, _out: &mut [GlassTile; MAX_GLASS_TILES]) -> usize {
+        0
+    }
+    /// How the glass pieces flow together while they pour out or gather back
+    /// (`MenuMaterial::with_tile_flow`); the default keeps them apart.
+    fn glass_flow(&self) -> TileFlow {
+        TileFlow::default()
+    }
+    /// The card's glass while it pours out or gathers back, in pixels from the card's
+    /// top-left; its content is drawn only inside it. `None`, the default, is the card itself.
+    fn glass_body(&self) -> Option<GlassTile> {
+        None
+    }
+    /// Whether the panel's glass grows in by itself as it opens (in `animate`), in place of the
+    /// fade in.
+    fn morphs_open(&self) -> bool {
+        false
+    }
+    /// Called once before the panel first shows; `animated` is false when it opens at once
+    /// (scrubbing from another panel). `card` is the card's top-left on screen.
+    fn on_open(&mut self, _animated: bool, _card: (i32, i32)) {}
+    /// Starts the panel's own closing motion, which `animate` plays; how long it lasts in
+    /// seconds, the panel fading out over its end. `None`, the default, just fades out.
+    fn on_close(&mut self) -> Option<f32> {
+        None
+    }
+    /// The pointer moved to `pt` (card pixels), or left the card (`None`).
+    fn on_hover(&mut self, _pt: Option<(f32, f32)>) {}
+    /// Advances the panel's own animations by `dt` seconds.
+    fn animate(&mut self, _dt: f32) {}
+    /// Whether the panel's own animations still need frames; `false` once they have settled.
+    fn is_animating(&self) -> bool {
+        false
+    }
 }
 
 enum PanelAction {
     None,
     Redraw,
     Close(PanelOutcome),
+    /// Switch the theme to this mode at once (the panel's own glass and the shell's), the
+    /// panel staying open.
+    SetTheme(DockThemeMode),
 }
 
 enum PanelPresenter {
@@ -797,6 +793,8 @@ struct PanelRuntime<'a> {
     fonts: PanelFonts,
     presenter: PanelPresenter,
     controller: &'a mut dyn GlassPanelController,
+    /// Applies a theme the panel picks to the shell (`PanelAction::SetTheme`).
+    on_theme: Option<&'a dyn Fn(DockThemeMode)>,
     scrub_targets: &'a [BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
     hover_pt: Option<(f32, f32)>,
@@ -805,84 +803,192 @@ struct PanelRuntime<'a> {
     outcome: PanelOutcome,
     done: Arc<AtomicBool>,
     opened_at: Instant,
+    /// The Dock's clear glass (see `GlassBackdropContext::dock_material`).
+    dock_material: bool,
+    /// Where the panel's fade in or out stands.
+    fade: PanelFade,
+    /// A frame loop (`run_frames`) is drawing: redraws wait for its next frame.
+    in_frames: bool,
+    /// The content changed and the frame loop has not drawn it yet.
+    dirty: bool,
+    /// `WM_MOUSELEAVE` is requested for the pointer's current visit.
+    tracking_leave: bool,
+    /// Asked to close at once (`WM_APP_DISMISS_POPUP`): something opens in its place, with no
+    /// wait.
+    dismissed: bool,
+}
+
+/// A panel fades in as it opens and out as it closes, as the menus do.
+#[derive(Clone, Copy)]
+enum PanelFade {
+    /// Fading in, this many seconds since it began.
+    Opening(f32),
+    Shown,
+    /// Fading out, this many seconds since it began.
+    Closing(f32),
+    /// The panel's own closing motion (`GlassPanelController::on_close`), `elapsed` seconds of
+    /// `duration` in: fully opaque at first, fading out over its end.
+    Gathering {
+        elapsed: f32,
+        duration: f32,
+    },
+}
+
+impl PanelFade {
+    /// The part of a `Gathering` the panel stays fully opaque for.
+    const GATHER_OPAQUE: f32 = 0.55;
+
+    fn alpha(self) -> f32 {
+        match self {
+            Self::Opening(elapsed) => open_fade_alpha(elapsed),
+            Self::Shown => 1.0,
+            Self::Closing(elapsed) => close_fade_alpha(elapsed),
+            Self::Gathering { elapsed, duration } => {
+                1.0 - smoothstep(Self::GATHER_OPAQUE, 1.0, elapsed / duration.max(1e-3))
+            }
+        }
+    }
+
+    /// The fade `dt` seconds later: a fade in ends shown, a fade out stays at its end.
+    fn advanced(self, dt: f32) -> Self {
+        match self {
+            Self::Opening(elapsed) if elapsed + dt < OPEN_FADE_DURATION => {
+                Self::Opening(elapsed + dt)
+            }
+            Self::Opening(_) | Self::Shown => Self::Shown,
+            Self::Closing(elapsed) => Self::Closing((elapsed + dt).min(CLOSE_FADE_DURATION)),
+            Self::Gathering { elapsed, duration } => Self::Gathering {
+                elapsed: (elapsed + dt).min(duration),
+                duration,
+            },
+        }
+    }
+
+    /// Whether the fade still needs frames.
+    fn is_running(self) -> bool {
+        match self {
+            Self::Opening(_) => true,
+            Self::Shown => false,
+            Self::Closing(elapsed) => elapsed < CLOSE_FADE_DURATION,
+            Self::Gathering { elapsed, duration } => elapsed < duration,
+        }
+    }
+
+    /// The fade out, started from wherever the fade in got to, so the panel never jumps.
+    fn closing_from(self) -> Self {
+        let alpha = self.alpha().clamp(0.0, 1.0);
+        // `close_fade_alpha` is `(1 - t / CLOSE_FADE_DURATION)^3`.
+        Self::Closing((1.0 - alpha.cbrt()) * CLOSE_FADE_DURATION)
+    }
+}
+
+/// 0 below `edge0`, 1 above `edge1`, and a smooth S-curve between.
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 impl PanelRuntime<'_> {
+    /// Draws the content and presents it on the glass's current shape.
     fn render_and_present(&mut self) {
+        self.draw_content();
+        self.present(true, false);
+    }
+
+    /// Shows changed content: at once, or on the frame loop's next frame while one runs.
+    fn redraw(&mut self) {
+        if self.in_frames {
+            self.dirty = true;
+        } else {
+            self.render_and_present();
+        }
+    }
+
+    /// Switches the panel to `mode` at once, its glass and content with it, and has the shell
+    /// follow (the Dock, the bars and Settings), the panel staying open.
+    fn set_theme(&mut self, mode: DockThemeMode) {
+        self.theme = self.theme.with_mode(mode);
+        self.palette = MenuPalette::for_dock_theme(&self.theme);
+        if let Some(on_theme) = self.on_theme {
+            on_theme(mode);
+        }
+        self.redraw();
+    }
+
+    /// The panel's glass pieces, in the window's pixels; empty when it is one card.
+    fn window_tiles(&self, out: &mut [GlassTile; MAX_GLASS_TILES]) -> usize {
+        let count = self.controller.glass_tiles(out).min(MAX_GLASS_TILES);
+        for tile in &mut out[..count] {
+            tile.center[0] += self.cap_x;
+            tile.center[1] += self.cap_y;
+        }
+        count
+    }
+
+    /// The card's glass now, in the window's pixels: the rounded card, or the shape it pours
+    /// out or gathers back as (`GlassPanelController::glass_body`).
+    fn body(&self) -> GlassTile {
+        match self.controller.glass_body() {
+            Some(body) => GlassTile {
+                center: [body.center[0] + self.cap_x, body.center[1] + self.cap_y],
+                ..body
+            },
+            None => GlassTile {
+                center: [self.cap_x + self.cap_w * 0.5, self.cap_y + self.cap_h * 0.5],
+                half_size: [self.cap_w * 0.5, self.cap_h * 0.5],
+                radius: self.corner_r,
+                lift: 0.0,
+            },
+        }
+    }
+
+    /// The glass now: the panel's card, as it is shaped now, at the fade's opacity.
+    fn morph_frame(&self) -> LiquidMorphFrame {
+        let body = self.body();
+        compute_fade_morph_frame(
+            body.center[0],
+            body.center[1],
+            body.half_size[0] * 2.0,
+            body.half_size[1] * 2.0,
+            body.radius.min(body.half_size[0]).min(body.half_size[1]),
+            self.fade.alpha(),
+        )
+    }
+
+    /// Advances the fade by `dt`; `false` once it is over (shown, or faded out).
+    fn step_fade(&mut self, dt: f32) -> bool {
+        self.fade = self.fade.advanced(dt);
+        self.fade.is_running()
+    }
+
+    /// Presents the content on the glass at the fade's opacity. `upload` sends newly drawn
+    /// content; `vsync` queues the frame on the display's next refresh, which paces the fade.
+    fn present(&mut self, upload: bool, vsync: bool) {
+        let frame = self.morph_frame();
+        let alpha = self.fade.alpha();
         let w = self.win_rect.width as usize;
         let h = self.win_rect.height as usize;
-        let is_shader = matches!(self.presenter, PanelPresenter::Shader { .. });
-        let dst = match &mut self.presenter {
-            PanelPresenter::Shader { pixels, .. } | PanelPresenter::Layered { pixels, .. } => {
-                pixels.as_mut_slice()
-            }
-        };
-        dst.fill(0);
 
-        if !is_shader {
-            // Draw translucent glass card directly for CPU fallback.
-            let dark = self.theme.mode.is_dark();
-            let card_rgb = if dark { (28, 32, 42) } else { (246, 249, 254) };
-            let card_a = if dark { 0.90 } else { 0.92 };
-            let cx = self.cap_x + self.cap_w * 0.5;
-            let cy = self.cap_y + self.cap_h * 0.5;
-            for py in 0..h {
-                for px in 0..w {
-                    let d = sd_rounded_box(
-                        px as f32 + 0.5 - cx,
-                        py as f32 + 0.5 - cy,
-                        self.cap_w * 0.5,
-                        self.cap_h * 0.5,
-                        self.corner_r,
-                    );
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    if cov > 0.005 {
-                        dst[py * w + px] = premul_argb(
-                            card_rgb.0,
-                            card_rgb.1,
-                            card_rgb.2,
-                            (cov * card_a * 255.0) as u8,
-                        );
-                    }
-                }
-            }
-        }
-
-        {
-            let mut canvas = PanelCanvas {
-                buf: dst,
-                w,
-                h,
-                ox: self.cap_x,
-                oy: self.cap_y,
-                scale: self.scale,
-                dark: self.theme.mode.is_dark(),
-                fonts: &mut self.fonts,
-            };
-            self.controller.draw(&mut canvas, self.hover_pt);
-        }
-
-        let body = GlassShape::rounded(
-            Vec2::new(self.cap_x + self.cap_w * 0.5, self.cap_y + self.cap_h * 0.5),
-            Vec2::new(self.cap_w * 0.5, self.cap_h * 0.5),
-            self.corner_r,
-            4.0,
-        );
-
+        let mut tiles = [GlassTile::default(); MAX_GLASS_TILES];
+        let tile_count = self.window_tiles(&mut tiles);
         match &mut self.presenter {
             PanelPresenter::Shader { shader, pixels } => {
+                let mut morph_fx = frame.morph_fx;
+                morph_fx[3] = if self.dock_material { 0.0 } else { 1.0 };
                 let material = MenuMaterial::new(
-                    body,
-                    [0.0; 4],
-                    [1.0, 1.0, 0.0, 1.0],
-                    [0.0; 4],
+                    frame.body,
+                    frame.meniscus,
+                    morph_fx,
+                    frame.bead,
                     [0.0; 4],
                     [0.0, 0.0],
                     self.scale,
                     &self.theme,
                     &self.palette,
-                );
-                let _ = shader.present(Some(pixels.as_slice()), material, false);
+                )
+                .with_tiles(&tiles[..tile_count])
+                .with_tile_flow(self.controller.glass_flow());
+                let _ = shader.present(upload.then_some(pixels.as_slice()), material, vsync);
             }
             PanelPresenter::Layered {
                 mem_dc,
@@ -905,7 +1011,7 @@ impl PanelRuntime<'_> {
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
-                    SourceConstantAlpha: 255,
+                    SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 let screen_dc = unsafe { GetDC(None) };
@@ -927,12 +1033,93 @@ impl PanelRuntime<'_> {
         }
     }
 
+    /// Draws the panel's content into the presenter's pixels.
+    fn draw_content(&mut self) {
+        let w = self.win_rect.width as usize;
+        let h = self.win_rect.height as usize;
+        let is_shader = matches!(self.presenter, PanelPresenter::Shader { .. });
+        let mut tiles = [GlassTile::default(); MAX_GLASS_TILES];
+        let tile_count = if is_shader {
+            0
+        } else {
+            self.window_tiles(&mut tiles)
+        };
+        let card = self.body();
+        let dst = match &mut self.presenter {
+            PanelPresenter::Shader { pixels, .. } | PanelPresenter::Layered { pixels, .. } => {
+                pixels.as_mut_slice()
+            }
+        };
+        dst.fill(0);
+
+        if !is_shader {
+            // Draw translucent glass card directly for CPU fallback.
+            let dark = self.theme.mode.is_dark();
+            let card_rgb = if dark { (28, 32, 42) } else { (246, 249, 254) };
+            let card_a = if dark { 0.90 } else { 0.92 };
+            let pieces = if tile_count > 0 {
+                &tiles[..tile_count]
+            } else {
+                std::slice::from_ref(&card)
+            };
+            for py in 0..h {
+                for px in 0..w {
+                    let d = pieces.iter().fold(f32::MAX, |d, t| {
+                        d.min(sd_rounded_box(
+                            px as f32 + 0.5 - t.center[0],
+                            py as f32 + 0.5 - t.center[1],
+                            t.half_size[0],
+                            t.half_size[1],
+                            t.radius,
+                        ))
+                    });
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.005 {
+                        dst[py * w + px] = premul_argb(
+                            card_rgb.0,
+                            card_rgb.1,
+                            card_rgb.2,
+                            (cov * card_a * 255.0) as u8,
+                        );
+                    }
+                }
+            }
+        }
+
+        {
+            // Content shows only inside the glass while it pours out or gathers back.
+            let clip = self.controller.glass_body().map(|b| {
+                let (cx, cy) = (b.center[0] + self.cap_x, b.center[1] + self.cap_y);
+                let [hw, hh] = b.half_size;
+                [cx - hw, cy - hh, cx + hw, cy + hh]
+            });
+            let mut canvas = PanelCanvas {
+                buf: dst,
+                w,
+                h,
+                ox: self.cap_x,
+                oy: self.cap_y,
+                scale: self.scale,
+                dark: self.theme.mode.is_dark(),
+                fonts: &mut self.fonts,
+                accent: xrgb_to_rgb(self.palette.accent),
+                ink: 1.0,
+                clip,
+            };
+            self.controller.draw(&mut canvas, self.hover_pt);
+        }
+    }
+
     fn inside_card(&self, lx: f32, ly: f32) -> bool {
         lx >= 0.0 && lx <= self.cap_w && ly >= 0.0 && ly <= self.cap_h
     }
 }
 
 static PANEL_CLASS_REG: OnceLock<()> = OnceLock::new();
+/// The longest a running animation goes without a frame, whatever its swap chain says.
+const FRAME_STALL: Duration = Duration::from_millis(50);
+/// `WM_MOUSELEAVE` (winuser.h), which the `windows` crate keeps in a feature this crate omits.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const PANEL_TIMER_ID: usize = 99;
 
 fn ensure_panel_class() {
@@ -994,7 +1181,7 @@ unsafe extern "system" fn panel_wnd_proc(
                     }
                 }
                 if rt.controller.on_timer() {
-                    rt.render_and_present();
+                    rt.redraw();
                 }
             }
             return LRESULT(0);
@@ -1004,23 +1191,43 @@ unsafe extern "system" fn panel_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let lx = x - rt.cap_x;
             let ly = y - rt.cap_y;
+            if !rt.tracking_leave {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                rt.tracking_leave = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+            }
             if rt.dragging {
                 if rt.last_hover_render.elapsed() >= Duration::from_millis(8)
                     && rt.controller.on_drag(lx, ly)
                 {
                     rt.last_hover_render = Instant::now();
-                    rt.render_and_present();
+                    rt.redraw();
                 }
                 return LRESULT(0);
             }
             let next_hover = rt.inside_card(lx, ly).then_some((lx, ly));
             if next_hover != rt.hover_pt
                 && (next_hover.is_none()
+                    || rt.in_frames
                     || rt.last_hover_render.elapsed() >= Duration::from_millis(16))
             {
                 rt.hover_pt = next_hover;
                 rt.last_hover_render = Instant::now();
-                rt.render_and_present();
+                rt.controller.on_hover(next_hover);
+                rt.redraw();
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            rt.tracking_leave = false;
+            if rt.hover_pt.is_some() && !rt.dragging {
+                rt.hover_pt = None;
+                rt.controller.on_hover(None);
+                rt.redraw();
             }
             return LRESULT(0);
         }
@@ -1037,7 +1244,8 @@ unsafe extern "system" fn panel_wnd_proc(
             rt.dragging = true;
             match rt.controller.on_click(lx, ly) {
                 PanelAction::None => {}
-                PanelAction::Redraw => rt.render_and_present(),
+                PanelAction::Redraw => rt.redraw(),
+                PanelAction::SetTheme(mode) => rt.set_theme(mode),
                 PanelAction::Close(outcome) => {
                     rt.outcome = outcome;
                     rt.done.store(true, Ordering::Release);
@@ -1049,7 +1257,7 @@ unsafe extern "system" fn panel_wnd_proc(
             if rt.dragging {
                 rt.dragging = false;
                 rt.controller.on_drag_end();
-                rt.render_and_present();
+                rt.redraw();
             }
             return LRESULT(0);
         }
@@ -1065,7 +1273,8 @@ unsafe extern "system" fn panel_wnd_proc(
                         rt.outcome = PanelOutcome::NavigateHorizontal(delta);
                         rt.done.store(true, Ordering::Release);
                     }
-                    PanelAction::Redraw => rt.render_and_present(),
+                    PanelAction::Redraw => rt.redraw(),
+                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
                     PanelAction::Close(o) => {
                         rt.outcome = o;
                         rt.done.store(true, Ordering::Release);
@@ -1075,7 +1284,8 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             match rt.controller.on_key(vk) {
                 PanelAction::None => {}
-                PanelAction::Redraw => rt.render_and_present(),
+                PanelAction::Redraw => rt.redraw(),
+                PanelAction::SetTheme(mode) => rt.set_theme(mode),
                 PanelAction::Close(o) => {
                     rt.outcome = o;
                     rt.done.store(true, Ordering::Release);
@@ -1087,7 +1297,7 @@ unsafe extern "system" fn panel_wnd_proc(
             if let Some(ch) = char::from_u32(wparam.0 as u32)
                 && rt.controller.on_char(ch)
             {
-                rt.render_and_present();
+                rt.redraw();
             }
             return LRESULT(0);
         }
@@ -1098,6 +1308,14 @@ unsafe extern "system" fn panel_wnd_proc(
                 rt.outcome = PanelOutcome::Closed;
                 rt.done.store(true, Ordering::Release);
             }
+            return LRESULT(0);
+        }
+        WM_APP_DISMISS_POPUP => {
+            // A click on the Dock or the top bar closes the panel: at once when something opens
+            // in its place, with its own closing motion when its item was clicked again.
+            rt.outcome = PanelOutcome::Closed;
+            rt.dismissed = wparam.0 == 0;
+            rt.done.store(true, Ordering::Release);
             return LRESULT(0);
         }
         WM_KILLFOCUS | WM_CANCELMODE | WM_CLOSE => {
@@ -1113,8 +1331,128 @@ unsafe extern "system" fn panel_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Plays a panel's frames at the display's pace (its fade, and its own animations), then
+/// returns once they have settled, so an idle panel draws nothing.
+///
+/// Input stays live meanwhile: messages are dispatched to the window procedure as usual, and a
+/// redraw they ask for lands on the next frame. While open (`open_done` given), closing the panel
+/// ends the frames at once. While closing (`None`), the panel no longer takes input and the
+/// frames end with the fade out.
+fn run_frames(
+    rt_ptr: *mut PanelRuntime<'_>,
+    waitable: Option<HANDLE>,
+    open_done: Option<&AtomicBool>,
+) {
+    let started = Instant::now();
+    let mut last = started;
+    let mut frames = 0u32;
+    let mut worst_gap = Duration::ZERO;
+    // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
+    let fading_at_start = unsafe {
+        (*rt_ptr).in_frames = true;
+        (*rt_ptr).fade.is_running()
+    };
+    // Each frame waits for the swap chain to take one (it wakes on the display's refresh after
+    // a VSync present), as the menus do; input wakes the wait too and is dispatched first.
+    let mut frame_slot = waitable.is_none();
+    'frames: loop {
+        // The window procedure only borrows the runtime within `DispatchMessageW`. A queue that
+        // never empties (the pointer moving over the Dock) gives way to the frame in time.
+        let pumped = pump_for_frame(|msg| {
+            // SAFETY: Dispatches this thread's own message.
+            unsafe {
+                let _ = TranslateMessage(msg);
+                DispatchMessageW(msg);
+            }
+            true
+        });
+        if pumped == Pump::Quit {
+            if let Some(done) = open_done {
+                done.store(true, Ordering::Release);
+            }
+            break 'frames;
+        }
+        if open_done.is_some_and(|done| done.load(Ordering::Acquire)) {
+            break;
+        }
+        if let Some(handle) = waitable
+            && !frame_slot
+        {
+            // The swap chain is asked first, so queued messages never keep a ready frame
+            // waiting, and a frame comes at least every `FRAME_STALL` whatever it says.
+            // SAFETY: The swap chain owns `handle` for the panel's lifetime.
+            frame_slot = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0
+                || last.elapsed() >= FRAME_STALL;
+            if !frame_slot {
+                // SAFETY: As above.
+                let wait = unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&[handle]),
+                        100,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                };
+                // A frame slot, or no wake-up within 100 ms (never stall the frames).
+                frame_slot = wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT;
+                continue;
+            }
+        }
+        frame_slot = waitable.is_none();
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32().min(0.025);
+        worst_gap = worst_gap.max(now - last);
+        last = now;
+        // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
+        let runtime = unsafe { &mut *rt_ptr };
+        let fading = runtime.step_fade(dt);
+        let animating = runtime.controller.is_animating();
+        if animating {
+            runtime.controller.animate(dt);
+        }
+        if animating || runtime.dirty {
+            runtime.dirty = false;
+            runtime.draw_content();
+            runtime.present(true, true);
+        } else {
+            runtime.present(false, true);
+        }
+        frames += 1;
+        let settled = if open_done.is_some() {
+            !fading && !runtime.controller.is_animating() && !runtime.dirty
+        } else {
+            !fading
+        };
+        if settled {
+            crate::probe_dwm_visual::capture_log(&format!(
+                "panel_frames: {} in {frames} frames, {:.0} ms, worst gap {:.1} ms",
+                match (open_done.is_some(), fading_at_start) {
+                    (false, _) => "fade out",
+                    (true, true) => "fade in",
+                    (true, false) => "animation",
+                },
+                started.elapsed().as_secs_f32() * 1000.0,
+                worst_gap.as_secs_f32() * 1000.0
+            ));
+            break;
+        }
+        if waitable.is_none() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+    // SAFETY: As above; the loop's borrow has ended.
+    let runtime = unsafe { &mut *rt_ptr };
+    runtime.in_frames = false;
+    if runtime.dirty && open_done.is_some_and(|done| !done.load(Ordering::Acquire)) {
+        runtime.dirty = false;
+        runtime.render_and_present();
+    }
+}
+
+/// `on_theme` applies a theme the panel picks to the shell while it stays open (Control
+/// Center's Appearance switch); `None` for panels that pick none.
 #[allow(clippy::too_many_arguments)]
-fn run_glass_panel(
+fn run_glass_panel<'a>(
     anchor: (i32, i32),
     placement: AnchorPlacement,
     centered_in_monitor: bool,
@@ -1122,11 +1460,13 @@ fn run_glass_panel(
     theme: &DockTheme,
     dpi_scale: f32,
     backdrop: GlassBackdropContext<'_>,
-    scrub_targets: &[BarScrubTarget],
+    scrub_targets: &'a [BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
-    controller: &mut dyn GlassPanelController,
+    controller: &'a mut dyn GlassPanelController,
+    on_theme: Option<&'a dyn Fn(DockThemeMode)>,
 ) -> PanelOutcome {
     ensure_panel_class();
+    let hands_back_foreground = backdrop.hands_back_foreground;
     let scale = dpi_scale.clamp(1.0, 2.5);
     let (dip_w, dip_h) = controller.size_dip();
     let cap_w = (dip_w * scale).round() as i32;
@@ -1267,11 +1607,18 @@ fn run_glass_panel(
     };
 
     let done = Arc::new(AtomicBool::new(false));
-    let palette = MenuPalette::for_theme(theme.mode);
-    let corner_r = (16.0 * scale).round();
+    // The same palette as the menus, so the user's glass settings reach the panels too.
+    let palette = MenuPalette::for_dock_theme(theme);
+    let corner_r = (controller.corner_radius_dip() * scale).round();
+    let waitable = match &presenter {
+        PanelPresenter::Shader { shader, .. } => shader.waitable_handle(),
+        PanelPresenter::Layered { .. } => None,
+    };
     let timer_ms = controller
         .wants_timer_ms()
         .or_else(|| (controller.supports_scrub() && !scrub_targets.is_empty()).then_some(45));
+    // A panel whose glass grows in by itself needs no fade in on top.
+    let fades_in = !backdrop.instant_open && !controller.morphs_open();
 
     let mut runtime = PanelRuntime {
         hwnd,
@@ -1287,6 +1634,7 @@ fn run_glass_panel(
         fonts: PanelFonts::new(scale),
         presenter,
         controller,
+        on_theme,
         scrub_targets,
         scrub_current,
         hover_pt: None,
@@ -1295,8 +1643,21 @@ fn run_glass_panel(
         outcome: PanelOutcome::Closed,
         done: Arc::clone(&done),
         opened_at: Instant::now(),
+        dock_material: backdrop.dock_material,
+        fade: if fades_in {
+            PanelFade::Opening(0.0)
+        } else {
+            PanelFade::Shown
+        },
+        in_frames: false,
+        dirty: false,
+        tracking_leave: false,
+        dismissed: false,
     };
 
+    runtime
+        .controller
+        .on_open(!backdrop.instant_open, (cap_screen_x, cap_screen_y));
     runtime.render_and_present();
 
     let rt_ptr: *mut PanelRuntime<'_> = &mut runtime;
@@ -1312,7 +1673,16 @@ fn run_glass_panel(
     }
 
     let mut msg = MSG::default();
+    if fades_in {
+        run_frames(rt_ptr, waitable, Some(&done));
+    }
     while !done.load(Ordering::Acquire) {
+        // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
+        if unsafe { (*rt_ptr).controller.is_animating() || (*rt_ptr).dirty } {
+            // A hover, a press or a toggle set the panel moving: play it, then idle again.
+            run_frames(rt_ptr, waitable, Some(&done));
+            continue;
+        }
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if ret.0 <= 0 {
             if msg.message == WM_QUIT {
@@ -1330,6 +1700,30 @@ fn run_glass_panel(
     unsafe {
         let _ = KillTimer(Some(hwnd), PANEL_TIMER_ID);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    }
+    // Scrubbing swaps panels at once, as it swaps menus, and the Dock's menu takes the panel's
+    // place at once; any other close plays the panel's own closing motion, or fades it out.
+    if !runtime.dismissed
+        && !matches!(
+            outcome,
+            PanelOutcome::ScrubTo(_) | PanelOutcome::NavigateHorizontal(_)
+        )
+    {
+        runtime.fade = match runtime.controller.on_close() {
+            Some(duration) => PanelFade::Gathering {
+                elapsed: 0.0,
+                duration,
+            },
+            None => runtime.fade.closing_from(),
+        };
+        run_frames(&raw mut runtime, waitable, None);
+    }
+    if hands_back_foreground {
+        // A top-bar panel keeps the foreground in Mako as it closes: the next popup takes it
+        // over, or the caller hands it back to the app.
+        park_foreground_for_next_popup();
+    }
+    unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     drop(runtime);
@@ -1511,6 +1905,7 @@ pub fn show_battery_panel(
         scrub_targets,
         scrub_current,
         &mut panel,
+        None,
     )
 }
 
@@ -1536,10 +1931,78 @@ impl NetworkPanel {
             settings_rect: UiRect::new(0.0, 0.0, 0.0, 0.0),
         }
     }
+
+    /// A PC without Wi-Fi: its wired connection, then a link to the network settings.
+    fn draw_wired(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+        let s = c.scale;
+        let str_tbl = ui_strings(self.lang);
+        let pad = 14.0 * s;
+        let inner_w = 300.0 * s - pad * 2.0;
+        self.toggle_rect = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        self.net_rects.clear();
+        let connected = matches!(self.status.kind, NetworkKind::Ethernet);
+        let badge = (pad + 13.0 * s, pad + 20.0 * s);
+        c.fill_circle(
+            badge.0,
+            badge.1,
+            13.0 * s,
+            if connected {
+                c.accent_rgb()
+            } else {
+                c.hover_rgb()
+            },
+            if connected { 0.95 } else { 0.14 },
+        );
+        let ink = if connected {
+            (255, 255, 255)
+        } else {
+            c.text_rgb()
+        };
+        c.draw_glyph(PanelGlyph::Ethernet, badge.0, badge.1, 16.0 * s, ink, 1.0);
+        let text_x = pad + 34.0 * s;
+        c.draw_text(
+            str_tbl.ethernet_title,
+            UiRect::new(text_x, pad + 1.0 * s, inner_w - 34.0 * s, 20.0 * s),
+            FontRole::Semibold,
+            TextAlign::Left,
+            c.text_rgb(),
+            0.96,
+        );
+        c.draw_text(
+            if connected {
+                str_tbl.connected_label
+            } else {
+                str_tbl.disconnected
+            },
+            UiRect::new(text_x, pad + 21.0 * s, inner_w - 34.0 * s, 18.0 * s),
+            FontRole::Small,
+            TextAlign::Left,
+            c.muted_rgb(),
+            0.90,
+        );
+        let y = pad + 50.0 * s;
+        c.draw_divider(pad, pad + inner_w, y);
+        let srect = UiRect::new(pad - 4.0 * s, y + 10.0 * s, inner_w + 8.0 * s, 28.0 * s);
+        self.settings_rect = srect;
+        if hover_pt.is_some_and(|(hx, hy)| srect.contains(hx, hy)) {
+            c.fill_rounded_rect(srect, 8.0 * s, c.hover_rgb(), c.hover_alpha());
+        }
+        c.draw_text(
+            str_tbl.network_settings,
+            UiRect::new(srect.x + 4.0 * s, srect.y, srect.w - 8.0 * s, srect.h),
+            FontRole::Regular,
+            TextAlign::Left,
+            c.text_rgb(),
+            0.94,
+        );
+    }
 }
 
 impl GlassPanelController for NetworkPanel {
     fn size_dip(&self) -> (f32, f32) {
+        if !self.status.wifi_supported {
+            return (300.0, 116.0);
+        }
         let rows = self.status.available_networks.len().clamp(1, 6) as f32;
         (300.0, 128.0 + rows * 32.0)
     }
@@ -1549,6 +2012,10 @@ impl GlassPanelController for NetworkPanel {
         let str_tbl = ui_strings(self.lang);
         let pad = 14.0 * s;
         let inner_w = 300.0 * s - pad * 2.0;
+        if !self.status.wifi_supported {
+            self.draw_wired(c, hover_pt);
+            return;
+        }
 
         // Header + Wi-Fi Toggle Switch
         c.draw_text(
@@ -1674,7 +2141,8 @@ impl GlassPanelController for NetworkPanel {
         }
         c.draw_text(
             str_tbl.network_settings,
-            UiRect::new(srect.x + 8.0 * s, srect.y, srect.w - 16.0 * s, srect.h),
+            // In line with the rows above (the hover pill reaches 4 dip past them).
+            UiRect::new(srect.x + 4.0 * s, srect.y, srect.w - 8.0 * s, srect.h),
             FontRole::Regular,
             TextAlign::Left,
             c.text_rgb(),
@@ -1695,7 +2163,11 @@ impl GlassPanelController for NetworkPanel {
             }
         }
         if self.settings_rect.contains(lx, ly) {
-            open_shell_target("ms-settings:network-wifi");
+            open_shell_target(if self.status.wifi_supported {
+                "ms-settings:network-wifi"
+            } else {
+                "ms-settings:network-ethernet"
+            });
             return PanelAction::Close(PanelOutcome::Closed);
         }
         PanelAction::None
@@ -1726,12 +2198,179 @@ pub fn show_network_panel(
         scrub_targets,
         scrub_current,
         &mut panel,
+        None,
     )
 }
 
 // ===========================================================================
-// 3. Control Center Modular Liquid Glass Panel
+// 3. Control Center: separate Liquid Glass modules, as macOS Tahoe draws it
 // ===========================================================================
+
+/// A spring toward `target`, stepped at a fixed rate so it moves the same at any frame rate.
+#[derive(Clone, Copy, Debug, Default)]
+struct Spring {
+    value: f32,
+    velocity: f32,
+    target: f32,
+}
+
+impl Spring {
+    const fn at(value: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+            target: value,
+        }
+    }
+
+    fn is_moving(&self) -> bool {
+        (self.value - self.target).abs() > 1.0e-3 || self.velocity.abs() > 1.0e-2
+    }
+
+    /// Advances `dt` seconds with `stiffness` (per s²) and `damping` (1 is critical, with no
+    /// overshoot; less bounces), then rests exactly on the target once it is close.
+    fn step(&mut self, dt: f32, stiffness: f32, damping: f32) {
+        if self.is_moving() {
+            let friction = 2.0 * damping * stiffness.sqrt();
+            let mut left = dt.clamp(0.0, 0.05);
+            while left > 0.0 {
+                let h = left.min(1.0 / 480.0);
+                let accel = stiffness * (self.target - self.value) - friction * self.velocity;
+                self.velocity += accel * h;
+                self.value += self.velocity * h;
+                left -= h;
+            }
+        }
+        if !self.is_moving() {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+    }
+}
+
+/// How one piece of Control Center moves: hover and press, and for a toggle its state.
+#[derive(Clone, Copy, Debug, Default)]
+struct Motion {
+    hover: Spring,
+    press: Spring,
+    on: Spring,
+    /// A jelly kick when a toggle flips, resting at 0.
+    pop: Spring,
+}
+
+impl Motion {
+    fn new(on: bool) -> Self {
+        Self {
+            on: Spring::at(if on { 1.0 } else { 0.0 }),
+            ..Self::default()
+        }
+    }
+
+    fn set_on(&mut self, on: bool) {
+        self.on.target = if on { 1.0 } else { 0.0 };
+        self.pop.velocity += 7.0;
+    }
+
+    fn step(&mut self, dt: f32) {
+        self.hover.step(dt, 380.0, 1.0);
+        self.press.step(dt, 900.0, 1.0);
+        self.on.step(dt, 320.0, 0.86);
+        self.pop.step(dt, 420.0, 0.36);
+    }
+
+    fn is_moving(&self) -> bool {
+        self.hover.is_moving()
+            || self.press.is_moving()
+            || self.on.is_moving()
+            || self.pop.is_moving()
+    }
+}
+
+/// What a toggle module's disc shows.
+#[derive(Clone, Copy, Debug)]
+enum ToggleGlyph {
+    Symbol(PanelGlyph),
+    /// The sun or the moon, morphing between them.
+    Appearance,
+}
+
+/// Control Center's modules, each its own piece of glass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CcTile {
+    Wifi,
+    Bluetooth,
+    Media,
+    Focus,
+    Appearance,
+    Display,
+    Sound,
+}
+
+impl CcTile {
+    const ALL: [Self; 7] = [
+        Self::Wifi,
+        Self::Bluetooth,
+        Self::Media,
+        Self::Focus,
+        Self::Appearance,
+        Self::Display,
+        Self::Sound,
+    ];
+
+    /// The module's place in DIPs from the panel's top-left, and its corner radius.
+    fn frame(self) -> (UiRect, f32) {
+        const COL: f32 = ControlCenterPanel::COL;
+        const GAP: f32 = ControlCenterPanel::GAP;
+        const CAPSULE: f32 = ControlCenterPanel::CAPSULE_H;
+        const SLIDER: f32 = ControlCenterPanel::SLIDER_H;
+        const RIGHT: f32 = COL + GAP;
+        const ROW2: f32 = CAPSULE * 2.0 + GAP * 2.0;
+        const ROW3: f32 = ROW2 + CAPSULE + GAP;
+        match self {
+            Self::Wifi => (UiRect::new(0.0, 0.0, COL, CAPSULE), CAPSULE * 0.5),
+            Self::Bluetooth => (UiRect::new(0.0, CAPSULE + GAP, COL, CAPSULE), CAPSULE * 0.5),
+            Self::Media => (UiRect::new(RIGHT, 0.0, COL, CAPSULE * 2.0 + GAP), 28.0),
+            Self::Focus => (UiRect::new(0.0, ROW2, COL, CAPSULE), CAPSULE * 0.5),
+            Self::Appearance => (UiRect::new(RIGHT, ROW2, COL, CAPSULE), CAPSULE * 0.5),
+            Self::Display => (
+                UiRect::new(0.0, ROW3, ControlCenterPanel::WIDTH, SLIDER),
+                26.0,
+            ),
+            Self::Sound => (
+                UiRect::new(0.0, ROW3 + SLIDER + GAP, ControlCenterPanel::WIDTH, SLIDER),
+                26.0,
+            ),
+        }
+    }
+
+    /// Whether the module is a toggle, which squishes when pressed.
+    fn is_toggle(self) -> bool {
+        matches!(
+            self,
+            Self::Wifi | Self::Bluetooth | Self::Focus | Self::Appearance
+        )
+    }
+}
+
+/// Control Center's round buttons inside its modules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CcButton {
+    Previous,
+    PlayPause,
+    Next,
+    Output,
+    Mute,
+}
+
+impl CcButton {
+    const ALL: [Self; 5] = [
+        Self::Previous,
+        Self::PlayPause,
+        Self::Next,
+        Self::Output,
+        Self::Mute,
+    ];
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragSlider {
@@ -1740,69 +2379,319 @@ enum DragSlider {
     Volume,
 }
 
+/// Where one module's glass is drawn now, in card pixels, and how opaque its content is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ModuleShape {
+    center: [f32; 2],
+    half_size: [f32; 2],
+    radius: f32,
+    /// The content's opacity (`0..=1`): it fades in as the glass parts around it.
+    ink: f32,
+    /// How far (pixels) below its place the content still sits as it fades in.
+    rise: f32,
+}
+
+impl ModuleShape {
+    /// Its left, top, right and bottom edges.
+    fn bounds(&self) -> [f32; 4] {
+        [
+            self.center[0] - self.half_size[0],
+            self.center[1] - self.half_size[1],
+            self.center[0] + self.half_size[0],
+            self.center[1] + self.half_size[1],
+        ]
+    }
+
+    /// The bounds of all of `shapes` together.
+    fn span(shapes: [Self; 7]) -> [f32; 4] {
+        shapes
+            .iter()
+            .map(Self::bounds)
+            .fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })
+    }
+}
+
+/// Control Center's modules pouring out of its top-bar icon, or gathering back into it.
+#[derive(Clone, Copy, Debug)]
+enum Flow {
+    /// Each module in its place.
+    Rest,
+    /// Pouring out, this many seconds since the panel opened.
+    Opening(f32),
+    /// Gathering back, `elapsed` seconds since the panel began to close, from where each module
+    /// was then (mid-opening included, so it never jumps).
+    Closing {
+        elapsed: f32,
+        from: [ModuleShape; 7],
+    },
+}
+
+/// An underdamped spring's step response `t` seconds after it sets off toward 1 (`zeta` its
+/// damping ratio, `omega` its natural frequency in rad/s), eased onto 1 exactly by
+/// `ControlCenterPanel::FLOW_SETTLE` so it lands without a snap.
+fn flow_curve(t: f32, (zeta, omega): (f32, f32)) -> f32 {
+    let settle = ControlCenterPanel::FLOW_SETTLE;
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= settle {
+        return 1.0;
+    }
+    let root = (1.0 - zeta * zeta).sqrt();
+    let wd = omega * root;
+    let residual = (-zeta * omega * t).exp() * ((wd * t).cos() + zeta / root * (wd * t).sin());
+    1.0 - residual * (1.0 - smoothstep(settle - ControlCenterPanel::FLOW_LAND, settle, t))
+}
+
+/// Control Center, as macOS Tahoe draws it: no panel behind, each module its own piece of
+/// Liquid Glass (Wi-Fi and Bluetooth capsules, Now Playing, Focus and Appearance, then the
+/// Display and Sound sliders). A toggle that is on turns its disc solid white with a tinted
+/// glyph, with a jelly pop; modules lift toward the light under the pointer and squish when
+/// pressed; the sliders thicken under the pointer.
+///
+/// It opens as one droplet of glass leaving the top bar under its icon, which blooms into a
+/// sheet the panel's shape, stretching tall before it widens, its far end pouring a little
+/// behind; the sheet then splits into the seven modules, the liquid bridges between them
+/// stretching and pinching off, each module's content fading in and rising into place as it
+/// parts, nearest the icon first. It closes by
+/// melting them back into one sheet that shrinks into a droplet the icon takes in.
 struct ControlCenterPanel {
     state: ControlCenterState,
     theme_mode: DockThemeMode,
     hmon_raw: isize,
     lang: Language,
     dragging_slider: DragSlider,
-    tile_wifi: UiRect,
-    tile_bt: UiRect,
-    tile_dnd: UiRect,
-    tile_theme: UiRect,
-    bright_track: UiRect,
-    vol_track: UiRect,
-    mute_btn: UiRect,
-    sound_settings_rect: UiRect,
-    media_prev: UiRect,
-    media_play: UiRect,
-    media_next: UiRect,
+    /// Pixels per DIP, from the last draw: the layout follows it.
+    scale: f32,
+    tiles: [Motion; 7],
+    buttons: [Motion; 5],
+    /// The sliders' shown values (`0..=1`), springing toward the real ones.
+    brightness_shown: Spring,
+    volume_shown: Spring,
+    /// The sliders thicken under the pointer or a drag (`0..=1`).
+    brightness_grow: Spring,
+    volume_grow: Spring,
+    /// The Appearance glyph between its looks (`panel_glyphs::appearance_mask`): 0 the sun,
+    /// 1 the moon.
+    night: Spring,
+    /// Control Center's top-bar icon on screen (its bottom center), which the glass pours out
+    /// of; `None` pours out of the card's top center.
+    icon: Option<(i32, i32)>,
+    /// The icon's bottom center in card pixels, once the panel is placed (`on_open`).
+    source: Option<(f32, f32)>,
+    flow: Flow,
+    /// Keeps Now Playing (play/pause, track, cover) current while the panel is open; `None`
+    /// in tests, which read no player.
+    media_watch: Option<MediaWatcher>,
 }
 
 impl ControlCenterPanel {
-    fn new(state: ControlCenterState, theme_mode: DockThemeMode, hmon_raw: isize, lang: Language) -> Self {
-        let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+    const WIDTH: f32 = 300.0;
+    const GAP: f32 = 10.0;
+    const COL: f32 = (Self::WIDTH - Self::GAP) * 0.5;
+    const CAPSULE_H: f32 = 62.0;
+    const SLIDER_H: f32 = 70.0;
+    /// The slider knob's radius at rest, which also insets its travel.
+    const KNOB: f32 = 8.0;
+    /// The droplet each module pours out as, and gathers back into (DIPs across).
+    const DROP: f32 = 14.0;
+    const DROP_END: f32 = 9.0;
+    /// The farthest part of the glass sets off this long after the droplet leaves the bar;
+    /// nearer ones sooner, in proportion, so the sheet pours down rather than scaling.
+    const FLOW_STAGGER: f32 = 0.0625;
+    /// How long a module takes to come to rest once it sets off.
+    const FLOW_SETTLE: f32 = 0.55;
+    /// The last stretch of `FLOW_SETTLE` over which a spring is eased onto 1.
+    const FLOW_LAND: f32 = 0.15;
+    /// How the glass grows tall, then wide: viscous springs (damping ratio, rad/s) with a ~2-3%
+    /// overshoot, the height leading the width.
+    const FLOW_HEIGHT: (f32, f32) = (0.74, 18.4);
+    const FLOW_WIDTH: (f32, f32) = (0.76, 13.6);
+    const FLOW_WIDTH_LAG: f32 = 0.056;
+    /// A module's content fades in over `INK_FADE` seconds as its glass parts from the sheet,
+    /// rising `INK_RISE` DIPs into place: the module nearest the icon from `INK_START` into the
+    /// opening, the farthest `INK_STAGGER` later.
+    const INK_START: f32 = 0.27;
+    const INK_STAGGER: f32 = 0.07;
+    const INK_FADE: f32 = 0.2;
+    const INK_RISE: f32 = 8.0;
+    /// While the glass is one sheet, each module reaches across the gaps toward its neighbors
+    /// and this far (DIPs) past them, deeper than the glass's bevel (28 DIPs by default), so the
+    /// sheet shows no seam where they overlap; its outer edges stay put, with corners this
+    /// round. Splitting, the seams surface first, then the gaps open and each module rounds
+    /// off into its own shape.
+    const SHEET_JOIN: f32 = 30.0;
+    const SHEET_RADIUS: f32 = 26.0;
+    /// How long the modules take to gather back into the icon as the panel closes.
+    const GATHER: f32 = 0.21;
+    /// How near (DIPs) the modules melt together as the gaps between them open (or close):
+    /// over twice the 10-DIP gaps, so liquid bridges span them, then pinch off as it shrinks.
+    const BRIDGE: f32 = 22.0;
+
+    fn new(
+        state: ControlCenterState,
+        theme_mode: DockThemeMode,
+        hmon_raw: isize,
+        lang: Language,
+    ) -> Self {
+        let mut tiles = [Motion::default(); 7];
+        let network_on = if state.wifi_supported {
+            state.wifi_enabled
+        } else {
+            state.ethernet_connected
+        };
+        tiles[CcTile::Wifi as usize] = Motion::new(network_on);
+        tiles[CcTile::Bluetooth as usize] = Motion::new(state.bluetooth_enabled);
+        tiles[CcTile::Focus as usize] = Motion::new(state.dnd_enabled);
+        tiles[CcTile::Appearance as usize] = Motion::new(theme_mode.is_dark());
+        let brightness = f32::from(state.brightness.unwrap_or(100).min(100)) / 100.0;
+        let volume = Self::shown_volume(&state);
         Self {
             state,
             theme_mode,
             hmon_raw,
             lang,
             dragging_slider: DragSlider::None,
-            tile_wifi: zero,
-            tile_bt: zero,
-            tile_dnd: zero,
-            tile_theme: zero,
-            bright_track: zero,
-            vol_track: zero,
-            mute_btn: zero,
-            sound_settings_rect: zero,
-            media_prev: zero,
-            media_play: zero,
-            media_next: zero,
+            scale: 1.0,
+            tiles,
+            buttons: [Motion::default(); 5],
+            brightness_shown: Spring::at(brightness),
+            volume_shown: Spring::at(volume),
+            brightness_grow: Spring::default(),
+            volume_grow: Spring::default(),
+            night: Spring::at(if theme_mode.is_dark() { 1.0 } else { 0.0 }),
+            icon: None,
+            source: None,
+            flow: Flow::Rest,
+            media_watch: None,
         }
+    }
+
+    /// Shows `mode` as the Appearance module's: its subtitle, its disc (on when dark) and its
+    /// glyph, which morphs there.
+    fn set_theme_mode(&mut self, mode: DockThemeMode) {
+        self.theme_mode = mode;
+        self.tiles[CcTile::Appearance as usize].set_on(mode.is_dark());
+        self.night.target = if mode.is_dark() { 1.0 } else { 0.0 };
+    }
+
+    /// Sends a media command, then has the watcher read the player again once it has acted.
+    fn media_command(&self, cmd: MediaCommand) {
+        send_media_command(cmd);
+        if let Some(watch) = &self.media_watch {
+            watch.kick();
+        }
+    }
+
+    /// Takes what is playing now from the watcher; whether it changed.
+    fn refresh_media(&mut self) -> bool {
+        match self.media_watch.as_ref().and_then(MediaWatcher::take) {
+            Some(media) if media != self.state.media => {
+                self.state.media = media;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn height() -> f32 {
+        let (sound, _) = CcTile::Sound.frame();
+        sound.bottom()
+    }
+
+    fn shown_volume(state: &ControlCenterState) -> f32 {
+        if state.muted {
+            0.0
+        } else {
+            f32::from(state.volume.min(100)) / 100.0
+        }
+    }
+
+    /// The module's rectangle in card pixels, and its corner radius in pixels.
+    fn tile_px(&self, tile: CcTile) -> (UiRect, f32) {
+        let (r, radius) = tile.frame();
+        let s = self.scale;
+        (UiRect::new(r.x * s, r.y * s, r.w * s, r.h * s), radius * s)
+    }
+
+    /// The brightness slider's hit area: its track's full length, a finger tall.
+    fn bright_track(&self) -> UiRect {
+        let s = self.scale;
+        let (r, _) = self.tile_px(CcTile::Display);
+        UiRect::new(r.x + 44.0 * s, r.y + 35.0 * s, r.w - 88.0 * s, 24.0 * s)
+    }
+
+    /// The volume slider's hit area, which stops short of the output button.
+    fn vol_track(&self) -> UiRect {
+        let s = self.scale;
+        let (r, _) = self.tile_px(CcTile::Sound);
+        let left = r.x + 44.0 * s;
+        let right = self.button_rect(CcButton::Output).x - 12.0 * s;
+        UiRect::new(left, r.y + 35.0 * s, right - left, 24.0 * s)
+    }
+
+    /// A round button's square, in card pixels.
+    fn button_rect(&self, button: CcButton) -> UiRect {
+        let s = self.scale;
+        let square =
+            |cx: f32, cy: f32, side: f32| UiRect::new(cx - side * 0.5, cy - side * 0.5, side, side);
+        match button {
+            CcButton::Previous | CcButton::PlayPause | CcButton::Next => {
+                let (r, _) = self.tile_px(CcTile::Media);
+                let step = match button {
+                    CcButton::Previous => -1.0,
+                    CcButton::PlayPause => 0.0,
+                    _ => 1.0,
+                };
+                square(r.cx() + step * 40.0 * s, r.bottom() - 25.0 * s, 34.0 * s)
+            }
+            CcButton::Output => {
+                let (r, _) = self.tile_px(CcTile::Sound);
+                square(r.right() - 33.0 * s, r.cy(), 34.0 * s)
+            }
+            CcButton::Mute => {
+                let (r, _) = self.tile_px(CcTile::Sound);
+                square(r.x + 26.0 * s, r.y + 47.0 * s, 30.0 * s)
+            }
+        }
+    }
+
+    /// The value (`0..=100`) under `lx` on `track`, where the knob's center can travel.
+    fn slider_value(track: UiRect, lx: f32, scale: f32) -> u8 {
+        let inset = Self::KNOB * scale;
+        let span = (track.w - 2.0 * inset).max(1.0);
+        (((lx - track.x - inset) / span).clamp(0.0, 1.0) * 100.0).round() as u8
     }
 
     fn apply_slider_at(&mut self, lx: f32) -> bool {
         match self.dragging_slider {
             DragSlider::Brightness => {
-                if self.state.brightness.is_some() && self.bright_track.w > 1.0 {
-                    let pct = (((lx - self.bright_track.x) / self.bright_track.w).clamp(0.0, 1.0)
-                        * 100.0)
-                        .round() as u8;
+                let track = self.bright_track();
+                if self.state.brightness.is_some() && track.w > 1.0 {
+                    let pct = Self::slider_value(track, lx, self.scale);
                     if self.state.brightness != Some(pct) {
                         self.state.brightness = Some(pct);
+                        self.brightness_shown.target = f32::from(pct) / 100.0;
                         set_monitor_brightness(self.hmon_raw, pct);
                         return true;
                     }
                 }
             }
             DragSlider::Volume => {
-                if self.vol_track.w > 1.0 {
-                    let pct = (((lx - self.vol_track.x) / self.vol_track.w).clamp(0.0, 1.0) * 100.0)
-                        .round() as u8;
+                let track = self.vol_track();
+                if track.w > 1.0 {
+                    let pct = Self::slider_value(track, lx, self.scale);
                     if self.state.volume != pct || self.state.muted {
                         self.state.volume = pct;
                         self.state.muted = pct == 0;
+                        self.volume_shown.target = Self::shown_volume(&self.state);
                         set_master_volume(pct);
                         return true;
                     }
@@ -1812,320 +2701,797 @@ impl ControlCenterPanel {
         }
         false
     }
-}
 
-impl GlassPanelController for ControlCenterPanel {
-    fn size_dip(&self) -> (f32, f32) {
-        (332.0, 398.0)
+    /// The droplet's center as it leaves the top bar, in card pixels: just under the icon,
+    /// kept over the card.
+    fn drop_center(&self) -> [f32; 2] {
+        let s = self.scale;
+        let r = Self::DROP * 0.5 * s;
+        // The bar's lower edge sits the panel's gap (4 DIPs) above the card.
+        let (x, y) = self.source.unwrap_or((Self::WIDTH * 0.5 * s, -4.0 * s));
+        [x.clamp(r, Self::WIDTH * s - r), y + r]
     }
 
-    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+    /// The module in its place.
+    fn rest_shape(&self, tile: CcTile) -> ModuleShape {
+        let (r, radius) = self.tile_px(tile);
+        let half_size = [r.w * 0.5, r.h * 0.5];
+        ModuleShape {
+            center: [r.cx(), r.cy()],
+            half_size,
+            radius: radius.min(half_size[0]).min(half_size[1]),
+            ink: 1.0,
+            rise: 0.0,
+        }
+    }
+
+    /// When the module sets off after the droplet leaves the bar: the farther its place from
+    /// the icon, the later, so the glass pours down and outward.
+    fn flow_delay(&self, tile: CcTile) -> f32 {
+        let [sx, sy] = self.drop_center();
+        let dist = |t: CcTile| {
+            let c = self.rest_shape(t).center;
+            (c[0] - sx).hypot(c[1] - sy)
+        };
+        let farthest = CcTile::ALL.into_iter().map(dist).fold(1.0f32, f32::max);
+        Self::FLOW_STAGGER * dist(tile) / farthest
+    }
+
+    /// How long the modules take to pour out, from the droplet leaving the bar to the last one
+    /// at rest.
+    const fn flow_length() -> f32 {
+        Self::FLOW_STAGGER + Self::FLOW_SETTLE
+    }
+
+    /// How far the sheet has split into the modules `elapsed` seconds into the opening
+    /// (`0..=1`).
+    fn opening_split(elapsed: f32) -> f32 {
+        smoothstep(0.21, 0.41, elapsed)
+    }
+
+    /// How far the module's content has faded in `elapsed` seconds into the opening (`0..=1`,
+    /// linear): the module nearest the icon first.
+    fn reveal(&self, tile: CcTile, elapsed: f32) -> f32 {
+        let order = self.flow_delay(tile) / Self::FLOW_STAGGER;
+        ((elapsed - Self::INK_START - Self::INK_STAGGER * order) / Self::INK_FADE).clamp(0.0, 1.0)
+    }
+
+    /// How far (pixels) each module reaches past its inner edges toward its neighbors while
+    /// the sheet has `split` (`0..=1`) into modules: deep past the gaps at 0, their seams
+    /// surfacing by 0.4, then the gaps opening.
+    fn reach(&self, split: f32) -> f32 {
+        (Self::GAP * 0.5 * (1.0 - smoothstep(0.35, 1.0, split))
+            + Self::SHEET_JOIN * (1.0 - smoothstep(0.0, 0.4, split)))
+            * self.scale
+    }
+
+    /// `shape` reaching `reach` pixels toward its neighbors, never past `sheet` (the bounds of
+    /// all the glass): the sheet's outer edges stay the modules' own.
+    fn joined(tile: CcTile, shape: ModuleShape, reach: f32, sheet: [f32; 4]) -> ModuleShape {
+        if reach <= 0.0 {
+            return shape;
+        }
+        let (r, _) = tile.frame();
+        let (w, h) = (Self::WIDTH, Self::height());
+        let [x0, y0, x1, y1] = shape.bounds();
+        let left = if r.x > 0.5 {
+            (x0 - reach).max(sheet[0]).min(x0)
+        } else {
+            x0
+        };
+        let top = if r.y > 0.5 {
+            (y0 - reach).max(sheet[1]).min(y0)
+        } else {
+            y0
+        };
+        let right = if r.right() < w - 0.5 {
+            (x1 + reach).min(sheet[2]).max(x1)
+        } else {
+            x1
+        };
+        let bottom = if r.bottom() < h - 0.5 {
+            (y1 + reach).min(sheet[3]).max(y1)
+        } else {
+            y1
+        };
+        ModuleShape {
+            center: [(left + right) * 0.5, (top + bottom) * 0.5],
+            half_size: [(right - left) * 0.5, (bottom - top) * 0.5],
+            ..shape
+        }
+    }
+
+    /// The module `elapsed` seconds into the opening, before it reaches toward the others: its
+    /// place scaled about the droplet, tall before wide, its lower part pouring a little
+    /// behind, its corners round until it blooms.
+    fn bloomed(&self, tile: CcTile, elapsed: f32) -> ModuleShape {
+        let rest = self.rest_shape(tile);
+        let s = self.scale;
+        let wide = flow_curve(elapsed - Self::FLOW_WIDTH_LAG, Self::FLOW_WIDTH);
+        // Liquid keeps its volume: widening past its place, it thins.
+        let tall = flow_curve(elapsed - self.flow_delay(tile), Self::FLOW_HEIGHT)
+            - 0.28 * (wide - 1.0).max(0.0);
+        let split = Self::opening_split(elapsed);
+        let reveal = self.reveal(tile, elapsed);
+        let sheet_radius = rest.radius.min(Self::SHEET_RADIUS * s);
+        let drop = Self::DROP * 0.5 * s;
+        let from = self.drop_center();
+        let half_size = [
+            (rest.half_size[0] * wide).max(drop),
+            (rest.half_size[1] * tall).max(drop),
+        ];
+        let round = half_size[0].min(half_size[1]);
+        ModuleShape {
+            center: [
+                from[0] + (rest.center[0] - from[0]) * wide,
+                from[1] + (rest.center[1] - from[1]) * tall,
+            ],
+            half_size,
+            // The sheet's corners, then its own as it parts (the sheet over all the modules is
+            // the droplet while they grow: `glass_flow`).
+            radius: (sheet_radius + (rest.radius - sheet_radius) * split).min(round),
+            // Fading in softly, it rises into place, most of the way while still faint.
+            ink: smoothstep(0.0, 1.0, reveal),
+            rise: Self::INK_RISE * s * (1.0 - reveal) * (1.0 - reveal),
+        }
+    }
+
+    /// The module `elapsed` seconds into the opening. The glass blooms out of the droplet as
+    /// one sheet the panel's shape (every module scaled about the droplet, so none crosses
+    /// another, each reaching across to the others so the sheet is whole); the sheet then
+    /// splits into the modules, which show their content as they part.
+    fn opening_shape(&self, tile: CcTile, elapsed: f32) -> ModuleShape {
+        let shape = self.bloomed(tile, elapsed);
+        let reach = self.reach(Self::opening_split(elapsed));
+        if reach <= 0.0 {
+            return shape;
+        }
+        let sheet = ModuleShape::span(CcTile::ALL.map(|t| self.bloomed(t, elapsed)));
+        Self::joined(tile, shape, reach, sheet)
+    }
+
+    /// The module `elapsed` seconds into the closing, gathering from `from` (where every module
+    /// was as it began) back into a droplet under the icon, its content gone first.
+    fn closing_shape(&self, tile: CcTile, from: &[ModuleShape; 7], elapsed: f32) -> ModuleShape {
+        let s = self.scale;
+        let u = (elapsed / Self::GATHER).clamp(0.0, 1.0);
+        let e = smoothstep(0.0, 1.0, u);
+        // The modules melt back into one sheet first (the gaps closing over), as the sheet
+        // shrinks into the droplet.
+        let melt = smoothstep(0.0, 0.45, u);
+        let start = from[tile as usize];
+        let sheet_radius = start.radius.min(Self::SHEET_RADIUS * s);
+        let sheet = Self::joined(
+            tile,
+            ModuleShape {
+                radius: start.radius + (sheet_radius - start.radius) * melt,
+                ..start
+            },
+            self.reach(1.0 - melt),
+            ModuleShape::span(*from),
+        );
+        let to = self.drop_center();
+        let end = Self::DROP_END * 0.5 * s;
+        let mix = |a: f32, b: f32| a + (b - a) * e;
+        let half_size = [mix(sheet.half_size[0], end), mix(sheet.half_size[1], end)];
+        ModuleShape {
+            center: [mix(sheet.center[0], to[0]), mix(sheet.center[1], to[1])],
+            half_size,
+            radius: mix(sheet.radius, end).min(half_size[0]).min(half_size[1]),
+            ink: start.ink * (1.0 - smoothstep(0.0, 0.5, u)),
+            rise: start.rise,
+        }
+    }
+
+    /// Where the module's glass is drawn now, and how opaque its content is.
+    fn module_shape(&self, tile: CcTile) -> ModuleShape {
+        match &self.flow {
+            Flow::Rest => self.rest_shape(tile),
+            Flow::Opening(elapsed) => self.opening_shape(tile, *elapsed),
+            Flow::Closing { elapsed, from } => self.closing_shape(tile, from, *elapsed),
+        }
+    }
+
+    /// A toggle module: a disc (solid white with a tinted glyph when on), then two lines.
+    fn draw_toggle(
+        &self,
+        c: &mut PanelCanvas<'_>,
+        tile: CcTile,
+        glyph: ToggleGlyph,
+        lines: (&str, &str),
+        tint: (u8, u8, u8),
+    ) {
         let s = c.scale;
-        let str_tbl = ui_strings(self.lang);
-        let pad = 12.0 * s;
-        let gap = 9.0 * s;
-        let inner_w = 332.0 * s - pad * 2.0;
-        let tile_w = (inner_w - gap) * 0.5;
-        let tile_h = 54.0 * s;
+        let (r, _) = self.tile_px(tile);
+        let m = self.tiles[tile as usize];
+        let disc_r = r.h * 0.5 - 8.0 * s;
+        let (cx, cy) = (r.x + 8.0 * s + disc_r, r.cy());
+        let pop = 1.0 + 0.16 * m.pop.value - 0.07 * m.press.value;
+        c.draw_glass_disc(cx, cy, disc_r * pop, m.on.value, m.hover.value);
+        let ink = mix_rgb(c.text_rgb(), tint, m.on.value);
+        let size = 21.0 * s * pop;
+        match glyph {
+            ToggleGlyph::Symbol(glyph) => c.draw_glyph(glyph, cx, cy, size, ink, 1.0),
+            ToggleGlyph::Appearance => {
+                let side = size.round().max(6.0) as u32;
+                let mask = panel_glyphs::appearance_mask(side, self.night.value);
+                c.draw_mask(&mask, side, cx, cy, ink, 1.0);
+            }
+        }
+        let text_x = cx + disc_r + 10.0 * s;
+        c.draw_two_lines(
+            UiRect::new(text_x, r.y, r.right() - text_x - 12.0 * s, r.h),
+            lines.0,
+            lines.1,
+        );
+    }
 
-        // 1. 2x2 Quick Toggle Tiles (Wi-Fi, Bluetooth, Focus/DND, Appearance)
-        self.tile_wifi = UiRect::new(pad, pad, tile_w, tile_h);
-        self.tile_bt = UiRect::new(pad + tile_w + gap, pad, tile_w, tile_h);
-        self.tile_dnd = UiRect::new(pad, pad + tile_h + gap, tile_w, tile_h);
-        self.tile_theme = UiRect::new(pad + tile_w + gap, pad + tile_h + gap, tile_w, tile_h);
-
-        let theme_sub = match self.theme_mode {
-            DockThemeMode::Light => str_tbl.theme_light,
-            DockThemeMode::Dark => str_tbl.theme_dark,
-            DockThemeMode::DynamicLight => str_tbl.theme_dynamic_light,
-            DockThemeMode::DynamicDark => str_tbl.theme_dynamic_dark,
-        };
-        let bt_sub = if self.state.bluetooth_enabled {
-            str_tbl.on_label
-        } else {
-            str_tbl.off_label
-        };
-        let dnd_sub = if self.state.dnd_enabled {
-            str_tbl.dnd_on
-        } else {
-            str_tbl.dnd_off
-        };
-
-        let draw_tile = |c: &mut PanelCanvas<'_>,
-                         rect: UiRect,
-                         title: &str,
-                         sub: &str,
-                         active: bool,
-                         badge_rgb: (u8, u8, u8),
-                         glyph: &str| {
-            let hov = hover_pt.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-            c.draw_card(rect, 13.0 * s, hov);
-            let bcx = rect.x + 22.0 * s;
-            let bcy = rect.cy();
-            c.fill_circle(
-                bcx,
-                bcy,
-                14.0 * s,
-                if active { badge_rgb } else { c.hover_rgb() },
-                if active { 0.94 } else { 0.16 },
-            );
+    fn draw_media(&self, c: &mut PanelCanvas<'_>, nothing_playing: &str) {
+        let s = c.scale;
+        let (r, _) = self.tile_px(CcTile::Media);
+        let art = UiRect::new(r.x + 14.0 * s, r.y + 14.0 * s, 46.0 * s, 46.0 * s);
+        let active = self.state.media.active;
+        match self.state.media.thumbnail.as_ref().filter(|_| active) {
+            Some(bitmap) => c.draw_bitmap_rounded(bitmap, art, 11.0 * s),
+            None => {
+                let a = if c.dark { 0.12 } else { 0.55 };
+                c.fill_rounded_rect(art, 11.0 * s, (255, 255, 255), a);
+                c.draw_glyph(
+                    PanelGlyph::Note,
+                    art.cx(),
+                    art.cy(),
+                    20.0 * s,
+                    c.muted_rgb(),
+                    1.0,
+                );
+            }
+        }
+        let text = UiRect::new(r.x + 14.0 * s, r.y + 66.0 * s, r.w - 28.0 * s, 17.0 * s);
+        if active && !self.state.media.title.is_empty() {
             c.draw_text(
-                glyph,
-                UiRect::new(bcx - 12.0 * s, bcy - 10.0 * s, 24.0 * s, 20.0 * s),
-                FontRole::Semibold,
-                TextAlign::Center,
-                if active { (255, 255, 255) } else { c.text_rgb() },
-                0.96,
-            );
-            c.draw_text(
-                title,
-                UiRect::new(rect.x + 42.0 * s, rect.y + 9.0 * s, rect.w - 48.0 * s, 18.0 * s),
+                &self.state.media.title,
+                text,
                 FontRole::Semibold,
                 TextAlign::Left,
                 c.text_rgb(),
-                0.96,
+                1.0,
             );
             c.draw_text(
-                sub,
-                UiRect::new(rect.x + 42.0 * s, rect.y + 27.0 * s, rect.w - 48.0 * s, 16.0 * s),
+                &self.state.media.artist,
+                UiRect::new(text.x, text.bottom(), text.w, 15.0 * s),
                 FontRole::Small,
                 TextAlign::Left,
                 c.muted_rgb(),
-                0.88,
+                1.0,
             );
+        } else {
+            c.draw_text(
+                nothing_playing,
+                text,
+                FontRole::Semibold,
+                TextAlign::Left,
+                c.muted_rgb(),
+                1.0,
+            );
+        }
+        let play = if self.state.media.playing {
+            PanelGlyph::Pause
+        } else {
+            PanelGlyph::Play
         };
+        for (button, glyph, size) in [
+            (CcButton::Previous, PanelGlyph::Backward, 17.0),
+            (CcButton::PlayPause, play, 18.0),
+            (CcButton::Next, PanelGlyph::Forward, 17.0),
+        ] {
+            let b = self.button_rect(button);
+            let m = self.buttons[button as usize];
+            let squish = 1.0 - 0.12 * m.press.value;
+            if active && m.hover.value > 0.0 {
+                c.fill_circle(
+                    b.cx(),
+                    b.cy(),
+                    b.w * 0.5 * squish,
+                    c.hover_rgb(),
+                    c.hover_alpha() * 1.2 * m.hover.value,
+                );
+            }
+            let (rgb, alpha) = if active {
+                (c.text_rgb(), 1.0)
+            } else {
+                (c.muted_rgb(), 0.6)
+            };
+            c.draw_glyph(glyph, b.cx(), b.cy(), size * s * squish, rgb, alpha);
+        }
+    }
 
-        draw_tile(c, self.tile_wifi, str_tbl.wifi_title, &self.state.wifi_label, self.state.wifi_enabled, c.accent_rgb(), "⌁");
-        draw_tile(c, self.tile_bt, str_tbl.bluetooth, bt_sub, self.state.bluetooth_enabled, c.accent_rgb(), "B");
-        draw_tile(c, self.tile_dnd, str_tbl.focus_dnd, dnd_sub, self.state.dnd_enabled, (124, 92, 255), "☾");
-        draw_tile(c, self.tile_theme, str_tbl.appearance, theme_sub, self.theme_mode.is_dark(), (94, 92, 230), "◐");
-
-        // 2. Display Brightness Slider Card
-        let bright_card = UiRect::new(pad, self.tile_dnd.bottom() + gap, inner_w, 60.0 * s);
-        c.draw_card(bright_card, 13.0 * s, false);
+    fn draw_display(&self, c: &mut PanelCanvas<'_>, title_text: &str, unavailable: &str) {
+        let s = c.scale;
+        let (r, _) = self.tile_px(CcTile::Display);
+        let title = UiRect::new(r.x + 16.0 * s, r.y + 11.0 * s, r.w - 32.0 * s, 18.0 * s);
         c.draw_text(
-            str_tbl.display_brightness,
-            UiRect::new(bright_card.x + 12.0 * s, bright_card.y + 7.0 * s, inner_w - 64.0 * s, 18.0 * s),
+            title_text,
+            title,
             FontRole::Semibold,
             TextAlign::Left,
             c.text_rgb(),
-            0.94,
+            1.0,
         );
-        self.bright_track = UiRect::new(
-            bright_card.x + 36.0 * s,
-            bright_card.y + 30.0 * s,
-            bright_card.w - 48.0 * s,
-            20.0 * s,
-        );
-        if let Some(b_pct) = self.state.brightness {
+        let enabled = self.state.brightness.is_some();
+        if !enabled {
+            let offset = c.measure_text_w(title_text, FontRole::Semibold) + 12.0 * s;
             c.draw_text(
-                &format!("{b_pct}%"),
-                UiRect::new(bright_card.right() - 52.0 * s, bright_card.y + 7.0 * s, 40.0 * s, 18.0 * s),
+                unavailable,
+                UiRect::new(title.x + offset, title.y, title.w - offset, title.h),
                 FontRole::Small,
                 TextAlign::Right,
                 c.muted_rgb(),
-                0.90,
-            );
-            c.draw_sun_glyph(bright_card.x + 20.0 * s, self.bright_track.cy(), c.text_rgb());
-            c.draw_slider(self.bright_track, b_pct, true);
-        } else {
-            c.draw_sun_glyph(bright_card.x + 20.0 * s, self.bright_track.cy(), c.muted_rgb());
-            c.draw_text(
-                str_tbl.brightness_unavailable,
-                UiRect::new(bright_card.x + 36.0 * s, bright_card.y + 30.0 * s, bright_card.w - 48.0 * s, 20.0 * s),
-                FontRole::Small,
-                TextAlign::Left,
-                c.muted_rgb(),
-                0.80,
+                1.0,
             );
         }
+        let track = self.bright_track();
+        let icon_a = if enabled { 0.85 } else { 0.4 };
+        let ink = c.text_rgb();
+        c.draw_glyph(
+            PanelGlyph::Sun,
+            r.x + 26.0 * s,
+            track.cy(),
+            13.0 * s,
+            ink,
+            icon_a,
+        );
+        c.draw_glyph(
+            PanelGlyph::Sun,
+            r.right() - 26.0 * s,
+            track.cy(),
+            19.0 * s,
+            ink,
+            icon_a,
+        );
+        c.draw_thin_slider(
+            track,
+            self.brightness_shown.value,
+            self.brightness_grow.value,
+            enabled,
+        );
+    }
 
-        // 3. Sound Volume Slider + Output Device Card
-        let vol_card = UiRect::new(pad, bright_card.bottom() + gap, inner_w, 84.0 * s);
-        c.draw_card(vol_card, 13.0 * s, false);
+    fn draw_sound(&self, c: &mut PanelCanvas<'_>, title_text: &str, settings: &str) {
+        let s = c.scale;
+        let (r, _) = self.tile_px(CcTile::Sound);
+        let output = self.button_rect(CcButton::Output);
+        let title = UiRect::new(r.x + 16.0 * s, r.y + 11.0 * s, 120.0 * s, 18.0 * s);
         c.draw_text(
-            str_tbl.sound_volume,
-            UiRect::new(vol_card.x + 12.0 * s, vol_card.y + 7.0 * s, inner_w - 80.0 * s, 18.0 * s),
+            title_text,
+            title,
             FontRole::Semibold,
             TextAlign::Left,
             c.text_rgb(),
-            0.94,
+            1.0,
         );
-        let vol_label = if self.state.muted {
-            str_tbl.muted_label.to_string()
-        } else {
-            format!("{}%", self.state.volume)
-        };
-        c.draw_text(
-            &vol_label,
-            UiRect::new(vol_card.right() - 80.0 * s, vol_card.y + 7.0 * s, 68.0 * s, 18.0 * s),
-            FontRole::Small,
-            TextAlign::Right,
-            c.muted_rgb(),
-            0.90,
-        );
-
-        self.mute_btn = UiRect::new(vol_card.x + 8.0 * s, vol_card.y + 27.0 * s, 24.0 * s, 24.0 * s);
-        c.draw_speaker_glyph(self.mute_btn.cx(), self.mute_btn.cy(), self.state.muted, c.text_rgb());
-
-        self.vol_track = UiRect::new(
-            vol_card.x + 36.0 * s,
-            vol_card.y + 29.0 * s,
-            vol_card.w - 48.0 * s,
-            20.0 * s,
-        );
-        c.draw_slider(
-            self.vol_track,
-            if self.state.muted { 0 } else { self.state.volume },
-            true,
-        );
-
-        let dev_name = self
+        let device = self
             .state
             .audio_devices
             .iter()
             .find(|d| d.is_default)
             .or_else(|| self.state.audio_devices.first())
-            .map(|d| d.name.as_str())
-            .unwrap_or(str_tbl.sound_settings);
-        self.sound_settings_rect = UiRect::new(vol_card.x + 8.0 * s, vol_card.y + 56.0 * s, vol_card.w - 16.0 * s, 22.0 * s);
-        if hover_pt.is_some_and(|(hx, hy)| self.sound_settings_rect.contains(hx, hy)) {
-            c.fill_rounded_rect(self.sound_settings_rect, 6.0 * s, c.hover_rgb(), c.hover_alpha());
-        }
+            .map_or(settings, |d| d.name.as_str());
+        let device_x = title.x + c.measure_text_w(title_text, FontRole::Semibold) + 8.0 * s;
         c.draw_text(
-            &format!("{}: {dev_name}", str_tbl.output_device),
+            device,
             UiRect::new(
-                self.sound_settings_rect.x + 4.0 * s,
-                self.sound_settings_rect.y,
-                self.sound_settings_rect.w - 8.0 * s,
-                self.sound_settings_rect.h,
+                device_x,
+                title.y + 1.0 * s,
+                output.x - 10.0 * s - device_x,
+                title.h,
             ),
             FontRole::Small,
             TextAlign::Left,
             c.muted_rgb(),
-            0.90,
+            1.0,
         );
 
-        // 4. Compact Now Playing Media Card
-        let media_card = UiRect::new(pad, vol_card.bottom() + gap, inner_w, 82.0 * s);
-        c.draw_card(media_card, 13.0 * s, false);
-        let title = if self.state.media.active && !self.state.media.title.is_empty() {
-            self.state.media.title.as_str()
+        // Mute: the speaker at the track's left end.
+        let mute = self.button_rect(CcButton::Mute);
+        let m = self.buttons[CcButton::Mute as usize];
+        if m.hover.value > 0.0 {
+            c.fill_circle(
+                mute.cx(),
+                mute.cy(),
+                mute.w * 0.5,
+                c.hover_rgb(),
+                c.hover_alpha() * m.hover.value,
+            );
+        }
+        let speaker = if self.state.muted {
+            PanelGlyph::SpeakerMuted
         } else {
-            str_tbl.nothing_playing
+            PanelGlyph::Speaker
         };
-        let artist = if self.state.media.active && !self.state.media.artist.is_empty() {
-            self.state.media.artist.as_str()
-        } else {
-            str_tbl.now_playing
-        };
-        // Album art rounded emblem badge
-        let art_r = UiRect::new(media_card.x + 12.0 * s, media_card.y + 14.0 * s, 44.0 * s, 44.0 * s);
-        c.fill_rounded_rect(art_r, 10.0 * s, c.accent_rgb(), if self.state.media.active { 0.80 } else { 0.28 });
-        c.draw_text("♪", art_r, FontRole::Title, TextAlign::Center, (255, 255, 255), 0.96);
-
-        c.draw_text(
-            title,
-            UiRect::new(art_r.right() + 10.0 * s, media_card.y + 12.0 * s, media_card.w - 76.0 * s, 19.0 * s),
-            FontRole::Semibold,
-            TextAlign::Left,
-            c.text_rgb(),
-            0.96,
-        );
-        c.draw_text(
-            artist,
-            UiRect::new(art_r.right() + 10.0 * s, media_card.y + 30.0 * s, media_card.w - 76.0 * s, 16.0 * s),
-            FontRole::Small,
-            TextAlign::Left,
-            c.muted_rgb(),
-            0.88,
+        let ink = c.text_rgb();
+        let size = 16.0 * s * (1.0 - 0.12 * m.press.value);
+        c.draw_glyph(speaker, mute.cx(), mute.cy(), size, ink, 0.85);
+        c.draw_thin_slider(
+            self.vol_track(),
+            self.volume_shown.value,
+            self.volume_grow.value,
+            true,
         );
 
-        let btn_y = media_card.y + 50.0 * s;
-        let btn_s = 26.0 * s;
-        self.media_prev = UiRect::new(art_r.right() + 14.0 * s, btn_y, btn_s, btn_s);
-        self.media_play = UiRect::new(self.media_prev.right() + 14.0 * s, btn_y, btn_s, btn_s);
-        self.media_next = UiRect::new(self.media_play.right() + 14.0 * s, btn_y, btn_s, btn_s);
+        // Output: a round glass button that opens the sound settings.
+        let m = self.buttons[CcButton::Output as usize];
+        let squish = 1.0 - 0.08 * m.press.value;
+        let radius = output.w * 0.5 * squish;
+        c.draw_glass_disc(output.cx(), output.cy(), radius, 0.0, m.hover.value);
+        let size = 19.0 * s * squish;
+        c.draw_glyph(PanelGlyph::Output, output.cx(), output.cy(), size, ink, 0.9);
+    }
+}
 
-        for (r, cmd) in [
-            (self.media_prev, MediaCommand::Previous),
-            (self.media_play, MediaCommand::PlayPause),
-            (self.media_next, MediaCommand::Next),
-        ] {
-            if hover_pt.is_some_and(|(hx, hy)| r.contains(hx, hy)) {
-                c.fill_circle(r.cx(), r.cy(), 13.0 * s, c.hover_rgb(), c.hover_alpha());
+/// An `0x00RRGGBB` colour as its channels.
+fn xrgb_to_rgb(xrgb: u32) -> (u8, u8, u8) {
+    ((xrgb >> 16) as u8, (xrgb >> 8) as u8, xrgb as u8)
+}
+
+/// `a` blended toward `b` by `t` (`0..=1`).
+fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+impl GlassPanelController for ControlCenterPanel {
+    fn size_dip(&self) -> (f32, f32) {
+        (Self::WIDTH, Self::height())
+    }
+
+    fn corner_radius_dip(&self) -> f32 {
+        28.0
+    }
+
+    /// Opened only by a click, it keeps the bar's other items from opening under the pointer
+    /// (`menu_bar_controller::scrubs_to`).
+    fn supports_scrub(&self) -> bool {
+        false
+    }
+
+    /// Polled as often as the top-bar scrub is, so Now Playing changes show at once; a tick
+    /// that finds nothing new draws nothing.
+    fn wants_timer_ms(&self) -> Option<u32> {
+        self.media_watch.as_ref().map(|_| 45)
+    }
+
+    fn on_timer(&mut self) -> bool {
+        self.refresh_media()
+    }
+
+    fn glass_tiles(&self, out: &mut [GlassTile; MAX_GLASS_TILES]) -> usize {
+        for (slot, tile) in out.iter_mut().zip(CcTile::ALL) {
+            let shape = self.module_shape(tile);
+            let m = self.tiles[tile as usize];
+            let grow = match tile {
+                CcTile::Display => self.brightness_grow.value,
+                CcTile::Sound => self.volume_grow.value,
+                _ => 0.0,
+            };
+            let hover_lift = if tile.is_toggle() { 0.55 } else { 0.30 };
+            let k = 1.0 + 0.014 * m.hover.value - 0.04 * m.press.value;
+            *slot = GlassTile {
+                center: shape.center,
+                half_size: [shape.half_size[0] * k, shape.half_size[1] * k],
+                radius: shape.radius * k,
+                lift: (hover_lift * m.hover.value + 0.45 * m.press.value + 0.30 * grow)
+                    .clamp(0.0, 1.0),
+            };
+        }
+        CcTile::ALL.len()
+    }
+
+    fn glass_flow(&self) -> TileFlow {
+        // Bridges span the gaps as they open (from split 0.4, `reach`) and pinch off as they
+        // widen; none while the sheet is whole.
+        let bridges =
+            |split: f32| smoothstep(0.38, 0.55, split) * (1.0 - smoothstep(0.7, 1.0, split));
+        let (split, sheet) = match self.flow {
+            Flow::Rest => return TileFlow::default(),
+            // One sheet while it grows, morphing into the modules as it splits.
+            Flow::Opening(t) => {
+                let split = Self::opening_split(t);
+                (split, 1.0 - smoothstep(0.0, 0.5, split))
             }
-            c.draw_media_glyph(r.cx(), r.cy(), cmd, self.state.media.playing, c.text_rgb());
+            // The modules melt back into one sheet, which shrinks into the droplet.
+            Flow::Closing { elapsed, .. } => {
+                let melt = smoothstep(0.0, 0.45, elapsed / Self::GATHER);
+                (1.0 - melt, melt)
+            }
+        };
+        let s = self.scale;
+        let [x0, y0, x1, y1] = ModuleShape::span(CcTile::ALL.map(|t| self.module_shape(t)));
+        let (w, h) = (x1 - x0, y1 - y0);
+        // As round as a droplet while it is small, its corners settling to the sheet's as it
+        // reaches the panel's size.
+        let grown = (w / (Self::WIDTH * s))
+            .min(h / (Self::height() * s))
+            .min(1.0);
+        let round = w.min(h) * 0.5;
+        TileFlow {
+            blend: Self::BRIDGE * s * bridges(split),
+            sheet,
+            sheet_radius: round + (Self::SHEET_RADIUS * s - round) * smoothstep(0.55, 1.0, grown),
         }
     }
 
+    fn morphs_open(&self) -> bool {
+        true
+    }
+
+    fn on_open(&mut self, animated: bool, card: (i32, i32)) {
+        self.source = self
+            .icon
+            .map(|(x, y)| ((x - card.0) as f32, (y - card.1) as f32));
+        self.flow = if animated {
+            Flow::Opening(0.0)
+        } else {
+            Flow::Rest
+        };
+    }
+
+    fn on_close(&mut self) -> Option<f32> {
+        let from = CcTile::ALL.map(|tile| self.module_shape(tile));
+        self.flow = Flow::Closing { elapsed: 0.0, from };
+        Some(Self::GATHER)
+    }
+
+    fn on_hover(&mut self, pt: Option<(f32, f32)>) {
+        let inside = |r: UiRect| pt.is_some_and(|(x, y)| r.contains(x, y));
+        for tile in CcTile::ALL {
+            let over = inside(self.tile_px(tile).0);
+            self.tiles[tile as usize].hover.target = if over { 1.0 } else { 0.0 };
+        }
+        for button in CcButton::ALL {
+            let over = inside(self.button_rect(button));
+            self.buttons[button as usize].hover.target = if over { 1.0 } else { 0.0 };
+        }
+        let bright = self.state.brightness.is_some()
+            && (self.dragging_slider == DragSlider::Brightness || inside(self.bright_track()));
+        self.brightness_grow.target = if bright { 1.0 } else { 0.0 };
+        let volume = self.dragging_slider == DragSlider::Volume || inside(self.vol_track());
+        self.volume_grow.target = if volume { 1.0 } else { 0.0 };
+    }
+
+    fn animate(&mut self, dt: f32) {
+        match &mut self.flow {
+            Flow::Opening(elapsed) => {
+                *elapsed += dt;
+                if *elapsed >= Self::flow_length() {
+                    self.flow = Flow::Rest;
+                }
+            }
+            Flow::Closing { elapsed, .. } => *elapsed = (*elapsed + dt).min(Self::GATHER),
+            Flow::Rest => {}
+        }
+        for m in self.tiles.iter_mut().chain(self.buttons.iter_mut()) {
+            m.step(dt);
+        }
+        self.brightness_shown.step(dt, 520.0, 1.0);
+        self.volume_shown.step(dt, 520.0, 1.0);
+        self.brightness_grow.step(dt, 420.0, 1.0);
+        self.volume_grow.step(dt, 420.0, 1.0);
+        // The moon swells in with a little bounce.
+        self.night.step(dt, 150.0, 0.72);
+    }
+
+    fn is_animating(&self) -> bool {
+        let flowing = match self.flow {
+            Flow::Rest => false,
+            Flow::Opening(_) => true,
+            Flow::Closing { elapsed, .. } => elapsed < Self::GATHER,
+        };
+        flowing
+            || self
+                .tiles
+                .iter()
+                .chain(self.buttons.iter())
+                .any(Motion::is_moving)
+            || [
+                self.brightness_shown,
+                self.volume_shown,
+                self.brightness_grow,
+                self.volume_grow,
+                self.night,
+            ]
+            .iter()
+            .any(Spring::is_moving)
+    }
+
+    fn draw(&mut self, c: &mut PanelCanvas<'_>, _hover_pt: Option<(f32, f32)>) {
+        self.scale = c.scale;
+        let strings = ui_strings(self.lang);
+        let accent = c.accent_rgb();
+        let wifi_sub = if !self.state.wifi_enabled && self.state.ethernet_connected {
+            // Wi-Fi off, but the PC is online over its cable.
+            strings.ethernet_connected
+        } else if !self.state.wifi_enabled {
+            strings.off_label
+        } else if self.state.wifi_label.is_empty() {
+            strings.on_label
+        } else {
+            self.state.wifi_label.as_str()
+        };
+        let on_off = |on: bool| {
+            if on {
+                strings.on_label
+            } else {
+                strings.off_label
+            }
+        };
+        // Only light or dark here: whether the glass is dynamic is Settings' to say.
+        let theme_sub = if self.theme_mode.is_dark() {
+            strings.theme_dark
+        } else {
+            strings.theme_light
+        };
+        let (base_ox, base_oy) = (c.ox, c.oy);
+        for tile in CcTile::ALL {
+            // A module's content rides with its glass as it pours out or gathers back, and
+            // fades in, rising into place, as the glass parts around it.
+            let shape = self.module_shape(tile);
+            if shape.ink <= 0.003 {
+                continue;
+            }
+            let rest = self.rest_shape(tile);
+            c.ox = base_ox + shape.center[0] - rest.center[0];
+            c.oy = base_oy + shape.center[1] - rest.center[1] + shape.rise;
+            c.ink = shape.ink;
+            match tile {
+                // A PC without Wi-Fi shows its wired connection instead.
+                CcTile::Wifi if !self.state.wifi_supported => self.draw_toggle(
+                    c,
+                    tile,
+                    ToggleGlyph::Symbol(PanelGlyph::Ethernet),
+                    (
+                        strings.ethernet_title,
+                        if self.state.ethernet_connected {
+                            strings.connected_label
+                        } else {
+                            strings.disconnected
+                        },
+                    ),
+                    accent,
+                ),
+                CcTile::Wifi => self.draw_toggle(
+                    c,
+                    tile,
+                    ToggleGlyph::Symbol(PanelGlyph::Wifi),
+                    (strings.wifi_title, wifi_sub),
+                    accent,
+                ),
+                CcTile::Bluetooth => self.draw_toggle(
+                    c,
+                    tile,
+                    ToggleGlyph::Symbol(PanelGlyph::Bluetooth),
+                    (strings.bluetooth, on_off(self.state.bluetooth_enabled)),
+                    accent,
+                ),
+                CcTile::Media => self.draw_media(c, strings.nothing_playing),
+                CcTile::Focus => self.draw_toggle(
+                    c,
+                    tile,
+                    ToggleGlyph::Symbol(PanelGlyph::Moon),
+                    (strings.focus_dnd, on_off(self.state.dnd_enabled)),
+                    (94, 92, 230),
+                ),
+                CcTile::Appearance => self.draw_toggle(
+                    c,
+                    tile,
+                    ToggleGlyph::Appearance,
+                    (strings.appearance, theme_sub),
+                    accent,
+                ),
+                CcTile::Display => self.draw_display(
+                    c,
+                    strings.display_brightness,
+                    strings.brightness_unavailable,
+                ),
+                CcTile::Sound => self.draw_sound(c, strings.sound_volume, strings.sound_settings),
+            }
+        }
+        (c.ox, c.oy, c.ink) = (base_ox, base_oy, 1.0);
+    }
+
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
-        if self.tile_wifi.contains(lx, ly) {
-            self.state.wifi_enabled = !self.state.wifi_enabled;
-            set_wifi_enabled(self.state.wifi_enabled);
-            return PanelAction::Redraw;
+        let hit_button = CcButton::ALL
+            .into_iter()
+            .find(|&b| self.button_rect(b).contains(lx, ly));
+        let hit_tile = CcTile::ALL
+            .into_iter()
+            .find(|&t| self.tile_px(t).0.contains(lx, ly));
+        if let Some(button) = hit_button {
+            self.buttons[button as usize].press.target = 1.0;
+        } else if let Some(tile) = hit_tile.filter(|t| t.is_toggle()) {
+            self.tiles[tile as usize].press.target = 1.0;
         }
-        if self.tile_bt.contains(lx, ly) {
-            if self.state.bluetooth_available {
-                self.state.bluetooth_enabled = !self.state.bluetooth_enabled;
-                set_bluetooth_enabled(self.state.bluetooth_enabled);
+        match hit_button {
+            Some(CcButton::Mute) => {
+                self.state.muted = !self.state.muted;
+                self.volume_shown.target = Self::shown_volume(&self.state);
+                set_master_mute(self.state.muted);
                 return PanelAction::Redraw;
             }
-            open_shell_target("ms-settings:bluetooth");
-            return PanelAction::Close(PanelOutcome::Closed);
+            Some(CcButton::Output) => {
+                open_shell_target("ms-settings:sound");
+                return PanelAction::Close(PanelOutcome::Closed);
+            }
+            Some(CcButton::Previous) => {
+                self.media_command(MediaCommand::Previous);
+                return PanelAction::Redraw;
+            }
+            Some(CcButton::PlayPause) => {
+                // Shown at once; the watcher confirms it once the player has acted.
+                self.state.media.playing = !self.state.media.playing;
+                self.media_command(MediaCommand::PlayPause);
+                return PanelAction::Redraw;
+            }
+            Some(CcButton::Next) => {
+                self.media_command(MediaCommand::Next);
+                return PanelAction::Redraw;
+            }
+            None => {}
         }
-        if self.tile_dnd.contains(lx, ly) {
-            self.state.dnd_enabled = !self.state.dnd_enabled;
-            set_dnd_enabled(self.state.dnd_enabled);
-            return PanelAction::Redraw;
-        }
-        if self.tile_theme.contains(lx, ly) {
-            let next = match self.theme_mode {
-                DockThemeMode::Light => DockThemeMode::Dark,
-                DockThemeMode::Dark => DockThemeMode::DynamicDark,
-                DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
-                DockThemeMode::DynamicLight => DockThemeMode::Light,
-            };
-            self.theme_mode = next;
-            return PanelAction::Close(PanelOutcome::ThemeChanged(next));
-        }
-        if self.bright_track.contains(lx, ly) && self.state.brightness.is_some() {
+        if self.bright_track().contains(lx, ly) && self.state.brightness.is_some() {
             self.dragging_slider = DragSlider::Brightness;
-            if self.apply_slider_at(lx) {
-                return PanelAction::Redraw;
-            }
-            return PanelAction::None;
+            self.brightness_grow.target = 1.0;
+            self.apply_slider_at(lx);
+            return PanelAction::Redraw;
         }
-        if self.vol_track.contains(lx, ly) {
+        if self.vol_track().contains(lx, ly) {
             self.dragging_slider = DragSlider::Volume;
-            if self.apply_slider_at(lx) {
-                return PanelAction::Redraw;
+            self.volume_grow.target = 1.0;
+            self.apply_slider_at(lx);
+            return PanelAction::Redraw;
+        }
+        match hit_tile {
+            Some(CcTile::Wifi) if !self.state.wifi_supported => {
+                // Nothing to toggle on a wired-only PC: its network settings instead.
+                open_shell_target("ms-settings:network-ethernet");
+                PanelAction::Close(PanelOutcome::Closed)
             }
-            return PanelAction::None;
+            Some(CcTile::Wifi) => {
+                self.state.wifi_enabled = !self.state.wifi_enabled;
+                self.tiles[CcTile::Wifi as usize].set_on(self.state.wifi_enabled);
+                set_wifi_enabled(self.state.wifi_enabled);
+                PanelAction::Redraw
+            }
+            Some(CcTile::Bluetooth) => {
+                if !self.state.bluetooth_available {
+                    open_shell_target("ms-settings:bluetooth");
+                    return PanelAction::Close(PanelOutcome::Closed);
+                }
+                self.state.bluetooth_enabled = !self.state.bluetooth_enabled;
+                self.tiles[CcTile::Bluetooth as usize].set_on(self.state.bluetooth_enabled);
+                set_bluetooth_enabled(self.state.bluetooth_enabled);
+                PanelAction::Redraw
+            }
+            Some(CcTile::Focus) => {
+                self.state.dnd_enabled = !self.state.dnd_enabled;
+                self.tiles[CcTile::Focus as usize].set_on(self.state.dnd_enabled);
+                set_dnd_enabled(self.state.dnd_enabled);
+                PanelAction::Redraw
+            }
+            Some(CcTile::Appearance) => {
+                // Light or dark; dynamic or not stays as Settings has it.
+                let next = match self.theme_mode {
+                    DockThemeMode::Light => DockThemeMode::Dark,
+                    DockThemeMode::Dark => DockThemeMode::Light,
+                    DockThemeMode::DynamicLight => DockThemeMode::DynamicDark,
+                    DockThemeMode::DynamicDark => DockThemeMode::DynamicLight,
+                };
+                self.set_theme_mode(next);
+                // Applied at once, the panel staying open to try the next look.
+                PanelAction::SetTheme(next)
+            }
+            Some(CcTile::Media | CcTile::Display | CcTile::Sound) | None => PanelAction::None,
         }
-        if self.mute_btn.contains(lx, ly) {
-            self.state.muted = !self.state.muted;
-            set_master_mute(self.state.muted);
-            return PanelAction::Redraw;
-        }
-        if self.sound_settings_rect.contains(lx, ly) {
-            open_shell_target("ms-settings:sound");
-            return PanelAction::Close(PanelOutcome::Closed);
-        }
-        if self.media_prev.contains(lx, ly) {
-            send_media_command(MediaCommand::Previous);
-            return PanelAction::Redraw;
-        }
-        if self.media_play.contains(lx, ly) {
-            self.state.media.playing = !self.state.media.playing;
-            send_media_command(MediaCommand::PlayPause);
-            return PanelAction::Redraw;
-        }
-        if self.media_next.contains(lx, ly) {
-            send_media_command(MediaCommand::Next);
-            return PanelAction::Redraw;
-        }
-        PanelAction::None
     }
 
     fn on_drag(&mut self, lx: f32, _ly: f32) -> bool {
@@ -2134,6 +3500,11 @@ impl GlassPanelController for ControlCenterPanel {
 
     fn on_drag_end(&mut self) {
         self.dragging_slider = DragSlider::None;
+        self.brightness_grow.target = 0.0;
+        self.volume_grow.target = 0.0;
+        for m in self.tiles.iter_mut().chain(self.buttons.iter_mut()) {
+            m.press.target = 0.0;
+        }
     }
 }
 
@@ -2149,10 +3520,19 @@ pub fn show_control_center_panel(
     backdrop: GlassBackdropContext<'_>,
     scrub_targets: &[BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
+    on_theme: &dyn Fn(DockThemeMode),
 ) -> PanelOutcome {
     let mut panel = ControlCenterPanel::new(state, theme.mode, hmon_raw, lang);
+    // Its glass pours out of the icon it opened from (`anchor`, the icon's bottom center).
+    panel.icon = Some(anchor);
+    // The snapshot can be a moment old (play/pause, the track): read the player afresh now
+    // and keep it current while the panel is open.
+    panel.media_watch = Some(MediaWatcher::start(panel.state.media.clone()));
+    // Control Center sits in the screen's top-right corner, as on macOS, whichever top-bar
+    // item it opened from; the placement keeps the usual margin from the edge.
+    let corner = (monitor_rect.right(), anchor.1);
     run_glass_panel(
-        anchor,
+        corner,
         AnchorPlacement::BelowRight,
         false,
         monitor_rect,
@@ -2162,6 +3542,7 @@ pub fn show_control_center_panel(
         scrub_targets,
         scrub_current,
         &mut panel,
+        Some(on_theme),
     )
 }
 
@@ -2169,251 +3550,894 @@ pub fn show_control_center_panel(
 // 4. Date & Time + Navigable Monthly Mini-Calendar & Notifications Panel
 // ===========================================================================
 
+/// A one-piece panel's glass pouring out of its top-bar item, or gathering back into it.
+#[derive(Clone, Copy, Debug)]
+enum CardFlow {
+    /// The card in its place.
+    Rest,
+    /// Pouring out, this many seconds since the panel opened.
+    Opening(f32),
+    /// Gathering back, `elapsed` seconds since the panel began to close, from the shape its
+    /// glass had then, and how far into the opening it was (`None`: it had opened).
+    Closing {
+        elapsed: f32,
+        from: ModuleShape,
+        opened_for: Option<f32>,
+    },
+}
+
+/// A one-piece panel's glass leaving the top bar as Control Center's does: one droplet under
+/// its item that blooms into the card, tall before wide, on the same viscous springs, its
+/// content fading in and rising into place row by row from the top; and gathering back into a
+/// droplet the item takes in, its content gone first. Only the glass's shape moves: its
+/// material stays the panel's own.
+#[derive(Clone, Copy, Debug)]
+struct CardPour {
+    /// The item's bottom center on screen; `None` pours out of the card's top center.
+    icon: Option<(i32, i32)>,
+    /// The same in card pixels, once the panel is placed (`open`).
+    source: Option<(f32, f32)>,
+    flow: CardFlow,
+}
+
+impl CardPour {
+    /// The content's top row fades in from `INK_START` seconds into the opening and its bottom
+    /// row `INK_CASCADE` later, each over `INK_FADE` seconds as it rises `INK_RISE` DIPs into
+    /// place.
+    const INK_START: f32 = 0.2;
+    const INK_CASCADE: f32 = 0.16;
+    const INK_FADE: f32 = 0.2;
+    const INK_RISE: f32 = 8.0;
+
+    const fn new(icon: Option<(i32, i32)>) -> Self {
+        Self {
+            icon,
+            source: None,
+            flow: CardFlow::Rest,
+        }
+    }
+
+    /// How long the card takes to pour out: its width settles last.
+    const fn length() -> f32 {
+        ControlCenterPanel::FLOW_WIDTH_LAG + ControlCenterPanel::FLOW_SETTLE
+    }
+
+    /// Places the item over the card (its top-left `card` on screen) and pours out, or rests
+    /// at once when the panel opens without animating (scrubbing from another one).
+    fn open(&mut self, animated: bool, card: (i32, i32)) {
+        self.source = self
+            .icon
+            .map(|(x, y)| ((x - card.0) as f32, (y - card.1) as f32));
+        self.flow = if animated {
+            CardFlow::Opening(0.0)
+        } else {
+            CardFlow::Rest
+        };
+    }
+
+    /// Starts gathering back from wherever the glass is (`rest` the card in its place); how
+    /// long it takes.
+    fn close(&mut self, rest: ModuleShape, scale: f32) -> f32 {
+        let opened_for = match self.flow {
+            CardFlow::Rest => None,
+            CardFlow::Opening(elapsed) => Some(elapsed),
+            CardFlow::Closing { opened_for, .. } => opened_for,
+        };
+        let from = self.shape(rest, scale);
+        self.flow = CardFlow::Closing {
+            elapsed: 0.0,
+            from,
+            opened_for,
+        };
+        ControlCenterPanel::GATHER
+    }
+
+    fn step(&mut self, dt: f32) {
+        match &mut self.flow {
+            CardFlow::Rest => {}
+            CardFlow::Opening(elapsed) => {
+                *elapsed += dt;
+                if *elapsed >= Self::length() {
+                    self.flow = CardFlow::Rest;
+                }
+            }
+            CardFlow::Closing { elapsed, .. } => {
+                *elapsed = (*elapsed + dt).min(ControlCenterPanel::GATHER);
+            }
+        }
+    }
+
+    fn is_moving(&self) -> bool {
+        match self.flow {
+            CardFlow::Rest => false,
+            CardFlow::Opening(_) => true,
+            CardFlow::Closing { elapsed, .. } => elapsed < ControlCenterPanel::GATHER,
+        }
+    }
+
+    /// Seconds into the opening, while the glass pours out.
+    fn opening(&self) -> Option<f32> {
+        match self.flow {
+            CardFlow::Opening(elapsed) => Some(elapsed),
+            _ => None,
+        }
+    }
+
+    /// The droplet's center as it leaves the bar, in card pixels: just under the item, kept
+    /// over the card (`rest`).
+    fn drop_center(&self, rest: &ModuleShape, scale: f32) -> [f32; 2] {
+        let r = ControlCenterPanel::DROP * 0.5 * scale;
+        let [x0, y0, x1, _] = rest.bounds();
+        // The bar's lower edge sits the panel's gap (4 DIPs) above the card.
+        let (x, y) = self.source.unwrap_or((rest.center[0], y0 - 4.0 * scale));
+        [x.clamp(x0 + r, x1 - r), y + r]
+    }
+
+    /// The glass now; `rest`, the card in its place, once it has poured out.
+    fn shape(&self, rest: ModuleShape, scale: f32) -> ModuleShape {
+        match self.flow {
+            CardFlow::Rest => rest,
+            CardFlow::Opening(elapsed) => self.bloomed(rest, scale, elapsed),
+            CardFlow::Closing { elapsed, from, .. } => {
+                let e = smoothstep(0.0, 1.0, elapsed / ControlCenterPanel::GATHER);
+                let to = self.drop_center(&rest, scale);
+                let end = ControlCenterPanel::DROP_END * 0.5 * scale;
+                let mix = |a: f32, b: f32| a + (b - a) * e;
+                let half_size = [mix(from.half_size[0], end), mix(from.half_size[1], end)];
+                ModuleShape {
+                    center: [mix(from.center[0], to[0]), mix(from.center[1], to[1])],
+                    half_size,
+                    radius: mix(from.radius, end).min(half_size[0]).min(half_size[1]),
+                    ..rest
+                }
+            }
+        }
+    }
+
+    /// The card `elapsed` seconds into the opening: grown about the droplet, tall before wide
+    /// (and, liquid keeping its volume, thinning as it widens past its place), as round as a
+    /// droplet until it nears its size.
+    fn bloomed(&self, rest: ModuleShape, scale: f32, elapsed: f32) -> ModuleShape {
+        let wide = flow_curve(
+            elapsed - ControlCenterPanel::FLOW_WIDTH_LAG,
+            ControlCenterPanel::FLOW_WIDTH,
+        );
+        let tall =
+            flow_curve(elapsed, ControlCenterPanel::FLOW_HEIGHT) - 0.28 * (wide - 1.0).max(0.0);
+        let drop = ControlCenterPanel::DROP * 0.5 * scale;
+        let from = self.drop_center(&rest, scale);
+        let half_size = [
+            (rest.half_size[0] * wide).max(drop),
+            (rest.half_size[1] * tall).max(drop),
+        ];
+        let round = half_size[0].min(half_size[1]);
+        let grown = (half_size[0] / rest.half_size[0])
+            .min(half_size[1] / rest.half_size[1])
+            .min(1.0);
+        ModuleShape {
+            center: [
+                from[0] + (rest.center[0] - from[0]) * wide,
+                from[1] + (rest.center[1] - from[1]) * tall,
+            ],
+            half_size,
+            radius: (round + (rest.radius - round) * smoothstep(0.55, 1.0, grown)).min(round),
+            ..rest
+        }
+    }
+
+    /// When the content's row `order` (0 its top row, 1 its bottom one) starts to fade in,
+    /// in seconds into the opening.
+    fn content_start(order: f32) -> f32 {
+        Self::INK_START + Self::INK_CASCADE * order
+    }
+
+    /// How opaque the content's row `order` is now (`0..=1`), and how far (pixels) below its
+    /// place it still sits.
+    fn content(&self, order: f32, scale: f32) -> (f32, f32) {
+        let at = |elapsed: f32| {
+            let reveal = ((elapsed - Self::content_start(order)) / Self::INK_FADE).clamp(0.0, 1.0);
+            // Fading in softly, it rises into place, most of the way while still faint.
+            (
+                smoothstep(0.0, 1.0, reveal),
+                Self::INK_RISE * scale * (1.0 - reveal) * (1.0 - reveal),
+            )
+        };
+        match self.flow {
+            CardFlow::Rest => (1.0, 0.0),
+            CardFlow::Opening(elapsed) => at(elapsed),
+            CardFlow::Closing {
+                elapsed,
+                opened_for,
+                ..
+            } => {
+                let (ink, rise) = opened_for.map_or((1.0, 0.0), at);
+                let gone = smoothstep(0.0, 0.5, elapsed / ControlCenterPanel::GATHER);
+                (ink * (1.0 - gone), rise)
+            }
+        }
+    }
+}
+
+/// One month on the calendar: the one in view, or one sliding away as another comes in.
+#[derive(Clone, Copy, Debug)]
+struct MonthPage {
+    year: i32,
+    month: u8,
+    /// Where it sits, in turns: 0 in place, -1 gone to the left, 1 waiting on the right.
+    slide: Spring,
+}
+
+impl MonthPage {
+    /// How opaque its grid is where it sits: clear in place, dimming as it slides away.
+    fn grid_alpha(&self) -> f32 {
+        smoothstep(0.0, 1.0, 1.0 - 0.7 * self.slide.value.abs())
+    }
+
+    /// How opaque its title is: gone before it is halfway, so two titles barely cross.
+    fn title_alpha(&self) -> f32 {
+        smoothstep(0.4, 1.0, 1.0 - self.slide.value.abs())
+    }
+}
+
+/// The calendar's buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CalButton {
+    Previous,
+    Today,
+    Next,
+    Notifications,
+    DateSettings,
+}
+
+impl CalButton {
+    const ALL: [Self; 5] = [
+        Self::Previous,
+        Self::Today,
+        Self::Next,
+        Self::Notifications,
+        Self::DateSettings,
+    ];
+}
+
+/// The clock and calendar under the top bar's clock. Its glass pours out of the clock as
+/// Control Center's does out of its icon (`CardPour`), its rows fading in from the top. The
+/// clock's digits roll up as they change; months turn as a strip sliding under the grid's
+/// edges, and turning back mid-slide brings the leaving month back from where it is; today's
+/// mark pops as it appears and when Today is pressed.
+/// Its buttons light up and press with springs, ‹ and › kicking the way they turn.
 struct ClockCalendarPanel {
     lang: Language,
     use_24h: bool,
     now: LocalClockNow,
+    /// The month in view: the last of `pages`.
     view_year: i32,
     view_month: u8,
-    prev_btn: UiRect,
-    next_btn: UiRect,
-    today_btn: UiRect,
-    notif_btn: UiRect,
-    date_settings_btn: UiRect,
+    /// The month in view and any still sliding away from it, the oldest first.
+    pages: Vec<MonthPage>,
+    /// The clock's text, and the one before it, whose changed digits roll away as the new
+    /// ones roll in over `ROLL_TIME`, `roll` seconds in.
+    time_text: String,
+    time_from: String,
+    roll: f32,
+    /// Today's mark, a jelly pop resting at 0.
+    today_pop: Spring,
+    /// Whether today's mark has popped in as the panel opened.
+    today_shown: bool,
+    buttons: [Motion; 5],
+    pour: CardPour,
+    /// Pixels per DIP, from the last draw: the layout follows it.
+    scale: f32,
 }
 
 impl ClockCalendarPanel {
+    const WIDTH: f32 = 316.0;
+    const HEIGHT: f32 = 358.0;
+    const CORNER: f32 = 16.0;
+    const PAD: f32 = 16.0;
+    const NAV_Y: f32 = Self::PAD + 58.0;
+    const WEEKDAYS_Y: f32 = Self::NAV_Y + 28.0;
+    const GRID_Y: f32 = Self::WEEKDAYS_Y + 20.0;
+    const ROW_H: f32 = 25.0;
+    const FOOT_Y: f32 = Self::GRID_Y + 6.0 * Self::ROW_H + 6.0;
+    /// How far (DIPs) a month's grid slides over a whole turn: its width, the months side by
+    /// side as a strip; and its title, which fades as it goes.
+    const GRID_SHIFT: f32 = Self::WIDTH - Self::PAD * 2.0;
+    const TITLE_SHIFT: f32 = 24.0;
+    /// How far (DIPs) a clock digit rolls in from below, and away above: out of its band.
+    const ROLL: f32 = 18.0;
+    /// How long (seconds) a digit takes to roll: a fixed ease-out, so the clock, ticking every
+    /// second, draws only that long each second.
+    const ROLL_TIME: f32 = 0.24;
+    /// The content's rows, top to bottom, which appear one after another as the glass pours
+    /// out: the time, the date, the month with its buttons, the weekdays, six weeks, then the
+    /// two actions.
+    const BANDS: usize = 12;
+
     fn new(lang: Language, use_24h: bool) -> Self {
-        let now = LocalClockNow::now();
-        let zero = UiRect::new(0.0, 0.0, 0.0, 0.0);
+        Self::at(lang, use_24h, LocalClockNow::now())
+    }
+
+    /// The panel as it opens at `now`.
+    fn at(lang: Language, use_24h: bool, now: LocalClockNow) -> Self {
+        let time_text = Self::time_text(&now, use_24h);
         Self {
             lang,
             use_24h,
             now,
             view_year: now.year,
             view_month: now.month,
-            prev_btn: zero,
-            next_btn: zero,
-            today_btn: zero,
-            notif_btn: zero,
-            date_settings_btn: zero,
+            pages: vec![MonthPage {
+                year: now.year,
+                month: now.month,
+                slide: Spring::at(0.0),
+            }],
+            time_from: time_text.clone(),
+            time_text,
+            roll: Self::ROLL_TIME,
+            today_pop: Spring::default(),
+            today_shown: true,
+            buttons: [Motion::default(); 5],
+            pour: CardPour::new(None),
+            scale: 1.0,
         }
+    }
+
+    fn time_text(now: &LocalClockNow, use_24h: bool) -> String {
+        if use_24h {
+            format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second)
+        } else {
+            let suffix = if now.hour < 12 { "AM" } else { "PM" };
+            let h12 = match now.hour % 12 {
+                0 => 12,
+                h => h,
+            };
+            format!("{h12}:{:02}:{:02} {suffix}", now.minute, now.second)
+        }
+    }
+
+    fn inner_w() -> f32 {
+        Self::WIDTH - Self::PAD * 2.0
+    }
+
+    /// A rectangle given in DIPs, in card pixels.
+    fn px(&self, x: f32, y: f32, w: f32, h: f32) -> UiRect {
+        let s = self.scale;
+        UiRect::new(x * s, y * s, w * s, h * s)
+    }
+
+    /// A button's rectangle, in card pixels.
+    fn button_rect(&self, button: CalButton) -> UiRect {
+        let right = Self::PAD + Self::inner_w();
+        let row = |x: f32, y: f32, h: f32| self.px(x, y, Self::inner_w() + 8.0, h);
+        match button {
+            CalButton::Next => self.px(right - 24.0, Self::NAV_Y, 24.0, 24.0),
+            CalButton::Today => self.px(right - 76.0, Self::NAV_Y, 48.0, 24.0),
+            CalButton::Previous => self.px(right - 104.0, Self::NAV_Y, 24.0, 24.0),
+            CalButton::Notifications => row(Self::PAD - 4.0, Self::FOOT_Y + 8.0, 28.0),
+            CalButton::DateSettings => row(Self::PAD - 4.0, Self::FOOT_Y + 38.0, 26.0),
+        }
+    }
+
+    fn button_at(&self, lx: f32, ly: f32) -> Option<CalButton> {
+        CalButton::ALL
+            .into_iter()
+            .find(|&b| self.button_rect(b).contains(lx, ly))
+    }
+
+    /// The card in its place, in card pixels, as the window draws it.
+    fn rest(&self) -> ModuleShape {
+        let s = self.scale;
+        let (w, h) = ((Self::WIDTH * s).round(), (Self::HEIGHT * s).round());
+        ModuleShape {
+            center: [w * 0.5, h * 0.5],
+            half_size: [w * 0.5, h * 0.5],
+            radius: (Self::CORNER * s).round(),
+            ink: 1.0,
+            rise: 0.0,
+        }
+    }
+
+    /// Turns to `year`/`month`, sliding the month in view out the way the calendar turns and
+    /// the new one in from the other side.
+    fn show_month(&mut self, year: i32, month: u8) {
+        let target = (year, month);
+        if target == (self.view_year, self.view_month) {
+            return;
+        }
+        let dir = if target > (self.view_year, self.view_month) {
+            1.0
+        } else {
+            -1.0
+        };
+        (self.view_year, self.view_month) = target;
+        // The month in view leaves the way the calendar turns; one already leaving keeps going.
+        for page in &mut self.pages {
+            if page.slide.target.abs() < 0.5 {
+                page.slide.target = -dir;
+            }
+        }
+        if let Some(i) = self.pages.iter().position(|p| (p.year, p.month) == target) {
+            // Turning back to a month still sliding away: it comes back from where it is.
+            let mut page = self.pages.remove(i);
+            page.slide.target = 0.0;
+            self.pages.push(page);
+        } else {
+            self.pages.push(MonthPage {
+                year,
+                month,
+                slide: Spring {
+                    value: dir,
+                    velocity: 0.0,
+                    target: 0.0,
+                },
+            });
+        }
+        // Turning fast, the months furthest gone go at once: no more than three slide.
+        while self.pages.len() > 3 {
+            self.pages.remove(0);
+        }
+    }
+
+    /// Turns `delta` months (-1 back, 1 on), kicking the arrow that turns that way.
+    fn step_month(&mut self, delta: i32) {
+        let (year, month) = if delta < 0 {
+            CalendarMonth::prev_month(self.view_year, self.view_month)
+        } else {
+            CalendarMonth::next_month(self.view_year, self.view_month)
+        };
+        let arrow = if delta < 0 {
+            CalButton::Previous
+        } else {
+            CalButton::Next
+        };
+        self.buttons[arrow as usize].pop.velocity += 7.0;
+        self.show_month(year, month);
+    }
+
+    /// Back to this month; today's mark pops either way.
+    fn go_today(&mut self) {
+        self.show_month(self.now.year, self.now.month);
+        self.today_pop.velocity += 7.0;
+    }
+
+    /// Takes the clock's reading `next`; whether anything shown changed. Changed digits roll.
+    fn tick(&mut self, next: LocalClockNow) -> bool {
+        let day = |n: &LocalClockNow| (n.year, n.month, n.day);
+        let new_day = day(&next) != day(&self.now);
+        self.now = next;
+        if new_day {
+            // Today's mark moves on to the new day with a pop.
+            self.today_pop.velocity += 7.0;
+        }
+        let text = Self::time_text(&next, self.use_24h);
+        if text == self.time_text {
+            return new_day;
+        }
+        self.time_from = std::mem::replace(&mut self.time_text, text);
+        self.roll = 0.0;
+        true
+    }
+
+    /// Sets the canvas for the content's row `band` (`BANDS` of them, top to bottom), as the
+    /// glass pours out or gathers back; whether it shows at all.
+    fn enter_band(&self, c: &mut PanelCanvas<'_>, base_oy: f32, band: usize) -> bool {
+        let order = band as f32 / (Self::BANDS - 1) as f32;
+        let (ink, rise) = self.pour.content(order, c.scale);
+        c.ink = ink;
+        c.oy = base_oy + rise;
+        ink > 0.003
+    }
+
+    /// The content's row that today's mark sits in, when today is in view.
+    fn today_band(&self) -> Option<usize> {
+        if (self.view_year, self.view_month) != (self.now.year, self.now.month) {
+            return None;
+        }
+        let today = (self.now.year, self.now.month, self.now.day);
+        let cal = CalendarMonth::build(self.view_year, self.view_month, today);
+        cal.cells.iter().position(|c| c.is_today).map(|i| 4 + i / 7)
+    }
+
+    /// The clock, its changed digits rolling: the old ones up and away, the new ones in from
+    /// below, inside its `line`.
+    fn draw_clock(&self, c: &mut PanelCanvas<'_>, line: UiRect) {
+        let role = FontRole::LargeNum;
+        let rgb = c.text_rgb();
+        // Eased out: quick off the mark, settling into place.
+        let roll = 1.0 - (1.0 - (self.roll / Self::ROLL_TIME).clamp(0.0, 1.0)).powi(3);
+        let lift = Self::ROLL * c.scale;
+        let to: Vec<char> = self.time_text.chars().collect();
+        let from: Vec<char> = self.time_from.chars().collect();
+        // Digits share one width, so a ticking time keeps its layout; one that changes length
+        // (9:59:59 to 10:00:00) rolls as a whole.
+        let whole = from.len() != to.len();
+        // Each character where the whole line lays it out: after the text before it.
+        let xs = |c: &PanelCanvas<'_>, text: &str| {
+            text.char_indices()
+                .map(|(i, _)| line.x + c.measure_text_w(&text[..i], role))
+                .collect::<Vec<f32>>()
+        };
+        let (to_x, from_x) = (xs(c, &self.time_text), xs(c, &self.time_from));
+        let glyph = |c: &mut PanelCanvas<'_>, ch: char, x: f32, dy: f32, alpha: f32| {
+            if alpha > 0.003 {
+                let mut buf = [0u8; 4];
+                let r = UiRect::new(x, line.y + dy, line.right() - x, line.h);
+                c.draw_text(
+                    ch.encode_utf8(&mut buf),
+                    r,
+                    role,
+                    TextAlign::Left,
+                    rgb,
+                    0.98 * alpha,
+                );
+            }
+        };
+        // The digits' own band (they stand 6 to 21 DIPs down their line): one rolling away
+        // leaves it as the next comes in, the two never in it together.
+        let s = c.scale;
+        let band = UiRect::new(line.x, line.y + 4.5 * s, line.w, 18.0 * s);
+        c.clipped(band, |c| {
+            for (i, &ch) in to.iter().enumerate() {
+                if !whole && from.get(i) == Some(&ch) {
+                    glyph(c, ch, to_x[i], 0.0, 1.0);
+                } else {
+                    glyph(c, ch, to_x[i], (1.0 - roll) * lift, roll.clamp(0.0, 1.0));
+                }
+            }
+            for (i, &ch) in from.iter().enumerate() {
+                if whole || to.get(i) != Some(&ch) {
+                    glyph(c, ch, from_x[i], -roll * lift, (1.0 - roll).clamp(0.0, 1.0));
+                }
+            }
+        });
+    }
+
+    /// A button's highlight: it lights up under the pointer and darkens, shrinking a touch, as
+    /// it is pressed.
+    fn draw_button_glow(&self, c: &mut PanelCanvas<'_>, button: CalButton, radius: f32) {
+        let m = self.buttons[button as usize];
+        let glow = (m.hover.value + 0.6 * m.press.value).clamp(0.0, 1.6);
+        if glow <= 0.003 {
+            return;
+        }
+        let r = self.button_rect(button);
+        let k = 0.05 * m.press.value;
+        let r = UiRect::new(
+            r.x + r.w * k * 0.5,
+            r.y + r.h * k * 0.5,
+            r.w * (1.0 - k),
+            r.h * (1.0 - k),
+        );
+        c.fill_rounded_rect(r, radius, c.hover_rgb(), c.hover_alpha() * glow);
     }
 }
 
 impl GlassPanelController for ClockCalendarPanel {
     fn size_dip(&self) -> (f32, f32) {
-        (316.0, 358.0)
+        (Self::WIDTH, Self::HEIGHT)
     }
 
+    fn corner_radius_dip(&self) -> f32 {
+        Self::CORNER
+    }
+
+    /// Opened only by a click, as Control Center: it keeps the bar's other items from opening
+    /// under the pointer (`menu_bar_controller::scrubs_to`).
+    fn supports_scrub(&self) -> bool {
+        false
+    }
+
+    /// Read often, so the seconds roll on time (and scrubbing the top bar answers at once); a
+    /// tick that finds the same second draws nothing.
     fn wants_timer_ms(&self) -> Option<u32> {
-        Some(500)
+        Some(45)
     }
 
     fn on_timer(&mut self) -> bool {
-        let next = LocalClockNow::now();
-        if next.second != self.now.second {
-            self.now = next;
-            true
-        } else {
-            false
+        self.tick(LocalClockNow::now())
+    }
+
+    fn glass_body(&self) -> Option<GlassTile> {
+        if matches!(self.pour.flow, CardFlow::Rest) {
+            return None;
+        }
+        let shape = self.pour.shape(self.rest(), self.scale);
+        Some(GlassTile {
+            center: shape.center,
+            half_size: shape.half_size,
+            radius: shape.radius,
+            lift: 0.0,
+        })
+    }
+
+    fn morphs_open(&self) -> bool {
+        true
+    }
+
+    fn on_open(&mut self, animated: bool, card: (i32, i32)) {
+        self.pour.open(animated, card);
+        self.today_shown = !animated;
+    }
+
+    fn on_close(&mut self) -> Option<f32> {
+        Some(self.pour.close(self.rest(), self.scale))
+    }
+
+    fn on_hover(&mut self, pt: Option<(f32, f32)>) {
+        let over = pt.and_then(|(x, y)| self.button_at(x, y));
+        for button in CalButton::ALL {
+            self.buttons[button as usize].hover.target =
+                if over == Some(button) { 1.0 } else { 0.0 };
         }
     }
 
-    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+    fn animate(&mut self, dt: f32) {
+        self.pour.step(dt);
+        if !self.today_shown {
+            // Today's mark pops as its row fades in.
+            match (self.pour.opening(), self.today_band()) {
+                (Some(elapsed), Some(band)) => {
+                    let order = band as f32 / (Self::BANDS - 1) as f32;
+                    if elapsed >= CardPour::content_start(order) + 0.08 {
+                        self.today_pop.velocity += 7.0;
+                        self.today_shown = true;
+                    }
+                }
+                _ => self.today_shown = true,
+            }
+        }
+        for page in &mut self.pages {
+            page.slide.step(dt, 240.0, 0.84);
+        }
+        // Months that slid all the way out are gone.
+        let last = self.pages.len().saturating_sub(1);
+        let mut index = 0;
+        self.pages.retain(|page| {
+            let keep = index == last || page.slide.is_moving() || page.slide.value.abs() < 0.999;
+            index += 1;
+            keep
+        });
+        self.roll = (self.roll + dt).min(Self::ROLL_TIME);
+        self.today_pop.step(dt, 420.0, 0.36);
+        for m in &mut self.buttons {
+            m.step(dt);
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.pour.is_moving()
+            || self.pages.len() > 1
+            || self.pages.iter().any(|p| p.slide.is_moving())
+            || self.roll < Self::ROLL_TIME
+            || self.today_pop.is_moving()
+            || self.buttons.iter().any(Motion::is_moving)
+    }
+
+    fn draw(&mut self, c: &mut PanelCanvas<'_>, _hover_pt: Option<(f32, f32)>) {
+        self.scale = c.scale;
         let s = c.scale;
-        let str_tbl = ui_strings(self.lang);
-        let pad = 16.0 * s;
-        let inner_w = 316.0 * s - pad * 2.0;
+        let strings = ui_strings(self.lang);
+        let pad = Self::PAD * s;
+        let inner_w = Self::inner_w() * s;
+        let base_oy = c.oy;
 
-        // Top Live Clock & Localized Date Heading
-        let time_str = if self.use_24h {
-            format!("{:02}:{:02}:{:02}", self.now.hour, self.now.minute, self.now.second)
-        } else {
-            let suf = if self.now.hour < 12 { "AM" } else { "PM" };
-            let h12 = match self.now.hour % 12 {
-                0 => 12,
-                h => h,
-            };
-            format!("{h12}:{:02}:{:02} {suf}", self.now.minute, self.now.second)
-        };
-        c.draw_text(
-            &time_str,
-            UiRect::new(pad, pad - 2.0 * s, inner_w, 28.0 * s),
-            FontRole::LargeNum,
-            TextAlign::Left,
-            c.text_rgb(),
-            0.98,
-        );
-        let heading = format_calendar_heading(
-            self.now.month,
-            self.now.day,
-            self.now.weekday_sun0,
-            self.lang,
-        );
-        c.draw_text(
-            &heading,
-            UiRect::new(pad, pad + 26.0 * s, inner_w, 18.0 * s),
-            FontRole::Small,
-            TextAlign::Left,
-            c.muted_rgb(),
-            0.92,
-        );
-
-        c.draw_divider(pad, pad + inner_w, pad + 50.0 * s);
-
-        // Month Header + < Today > Navigation
-        let nav_y = pad + 58.0 * s;
-        let month_name = format!(
-            "{} {}",
-            str_tbl.months_full[(self.view_month.saturating_sub(1) as usize) % 12],
-            self.view_year
-        );
-        c.draw_text(
-            &month_name,
-            UiRect::new(pad, nav_y, inner_w - 110.0 * s, 24.0 * s),
-            FontRole::Semibold,
-            TextAlign::Left,
-            c.text_rgb(),
-            0.96,
-        );
-
-        let btn_h = 24.0 * s;
-        self.next_btn = UiRect::new(pad + inner_w - 24.0 * s, nav_y, 24.0 * s, btn_h);
-        self.today_btn = UiRect::new(self.next_btn.x - 52.0 * s, nav_y, 48.0 * s, btn_h);
-        self.prev_btn = UiRect::new(self.today_btn.x - 28.0 * s, nav_y, 24.0 * s, btn_h);
-
-        for (r, label) in [
-            (self.prev_btn, "‹"),
-            (self.today_btn, str_tbl.today),
-            (self.next_btn, "›"),
-        ] {
-            if hover_pt.is_some_and(|(hx, hy)| r.contains(hx, hy)) {
-                c.fill_rounded_rect(r, 6.0 * s, c.hover_rgb(), c.hover_alpha());
-            }
-            c.draw_text(label, r, FontRole::Small, TextAlign::Center, c.text_rgb(), 0.94);
+        // The live clock and today's date.
+        if self.enter_band(c, base_oy, 0) {
+            self.draw_clock(c, UiRect::new(pad, pad - 2.0 * s, inner_w, 28.0 * s));
         }
-
-        // Weekday letters
-        let col_w = inner_w / 7.0;
-        let wd_y = nav_y + 28.0 * s;
-        for (col, letter) in str_tbl.weekdays_letter.iter().enumerate() {
+        if self.enter_band(c, base_oy, 1) {
+            let heading = format_calendar_heading(
+                self.now.month,
+                self.now.day,
+                self.now.weekday_sun0,
+                self.lang,
+            );
             c.draw_text(
-                letter,
-                UiRect::new(pad + col as f32 * col_w, wd_y, col_w, 18.0 * s),
+                &heading,
+                UiRect::new(pad, pad + 26.0 * s, inner_w, 18.0 * s),
                 FontRole::Small,
-                TextAlign::Center,
+                TextAlign::Left,
                 c.muted_rgb(),
-                0.84,
+                0.92,
             );
         }
 
-        // 6x7 Monthly Calendar Grid
-        let cal = CalendarMonth::build(
-            self.view_year,
-            self.view_month,
-            (self.now.year, self.now.month, self.now.day),
-        );
-        let grid_y0 = wd_y + 20.0 * s;
-        let row_h = 25.0 * s;
-        for (idx, cell) in cal.cells.iter().enumerate() {
-            let row = idx / 7;
-            let col = idx % 7;
-            let r = UiRect::new(
-                pad + col as f32 * col_w,
-                grid_y0 + row as f32 * row_h,
-                col_w,
-                row_h,
+        // The month, turning, and its ‹ Today › buttons.
+        let nav_y = Self::NAV_Y * s;
+        if self.enter_band(c, base_oy, 2) {
+            c.draw_divider(pad, pad + inner_w, pad + 50.0 * s);
+            let prev = self.button_rect(CalButton::Previous);
+            let title = UiRect::new(pad, nav_y, prev.x - pad - 4.0 * s, 24.0 * s);
+            let text_rgb = c.text_rgb();
+            c.clipped(
+                UiRect::new(title.x, title.y - 4.0 * s, title.w, title.h + 8.0 * s),
+                |c| {
+                    for page in &self.pages {
+                        let a = page.title_alpha();
+                        if a <= 0.003 {
+                            continue;
+                        }
+                        let name = format!(
+                            "{} {}",
+                            strings.months_full[(page.month.saturating_sub(1) as usize) % 12],
+                            page.year
+                        );
+                        let dx = page.slide.value * Self::TITLE_SHIFT * s;
+                        c.draw_text(
+                            &name,
+                            UiRect::new(title.x + dx, title.y, title.w, title.h),
+                            FontRole::Semibold,
+                            TextAlign::Left,
+                            text_rgb,
+                            0.96 * a,
+                        );
+                    }
+                },
             );
-            if cell.is_today {
-                c.fill_circle(r.cx(), r.cy(), 11.0 * s, c.accent_rgb(), 0.94);
+            for (button, label, dir) in [
+                (CalButton::Previous, "‹", -1.0),
+                (CalButton::Today, strings.today, 0.0),
+                (CalButton::Next, "›", 1.0),
+            ] {
+                self.draw_button_glow(c, button, 6.0 * s);
+                let r = self.button_rect(button);
+                // The arrows kick the way they turn the calendar.
+                let nudge = dir * 12.0 * s * self.buttons[button as usize].pop.value;
+                c.draw_text(
+                    label,
+                    UiRect::new(r.x + nudge, r.y, r.w, r.h),
+                    FontRole::Small,
+                    TextAlign::Center,
+                    c.text_rgb(),
+                    0.94,
+                );
             }
-            let fg = if cell.is_today {
-                (255, 255, 255)
-            } else if cell.in_current_month {
-                c.text_rgb()
-            } else {
-                c.muted_rgb()
-            };
-            let alpha = if cell.is_today || cell.in_current_month { 0.96 } else { 0.45 };
+        }
+
+        // The weekdays' letters.
+        let col_w = inner_w / 7.0;
+        if self.enter_band(c, base_oy, 3) {
+            let wd_y = Self::WEEKDAYS_Y * s;
+            for (col, letter) in strings.weekdays_letter.iter().enumerate() {
+                c.draw_text(
+                    letter,
+                    UiRect::new(pad + col as f32 * col_w, wd_y, col_w, 18.0 * s),
+                    FontRole::Small,
+                    TextAlign::Center,
+                    c.muted_rgb(),
+                    0.84,
+                );
+            }
+        }
+
+        // Six weeks of each month on the page, sliding under the grid's edges as it turns.
+        let today = (self.now.year, self.now.month, self.now.day);
+        let months: Vec<(MonthPage, CalendarMonth)> = self
+            .pages
+            .iter()
+            .map(|p| (*p, CalendarMonth::build(p.year, p.month, today)))
+            .collect();
+        let (grid_y, row_h) = (Self::GRID_Y * s, Self::ROW_H * s);
+        let pop = 1.0 + 0.4 * self.today_pop.value;
+        for row in 0..6 {
+            if !self.enter_band(c, base_oy, 4 + row) {
+                continue;
+            }
+            let y = grid_y + row as f32 * row_h;
+            let (text_rgb, muted_rgb, accent) = (c.text_rgb(), c.muted_rgb(), c.accent_rgb());
+            c.clipped(UiRect::new(pad, y - row_h, inner_w, row_h * 3.0), |c| {
+                for (page, cal) in &months {
+                    let a = page.grid_alpha();
+                    if a <= 0.003 {
+                        continue;
+                    }
+                    let dx = page.slide.value * Self::GRID_SHIFT * s;
+                    for col in 0..7 {
+                        let cell = cal.cells[row * 7 + col];
+                        let r = UiRect::new(pad + col as f32 * col_w + dx, y, col_w, row_h);
+                        if cell.is_today {
+                            c.fill_circle(r.cx(), r.cy(), 11.0 * s * pop, accent, 0.94 * a);
+                        }
+                        let (fg, alpha) = if cell.is_today {
+                            ((255, 255, 255), 0.96)
+                        } else if cell.in_current_month {
+                            (text_rgb, 0.96)
+                        } else {
+                            (muted_rgb, 0.45)
+                        };
+                        c.draw_text(
+                            &cell.day.to_string(),
+                            r,
+                            if cell.is_today {
+                                FontRole::Semibold
+                            } else {
+                                FontRole::Small
+                            },
+                            TextAlign::Center,
+                            fg,
+                            alpha * a,
+                        );
+                    }
+                }
+            });
+        }
+
+        // Notifications, and Date & Time Settings.
+        for (band, button, label) in [
+            (10, CalButton::Notifications, strings.open_notifications),
+            // A menu item like the one above it, as macOS's "Date & Time Settings…".
+            (11, CalButton::DateSettings, strings.open_calendar_settings),
+        ] {
+            if !self.enter_band(c, base_oy, band) {
+                continue;
+            }
+            if button == CalButton::Notifications {
+                c.draw_divider(pad, pad + inner_w, Self::FOOT_Y * s);
+            }
+            self.draw_button_glow(c, button, 8.0 * s);
+            let r = self.button_rect(button);
             c.draw_text(
-                &cell.day.to_string(),
-                r,
-                if cell.is_today { FontRole::Semibold } else { FontRole::Small },
-                TextAlign::Center,
-                fg,
-                alpha,
+                label,
+                UiRect::new(r.x + 4.0 * s, r.y, r.w - 8.0 * s, r.h),
+                FontRole::Regular,
+                TextAlign::Left,
+                c.text_rgb(),
+                0.94,
             );
         }
-
-        // Bottom Notifications & Agenda Actions
-        let foot_y = grid_y0 + 6.0 * row_h + 6.0 * s;
-        c.draw_divider(pad, pad + inner_w, foot_y);
-        self.notif_btn = UiRect::new(pad - 4.0 * s, foot_y + 8.0 * s, inner_w + 8.0 * s, 28.0 * s);
-        if hover_pt.is_some_and(|(hx, hy)| self.notif_btn.contains(hx, hy)) {
-            c.fill_rounded_rect(self.notif_btn, 8.0 * s, c.hover_rgb(), c.hover_alpha());
-        }
-        c.draw_text(
-            str_tbl.open_notifications,
-            UiRect::new(self.notif_btn.x + 8.0 * s, self.notif_btn.y, self.notif_btn.w - 16.0 * s, self.notif_btn.h),
-            FontRole::Regular,
-            TextAlign::Left,
-            c.text_rgb(),
-            0.94,
-        );
-
-        self.date_settings_btn = UiRect::new(pad - 4.0 * s, self.notif_btn.bottom() + 2.0 * s, inner_w + 8.0 * s, 26.0 * s);
-        if hover_pt.is_some_and(|(hx, hy)| self.date_settings_btn.contains(hx, hy)) {
-            c.fill_rounded_rect(self.date_settings_btn, 8.0 * s, c.hover_rgb(), c.hover_alpha());
-        }
-        c.draw_text(
-            str_tbl.open_calendar_settings,
-            UiRect::new(
-                self.date_settings_btn.x + 8.0 * s,
-                self.date_settings_btn.y,
-                self.date_settings_btn.w - 16.0 * s,
-                self.date_settings_btn.h,
-            ),
-            FontRole::Small,
-            TextAlign::Left,
-            c.muted_rgb(),
-            0.90,
-        );
+        c.ink = 1.0;
+        c.oy = base_oy;
     }
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
-        if self.prev_btn.contains(lx, ly) {
-            let (y, m) = CalendarMonth::prev_month(self.view_year, self.view_month);
-            self.view_year = y;
-            self.view_month = m;
-            return PanelAction::Redraw;
+        let Some(button) = self.button_at(lx, ly) else {
+            return PanelAction::None;
+        };
+        self.buttons[button as usize].press.target = 1.0;
+        match button {
+            CalButton::Previous => self.step_month(-1),
+            CalButton::Next => self.step_month(1),
+            CalButton::Today => self.go_today(),
+            CalButton::Notifications => {
+                trigger_windows_notification_center();
+                return PanelAction::Close(PanelOutcome::Closed);
+            }
+            CalButton::DateSettings => {
+                open_shell_target("ms-settings:dateandtime");
+                return PanelAction::Close(PanelOutcome::Closed);
+            }
         }
-        if self.next_btn.contains(lx, ly) {
-            let (y, m) = CalendarMonth::next_month(self.view_year, self.view_month);
-            self.view_year = y;
-            self.view_month = m;
-            return PanelAction::Redraw;
+        PanelAction::Redraw
+    }
+
+    fn on_drag_end(&mut self) {
+        for m in &mut self.buttons {
+            m.press.target = 0.0;
         }
-        if self.today_btn.contains(lx, ly) {
-            self.view_year = self.now.year;
-            self.view_month = self.now.month;
-            return PanelAction::Redraw;
-        }
-        if self.notif_btn.contains(lx, ly) {
-            trigger_windows_notification_center();
+    }
+
+    /// Page Up and Page Down turn the months, and Home comes back to this one.
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        if vk == VK_ESCAPE.0 {
             return PanelAction::Close(PanelOutcome::Closed);
         }
-        if self.date_settings_btn.contains(lx, ly) {
-            open_shell_target("ms-settings:dateandtime");
-            return PanelAction::Close(PanelOutcome::Closed);
+        if vk == VK_PRIOR.0 {
+            self.step_month(-1);
+        } else if vk == VK_NEXT.0 {
+            self.step_month(1);
+        } else if vk == VK_HOME.0 {
+            self.go_today();
+        } else {
+            return PanelAction::None;
         }
-        PanelAction::None
+        PanelAction::Redraw
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_clock_calendar_panel(
     anchor: (i32, i32),
+    icon: (i32, i32),
     monitor_rect: ScreenRect,
     theme: &DockTheme,
     dpi_scale: f32,
@@ -2424,6 +4448,10 @@ pub fn show_clock_calendar_panel(
     scrub_current: Option<TopBarItemId>,
 ) -> PanelOutcome {
     let mut panel = ClockCalendarPanel::new(lang, use_24h);
+    // Its glass pours out of the clock (`icon`, its bottom center).
+    panel.pour = CardPour::new(Some(icon));
+    // Laid out at the window's scale from the first frame, before it draws.
+    panel.scale = dpi_scale.clamp(1.0, 2.5);
     run_glass_panel(
         anchor,
         AnchorPlacement::BelowRight,
@@ -2435,6 +4463,7 @@ pub fn show_clock_calendar_panel(
         scrub_targets,
         scrub_current,
         &mut panel,
+        None,
     )
 }
 
@@ -2724,6 +4753,7 @@ pub fn show_spotlight_search(
         &[],
         None,
         &mut panel,
+        None,
     )
 }
 
@@ -2868,6 +4898,7 @@ pub fn show_about_mako_dialog(
         &[],
         None,
         &mut panel,
+        None,
     );
 }
 
@@ -2983,6 +5014,7 @@ pub fn show_info_card_dialog(
         &[],
         None,
         &mut panel,
+        None,
     );
 }
 
@@ -3177,6 +5209,7 @@ pub fn show_force_quit_dialog(
         &[],
         None,
         &mut panel,
+        None,
     );
 }
 
@@ -3316,308 +5349,1586 @@ pub fn show_confirm_dialog(
         &[],
         None,
         &mut panel,
+        None,
     );
     panel.confirmed
 }
 
-// ===========================================================================
-// 10. Mako Preferences Interactive Liquid Glass Dialog
-// ===========================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shell_core::{AudioDevice, MediaPlaybackState};
+    use std::path::PathBuf;
 
-struct PreferencesPanel {
-    draft: PreferencesDraft,
-    lang: Language,
-    theme_rects: [(UiRect, DockThemeMode); 4],
-    r_enable_bar: UiRect,
-    r_multi_mon: UiRect,
-    r_fs_hide: UiRect,
-    r_bat_pct: UiRect,
-    r_clock_fmt: UiRect,
-    r_language: UiRect,
-    r_taskbar: UiRect,
-    r_autostart: UiRect,
-    r_close: UiRect,
-}
+    /// One frame at 120 Hz.
+    const FRAME: f32 = 1.0 / 120.0;
 
-impl PreferencesPanel {
-    fn new(draft: PreferencesDraft, lang: Language) -> Self {
-        let z = UiRect::new(0.0, 0.0, 0.0, 0.0);
-        Self {
-            draft,
-            lang,
-            theme_rects: [
-                (z, DockThemeMode::Light),
-                (z, DockThemeMode::Dark),
-                (z, DockThemeMode::DynamicLight),
-                (z, DockThemeMode::DynamicDark),
-            ],
-            r_enable_bar: z,
-            r_multi_mon: z,
-            r_fs_hide: z,
-            r_bat_pct: z,
-            r_clock_fmt: z,
-            r_language: z,
-            r_taskbar: z,
-            r_autostart: z,
-            r_close: z,
-        }
-    }
-}
-
-impl GlassPanelController for PreferencesPanel {
-    fn supports_scrub(&self) -> bool {
-        false
-    }
-
-    fn size_dip(&self) -> (f32, f32) {
-        (430.0, 446.0)
-    }
-
-    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
-        let s = c.scale;
-        let str_tbl = ui_strings(self.lang);
-        let pad = 18.0 * s;
-        let inner_w = 430.0 * s - pad * 2.0;
-
-        c.draw_text(
-            str_tbl.prefs_title,
-            UiRect::new(pad, pad, inner_w, 24.0 * s),
-            FontRole::Title,
-            TextAlign::Left,
-            c.text_rgb(),
-            0.98,
-        );
-
-        // Section 1: Theme / Appearance
-        c.draw_text(
-            str_tbl.prefs_section_theme,
-            UiRect::new(pad, pad + 32.0 * s, inner_w, 16.0 * s),
-            FontRole::Small,
-            TextAlign::Left,
-            c.muted_rgb(),
-            0.88,
-        );
-        let themes = [
-            (DockThemeMode::Light, str_tbl.theme_light),
-            (DockThemeMode::Dark, str_tbl.theme_dark),
-            (DockThemeMode::DynamicLight, str_tbl.theme_dynamic_light),
-            (DockThemeMode::DynamicDark, str_tbl.theme_dynamic_dark),
-        ];
-        let t_gap = 6.0 * s;
-        let tw = (inner_w - t_gap * 3.0) / 4.0;
-        let ty = pad + 52.0 * s;
-        for (idx, (mode, label)) in themes.iter().enumerate() {
-            let r = UiRect::new(pad + idx as f32 * (tw + t_gap), ty, tw, 30.0 * s);
-            self.theme_rects[idx] = (r, *mode);
-            let active = self.draft.theme_mode == *mode;
-            let hov = hover_pt.is_some_and(|(hx, hy)| r.contains(hx, hy));
-            if active {
-                c.fill_rounded_rect(r, 8.0 * s, c.accent_rgb(), 0.92);
-                c.draw_text(label, r, FontRole::Small, TextAlign::Center, (255, 255, 255), 0.98);
-            } else {
-                c.draw_card(r, 8.0 * s, hov);
-                c.draw_text(label, r, FontRole::Small, TextAlign::Center, c.text_rgb(), 0.94);
+    /// Steps `fade` a frame at a time until it stops, returning the opacity of every frame.
+    fn play(mut fade: PanelFade) -> (PanelFade, Vec<f32>) {
+        let mut alphas = vec![fade.alpha()];
+        for _ in 0..240 {
+            fade = fade.advanced(FRAME);
+            alphas.push(fade.alpha());
+            if !fade.is_running() {
+                return (fade, alphas);
             }
         }
+        panic!("the fade never ended");
+    }
 
-        // Section 2: Top Menu Bar
-        let mut y = ty + 42.0 * s;
-        c.draw_divider(pad, pad + inner_w, y);
-        y += 8.0 * s;
-        c.draw_text(
-            str_tbl.prefs_section_bar,
-            UiRect::new(pad, y, inner_w, 16.0 * s),
-            FontRole::Small,
-            TextAlign::Left,
-            c.muted_rgb(),
-            0.88,
+    #[test]
+    fn panel_fades_in_from_clear_to_opaque_and_then_stops_drawing() {
+        let (end, alphas) = play(PanelFade::Opening(0.0));
+        assert!(matches!(end, PanelFade::Shown));
+        assert!(alphas[0] < 0.01, "starts clear: {}", alphas[0]);
+        assert!((alphas.last().unwrap() - 1.0).abs() < 1e-6);
+        assert!(
+            alphas.windows(2).all(|pair| pair[1] >= pair[0]),
+            "{alphas:?}"
         );
-        y += 22.0 * s;
+        // The menus' fade: about 220 ms at 120 Hz.
+        let frames = alphas.len() - 1;
+        assert!((26..=28).contains(&frames), "{frames} frames");
+    }
 
-        let draw_toggle_row = |c: &mut PanelCanvas<'_>, y: f32, label: &str, on: bool| -> UiRect {
-            let row = UiRect::new(pad - 4.0 * s, y, inner_w + 8.0 * s, 30.0 * s);
-            if hover_pt.is_some_and(|(hx, hy)| row.contains(hx, hy)) {
-                c.fill_rounded_rect(row, 8.0 * s, c.hover_rgb(), c.hover_alpha());
-            }
-            c.draw_text(
-                label,
-                UiRect::new(row.x + 6.0 * s, row.y, row.w - 58.0 * s, row.h),
-                FontRole::Regular,
-                TextAlign::Left,
-                c.text_rgb(),
-                0.95,
+    #[test]
+    fn panel_fades_out_from_wherever_its_fade_in_got_to() {
+        for opened_for in [0.0, 0.05, 0.11, 0.2, OPEN_FADE_DURATION] {
+            let fade = PanelFade::Opening(0.0).advanced(opened_for);
+            let closing = fade.closing_from();
+            assert!(
+                (closing.alpha() - fade.alpha()).abs() < 1e-4,
+                "after {opened_for} s the fade out jumps from {} to {}",
+                fade.alpha(),
+                closing.alpha()
             );
-            let sw = UiRect::new(row.right() - 44.0 * s, row.cy() - 10.0 * s, 38.0 * s, 20.0 * s);
-            c.draw_toggle_switch(sw, on);
-            row
-        };
-
-        self.r_enable_bar = draw_toggle_row(c, y, str_tbl.prefs_enable_bar, self.draft.menu_bar.enabled);
-        y += 32.0 * s;
-        self.r_multi_mon = draw_toggle_row(c, y, str_tbl.prefs_multi_monitor, self.draft.menu_bar.multi_monitor);
-        y += 32.0 * s;
-        self.r_fs_hide = draw_toggle_row(
-            c,
-            y,
-            str_tbl.prefs_fullscreen_hide,
-            self.draft.menu_bar.auto_hide_fullscreen,
-        );
-        y += 32.0 * s;
-        self.r_bat_pct = draw_toggle_row(
-            c,
-            y,
-            str_tbl.prefs_battery_pct,
-            self.draft.menu_bar.show_battery_percentage,
-        );
-        y += 34.0 * s;
-
-        let draw_cycle_row = |c: &mut PanelCanvas<'_>, y: f32, label: &str, value: &str| -> UiRect {
-            let row = UiRect::new(pad - 4.0 * s, y, inner_w + 8.0 * s, 30.0 * s);
-            let hov = hover_pt.is_some_and(|(hx, hy)| row.contains(hx, hy));
-            if hov {
-                c.fill_rounded_rect(row, 8.0 * s, c.hover_rgb(), c.hover_alpha());
-            }
-            c.draw_text(
-                label,
-                UiRect::new(row.x + 6.0 * s, row.y, row.w - 130.0 * s, row.h),
-                FontRole::Regular,
-                TextAlign::Left,
-                c.text_rgb(),
-                0.95,
+            let (end, alphas) = play(closing);
+            assert!(matches!(end, PanelFade::Closing(_)) && !end.is_running());
+            assert!(alphas.last().unwrap().abs() < 1e-6, "ends clear");
+            assert!(
+                alphas.windows(2).all(|pair| pair[1] <= pair[0]),
+                "{alphas:?}"
             );
-            let pill = UiRect::new(row.right() - 112.0 * s, row.y + 3.0 * s, 106.0 * s, 24.0 * s);
-            c.draw_card(pill, 7.0 * s, hov);
-            c.draw_text(value, pill, FontRole::Small, TextAlign::Center, c.text_rgb(), 0.94);
-            row
-        };
-
-        let clk_val = match self.draft.menu_bar.clock_24h {
-            None => str_tbl.prefs_auto,
-            Some(true) => "24h",
-            Some(false) => "12h",
-        };
-        self.r_clock_fmt = draw_cycle_row(c, y, str_tbl.prefs_clock_format, clk_val);
-        y += 32.0 * s;
-
-        let lang_val = match self.draft.menu_bar.language {
-            LanguagePreference::Auto => str_tbl.prefs_auto,
-            LanguagePreference::PtBr => "Português",
-            LanguagePreference::EnUs => "English",
-        };
-        self.r_language = draw_cycle_row(c, y, str_tbl.prefs_language, lang_val);
-        y += 38.0 * s;
-
-        // Section 3: Dock & System
-        c.draw_divider(pad, pad + inner_w, y);
-        y += 8.0 * s;
-        c.draw_text(
-            str_tbl.prefs_section_dock,
-            UiRect::new(pad, y, inner_w, 16.0 * s),
-            FontRole::Small,
-            TextAlign::Left,
-            c.muted_rgb(),
-            0.88,
-        );
-        y += 22.0 * s;
-        self.r_taskbar = draw_toggle_row(c, y, str_tbl.prefs_replace_taskbar, self.draft.replace_taskbar);
-        y += 32.0 * s;
-        self.r_autostart = draw_toggle_row(c, y, str_tbl.prefs_autostart, self.draft.autostart);
-
-        // Close / Done button
-        self.r_close = UiRect::new(430.0 * s - pad - 108.0 * s, 446.0 * s - 46.0 * s, 108.0 * s, 30.0 * s);
-        c.fill_rounded_rect(self.r_close, 9.0 * s, c.accent_rgb(), 0.92);
-        c.draw_text(
-            str_tbl.close_btn,
-            self.r_close,
-            FontRole::Semibold,
-            TextAlign::Center,
-            (255, 255, 255),
-            0.98,
+        }
+        // A panel fully shown fades out over the menus' 120 ms.
+        let (_, alphas) = play(PanelFade::Shown.closing_from());
+        assert!((alphas[0] - 1.0).abs() < 1e-6);
+        assert!(
+            (14..=16).contains(&(alphas.len() - 1)),
+            "{} frames",
+            alphas.len() - 1
         );
     }
 
-    fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
-        for (r, mode) in self.theme_rects {
-            if r.contains(lx, ly) {
-                self.draft.theme_mode = mode;
-                return PanelAction::Redraw;
+    fn sample_control_center() -> ControlCenterState {
+        ControlCenterState {
+            wifi_enabled: true,
+            wifi_label: "Ethernet Conectado".into(),
+            wifi_supported: true,
+            ethernet_connected: false,
+            bluetooth_available: true,
+            bluetooth_enabled: false,
+            dnd_enabled: false,
+            brightness: Some(72),
+            volume: 64,
+            muted: false,
+            audio_devices: vec![AudioDevice {
+                id: "spk".into(),
+                name: "Alto-falantes (G06-BT)".into(),
+                is_default: true,
+            }],
+            media: MediaPlaybackState {
+                active: true,
+                playing: true,
+                title: "10 Hours Soothing Rain on a Tin Roof".into(),
+                artist: "Soothing Rain".into(),
+                thumbnail: None,
+            },
+        }
+    }
+
+    fn control_center() -> ControlCenterPanel {
+        ControlCenterPanel::new(
+            sample_control_center(),
+            DockThemeMode::Light,
+            0,
+            Language::default(),
+        )
+    }
+
+    /// Steps the panel's animations a frame at a time until they settle; the frames it took.
+    fn settle(panel: &mut dyn GlassPanelController) -> usize {
+        for frame in 1..=600 {
+            panel.animate(FRAME);
+            if !panel.is_animating() {
+                return frame;
             }
         }
-        if self.r_enable_bar.contains(lx, ly) {
-            self.draft.menu_bar.enabled = !self.draft.menu_bar.enabled;
-            return PanelAction::Redraw;
-        }
-        if self.r_multi_mon.contains(lx, ly) {
-            self.draft.menu_bar.multi_monitor = !self.draft.menu_bar.multi_monitor;
-            return PanelAction::Redraw;
-        }
-        if self.r_fs_hide.contains(lx, ly) {
-            self.draft.menu_bar.auto_hide_fullscreen = !self.draft.menu_bar.auto_hide_fullscreen;
-            return PanelAction::Redraw;
-        }
-        if self.r_bat_pct.contains(lx, ly) {
-            self.draft.menu_bar.show_battery_percentage = !self.draft.menu_bar.show_battery_percentage;
-            return PanelAction::Redraw;
-        }
-        if self.r_clock_fmt.contains(lx, ly) {
-            self.draft.menu_bar.clock_24h = match self.draft.menu_bar.clock_24h {
-                None => Some(true),
-                Some(true) => Some(false),
-                Some(false) => None,
-            };
-            return PanelAction::Redraw;
-        }
-        if self.r_language.contains(lx, ly) {
-            self.draft.menu_bar.language = match self.draft.menu_bar.language {
-                LanguagePreference::Auto => LanguagePreference::PtBr,
-                LanguagePreference::PtBr => LanguagePreference::EnUs,
-                LanguagePreference::EnUs => LanguagePreference::Auto,
-            };
-            return PanelAction::Redraw;
-        }
-        if self.r_taskbar.contains(lx, ly) {
-            self.draft.replace_taskbar = !self.draft.replace_taskbar;
-            return PanelAction::Redraw;
-        }
-        if self.r_autostart.contains(lx, ly) {
-            self.draft.autostart = !self.draft.autostart;
-            return PanelAction::Redraw;
-        }
-        if self.r_close.contains(lx, ly) {
-            return PanelAction::Close(PanelOutcome::Closed);
-        }
-        PanelAction::None
+        panic!("the panel never settled");
     }
 
-    fn on_key(&mut self, vk: u16) -> PanelAction {
-        if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+    fn tiles_of(panel: &ControlCenterPanel) -> Vec<GlassTile> {
+        let mut tiles = [GlassTile::default(); MAX_GLASS_TILES];
+        let count = panel.glass_tiles(&mut tiles);
+        tiles[..count].to_vec()
+    }
+
+    #[test]
+    fn control_center_modules_are_separate_pieces_of_glass_inside_the_panel() {
+        let mut panel = control_center();
+        panel.scale = 1.5;
+        let tiles = tiles_of(&panel);
+        assert_eq!(tiles.len(), CcTile::ALL.len());
+        let (w, h) = panel.size_dip();
+        let bounds = |t: &GlassTile| {
+            (
+                t.center[0] - t.half_size[0],
+                t.center[1] - t.half_size[1],
+                t.center[0] + t.half_size[0],
+                t.center[1] + t.half_size[1],
+            )
+        };
+        for (i, a) in tiles.iter().enumerate() {
+            let (l, t, r, b) = bounds(a);
+            assert!(
+                l >= -0.01 && t >= -0.01 && r <= w * 1.5 + 0.01 && b <= h * 1.5 + 0.01,
+                "module {i} leaves the panel"
+            );
+            assert!(a.radius <= a.half_size[0].min(a.half_size[1]) + 0.01);
+            assert_eq!(a.lift, 0.0, "module {i} is lifted at rest");
+            for (j, other) in tiles.iter().enumerate().skip(i + 1) {
+                let (l2, t2, r2, b2) = bounds(other);
+                let gap = (l2 - r).max(l - r2).max(t2 - b).max(t - b2);
+                assert!(gap >= 15.0 - 0.01, "modules {i} and {j} are {gap} px apart");
+            }
+        }
+    }
+
+    #[test]
+    fn control_center_controls_sit_inside_their_modules() {
+        let mut panel = control_center();
+        panel.scale = 1.25;
+        let within = |inner: UiRect, outer: UiRect| {
+            inner.x >= outer.x
+                && inner.y >= outer.y
+                && inner.right() <= outer.right()
+                && inner.bottom() <= outer.bottom()
+        };
+        let (media, _) = panel.tile_px(CcTile::Media);
+        let (display, _) = panel.tile_px(CcTile::Display);
+        let (sound, _) = panel.tile_px(CcTile::Sound);
+        for button in [CcButton::Previous, CcButton::PlayPause, CcButton::Next] {
+            assert!(within(panel.button_rect(button), media), "{button:?}");
+        }
+        for button in [CcButton::Output, CcButton::Mute] {
+            assert!(within(panel.button_rect(button), sound), "{button:?}");
+        }
+        assert!(within(panel.bright_track(), display));
+        let volume = panel.vol_track();
+        assert!(within(volume, sound));
+        // The volume track lies between the mute and output buttons, touching neither.
+        assert!(panel.button_rect(CcButton::Mute).right() < volume.x);
+        assert!(volume.right() < panel.button_rect(CcButton::Output).x);
+    }
+
+    /// Control Center opened from an icon at `icon_x` DIPs across the card, at `scale`: the card
+    /// sits at (1000, 40) on screen, 4 DIPs under the bar.
+    fn opened_from_icon(icon_x: f32, scale: f32) -> ControlCenterPanel {
+        let mut panel = control_center();
+        panel.scale = scale;
+        let card = (1000, 40);
+        panel.icon = Some((
+            card.0 + (icon_x * scale).round() as i32,
+            card.1 - (4.0 * scale).round() as i32,
+        ));
+        panel.on_open(true, card);
+        panel
+    }
+
+    fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+        (a[0] - b[0]).hypot(a[1] - b[1])
+    }
+
+    #[test]
+    fn control_center_pours_out_of_its_icon_as_one_droplet() {
+        let scale = 1.5;
+        let mut panel = opened_from_icon(150.0, scale);
+        assert!(panel.is_animating());
+        let drop = panel.drop_center();
+        assert!(
+            (drop[0] - 150.0 * scale).abs() < 1.0,
+            "under the icon: {drop:?}"
+        );
+        assert!(drop[1] < 8.0 * scale, "at the bar's edge: {drop:?}");
+        for (tile, glass) in CcTile::ALL.into_iter().zip(tiles_of(&panel)) {
+            assert!(
+                distance(glass.center, drop) < 0.01,
+                "{tile:?} starts at the droplet"
+            );
+            let across = ControlCenterPanel::DROP * 0.5 * scale;
+            assert!(
+                (glass.half_size[0] - across).abs() < 0.01
+                    && (glass.half_size[1] - across).abs() < 0.01
+                    && (glass.radius - across).abs() < 0.01,
+                "{tile:?} starts as a round droplet: {glass:?}"
+            );
+            assert_eq!(
+                panel.module_shape(tile).ink,
+                0.0,
+                "{tile:?} shows its content"
+            );
+        }
+        // It is one droplet: a sheet over all the modules, as round as it can be.
+        let flow = panel.glass_flow();
+        assert_eq!(flow.sheet, 1.0);
+        assert!(flow.sheet_radius >= ControlCenterPanel::DROP * 0.5 * scale - 1e-3);
+        for _ in 0..8 {
+            panel.animate(FRAME);
+        }
+        assert_eq!(panel.glass_flow().sheet, 1.0, "still one sheet as it grows");
+        // The sheet pours down: the nearest module sets off first and the sliders, farthest,
+        // last, so they are a smaller part of their way along.
+        let along = |panel: &ControlCenterPanel, tile: CcTile| {
+            distance(panel.module_shape(tile).center, drop)
+                / distance(panel.rest_shape(tile).center, drop)
+        };
+        assert!(panel.flow_delay(CcTile::Wifi) < panel.flow_delay(CcTile::Focus));
+        assert!(panel.flow_delay(CcTile::Display) < panel.flow_delay(CcTile::Sound));
+        assert_eq!(
+            panel.flow_delay(CcTile::Sound),
+            ControlCenterPanel::FLOW_STAGGER
+        );
+        assert!(along(&panel, CcTile::Wifi) > along(&panel, CcTile::Sound) + 0.05);
+    }
+
+    #[test]
+    fn control_center_sheet_stretches_tall_before_it_widens() {
+        let scale = 1.5;
+        let mut panel = opened_from_icon(150.0, scale);
+        let (dw, dh) = panel.size_dip();
+        let rest_aspect = dh / dw;
+        let drop = ControlCenterPanel::DROP * scale;
+        let mut tallest = 0.0f32;
+        for _ in 0..75 {
+            panel.animate(FRAME);
+            let tiles = tiles_of(&panel);
+            let span = |axis: usize| {
+                let lo = tiles.iter().map(|t| t.center[axis] - t.half_size[axis]);
+                let hi = tiles.iter().map(|t| t.center[axis] + t.half_size[axis]);
+                hi.fold(f32::MIN, f32::max) - lo.fold(f32::MAX, f32::min)
+            };
+            let (w, h) = (span(0), span(1));
+            if w > drop * 2.0 {
+                tallest = tallest.max(h / w / rest_aspect);
+            }
+            // Corners stay round until the glass has bloomed.
+            for t in &tiles {
+                assert!(t.radius <= t.half_size[0].min(t.half_size[1]) + 1e-3);
+            }
+        }
+        assert!(
+            tallest > 1.4,
+            "the sheet never stood tall before widening: {tallest}"
+        );
+    }
+
+    #[test]
+    fn control_center_lands_exactly_in_place_and_then_stops_drawing() {
+        let mut panel = opened_from_icon(150.0, 1.5);
+        let frames = settle(&mut panel);
+        // The last module rests about 0.61 s in: 74 frames at 120 Hz, nothing after.
+        assert!((72..=76).contains(&frames), "{frames} frames");
+        assert!(matches!(panel.flow, Flow::Rest));
+        assert_eq!(
+            panel.glass_flow(),
+            TileFlow::default(),
+            "the modules stay one sheet"
+        );
+        for (tile, glass) in CcTile::ALL.into_iter().zip(tiles_of(&panel)) {
+            let rest = panel.rest_shape(tile);
+            assert!(distance(glass.center, rest.center) < 1e-3, "{tile:?}");
+            assert!(
+                (glass.half_size[0] - rest.half_size[0]).abs() < 1e-3,
+                "{tile:?}"
+            );
+            assert!(
+                (glass.half_size[1] - rest.half_size[1]).abs() < 1e-3,
+                "{tile:?}"
+            );
+            assert!((glass.radius - rest.radius).abs() < 1e-3, "{tile:?}");
+            assert_eq!(panel.module_shape(tile).ink, 1.0, "{tile:?}");
+        }
+    }
+
+    #[test]
+    fn control_center_pours_out_without_a_jump_between_frames() {
+        let scale = 2.0;
+        let mut panel = opened_from_icon(260.0, scale);
+        let mut last = tiles_of(&panel);
+        let mut last_step = [0.0f32; 7];
+        // No module accelerates harder than the stiffest spring does as it sets off across the
+        // longest way (`omega^2 * distance`): anything more is a leap, not motion.
+        let drop = panel.drop_center();
+        let longest = CcTile::ALL
+            .into_iter()
+            .map(|t| {
+                let rest = panel.rest_shape(t);
+                distance(rest.center, drop).max(rest.half_size[0])
+            })
+            .fold(0.0f32, f32::max);
+        let omega = ControlCenterPanel::FLOW_HEIGHT.1;
+        let max_change = omega * omega * longest * FRAME * FRAME * 1.2;
+        for frame in 0..96 {
+            panel.animate(FRAME);
+            let now = tiles_of(&panel);
+            for (i, (a, b)) in last.iter().zip(&now).enumerate() {
+                let step = distance(a.center, b.center)
+                    .max((a.half_size[0] - b.half_size[0]).abs())
+                    .max((a.half_size[1] - b.half_size[1]).abs());
+                assert!(
+                    (step - last_step[i]).abs() <= max_change,
+                    "module {i} leaps {step} px after {} px at frame {frame}",
+                    last_step[i]
+                );
+                // The settle eases out: no snap as each module comes to rest.
+                if frame > 62 {
+                    assert!(step < 2.0, "module {i} snaps {step} px at frame {frame}");
+                }
+                last_step[i] = step;
+            }
+            last = now;
+        }
+    }
+
+    #[test]
+    fn control_center_splits_with_bridges_only_as_its_gaps_open() {
+        let scale = 1.5;
+        let mut panel = opened_from_icon(150.0, scale);
+        let mut widest = 0.0f32;
+        while panel.is_animating() {
+            panel.animate(FRAME);
+            let Flow::Opening(t) = panel.flow else {
+                break;
+            };
+            let split = ControlCenterPanel::opening_split(t);
+            let flow = panel.glass_flow();
+            // Melting the modules while the sheet is whole would swell it where they overlap.
+            if split < 0.38 {
+                assert_eq!(flow.blend, 0.0, "melted at split {split}");
+            }
+            // The sheet gives way to the modules as they part.
+            if split >= 0.5 {
+                assert_eq!(flow.sheet, 0.0, "still one sheet at split {split}");
+            }
+            widest = widest.max(flow.blend);
+        }
+        // The bridges span the 10-DIP gaps (a smooth union bridges under half its radius).
+        assert!(widest > 2.0 * ControlCenterPanel::GAP * scale, "{widest}");
+    }
+
+    #[test]
+    fn control_center_content_fades_in_softly_as_its_module_parts() {
+        let scale = 1.5;
+        let mut panel = opened_from_icon(260.0, scale);
+        let mut last = [0.0f32; 7];
+        // When each module's content is first faintly there, and when it is all there.
+        let mut faint = [None; 7];
+        let mut full = [None; 7];
+        let mut frame = 0;
+        while matches!(panel.flow, Flow::Opening(_)) {
+            panel.animate(FRAME);
+            frame += 1;
+            let sheet = panel.glass_flow().sheet;
+            for tile in CcTile::ALL {
+                let i = tile as usize;
+                let shape = panel.module_shape(tile);
+                // No hard cut: a smooth fade over several frames.
+                assert!(
+                    shape.ink - last[i] <= 0.08,
+                    "{tile:?} pops in from {} to {} at frame {frame}",
+                    last[i],
+                    shape.ink
+                );
+                assert!(shape.ink >= last[i], "{tile:?} flickers at frame {frame}");
+                // Hidden while the glass is still one sheet, rising into place as it shows.
+                if sheet > 0.75 {
+                    assert_eq!(shape.ink, 0.0, "{tile:?} shows on the sheet");
+                }
+                if shape.ink < 0.99 {
+                    assert!(shape.rise > 0.0, "{tile:?} still at frame {frame}");
+                }
+                assert!(shape.rise <= ControlCenterPanel::INK_RISE * scale);
+                if shape.ink > 0.05 {
+                    faint[i].get_or_insert(frame);
+                }
+                if shape.ink >= 1.0 {
+                    full[i].get_or_insert(frame);
+                }
+                last[i] = shape.ink;
+            }
+        }
+        let nearest = CcTile::ALL
+            .into_iter()
+            .min_by(|a, b| panel.flow_delay(*a).total_cmp(&panel.flow_delay(*b)))
+            .unwrap();
+        let farthest = CcTile::ALL
+            .into_iter()
+            .max_by(|a, b| panel.flow_delay(*a).total_cmp(&panel.flow_delay(*b)))
+            .unwrap();
+        for tile in CcTile::ALL {
+            let i = tile as usize;
+            let (Some(from), Some(to)) = (faint[i], full[i]) else {
+                panic!("{tile:?} never fully showed before the glass came to rest");
+            };
+            // About 0.2 s from faint to whole: 24 frames at 120 Hz.
+            assert!(
+                to - from >= 18,
+                "{tile:?} fades in over {} frames",
+                to - from
+            );
+        }
+        assert!(
+            faint[nearest as usize] < faint[farthest as usize],
+            "{nearest:?} shows before {farthest:?}"
+        );
+    }
+
+    #[test]
+    fn a_flow_curve_overshoots_a_little_and_lands_exactly() {
+        for params in [
+            ControlCenterPanel::FLOW_HEIGHT,
+            ControlCenterPanel::FLOW_WIDTH,
+        ] {
+            let samples: Vec<f32> = (0..=650)
+                .map(|ms| flow_curve(ms as f32 / 1000.0, params))
+                .collect();
+            assert_eq!(samples[0], 0.0);
+            let peak = samples.iter().copied().fold(0.0f32, f32::max);
+            assert!((1.01..1.04).contains(&peak), "{params:?} peaks at {peak}");
+            assert_eq!(flow_curve(ControlCenterPanel::FLOW_SETTLE, params), 1.0);
+            let worst = samples
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 0.02, "{params:?} jumps {worst} in 1 ms");
+        }
+    }
+
+    #[test]
+    fn control_center_gathers_back_into_its_icon_as_it_closes() {
+        let scale = 1.5;
+        let mut panel = opened_from_icon(150.0, scale);
+        settle(&mut panel);
+        let before = tiles_of(&panel);
+        let duration = panel.on_close().expect("Control Center closes by itself");
+        assert!((0.15..=0.22).contains(&duration), "{duration} s");
+        assert_eq!(tiles_of(&panel), before, "it starts where it was");
+        assert!(panel.is_animating());
+        let mut frames = 0;
+        while panel.is_animating() {
+            panel.animate(FRAME);
+            frames += 1;
+            assert!(frames < 120, "the gathering never ended");
+        }
+        let drop = panel.drop_center();
+        let end = ControlCenterPanel::DROP_END * 0.5 * scale;
+        for (tile, glass) in CcTile::ALL.into_iter().zip(tiles_of(&panel)) {
+            assert!(
+                distance(glass.center, drop) < 0.01,
+                "{tile:?} ends in the droplet"
+            );
+            assert!(glass.half_size[0] <= end + 0.01 && glass.half_size[1] <= end + 0.01);
+            assert_eq!(
+                panel.module_shape(tile).ink,
+                0.0,
+                "{tile:?} still shows content"
+            );
+        }
+        assert_eq!(
+            panel.glass_flow().sheet,
+            1.0,
+            "they melt back into one droplet"
+        );
+    }
+
+    #[test]
+    fn control_center_closing_mid_opening_gathers_from_where_it_got_to() {
+        let mut panel = opened_from_icon(150.0, 1.5);
+        for _ in 0..12 {
+            panel.animate(FRAME);
+        }
+        let midway = tiles_of(&panel);
+        panel.on_close();
+        assert_eq!(tiles_of(&panel), midway);
+        let ink: Vec<f32> = CcTile::ALL
+            .into_iter()
+            .map(|t| panel.module_shape(t).ink)
+            .collect();
+        panel.animate(FRAME);
+        for (tile, before) in CcTile::ALL.into_iter().zip(ink) {
+            assert!(panel.module_shape(tile).ink <= before, "{tile:?}");
+        }
+    }
+
+    #[test]
+    fn a_panel_gathering_stays_opaque_then_fades_out_with_its_motion() {
+        let (end, alphas) = play(PanelFade::Gathering {
+            elapsed: 0.0,
+            duration: ControlCenterPanel::GATHER,
+        });
+        assert!(!end.is_running());
+        assert_eq!(alphas[0], 1.0);
+        assert_eq!(*alphas.last().unwrap(), 0.0);
+        let half = alphas.len() / 2;
+        assert!(alphas[..half].iter().all(|&a| a == 1.0), "{alphas:?}");
+        assert!(
+            alphas.windows(2).all(|pair| pair[1] <= pair[0]),
+            "{alphas:?}"
+        );
+    }
+
+    #[test]
+    fn control_center_opens_in_place_when_scrubbed_to() {
+        let mut panel = control_center();
+        panel.on_open(false, (1000, 40));
+        assert!(!panel.is_animating());
+        assert_eq!(panel.glass_flow(), TileFlow::default());
+    }
+
+    #[test]
+    fn control_center_hover_lifts_one_module_and_settles_back() {
+        let mut panel = control_center();
+        let (bt, _) = panel.tile_px(CcTile::Bluetooth);
+        panel.on_hover(Some((bt.cx(), bt.cy())));
+        assert!(panel.is_animating());
+        settle(&mut panel);
+        let lifted = tiles_of(&panel);
+        assert!(lifted[CcTile::Bluetooth as usize].lift > 0.5);
+        assert!(
+            lifted
+                .iter()
+                .enumerate()
+                .all(|(i, t)| i == CcTile::Bluetooth as usize || t.lift == 0.0)
+        );
+        panel.on_hover(None);
+        settle(&mut panel);
+        assert!(tiles_of(&panel).iter().all(|t| t.lift == 0.0));
+    }
+
+    #[test]
+    fn control_center_toggle_pops_and_lands_exactly_on() {
+        let mut panel = control_center();
+        panel.tiles[CcTile::Bluetooth as usize].set_on(true);
+        let mut peak = 0.0f32;
+        for _ in 0..600 {
+            panel.animate(FRAME);
+            peak = peak.max(panel.tiles[CcTile::Bluetooth as usize].pop.value);
+            if !panel.is_animating() {
+                break;
+            }
+        }
+        assert!(!panel.is_animating());
+        let m = panel.tiles[CcTile::Bluetooth as usize];
+        assert!(peak > 0.1, "no pop: {peak}");
+        assert_eq!((m.on.value, m.pop.value), (1.0, 0.0));
+    }
+
+    #[test]
+    fn control_center_appearance_switches_in_place_and_morphs_its_glyph() {
+        // It only flips light and dark: a dynamic look stays dynamic (Settings decides that).
+        for (start, other) in [
+            (DockThemeMode::Light, DockThemeMode::Dark),
+            (DockThemeMode::DynamicLight, DockThemeMode::DynamicDark),
+        ] {
+            let mut panel = control_center();
+            panel.scale = 1.5;
+            panel.set_theme_mode(start);
+            panel.night = Spring::at(panel.night.target);
+            let (r, _) = panel.tile_px(CcTile::Appearance);
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let action = panel.on_click(r.cx(), r.cy());
+                panel.on_drag_end();
+                let PanelAction::SetTheme(mode) = action else {
+                    panic!("the Appearance switch closed the panel");
+                };
+                assert_eq!(panel.theme_mode, mode);
+                assert!(panel.is_animating(), "{mode:?} does not morph");
+                let mut frames = 0;
+                while panel.is_animating() {
+                    panel.animate(FRAME);
+                    frames += 1;
+                    assert!(frames < 120, "{mode:?} never settled");
+                }
+                // It lands exactly on the new look, then asks for no more frames.
+                let dark = if mode.is_dark() { 1.0 } else { 0.0 };
+                assert_eq!(panel.night.value, dark, "{mode:?}");
+                let disc = panel.tiles[CcTile::Appearance as usize].on.value;
+                assert_eq!(disc, dark, "{mode:?}");
+                seen.push(mode);
+            }
+            assert_eq!(seen, [other, start, other]);
+        }
+    }
+
+    #[test]
+    fn control_center_without_a_watcher_reads_no_player() {
+        // Tests build the panel bare: no media thread, no timer, the snapshot kept as is.
+        let mut panel = control_center();
+        let before = panel.state.media.clone();
+        assert_eq!(panel.wants_timer_ms(), None);
+        assert!(!panel.on_timer());
+        assert_eq!(panel.state.media, before);
+    }
+
+    #[test]
+    fn a_critically_damped_spring_never_overshoots() {
+        let mut spring = Spring::at(0.0);
+        spring.target = 1.0;
+        for _ in 0..240 {
+            spring.step(FRAME, 420.0, 1.0);
+            assert!(spring.value <= 1.0 + 1e-4, "{}", spring.value);
+        }
+        assert!(!spring.is_moving());
+        assert_eq!(spring.value, 1.0);
+    }
+
+    #[test]
+    fn control_center_shows_the_wired_network_on_a_pc_without_wifi() {
+        let mut state = sample_control_center();
+        state.wifi_supported = false;
+        state.wifi_enabled = false;
+        state.ethernet_connected = true;
+        let panel = ControlCenterPanel::new(state, DockThemeMode::Light, 0, Language::default());
+        assert_eq!(panel.tiles[CcTile::Wifi as usize].on.value, 1.0);
+    }
+
+    #[test]
+    fn network_panel_on_a_wired_pc_has_no_wifi_switch() {
+        let status = NetworkStatus {
+            kind: NetworkKind::Ethernet,
+            ..NetworkStatus::default()
+        };
+        assert!(!status.wifi_supported);
+        let panel = NetworkPanel::new(status, Language::default());
+        assert_eq!(panel.size_dip(), (300.0, 116.0));
+    }
+
+    #[test]
+    fn control_center_slider_spans_its_track() {
+        let track = UiRect::new(10.0, 0.0, 200.0, 24.0);
+        let value = |x: f32| ControlCenterPanel::slider_value(track, x, 1.0);
+        assert_eq!(value(0.0), 0);
+        assert_eq!(value(18.0), 0);
+        assert_eq!(value(110.0), 50);
+        assert_eq!(value(202.0), 100);
+        assert_eq!(value(400.0), 100);
+    }
+
+    /// A desktop-like backdrop `w` x `h`: a sunset wallpaper above, a dark and a white window
+    /// with lines of text below.
+    fn desktop_backdrop(w: u32, h: u32) -> Vec<u32> {
+        (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+                    let line = y % 18 >= 6 && y % 18 < 12 && (x * 7 + y * 3) % 97 < 70;
+                    let (r, g, b) = if v < 0.45 {
+                        // A wallpaper: a sunset sweep with a bright blob.
+                        let blob = (-((u - 0.7).powi(2) + (v - 0.2).powi(2)) * 18.0).exp();
+                        (
+                            (70.0 + 170.0 * u + 40.0 * blob) as u32,
+                            (60.0 + 60.0 * v + 120.0 * blob) as u32,
+                            (190.0 - 120.0 * u + 30.0 * blob) as u32,
+                        )
+                    } else if u < 0.5 {
+                        if line { (206, 210, 218) } else { (30, 31, 34) }
+                    } else if line {
+                        (32, 32, 32)
+                    } else {
+                        (255, 255, 255)
+                    };
+                    0xFF00_0000 | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+                })
+            })
+            .collect()
+    }
+
+    /// The clock reading `year`-`month`-`day` `hour`:`minute`:`second`, a Tuesday.
+    fn clock_at(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> LocalClockNow {
+        LocalClockNow {
+            year,
+            month,
+            day,
+            weekday_sun0: 2,
+            hour,
+            minute,
+            second,
+            millisecond: 0,
+        }
+    }
+
+    /// The calendar at 09:41:07 on Tuesday 8 December 2026, at `scale`, opened from a clock
+    /// `clock_x` DIPs across its card: the card sits at (1000, 40) on screen, 4 DIPs under the
+    /// bar.
+    fn calendar_from_clock(clock_x: f32, scale: f32, animated: bool) -> ClockCalendarPanel {
+        let now = clock_at(2026, 12, 8, 9, 41, 7);
+        let mut panel = ClockCalendarPanel::at(Language::default(), true, now);
+        panel.scale = scale;
+        let card = (1000, 40);
+        panel.pour = CardPour::new(Some((
+            card.0 + (clock_x * scale).round() as i32,
+            card.1 - (4.0 * scale).round() as i32,
+        )));
+        panel.on_open(animated, card);
+        panel
+    }
+
+    fn tile_bounds(t: &GlassTile) -> [f32; 4] {
+        [
+            t.center[0] - t.half_size[0],
+            t.center[1] - t.half_size[1],
+            t.center[0] + t.half_size[0],
+            t.center[1] + t.half_size[1],
+        ]
+    }
+
+    /// How opaque each of the calendar's rows is now, top to bottom.
+    fn calendar_ink(panel: &ClockCalendarPanel) -> Vec<f32> {
+        (0..ClockCalendarPanel::BANDS)
+            .map(|band| {
+                let order = band as f32 / (ClockCalendarPanel::BANDS - 1) as f32;
+                panel.pour.content(order, panel.scale).0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn calendar_pours_out_of_the_clock_and_lands_on_its_card() {
+        let scale = 1.5;
+        let mut panel = calendar_from_clock(250.0, scale, true);
+        let rest = panel.rest();
+        let (w, h) = (rest.half_size[0] * 2.0, rest.half_size[1] * 2.0);
+        assert!(panel.is_animating());
+        let first = panel.glass_body().expect("the glass pours out");
+        let drop = ControlCenterPanel::DROP * 0.5 * scale;
+        assert!(
+            (first.center[0] - 250.0 * scale).abs() < 1.0,
+            "under the clock: {first:?}"
+        );
+        assert!(
+            first.center[1] < 8.0 * scale,
+            "at the bar's edge: {first:?}"
+        );
+        assert!(
+            (first.half_size[0] - drop).abs() < 0.01 && (first.half_size[1] - drop).abs() < 0.01,
+            "a droplet: {first:?}"
+        );
+        // Nothing shows before the glass has room for it.
+        assert!(calendar_ink(&panel).iter().all(|&ink| ink == 0.0));
+        // The window leaves room around the card for its shadow, which the overshoot stays in.
+        let room = 28.0 * scale;
+        let mut last = first;
+        let mut frames = 0;
+        let mut tall_first = false;
+        let mut top_first = false;
+        while let Some(body) = panel.glass_body() {
+            let [l, t, r, b] = tile_bounds(&body);
+            assert!(
+                l >= -room && t >= -room && r <= w + room && b <= h + room,
+                "leaves the window: {body:?}"
+            );
+            assert!(body.radius <= body.half_size[0].min(body.half_size[1]) + 0.01);
+            let moved = tile_bounds(&body)
+                .iter()
+                .zip(tile_bounds(&last))
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(moved < 40.0 * scale, "jumps {moved} px in one frame");
+            tall_first |=
+                body.half_size[1] / rest.half_size[1] > body.half_size[0] / rest.half_size[0] + 0.2;
+            let ink = calendar_ink(&panel);
+            top_first |= ink[0] > 0.5 && ink[ClockCalendarPanel::BANDS - 1] == 0.0;
+            last = body;
+            panel.animate(FRAME);
+            frames += 1;
+            assert!(frames < 600, "never lands");
+        }
+        assert!(tall_first, "grows tall before it grows wide");
+        assert!(top_first, "its rows appear from the top");
+        // It lands where the window draws the card: nothing jumps as it takes over.
+        let landed = tile_bounds(&last);
+        for (a, b) in landed.iter().zip([0.0, 0.0, w, h]) {
+            assert!((a - b).abs() < 1.0, "lands at {landed:?}, rests at {w}x{h}");
+        }
+        assert!((last.radius - rest.radius).abs() < 1.0, "{last:?}");
+        assert!(calendar_ink(&panel).iter().all(|&ink| ink == 1.0));
+        assert_eq!(panel.pour.content(1.0, scale), (1.0, 0.0));
+        // Today's mark popped as its row came in; then everything rests.
+        assert!(panel.today_shown);
+        settle(&mut panel);
+        assert!(panel.glass_body().is_none());
+        assert!(!panel.is_animating());
+    }
+
+    #[test]
+    fn calendar_opened_by_scrubbing_shows_at_once() {
+        let panel = calendar_from_clock(250.0, 1.5, false);
+        assert!(!panel.is_animating());
+        assert!(panel.glass_body().is_none());
+        assert!(calendar_ink(&panel).iter().all(|&ink| ink == 1.0));
+    }
+
+    #[test]
+    fn calendar_gathers_back_into_the_clock_without_a_jump() {
+        let scale = 1.5;
+        // Closed at rest, and halfway out.
+        for opened_frames in [None, Some(30)] {
+            let mut panel = calendar_from_clock(250.0, scale, true);
+            match opened_frames {
+                None => {
+                    settle(&mut panel);
+                }
+                Some(frames) => (0..frames).for_each(|_| panel.animate(FRAME)),
+            }
+            let before = panel.pour.shape(panel.rest(), scale);
+            let duration = panel.on_close().expect("the calendar gathers back");
+            assert_eq!(duration, ControlCenterPanel::GATHER);
+            let body = panel.glass_body().expect("its glass gathers");
+            assert!(
+                distance(body.center, before.center) < 0.01
+                    && distance(body.half_size, before.half_size) < 0.01,
+                "jumps as it closes ({opened_frames:?}): {body:?} from {before:?}"
+            );
+            let mut ink = calendar_ink(&panel);
+            let mut elapsed = 0.0;
+            while elapsed < duration {
+                panel.animate(FRAME);
+                elapsed += FRAME;
+                let now = calendar_ink(&panel);
+                for (band, (a, b)) in now.iter().zip(&ink).enumerate() {
+                    assert!(a <= b, "row {band} comes back as it closes");
+                }
+                ink = now;
+            }
+            // A droplet under the clock, which the top bar takes in, its content gone.
+            let end = panel.glass_body().expect("still glass as it ends");
+            let drop_end = ControlCenterPanel::DROP_END * 0.5 * scale;
+            assert!(
+                (end.half_size[0] - drop_end).abs() < 0.01
+                    && (end.half_size[1] - drop_end).abs() < 0.01,
+                "{end:?}"
+            );
+            assert!((end.center[0] - 250.0 * scale).abs() < 1.0, "{end:?}");
+            assert!(end.center[1] < 10.0 * scale, "{end:?}");
+            assert!(ink.iter().all(|&ink| ink == 0.0), "{ink:?}");
+            assert!(!panel.is_animating());
+        }
+    }
+
+    #[test]
+    fn calendar_months_slide_and_settle_on_one_page() {
+        let mut panel = calendar_from_clock(250.0, 1.5, false);
+        let pages = |p: &ClockCalendarPanel| {
+            p.pages
+                .iter()
+                .map(|page| (page.year, page.month))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pages(&panel), [(2026, 12)]);
+        // On, over the year's end: December leaves to the left as January comes from the right.
+        assert!(matches!(panel.on_key(VK_NEXT.0), PanelAction::Redraw));
+        assert_eq!((panel.view_year, panel.view_month), (2027, 1));
+        assert_eq!(pages(&panel), [(2026, 12), (2027, 1)]);
+        assert_eq!(
+            (panel.pages[0].slide.target, panel.pages[1].slide.value),
+            (-1.0, 1.0)
+        );
+        let frames = settle(&mut panel);
+        assert!(frames < 120, "turns in {frames} frames");
+        assert_eq!(pages(&panel), [(2027, 1)]);
+        assert_eq!(panel.pages[0].slide.value, 0.0);
+        // Back, then on again before it lands: January comes back from where it is.
+        assert!(matches!(panel.on_key(VK_PRIOR.0), PanelAction::Redraw));
+        assert_eq!(pages(&panel), [(2027, 1), (2026, 12)]);
+        assert_eq!(panel.pages[1].slide.value, -1.0);
+        (0..8).for_each(|_| panel.animate(FRAME));
+        let january = panel.pages[0].slide;
+        assert!(
+            january.value > 0.05 && january.value < 0.95,
+            "January leaving to the right: {january:?}"
+        );
+        panel.on_key(VK_NEXT.0);
+        let back = *panel.pages.last().unwrap();
+        assert_eq!((back.year, back.month), (2027, 1));
+        assert_eq!((back.slide.value, back.slide.target), (january.value, 0.0));
+        settle(&mut panel);
+        assert_eq!(pages(&panel), [(2027, 1)]);
+        // Turning fast, no more than three months slide at once; it lands on the last.
+        for _ in 0..6 {
+            panel.on_key(VK_NEXT.0);
+            panel.animate(FRAME);
+            assert!(panel.pages.len() <= 3);
+        }
+        assert_eq!((panel.view_year, panel.view_month), (2027, 7));
+        settle(&mut panel);
+        assert_eq!(pages(&panel), [(2027, 7)]);
+        // Home comes back to this month, from the left, and pops today's mark.
+        assert!(matches!(panel.on_key(VK_HOME.0), PanelAction::Redraw));
+        assert_eq!(panel.pages.last().unwrap().slide.value, -1.0);
+        assert!(panel.today_pop.is_moving());
+        settle(&mut panel);
+        assert_eq!(pages(&panel), [(2026, 12)]);
+        // Already there, it only pops.
+        panel.on_key(VK_HOME.0);
+        assert_eq!(pages(&panel), [(2026, 12)]);
+        assert!(panel.today_pop.is_moving());
+        settle(&mut panel);
+        // Escape closes; the arrows do nothing, the calendar opening only on a click.
+        assert!(!panel.supports_scrub());
+        assert!(matches!(
+            panel.on_key(VK_ESCAPE.0),
             PanelAction::Close(PanelOutcome::Closed)
-        } else {
-            PanelAction::None
+        ));
+        assert!(matches!(panel.on_key(VK_LEFT.0), PanelAction::None));
+        assert!(matches!(panel.on_key(VK_RIGHT.0), PanelAction::None));
+    }
+
+    #[test]
+    fn calendar_clock_rolls_its_changed_digits_and_settles() {
+        let mut panel = calendar_from_clock(250.0, 1.5, false);
+        // The same second read again changes nothing, and draws nothing.
+        let mut same = clock_at(2026, 12, 8, 9, 41, 7);
+        same.millisecond = 400;
+        assert!(!panel.tick(same));
+        assert!(!panel.is_animating());
+        assert!(panel.tick(clock_at(2026, 12, 8, 9, 41, 8)));
+        assert_eq!(
+            (panel.time_from.as_str(), panel.time_text.as_str()),
+            ("09:41:07", "09:41:08")
+        );
+        assert_eq!(panel.roll, 0.0);
+        // It draws only while the digit rolls: under a third of each second at 120 Hz.
+        let frames = settle(&mut panel);
+        assert!(frames <= 30, "rolls in {frames} frames");
+        assert_eq!(panel.roll, ClockCalendarPanel::ROLL_TIME);
+        // Midnight: today's mark moves on with a pop.
+        assert!(panel.tick(clock_at(2026, 12, 9, 0, 0, 0)));
+        assert!(panel.today_pop.is_moving());
+        settle(&mut panel);
+        // A 12-hour clock changing length rolls as a whole.
+        let ten = clock_at(2026, 12, 8, 9, 59, 59);
+        let mut twelve = ClockCalendarPanel::at(Language::default(), false, ten);
+        assert!(twelve.tick(clock_at(2026, 12, 8, 10, 0, 0)));
+        assert_eq!(
+            (twelve.time_from.as_str(), twelve.time_text.as_str()),
+            ("9:59:59 AM", "10:00:00 AM")
+        );
+    }
+
+    #[test]
+    fn calendar_buttons_sit_apart_light_up_and_settle() {
+        for scale in [1.0, 1.5, 2.0] {
+            let panel = calendar_from_clock(250.0, scale, false);
+            let (w, h) = (
+                ClockCalendarPanel::WIDTH * scale,
+                ClockCalendarPanel::HEIGHT * scale,
+            );
+            for (i, a) in CalButton::ALL.into_iter().enumerate() {
+                let r = panel.button_rect(a);
+                assert!(
+                    r.x >= 0.0 && r.y >= 0.0 && r.right() <= w && r.bottom() <= h,
+                    "{a:?} leaves the card at {scale}x"
+                );
+                assert_eq!(panel.button_at(r.cx(), r.cy()), Some(a));
+                for b in CalButton::ALL.into_iter().skip(i + 1) {
+                    let o = panel.button_rect(b);
+                    assert!(
+                        r.right() <= o.x
+                            || o.right() <= r.x
+                            || r.bottom() <= o.y
+                            || o.bottom() <= r.y,
+                        "{a:?} overlaps {b:?} at {scale}x"
+                    );
+                }
+            }
+            // The six weeks end above the footer.
+            let grid_bottom =
+                (ClockCalendarPanel::GRID_Y + 6.0 * ClockCalendarPanel::ROW_H) * scale;
+            assert!(grid_bottom <= panel.button_rect(CalButton::Notifications).y);
+        }
+        let mut panel = calendar_from_clock(250.0, 1.5, false);
+        let today = panel.button_rect(CalButton::Today);
+        panel.on_hover(Some((today.cx(), today.cy())));
+        assert_eq!(panel.buttons[CalButton::Today as usize].hover.target, 1.0);
+        assert!(panel.is_animating());
+        assert!(matches!(
+            panel.on_click(today.cx(), today.cy()),
+            PanelAction::Redraw
+        ));
+        assert_eq!(panel.buttons[CalButton::Today as usize].press.target, 1.0);
+        assert!(panel.today_pop.is_moving());
+        // The arrows kick the way they turn.
+        let next = panel.button_rect(CalButton::Next);
+        panel.on_click(next.cx(), next.cy());
+        assert!(panel.buttons[CalButton::Next as usize].pop.velocity > 0.0);
+        panel.on_drag_end();
+        panel.on_hover(None);
+        settle(&mut panel);
+        assert!(
+            panel
+                .buttons
+                .iter()
+                .all(|m| m.hover.value == 0.0 && m.press.value == 0.0 && m.pop.value == 0.0)
+        );
+        // Between the buttons, a click does nothing.
+        assert!(matches!(panel.on_click(1.0, 1.0), PanelAction::None));
+    }
+
+    #[test]
+    fn calendar_draws_in_every_state() {
+        // Opening, a month sliding, the seconds rolling and closing, at 1x and 1.5x, in light
+        // and dark: drawn offscreen, never a window.
+        for scale in [1.0, 1.5] {
+            for dark in [false, true] {
+                let mut panel = calendar_from_clock(250.0, scale, true);
+                for _ in 0..30 {
+                    panel.animate(FRAME);
+                }
+                render(&mut panel, dark, scale);
+                settle(&mut panel);
+                panel.on_key(VK_NEXT.0);
+                panel.tick(clock_at(2026, 12, 8, 9, 41, 8));
+                for _ in 0..6 {
+                    panel.animate(FRAME);
+                }
+                render(&mut panel, dark, scale);
+                settle(&mut panel);
+                panel.on_close();
+                for _ in 0..12 {
+                    panel.animate(FRAME);
+                }
+                render(&mut panel, dark, scale);
+            }
         }
     }
-}
 
-pub fn show_preferences_dialog(
-    monitor_rect: ScreenRect,
-    theme: &DockTheme,
-    dpi_scale: f32,
-    initial: PreferencesDraft,
-    lang: Language,
-    backdrop: GlassBackdropContext<'_>,
-) -> PreferencesDraft {
-    let mut panel = PreferencesPanel::new(initial, lang);
-    let _ = run_glass_panel(
-        (monitor_rect.x, monitor_rect.y),
-        AnchorPlacement::Below,
-        true,
-        monitor_rect,
-        theme,
-        dpi_scale,
-        backdrop,
-        &[],
-        None,
-        &mut panel,
-    );
-    panel.draft
+    /// `panel` as it is now at `scale`, drawn through the real glass shader over `backdrop`
+    /// as its window draws it: its card `margin` pixels in from the top-left, or the shape its
+    /// glass pours out or gathers back as, at `alpha` opacity; as RGB.
+    #[allow(clippy::too_many_arguments)]
+    fn render_panel_glass(
+        gpu: &crate::glass_menu::gpu::tests::HeadlessMenuGpu,
+        panel: &mut dyn GlassPanelController,
+        scale: f32,
+        theme: &DockTheme,
+        (w, h): (u32, u32),
+        margin: f32,
+        backdrop: &[u32],
+        standard: f32,
+        alpha: f32,
+    ) -> Vec<u8> {
+        let (dw, dh) = panel.size_dip();
+        let (cw, ch) = ((dw * scale).round(), (dh * scale).round());
+        let shaped = panel.glass_body();
+        let body = match shaped {
+            Some(body) => GlassTile {
+                center: [body.center[0] + margin, body.center[1] + margin],
+                ..body
+            },
+            None => GlassTile {
+                center: [margin + cw * 0.5, margin + ch * 0.5],
+                half_size: [cw * 0.5, ch * 0.5],
+                radius: (panel.corner_radius_dip() * scale).round(),
+                lift: 0.0,
+            },
+        };
+        let mut foreground = vec![0u32; (w * h) as usize];
+        let mut fonts = PanelFonts::new(scale);
+        {
+            let mut canvas = PanelCanvas {
+                buf: &mut foreground,
+                w: w as usize,
+                h: h as usize,
+                ox: margin,
+                oy: margin,
+                scale,
+                dark: theme.mode.is_dark(),
+                fonts: &mut fonts,
+                accent: xrgb_to_rgb(MenuPalette::for_dock_theme(theme).accent),
+                ink: 1.0,
+                // Content shows only inside the glass while it pours out or gathers back.
+                clip: shaped.map(|_| tile_bounds(&body)),
+            };
+            panel.draw(&mut canvas, None);
+        }
+        let mut tiles = [GlassTile::default(); MAX_GLASS_TILES];
+        let count = panel.glass_tiles(&mut tiles).min(MAX_GLASS_TILES);
+        for tile in &mut tiles[..count] {
+            tile.center[0] += margin;
+            tile.center[1] += margin;
+        }
+        let frame = compute_fade_morph_frame(
+            body.center[0],
+            body.center[1],
+            body.half_size[0] * 2.0,
+            body.half_size[1] * 2.0,
+            body.radius.min(body.half_size[0]).min(body.half_size[1]),
+            alpha,
+        );
+        let palette = MenuPalette::for_dock_theme(theme);
+        let mut morph_fx = frame.morph_fx;
+        morph_fx[3] = standard;
+        let material = MenuMaterial::new(
+            frame.body,
+            frame.meniscus,
+            morph_fx,
+            frame.bead,
+            [0.0; 4],
+            [0.0, 0.0],
+            scale,
+            theme,
+            &palette,
+        )
+        .with_tiles(&tiles[..count])
+        .with_tile_flow(panel.glass_flow());
+        let out = gpu.render((w, h), backdrop, &foreground, material).unwrap();
+        out.iter()
+            .zip(backdrop)
+            .flat_map(|(&px, &bg)| {
+                let a = (px >> 24) as f32 / 255.0;
+                [16u32, 8, 0].map(|shift| {
+                    let fg = ((px >> shift) & 0xFF) as f32;
+                    let under = ((bg >> shift) & 0xFF) as f32;
+                    (fg + under * (1.0 - a)).round().clamp(0.0, 255.0) as u8
+                })
+            })
+            .collect()
+    }
+
+    /// Control Center as it is now, drawn through the real glass shader over `backdrop`, its
+    /// card `margin` pixels in from the top-left, at `alpha` opacity; as RGB.
+    #[allow(clippy::too_many_arguments)]
+    fn render_glass(
+        gpu: &crate::glass_menu::gpu::tests::HeadlessMenuGpu,
+        panel: &mut ControlCenterPanel,
+        theme: &DockTheme,
+        size: (u32, u32),
+        margin: f32,
+        backdrop: &[u32],
+        standard: f32,
+        alpha: f32,
+    ) -> Vec<u8> {
+        let scale = panel.scale;
+        render_panel_glass(
+            gpu, panel, scale, theme, size, margin, backdrop, standard, alpha,
+        )
+    }
+
+    /// Renders Control Center through the real glass shader (a headless D3D11 device, no
+    /// window) over a desktop-like backdrop, at rest and with a module hovered and toggled on:
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows control_center_glass_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn control_center_glass_snapshot() {
+        use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let scale = 1.5f32;
+        let margin = (28.0 * scale).round();
+        for (theme_name, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+            for state_name in ["rest", "active"] {
+                let mut panel = ControlCenterPanel::new(
+                    sample_control_center(),
+                    theme.mode,
+                    0,
+                    Language::default(),
+                );
+                panel.scale = scale;
+                if state_name == "active" {
+                    let (bt, _) = panel.tile_px(CcTile::Bluetooth);
+                    panel.state.bluetooth_enabled = true;
+                    panel.tiles[CcTile::Bluetooth as usize].set_on(true);
+                    panel.on_hover(Some((bt.cx(), bt.cy())));
+                    settle(&mut panel);
+                }
+                let (dw, dh) = panel.size_dip();
+                let (cw, ch) = ((dw * scale).round(), (dh * scale).round());
+                let (w, h) = ((cw + margin * 2.0) as u32, (ch + margin * 2.0) as u32);
+                let backdrop = desktop_backdrop(w, h);
+                for (material_name, standard) in [("dock", 0.0), ("standard", 1.0)] {
+                    let rgb = render_glass(
+                        &gpu,
+                        &mut panel,
+                        &theme,
+                        (w, h),
+                        margin,
+                        &backdrop,
+                        standard,
+                        1.0,
+                    );
+                    std::fs::write(
+                        dir.join(format!("cc-{theme_name}-{state_name}-{material_name}.png")),
+                        crate::test_png::encode_png(w, h, &rgb),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    /// Renders Control Center's Appearance switch flipping to dark and back: the glyph's
+    /// morph large (`cc-appearance-glyph.png`, every second frame at 120 Hz, a row per click,
+    /// then where it rests),
+    /// and the panel through the real glass shader at 2x as its theme flips
+    /// (`cc-appearance-NNN.png`):
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows control_center_appearance_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn control_center_appearance_snapshot() {
+        use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let scale = 2.0f32;
+        let margin = (28.0 * scale).round();
+        let mut theme = DockTheme::light();
+        let mut panel = control_center();
+        panel.scale = scale;
+        let (dw, dh) = panel.size_dip();
+        let (w, h) = (
+            ((dw * scale).round() + margin * 2.0) as u32,
+            ((dh * scale).round() + margin * 2.0) as u32,
+        );
+        let backdrop = desktop_backdrop(w, h);
+        let (r, _) = panel.tile_px(CcTile::Appearance);
+        // The glyph's looks along each click, every second frame.
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        let mut frame = 0;
+        let mut write = |panel: &mut ControlCenterPanel, theme: &DockTheme| {
+            let rgb = render_glass(&gpu, panel, theme, (w, h), margin, &backdrop, 0.0, 1.0);
+            std::fs::write(
+                dir.join(format!("cc-appearance-{frame:03}.png")),
+                crate::test_png::encode_png(w, h, &rgb),
+            )
+            .unwrap();
+            frame += 1;
+        };
+        write(&mut panel, &theme);
+        for _ in 0..2 {
+            let PanelAction::SetTheme(mode) = panel.on_click(r.cx(), r.cy()) else {
+                panic!("the Appearance switch closed the panel");
+            };
+            panel.on_drag_end();
+            theme = theme.with_mode(mode);
+            let mut row = vec![panel.night.value];
+            let mut step = 0;
+            while panel.is_animating() {
+                panel.animate(FRAME);
+                step += 1;
+                // Its first 0.3 s, where it moves; the spring then only settles.
+                if step % 2 == 0 && row.len() < 18 {
+                    row.push(panel.night.value);
+                }
+                if step % 4 == 0 {
+                    write(&mut panel, &theme);
+                }
+            }
+            row.push(panel.night.value);
+            write(&mut panel, &theme);
+            rows.push(row);
+        }
+        let cell = 96usize;
+        let cols = rows.iter().map(Vec::len).max().unwrap();
+        let (sw, sh) = (cols * cell, rows.len() * cell);
+        let mut sheet = vec![30u8; sw * sh * 3];
+        for (ri, row) in rows.iter().enumerate() {
+            for (ci, &night) in row.iter().enumerate() {
+                let mask = panel_glyphs::appearance_mask(80, night);
+                for y in 0..80 {
+                    for x in 0..80 {
+                        let a = mask[y * 80 + x];
+                        let (px, py) = (ci * cell + 8 + x, ri * cell + 8 + y);
+                        let i = (py * sw + px) * 3;
+                        let v = 30 + ((225 * u32::from(a)) / 255) as u8;
+                        sheet[i..i + 3].copy_from_slice(&[v, v, v]);
+                    }
+                }
+            }
+        }
+        std::fs::write(
+            dir.join("cc-appearance-glyph.png"),
+            crate::test_png::encode_png(sw as u32, sh as u32, &sheet),
+        )
+        .unwrap();
+    }
+
+    /// Renders Control Center pouring out of its icon and gathering back, frame by frame at
+    /// 120 Hz, through the real glass shader (headless, no window), as `cc-flow-*.png`:
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows control_center_flow_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn control_center_flow_snapshot() {
+        use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let scale = 1.5f32;
+        let margin = (28.0 * scale).round();
+        for (theme_name, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+            let mut panel = ControlCenterPanel::new(
+                sample_control_center(),
+                theme.mode,
+                0,
+                Language::default(),
+            );
+            panel.scale = scale;
+            // The icon a little right of the card's middle, as in the top bar.
+            panel.icon = Some(((160.0 * scale) as i32, (-4.0 * scale) as i32));
+            panel.on_open(true, (0, 0));
+            let (dw, dh) = panel.size_dip();
+            let (cw, ch) = ((dw * scale).round(), (dh * scale).round());
+            let (w, h) = ((cw + margin * 2.0) as u32, (ch + margin * 2.0) as u32);
+            let backdrop = desktop_backdrop(w, h);
+            let mut frame = 0;
+            let mut write = |panel: &mut ControlCenterPanel, alpha: f32| {
+                let rgb = render_glass(&gpu, panel, &theme, (w, h), margin, &backdrop, 0.0, alpha);
+                std::fs::write(
+                    dir.join(format!("cc-flow-{theme_name}-{frame:03}.png")),
+                    crate::test_png::encode_png(w, h, &rgb),
+                )
+                .unwrap();
+                frame += 1;
+            };
+            write(&mut panel, 1.0);
+            while panel.is_animating() {
+                panel.animate(FRAME);
+                write(&mut panel, 1.0);
+            }
+            // A beat at rest, then it closes.
+            write(&mut panel, 1.0);
+            let mut fade = PanelFade::Gathering {
+                elapsed: 0.0,
+                duration: panel.on_close().unwrap(),
+            };
+            while fade.is_running() {
+                fade = fade.advanced(FRAME);
+                panel.animate(FRAME);
+                write(&mut panel, fade.alpha());
+            }
+        }
+    }
+
+    /// Renders the calendar pouring out of the clock, a month turning on and back before it
+    /// lands, the seconds rolling and the glass gathering back, at 2x through the real glass
+    /// shader (headless, no window), every second frame at 120 Hz while it moves, as
+    /// `cal-{light,dark}-NNN.png`:
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows calendar_flow_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn calendar_flow_snapshot() {
+        use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let scale = 2.0f32;
+        let margin = (28.0 * scale).round();
+        for (theme_name, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+            let mut panel = calendar_from_clock(250.0, scale, true);
+            let (dw, dh) = panel.size_dip();
+            let (w, h) = (
+                ((dw * scale).round() + margin * 2.0) as u32,
+                ((dh * scale).round() + margin * 2.0) as u32,
+            );
+            let backdrop = desktop_backdrop(w, h);
+            let mut frame = 0;
+            let mut write = |panel: &mut ClockCalendarPanel, alpha: f32| {
+                let rgb = render_panel_glass(
+                    &gpu,
+                    panel,
+                    scale,
+                    &theme,
+                    (w, h),
+                    margin,
+                    &backdrop,
+                    0.0,
+                    alpha,
+                );
+                std::fs::write(
+                    dir.join(format!("cal-{theme_name}-{frame:03}.png")),
+                    crate::test_png::encode_png(w, h, &rgb),
+                )
+                .unwrap();
+                frame += 1;
+            };
+            let play =
+                |panel: &mut ClockCalendarPanel,
+                 frames: usize,
+                 write: &mut dyn FnMut(&mut ClockCalendarPanel, f32)| {
+                    let mut n = 0;
+                    while panel.is_animating() && n < frames {
+                        panel.animate(FRAME);
+                        n += 1;
+                        if n % 2 == 0 {
+                            write(panel, 1.0);
+                        }
+                    }
+                };
+            write(&mut panel, 1.0);
+            play(&mut panel, usize::MAX, &mut write);
+            write(&mut panel, 1.0);
+            // A month on, hovered, then back before it lands.
+            let next = panel.button_rect(CalButton::Next);
+            panel.on_hover(Some((next.cx(), next.cy())));
+            panel.on_click(next.cx(), next.cy());
+            panel.on_drag_end();
+            play(&mut panel, 14, &mut write);
+            let prev = panel.button_rect(CalButton::Previous);
+            panel.on_hover(Some((prev.cx(), prev.cy())));
+            panel.on_click(prev.cx(), prev.cy());
+            panel.on_drag_end();
+            panel.on_hover(None);
+            play(&mut panel, usize::MAX, &mut write);
+            // The seconds rolling.
+            panel.tick(clock_at(2026, 12, 8, 9, 41, 8));
+            play(&mut panel, usize::MAX, &mut write);
+            write(&mut panel, 1.0);
+            // Gathering back into the clock.
+            let mut fade = PanelFade::Gathering {
+                elapsed: 0.0,
+                duration: panel.on_close().unwrap(),
+            };
+            while fade.is_running() {
+                fade = fade.advanced(FRAME);
+                panel.animate(FRAME);
+                write(&mut panel, fade.alpha());
+            }
+        }
+    }
+
+    /// Draws `panel` offscreen over a stand-in for the blurred desktop and its glass, as RGB.
+    fn render(panel: &mut dyn GlassPanelController, dark: bool, scale: f32) -> (u32, u32, Vec<u8>) {
+        let (dw, dh) = panel.size_dip();
+        let margin = 24.0 * scale;
+        let (cw, ch) = (dw * scale, dh * scale);
+        let w = (cw + margin * 2.0).round() as usize;
+        let h = (ch + margin * 2.0).round() as usize;
+        let mut buf = vec![0u32; w * h];
+        let mut fonts = PanelFonts::new(scale);
+        {
+            let mut canvas = PanelCanvas {
+                buf: &mut buf,
+                w,
+                h,
+                ox: margin,
+                oy: margin,
+                scale,
+                dark,
+                fonts: &mut fonts,
+                accent: (10, 132, 255),
+                ink: 1.0,
+                clip: None,
+            };
+            panel.draw(&mut canvas, None);
+        }
+        let radius = 18.0 * scale;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                // A colorful wallpaper, then the panel's frosted glass, then its content.
+                let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+                let mut c = if dark {
+                    [40.0 + 60.0 * u, 30.0 + 40.0 * v, 70.0 + 50.0 * (1.0 - u)]
+                } else {
+                    [150.0 + 80.0 * u, 120.0 + 90.0 * v, 200.0 + 40.0 * (1.0 - u)]
+                };
+                let d = sd_rounded_box(
+                    x as f32 + 0.5 - w as f32 * 0.5,
+                    y as f32 + 0.5 - h as f32 * 0.5,
+                    cw * 0.5,
+                    ch * 0.5,
+                    radius,
+                );
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let (glass, glass_a) = if dark { (28.0, 0.74) } else { (242.0, 0.70) };
+                for ch in &mut c {
+                    *ch += (glass - *ch) * glass_a * cov;
+                }
+                let px = buf[y * w + x];
+                let a = (px >> 24) as f32 / 255.0;
+                for (i, shift) in [16u32, 8, 0].into_iter().enumerate() {
+                    let fg = ((px >> shift) & 0xFF) as f32;
+                    rgb.push((fg + c[i] * (1.0 - a)).round().clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+        (w as u32, h as u32, rgb)
+    }
+
+    /// Renders the top bar's panels offscreen to PNGs for visual review (no window is created):
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows panel_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn panel_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let lang = Language::default();
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            for scale in [1.0f32, 2.0] {
+                let mode = if dark {
+                    DockThemeMode::Dark
+                } else {
+                    DockThemeMode::Light
+                };
+                let mut panels: Vec<(&str, Box<dyn GlassPanelController>)> = vec![
+                    (
+                        "control-center",
+                        Box::new(ControlCenterPanel::new(
+                            sample_control_center(),
+                            mode,
+                            0,
+                            lang,
+                        )),
+                    ),
+                    (
+                        "battery",
+                        Box::new(BatteryPanel::new(BatteryStatus::default(), lang)),
+                    ),
+                    (
+                        "network",
+                        Box::new(NetworkPanel::new(NetworkStatus::default(), lang)),
+                    ),
+                    (
+                        "network-wired",
+                        Box::new(NetworkPanel::new(
+                            NetworkStatus {
+                                kind: NetworkKind::Ethernet,
+                                ..NetworkStatus::default()
+                            },
+                            lang,
+                        )),
+                    ),
+                    ("clock", Box::new(ClockCalendarPanel::new(lang, true))),
+                ];
+                for (name, panel) in &mut panels {
+                    let (w, h, rgb) = render(panel.as_mut(), dark, scale);
+                    std::fs::write(
+                        dir.join(format!("panel-{name}-{theme}-{scale}x.png")),
+                        crate::test_png::encode_png(w, h, &rgb),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
 }

@@ -1,0 +1,4001 @@
+//! Mako Calendar: its own process (`mako-calendar.exe`) in the window and compositor Settings
+//! uses. It is the only writer of `%APPDATA%\MakoShell\calendar.json`; the shell reads that
+//! file and keeps its own next to it.
+
+mod alarms;
+mod editor;
+pub(crate) mod glyphs;
+mod layout;
+mod scene;
+mod timeline;
+mod year;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use finder_render::primitives::Canvas;
+use mako_chrome::{ChromeAction, ChromeAnimation};
+use shell_core::calendar::{
+    CalendarData, CalendarStrings, CalendarView, DEFAULT_CALENDAR_COLORS, Date, DateTime, ItemId,
+    MINUTES_PER_DAY, MonthPage, Occurrence, Runtime, Section, TimeGrid, TimeOfDay, Weekday,
+    calendar_strings, day_agenda, marked_days, month_grid, store,
+};
+use shell_core::{
+    Appearance, DockConfig, Language, MonitorMetrics, ScreenRect, UiStrings, ui_strings,
+};
+use shell_ipc::{
+    CalendarMessage, FinderMessage, IpcError, default_dock_pipe_name, send_finder_message,
+};
+use shell_ports::{FontSourcePort, PortError, SystemFonts};
+use shell_ui::RectF;
+
+use crate::app_kit::chrome::NavButton;
+use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::spring;
+use crate::app_kit::switch;
+use crate::app_kit::wallpaper::WallpaperProbe;
+use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
+use crate::finder_fonts::Win32FontSource;
+use crate::finder_ipc::CalendarIpcServer;
+use crate::settings::default_dock_config_path;
+use crate::settings_window::{
+    AppWindowSpec, SettingsWakeHandle, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler,
+    WinCursor,
+};
+use crate::system_status::LocalClockNow;
+use crate::{
+    all_monitors_metrics, primary_monitor_metrics, system_prefers_24h_clock, system_ui_language,
+};
+
+use self::alarms::{AlarmEditor, AlarmField, AlarmHit};
+use self::editor::{DeleteScope, Editor, EditorField, EditorOutcome, default_start};
+use self::layout::{Content, EditorHit, EditorLayout, Hit, Layout, VIEWS, section_ready};
+use self::scene::{DragView, Scene, Slide, TimeDrag, Toggle, View, ViewState};
+use self::timeline::{SNAP_MINUTES, STRIP_LANES, scroll_to_minute};
+
+/// The Liquid Glass switch's springs: "all day" in the event editor, each alarm's, and the
+/// alarm editor's snooze. One moves at a time.
+type SwitchPhysics = switch::SwitchPhysics<Toggle>;
+/// The sidebar's gliding pills, over the rows that open a section.
+type SidebarPhysics = crate::app_kit::sidebar::SidebarPhysics<Section>;
+
+const PRESENT_ATTEMPTS: u8 = 3;
+/// The window's size when it has none remembered, in DIPs.
+const DEFAULT_SIZE: (f32, f32) = (1040.0, 700.0);
+/// How far the pointer travels, in DIPs, before a press on an event is a drag.
+const DRAG_SLOP: f32 = 4.0;
+/// What one wheel notch scrolls the agenda and the hours by, in DIPs.
+const WHEEL_STEP: f32 = 48.0;
+/// What an arrow key scrolls the hours by, in DIPs: an hour.
+const HOUR_STEP: f32 = timeline::HOUR_H;
+/// The hour the day and week views open on.
+const FIRST_HOUR: i64 = 7;
+const KEY_N: u16 = 0x4E;
+const KEY_T: u16 = 0x54;
+const KEY_1: u16 = 0x31;
+/// Telling the Dock the data changed: how often and how long to wait while its pipe is busy.
+const DOCK_RETRIES: u32 = 25;
+const DOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+/// `%APPDATA%\MakoShell\calendar.json`, the file the Calendar app writes.
+pub fn default_calendar_data_path() -> PathBuf {
+    default_dock_config_path().with_file_name(store::DATA_FILE)
+}
+
+/// `name` in the folder of the data file, when there is one to save to.
+fn path_beside(data: &Option<PathBuf>, name: &str) -> Option<PathBuf> {
+    data.as_ref().map(|path| path.with_file_name(name))
+}
+
+/// Milliseconds since the Unix epoch.
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Tells the Dock the data changed, so the shell arms its alarms again. One worker at a
+/// time; saves made while it tells are told once more after it.
+fn tell_dock() {
+    static AGAIN: AtomicBool = AtomicBool::new(false);
+    static TELLING: AtomicBool = AtomicBool::new(false);
+    AGAIN.store(true, Ordering::SeqCst);
+    if TELLING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("mako-calendar-dock".into())
+        .spawn(|| {
+            let pipe = default_dock_pipe_name();
+            loop {
+                while AGAIN.swap(false, Ordering::SeqCst) {
+                    for _ in 0..DOCK_RETRIES {
+                        match send_finder_message(&pipe, &FinderMessage::CalendarChanged) {
+                            // 2 = no listening instance right now, 231 = all instances busy.
+                            Err(IpcError::Io { source, .. })
+                                if matches!(source.raw_os_error(), Some(2) | Some(231)) =>
+                            {
+                                thread::sleep(DOCK_RETRY_DELAY);
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                TELLING.store(false, Ordering::SeqCst);
+                // A save between the last look and letting go: tell it too.
+                if !AGAIN.load(Ordering::SeqCst) || TELLING.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+            }
+        });
+    if spawned.is_err() {
+        TELLING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The local date and time of day.
+fn clock() -> (Date, TimeOfDay) {
+    let now = LocalClockNow::now();
+    (
+        Date::new(now.year, now.month, now.day),
+        TimeOfDay::new(now.hour, now.minute),
+    )
+}
+
+/// Where the window opens: where it was closed, if a monitor is still there; otherwise in
+/// the middle of the primary monitor.
+fn opening_rect(
+    stored: Option<(i32, i32, i32, i32)>,
+    work_areas: &[ScreenRect],
+    primary: MonitorMetrics,
+) -> ScreenRect {
+    if let Some((x, y, width, height)) = stored {
+        // Enough of the toolbar on some monitor to grab the window by.
+        let reachable = work_areas.iter().any(|area| {
+            let across = (x + width).min(area.x + area.width) - x.max(area.x);
+            let down = (y + 48).min(area.y + area.height) - y.max(area.y);
+            across >= 160 && down >= 24
+        });
+        if reachable && width >= 400 && height >= 300 {
+            return ScreenRect::new(x, y, width, height);
+        }
+    }
+    let area = primary.work_area;
+    let width = ((DEFAULT_SIZE.0 * primary.dpi_scale).round() as i32).min(area.width - 20);
+    let height = ((DEFAULT_SIZE.1 * primary.dpi_scale).round() as i32).min(area.height - 20);
+    ScreenRect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// What the app asks of the clock thread.
+#[derive(Debug, Default)]
+struct WatchState {
+    stopped: bool,
+    /// Wake every minute: the "now" line is on show.
+    minutes: bool,
+}
+
+type Watch = Arc<(Mutex<WatchState>, Condvar)>;
+
+/// Wakes the window when the date changes, so "today" moves at midnight with the window
+/// idle; and every minute while the hours of today are on show, for the "now" line. It looks
+/// again at least once an hour: the clock may be set, the PC may sleep.
+struct DayWatch {
+    shared: Watch,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DayWatch {
+    fn start(wake: SettingsWakeHandle, shared: Watch) -> Self {
+        shared.0.lock().unwrap().stopped = false;
+        let watch = shared.clone();
+        let thread = thread::Builder::new()
+            .name("mako-calendar-day".into())
+            .spawn(move || {
+                let (lock, signal) = &*watch;
+                let mut last = clock();
+                let mut state = lock.lock().unwrap();
+                while !state.stopped {
+                    let now = LocalClockNow::now();
+                    let elapsed = u64::from(now.hour) * 3600
+                        + u64::from(now.minute) * 60
+                        + u64::from(now.second);
+                    let wait = if state.minutes {
+                        Duration::from_millis((60 - u64::from(now.second.min(59))) * 1000 + 50)
+                    } else {
+                        Duration::from_secs((86_400 - elapsed.min(86_399)).min(3600) + 1)
+                    };
+                    state = signal.wait_timeout(state, wait).unwrap().0;
+                    let (today, time) = clock();
+                    if today != last.0 || (state.minutes && time != last.1) {
+                        wake.wake();
+                    }
+                    last = (today, time);
+                }
+            })
+            .ok();
+        Self { shared, thread }
+    }
+}
+
+impl Drop for DayWatch {
+    fn drop(&mut self) {
+        self.shared.0.lock().unwrap().stopped = true;
+        self.shared.1.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The first day of the period a view shows around `day`.
+fn period_start(view: CalendarView, day: Date, week_start: Weekday) -> Date {
+    match view {
+        CalendarView::Day => day,
+        CalendarView::Week => day.start_of_week(week_start),
+        CalendarView::Month => day.first_of_month(),
+        CalendarView::Year => Date::new(day.year, 1, 1),
+    }
+}
+
+/// How many days the period that starts on `start` has.
+fn period_days(view: CalendarView, start: Date) -> i64 {
+    match view {
+        CalendarView::Day => 1,
+        CalendarView::Week => 7,
+        CalendarView::Month => start.add_months(1).to_days() - start.to_days(),
+        CalendarView::Year => Date::new(start.year + 1, 1, 1).to_days() - start.to_days(),
+    }
+}
+
+/// A view's place from the finest (the day) to the coarsest (the year).
+fn view_rank(view: CalendarView) -> usize {
+    VIEWS.iter().position(|&each| each == view).unwrap_or(0)
+}
+
+/// A moment rounded to the nearest step of a drag.
+fn snap(at: DateTime) -> DateTime {
+    let minutes = at.to_minutes();
+    let step = SNAP_MINUTES;
+    DateTime::from_minutes((minutes + step / 2).div_euclid(step) * step)
+}
+
+/// Runs the Calendar app on the calling thread until its window closes.
+pub fn run_calendar_app() -> Result<(), PortError> {
+    let appearance = DockConfig::load_or_create(&default_dock_config_path())
+        .map(|config| config.appearance())
+        .unwrap_or_default();
+    let path = default_calendar_data_path();
+    // A file that cannot be read is left alone: the app runs without saving over it.
+    let (mut data, data_path) = match store::load::<CalendarData>(&path) {
+        Ok(loaded) => {
+            if let Some(bad) = &loaded.set_aside {
+                eprintln!("the calendar file did not parse; kept as {}", bad.display());
+            }
+            (loaded.value, Some(path))
+        }
+        Err(err) => {
+            eprintln!("reading the calendar: {err}");
+            (CalendarData::default(), None)
+        }
+    };
+    let lang = appearance.menu_bar.language.resolve(system_ui_language());
+    let h24 = appearance
+        .menu_bar
+        .clock_24h
+        .unwrap_or_else(system_prefers_24h_clock);
+    let calendars = data.calendars.len();
+    let defaults: Vec<(&str, u32)> = calendar_strings(lang)
+        .default_calendars
+        .into_iter()
+        .zip(DEFAULT_CALENDAR_COLORS)
+        .collect();
+    data.ensure_calendars(&defaults);
+    let new_file = data.calendars.len() != calendars;
+
+    let work_areas: Vec<ScreenRect> = all_monitors_metrics()
+        .iter()
+        .map(|monitor| monitor.metrics.work_area)
+        .collect();
+    let rect = opening_rect(data.settings.window, &work_areas, primary_monitor_metrics());
+    let os_dark = windows_apps_use_dark_theme();
+    let mut window = SettingsWindow::create_app(
+        AppWindowSpec::CALENDAR,
+        rect,
+        appearance.interface.dark(os_dark),
+        true,
+    )?;
+    let (tx, rx) = mpsc::channel();
+    let mut app = CalendarApp::new(
+        data,
+        data_path,
+        appearance,
+        os_dark,
+        (lang, h24),
+        window.client_size_and_dpi(),
+        clock,
+        &Win32FontSource.load_ui_fonts(),
+    );
+    app.inbox = Some(rx);
+    app.sounds = true;
+    let runtime_path = path_beside(&app.data_path, store::RUNTIME_FILE);
+    app.runtime = runtime_path
+        .as_deref()
+        .and_then(|path| store::peek::<Runtime>(path).ok())
+        .unwrap_or_default();
+    app.runtime_path = runtime_path;
+    if new_file {
+        app.save();
+    }
+    app.wallpaper.load(window.wake_handle());
+    loop {
+        let server = CalendarIpcServer::start(tx.clone(), window.wake_handle());
+        let day_watch = DayWatch::start(window.wake_handle(), app.watch.clone());
+        // A new window is drawn while hidden and shown by the event loop (with the opening
+        // animation); it comes up focused.
+        let opening = !window.is_visible();
+        if !opening {
+            window.focus_and_restore();
+        }
+        app.set_focused(opening || window.is_active());
+        app.paint(&mut window);
+        window.run_event_loop(&mut app);
+        drop(day_watch);
+        drop(server);
+        if app.closing || !window.has_glass_backdrop() || app.present_failures < PRESENT_ATTEMPTS {
+            return Ok(());
+        }
+        // A lost compositor surface needs a new HWND to restore the normal redirection bitmap.
+        let rect = window.window_rect();
+        drop(window);
+        window = SettingsWindow::create_app(AppWindowSpec::CALENDAR, rect, app.host_dark, false)?;
+        app.present_failures = 0;
+        app.damage = Damage::Full;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Damage {
+    #[default]
+    Clean,
+    Pane,
+    Lights,
+    /// The sidebar column (its pills glide).
+    Sidebar,
+    Full,
+}
+
+impl Damage {
+    fn mark(&mut self, next: Self) {
+        if *self == Self::Clean {
+            *self = next;
+        } else if *self != next {
+            *self = Self::Full;
+        }
+    }
+}
+
+/// What the pointer went down on, kept until it is let go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Press {
+    /// A control, acted on when the button is let go over it.
+    Control(Hit),
+    /// An event on the month page: a click opens it, a drag moves it to another day.
+    Chip {
+        event: ItemId,
+        start: DateTime,
+        day: Date,
+        x: f32,
+        y: f32,
+    },
+    /// A text field of the editor: dragging selects.
+    Text(EditorField),
+    /// A text field of the alarm editor.
+    AlarmText(AlarmField),
+    /// The editor's switch: it can be dragged across.
+    Switch,
+    /// A timed event among the hours: a click opens it, a drag moves it, or, by its lower
+    /// edge, changes when it ends.
+    Block {
+        event: ItemId,
+        start: DateTime,
+        day: Date,
+        x: f32,
+        y: f32,
+        resize: bool,
+        /// Minutes from the occurrence's start to the moment under the pointer.
+        grab: i64,
+    },
+}
+
+/// What the window host is asked to do after a press or a release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PointerAsk {
+    /// Keep getting the pointer while the button is down, outside the window too.
+    capture: bool,
+    release: bool,
+    chrome: Option<ChromeAction>,
+}
+
+/// The month page that is leaving, and the spring that slides the new one in.
+struct SlideState {
+    layout: Layout,
+    page: MonthPage,
+    /// +1 when the new month is later (it comes in from the right), -1 when earlier.
+    direction: f32,
+    /// 0 = the old page in place, 1 = the new one.
+    progress: f32,
+    velocity: f32,
+    last: Option<Instant>,
+}
+
+impl SlideState {
+    const STIFFNESS: f32 = 380.0;
+
+    /// Advances to `now`; `false` once the new page is in place.
+    fn step(&mut self, now: Instant) -> bool {
+        ease_to_one(
+            &mut self.progress,
+            &mut self.velocity,
+            &mut self.last,
+            now,
+            Self::STIFFNESS,
+        )
+    }
+}
+
+/// Moves `progress` towards 1 on a critically damped spring (it arrives without swinging
+/// past); `false` once it is there.
+fn ease_to_one(
+    progress: &mut f32,
+    velocity: &mut f32,
+    last: &mut Option<Instant>,
+    now: Instant,
+    stiffness: f32,
+) -> bool {
+    let dt = last.map_or(1.0 / 120.0, |last| {
+        now.duration_since(last).as_secs_f32().min(0.05)
+    });
+    *last = Some(now);
+    let mut left = dt;
+    while left > 0.0 {
+        let h = left.min(1.0 / 240.0);
+        spring(progress, velocity, 1.0, stiffness, 1.0, h);
+        left -= h;
+    }
+    (1.0 - *progress).abs() > 0.002 || velocity.abs() > 0.02
+}
+
+/// Part of the frame, in whole pixels: `x, y, width, height`.
+type Region = (usize, usize, usize, usize);
+
+/// The page of the view that was left, as it was drawn: it grows out of the part the new
+/// view opens (or shrinks into where it sits in the new one) and fades.
+struct ZoomState {
+    /// The old page's pixels, premultiplied.
+    pixels: Vec<u32>,
+    /// Where they were.
+    region: Region,
+    /// Where the whole old page is once the zoom is over.
+    target: RectF,
+    progress: f32,
+    velocity: f32,
+    last: Option<Instant>,
+}
+
+impl ZoomState {
+    const STIFFNESS: f32 = 300.0;
+
+    fn step(&mut self, now: Instant) -> bool {
+        ease_to_one(
+            &mut self.progress,
+            &mut self.velocity,
+            &mut self.last,
+            now,
+            Self::STIFFNESS,
+        )
+    }
+
+    fn region_rect(&self) -> RectF {
+        let (x, y, w, h) = self.region;
+        RectF::new(x as f32, y as f32, w as f32, h as f32)
+    }
+
+    /// Lays the old page over `frame` (`stride` pixels a row), inside `clip`.
+    fn composite(&self, frame: &mut [u32], stride: usize, clip: ScreenRect) {
+        let p = self.progress.clamp(0.0, 1.0);
+        // It fades faster than it moves, so the new page is readable early.
+        let alpha = ((1.0 - p) * (1.0 - p) * 256.0) as u32;
+        if alpha == 0 {
+            return;
+        }
+        let region = self.region_rect();
+        let lerp = |a: f32, b: f32| a + (b - a) * p;
+        let now = RectF::new(
+            lerp(region.x, self.target.x),
+            lerp(region.y, self.target.y),
+            lerp(region.width, self.target.width).max(1.0),
+            lerp(region.height, self.target.height).max(1.0),
+        );
+        let (rx, ry, rw, rh) = self.region;
+        let x0 = (clip.x.max(0) as usize)
+            .max(rx)
+            .max(now.x.max(0.0) as usize);
+        let y0 = (clip.y.max(0) as usize)
+            .max(ry)
+            .max(now.y.max(0.0) as usize);
+        let x1 = ((clip.x + clip.width).max(0) as usize)
+            .min(rx + rw)
+            .min(now.right().ceil().max(0.0) as usize);
+        let y1 = ((clip.y + clip.height).max(0) as usize)
+            .min(ry + rh)
+            .min(now.bottom().ceil().max(0.0) as usize);
+        let (sx_scale, sy_scale) = (rw as f32 / now.width, rh as f32 / now.height);
+        for y in y0..y1 {
+            let sy = (((y as f32 + 0.5 - now.y) * sy_scale) as usize).min(rh - 1);
+            let src_row = &self.pixels[sy * rw..(sy + 1) * rw];
+            let row = &mut frame[y * stride..(y + 1) * stride];
+            for (x, dst) in row.iter_mut().enumerate().take(x1).skip(x0) {
+                let sx = (((x as f32 + 0.5 - now.x) * sx_scale) as usize).min(rw - 1);
+                *dst = over(src_row[sx], *dst, alpha);
+            }
+        }
+    }
+}
+
+/// `src` (premultiplied) at `alpha`/256 over `dst`.
+fn over(src: u32, dst: u32, alpha: u32) -> u32 {
+    let src_a = ((src >> 24) * alpha) >> 8;
+    let keep = 255 - src_a;
+    let mut out = 0;
+    for shift in [24u32, 16, 8, 0] {
+        let s = (((src >> shift) & 0xFF) * alpha) >> 8;
+        let d = ((dst >> shift) & 0xFF) * keep / 255;
+        out |= (s + d).min(255) << shift;
+    }
+    out
+}
+
+struct OpenEditor {
+    editor: Editor,
+    /// The day its card points at.
+    anchor: Date,
+}
+
+/// How the editor is closed.
+enum Close {
+    Save,
+    Discard,
+    Delete(DeleteScope),
+}
+
+struct CalendarApp {
+    inbox: Option<Receiver<CalendarMessage>>,
+    /// Where the data is saved; `None` keeps it in memory only.
+    data_path: Option<PathBuf>,
+    data: CalendarData,
+    /// The local date and time: the system's, or a fixed one in a test.
+    clock: fn() -> (Date, TimeOfDay),
+    scene: Scene,
+    state: ViewState,
+    lang: Language,
+    strings: &'static CalendarStrings,
+    ui: &'static UiStrings,
+    section: Section,
+    /// First day of the period on show: the day, the week's first day, the month's or the
+    /// year's.
+    period: Date,
+    /// First day of the sidebar's small month.
+    mini: Date,
+    page: MonthPage,
+    /// The week or the day by the hour, in those views.
+    grid: Option<TimeGrid>,
+    /// Days of the year on show that have events, in the year view.
+    year_marks: Vec<(Date, u32)>,
+    /// How far the hours of the week and the day are scrolled, in DIPs.
+    hours_scroll: f32,
+    /// The selected day's events.
+    agenda: Vec<Occurrence>,
+    /// Days of the small month that have events.
+    marks: Vec<(Date, u32)>,
+    agenda_scroll: f32,
+    layout: Layout,
+    size: (u32, u32, f32),
+    frame: Vec<u32>,
+    damage: Damage,
+    present_failures: u8,
+    editor: Option<OpenEditor>,
+    slide: Option<SlideState>,
+    zoom: Option<ZoomState>,
+    press: Option<Press>,
+    /// What the last press was on: a double click counts only on the same thing.
+    last_press: Option<Hit>,
+    pointer: Option<(f32, f32)>,
+    /// Wheel travel not yet spent on turning the month.
+    wheel: f32,
+    /// Springs behind the traffic lights (the Finder's hover, press and focus motion).
+    lights_anim: ChromeAnimation,
+    lights_tick: Option<Instant>,
+    host_dark: bool,
+    closing: bool,
+    switch: SwitchPhysics,
+    sidebar: SidebarPhysics,
+    wallpaper: WallpaperProbe,
+    clipboard: SystemClipboard,
+    /// What the clock thread is asked for, and what it was last asked.
+    watch: Watch,
+    minute_ticks: bool,
+    /// The alarm editor, in the Alarms section.
+    alarm_editor: Option<AlarmEditor>,
+    /// How far the alarms are scrolled, in DIPs.
+    alarms_scroll: f32,
+    /// What the shell rang (`calendar-runtime.json`): one-time alarms that rang are off.
+    runtime: Runtime,
+    runtime_path: Option<PathBuf>,
+    /// Whether choosing an alarm's sound plays it (never in tests).
+    sounds: bool,
+}
+
+fn in_sidebar(hit: Option<Hit>) -> bool {
+    matches!(
+        hit,
+        Some(
+            Hit::Section(_)
+                | Hit::MiniPrev
+                | Hit::MiniNext
+                | Hit::MiniDay(_)
+                | Hit::CalendarToggle(_)
+        )
+    )
+}
+
+impl CalendarApp {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        data: CalendarData,
+        data_path: Option<PathBuf>,
+        appearance: Appearance,
+        os_dark: bool,
+        (lang, h24): (Language, bool),
+        size: (u32, u32, f32),
+        clock: fn() -> (Date, TimeOfDay),
+        fonts: &SystemFonts,
+    ) -> Self {
+        let (today, now) = clock();
+        let mut state = ViewState::new(appearance, os_dark, today);
+        state.h24 = h24;
+        state.now = now;
+        state.week_start = data.settings.week_start.unwrap_or(Weekday::Sunday);
+        state.view = data.settings.view;
+        let month = today.first_of_month();
+        let page = MonthPage::new(&data, month, state.week_start, 0);
+        let layout = Layout::new(
+            size.0,
+            size.1,
+            size.2,
+            Section::Calendar,
+            &Content {
+                view: CalendarView::Month,
+                page: &page,
+                grid: None,
+                hours_scroll: 0.0,
+                year: today.year,
+                year_marks: &[],
+                mini: month,
+                week_start: state.week_start,
+                calendars: &data.calendars,
+                agenda: &[],
+                agenda_scroll: 0.0,
+                editor: None,
+                alarms: &[],
+                alarms_scroll: 0.0,
+                alarm_editor: None,
+            },
+        );
+        let period = period_start(state.view, today, state.week_start);
+        let mut app = Self {
+            inbox: None,
+            data_path,
+            data,
+            clock,
+            scene: Scene::new(fonts),
+            lights_anim: ChromeAnimation::from_state(&state.lights.state),
+            host_dark: state.dark(),
+            state,
+            lang,
+            strings: calendar_strings(lang),
+            ui: ui_strings(lang),
+            section: Section::Calendar,
+            period,
+            mini: month,
+            page,
+            grid: None,
+            year_marks: Vec::new(),
+            hours_scroll: scroll_to_minute(FIRST_HOUR * 60),
+            agenda: Vec::new(),
+            marks: Vec::new(),
+            agenda_scroll: 0.0,
+            layout,
+            size,
+            frame: Vec::new(),
+            damage: Damage::Full,
+            present_failures: 0,
+            editor: None,
+            slide: None,
+            zoom: None,
+            press: None,
+            last_press: None,
+            pointer: None,
+            wheel: 0.0,
+            lights_tick: None,
+            closing: false,
+            switch: SwitchPhysics::default(),
+            sidebar: SidebarPhysics::default(),
+            wallpaper: WallpaperProbe::default(),
+            clipboard: SystemClipboard,
+            watch: Arc::new((Mutex::new(WatchState::default()), Condvar::new())),
+            minute_ticks: false,
+            alarm_editor: None,
+            alarms_scroll: 0.0,
+            runtime: Runtime::default(),
+            runtime_path: None,
+            sounds: false,
+        };
+        app.refresh();
+        app
+    }
+
+    fn save(&mut self) {
+        let Some(path) = &self.data_path else {
+            return;
+        };
+        match store::save(path, &self.data) {
+            Ok(()) => tell_dock(),
+            Err(err) => eprintln!("saving the calendar: {err}"),
+        }
+    }
+
+    /// Reads again what the shell rang, after it said it changed.
+    fn reload_runtime(&mut self) {
+        let Some(path) = &self.runtime_path else {
+            return;
+        };
+        if let Ok(runtime) = store::peek::<Runtime>(path)
+            && runtime != self.runtime
+        {
+            self.runtime = runtime;
+            if self.section == Section::Alarms {
+                self.damage.mark(Damage::Pane);
+            }
+        }
+    }
+
+    /// "Repeat" on a timer's banner: the timer runs again from the start.
+    fn restart_timer(&mut self, timer: ItemId) {
+        if let Some(stored) = self
+            .data
+            .timers
+            .iter_mut()
+            .find(|stored| stored.id == timer)
+        {
+            stored.reset();
+            stored.start(unix_ms_now());
+            self.save();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Now, to the minute.
+    fn now(&self) -> DateTime {
+        DateTime {
+            date: self.state.today,
+            time: self.state.now,
+        }
+    }
+
+    fn open_alarm_editor(&mut self, editor: AlarmEditor) {
+        self.switch = SwitchPhysics::default();
+        self.state.switch_motion = None;
+        self.state.keyboard_focus = None;
+        self.press = None;
+        self.alarm_editor = Some(editor);
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    fn new_alarm(&mut self) {
+        self.refresh_today();
+        let editor = AlarmEditor::new_alarm(self.state.now, self.state.week_start, self.state.h24);
+        self.open_alarm_editor(editor);
+    }
+
+    fn open_alarm(&mut self, id: ItemId) {
+        let Some(alarm) = self.data.alarm(id) else {
+            return;
+        };
+        let editor = AlarmEditor::for_alarm(alarm, self.state.week_start, self.state.h24);
+        self.open_alarm_editor(editor);
+    }
+
+    /// An alarm's switch: on arms it from now (a one-time alarm rings once more).
+    fn toggle_alarm(&mut self, id: ItemId) {
+        self.refresh_today();
+        let now = self.now();
+        let was = self
+            .data
+            .alarm(id)
+            .is_some_and(|alarm| alarm.is_active(&self.runtime));
+        let Some(alarm) = self.data.alarms.iter_mut().find(|alarm| alarm.id == id) else {
+            return;
+        };
+        if was {
+            alarm.enabled = false;
+        } else {
+            alarm.enabled = true;
+            alarm.armed_at = now;
+        }
+        self.switch.begin(Toggle::Alarm(id), was);
+        self.save();
+        self.damage.mark(Damage::Pane);
+    }
+
+    fn delete_alarm(&mut self, id: ItemId) {
+        self.data.alarms.retain(|alarm| alarm.id != id);
+        self.state.keyboard_focus = None;
+        self.save();
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    fn close_alarm_editor(&mut self, how: Close) {
+        let Some(editor) = self.alarm_editor.take() else {
+            return;
+        };
+        if self.sounds {
+            crate::alerts::hush();
+        }
+        self.switch = SwitchPhysics::default();
+        self.state.switch_motion = None;
+        self.press = None;
+        self.refresh_today();
+        let now = self.now();
+        let changed = match how {
+            Close::Save => {
+                let id = editor.apply(&mut self.data, now);
+                // The keyboard stays on what was edited.
+                if self.state.keyboard_focus.is_some() {
+                    self.state.keyboard_focus = Some(Hit::Alarm(AlarmHit::Row(id)));
+                }
+                true
+            }
+            Close::Discard => false,
+            Close::Delete(_) => editor.delete(&mut self.data),
+        };
+        if changed {
+            self.save();
+        }
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    /// A click outside the alarm editor: what was changed is kept (and so switched on); an
+    /// alarm nothing was changed in stays as it was, and a new one is not made.
+    fn dismiss_alarm_editor(&mut self) {
+        let Some(editor) = self.alarm_editor.as_mut() else {
+            return;
+        };
+        editor.commit();
+        let keep = editor.touched;
+        self.close_alarm_editor(if keep { Close::Save } else { Close::Discard });
+    }
+
+    fn alarm_outcome(&mut self, outcome: EditorOutcome) {
+        match outcome {
+            EditorOutcome::Kept => {}
+            EditorOutcome::Redraw => {
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            EditorOutcome::Save => self.close_alarm_editor(Close::Save),
+            EditorOutcome::Cancel => self.close_alarm_editor(Close::Discard),
+            EditorOutcome::Delete(scope) => self.close_alarm_editor(Close::Delete(scope)),
+        }
+    }
+
+    /// Runs `act` on the alarm editor; the snooze switch slides when it changed, and a new
+    /// sound is heard.
+    fn with_alarm_editor(
+        &mut self,
+        act: impl FnOnce(&mut AlarmEditor, &mut SystemClipboard) -> EditorOutcome,
+    ) {
+        let Some(editor) = self.alarm_editor.as_mut() else {
+            return;
+        };
+        let (snooze, sound) = (editor.snooze, editor.sound);
+        let outcome = act(editor, &mut self.clipboard);
+        if editor.snooze != snooze {
+            self.switch.begin(Toggle::Snooze, snooze);
+        }
+        if editor.sound != sound && self.sounds {
+            crate::alerts::preview(editor.sound);
+        }
+        self.alarm_outcome(outcome);
+    }
+
+    /// The character of a text field of the alarm editor nearest to `x`.
+    fn alarm_field_index(&mut self, field: AlarmField, x: f32) -> Option<usize> {
+        let s = self.layout.scale;
+        let card = self.layout.alarms.as_ref()?.editor.as_ref()?;
+        let style = Scene::alarm_field_style(field, &Scene::palette(&self.state), s);
+        let text = self.alarm_editor.as_ref()?.text_field(field)?;
+        let rect = self
+            .scene
+            .alarm_text_rect(field, card.field(field)?, text.text(), &style, s);
+        Some(text.index_at(self.scene.text(), rect, x, &style))
+    }
+
+    /// A press on the alarm editor's card; returns whether the pointer is to be captured.
+    fn alarm_editor_pressed(
+        &mut self,
+        target: AlarmHit,
+        x: f32,
+        mods: WinModifiers,
+        double: bool,
+    ) -> bool {
+        let field = match target {
+            AlarmHit::Field(field) | AlarmHit::Previous(field) => field,
+            _ => return false,
+        };
+        let index = self.alarm_field_index(field, x);
+        let Some(editor) = self.alarm_editor.as_mut() else {
+            return false;
+        };
+        editor.focus_on(field);
+        let capture = if let Some(text) = editor.text_field_mut(field) {
+            match index {
+                Some(index) if double => text.select_word(index),
+                Some(index) => {
+                    text.move_to(index, mods.shift);
+                }
+                None => {}
+            }
+            self.press = Some(Press::AlarmText(field));
+            true
+        } else if field == AlarmField::Snooze {
+            let on = editor.snooze;
+            self.switch.press(Toggle::Snooze, on, Some(x));
+            self.press = Some(Press::Switch);
+            true
+        } else {
+            self.state.pressed = Some(Hit::Alarm(target));
+            self.press = Some(Press::Control(Hit::Alarm(target)));
+            false
+        };
+        self.update_layout();
+        self.damage.mark(Damage::Pane);
+        capture
+    }
+
+    /// Scrolls the alarms just enough to show `rect`.
+    fn reveal_alarm(&mut self, rect: Option<RectF>) {
+        let (Some(rect), Some(alarms)) = (rect, self.layout.alarms.as_ref()) else {
+            return;
+        };
+        let scroll = alarms.scroll_showing(rect, self.alarms_scroll, self.layout.scale);
+        if scroll != self.alarms_scroll {
+            self.alarms_scroll = scroll;
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Rebuilds what is on show from the data: the page's events, the day's agenda, the small
+    /// month's dots, and where it all is.
+    fn refresh(&mut self) {
+        let (w, h, scale) = self.size;
+        let first = self.state.week_start;
+        let lanes = Layout::month_lanes(w, h, scale);
+        self.page = MonthPage::new(&self.data, self.period.first_of_month(), first, lanes);
+        self.grid = match self.state.view {
+            CalendarView::Week => Some(TimeGrid::new(&self.data, self.period, 7, STRIP_LANES)),
+            CalendarView::Day => Some(TimeGrid::new(&self.data, self.period, 1, STRIP_LANES)),
+            _ => None,
+        };
+        self.year_marks = if self.state.view == CalendarView::Year {
+            let first = Date::new(self.period.year, 1, 1);
+            marked_days(&self.data, first, Date::new(first.year + 1, 1, 1))
+        } else {
+            Vec::new()
+        };
+        self.agenda = day_agenda(&self.data, self.state.selected);
+        let days = month_grid(self.mini.year, self.mini.month, first);
+        self.marks = marked_days(&self.data, days[0], days[41].add_days(1));
+        self.update_layout();
+    }
+
+    fn update_layout(&mut self) {
+        let (w, h, scale) = self.size;
+        let content = |scroll: f32| Content {
+            view: self.state.view,
+            page: &self.page,
+            grid: self.grid.as_ref(),
+            hours_scroll: self.hours_scroll,
+            year: self.period.year,
+            year_marks: &self.year_marks,
+            mini: self.mini,
+            week_start: self.state.week_start,
+            calendars: &self.data.calendars,
+            agenda: &self.agenda,
+            agenda_scroll: scroll,
+            editor: self.editor.as_ref().map(|open| (&open.editor, open.anchor)),
+            alarms: &self.data.alarms,
+            alarms_scroll: self.alarms_scroll,
+            alarm_editor: self.alarm_editor.as_ref(),
+        };
+        let mut layout = Layout::new(w, h, scale, self.section, &content(self.agenda_scroll));
+        let scroll = self.agenda_scroll.clamp(0.0, layout.agenda_max_scroll);
+        if scroll != self.agenda_scroll {
+            layout = Layout::new(w, h, scale, self.section, &content(scroll));
+        }
+        self.agenda_scroll = scroll;
+        if let Some(timeline) = &layout.timeline {
+            self.hours_scroll = self.hours_scroll.clamp(0.0, timeline.max_scroll);
+        }
+        self.layout = layout;
+        self.rehover();
+    }
+
+    /// Scrolls the hours by `by` DIPs.
+    fn scroll_hours(&mut self, by: f32) {
+        let Some(timeline) = &self.layout.timeline else {
+            return;
+        };
+        let scroll = (self.hours_scroll + by).clamp(0.0, timeline.max_scroll);
+        if scroll != self.hours_scroll {
+            self.hours_scroll = scroll;
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Scrolls the hours just enough to show `rect` (where something is now).
+    fn reveal(&mut self, rect: Option<RectF>) {
+        let Some(scroll) = rect.and_then(|rect| {
+            self.layout
+                .timeline
+                .as_ref()
+                .map(|timeline| timeline.scroll_showing(rect))
+        }) else {
+            return;
+        };
+        if scroll != self.hours_scroll {
+            self.hours_scroll = scroll;
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Whether the hours of today are on show, with their "now" line.
+    fn shows_now(&self) -> bool {
+        match self.section {
+            Section::Calendar => self
+                .grid
+                .as_ref()
+                .is_some_and(|grid| grid.day_of(self.state.today).is_some()),
+            // "Rings in 7 h 12 min" counts down by the minute.
+            Section::Alarms => self
+                .data
+                .alarms
+                .iter()
+                .any(|alarm| alarm.is_active(&self.runtime)),
+            _ => false,
+        }
+    }
+
+    /// Asks the clock thread for a wake each minute while the "now" line is on show.
+    fn update_watch(&mut self, minimized: bool) {
+        let want = !self.closing && !minimized && self.shows_now();
+        if want != self.minute_ticks {
+            self.minute_ticks = want;
+            self.watch.0.lock().unwrap().minutes = want;
+            self.watch.1.notify_all();
+        }
+    }
+
+    /// What is under the pointer again, after things moved under it.
+    fn rehover(&mut self) {
+        let hover = self.pointer.and_then(|(x, y)| self.layout.hit(x, y));
+        self.set_hovered(hover);
+    }
+
+    fn set_hovered(&mut self, hover: Option<Hit>) {
+        let old = self.state.hovered;
+        if old != hover {
+            self.state.hovered = hover;
+            for hit in [old, hover] {
+                if hit.is_some() {
+                    self.damage.mark(if in_sidebar(hit) {
+                        Damage::Sidebar
+                    } else {
+                        Damage::Pane
+                    });
+                }
+            }
+        }
+        self.state.nav.hovered = match hover {
+            Some(Hit::Nav(button)) => Some(button),
+            _ => None,
+        };
+        let row = match hover {
+            Some(Hit::Section(section)) => Some(section),
+            _ => None,
+        };
+        if self.sidebar.set_hovered(row) {
+            self.damage.mark(Damage::Sidebar);
+        }
+    }
+
+    fn localize(&mut self, lang: Language, h24: bool) {
+        if self.lang != lang || self.state.h24 != h24 {
+            self.lang = lang;
+            self.strings = calendar_strings(lang);
+            self.ui = ui_strings(lang);
+            self.state.h24 = h24;
+            self.damage = Damage::Full;
+        }
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance) {
+        if self.state.appearance != appearance {
+            self.state.appearance = appearance;
+            self.damage = Damage::Full;
+        }
+        self.localize(
+            appearance.menu_bar.language.resolve(system_ui_language()),
+            appearance
+                .menu_bar
+                .clock_24h
+                .unwrap_or_else(system_prefers_24h_clock),
+        );
+    }
+
+    /// "Today" and "now" follow the clock: at midnight, every minute while the hours of today
+    /// are on show, and whenever the window is looked at again.
+    fn refresh_today(&mut self) {
+        let (today, now) = (self.clock)();
+        if today != self.state.today {
+            self.state.today = today;
+            self.damage = Damage::Full;
+        }
+        if now != self.state.now {
+            self.state.now = now;
+            if self.shows_now() {
+                self.damage.mark(Damage::Pane);
+            }
+            // A minute later, the shell may have rung a one-time alarm.
+            if self.section == Section::Alarms {
+                self.reload_runtime();
+            }
+        }
+    }
+
+    /// Selects `day`, turning the page to the period it is in when that is not the one on
+    /// show.
+    fn select(&mut self, day: Date) {
+        let start = period_start(self.state.view, day, self.state.week_start);
+        let month = day.first_of_month();
+        if self.state.selected == day && self.period == start && self.mini == month {
+            return;
+        }
+        self.state.selected = day;
+        self.agenda_scroll = 0.0;
+        self.mini = month;
+        if start != self.period {
+            self.begin_slide(start);
+            self.period = start;
+        }
+        self.refresh();
+        self.damage = Damage::Full;
+    }
+
+    /// Turns the page to the period that `day` is in, without changing the selected day.
+    fn show_period(&mut self, day: Date) {
+        let start = period_start(self.state.view, day, self.state.week_start);
+        if start == self.period {
+            return;
+        }
+        self.begin_slide(start);
+        self.period = start;
+        if self.state.view == CalendarView::Month {
+            self.mini = start;
+        }
+        self.refresh();
+        self.damage = Damage::Full;
+    }
+
+    /// The previous (`-1`) or next (`1`) period. The selected day goes along in the day and
+    /// the week, which show it; a month or a year turns like a page.
+    fn turn(&mut self, by: i64) {
+        let selected = self.state.selected;
+        match self.state.view {
+            CalendarView::Day => self.select(selected.add_days(by)),
+            CalendarView::Week => self.select(selected.add_days(7 * by)),
+            CalendarView::Month => self.show_period(self.period.add_months(by)),
+            CalendarView::Year => self.show_period(self.period.add_months(12 * by)),
+        }
+    }
+
+    fn begin_slide(&mut self, to: Date) {
+        self.slide = Some(SlideState {
+            layout: self.layout.clone(),
+            page: self.page.clone(),
+            direction: if to > self.period { 1.0 } else { -1.0 },
+            progress: 0.0,
+            velocity: 0.0,
+            last: None,
+        });
+    }
+
+    /// What the window shows of the page now, to zoom from: `None` before it was drawn.
+    fn snapshot(&self) -> Option<(Vec<u32>, Region)> {
+        let (w, h, _) = self.size;
+        let (w, h) = (w as usize, h as usize);
+        if self.frame.len() != w * h || w == 0 {
+            return None;
+        }
+        let x = (self.layout.pane.x.max(0.0) as usize).min(w);
+        let y = (self.layout.grid.y.max(0.0) as usize).min(h);
+        let (rw, rh) = (w - x, h - y);
+        if rw == 0 || rh == 0 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(rw * rh);
+        for row in y..h {
+            pixels.extend_from_slice(&self.frame[row * w + x..(row + 1) * w]);
+        }
+        Some((pixels, (x, y, rw, rh)))
+    }
+
+    /// Changes the view to `view` around `day`: the day and the week select it. The old page
+    /// zooms: into `focus` (where the new period is on it; found when `None`), or out to
+    /// where it sits on the new page.
+    fn switch_view(&mut self, view: CalendarView, day: Date, focus: Option<RectF>) {
+        let old = self.state.view;
+        self.dismiss_editor();
+        if old == view {
+            self.select(day);
+            return;
+        }
+        let snapshot = self.snapshot();
+        let (old_period, old_days) = (self.period, period_days(old, self.period));
+        let start = period_start(view, day, self.state.week_start);
+        let focus = focus.or_else(|| self.layout.span_rect(start, period_days(view, start)));
+
+        self.state.view = view;
+        self.data.settings.view = view;
+        self.save();
+        self.slide = None;
+        self.zoom = None;
+        self.state.drag = None;
+        self.state.time_drag = None;
+        self.press = None;
+        self.state.keyboard_focus = None;
+        self.period = start;
+        if matches!(view, CalendarView::Day | CalendarView::Week) {
+            self.state.selected = day;
+            self.mini = day.first_of_month();
+            self.agenda_scroll = 0.0;
+        }
+        self.refresh();
+        self.damage = Damage::Full;
+
+        let Some((pixels, region)) = snapshot else {
+            return;
+        };
+        let target = if view_rank(view) < view_rank(old) {
+            // Into the part the new view opens: it grows until that part fills the page.
+            focus.map(|focus| {
+                let r = RectF::new(
+                    region.0 as f32,
+                    region.1 as f32,
+                    region.2 as f32,
+                    region.3 as f32,
+                );
+                let (kx, ky) = (
+                    (r.width / focus.width.max(1.0)).min(8.0),
+                    (r.height / focus.height.max(1.0)).min(8.0),
+                );
+                RectF::new(
+                    r.x - (focus.x - r.x) * kx,
+                    r.y - (focus.y - r.y) * ky,
+                    r.width * kx,
+                    r.height * ky,
+                )
+            })
+        } else {
+            self.layout.span_rect(old_period, old_days)
+        };
+        if let Some(target) = target {
+            self.zoom = Some(ZoomState {
+                pixels,
+                region,
+                target,
+                progress: 0.0,
+                velocity: 0.0,
+                last: None,
+            });
+        }
+    }
+
+    fn turn_mini(&mut self, months: i64) {
+        self.mini = self.mini.add_months(months).first_of_month();
+        self.refresh();
+        self.damage.mark(Damage::Sidebar);
+    }
+
+    fn go_today(&mut self) {
+        self.refresh_today();
+        self.select(self.state.today);
+        // The hours come to now, with a little of the morning over it.
+        if self.layout.timeline.is_some() {
+            let now = self.state.now.minutes() - 90;
+            self.hours_scroll = scroll_to_minute(now.max(0));
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    fn show_section(&mut self, section: Section) {
+        if section_ready(section) && self.section != section {
+            self.dismiss_editor();
+            self.dismiss_alarm_editor();
+            self.state.keyboard_focus = None;
+            self.section = section;
+            self.update_layout();
+            self.damage = Damage::Full;
+        }
+    }
+
+    /// Changes the view from the toolbar or the keyboard: around the selected day when it is
+    /// on show, else around the period on show.
+    fn show_view(&mut self, view: CalendarView) {
+        if self.state.view == view {
+            return;
+        }
+        let old = self.state.view;
+        let selected = self.state.selected;
+        let on_show = (0..period_days(old, self.period))
+            .contains(&(selected.to_days() - self.period.to_days()));
+        self.switch_view(view, if on_show { selected } else { self.period }, None);
+    }
+
+    fn toggle_calendar(&mut self, id: ItemId) {
+        if let Some(calendar) = self
+            .data
+            .calendars
+            .iter_mut()
+            .find(|calendar| calendar.id == id)
+        {
+            calendar.visible = !calendar.visible;
+            self.save();
+            self.refresh();
+            self.damage = Damage::Full;
+        }
+    }
+
+    /// Moves an event (every occurrence, when it repeats) by whole days.
+    fn move_event(&mut self, event: ItemId, days: i64) {
+        self.shift_event(event, days * MINUTES_PER_DAY, days * MINUTES_PER_DAY);
+    }
+
+    /// Moves when an event starts and when it ends by so many minutes (every occurrence, when
+    /// it repeats). It never ends before it starts.
+    fn shift_event(&mut self, event: ItemId, start_by: i64, end_by: i64) {
+        let Some(stored) = self.data.event_mut(event) else {
+            return;
+        };
+        if start_by == 0 && end_by == 0 {
+            return;
+        }
+        let first_day = stored.start.date;
+        stored.start = stored.start.add_minutes(start_by);
+        stored.end = stored
+            .end
+            .add_minutes(end_by)
+            .max(stored.start.add_minutes(1));
+        // Occurrences taken out move with the series.
+        let days = stored.start.date.to_days() - first_day.to_days();
+        for skipped in &mut stored.skipped {
+            *skipped = skipped.add_days(days);
+        }
+        self.save();
+        self.refresh();
+        self.damage = Damage::Full;
+    }
+
+    fn open_editor(&mut self, editor: Editor, anchor: Date) {
+        self.switch = SwitchPhysics::default();
+        self.state.switch_motion = None;
+        self.state.keyboard_focus = None;
+        self.state.drag = None;
+        self.state.time_drag = None;
+        self.press = None;
+        // Among the hours, what the card points at comes into sight first.
+        if let Some(timeline) = &self.layout.timeline {
+            let place = match editor.id {
+                Some(id) => timeline.block(id, editor.opened),
+                None if editor.all_day => None,
+                None => timeline
+                    .span_rects(editor.opened, editor.opened.add_minutes(60))
+                    .first()
+                    .copied(),
+            };
+            self.reveal(place);
+        }
+        self.editor = Some(OpenEditor { editor, anchor });
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    /// Opens the editor on a new event on `day`.
+    fn new_event(&mut self, day: Date) {
+        let (today, now) = (self.clock)();
+        self.new_event_at(default_start(day, today, now));
+    }
+
+    fn new_event_at(&mut self, start: DateTime) {
+        self.select(start.date);
+        let editor = Editor::new_event(&self.data, start, self.lang, self.state.h24);
+        self.open_editor(editor, start.date);
+    }
+
+    /// Opens the editor on a new event that lasts all of `day`.
+    fn new_all_day_event(&mut self, day: Date) {
+        self.select(day);
+        let mut editor = Editor::new_event(&self.data, day.at(9, 0), self.lang, self.state.h24);
+        editor.set_all_day(true);
+        self.open_editor(editor, day);
+    }
+
+    /// Opens the editor on an event's occurrence, its card pointing at `anchor`.
+    fn open_event(&mut self, event: ItemId, start: DateTime, anchor: Date) {
+        let Some(stored) = self.data.event(event) else {
+            return;
+        };
+        let editor = Editor::for_event(&self.data, stored, start, self.lang, self.state.h24);
+        self.select(anchor);
+        self.open_editor(editor, anchor);
+    }
+
+    /// Deletes an event from the keyboard: one that repeats asks which occurrences first.
+    fn delete_event(&mut self, event: ItemId, start: DateTime) {
+        let Some(stored) = self.data.event(event) else {
+            return;
+        };
+        if stored.repeat.repeats() {
+            self.open_event(event, start, self.state.selected);
+            let outcome = self
+                .editor
+                .as_mut()
+                .map(|open| open.editor.activate(EditorField::Delete));
+            if let Some(outcome) = outcome {
+                self.editor_outcome(outcome);
+            }
+            return;
+        }
+        self.data.events.retain(|stored| stored.id != event);
+        self.state.keyboard_focus = None;
+        self.save();
+        self.refresh();
+        self.damage = Damage::Full;
+    }
+
+    fn close_editor(&mut self, how: Close) {
+        let Some(open) = self.editor.take() else {
+            return;
+        };
+        self.switch = SwitchPhysics::default();
+        self.state.switch_motion = None;
+        self.press = None;
+        let mut go_to = None;
+        let changed = match how {
+            Close::Save => {
+                open.editor.apply(&mut self.data, self.strings.new_event);
+                go_to = Some(open.editor.start_day());
+                true
+            }
+            Close::Discard => false,
+            Close::Delete(scope) => open.editor.delete(&mut self.data, scope),
+        };
+        if changed {
+            self.save();
+        }
+        self.refresh();
+        self.damage = Damage::Full;
+        if let Some(day) = go_to {
+            self.select(day);
+        }
+    }
+
+    /// A click outside the editor: what was typed is kept, as with a popover on macOS. A new
+    /// event nothing was typed into is not made.
+    fn dismiss_editor(&mut self) {
+        let Some(open) = self.editor.as_mut() else {
+            return;
+        };
+        open.editor.commit();
+        let untouched = open.editor.id.is_none() && open.editor.title.text().trim().is_empty();
+        self.close_editor(if untouched {
+            Close::Discard
+        } else {
+            Close::Save
+        });
+    }
+
+    fn editor_outcome(&mut self, outcome: EditorOutcome) {
+        match outcome {
+            EditorOutcome::Kept => {}
+            EditorOutcome::Redraw => {
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            EditorOutcome::Save => self.close_editor(Close::Save),
+            EditorOutcome::Cancel => self.close_editor(Close::Discard),
+            EditorOutcome::Delete(scope) => self.close_editor(Close::Delete(scope)),
+        }
+    }
+
+    /// Runs `act` on the open editor; the switch's knob slides when "all day" changed.
+    fn with_editor(
+        &mut self,
+        act: impl FnOnce(&mut Editor, &mut SystemClipboard) -> EditorOutcome,
+    ) {
+        let Some(open) = self.editor.as_mut() else {
+            return;
+        };
+        let was = open.editor.all_day;
+        let outcome = act(&mut open.editor, &mut self.clipboard);
+        if open.editor.all_day != was {
+            self.switch.begin(Toggle::AllDay, was);
+        }
+        self.editor_outcome(outcome);
+    }
+
+    /// The character of a text field of the editor nearest to `x`.
+    fn field_index(&mut self, field: EditorField, x: f32) -> Option<usize> {
+        let s = self.layout.scale;
+        let card = self.layout.editor.as_ref()?;
+        let rect = EditorLayout::text_rect(field, card.field(field)?, s);
+        let style = Scene::field_style(field, &Scene::palette(&self.state), s);
+        let text = self.editor.as_ref()?.editor.text_field(field)?;
+        Some(text.index_at(self.scene.text(), rect, x, &style))
+    }
+
+    /// Does what a control does when it is clicked, or when Enter is pressed on it.
+    fn activate(&mut self, hit: Hit) {
+        match hit {
+            Hit::Section(section) => self.show_section(section),
+            Hit::MiniPrev => self.turn_mini(-1),
+            Hit::MiniNext => self.turn_mini(1),
+            // "+N more" over the week's hours opens the day, where its agenda lists them all.
+            Hit::More(day) if self.state.view == CalendarView::Week => {
+                self.switch_view(CalendarView::Day, day, None);
+            }
+            Hit::MiniDay(day) | Hit::Day(day) | Hit::More(day) => self.select(day),
+            Hit::CalendarToggle(id) => self.toggle_calendar(id),
+            Hit::Add if self.section == Section::Alarms => self.new_alarm(),
+            Hit::Add => self.new_event(self.state.selected),
+            Hit::View(view) => self.show_view(view),
+            Hit::Today => self.go_today(),
+            Hit::Nav(NavButton::Back) => self.turn(-1),
+            Hit::Nav(NavButton::Forward) => self.turn(1),
+            Hit::Chip { event, start, day }
+            | Hit::Block { event, start, day }
+            | Hit::BlockEnd { event, start, day } => self.open_event(event, start, day),
+            Hit::DayHeader(day) => {
+                let focus = self.layout.rect_of(hit);
+                self.switch_view(CalendarView::Day, day, focus);
+            }
+            Hit::Slot(at) => self.select(at.date),
+            Hit::YearMonth(month) => {
+                let focus = self
+                    .layout
+                    .span_rect(month, period_days(CalendarView::Month, month));
+                self.switch_view(CalendarView::Month, month, focus);
+            }
+            Hit::YearDay(day) => {
+                let focus = self.layout.rect_of(hit);
+                self.switch_view(CalendarView::Day, day, focus);
+            }
+            Hit::Agenda { event, start } => self.open_event(event, start, self.state.selected),
+            Hit::Editor(EditorHit::Card) => {}
+            Hit::Editor(EditorHit::Previous(field)) => self.with_editor(|editor, _| {
+                editor.cycle(field, false);
+                EditorOutcome::Redraw
+            }),
+            Hit::Editor(EditorHit::Field(field)) => self.with_editor(|editor, _| {
+                if editor.cycle(field, true) {
+                    EditorOutcome::Redraw
+                } else {
+                    editor.activate(field)
+                }
+            }),
+            Hit::Alarm(AlarmHit::Row(id)) => self.open_alarm(id),
+            Hit::Alarm(AlarmHit::Switch(id)) => self.toggle_alarm(id),
+            Hit::Alarm(AlarmHit::Card) => {}
+            Hit::Alarm(AlarmHit::Previous(field)) => self.with_alarm_editor(|editor, _| {
+                editor.cycle(field, false);
+                EditorOutcome::Redraw
+            }),
+            Hit::Alarm(AlarmHit::Field(field)) => {
+                self.with_alarm_editor(|editor, _| editor.activate(field));
+            }
+        }
+    }
+
+    /// The pointer moved to `(x, y)`.
+    fn pointer_moved(&mut self, x: f32, y: f32, mods: WinModifiers) {
+        self.pointer = Some((x, y));
+        let s = self.layout.scale;
+        match self.press {
+            Some(Press::Chip {
+                event,
+                start,
+                x: from_x,
+                y: from_y,
+                ..
+            }) => {
+                let far = (x - from_x).abs().max((y - from_y).abs()) > DRAG_SLOP * s;
+                if self.state.drag.is_some() || far {
+                    self.state.drag = Some(DragView {
+                        event,
+                        start,
+                        target: self.layout.day_at(x, y),
+                        x,
+                        y,
+                    });
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            Some(Press::Block {
+                event,
+                start,
+                x: from_x,
+                y: from_y,
+                resize,
+                grab,
+                ..
+            }) => {
+                let far = (x - from_x).abs().max((y - from_y).abs()) > DRAG_SLOP * s;
+                if (self.state.time_drag.is_some() || far)
+                    && let Some(timeline) = &self.layout.timeline
+                    && let Some(stored) = self.data.event(event)
+                {
+                    let duration = stored.duration_minutes();
+                    let at = timeline.time_at(x, y);
+                    let (from, to) = if resize {
+                        (start, snap(at).max(start.add_minutes(SNAP_MINUTES)))
+                    } else {
+                        let from = snap(at.add_minutes(-grab));
+                        (from, from.add_minutes(duration))
+                    };
+                    let drag = Some(TimeDrag {
+                        event,
+                        start,
+                        from,
+                        to,
+                        resize,
+                    });
+                    if self.state.time_drag != drag {
+                        self.state.time_drag = drag;
+                        self.damage.mark(Damage::Pane);
+                    }
+                }
+            }
+            Some(Press::Text(field)) => {
+                if let Some(index) = self.field_index(field, x)
+                    && let Some(text) = self
+                        .editor
+                        .as_mut()
+                        .and_then(|open| open.editor.text_field_mut(field))
+                    && text.move_to(index, true)
+                {
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            Some(Press::AlarmText(field)) => {
+                if let Some(index) = self.alarm_field_index(field, x)
+                    && let Some(text) = self
+                        .alarm_editor
+                        .as_mut()
+                        .and_then(|editor| editor.text_field_mut(field))
+                    && text.move_to(index, true)
+                {
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            Some(Press::Switch) if self.switch.drag(x, switch::TRAVEL * s, s) => {
+                self.damage.mark(Damage::Pane);
+            }
+            _ => {}
+        }
+        if self.state.drag.is_none() && self.state.time_drag.is_none() {
+            let hover = self.layout.hit(x, y);
+            self.set_hovered(hover);
+        }
+        let lights = &mut self.state.lights.state;
+        let changed =
+            lights.on_pointer_move(&self.layout.lights, x, y) | lights.on_alt_changed(mods.alt);
+        self.lights_changed(changed);
+    }
+
+    fn pointer_left(&mut self) {
+        self.pointer = None;
+        if self.state.drag.is_none() {
+            self.set_hovered(None);
+        }
+        let changed = self.state.lights.state.on_pointer_leave();
+        self.lights_changed(changed);
+    }
+
+    /// The main button went down at `(x, y)`; `double` when it is the second press of a
+    /// double click.
+    fn pressed(&mut self, x: f32, y: f32, mods: WinModifiers, double: bool) -> PointerAsk {
+        self.pointer = Some((x, y));
+        let mut ask = PointerAsk::default();
+        let hit = self.layout.hit(x, y);
+        // A double click is two presses on the same thing: not a click that changed the view
+        // and a press on what the new view has there.
+        let double = double && hit == self.last_press;
+        self.last_press = hit;
+        let timeline_view = self.layout.timeline.is_some();
+        let changed = self
+            .state
+            .lights
+            .state
+            .on_pointer_down(&self.layout.lights, x, y);
+        self.lights_changed(changed);
+        if self.state.keyboard_focus.take().is_some() {
+            self.damage = Damage::Full;
+        }
+        if self.editor.is_some() {
+            match hit {
+                Some(Hit::Editor(target)) => {
+                    ask.capture = self.editor_pressed(target, x, mods, double)
+                }
+                // The second press of the double click that opened the editor.
+                _ if double => {}
+                // A click outside only puts the editor away.
+                _ => self.dismiss_editor(),
+            }
+            return ask;
+        }
+        if self.alarm_editor.is_some() {
+            match hit {
+                Some(Hit::Alarm(
+                    target @ (AlarmHit::Field(_) | AlarmHit::Previous(_) | AlarmHit::Card),
+                )) => ask.capture = self.alarm_editor_pressed(target, x, mods, double),
+                // The second press of the double click that opened the editor.
+                _ if double => {}
+                _ => self.dismiss_alarm_editor(),
+            }
+            return ask;
+        }
+        self.state.pressed = hit;
+        if hit.is_some() {
+            self.damage.mark(if in_sidebar(hit) {
+                Damage::Sidebar
+            } else {
+                Damage::Pane
+            });
+        }
+        match hit {
+            // The sidebar and the days select on press, as on macOS.
+            Some(Hit::Section(section)) => self.show_section(section),
+            // Over the hours, a day's strip makes an event that lasts all day.
+            Some(Hit::Day(day)) if double && timeline_view => self.new_all_day_event(day),
+            Some(Hit::Day(day)) if double => self.new_event(day),
+            Some(Hit::Slot(at)) if double => self.new_event_at(at),
+            Some(Hit::Slot(at)) => self.select(at.date),
+            Some(hit @ Hit::More(_)) if self.state.view == CalendarView::Week => {
+                self.press = Some(Press::Control(hit));
+            }
+            Some(Hit::Day(day) | Hit::MiniDay(day) | Hit::More(day)) => self.select(day),
+            Some(Hit::Block { event, start, day } | Hit::BlockEnd { event, start, day }) => {
+                let resize = matches!(hit, Some(Hit::BlockEnd { .. }));
+                let grab = self
+                    .layout
+                    .timeline
+                    .as_ref()
+                    .map_or(0, |timeline| start.minutes_until(timeline.time_at(x, y)));
+                self.press = Some(Press::Block {
+                    event,
+                    start,
+                    day,
+                    x,
+                    y,
+                    resize,
+                    grab,
+                });
+                ask.capture = true;
+            }
+            Some(Hit::Chip { event, start, day }) => {
+                self.press = Some(Press::Chip {
+                    event,
+                    start,
+                    day,
+                    x,
+                    y,
+                });
+                ask.capture = true;
+            }
+            Some(hit) => {
+                if let Hit::Nav(button) = hit {
+                    self.state.nav.pressed = Some(button);
+                }
+                self.press = Some(Press::Control(hit));
+            }
+            None => {}
+        }
+        ask
+    }
+
+    /// A press on the editor's card; returns whether the pointer is to be captured.
+    fn editor_pressed(
+        &mut self,
+        target: EditorHit,
+        x: f32,
+        mods: WinModifiers,
+        double: bool,
+    ) -> bool {
+        let field = match target {
+            EditorHit::Card => return false,
+            EditorHit::Field(field) | EditorHit::Previous(field) => field,
+        };
+        let index = self.field_index(field, x);
+        let Some(open) = self.editor.as_mut() else {
+            return false;
+        };
+        open.editor.focus_on(field);
+        let capture = if let Some(text) = open.editor.text_field_mut(field) {
+            match index {
+                Some(index) if double => text.select_word(index),
+                Some(index) => {
+                    text.move_to(index, mods.shift);
+                }
+                None => {}
+            }
+            self.press = Some(Press::Text(field));
+            true
+        } else if field == EditorField::AllDay {
+            let on = open.editor.all_day;
+            self.switch.press(Toggle::AllDay, on, Some(x));
+            self.press = Some(Press::Switch);
+            true
+        } else {
+            self.state.pressed = Some(Hit::Editor(target));
+            self.press = Some(Press::Control(Hit::Editor(target)));
+            false
+        };
+        self.update_layout();
+        self.damage.mark(Damage::Pane);
+        capture
+    }
+
+    /// The main button was let go at `(x, y)`.
+    fn released(&mut self, x: f32, y: f32) -> PointerAsk {
+        self.pointer = Some((x, y));
+        let mut ask = PointerAsk::default();
+        let press = self.press.take();
+        if self.state.nav.pressed.take().is_some() {
+            self.damage.mark(Damage::Pane);
+        }
+        if let Some(was) = self.state.pressed.take() {
+            self.damage.mark(if in_sidebar(Some(was)) {
+                Damage::Sidebar
+            } else {
+                Damage::Pane
+            });
+        }
+        let hit = self.layout.hit(x, y);
+        match press {
+            Some(Press::Chip {
+                event, start, day, ..
+            }) => {
+                ask.release = true;
+                match self.state.drag.take() {
+                    Some(drag) => {
+                        self.damage.mark(Damage::Pane);
+                        if let Some(target) = drag.target
+                            && target != day
+                        {
+                            self.move_event(event, target.to_days() - day.to_days());
+                            self.select(target);
+                        }
+                    }
+                    None => self.open_event(event, start, day),
+                }
+            }
+            Some(Press::Block {
+                event, start, day, ..
+            }) => {
+                ask.release = true;
+                match self.state.time_drag.take() {
+                    Some(drag) => {
+                        self.damage.mark(Damage::Pane);
+                        let end = self
+                            .data
+                            .event(event)
+                            .map_or(start, |stored| start.add_minutes(stored.duration_minutes()));
+                        if drag.from != start || drag.to != end {
+                            self.shift_event(
+                                event,
+                                start.minutes_until(drag.from),
+                                end.minutes_until(drag.to),
+                            );
+                            self.select(drag.from.date);
+                        }
+                    }
+                    None => self.open_event(event, start, day),
+                }
+            }
+            Some(Press::Text(_) | Press::AlarmText(_)) => ask.release = true,
+            Some(Press::Switch) if self.switch.control == Some(Toggle::Snooze) => {
+                ask.release = true;
+                let decided = self.switch.release();
+                let over = hit == Some(Hit::Alarm(AlarmHit::Field(AlarmField::Snooze)));
+                self.with_alarm_editor(|editor, _| {
+                    let flip = match decided {
+                        Some(on) => on != editor.snooze,
+                        None => over,
+                    };
+                    if flip {
+                        editor.set_snooze(!editor.snooze);
+                    }
+                    EditorOutcome::Redraw
+                });
+            }
+            Some(Press::Switch) => {
+                ask.release = true;
+                // A drag decides by where the knob was let go; a click flips it.
+                let decided = self.switch.release();
+                let over = hit == Some(Hit::Editor(EditorHit::Field(EditorField::AllDay)));
+                self.with_editor(|editor, _| {
+                    let flip = match decided {
+                        Some(on) => on != editor.all_day,
+                        None => over,
+                    };
+                    if flip {
+                        editor.set_all_day(!editor.all_day);
+                    }
+                    EditorOutcome::Redraw
+                });
+            }
+            Some(Press::Control(pressed)) if hit == Some(pressed) => self.activate(pressed),
+            Some(Press::Control(_)) => {}
+            None => {
+                if self.state.lights.state.is_capturing() {
+                    let update = self
+                        .state
+                        .lights
+                        .state
+                        .on_pointer_up(&self.layout.lights, x, y);
+                    self.lights_changed(update.dirty);
+                    ask.chrome = update.action;
+                }
+            }
+        }
+        self.rehover();
+        ask
+    }
+
+    /// The pointer was taken away mid-press (another window, Alt+Tab).
+    fn press_cancelled(&mut self) {
+        self.press = None;
+        self.switch.cancel();
+        self.state.nav.pressed = None;
+        let dragged = self.state.drag.take().is_some() | self.state.time_drag.take().is_some();
+        if dragged || self.state.pressed.take().is_some() {
+            self.damage = Damage::Full;
+        }
+        let changed = self.state.lights.state.on_pointer_leave();
+        self.lights_changed(changed);
+    }
+
+    /// A wheel notch (`delta` 1 is one notch). Up and down, it scrolls what is under the
+    /// pointer or turns the page; `sideways` (a tilted wheel, or Shift), with `delta` > 0
+    /// going later, it turns the page in every view.
+    fn wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
+        if self.state.drag.is_some() || self.state.time_drag.is_some() || delta == 0.0 {
+            return;
+        }
+        if self.section == Section::Alarms {
+            self.alarms_wheel(x, y, delta, sideways);
+            return;
+        }
+        if self.editor.is_some() {
+            // Over a date, a time or a chooser, the wheel steps it.
+            if let Some(Hit::Editor(EditorHit::Field(field) | EditorHit::Previous(field))) =
+                self.layout.hit(x, y)
+            {
+                self.with_editor(|editor, _| {
+                    if editor.text_field(field).is_some() {
+                        editor.focus_on(field);
+                    }
+                    if editor.step(field, delta > 0.0) || editor.cycle(field, delta < 0.0) {
+                        EditorOutcome::Redraw
+                    } else {
+                        EditorOutcome::Kept
+                    }
+                });
+            }
+            return;
+        }
+        if self.layout.has_agenda && self.layout.agenda.contains(x, y) && !sideways {
+            let scroll =
+                (self.agenda_scroll - delta * WHEEL_STEP).clamp(0.0, self.layout.agenda_max_scroll);
+            if scroll != self.agenda_scroll {
+                self.agenda_scroll = scroll;
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            return;
+        }
+        let over_mini = x < self.layout.pane.x
+            && y >= self.layout.mini.title.y
+            && y < self.layout.mini.days[41].1.bottom();
+        if !over_mini && !self.layout.grid.contains(x, y) {
+            return;
+        }
+        if !over_mini && !sideways && self.layout.timeline.is_some() {
+            self.scroll_hours(-delta * WHEEL_STEP);
+            return;
+        }
+        // A notch turns one period; a touchpad's small steps add up to one.
+        self.wheel += if sideways { -delta } else { delta };
+        if self.wheel.abs() < 1.0 {
+            return;
+        }
+        let by = if self.wheel > 0.0 { -1 } else { 1 };
+        self.wheel = 0.0;
+        if over_mini {
+            self.turn_mini(by);
+        } else {
+            self.turn(by);
+        }
+    }
+
+    /// The wheel in the Alarms section: over the editor's time or sound it steps it; else it
+    /// scrolls the alarms.
+    fn alarms_wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
+        if self.alarm_editor.is_some() {
+            if let Some(Hit::Alarm(AlarmHit::Field(field) | AlarmHit::Previous(field))) =
+                self.layout.hit(x, y)
+            {
+                self.with_alarm_editor(|editor, _| {
+                    if editor.text_field(field).is_some() {
+                        editor.focus_on(field);
+                    }
+                    if editor.step(field, delta > 0.0) || editor.cycle(field, delta < 0.0) {
+                        EditorOutcome::Redraw
+                    } else {
+                        EditorOutcome::Kept
+                    }
+                });
+            }
+            return;
+        }
+        let max = self
+            .layout
+            .alarms
+            .as_ref()
+            .map_or(0.0, |list| list.max_scroll);
+        let scroll = (self.alarms_scroll - delta * WHEEL_STEP).clamp(0.0, max);
+        if !sideways && scroll != self.alarms_scroll {
+            self.alarms_scroll = scroll;
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Tab's next (or previous) stop among the window's controls.
+    fn focus_step(&mut self, back: bool) {
+        let order = self.layout.focus_order();
+        if order.is_empty() {
+            return;
+        }
+        let n = order.len();
+        let at = self
+            .state
+            .keyboard_focus
+            .and_then(|hit| order.iter().position(|&stop| stop == hit));
+        let next = match (at, back) {
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+            (None, false) => 0,
+            (None, true) => n - 1,
+        };
+        self.state.keyboard_focus = Some(order[next]);
+        // An alarm scrolled out of sight comes into it.
+        if let Hit::Alarm(AlarmHit::Row(id) | AlarmHit::Switch(id)) = order[next] {
+            let row = self.layout.rect_of(Hit::Alarm(AlarmHit::Row(id)));
+            self.reveal_alarm(row);
+        }
+        // An event scrolled out of the hours comes into them.
+        if let Hit::Block { event, start, .. } = order[next] {
+            let place = self
+                .layout
+                .timeline
+                .as_ref()
+                .and_then(|timeline| timeline.block(event, start));
+            self.reveal(place);
+        }
+        // An agenda row scrolled out of sight comes into it.
+        if let Some(row) = self.layout.rect_of(order[next])
+            && matches!(order[next], Hit::Agenda { .. })
+        {
+            let view = self.layout.agenda_view;
+            let shift = if row.y < view.y {
+                row.y - view.y
+            } else if row.bottom() > view.bottom() {
+                row.bottom() - view.bottom()
+            } else {
+                0.0
+            };
+            if shift != 0.0 {
+                self.agenda_scroll += shift / self.layout.scale;
+                self.update_layout();
+            }
+        }
+        self.damage = Damage::Full;
+    }
+
+    fn key(&mut self, key: u16, mods: WinModifiers) {
+        if self.editor.is_some() {
+            // The editor takes every key while it is open.
+            self.with_editor(|editor, clipboard| editor.key(key, mods, clipboard));
+            return;
+        }
+        if self.alarm_editor.is_some() {
+            self.with_alarm_editor(|editor, clipboard| editor.key(key, mods, clipboard));
+            return;
+        }
+        if self.section == Section::Alarms {
+            self.alarms_key(key, mods);
+            return;
+        }
+        let selected = self.state.selected;
+        match key {
+            vk::TAB => self.focus_step(mods.shift),
+            vk::ESCAPE => {
+                let had_focus = self.state.keyboard_focus.take().is_some();
+                if had_focus {
+                    self.damage = Damage::Full;
+                }
+            }
+            vk::ENTER | vk::SPACE => {
+                if let Some(hit) = self.state.keyboard_focus {
+                    self.activate(hit);
+                } else if key == vk::ENTER && self.state.view == CalendarView::Year {
+                    // The year opens the selected day.
+                    self.switch_view(CalendarView::Day, selected, None);
+                } else if key == vk::ENTER {
+                    // The day's first event, or a new one on an empty day.
+                    match self.agenda.first().copied() {
+                        Some(first) => self.open_event(first.event, first.start, selected),
+                        None => self.new_event(selected),
+                    }
+                }
+            }
+            vk::DELETE | vk::BACKSPACE => match self.state.keyboard_focus {
+                Some(Hit::Agenda { event, start } | Hit::Block { event, start, .. }) => {
+                    self.delete_event(event, start);
+                }
+                Some(Hit::Chip { event, start, .. }) if self.layout.timeline.is_some() => {
+                    self.delete_event(event, start);
+                }
+                _ => {}
+            },
+            vk::LEFT if mods.ctrl || mods.alt => self.turn(-1),
+            vk::RIGHT if mods.ctrl || mods.alt => self.turn(1),
+            vk::PAGE_UP => self.turn(-1),
+            vk::PAGE_DOWN => self.turn(1),
+            vk::LEFT => self.select(selected.add_days(-1)),
+            vk::RIGHT => self.select(selected.add_days(1)),
+            // Over the hours, up and down scroll them; a week away is Page Up and Page Down.
+            vk::UP if self.layout.timeline.is_some() => self.scroll_hours(-HOUR_STEP),
+            vk::DOWN if self.layout.timeline.is_some() => self.scroll_hours(HOUR_STEP),
+            vk::UP => self.select(selected.add_days(-7)),
+            vk::DOWN => self.select(selected.add_days(7)),
+            vk::HOME => self.select(period_start(
+                self.state.view,
+                selected,
+                self.state.week_start,
+            )),
+            vk::END => {
+                let start = period_start(self.state.view, selected, self.state.week_start);
+                self.select(start.add_days(period_days(self.state.view, start) - 1));
+            }
+            KEY_N if mods.ctrl => self.new_event(selected),
+            KEY_T if !mods.ctrl && !mods.alt => self.go_today(),
+            _ if mods.ctrl && (KEY_1..KEY_1 + 4).contains(&key) => {
+                self.show_view(VIEWS[usize::from(key - KEY_1)]);
+            }
+            _ => {}
+        }
+    }
+
+    /// A key in the Alarms section, with no editor open.
+    fn alarms_key(&mut self, key: u16, mods: WinModifiers) {
+        let focus = self.state.keyboard_focus;
+        let focused_alarm = match focus {
+            Some(Hit::Alarm(AlarmHit::Row(id) | AlarmHit::Switch(id))) => Some(id),
+            _ => None,
+        };
+        match key {
+            vk::TAB => self.focus_step(mods.shift),
+            vk::ESCAPE if self.state.keyboard_focus.take().is_some() => {
+                self.damage = Damage::Full;
+            }
+            vk::ENTER | vk::SPACE => match focus {
+                Some(hit) => self.activate(hit),
+                None if key == vk::ENTER => self.new_alarm(),
+                None => {}
+            },
+            vk::DELETE | vk::BACKSPACE => {
+                if let Some(id) = focused_alarm {
+                    self.delete_alarm(id);
+                }
+            }
+            // Up and down go from alarm to alarm.
+            vk::UP | vk::DOWN => {
+                let rows: Vec<ItemId> = self
+                    .layout
+                    .alarms
+                    .as_ref()
+                    .map(|list| list.rows.iter().map(|row| row.id).collect())
+                    .unwrap_or_default();
+                if rows.is_empty() {
+                    return;
+                }
+                let at = focused_alarm.and_then(|id| rows.iter().position(|&row| row == id));
+                let next = match (at, key == vk::DOWN) {
+                    (Some(i), true) => (i + 1).min(rows.len() - 1),
+                    (Some(i), false) => i.saturating_sub(1),
+                    (None, true) => 0,
+                    (None, false) => rows.len() - 1,
+                };
+                let hit = Hit::Alarm(AlarmHit::Row(rows[next]));
+                self.state.keyboard_focus = Some(hit);
+                let row = self.layout.rect_of(hit);
+                self.reveal_alarm(row);
+                self.damage = Damage::Full;
+            }
+            KEY_N if mods.ctrl => self.new_alarm(),
+            _ => {}
+        }
+    }
+
+    fn typed(&mut self, ch: char) {
+        if self.alarm_editor.is_some() {
+            self.with_alarm_editor(|editor, _| editor.char(ch));
+            return;
+        }
+        self.with_editor(|editor, _| editor.char(ch));
+    }
+
+    fn resize(&mut self, size: (u32, u32, f32)) {
+        self.size = size;
+        // The leaving page was laid out for the old size.
+        self.slide = None;
+        self.refresh();
+        self.sidebar.snap(&self.layout);
+        self.state.sidebar = self.sidebar.motion();
+        self.damage = Damage::Full;
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        self.state.focused = focused;
+        let changed = self.state.lights.state.on_focus_changed(focused);
+        self.lights_changed(changed);
+    }
+
+    /// Retargets the traffic light springs after their state changed.
+    fn lights_changed(&mut self, changed: bool) {
+        if changed {
+            self.lights_anim.sync_targets(&self.state.lights.state);
+            self.state.lights.anim = self.lights_anim.snapshot();
+            self.damage.mark(Damage::Lights);
+        }
+    }
+
+    /// Advances every spring to now and marks what moved.
+    fn step_motion(&mut self, now: Instant) {
+        let dt = self
+            .lights_tick
+            .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
+        if self.lights_anim.step(dt) {
+            self.state.lights.anim = self.lights_anim.snapshot();
+            self.damage.mark(Damage::Lights);
+        }
+        self.lights_tick = self.lights_anim.is_animating().then_some(now);
+        let on = match self.switch.control {
+            Some(Toggle::AllDay) => self.editor.as_ref().map(|open| open.editor.all_day),
+            Some(Toggle::Snooze) => self.alarm_editor.as_ref().map(|editor| editor.snooze),
+            Some(Toggle::Alarm(id)) => self
+                .data
+                .alarm(id)
+                .map(|alarm| alarm.is_active(&self.runtime)),
+            None => None,
+        };
+        if self.switch.step(now, on) {
+            self.damage.mark(Damage::Pane);
+        }
+        self.state.switch_motion = self.switch.motion();
+        if self.sidebar.step(now, &self.layout) {
+            self.damage.mark(Damage::Sidebar);
+        }
+        self.state.sidebar = self.sidebar.motion();
+        if let Some(slide) = &mut self.slide {
+            if !slide.step(now) {
+                self.slide = None;
+            }
+            self.damage.mark(Damage::Pane);
+        }
+        if let Some(zoom) = &mut self.zoom {
+            if !zoom.step(now) {
+                self.zoom = None;
+            }
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    fn needs_frame(&self, minimized: bool) -> bool {
+        !self.closing
+            && !minimized
+            && (self.switch.is_moving()
+                || self.sidebar.is_moving(&self.layout)
+                || self.lights_anim.is_animating()
+                || self.slide.is_some()
+                || self.zoom.is_some()
+                || self.needs_paint())
+    }
+
+    fn needs_paint(&self) -> bool {
+        self.present_failures < PRESENT_ATTEMPTS && self.damage != Damage::Clean
+    }
+
+    /// Re-reads how bright the wallpaper is behind the sidebar.
+    fn sample_wallpaper(&mut self, window: &SettingsWindow) {
+        let frame = window.window_rect();
+        let column = ScreenRect::new(
+            frame.x,
+            frame.y,
+            (self.layout.pane.x as i32).min(frame.width),
+            frame.height,
+        );
+        let luma = self.wallpaper.luminance(column);
+        if luma.is_some() && luma != self.state.backdrop_luma {
+            self.state.backdrop_luma = luma;
+            self.damage = Damage::Full;
+        }
+    }
+
+    fn bring_forward(&mut self, window: &SettingsWindow) {
+        window.focus_and_restore();
+        self.set_focused(window.is_active());
+        self.present_failures = 0;
+        self.damage = Damage::Full;
+    }
+
+    fn handle_inbox(&mut self, window: &SettingsWindow) {
+        self.sample_wallpaper(window);
+        self.refresh_today();
+        let messages: Vec<CalendarMessage> = self
+            .inbox
+            .as_ref()
+            .map(|inbox| inbox.try_iter().collect())
+            .unwrap_or_default();
+        for message in messages {
+            match message {
+                CalendarMessage::Focus => self.bring_forward(window),
+                CalendarMessage::ShowDate { date } => {
+                    if date.is_valid() {
+                        self.dismiss_editor();
+                        self.show_section(Section::Calendar);
+                        self.select(date);
+                    }
+                    self.bring_forward(window);
+                }
+                CalendarMessage::ShowEvent { event, date } => {
+                    if date.is_valid() {
+                        self.dismiss_editor();
+                        self.show_section(Section::Calendar);
+                        self.select(date);
+                        let occurrence = self.agenda.iter().find(|item| item.event == event);
+                        if let Some(start) = occurrence.map(|item| item.start) {
+                            self.open_event(event, start, date);
+                        }
+                    }
+                    self.bring_forward(window);
+                }
+                CalendarMessage::ShowSection { section } => {
+                    self.show_section(section);
+                    self.bring_forward(window);
+                }
+                CalendarMessage::AppearanceChanged { appearance } => {
+                    self.set_appearance(appearance);
+                }
+                CalendarMessage::RuntimeChanged => self.reload_runtime(),
+                CalendarMessage::RestartTimer { timer } => self.restart_timer(timer),
+            }
+        }
+    }
+
+    fn close(&mut self, window: &SettingsWindow) {
+        self.dismiss_editor();
+        self.dismiss_alarm_editor();
+        // Remembered as it was when last a plain window, not maximized or minimized.
+        if !window.is_minimized() && !window.is_maximized() {
+            let rect = window.window_rect();
+            let place = Some((rect.x, rect.y, rect.width, rect.height));
+            if self.data.settings.window != place {
+                self.data.settings.window = place;
+                self.save();
+            }
+        }
+        self.closing = true;
+        self.press = None;
+        window.request_close();
+    }
+
+    /// The part of the window to redraw, when there is one.
+    fn take_damage(&mut self) -> Option<ScreenRect> {
+        let (w, h, _) = self.size;
+        let (w, h) = (w as i32, h as i32);
+        let pane_x = self.layout.pane.x as i32;
+        Some(match std::mem::take(&mut self.damage) {
+            Damage::Clean => return None,
+            Damage::Pane => ScreenRect::new(pane_x, 0, w - pane_x, h),
+            Damage::Lights => {
+                let r = self.layout.lights.group_rect;
+                ScreenRect::new(
+                    r.x.floor() as i32,
+                    r.y.floor() as i32,
+                    r.right().ceil() as i32 - r.x.floor() as i32,
+                    r.bottom().ceil() as i32 - r.y.floor() as i32,
+                )
+            }
+            Damage::Sidebar => ScreenRect::new(0, 0, (self.layout.pane.x.ceil() as i32).min(w), h),
+            Damage::Full => ScreenRect::new(0, 0, w, h),
+        })
+    }
+
+    /// Draws `rect` of the window into the frame.
+    fn render(&mut self, rect: ScreenRect, backdrop: bool) {
+        let (w, h, _) = self.size;
+        let (w, h) = (w as usize, h as usize);
+        self.frame.resize(w * h, 0);
+        let width = self.layout.grid.width;
+        let slide = self.slide.as_ref().map(|slide| Slide {
+            layout: &slide.layout,
+            page: &slide.page,
+            leaving_dx: (-slide.direction * slide.progress * width).round(),
+            arriving_dx: (slide.direction * (1.0 - slide.progress) * width).round(),
+        });
+        let view = View {
+            state: &self.state,
+            data: &self.data,
+            strings: self.strings,
+            ui: self.ui,
+            period: self.period,
+            page: &self.page,
+            marks: &self.marks,
+            editor: self.editor.as_ref().map(|open| &open.editor),
+            slide,
+            runtime: &self.runtime,
+            alarm_editor: self.alarm_editor.as_ref(),
+        };
+        self.scene.draw(
+            &mut Canvas::new(&mut self.frame, w, h),
+            &self.layout,
+            &view,
+            backdrop,
+            rect,
+        );
+        if let Some(zoom) = &self.zoom {
+            zoom.composite(&mut self.frame, w, rect);
+        }
+    }
+
+    fn paint(&mut self, window: &mut SettingsWindow) {
+        let size = window.client_size_and_dpi();
+        if self.size != size {
+            self.resize(size);
+        }
+        if self.closing || window.is_minimized() {
+            return;
+        }
+        self.step_motion(Instant::now());
+        let Some(rect) = self.take_damage() else {
+            return;
+        };
+        let dark = self.state.dark();
+        if self.host_dark != dark {
+            window.set_dark_mode(dark);
+            self.host_dark = dark;
+        }
+        self.render(rect, window.has_glass_backdrop());
+        let (w, h, _) = self.size;
+        match window.present_rects(w, h, &self.frame, &[rect]) {
+            Ok(()) => self.present_failures = 0,
+            Err(err) => {
+                self.damage = Damage::Full;
+                self.present_failures += 1;
+                if self.present_failures == PRESENT_ATTEMPTS {
+                    eprintln!("presenting Mako Calendar: {err}");
+                    if window.has_glass_backdrop() {
+                        window.request_close();
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_ask(&mut self, window: &mut SettingsWindow, ask: PointerAsk) {
+        if ask.capture {
+            window.capture_pointer();
+        }
+        if ask.release {
+            window.release_pointer();
+        }
+        match ask.chrome {
+            Some(ChromeAction::Close) => self.close(window),
+            Some(ChromeAction::Minimize) => window.minimize(),
+            Some(ChromeAction::ToggleMaximize) => {
+                window.toggle_maximize();
+                self.damage = Damage::Full;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl SettingsWindowHandler for CalendarApp {
+    fn is_drag_area(&self, x: f32, y: f32) -> bool {
+        self.layout.is_drag_area(x, y)
+    }
+
+    fn window_button_at(&self, x: f32, y: f32) -> Option<crate::WindowButtonKind> {
+        let lights = &self.layout.lights;
+        [
+            (lights.close, crate::WindowButtonKind::Close),
+            (lights.minimize, crate::WindowButtonKind::Minimize),
+            (lights.maximize, crate::WindowButtonKind::Maximize),
+        ]
+        .into_iter()
+        .find_map(|(rect, button)| rect.contains(x, y).then_some(button))
+    }
+
+    fn cursor_shape(&self) -> WinCursor {
+        let over_text = |field: EditorField| {
+            self.editor
+                .as_ref()
+                .is_some_and(|open| open.editor.text_field(field).is_some())
+        };
+        match (self.press, self.state.hovered) {
+            (Some(Press::Text(_) | Press::AlarmText(_)), _) => WinCursor::Text,
+            (Some(Press::Block { resize: true, .. }), _) => WinCursor::ResizeNs,
+            (Some(_), _) => WinCursor::Arrow,
+            (_, Some(Hit::Editor(EditorHit::Field(field)))) if over_text(field) => WinCursor::Text,
+            (_, Some(Hit::Alarm(AlarmHit::Field(AlarmField::Time | AlarmField::Label)))) => {
+                WinCursor::Text
+            }
+            (_, Some(Hit::BlockEnd { .. })) => WinCursor::ResizeNs,
+            _ => WinCursor::Arrow,
+        }
+    }
+
+    fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
+        match event {
+            SettingsWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods),
+            SettingsWindowEvent::MouseLeave => self.pointer_left(),
+            SettingsWindowEvent::MouseDown {
+                x,
+                y,
+                button: 0,
+                mods,
+            } => {
+                let ask = self.pressed(x, y, mods, false);
+                self.apply_ask(window, ask);
+            }
+            SettingsWindowEvent::DoubleClick { x, y, mods } => {
+                let ask = self.pressed(x, y, mods, true);
+                self.apply_ask(window, ask);
+            }
+            // The mouse's side buttons turn the page, as in a browser.
+            SettingsWindowEvent::MouseDown { button: 3, .. } if self.editor.is_none() => {
+                self.turn(-1);
+            }
+            SettingsWindowEvent::MouseDown { button: 4, .. } if self.editor.is_none() => {
+                self.turn(1);
+            }
+            SettingsWindowEvent::MouseUp {
+                x, y, button: 0, ..
+            } => {
+                let ask = self.released(x, y);
+                self.apply_ask(window, ask);
+            }
+            SettingsWindowEvent::CaptureLost => self.press_cancelled(),
+            SettingsWindowEvent::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                mods,
+            } => {
+                if delta_x != 0.0 {
+                    self.wheel(x, y, delta_x, true);
+                } else if mods.shift {
+                    self.wheel(x, y, -delta_y, true);
+                } else {
+                    self.wheel(x, y, delta_y, false);
+                }
+            }
+            SettingsWindowEvent::KeyDown { vk, mods } => self.key(vk, mods),
+            SettingsWindowEvent::Char(ch) => self.typed(ch),
+            SettingsWindowEvent::SystemThemeChanged(dark) => {
+                self.state.os_dark = dark;
+                self.damage = Damage::Full;
+            }
+            SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
+            SettingsWindowEvent::WallpaperChanged => self.wallpaper.load(window.wake_handle()),
+            SettingsWindowEvent::FocusChanged(focused) => {
+                if focused {
+                    self.refresh_today();
+                } else {
+                    window.release_pointer();
+                    self.press_cancelled();
+                }
+                self.set_focused(focused);
+                // Focus rings and the caret show only in the active window.
+                if self.state.keyboard_focus.is_some() || self.editor.is_some() {
+                    self.damage = Damage::Full;
+                }
+            }
+            SettingsWindowEvent::PaintRequested => {
+                self.refresh_today();
+                self.damage = Damage::Full;
+            }
+            SettingsWindowEvent::Resized { .. } => {
+                if !window.has_glass_backdrop() {
+                    self.present_failures = 0;
+                }
+                self.damage = Damage::Full;
+            }
+            SettingsWindowEvent::AnimationTick => self.paint(window),
+            SettingsWindowEvent::WorkerWake => self.handle_inbox(window),
+            SettingsWindowEvent::CloseRequested => self.close(window),
+            _ => {}
+        }
+        self.update_watch(window.is_minimized());
+        window.set_animating(self.needs_frame(window.is_minimized()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shell_core::calendar::{Alarm, Event, Repeat, RepeatUnit, WeekdaySet, occurrences};
+
+    const TODAY: Date = Date::new(2026, 12, 7);
+    const NO_MODS: WinModifiers = WinModifiers {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
+    const CTRL: WinModifiers = WinModifiers {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+
+    /// Half past ten on the morning of `TODAY`.
+    fn fixed_clock() -> (Date, TimeOfDay) {
+        (TODAY, TimeOfDay::new(10, 30))
+    }
+
+    fn app_with(events: &[(&str, Date, u8)]) -> CalendarApp {
+        let mut data = CalendarData::default();
+        data.ensure_calendars(&[
+            ("Pessoal", 0xFF_0A84FF),
+            ("Trabalho", 0xFF_AF52DE),
+            ("Família", 0xFF_34C759),
+        ]);
+        for &(title, day, hour) in events {
+            let id = data.new_id();
+            data.events.push(Event {
+                id,
+                calendar: data.calendars[0].id,
+                title: title.into(),
+                start: day.at(hour, 0),
+                end: day.at(hour + 1, 0),
+                ..Event::default()
+            });
+        }
+        CalendarApp::new(
+            data,
+            None,
+            Appearance::default(),
+            false,
+            (Language::PtBr, true),
+            (1040, 700, 1.0),
+            fixed_clock,
+            &Win32FontSource.load_ui_fonts(),
+        )
+    }
+
+    fn center(rect: shell_ui::RectF) -> (f32, f32) {
+        (rect.center_x(), rect.center_y())
+    }
+
+    fn click(app: &mut CalendarApp, (x, y): (f32, f32)) {
+        app.pointer_moved(x, y, NO_MODS);
+        app.pressed(x, y, NO_MODS, false);
+        app.released(x, y);
+    }
+
+    /// Presses at `from`, moves through the middle to `to` and lets go there.
+    fn drag(app: &mut CalendarApp, from: (f32, f32), to: (f32, f32)) {
+        app.pointer_moved(from.0, from.1, NO_MODS);
+        app.pressed(from.0, from.1, NO_MODS, false);
+        app.pointer_moved((from.0 + to.0) * 0.5, (from.1 + to.1) * 0.5, NO_MODS);
+        app.pointer_moved(to.0, to.1, NO_MODS);
+        app.released(to.0, to.1);
+    }
+
+    fn type_text(app: &mut CalendarApp, text: &str) {
+        for ch in text.chars() {
+            app.typed(ch);
+        }
+    }
+
+    /// Runs the springs until nothing asks for a frame; returns how many frames it took.
+    fn settle(app: &mut CalendarApp) -> usize {
+        let start = Instant::now();
+        let mut frames = 0;
+        while app.needs_frame(false) && frames < 600 {
+            frames += 1;
+            app.step_motion(start + Duration::from_millis(8 * frames as u64));
+            app.take_damage();
+        }
+        frames
+    }
+
+    #[test]
+    fn a_window_closed_on_a_monitor_that_is_gone_opens_on_the_primary() {
+        let primary = MonitorMetrics {
+            screen_rect: ScreenRect::new(0, 0, 1920, 1080),
+            work_area: ScreenRect::new(0, 0, 1920, 1040),
+            dpi_scale: 1.0,
+        };
+        let areas = [primary.work_area];
+        let centred = ScreenRect::new(440, 170, 1040, 700);
+        assert_eq!(opening_rect(None, &areas, primary), centred);
+        let kept = (200, 120, 1200, 760);
+        assert_eq!(
+            opening_rect(Some(kept), &areas, primary),
+            ScreenRect::new(200, 120, 1200, 760)
+        );
+        // Left on a second monitor that is no longer there, or dragged off the top.
+        assert_eq!(
+            opening_rect(Some((2400, 100, 1200, 760)), &areas, primary),
+            centred
+        );
+        assert_eq!(
+            opening_rect(Some((200, -400, 1200, 760)), &areas, primary),
+            centred
+        );
+        // A scaled display gets the same size in DIPs, and never more than its work area.
+        let scaled = MonitorMetrics {
+            dpi_scale: 1.5,
+            ..primary
+        };
+        let rect = opening_rect(None, &areas, scaled);
+        assert_eq!((rect.width, rect.height), (1560, 1020));
+    }
+
+    #[test]
+    fn clicking_a_day_selects_it_and_a_double_click_makes_an_event_there() {
+        let mut app = app_with(&[]);
+        let day = Date::new(2026, 12, 16);
+        let cell = center(app.layout.cell(day).unwrap());
+        click(&mut app, cell);
+        assert_eq!(app.state.selected, day);
+        assert!(app.editor.is_none());
+        // The second press of a double click opens the editor on that day.
+        app.pressed(cell.0, cell.1, NO_MODS, true);
+        app.released(cell.0, cell.1);
+        let open = app.editor.as_ref().expect("the editor is open");
+        assert_eq!((open.anchor, open.editor.start), (day, day.at(9, 0)));
+        assert!(app.layout.editor.is_some());
+
+        type_text(&mut app, "Reunião");
+        app.key(vk::ENTER, NO_MODS);
+        assert!(app.editor.is_none() && app.layout.editor.is_none());
+        let event = app.data.events.last().unwrap();
+        assert_eq!(
+            (event.title.as_str(), event.start),
+            ("Reunião", day.at(9, 0))
+        );
+        // It shows on the page and in the day's agenda.
+        assert_eq!(app.layout.chips.len(), 1);
+        assert_eq!(app.agenda.len(), 1);
+    }
+
+    #[test]
+    fn a_click_outside_the_editor_keeps_what_was_typed_and_drops_an_untouched_new_event() {
+        let mut app = app_with(&[]);
+        app.key(KEY_N, CTRL);
+        assert!(app.editor.is_some());
+        let outside = center(app.layout.today);
+        click(&mut app, outside);
+        assert!(app.editor.is_none());
+        assert!(
+            app.data.events.is_empty(),
+            "nothing was typed: no event is made"
+        );
+        // The click only put the editor away: Today was not pressed through it.
+        app.key(KEY_N, CTRL);
+        type_text(&mut app, "Almoço");
+        click(&mut app, outside);
+        assert!(app.editor.is_none());
+        assert_eq!(app.data.events.len(), 1);
+        assert_eq!(app.data.events[0].title, "Almoço");
+        // Escape drops the edit.
+        app.key(KEY_N, CTRL);
+        type_text(&mut app, "Outro");
+        app.key(vk::ESCAPE, NO_MODS);
+        assert_eq!(app.data.events.len(), 1);
+    }
+
+    #[test]
+    fn an_event_opens_on_a_click_and_moves_when_dragged_to_another_day() {
+        let mut app = app_with(&[("Dentista", TODAY, 15)]);
+        let id = app.data.events[0].id;
+        let chip = center(app.layout.chips[0].rect);
+        click(&mut app, chip);
+        let open = app.editor.as_ref().expect("a click opens the event");
+        assert_eq!(open.editor.id, Some(id));
+        assert_eq!(open.editor.title.text(), "Dentista");
+        app.key(vk::ESCAPE, NO_MODS);
+
+        let target = Date::new(2026, 12, 10);
+        let to = center(app.layout.cell(target).unwrap());
+        let chip = center(app.layout.chips[0].rect);
+        app.pointer_moved(chip.0, chip.1, NO_MODS);
+        assert!(app.pressed(chip.0, chip.1, NO_MODS, false).capture);
+        // A twitch of the hand is not a drag.
+        app.pointer_moved(chip.0 + 2.0, chip.1 + 1.0, NO_MODS);
+        assert!(app.state.drag.is_none());
+        app.pointer_moved(to.0, to.1, NO_MODS);
+        assert_eq!(app.state.drag.map(|drag| drag.target), Some(Some(target)));
+        assert!(app.released(to.0, to.1).release);
+        assert!(app.state.drag.is_none() && app.editor.is_none());
+        let event = &app.data.events[0];
+        assert_eq!(
+            (event.start, event.end),
+            (target.at(15, 0), target.at(16, 0))
+        );
+        assert_eq!(app.state.selected, target);
+    }
+
+    #[test]
+    fn dragging_a_repeating_event_moves_the_whole_series() {
+        let mut app = app_with(&[("Aula", TODAY, 8)]);
+        app.data.events[0].repeat = Repeat::every(RepeatUnit::Week);
+        app.data.events[0].skipped = vec![Date::new(2026, 12, 21)];
+        app.refresh();
+        // Dragged from its second occurrence (the 14th) to the next day.
+        let from = Date::new(2026, 12, 14);
+        let chip = app
+            .layout
+            .chips
+            .iter()
+            .find(|chip| chip.first_day == from)
+            .map(|chip| center(chip.rect))
+            .unwrap();
+        let to = center(app.layout.cell(from.add_days(1)).unwrap());
+        app.pressed(chip.0, chip.1, NO_MODS, false);
+        app.pointer_moved(to.0, to.1, NO_MODS);
+        app.released(to.0, to.1);
+        let event = &app.data.events[0];
+        assert_eq!(event.start, TODAY.add_days(1).at(8, 0));
+        assert_eq!(event.skipped, vec![Date::new(2026, 12, 22)]);
+        let days: Vec<Date> = occurrences(event, TODAY.midnight(), TODAY.add_days(20).midnight())
+            .iter()
+            .map(|occurrence| occurrence.start.date)
+            .collect();
+        assert_eq!(days, vec![Date::new(2026, 12, 8), Date::new(2026, 12, 15)]);
+    }
+
+    #[test]
+    fn turning_the_month_slides_the_page_and_settles_to_no_frames() {
+        let mut app = app_with(&[]);
+        app.take_damage();
+        settle(&mut app);
+        assert!(!app.needs_frame(false), "idle: nothing asks for a frame");
+
+        let forward = center(app.layout.nav_forward);
+        click(&mut app, forward);
+        assert_eq!(app.period, Date::new(2027, 1, 1));
+        assert_eq!(app.page.month, app.period);
+        assert_eq!(
+            app.state.selected, TODAY,
+            "turning the page keeps the selected day"
+        );
+        let slide = app.slide.as_ref().expect("the old page slides out");
+        assert_eq!(
+            (slide.page.month, slide.direction),
+            (Date::new(2026, 12, 1), 1.0)
+        );
+        let frames = settle(&mut app);
+        assert!(app.slide.is_none(), "the slide ends within {frames} frames");
+        assert!(
+            (20..200).contains(&frames),
+            "a short slide, not a jump: {frames}"
+        );
+        assert!(!app.needs_frame(false));
+
+        // The keyboard, the wheel and Today turn it too.
+        app.key(vk::PAGE_UP, NO_MODS);
+        assert_eq!(app.period, Date::new(2026, 12, 1));
+        assert_eq!(app.slide.as_ref().map(|slide| slide.direction), Some(-1.0));
+        let grid = center(app.layout.grid);
+        app.wheel(grid.0, grid.1, -1.0, false);
+        assert_eq!(app.period, Date::new(2027, 1, 1));
+        app.key(KEY_T, NO_MODS);
+        assert_eq!(
+            (app.period, app.state.selected),
+            (Date::new(2026, 12, 1), TODAY)
+        );
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn arrows_move_the_selected_day_across_months_and_enter_opens_its_event() {
+        let mut app = app_with(&[("Voo", Date::new(2027, 1, 2), 6)]);
+        app.key(vk::RIGHT, NO_MODS);
+        assert_eq!(app.state.selected, Date::new(2026, 12, 8));
+        for _ in 0..3 {
+            app.key(vk::DOWN, NO_MODS);
+        }
+        assert_eq!(app.state.selected, Date::new(2026, 12, 29));
+        app.key(vk::DOWN, NO_MODS);
+        // Into January: the page follows the day.
+        assert_eq!(app.state.selected, Date::new(2027, 1, 5));
+        assert_eq!(app.period, Date::new(2027, 1, 1));
+        for _ in 0..3 {
+            app.key(vk::LEFT, NO_MODS);
+        }
+        assert_eq!(app.agenda.len(), 1);
+        app.key(vk::ENTER, NO_MODS);
+        let open = app.editor.as_ref().expect("Enter opens the day's event");
+        assert_eq!(open.editor.title.text(), "Voo");
+        // With the editor open, arrows belong to it.
+        app.key(vk::DOWN, NO_MODS);
+        assert_eq!(app.state.selected, Date::new(2027, 1, 2));
+    }
+
+    #[test]
+    fn tab_walks_the_controls_and_enter_presses_the_focused_one() {
+        let mut app = app_with(&[("Dentista", TODAY, 15)]);
+        app.key(vk::TAB, NO_MODS);
+        assert_eq!(app.state.keyboard_focus, Some(Hit::Add));
+        app.key(vk::TAB, NO_MODS);
+        // The views, finest first.
+        assert_eq!(app.state.keyboard_focus, Some(Hit::View(CalendarView::Day)));
+        // On to the calendars: Space hides the first, and its event leaves the page.
+        for _ in 0..7 {
+            app.key(vk::TAB, NO_MODS);
+        }
+        let first = app.data.calendars[0].id;
+        assert_eq!(app.state.keyboard_focus, Some(Hit::CalendarToggle(first)));
+        app.key(vk::SPACE, NO_MODS);
+        assert!(!app.data.calendars[0].visible);
+        assert!(app.layout.chips.is_empty() && app.agenda.is_empty());
+        app.key(vk::SPACE, NO_MODS);
+        assert_eq!(app.layout.chips.len(), 1);
+        // Shift+Tab from the first stop wraps to the last: the agenda's row.
+        app.key(vk::ESCAPE, NO_MODS);
+        assert_eq!(app.state.keyboard_focus, None);
+        app.key(
+            vk::TAB,
+            WinModifiers {
+                shift: true,
+                ..NO_MODS
+            },
+        );
+        let id = app.data.events[0].id;
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::Agenda {
+                event: id,
+                start: TODAY.at(15, 0),
+            })
+        );
+        app.key(vk::DELETE, NO_MODS);
+        assert!(app.data.events.is_empty());
+        assert_eq!(app.state.keyboard_focus, None);
+    }
+
+    #[test]
+    fn the_editor_takes_clicks_on_its_fields_and_its_switch_settles() {
+        let mut app = app_with(&[]);
+        app.key(KEY_N, CTRL);
+        // Made today, a new event starts on the next full hour.
+        assert_eq!(app.editor.as_ref().unwrap().editor.start, TODAY.at(11, 0));
+        type_text(&mut app, "Viagem");
+        let card = app.layout.editor.clone().unwrap();
+        // A click on the switch flips "all day"; the times leave the card.
+        let switch = center(card.field(EditorField::AllDay).unwrap());
+        app.pointer_moved(switch.0, switch.1, NO_MODS);
+        assert!(app.pressed(switch.0, switch.1, NO_MODS, false).capture);
+        assert!(app.released(switch.0, switch.1).release);
+        assert!(app.editor.as_ref().unwrap().editor.all_day);
+        assert!(
+            app.layout
+                .editor
+                .as_ref()
+                .unwrap()
+                .field(EditorField::StartTime)
+                .is_none()
+        );
+        assert!(app.needs_frame(false), "the knob slides over");
+        settle(&mut app);
+        assert!(!app.needs_frame(false), "and stops");
+
+        // The chooser's two ends step back and forth.
+        let card = app.layout.editor.clone().unwrap();
+        let repeat = card.field(EditorField::Repeat).unwrap();
+        click(&mut app, (repeat.right() - 6.0, repeat.center_y()));
+        assert_eq!(app.editor.as_ref().unwrap().editor.repeat, RepeatUnit::Day);
+        click(&mut app, (repeat.x + 6.0, repeat.center_y()));
+        assert_eq!(
+            app.editor.as_ref().unwrap().editor.repeat,
+            RepeatUnit::Never
+        );
+        // The wheel over a date steps it by a day.
+        let date = center(card.field(EditorField::EndDate).unwrap());
+        app.wheel(date.0, date.1, 1.0, false);
+        let editor = &app.editor.as_ref().unwrap().editor;
+        assert_eq!(editor.end.date, editor.start.date.add_days(1));
+
+        // A click in the title puts the caret there; Save writes a two-day event.
+        let title = card.field(EditorField::Title).unwrap();
+        click(&mut app, (title.right() - 8.0, title.center_y()));
+        assert_eq!(
+            app.editor.as_ref().unwrap().editor.focus,
+            EditorField::Title
+        );
+        type_text(&mut app, "!");
+        let save = center(card.field(EditorField::Save).unwrap());
+        click(&mut app, save);
+        assert!(app.editor.is_none());
+        let event = &app.data.events[0];
+        assert_eq!(event.title, "Viagem!");
+        assert!(event.all_day);
+        assert_eq!(event.start.minutes_until(event.end), 2 * 24 * 60);
+    }
+
+    #[test]
+    fn deleting_one_day_of_a_repeating_event_asks_which_and_keeps_the_rest() {
+        let mut app = app_with(&[("Aula", TODAY, 8)]);
+        app.data.events[0].repeat = Repeat::every(RepeatUnit::Day);
+        app.refresh();
+        let id = app.data.events[0].id;
+        app.open_event(id, TODAY.at(8, 0), TODAY);
+        let card = app.layout.editor.clone().unwrap();
+        click(&mut app, center(card.field(EditorField::Delete).unwrap()));
+        let card = app
+            .layout
+            .editor
+            .clone()
+            .expect("the question is asked on the card");
+        assert!(card.prompt.is_some());
+        click(
+            &mut app,
+            center(card.field(EditorField::DeleteThis).unwrap()),
+        );
+        assert!(app.editor.is_none());
+        assert_eq!(app.data.events[0].skipped, vec![TODAY]);
+        assert!(app.agenda.is_empty(), "today's lesson is gone");
+        app.select(TODAY.add_days(1));
+        assert_eq!(app.agenda.len(), 1, "tomorrow's is still there");
+    }
+
+    #[test]
+    fn the_small_month_turns_on_its_own_and_picks_days() {
+        let mut app = app_with(&[]);
+        let next = center(app.layout.mini.next);
+        click(&mut app, next);
+        assert_eq!(app.mini, Date::new(2027, 1, 1));
+        assert_eq!(app.period, Date::new(2026, 12, 1), "the page stays put");
+        let (day, rect) = app.layout.mini.days[10];
+        click(&mut app, center(rect));
+        assert_eq!(app.state.selected, day);
+        assert_eq!(
+            (app.period, app.mini),
+            (day.first_of_month(), day.first_of_month())
+        );
+    }
+
+    #[test]
+    fn hover_marks_only_the_side_it_is_on_and_leaves_nothing_to_draw_at_rest() {
+        let mut app = app_with(&[]);
+        app.take_damage();
+        let row = center(app.layout.calendar_rows[0].rect);
+        app.pointer_moved(row.0, row.1, NO_MODS);
+        assert_eq!(app.damage, Damage::Sidebar);
+        app.take_damage();
+        let cell = center(app.layout.cell(TODAY).unwrap());
+        app.pointer_moved(cell.0, cell.1, NO_MODS);
+        assert_eq!(
+            app.damage,
+            Damage::Full,
+            "left the sidebar, entered the page"
+        );
+        app.take_damage();
+        app.pointer_moved(cell.0 + 1.0, cell.1, NO_MODS);
+        assert_eq!(app.damage, Damage::Clean, "same day: nothing to redraw");
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn ctrl_numbers_change_the_view_with_a_zoom_that_settles_to_no_frames() {
+        let mut app = app_with(&[("Dentista", TODAY, 15)]);
+        app.render(ScreenRect::new(0, 0, 1040, 700), false);
+        app.key(KEY_1 + 1, CTRL);
+        assert_eq!(app.state.view, CalendarView::Week);
+        assert_eq!(app.period, Date::new(2026, 12, 6));
+        assert!(app.zoom.is_some(), "the month zooms into the week");
+        assert!(!app.layout.has_agenda, "the week takes the agenda's room");
+        let timeline = app.layout.timeline.as_ref().expect("the hours");
+        assert_eq!(timeline.columns[1].0, TODAY);
+        let frames = settle(&mut app);
+        assert!(app.zoom.is_none(), "the zoom ends within {frames} frames");
+        assert!((10..300).contains(&frames), "a zoom, not a jump: {frames}");
+        assert!(!app.needs_frame(false));
+        // On to the day and the year, and back to the month; the view is kept for next time.
+        app.key(KEY_1, CTRL);
+        assert_eq!((app.state.view, app.period), (CalendarView::Day, TODAY));
+        assert!(app.layout.has_agenda);
+        app.key(KEY_1 + 3, CTRL);
+        assert_eq!(
+            (app.state.view, app.period),
+            (CalendarView::Year, Date::new(2026, 1, 1))
+        );
+        assert_eq!(app.data.settings.view, CalendarView::Year);
+        assert!(app.layout.year.is_some() && app.layout.timeline.is_none());
+        app.key(KEY_1 + 2, CTRL);
+        assert_eq!(
+            (app.state.view, app.period, app.state.selected),
+            (CalendarView::Month, Date::new(2026, 12, 1), TODAY)
+        );
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn the_week_turns_by_seven_days_and_takes_the_selected_day_along() {
+        let mut app = app_with(&[]);
+        app.key(KEY_1 + 1, CTRL);
+        settle(&mut app);
+        let at = center(app.layout.nav_forward);
+        click(&mut app, at);
+        assert_eq!(
+            (app.state.selected, app.period),
+            (TODAY.add_days(7), Date::new(2026, 12, 13))
+        );
+        assert_eq!(app.slide.as_ref().map(|slide| slide.direction), Some(1.0));
+        settle(&mut app);
+        // The arrows move the day; past the week's end the page follows.
+        for _ in 0..6 {
+            app.key(vk::RIGHT, NO_MODS);
+        }
+        assert_eq!(
+            (app.state.selected, app.period),
+            (Date::new(2026, 12, 20), Date::new(2026, 12, 20))
+        );
+        // A sideways wheel turns the week back; Up and Down scroll the hours.
+        let hours = center(app.layout.timeline.as_ref().unwrap().view);
+        app.wheel(hours.0, hours.1, -1.0, true);
+        assert_eq!(app.period, Date::new(2026, 12, 13));
+        let before = app.hours_scroll;
+        app.key(vk::DOWN, NO_MODS);
+        assert_eq!(app.hours_scroll, before + timeline::HOUR_H);
+        // T comes back to today, its hours a little before now.
+        app.key(KEY_T, NO_MODS);
+        assert_eq!(
+            (app.period, app.state.selected),
+            (Date::new(2026, 12, 6), TODAY)
+        );
+        assert_eq!(app.hours_scroll, scroll_to_minute(9 * 60));
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn dragging_a_block_moves_it_by_quarter_hours_and_its_lower_edge_moves_its_end() {
+        let mut app = app_with(&[("Dentista", TODAY, 15)]);
+        app.key(KEY_1 + 1, CTRL);
+        settle(&mut app);
+        app.hours_scroll = scroll_to_minute(12 * 60);
+        app.update_layout();
+        let id = app.data.events[0].id;
+        let hour = timeline::HOUR_H;
+        let timeline = app.layout.timeline.as_ref().unwrap();
+        let block = timeline.block(id, TODAY.at(15, 0)).unwrap();
+        let tuesday = timeline.column(TODAY.add_days(1)).unwrap();
+        // An hour and a bit later, on the next day: it lands on the quarter hour.
+        let from = (block.center_x(), block.y + 10.0);
+        drag(&mut app, from, (tuesday.center_x(), from.1 + hour + 5.0));
+        let tue = TODAY.add_days(1);
+        let event = app.data.event(id).unwrap();
+        assert_eq!((event.start, event.end), (tue.at(16, 0), tue.at(17, 0)));
+        assert_eq!(app.state.selected, tue);
+        assert!(app.state.time_drag.is_none() && app.press.is_none());
+
+        // Its lower edge, pulled half an hour down, makes it end later.
+        let block = app
+            .layout
+            .timeline
+            .as_ref()
+            .unwrap()
+            .block(id, tue.at(16, 0))
+            .unwrap();
+        let edge = (block.center_x(), block.bottom() - 2.0);
+        assert!(matches!(
+            app.layout.hit(edge.0, edge.1),
+            Some(Hit::BlockEnd { .. })
+        ));
+        drag(&mut app, edge, (edge.0, edge.1 + hour * 0.5));
+        let event = app.data.event(id).unwrap();
+        assert_eq!((event.start, event.end), (tue.at(16, 0), tue.at(17, 30)));
+        // Pulled above its start, it keeps a quarter of an hour.
+        let block = app
+            .layout
+            .timeline
+            .as_ref()
+            .unwrap()
+            .block(id, tue.at(16, 0))
+            .unwrap();
+        let edge = (block.center_x(), block.bottom() - 2.0);
+        drag(&mut app, edge, (edge.0, block.y - 3.0 * hour));
+        let event = app.data.event(id).unwrap();
+        assert_eq!((event.start, event.end), (tue.at(16, 0), tue.at(16, 15)));
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn a_double_click_on_an_empty_half_hour_makes_an_event_there_and_only_there() {
+        let mut app = app_with(&[]);
+        app.key(KEY_1, CTRL);
+        settle(&mut app);
+        let at = center(app.layout.today);
+        click(&mut app, at);
+        let timeline = app.layout.timeline.as_ref().unwrap();
+        let column = timeline.columns[0].1;
+        let slot = (column.center_x(), timeline.y_of(11.0 * 60.0 + 40.0));
+        assert_eq!(
+            app.layout.hit(slot.0, slot.1),
+            Some(Hit::Slot(TODAY.at(11, 30)))
+        );
+        // The first press after a click on Today is not the second of a double click.
+        app.pressed(slot.0, slot.1, NO_MODS, true);
+        app.released(slot.0, slot.1);
+        assert!(app.editor.is_none());
+        app.pressed(slot.0, slot.1, NO_MODS, true);
+        app.released(slot.0, slot.1);
+        let open = app
+            .editor
+            .as_ref()
+            .expect("the double click makes an event");
+        assert_eq!(
+            (open.editor.id, open.editor.start, open.editor.all_day),
+            (None, TODAY.at(11, 30), false)
+        );
+        // In the strip above the hours, it makes one that lasts all day.
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.editor.is_none());
+        let strip = center(app.layout.timeline.as_ref().unwrap().strip_cells[0].1);
+        app.pressed(strip.0, strip.1, NO_MODS, false);
+        app.released(strip.0, strip.1);
+        app.pressed(strip.0, strip.1, NO_MODS, true);
+        app.released(strip.0, strip.1);
+        let open = app.editor.as_ref().expect("an all-day event");
+        assert!(open.editor.all_day && open.editor.start.date == TODAY);
+    }
+
+    #[test]
+    fn the_year_leads_to_a_month_by_its_name_and_to_a_day_by_its_number() {
+        let mut app = app_with(&[("Dentista", TODAY, 15)]);
+        app.key(KEY_1 + 3, CTRL);
+        settle(&mut app);
+        let year = app.layout.year.as_ref().unwrap();
+        assert_eq!(year.mark(TODAY), Some(0xFF_0A84FF));
+        let march = year.month(Date::new(2026, 3, 1)).unwrap().title;
+        click(&mut app, (march.x + 10.0, march.center_y()));
+        assert_eq!(
+            (app.state.view, app.period, app.state.selected),
+            (CalendarView::Month, Date::new(2026, 3, 1), TODAY)
+        );
+        app.key(KEY_1 + 3, CTRL);
+        settle(&mut app);
+        let day = Date::new(2026, 5, 14);
+        let rect = app.layout.year.as_ref().unwrap().day(day).unwrap();
+        click(&mut app, center(rect));
+        assert_eq!(
+            (app.state.view, app.period, app.state.selected),
+            (CalendarView::Day, day, day)
+        );
+        // The year turns a whole year at a time, the selected day staying.
+        app.key(KEY_1 + 3, CTRL);
+        let at = center(app.layout.nav_forward);
+        click(&mut app, at);
+        assert_eq!(
+            (app.period, app.state.selected),
+            (Date::new(2027, 1, 1), day)
+        );
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn the_clock_wakes_each_minute_only_while_todays_hours_are_on_show() {
+        let mut app = app_with(&[]);
+        app.update_watch(false);
+        assert!(!app.minute_ticks, "the month has no line for now");
+        app.key(KEY_1 + 1, CTRL);
+        app.update_watch(false);
+        assert!(app.minute_ticks, "this week shows now");
+        app.update_watch(true);
+        assert!(!app.minute_ticks, "minimized, nothing ticks");
+        app.update_watch(false);
+        let at = center(app.layout.nav_forward);
+        click(&mut app, at);
+        app.update_watch(false);
+        assert!(!app.minute_ticks, "next week has no now");
+        // While it shows, a minute later redraws the page and nothing else.
+        app.key(KEY_T, NO_MODS);
+        settle(&mut app);
+        app.take_damage();
+        app.state.now = TimeOfDay::new(10, 29);
+        app.refresh_today();
+        assert_eq!(app.damage, Damage::Pane);
+    }
+
+    /// Adds an alarm to the app's data, armed at nine this morning.
+    fn add_alarm(
+        app: &mut CalendarApp,
+        label: &str,
+        time: (u8, u8),
+        days: WeekdaySet,
+        enabled: bool,
+    ) -> ItemId {
+        let id = app.data.new_id();
+        app.data.alarms.push(Alarm {
+            id,
+            label: label.into(),
+            time: TimeOfDay::new(time.0, time.1),
+            days,
+            enabled,
+            armed_at: TODAY.at(9, 0),
+            ..Alarm::default()
+        });
+        app.update_layout();
+        id
+    }
+
+    fn show_alarms(app: &mut CalendarApp) {
+        let row = center(app.layout.section_rows[1].rect);
+        click(app, row);
+        assert_eq!(app.section, Section::Alarms);
+    }
+
+    #[test]
+    fn the_alarm_editor_makes_an_alarm_that_the_list_shows_and_its_switch_turns_off() {
+        let mut app = app_with(&[]);
+        show_alarms(&mut app);
+        let list = app.layout.alarms.as_ref().unwrap();
+        assert!(list.empty.is_some() && list.rows.is_empty());
+        assert_eq!(app.layout.focus_order(), vec![Hit::Add]);
+
+        let add = center(app.layout.add);
+        click(&mut app, add);
+        let editor = app.alarm_editor.as_ref().unwrap();
+        // Made at half past ten, a new alarm rings at the next five minutes.
+        assert_eq!(editor.value, TimeOfDay::new(10, 35));
+        assert_eq!(editor.focus, AlarmField::Time);
+        let card = app.layout.alarms.as_ref().unwrap().editor.clone().unwrap();
+
+        // The time takes what is typed over it.
+        type_text(&mut app, "6:45");
+        let label = card.field(AlarmField::Label).unwrap();
+        click(&mut app, (label.x + 10.0, label.center_y()));
+        assert_eq!(app.alarm_editor.as_ref().unwrap().focus, AlarmField::Label);
+        assert_eq!(
+            app.alarm_editor.as_ref().unwrap().value,
+            TimeOfDay::new(6, 45)
+        );
+        type_text(&mut app, "Acordar");
+        for day in [Weekday::Monday, Weekday::Wednesday] {
+            let at = center(card.field(AlarmField::Day(day)).unwrap());
+            click(&mut app, at);
+        }
+        // The sound's two ends step it; the snooze switch slides and stops.
+        let sound = card.field(AlarmField::Sound).unwrap();
+        click(&mut app, (sound.right() - 6.0, sound.center_y()));
+        click(&mut app, (sound.right() - 6.0, sound.center_y()));
+        click(&mut app, (sound.x + 6.0, sound.center_y()));
+        let snooze = center(card.field(AlarmField::Snooze).unwrap());
+        app.pointer_moved(snooze.0, snooze.1, NO_MODS);
+        assert!(app.pressed(snooze.0, snooze.1, NO_MODS, false).capture);
+        assert!(app.released(snooze.0, snooze.1).release);
+        assert!(!app.alarm_editor.as_ref().unwrap().snooze);
+        assert!(app.needs_frame(false), "the knob slides over");
+        settle(&mut app);
+        assert!(!app.needs_frame(false), "and stops");
+
+        let save = center(card.field(AlarmField::Save).unwrap());
+        click(&mut app, save);
+        assert!(app.alarm_editor.is_none());
+        let alarm = app.data.alarms[0].clone();
+        assert_eq!(alarm.label, "Acordar");
+        assert_eq!(alarm.time, TimeOfDay::new(6, 45));
+        assert_eq!(
+            alarm.days,
+            WeekdaySet::EMPTY
+                .toggled(Weekday::Monday)
+                .toggled(Weekday::Wednesday)
+        );
+        assert_eq!((alarm.sound, alarm.snooze), (2, false));
+        assert!(alarm.enabled);
+        assert_eq!(alarm.armed_at, TODAY.at(10, 30));
+        let row = app.layout.alarms.as_ref().unwrap().rows[0];
+        assert_eq!(row.id, alarm.id);
+
+        // Its switch turns it off and back on, and the knob comes to rest each time.
+        click(&mut app, center(row.switch));
+        assert!(!app.data.alarms[0].enabled);
+        assert!(app.needs_frame(false));
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+        click(&mut app, center(row.switch));
+        assert!(app.data.alarms[0].enabled);
+        settle(&mut app);
+
+        // A click on the card opens it; a click outside with nothing changed leaves it be.
+        app.data.alarms[0].enabled = false;
+        click(&mut app, (row.rect.x + 30.0, row.rect.center_y()));
+        assert_eq!(app.alarm_editor.as_ref().unwrap().id, Some(alarm.id));
+        let pane = app.layout.pane;
+        click(&mut app, (pane.x + 4.0, pane.bottom() - 4.0));
+        assert!(app.alarm_editor.is_none());
+        assert!(!app.data.alarms[0].enabled, "an untouched alarm stays off");
+    }
+
+    #[test]
+    fn the_keyboard_walks_the_alarms_opens_one_and_deletes_another() {
+        let mut app = app_with(&[]);
+        let first = add_alarm(&mut app, "Acordar", (6, 45), WeekdaySet::WEEKDAYS, true);
+        let second = add_alarm(&mut app, "", (8, 30), WeekdaySet::WEEKENDS, true);
+        show_alarms(&mut app);
+        assert_eq!(
+            app.layout.focus_order(),
+            vec![
+                Hit::Add,
+                Hit::Alarm(AlarmHit::Row(first)),
+                Hit::Alarm(AlarmHit::Switch(first)),
+                Hit::Alarm(AlarmHit::Row(second)),
+                Hit::Alarm(AlarmHit::Switch(second)),
+            ]
+        );
+        app.key(vk::DOWN, NO_MODS);
+        app.key(vk::DOWN, NO_MODS);
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::Alarm(AlarmHit::Row(second)))
+        );
+        // Space on a switch flips it.
+        app.key(vk::TAB, NO_MODS);
+        app.key(vk::SPACE, NO_MODS);
+        assert!(!app.data.alarm(second).unwrap().enabled);
+        // Enter on a card opens it; Up and Enter in the editor change and save it.
+        app.key(vk::UP, NO_MODS);
+        app.key(vk::UP, NO_MODS);
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::Alarm(AlarmHit::Row(first)))
+        );
+        app.key(vk::ENTER, NO_MODS);
+        assert_eq!(app.alarm_editor.as_ref().unwrap().id, Some(first));
+        app.key(vk::UP, NO_MODS);
+        app.key(vk::ENTER, NO_MODS);
+        assert!(app.alarm_editor.is_none());
+        assert_eq!(app.data.alarm(first).unwrap().time, TimeOfDay::new(6, 50));
+        // Delete takes the focused alarm away.
+        app.key(vk::DOWN, NO_MODS);
+        app.key(vk::DOWN, NO_MODS);
+        app.key(vk::DELETE, NO_MODS);
+        assert!(app.data.alarm(second).is_none());
+        assert_eq!(app.layout.alarms.as_ref().unwrap().rows.len(), 1);
+        // Ctrl+N opens a new one; Esc makes nothing.
+        app.key(KEY_N, CTRL);
+        assert!(app.alarm_editor.as_ref().unwrap().id.is_none());
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.alarm_editor.is_none());
+        assert_eq!(app.data.alarms.len(), 1);
+    }
+
+    #[test]
+    fn a_one_time_alarm_that_rang_is_off_and_the_list_ticks_only_with_one_ahead() {
+        let mut app = app_with(&[]);
+        let once = add_alarm(&mut app, "Remédio", (9, 15), WeekdaySet::EMPTY, true);
+        show_alarms(&mut app);
+        app.update_watch(false);
+        assert!(app.minute_ticks, "\"rings in\" counts down");
+
+        // The shell rang it: the file says so, and the app reads it when told.
+        let dir = std::env::temp_dir().join(format!("mako-alarms-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(store::RUNTIME_FILE);
+        let mut rang = Runtime::default();
+        rang.alarm_fired.insert(once, TODAY.at(9, 15));
+        store::save(&path, &rang).unwrap();
+        app.runtime_path = Some(path);
+        app.take_damage();
+        app.reload_runtime();
+        assert_eq!(app.runtime, rang);
+        assert_eq!(app.damage, Damage::Pane);
+        assert!(!app.data.alarm(once).unwrap().is_active(&app.runtime));
+        app.update_watch(false);
+        assert!(!app.minute_ticks, "nothing left to count down");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Its switch arms it again from now: it rings once more, tomorrow at 9:15.
+        let row = app.layout.alarms.as_ref().unwrap().rows[0];
+        click(&mut app, center(row.switch));
+        let alarm = app.data.alarm(once).unwrap();
+        assert!(alarm.is_active(&app.runtime));
+        assert_eq!(
+            alarm.next_ring(&app.runtime, TODAY.at(10, 30)),
+            Some(TODAY.add_days(1).at(9, 15))
+        );
+
+        // Leaving the section with the editor open keeps what was typed.
+        app.key(KEY_N, CTRL);
+        type_text(&mut app, "7:00");
+        app.show_section(Section::Calendar);
+        assert!(app.alarm_editor.is_none());
+        assert_eq!(app.data.alarms.len(), 2);
+        assert_eq!(app.data.alarms[1].time, TimeOfDay::new(7, 0));
+    }
+
+    /// Renders the Calendar offscreen to PNGs for visual review (no window is created):
+    /// `MAKO_CALENDAR_SNAPSHOT_DIR=<dir> cargo test -p platform-windows calendar_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn calendar_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_CALENDAR_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, interface, scale, size, shot) in [
+            (
+                "light",
+                shell_core::InterfaceTheme::Light,
+                1.0f32,
+                (1040u32, 700u32),
+                "month",
+            ),
+            (
+                "dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "month",
+            ),
+            (
+                "light-editor",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "editor",
+            ),
+            (
+                "dark-editor",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "editor",
+            ),
+            (
+                "dark-editor-confirm-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                (1040, 700),
+                "confirm",
+            ),
+            (
+                "light-min-1.5x",
+                shell_core::InterfaceTheme::Light,
+                1.5,
+                (880, 560),
+                "month",
+            ),
+            (
+                "light-slide-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                (1040, 700),
+                "slide",
+            ),
+            (
+                "dark-drag",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1200, 780),
+                "drag",
+            ),
+            (
+                "light-en-wide",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1500, 900),
+                "english",
+            ),
+            (
+                "light-week",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "week",
+            ),
+            (
+                "dark-week-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                (1040, 700),
+                "week",
+            ),
+            (
+                "light-week-drag-1.5x",
+                shell_core::InterfaceTheme::Light,
+                1.5,
+                (1040, 700),
+                "week-drag",
+            ),
+            (
+                "dark-week-new",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1200, 780),
+                "week-new",
+            ),
+            (
+                "light-day",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "day",
+            ),
+            (
+                "dark-day-editor",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "day-editor",
+            ),
+            (
+                "light-year",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "year",
+            ),
+            (
+                "dark-year-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (880, 560),
+                "year",
+            ),
+            (
+                "light-zoom",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "zoom",
+            ),
+            (
+                "light-alarms",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "alarms",
+            ),
+            (
+                "dark-alarms",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "alarms",
+            ),
+            (
+                "light-alarms-editor",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "alarms-editor",
+            ),
+            (
+                "dark-alarms-editor-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "alarms-editor",
+            ),
+            (
+                "light-alarms-empty",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (880, 560),
+                "alarms-empty",
+            ),
+        ] {
+            let (w, h) = (
+                (size.0 as f32 * scale).round() as u32,
+                (size.1 as f32 * scale).round() as u32,
+            );
+            let mut data = CalendarData::default();
+            data.ensure_calendars(&[
+                ("Pessoal", 0xFF_0A84FF),
+                ("Trabalho", 0xFF_AF52DE),
+                ("Família", 0xFF_34C759),
+            ]);
+            let calendars: Vec<ItemId> =
+                data.calendars.iter().map(|calendar| calendar.id).collect();
+            let mut add = |title: &str, calendar: usize, day: u8, from: (u8, u8), minutes: i64| {
+                let id = data.new_id();
+                let start = Date::new(2026, 12, day).at(from.0, from.1);
+                data.events.push(Event {
+                    id,
+                    calendar: calendars[calendar],
+                    title: title.into(),
+                    start,
+                    end: start.add_minutes(minutes),
+                    ..Event::default()
+                });
+                id
+            };
+            add("Academia", 0, 7, (7, 0), 60);
+            let dentist = add("Dentista", 0, 7, (15, 30), 45);
+            add("Revisão do sprint", 1, 7, (10, 0), 90);
+            add("Café com o time", 2, 7, (10, 30), 30);
+            add("Pilates", 0, 9, (8, 0), 60);
+            add("Reunião de planejamento", 1, 10, (13, 0), 120);
+            let duty = add("Plantão", 1, 10, (0, 0), 2 * 24 * 60);
+            add("Jantar com a Ana", 2, 7, (20, 0), 120);
+            let delivery = add("Entrega do projeto", 1, 11, (18, 0), 30);
+            add("Aniversário do Léo", 2, 19, (12, 0), 180);
+            let trip = add("Viagem a Floripa", 2, 24, (0, 0), 4 * 24 * 60);
+            let fair = add("Feira de tecnologia", 1, 2, (0, 0), 3 * 24 * 60);
+            let weekly = add("Aula de inglês", 0, 1, (19, 0), 60);
+            for id in [trip, fair, duty] {
+                data.event_mut(id).unwrap().all_day = true;
+            }
+            data.event_mut(weekly).unwrap().repeat = Repeat::every(RepeatUnit::Week);
+            data.event_mut(dentist).unwrap().location = "Clínica Sorriso".into();
+            if shot == "month" && scale == 1.5 {
+                data.calendars[2].visible = false;
+            }
+            let lang = if shot == "english" {
+                Language::EnUs
+            } else {
+                Language::PtBr
+            };
+            let mut app = CalendarApp::new(
+                data,
+                None,
+                Appearance {
+                    interface,
+                    accent: if shot == "english" {
+                        shell_core::AccentColor::Purple
+                    } else {
+                        shell_core::AccentColor::default()
+                    },
+                    ..Appearance::default()
+                },
+                false,
+                (lang, shot != "english"),
+                (w, h, scale),
+                fixed_clock,
+                &Win32FontSource.load_ui_fonts(),
+            );
+            app.set_focused(true);
+            app.sidebar.snap(&app.layout);
+            match shot {
+                "editor" | "confirm" => {
+                    let day = Date::new(2026, 12, 16);
+                    if shot == "confirm" {
+                        app.open_event(weekly, Date::new(2026, 12, 15).at(19, 0), day.add_days(-1));
+                        app.with_editor(|editor, _| editor.activate(EditorField::Delete));
+                    } else {
+                        app.new_event_at(day.at(14, 0));
+                        type_text(&mut app, "Café com o time");
+                        app.with_editor(|editor, _| {
+                            editor.focus_on(EditorField::Location);
+                            EditorOutcome::Redraw
+                        });
+                        type_text(&mut app, "Padaria da esquina");
+                    }
+                }
+                "slide" => {
+                    app.show_period(Date::new(2027, 1, 1));
+                    if let Some(slide) = &mut app.slide {
+                        slide.progress = 0.38;
+                    }
+                }
+                "drag" => {
+                    let chip = app
+                        .layout
+                        .chips
+                        .iter()
+                        .find(|chip| chip.chip.event == delivery)
+                        .map(|chip| center(chip.rect))
+                        .unwrap();
+                    let to = center(app.layout.cell(Date::new(2026, 12, 9)).unwrap());
+                    app.pressed(chip.0, chip.1, NO_MODS, false);
+                    app.pointer_moved(to.0 + 14.0, to.1 + 6.0, NO_MODS);
+                }
+                "english" => {
+                    app.select(Date::new(2026, 12, 24));
+                    app.slide = None;
+                    app.key(vk::TAB, NO_MODS);
+                    let row = center(app.layout.agenda_rows[0].rect);
+                    app.pointer_moved(row.0, row.1, NO_MODS);
+                }
+                "week" | "week-drag" | "week-new" => {
+                    app.key(KEY_1 + 1, CTRL);
+                    let timeline = app.layout.timeline.as_ref().unwrap();
+                    let block = timeline
+                        .block(dentist, Date::new(2026, 12, 7).at(15, 30))
+                        .unwrap();
+                    match shot {
+                        "week" => {
+                            let at = (block.center_x(), block.y + 6.0 * scale);
+                            app.pointer_moved(at.0, at.1, NO_MODS);
+                        }
+                        "week-drag" => {
+                            let from = (block.center_x(), block.y + 8.0 * scale);
+                            let to = timeline.column(Date::new(2026, 12, 9)).unwrap();
+                            let y = from.1 - 2.2 * timeline::HOUR_H * scale;
+                            app.pressed(from.0, from.1, NO_MODS, false);
+                            app.pointer_moved(to.center_x(), y, NO_MODS);
+                        }
+                        _ => app.new_event_at(Date::new(2026, 12, 11).at(9, 0)),
+                    }
+                }
+                "day" => {
+                    app.key(KEY_1, CTRL);
+                }
+                "day-editor" => {
+                    app.key(KEY_1, CTRL);
+                    app.open_event(
+                        dentist,
+                        Date::new(2026, 12, 7).at(15, 30),
+                        Date::new(2026, 12, 7),
+                    );
+                }
+                "year" => {
+                    app.key(KEY_1 + 3, CTRL);
+                    let day = app
+                        .layout
+                        .year
+                        .as_ref()
+                        .unwrap()
+                        .day(Date::new(2026, 6, 17))
+                        .unwrap();
+                    app.pointer_moved(day.center_x(), day.center_y(), NO_MODS);
+                }
+                "zoom" => {
+                    app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+                    app.key(KEY_1 + 1, CTRL);
+                    if let Some(zoom) = &mut app.zoom {
+                        zoom.progress = 0.3;
+                    }
+                }
+                "alarms" | "alarms-editor" | "alarms-empty" => {
+                    let mut ids = Vec::new();
+                    if shot != "alarms-empty" {
+                        let mon_wed_fri = WeekdaySet::EMPTY
+                            .toggled(Weekday::Monday)
+                            .toggled(Weekday::Wednesday)
+                            .toggled(Weekday::Friday);
+                        for (label, time, days, enabled) in [
+                            ("Acordar", (6, 45), WeekdaySet::WEEKDAYS, true),
+                            ("", (8, 30), WeekdaySet::WEEKENDS, true),
+                            ("Academia", (18, 0), mon_wed_fri, false),
+                            ("Remédio", (9, 15), WeekdaySet::EMPTY, true),
+                            (
+                                "Reunião com o time de produto",
+                                (14, 0),
+                                WeekdaySet::EMPTY,
+                                true,
+                            ),
+                        ] {
+                            ids.push(add_alarm(&mut app, label, time, days, enabled));
+                        }
+                        // The one-time "Remédio" rang this morning; "Acordar" is snoozed.
+                        app.runtime.alarm_fired.insert(ids[3], TODAY.at(9, 15));
+                        app.runtime.snoozed.insert(ids[0], 0);
+                    }
+                    app.show_section(Section::Alarms);
+                    app.sidebar.snap(&app.layout);
+                    app.state.sidebar = app.sidebar.motion();
+                    if shot == "alarms-editor" {
+                        app.open_alarm(ids[2]);
+                        let card = app.layout.alarms.as_ref().unwrap().editor.clone().unwrap();
+                        app.with_alarm_editor(|editor, _| {
+                            editor.focus_on(AlarmField::Label);
+                            EditorOutcome::Redraw
+                        });
+                        let sound = card.field(AlarmField::Sound).unwrap();
+                        app.pointer_moved(sound.right() - 6.0, sound.center_y(), NO_MODS);
+                    } else if let Some(row) = app.layout.alarms.as_ref().unwrap().rows.get(1) {
+                        let at = center(row.rect);
+                        app.pointer_moved(at.0, at.1, NO_MODS);
+                    }
+                }
+                _ => {
+                    let cell = center(app.layout.cell(Date::new(2026, 12, 11)).unwrap());
+                    app.pointer_moved(cell.0, cell.1 + 20.0 * scale, NO_MODS);
+                }
+            }
+            app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+            let dark = interface == shell_core::InterfaceTheme::Dark;
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let px = app.frame[(y * w + x) as usize];
+                    let a = (px >> 24) as f32 / 255.0;
+                    // Stand-in for the blurred desktop seen through the host backdrop.
+                    let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+                    let base: f32 = if dark { 34.0 } else { 226.0 };
+                    let bg = [base + 30.0 * u, base + 10.0 * v, base + 30.0 * (1.0 - u)];
+                    for (i, shift) in [16u32, 8, 0].into_iter().enumerate() {
+                        let c = ((px >> shift) & 0xFF) as f32 + bg[i].min(255.0) * (1.0 - a);
+                        rgb.push(c.round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+            std::fs::write(
+                dir.join(format!("calendar-{name}.png")),
+                crate::test_png::encode_png(w, h, &rgb),
+            )
+            .unwrap();
+        }
+    }
+}

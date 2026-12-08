@@ -47,7 +47,7 @@ mod windows_finder {
         Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2, finder_vk,
         local_utc_offset_secs, primary_monitor_metrics, windows_apps_use_dark_theme,
     };
-    use shell_core::{DockConfig, IconBitmap, ScreenRect};
+    use shell_core::{Appearance, DockConfig, IconBitmap, ScreenRect};
     use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
     use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind, PortError};
 
@@ -109,10 +109,16 @@ mod windows_finder {
     }
 
     fn load_global_dock_dark_mode(base_dir: &Path) -> Option<bool> {
-        let dock_path = base_dir.join("dock.json");
-        let raw = std::fs::read_to_string(&dock_path).ok()?;
+        let (appearance, os_dark) = load_global_dock_glass(base_dir)?;
+        Some(appearance.glass_mode(os_dark).is_dark())
+    }
+
+    /// The Dock's glass settings (`dock.json`) and whether Windows is dark, so Finder's menus
+    /// wear the same glass: read fresh as each menu opens, a settings change shows at once.
+    fn load_global_dock_glass(base_dir: &Path) -> Option<(Appearance, bool)> {
+        let raw = std::fs::read_to_string(base_dir.join("dock.json")).ok()?;
         let dock_cfg = DockConfig::from_json_str(&raw).ok()?;
-        Some(dock_cfg.appearance().glass_mode(windows_apps_use_dark_theme()).is_dark())
+        Some((dock_cfg.appearance(), windows_apps_use_dark_theme()))
     }
 
     fn now_local_datetime(utc_offset_secs: i32) -> LocalDateTime {
@@ -764,6 +770,8 @@ mod windows_finder {
         tags_path: PathBuf,
         /// Independent Liquid Glass theme for Finder's context menus/submenus (synced from Dock).
         glass_dark_mode: bool,
+        /// The menus follow the Dock's glass settings (no `--dark`/`--light` override).
+        glass_follows_dock: bool,
         controller: FinderController,
         renderer: FinderRenderer,
         fs: Win32Filesystem,
@@ -1194,6 +1202,11 @@ mod windows_finder {
                 show_hidden: self.controller.model.config.show_hidden,
                 folders_first: self.controller.model.config.folders_first,
                 glass_dark_mode: self.glass_dark_mode,
+                glass_appearance: if self.glass_follows_dock {
+                    self.config_path.parent().and_then(load_global_dock_glass)
+                } else {
+                    None
+                },
                 active_tags_mask: mask,
             };
 
@@ -2085,6 +2098,7 @@ mod windows_finder {
             config_path,
             tags_path,
             glass_dark_mode,
+            glass_follows_dock: cli.glass_theme_override.is_none(),
             controller,
             renderer,
             fs,

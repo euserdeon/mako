@@ -14,21 +14,23 @@ use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use shell_core::{
-    ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryStatus, ControlCenterState, Language,
-    MediaPlaybackState, NetworkKind, NetworkStatus, PinnedApp, PowerMode, ScreenRect,
+    ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryStatus, ControlCenterState, IconBitmap,
+    Language, MediaPlaybackState, NetworkKind, NetworkStatus, PinnedApp, PowerMode, ScreenRect,
     SpotlightItem, SpotlightItemKind, WifiNetwork, WindowId, WindowInfo, display_name_from_exe,
     normalize_app_id, should_show_in_dock, ui_strings,
 };
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
@@ -763,39 +765,223 @@ pub fn query_monitor_brightness(hmon_raw: isize) -> Option<u8> {
     }
 }
 
+/// A value handed from one thread to another where only the latest matters: putting a new one
+/// replaces any the other side has not taken yet.
+struct Latest<T> {
+    slot: Mutex<Option<T>>,
+    wake: Condvar,
+}
+
+impl<T> Latest<T> {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn put(&self, value: T) {
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+        self.wake.notify_one();
+    }
+
+    /// The latest value, waiting for one; `None` once `timeout` passes with none.
+    fn take(&self, timeout: Option<Duration>) -> Option<T> {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(value) = slot.take() {
+                return Some(value);
+            }
+            slot = match timeout {
+                Some(timeout) => {
+                    let (mut slot, waited) = self
+                        .wake
+                        .wait_timeout(slot, timeout)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if waited.timed_out() {
+                        return slot.take();
+                    }
+                    slot
+                }
+                None => self.wake.wait(slot).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+}
+
+/// The brightness asked for last (`HMONITOR`, percent), for the brightness worker.
+static BRIGHTNESS_REQUEST: Latest<(isize, u8)> = Latest::new();
+static BRIGHTNESS_WORKER: Once = Once::new();
+
+/// Sets the brightness of the display `hmon_raw` over DDC/CI, without blocking.
+///
+/// DDC/CI is slow (tens of milliseconds a command, one at a time on the monitor's bus), so a
+/// slider drag asks far faster than a monitor can follow. One worker writes the values in turn
+/// and only ever the latest one asked for: a fast drag never queues up stale writes, and the
+/// display lands on where the slider stopped.
 pub fn set_monitor_brightness(hmon_raw: isize, percent: u8) {
     if hmon_raw == 0 {
         return;
     }
-    let pct = percent.min(100);
-    let _ = std::thread::Builder::new()
-        .name("mako-brightness".to_string())
-        .spawn(move || {
-            let hmon = HMONITOR(hmon_raw as *mut c_void);
-            let mut count = 0u32;
-            if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) }.is_err()
-                || count == 0
-            {
-                return;
-            }
-            let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
-            if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons) }.is_err() {
-                return;
-            }
-            let mut min_b = 0u32;
-            let mut cur_b = 0u32;
-            let mut max_b = 0u32;
-            if unsafe {
-                GetMonitorBrightness(mons[0].hPhysicalMonitor, &mut min_b, &mut cur_b, &mut max_b)
-            } != 0
-                && max_b > min_b
-            {
-                let target =
-                    min_b + ((max_b - min_b) as f32 * (f32::from(pct) / 100.0)).round() as u32;
-                let _ = unsafe { SetMonitorBrightness(mons[0].hPhysicalMonitor, target) };
-            }
-            let _ = unsafe { DestroyPhysicalMonitors(&mons) };
+    BRIGHTNESS_REQUEST.put((hmon_raw, percent.min(100)));
+    BRIGHTNESS_WORKER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("mako-brightness".to_string())
+            .spawn(brightness_worker);
+    });
+}
+
+/// Writes the latest brightness asked for. The display's handles and range stay open through
+/// a drag and close a few seconds after the last write, then the worker sleeps until asked.
+fn brightness_worker() {
+    let mut open: Option<BrightnessTarget> = None;
+    loop {
+        let timeout = open.is_some().then_some(Duration::from_secs(3));
+        let Some((hmon_raw, percent)) = BRIGHTNESS_REQUEST.take(timeout) else {
+            open = None;
+            continue;
+        };
+        if open
+            .as_ref()
+            .is_none_or(|target| target.hmon_raw != hmon_raw)
+        {
+            open = BrightnessTarget::open(hmon_raw);
+        }
+        if open.as_ref().is_some_and(|target| !target.set(percent)) {
+            // The display may have gone away or been re-enumerated: open it afresh next time.
+            open = None;
+        }
+    }
+}
+
+/// A display's physical monitor and its brightness range, held open between writes.
+struct BrightnessTarget {
+    hmon_raw: isize,
+    monitors: Vec<PHYSICAL_MONITOR>,
+    min: u32,
+    max: u32,
+}
+
+impl BrightnessTarget {
+    fn open(hmon_raw: isize) -> Option<Self> {
+        let hmon = HMONITOR(hmon_raw as *mut c_void);
+        let mut count = 0u32;
+        // SAFETY: Queries the physical monitors behind `hmon`; the handles are destroyed on drop.
+        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) }.is_err()
+            || count == 0
+        {
+            return None;
+        }
+        let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
+        if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors) }.is_err() {
+            return None;
+        }
+        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+        let read = unsafe {
+            GetMonitorBrightness(monitors[0].hPhysicalMonitor, &mut min, &mut cur, &mut max)
+        } != 0;
+        let target = Self {
+            hmon_raw,
+            monitors,
+            min,
+            max,
+        };
+        (read && max > min).then_some(target)
+    }
+
+    /// Writes `percent`; `false` if the monitor refused it.
+    fn set(&self, percent: u8) -> bool {
+        let span = (self.max - self.min) as f32;
+        let value = self.min + (span * f32::from(percent.min(100)) / 100.0).round() as u32;
+        // SAFETY: The handle stays valid until `self` is dropped.
+        unsafe { SetMonitorBrightness(self.monitors[0].hPhysicalMonitor, value) != 0 }
+    }
+}
+
+impl Drop for BrightnessTarget {
+    fn drop(&mut self) {
+        // SAFETY: These handles came from `GetPhysicalMonitorsFromHMONITOR` and are freed once.
+        let _ = unsafe { DestroyPhysicalMonitors(&self.monitors) };
+    }
+}
+
+#[cfg(test)]
+mod brightness_tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_cover_is_cropped_to_its_centre_square() {
+        // A 16:9 video frame: red bars either side of a green centre.
+        let (w, h) = (16u32, 9u32);
+        let px = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                if (3..13).contains(&x) {
+                    0xFF00_FF00
+                } else {
+                    0xFFFF_0000
+                }
+            })
+            .collect();
+        let art = square_cover(&IconBitmap::new(w, h, px), 160);
+        assert_eq!((art.width, art.height), (9, 9));
+        assert!(art.bgra_premul.iter().all(|&p| p == 0xFF00_FF00));
+    }
+
+    /// Reads the real player (no window, no input): `cargo test live_media -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_media_reads_the_player() {
+        let mgr = media_manager();
+        let sessions = mgr.as_ref().and_then(|m| m.GetSessions().ok()).map(|l| {
+            l.into_iter()
+                .map(|x| {
+                    x.SourceAppUserModelId()
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
         });
+        println!("manager={} sessions={sessions:?}", mgr.is_some());
+        let media = query_media_playback();
+        println!(
+            "active={} playing={} title={:?} artist={:?} cover={:?}",
+            media.active,
+            media.playing,
+            media.title,
+            media.artist,
+            media.thumbnail.as_ref().map(|t| (t.width, t.height)),
+        );
+    }
+
+    #[test]
+    fn a_large_cover_is_scaled_to_the_requested_side() {
+        let art = square_cover(
+            &IconBitmap::new(320, 320, vec![0xFF12_3456; 320 * 320]),
+            160,
+        );
+        assert_eq!((art.width, art.height), (160, 160));
+        assert_eq!(art.bgra_premul.len(), 160 * 160);
+    }
+
+    #[test]
+    fn only_the_latest_request_is_taken() {
+        let latest = Latest::new();
+        for percent in [10u8, 40, 75] {
+            latest.put(percent);
+        }
+        assert_eq!(latest.take(Some(Duration::ZERO)), Some(75));
+        assert_eq!(latest.take(Some(Duration::from_millis(5))), None);
+    }
+
+    #[test]
+    fn a_waiting_taker_wakes_for_a_request() {
+        static LATEST: Latest<u8> = Latest::new();
+        let taker = std::thread::spawn(|| LATEST.take(Some(Duration::from_secs(5))));
+        std::thread::sleep(Duration::from_millis(20));
+        LATEST.put(42);
+        assert_eq!(taker.join().unwrap(), Some(42));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -809,40 +995,239 @@ pub enum MediaCommand {
     Previous,
 }
 
-pub fn query_media_playback() -> MediaPlaybackState {
-    let Ok(mgr_op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
-        return MediaPlaybackState::default();
-    };
-    let Ok(mgr) = mgr_op.join() else {
-        return MediaPlaybackState::default();
-    };
-    let Ok(session) = mgr.GetCurrentSession() else {
-        return MediaPlaybackState::default();
-    };
-    let playing = session
+/// The cover art is decoded this large (pixels, square): sharp in Control Center at 200%.
+const MEDIA_ART_PX: u32 = 160;
+/// How often an open Control Center re-reads what is playing.
+const MEDIA_POLL: Duration = Duration::from_millis(600);
+/// After a play/pause or skip, the player is read again this soon, once it has acted.
+const MEDIA_SETTLE: Duration = Duration::from_millis(280);
+
+/// The last track's cover, so it is decoded once per track rather than on every read.
+static MEDIA_ART_CACHE: Mutex<Option<(String, IconBitmap)>> = Mutex::new(None);
+
+fn media_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+    GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .ok()?
+        .join()
+        .ok()
+}
+
+fn session_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
+    session
         .GetPlaybackInfo()
         .ok()
         .and_then(|info| info.PlaybackStatus().ok())
-        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+}
 
-    let (title, artist) = session
+/// The session to show: one that is playing (a paused tab can still be Windows' "current"
+/// session while music plays in another app), else Windows' current session.
+fn media_session(
+    mgr: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<GlobalSystemMediaTransportControlsSession> {
+    let current = mgr.GetCurrentSession().ok();
+    if current.as_ref().is_some_and(session_playing) {
+        return current;
+    }
+    let playing = mgr
+        .GetSessions()
+        .ok()
+        .and_then(|list| list.into_iter().find(session_playing));
+    playing.or(current)
+}
+
+pub fn query_media_playback() -> MediaPlaybackState {
+    media_manager()
+        .map(|mgr| query_media_with(&mgr))
+        .unwrap_or_default()
+}
+
+fn query_media_with(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> MediaPlaybackState {
+    let Some(session) = media_session(mgr) else {
+        return MediaPlaybackState::default();
+    };
+    let playing = session_playing(&session);
+    let props = session
         .TryGetMediaPropertiesAsync()
         .ok()
-        .and_then(|op| op.join().ok())
-        .map(|props| {
-            let t = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
-            let a = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
-            (t, a)
-        })
-        .unwrap_or_default();
-
+        .and_then(|op| op.join().ok());
+    let text = |get: fn(
+        &GlobalSystemMediaTransportControlsSessionMediaProperties,
+    ) -> windows::core::Result<windows::core::HSTRING>| {
+        props
+            .as_ref()
+            .and_then(|p| get(p).ok())
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default()
+    };
+    let title = text(GlobalSystemMediaTransportControlsSessionMediaProperties::Title);
+    let artist = text(GlobalSystemMediaTransportControlsSessionMediaProperties::Artist);
+    let album = text(GlobalSystemMediaTransportControlsSessionMediaProperties::AlbumTitle);
     let active = !title.trim().is_empty() || playing;
+    let thumbnail = match &props {
+        Some(props) if active => media_cover(props, &format!("{title}\u{1f}{artist}\u{1f}{album}")),
+        _ => None,
+    };
     MediaPlaybackState {
         active,
         playing,
         title,
         artist,
-        thumbnail: None,
+        thumbnail,
+    }
+}
+
+/// The track's cover art as a square, premultiplied bitmap; the cached one while the track
+/// is the same. A player that has not published its art yet is asked again next time.
+fn media_cover(
+    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
+    track: &str,
+) -> Option<IconBitmap> {
+    let mut cache = MEDIA_ART_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((key, art)) = cache.as_ref()
+        && key == track
+    {
+        return Some(art.clone());
+    }
+    let art = read_media_cover(props)?;
+    *cache = Some((track.to_owned(), art.clone()));
+    Some(art)
+}
+
+fn read_media_cover(
+    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<IconBitmap> {
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let size = u32::try_from(stream.Size().ok()?).ok()?;
+    if size == 0 || size > 16 * 1024 * 1024 {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = reader.LoadAsync(size).ok()?.join().ok()?;
+    let mut encoded = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut encoded).ok()?;
+    // WIC needs COM on this thread; harmless when it is already initialised.
+    // SAFETY: A thread without COM keeps it for its lifetime; one already set up is unchanged.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let fitted =
+        crate::finder_fs::decode_wic_bytes_scaled(&encoded, MEDIA_ART_PX * 2, MEDIA_ART_PX * 2)
+            .ok()?;
+    Some(square_cover(&fitted, MEDIA_ART_PX))
+}
+
+/// Crops the centre square of `art` (a video's 16:9 frame, say) and scales it to `side`.
+fn square_cover(art: &IconBitmap, side: u32) -> IconBitmap {
+    let (w, h) = (art.width as usize, art.height as usize);
+    let crop = w.min(h).max(1);
+    let (x0, y0) = ((w - crop.min(w)) / 2, (h - crop.min(h)) / 2);
+    let side = side.min(crop as u32).max(1) as usize;
+    let mut px = Vec::with_capacity(side * side);
+    for y in 0..side {
+        let sy = (y0 + y * crop / side).min(h.saturating_sub(1));
+        for x in 0..side {
+            let sx = (x0 + x * crop / side).min(w.saturating_sub(1));
+            px.push(art.bgra_premul.get(sy * w + sx).copied().unwrap_or(0));
+        }
+    }
+    IconBitmap::new(side as u32, side as u32, px)
+}
+
+/// Keeps what is playing current while Control Center is open: a background thread reads
+/// the player every `MEDIA_POLL` (and soon after a command) and hands over each change.
+/// Dropping it stops the thread.
+pub struct MediaWatcher {
+    shared: Arc<(Mutex<MediaWatch>, Condvar)>,
+}
+
+#[derive(Default)]
+struct MediaWatch {
+    latest: Option<MediaPlaybackState>,
+    kicked: bool,
+    stopped: bool,
+}
+
+impl MediaWatcher {
+    /// Starts watching; `shown` is what the panel shows now, so only changes are handed over.
+    pub fn start(shown: MediaPlaybackState) -> Self {
+        let shared = Arc::new((Mutex::new(MediaWatch::default()), Condvar::new()));
+        let worker = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("mako-media-watch".to_string())
+            .spawn(move || media_watch_loop(&worker, shown));
+        Self { shared }
+    }
+
+    /// The newest state, if it changed since the last call.
+    pub fn take(&self) -> Option<MediaPlaybackState> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest
+            .take()
+    }
+
+    /// Reads the player again shortly, after a command has had time to act.
+    pub fn kick(&self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).kicked = true;
+        cv.notify_one();
+    }
+}
+
+impl Drop for MediaWatcher {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).stopped = true;
+        cv.notify_one();
+    }
+}
+
+fn media_watch_loop(shared: &(Mutex<MediaWatch>, Condvar), mut shown: MediaPlaybackState) {
+    // SAFETY: COM for this worker thread (WinRT and WIC); it ends with the thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let (lock, cv) = shared;
+    let mut mgr = media_manager();
+    // Read at once: the panel opened with the status worker's last snapshot.
+    let mut wait = Duration::ZERO;
+    loop {
+        {
+            let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let deadline = Instant::now() + wait;
+            loop {
+                if watch.stopped {
+                    return;
+                }
+                if watch.kicked {
+                    watch.kicked = false;
+                    drop(watch);
+                    std::thread::sleep(MEDIA_SETTLE);
+                    break;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                watch = cv
+                    .wait_timeout(watch, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+        wait = MEDIA_POLL;
+        if mgr.is_none() {
+            mgr = media_manager();
+        }
+        let now = mgr.as_ref().map(query_media_with).unwrap_or_default();
+        if now != shown {
+            shown = now.clone();
+            let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if watch.stopped {
+                return;
+            }
+            watch.latest = Some(now);
+        }
     }
 }
 
@@ -894,6 +1279,8 @@ pub fn query_control_center_state(hmon_raw: isize, lang: Language) -> ControlCen
     ControlCenterState {
         wifi_enabled: net.wifi_enabled || matches!(net.kind, NetworkKind::Wifi { .. }),
         wifi_label,
+        wifi_supported: net.wifi_supported,
+        ethernet_connected: matches!(net.kind, NetworkKind::Ethernet),
         bluetooth_available: bt_avail,
         bluetooth_enabled: bt_on,
         dnd_enabled: dnd,
