@@ -414,6 +414,7 @@ impl SettingsApp {
                 appearance.menu_bar.show_battery_percentage =
                     !appearance.menu_bar.show_battery_percentage;
             }
+            Control::MenuBarTray(mode) => appearance.menu_bar.show_tray = mode,
             Control::MenuBarClock(format) => appearance.menu_bar.clock_24h = format,
             Control::MenuBarLanguage(language) => appearance.menu_bar.language = language,
             Control::SpotlightHotkey => {
@@ -874,6 +875,25 @@ impl SettingsWindowHandler for SettingsApp {
                             let fraction = slider.fraction(a, dark);
                             slider.set_fraction(a, fraction + step);
                         });
+                    } else if let Some(focused) = self.view.keyboard_focus
+                        && let Some(row) = self
+                            .layout
+                            .segmented
+                            .iter()
+                            .find(|r| r.enabled && r.segments.iter().any(|(c, _, _)| *c == focused))
+                        && let Some(pos) = row.segments.iter().position(|(c, _, _)| *c == focused)
+                    {
+                        let len = row.segments.len();
+                        let next_idx = if vk == vk::LEFT {
+                            pos.saturating_sub(1)
+                        } else {
+                            (pos + 1).min(len - 1)
+                        };
+                        let next = row.segments[next_idx].0;
+                        if next != focused {
+                            self.view.keyboard_focus = Some(next);
+                            self.activate(next);
+                        }
                     }
                 }
                 _ => {}
@@ -1041,6 +1061,14 @@ mod tests {
                 "menubar-light",
                 shell_core::InterfaceTheme::Light,
                 1.0,
+                0.0,
+                false,
+                Page::MenuBar,
+            ),
+            (
+                "menubar-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
                 0.0,
                 false,
                 Page::MenuBar,
@@ -1324,6 +1352,20 @@ mod tests {
         assert!(damage.needs_frame(30.0, 30.0));
         let _ = std::mem::take(&mut damage);
         assert!(!damage.needs_frame(30.0, 30.0));
+    }
+
+    #[test]
+    fn menu_bar_page_includes_system_tray_in_hit_list_and_tab_order() {
+        let layout = Layout::new(782, 720, 1.0, 0.0, Page::MenuBar);
+        for mode in [
+            shell_core::TrayDisplayMode::Auto,
+            shell_core::TrayDisplayMode::Always,
+            shell_core::TrayDisplayMode::Never,
+        ] {
+            let ctrl = Control::MenuBarTray(mode);
+            let found = layout.controls.iter().find(|(c, _)| *c == ctrl);
+            assert!(found.is_some(), "missing {ctrl:?} from Menu Bar controls");
+        }
     }
 
     #[test]

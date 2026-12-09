@@ -888,6 +888,7 @@ impl Scene {
                     Control::MenuBarHide(_)
                         | Control::MenuBarDisplays(_)
                         | Control::MenuBarBattery(_)
+                        | Control::MenuBarTray(_)
                         | Control::MenuBarClock(_)
                 )
             }) && !view.appearance.menu_bar.enabled;
@@ -922,6 +923,7 @@ impl Scene {
             Control::MenuBarHide(full_screen) => bar.auto_hide_fullscreen == full_screen,
             Control::MenuBarDisplays(all) => bar.multi_monitor == all,
             Control::MenuBarBattery(mode) => bar.show_battery == mode,
+            Control::MenuBarTray(mode) => bar.show_tray == mode,
             Control::MenuBarClock(format) => bar.clock_24h == format,
             Control::MenuBarLanguage(language) => bar.language == language,
             _ => false,
