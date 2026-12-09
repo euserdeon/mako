@@ -375,7 +375,7 @@ pub(crate) fn paint_overlay(
     }
     let mut inside = canvas.with_clip(ClipRect::from_rect_f(glass));
     let canvas = &mut inside;
-    let tokens = ThemeTokens::new(dark);
+    let tokens = ThemeTokens::new(dark).with_accent(look.accent);
     let fade = |argb: u32| with_alpha(argb, content);
     let (primary, secondary) = (tokens.primary, tokens.secondary);
 
@@ -429,9 +429,9 @@ pub(crate) fn paint_overlay(
         let r = rect.height * 0.5;
         let (fill, label) = if main {
             let fill = match (pressed, hovered) {
-                (true, _) => with_alpha(look.accent | 0xFF00_0000, 0.78),
-                (false, true) => with_alpha(look.accent | 0xFF00_0000, 0.92),
-                _ => look.accent | 0xFF00_0000,
+                (true, _) => with_alpha(tokens.blue, 0.78),
+                (false, true) => with_alpha(tokens.blue, 0.92),
+                _ => tokens.blue,
             };
             (fill, 0xFF_FFFFFF)
         } else {

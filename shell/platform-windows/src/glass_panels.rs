@@ -222,7 +222,9 @@ impl<'a> PanelCanvas<'a> {
     }
 
     fn tokens(&self) -> ThemeTokens {
-        ThemeTokens::new(self.dark)
+        let (r, g, b) = self.accent;
+        let accent = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        ThemeTokens::new(self.dark).with_accent(accent)
     }
 
     fn text_rgb(&self) -> (u8, u8, u8) {
@@ -250,7 +252,7 @@ impl<'a> PanelCanvas<'a> {
     }
 
     fn accent_rgb(&self) -> (u8, u8, u8) {
-        self.accent
+        xrgb_to_rgb(self.tokens().blue)
     }
 
     fn destructive_rgb(&self) -> (u8, u8, u8) {
@@ -6826,7 +6828,7 @@ mod tests {
                 scale,
                 dark,
                 fonts: &mut fonts,
-                accent: (10, 132, 255),
+                accent: xrgb_to_rgb(ThemeTokens::new(dark).blue),
                 ink: 1.0,
                 clip: None,
             };
@@ -6864,6 +6866,40 @@ mod tests {
             }
         }
         (w as u32, h as u32, rgb)
+    }
+
+    #[test]
+    fn panel_canvas_tokens_follow_live_accent_in_both_themes() {
+        let mut buf = vec![0u32; 16];
+        let mut fonts = PanelFonts::new(1.0);
+        for dark in [false, true] {
+            let mode = if dark {
+                DockThemeMode::Dark
+            } else {
+                DockThemeMode::Light
+            };
+            let mut theme = DockTheme::from_mode(mode);
+            theme.accent = shell_core::AccentColor::Purple;
+            let accent = xrgb_to_rgb(MenuPalette::for_dock_theme(&theme).accent);
+            let canvas = PanelCanvas {
+                buf: &mut buf,
+                w: 4,
+                h: 4,
+                ox: 0.0,
+                oy: 0.0,
+                scale: 1.0,
+                dark,
+                fonts: &mut fonts,
+                accent,
+                ink: 1.0,
+                clip: None,
+            };
+            let tokens = canvas.tokens();
+            assert_eq!(canvas.accent_rgb(), accent);
+            assert_eq!(xrgb_to_rgb(tokens.blue), accent);
+            assert_ne!(tokens.blue_hover, tokens.blue);
+            assert_ne!(tokens.blue, ThemeTokens::new(dark).blue);
+        }
     }
 
     /// Renders the top bar's panels offscreen to PNGs for visual review (no window is created):
