@@ -12,17 +12,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use finder_render::primitives::Canvas;
 use mako_chrome::{ChromeAction, ChromeAnimation};
+use mako_ui::Canvas;
+use mako_ui::geom::inflate;
+use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::{Appearance, DockConfig, GlassProfile, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
 use shell_ports::{FontSourcePort, PortError};
 
-use crate::app_kit::sidebar::SidebarRows;
 use crate::app_kit::wallpaper::WallpaperProbe;
-use crate::app_kit::{inflate, spring};
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::SettingsIpcServer;
 use crate::app_window::vk;
@@ -35,12 +35,16 @@ use crate::primary_monitor_metrics;
 use self::layout::{
     Control, Layout, MinimizeEffect, NavButton, Page, SliderId, WindowButton, switch,
 };
-use self::scene::{Lights, Scene, SliderMotion, View};
+use self::scene::{Lights, Scene, View};
 
 /// The Liquid Glass switch's springs, one switch (a `Control`) at a time.
-type SwitchPhysics = crate::app_kit::switch::SwitchPhysics<Control>;
+type SwitchPhysics = mako_ui::widgets::switch::SwitchPhysics<Control>;
 /// The sidebar's gliding pills, over the rows that open a `Page`.
-type SidebarPhysics = crate::app_kit::sidebar::SidebarPhysics<Page>;
+type SidebarPhysics = mako_ui::widgets::sidebar::SidebarPhysics<Page>;
+/// Damped springs behind the liquid slider knob.
+type KnobPhysics = mako_ui::widgets::slider::KnobPhysics<SliderId>;
+/// Back / Forward page history remembering each visited pane's scroll offset.
+type PageHistory = mako_ui::widgets::state::PageHistory<(Page, f32)>;
 
 impl SidebarRows<Page> for Layout {
     fn current(&self) -> Page {
@@ -258,50 +262,6 @@ pub fn run_settings_app() -> Result<(), PortError> {
     }
 }
 
-/// Back / Forward page history, as in macOS System Settings: each entry remembers how far
-/// its pane was scrolled.
-#[derive(Debug, Default)]
-struct PageHistory {
-    back: Vec<(Page, f32)>,
-    forward: Vec<(Page, f32)>,
-}
-
-impl PageHistory {
-    /// Deepest history kept each way.
-    const LIMIT: usize = 64;
-
-    /// Leaving `current` for a new pane: it goes on the Back stack and Forward is forgotten.
-    fn visit(&mut self, current: (Page, f32)) {
-        push_bounded(&mut self.back, current);
-        self.forward.clear();
-    }
-
-    /// One step in `direction` from `current`, if history has one.
-    fn step(&mut self, direction: NavButton, current: (Page, f32)) -> Option<(Page, f32)> {
-        let (from, to) = match direction {
-            NavButton::Back => (&mut self.back, &mut self.forward),
-            NavButton::Forward => (&mut self.forward, &mut self.back),
-        };
-        let target = from.pop()?;
-        push_bounded(to, current);
-        Some(target)
-    }
-
-    fn can(&self, direction: NavButton) -> bool {
-        match direction {
-            NavButton::Back => !self.back.is_empty(),
-            NavButton::Forward => !self.forward.is_empty(),
-        }
-    }
-}
-
-fn push_bounded(stack: &mut Vec<(Page, f32)>, entry: (Page, f32)) {
-    if stack.len() == PageHistory::LIMIT {
-        stack.remove(0);
-    }
-    stack.push(entry);
-}
-
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Damage {
     #[default]
@@ -324,125 +284,6 @@ impl Damage {
 
     fn needs_frame(self, scroll: f32, target: f32) -> bool {
         self != Self::Clean || scroll != target
-    }
-}
-
-/// Damped springs behind the liquid slider knob: it swells with an overshoot when pressed,
-/// stretches with drag speed and wobbles back, then pops back to a solid knob on release.
-#[derive(Default)]
-struct KnobPhysics {
-    parameter: Option<SliderId>,
-    morph: f32,
-    morph_velocity: f32,
-    stretch: f32,
-    stretch_velocity: f32,
-    pointer: Option<(Instant, f32)>,
-    pointer_velocity: f32,
-    last_step: Option<Instant>,
-}
-
-impl KnobPhysics {
-    const SETTLE: f32 = 0.002;
-
-    fn track_pointer(&mut self, now: Instant, x: f32) {
-        if let Some((then, last_x)) = self.pointer {
-            let dt = now.duration_since(then).as_secs_f32();
-            if dt > 0.0005 {
-                let velocity = (x - last_x) / dt;
-                self.pointer_velocity += (velocity - self.pointer_velocity) * 0.5;
-            }
-        }
-        self.pointer = Some((now, x));
-    }
-
-    fn target(&self) -> f32 {
-        if self.pointer.is_some() { 1.0 } else { 0.0 }
-    }
-
-    fn is_moving(&self) -> bool {
-        self.parameter.is_some()
-            && (self.morph_velocity.abs() > 0.01
-                || self.stretch.abs() > Self::SETTLE
-                || self.stretch_velocity.abs() > 0.01
-                || (self.morph - self.target()).abs() > Self::SETTLE
-                || self.pointer_velocity.abs() > 1.0)
-    }
-
-    /// Integrates to `now`. Returns whether the knob changed shape.
-    fn step(&mut self, now: Instant, dragging: Option<SliderId>, scale: f32) -> bool {
-        let dt = self
-            .last_step
-            .map_or(1.0 / 120.0, |then| now.duration_since(then).as_secs_f32())
-            .min(1.0 / 30.0);
-        self.last_step = Some(now);
-        match dragging {
-            Some(parameter) => {
-                self.parameter = Some(parameter);
-                if self.pointer.is_none() {
-                    self.pointer = Some((now, f32::NAN));
-                }
-            }
-            None => self.pointer = None,
-        }
-        if self.parameter.is_none() {
-            self.last_step = None;
-            return false;
-        }
-        let before = (self.morph, self.stretch);
-        // Speed of the drag, decaying once the pointer rests.
-        self.pointer_velocity *= (-dt * 9.0).exp();
-        if !self.pointer_velocity.is_finite() {
-            self.pointer_velocity = 0.0;
-        }
-        let stretch_goal = if dragging.is_some() {
-            (self.pointer_velocity.abs() / (900.0 * scale)).min(1.0) * 0.22
-        } else {
-            0.0
-        };
-        let target = self.target();
-        let mut left = dt;
-        while left > 0.0 {
-            let h = left.min(1.0 / 240.0);
-            left -= h;
-            // Swell: snappy with one small overshoot. Stretch: nearly critically damped, so
-            // it leans into the drag and settles without jiggling.
-            spring(
-                &mut self.morph,
-                &mut self.morph_velocity,
-                target,
-                420.0,
-                0.62,
-                h,
-            );
-            spring(
-                &mut self.stretch,
-                &mut self.stretch_velocity,
-                stretch_goal,
-                320.0,
-                0.8,
-                h,
-            );
-        }
-        if !self.is_moving() {
-            self.morph = target;
-            self.morph_velocity = 0.0;
-            self.stretch = 0.0;
-            self.stretch_velocity = 0.0;
-            if target == 0.0 {
-                self.parameter = None;
-                self.last_step = None;
-                return true;
-            }
-        }
-        (self.morph, self.stretch) != before
-    }
-
-    fn motion(&self) -> Option<SliderMotion> {
-        self.parameter.map(|parameter| SliderMotion {
-            parameter,
-            morph: self.morph,
-            stretch: self.stretch,
-        })
     }
 }
 
@@ -613,6 +454,7 @@ impl SettingsApp {
         self.page = page;
         self.drag = None;
         self.pressed = None;
+        self.view.pressed = None;
         self.view.hovered = None;
         self.view.keyboard_focus = None;
         self.view.slider_motion = None;
@@ -899,6 +741,10 @@ impl SettingsWindowHandler for SettingsApp {
                 let nav = self.layout.nav_at(x, y);
                 self.set_nav_pointer(nav, nav.filter(|&button| self.view.nav.enabled(button)));
                 self.pressed = self.layout.hit(x, y);
+                if self.view.pressed != self.pressed {
+                    self.view.pressed = self.pressed;
+                    self.damage.mark(Damage::Pane);
+                }
                 let changed = self.view.lights.state.on_pointer_down(&self.layout.lights, x, y);
                 self.lights_changed(changed);
                 if self.view.keyboard_focus.take().is_some() {
@@ -978,10 +824,16 @@ impl SettingsWindowHandler for SettingsApp {
                     }
                 }
                 self.pressed = None;
+                if self.view.pressed.take().is_some() {
+                    self.damage.mark(Damage::Pane);
+                }
             }
             SettingsWindowEvent::CaptureLost => {
                 self.drag = None;
                 self.pressed = None;
+                if self.view.pressed.take().is_some() {
+                    self.damage.mark(Damage::Pane);
+                }
                 self.switch.cancel();
                 let hovered = self.view.nav.hovered;
                 self.set_nav_pointer(hovered, None);
@@ -1037,6 +889,9 @@ impl SettingsWindowHandler for SettingsApp {
                     window.release_pointer();
                     self.drag = None;
                     self.pressed = None;
+                if self.view.pressed.take().is_some() {
+                    self.damage.mark(Damage::Pane);
+                }
                     self.switch.cancel();
                     self.set_nav_pointer(None, None);
                 }
@@ -1065,7 +920,7 @@ impl SettingsWindowHandler for SettingsApp {
 
 #[cfg(test)]
 mod tests {
-    use super::scene::{SidebarMotion, SwitchMotion};
+    use super::scene::{SidebarMotion, SliderMotion, SwitchMotion};
     use super::*;
 
     #[test]
@@ -1242,7 +1097,7 @@ mod tests {
                 dock_has_optics: true,
                 focused: true,
                 slider_motion: sliding.then(|| SliderMotion {
-                    parameter: layout.sliders[1].id,
+                    id: layout.sliders[1].id,
                     morph: 1.0,
                     stretch: 0.25,
                 }),
@@ -1454,10 +1309,10 @@ mod tests {
     #[test]
     fn page_history_is_bounded() {
         let mut history = PageHistory::default();
-        for _ in 0..PageHistory::LIMIT * 2 {
+        for _ in 0..PageHistory::DEFAULT_LIMIT * 2 {
             history.visit((Page::Appearance, 0.0));
         }
-        assert_eq!(history.back.len(), PageHistory::LIMIT);
+        assert_eq!(history.back_len(), PageHistory::DEFAULT_LIMIT);
     }
 
     #[test]

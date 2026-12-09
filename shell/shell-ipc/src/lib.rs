@@ -36,11 +36,13 @@ pub enum IpcThemeMode {
 }
 
 /// Messages sent from the Dock / Top Menu Bar (or secondary Finder instances) to the primary Finder process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DockMessage {
     OpenAt { path: PathBuf },
     ThemeChanged { mode: IpcThemeMode },
+    /// Live shell appearance update (interface theme, accent color, and glass profile).
+    AppearanceChanged { appearance: Appearance },
     FocusWindow,
     NewFolder,
     SetViewMode { mode: String },

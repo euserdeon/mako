@@ -1,15 +1,16 @@
-//! Liquid Glass drawn from the window's own pixels: the capsule and the liquid lens.
+//! Window-internal Liquid Glass capsules, popovers, and liquid lenses drawn over the window's
+//! own pixels (preserved verbatim from Mako Settings' Golden Gate glass optics).
 
-use finder_render::primitives::{Canvas, ClipRect as RenderClip};
 use shell_core::GlassProfile;
-use shell_ui::RectF;
 
-use super::paint::{lerp_premul, rounded_rect_sdf, straight_to_premul};
+use crate::canvas::{Canvas, ClipRect as RenderClip};
+use crate::color::{lerp_premul, straight_to_premul};
+use crate::geom::RectF;
+use crate::sdf::rounded_rect_sdf;
 
 /// Liquid Glass capsule drawn from the window's own pixels under it: a blur, a lens that pulls
-/// the surroundings in along the bevel, a tint and a light rim. Runs only when the header
-/// repaints, so an idle window costs nothing and no screen capture is involved.
-pub(crate) fn glass_capsule(
+/// the surroundings in along the bevel, a tint and a light rim.
+pub fn glass_capsule(
     canvas: &mut Canvas<'_>,
     rect: RectF,
     s: f32,
@@ -20,7 +21,7 @@ pub(crate) fn glass_capsule(
 }
 
 /// The same glass on a rounded rectangle of any corner radius: a card or a popover.
-pub(crate) fn glass_panel(
+pub fn glass_panel(
     canvas: &mut Canvas<'_>,
     rect: RectF,
     radius: f32,
@@ -38,7 +39,6 @@ pub(crate) fn glass_panel(
     if bounds.is_empty() {
         return;
     }
-    // Source window: the pill plus a margin, limited to pixels repainted in this frame.
     let sx0 = (bounds.x0 - margin).max(canvas.clip.x0).max(0);
     let sy0 = (bounds.y0 - margin).max(canvas.clip.y0).max(0);
     let sx1 = (bounds.x1 + margin)
@@ -82,7 +82,6 @@ pub(crate) fn glass_panel(
             for (channel, tint) in c.iter_mut().zip(tint_c) {
                 *channel = *channel * (1.0 - tint_a) + tint;
             }
-            // Light from the upper left catches the bevel; the far side gets a faint glint.
             let light = (-0.55 * nx - 0.83 * ny).max(0.0);
             let glint = (0.55 * nx + 0.83 * ny).max(0.0) * 0.35;
             let highlight = (light + glint) * edge.powi(3) * 70.0 * rim;
@@ -102,21 +101,17 @@ pub(crate) fn glass_panel(
     }
 }
 
-/// The slider's liquid knob: a clear lens over the window's own pixels. The centre magnifies
-/// what lies beneath, the rim bends the surroundings in with a slight RGB split, light rakes
-/// the upper left edge, and a soft inner shadow along the bottom gives it thickness.
-/// The pixels a liquid lens refracts, copied (with a margin for the rim's pull) before
-/// anything belonging to the knob itself is painted.
-pub(crate) struct LensSource {
-    pub(crate) sx0: i32,
-    pub(crate) sy0: i32,
-    pub(crate) sw: usize,
-    pub(crate) sh: usize,
-    pub(crate) planes: Vec<[f32; 4]>,
+/// The pixels a liquid lens refracts, copied before anything belonging to the knob is painted.
+pub struct LensSource {
+    pub sx0: i32,
+    pub sy0: i32,
+    pub sw: usize,
+    pub sh: usize,
+    pub planes: Vec<[f32; 4]>,
 }
 
 impl LensSource {
-    pub(crate) fn capture(canvas: &Canvas<'_>, rect: RectF) -> Self {
+    pub fn capture(canvas: &Canvas<'_>, rect: RectF) -> Self {
         let margin = (rect.height * 0.6).ceil() as i32 + 2;
         let bounds = canvas.clip.intersect(RenderClip::from_rect_f(rect));
         let sx0 = (bounds.x0 - margin).max(canvas.clip.x0).max(0);
@@ -145,7 +140,8 @@ impl LensSource {
     }
 }
 
-pub(crate) fn liquid_lens(
+/// A clear refracting Liquid Glass lens over the window's own pixels.
+pub fn liquid_lens(
     canvas: &mut Canvas<'_>,
     rect: RectF,
     source: LensSource,
@@ -165,7 +161,6 @@ pub(crate) fn liquid_lens(
     if bounds.is_empty() || radius < 1.0 || sw == 0 || sh == 0 {
         return;
     }
-    // Clear glass: no frost at the default blur, a touch only when the user raises it.
     let frost = ((glass.blur_radius.unwrap_or(1.2).clamp(0.0, 3.0) - 1.5).max(0.0) * 0.5 * s)
         .round() as usize;
     if frost > 0 {
@@ -173,7 +168,6 @@ pub(crate) fn liquid_lens(
         box_blur(&mut planes, sw, sh, frost, false);
     }
     let sample = |x: f32, y: f32| -> [f32; 4] {
-        // Bilinear, so the magnified track stays smooth.
         let fx = (x - sx0 as f32 - 0.5).clamp(0.0, sw as f32 - 1.001);
         let fy = (y - sy0 as f32 - 0.5).clamp(0.0, sh as f32 - 1.001);
         let (ix, iy) = (fx as usize, fy as usize);
@@ -203,11 +197,9 @@ pub(crate) fn liquid_lens(
             if coverage <= 0.0 {
                 continue;
             }
-            // 0 at the rim, 1 a radius inside: a curved glass profile.
             let depth = (-d / radius).clamp(0.0, 1.0);
             let edge = 1.0 - depth;
             let curve = edge * edge * edge;
-            // Magnify towards the centre, then let the rim pull the outside in.
             let mx = cx + (px - cx) * magnify;
             let my = cy + (py - cy) * magnify;
             let push = curve * bend;
@@ -216,21 +208,16 @@ pub(crate) fn liquid_lens(
             let g = sample(mx + nx * push, my + ny * push);
             let b = sample(mx + nx * (push - split), my + ny * (push - split));
             let mut c = [g[0], r[1], g[2], b[3]];
-            // Glass body: a faint white lift, brighter towards the rim (Fresnel).
             let lift = tint + edge.powi(4) * 0.12;
             for channel in &mut c[1..] {
                 *channel += (255.0 - *channel) * lift;
             }
             c[0] = c[0] + (255.0 - c[0]) * (tint + edge.powi(4) * 0.18);
-            // A gentle specular arc on the lit edge and a faint glint opposite (thin and
-            // translucent, like light caught in the rim rather than painted on), inner shadow
-            // below.
             let facing = (nx * lx + ny * ly).max(0.0);
             let behind = (-(nx * lx + ny * ly)).max(0.0);
             let spec = (facing.powi(4) * edge.powi(9) * 0.42
                 + behind.powi(3) * edge.powi(10) * 0.14)
                 * rim;
-            // No inner shadow: clear glass doesn't darken its lower edge, it only bends light.
             for channel in &mut c[1..] {
                 *channel = (*channel + 255.0 * spec).min(255.0);
             }
@@ -252,7 +239,7 @@ pub(crate) fn liquid_lens(
 }
 
 /// One box-blur pass with clamped edges over interleaved premultiplied channels.
-pub(crate) fn box_blur(planes: &mut [[f32; 4]], w: usize, h: usize, r: usize, horizontal: bool) {
+pub fn box_blur(planes: &mut [[f32; 4]], w: usize, h: usize, r: usize, horizontal: bool) {
     let (lines, len) = if horizontal { (h, w) } else { (w, h) };
     let at = |line: usize, i: usize| {
         if horizontal {

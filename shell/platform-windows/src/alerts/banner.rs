@@ -3,13 +3,13 @@
 //! system's plain blur, a shadow and a rim) and the mask (where that blur shows). The Dock's own
 //! glass shader shades, lights and shadows the glass itself. No window in here.
 
-use finder_render::primitives::{Canvas, ClipRect};
-use finder_render::text::{FontFace, TextEngine};
+use mako_ui::color::with_alpha;
+use mako_ui::motion::spring_step as spring;
+use mako_ui::sdf::rounded_rect_sdf;
+use mako_ui::{Canvas, ClipRect, FontFace, TextEngine, ThemeTokens};
 use shell_core::calendar::{Alert, AlertAction, AlertKind, CalendarStrings};
 use shell_ui::RectF;
 
-use crate::app_kit::paint::{rounded_rect_sdf, with_alpha};
-use crate::app_kit::spring;
 use crate::calendar::glyphs::{Glyph, mask as glyph_mask};
 
 /// The card, in DIPs.
@@ -375,12 +375,9 @@ pub(crate) fn paint_overlay(
     }
     let mut inside = canvas.with_clip(ClipRect::from_rect_f(glass));
     let canvas = &mut inside;
+    let tokens = ThemeTokens::new(dark).with_accent(look.accent);
     let fade = |argb: u32| with_alpha(argb, content);
-    let (primary, secondary) = if dark {
-        (0xF2_FFFFFF, 0xA6_EBEBF5)
-    } else {
-        (0xF2_1D1D1F, 0x9E_3C3C43)
-    };
+    let (primary, secondary) = (tokens.primary, tokens.secondary);
 
     // The icon: a rounded tile in the event's colour, orange for alarms and timers.
     let tile = alert.color.unwrap_or(match alert.kind {
@@ -432,9 +429,9 @@ pub(crate) fn paint_overlay(
         let r = rect.height * 0.5;
         let (fill, label) = if main {
             let fill = match (pressed, hovered) {
-                (true, _) => with_alpha(look.accent | 0xFF00_0000, 0.78),
-                (false, true) => with_alpha(look.accent | 0xFF00_0000, 0.92),
-                _ => look.accent | 0xFF00_0000,
+                (true, _) => with_alpha(tokens.blue, 0.78),
+                (false, true) => with_alpha(tokens.blue, 0.92),
+                _ => tokens.blue,
             };
             (fill, 0xFF_FFFFFF)
         } else {
@@ -452,12 +449,12 @@ pub(crate) fn paint_overlay(
         let halo = if dark { 0x40_000000 } else { 0x22_000000 };
         canvas.draw_rounded_shadow(rect, r, 5.0 * s, 0.0, fade(halo));
         canvas.fill_rounded_rect(rect, r, fade(fill));
-        let (top, bottom) = if dark {
-            (0x40_FFFFFF, 0x10_FFFFFF)
-        } else {
-            (0xD0_FFFFFF, 0x30_FFFFFF)
-        };
-        canvas.stroke_rounded_rect_specular(rect, r, fade(top), fade(bottom));
+        canvas.stroke_rounded_rect_specular(
+            rect,
+            r,
+            fade(tokens.panel_rim),
+            fade(tokens.panel_rim_low),
+        );
         text.draw_text_centered(
             canvas,
             action.label(strings),

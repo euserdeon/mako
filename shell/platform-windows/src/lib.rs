@@ -37,6 +37,8 @@ pub mod finder_ipc;
 #[cfg(windows)]
 pub mod finder_window;
 #[cfg(windows)]
+mod gdi_dib;
+#[cfg(windows)]
 pub mod glass_menu;
 #[cfg(windows)]
 pub mod glass_panels;
@@ -95,6 +97,8 @@ mod z_order;
 
 #[cfg(windows)]
 pub use alerts::{AlertLook, AlertService};
+#[cfg(windows)]
+pub use app_kit::wallpaper::WallpaperProbe;
 #[cfg(windows)]
 pub use app_window::{
     AppWakeHandle, AppWindowConfig, AppWindowEvent, AppWindowHandler, MakoAppWindow,

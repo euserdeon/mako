@@ -17,10 +17,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
-    SelectObject, ValidateRect,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    EnumDisplaySettingsW, GetDC, ReleaseDC, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -271,86 +269,7 @@ pub(crate) fn primary_refresh_period() -> Duration {
     Duration::from_nanos(1_000_000_000 / hz)
 }
 
-struct DibSurface {
-    mem_dc: HDC,
-    bitmap: HBITMAP,
-    old_obj: HGDIOBJ,
-    bits: *mut u32,
-    width: u32,
-    height: u32,
-}
-
-impl DibSurface {
-    fn new(width: u32, height: u32) -> Option<Self> {
-        let w = width.max(1);
-        let h = height.max(1);
-        // SAFETY: Creates a screen-compatible memory DC owned until `Drop`.
-        let mem_dc = unsafe { CreateCompatibleDC(None) };
-        if mem_dc.is_invalid() {
-            return None;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut raw_bits: *mut c_void = std::ptr::null_mut();
-        // SAFETY: Allocates a top-down 32-bit BGRA DIB section owned until `Drop`.
-        let Ok(bitmap) = (unsafe {
-            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0)
-        }) else {
-            let _ = unsafe { DeleteDC(mem_dc) };
-            return None;
-        };
-        if raw_bits.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                let _ = DeleteDC(mem_dc);
-            }
-            return None;
-        }
-        // SAFETY: Selects DIB into `mem_dc`; restored in `Drop`.
-        let old_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
-        Some(Self {
-            mem_dc,
-            bitmap,
-            old_obj,
-            bits: raw_bits.cast::<u32>(),
-            width: w,
-            height: h,
-        })
-    }
-
-    fn pixels_mut(&mut self) -> &mut [u32] {
-        let len = (self.width as usize) * (self.height as usize);
-        // SAFETY: `self.bits` covers `width * height` valid `u32` pixels.
-        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
-    }
-}
-
-impl Drop for DibSurface {
-    fn drop(&mut self) {
-        // SAFETY: Restores previous GDI object and frees DIB + memory DC.
-        unsafe {
-            if !self.mem_dc.is_invalid() {
-                if !self.old_obj.is_invalid() {
-                    let _ = SelectObject(self.mem_dc, self.old_obj);
-                }
-                let _ = DeleteDC(self.mem_dc);
-            }
-            if !self.bitmap.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-            }
-        }
-    }
-}
+use crate::gdi_dib::DibSurface;
 
 /// A menu text size; glyphs come from the thread's shared text engine (`ui_text`).
 struct OwnedFont(TextStyle);
@@ -1506,7 +1425,7 @@ impl GlassMenuRuntime {
                         },
                         Some(&pt_dst),
                         Some(&size),
-                        Some(dib.mem_dc),
+                        Some(dib.mem_dc()),
                         Some(&pt_src),
                         COLORREF(0),
                         Some(&blend),
@@ -1976,7 +1895,7 @@ fn build_menu_runtime(
         composed
     } else {
         let hwnd = create_popup(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)?;
-        let Some(dib) = DibSurface::new(win_w as u32, win_h as u32) else {
+        let Ok(dib) = DibSurface::new(win_w as u32, win_h as u32) else {
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }

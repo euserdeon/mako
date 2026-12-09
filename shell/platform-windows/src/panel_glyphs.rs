@@ -3,6 +3,10 @@
 //! Drawn from signed distances like the Settings sidebar glyphs, so they stay sharp at any
 //! scale and need no symbol font (Segoe UI has none of these, and they came out as boxes).
 
+use std::cell::RefCell;
+
+use mako_ui::sdf::{GlyphCache, circle, polygon, ring, rounded_box, segment};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PanelGlyph {
     Wifi,
@@ -22,9 +26,25 @@ pub(crate) enum PanelGlyph {
     Ethernet,
 }
 
+thread_local! {
+    static PANEL_GLYPH_CACHE: RefCell<GlyphCache<PanelGlyph>> =
+        RefCell::new(GlyphCache::new(128));
+}
+
 /// A white alpha mask (`side * side`, `0..=255`) of `kind`, `side` physical pixels square.
+///
+/// Static glyph masks are cached per thread via `mako_ui::sdf::GlyphCache` so 120 Hz panel
+/// redraws avoid re-rasterizing SDF loops every frame.
 pub(crate) fn mask(kind: PanelGlyph, side: u32) -> Vec<u8> {
-    rasterize(side, |x, y, stroke| distance(kind, x, y, stroke))
+    let side = side.clamp(6, 128);
+    PANEL_GLYPH_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_insert_with(kind, side, |g, sz| {
+                rasterize(sz, |x, y, stroke| distance(g, x, y, stroke))
+            })
+            .to_vec()
+    })
 }
 
 /// Control Center's Appearance glyph as `mask` draws it, between its looks: `night` 0 is the
@@ -187,50 +207,6 @@ fn waves(x: f32, y: f32, stroke: f32) -> f32 {
         ring(x + 0.10, y, radius, stroke * 0.6).max((y.abs() * 0.9 - (x + 0.10)) * 0.7)
     };
     arc(0.36).min(arc(0.66))
-}
-
-fn circle(x: f32, y: f32, r: f32) -> f32 {
-    (x * x + y * y).sqrt() - r
-}
-
-fn ring(x: f32, y: f32, r: f32, half_width: f32) -> f32 {
-    ((x * x + y * y).sqrt() - r).abs() - half_width
-}
-
-fn segment(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (px, py) = (x - ax, y - ay);
-    let (ex, ey) = (bx - ax, by - ay);
-    let t = ((px * ex + py * ey) / (ex * ex + ey * ey).max(1e-6)).clamp(0.0, 1.0);
-    let (dx, dy) = (px - ex * t, py - ey * t);
-    (dx * dx + dy * dy).sqrt()
-}
-
-fn rounded_box(x: f32, y: f32, hw: f32, hh: f32, r: f32) -> f32 {
-    let qx = x.abs() - hw + r;
-    let qy = y.abs() - hh + r;
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    outside + qx.max(qy).min(0.0) - r
-}
-
-/// Signed distance to a simple polygon (negative inside), after Inigo Quilez.
-fn polygon(x: f32, y: f32, v: &[(f32, f32)]) -> f32 {
-    let (dx, dy) = (x - v[0].0, y - v[0].1);
-    let mut d = dx * dx + dy * dy;
-    let mut sign = 1.0f32;
-    let mut j = v.len() - 1;
-    for i in 0..v.len() {
-        let (ex, ey) = (v[j].0 - v[i].0, v[j].1 - v[i].1);
-        let (wx, wy) = (x - v[i].0, y - v[i].1);
-        let t = ((wx * ex + wy * ey) / (ex * ex + ey * ey).max(1e-6)).clamp(0.0, 1.0);
-        let (bx, by) = (wx - ex * t, wy - ey * t);
-        d = d.min(bx * bx + by * by);
-        let crosses = [y >= v[i].1, y < v[j].1, ex * wy > ey * wx];
-        if crosses.iter().all(|&c| c) || crosses.iter().all(|&c| !c) {
-            sign = -sign;
-        }
-        j = i;
-    }
-    sign * d.sqrt()
 }
 
 #[cfg(test)]

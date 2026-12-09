@@ -1,30 +1,31 @@
-//! The iOS 26 / Tahoe Liquid Glass switch: its size, how it is drawn and the springs behind it.
+//! Golden Gate Liquid Glass switch: capsule track, liquid-lens knob morph, pointer drag, and
+//! deterministic 0%-idle spring settling.
 
 use std::time::Instant;
 
-use finder_render::primitives::Canvas;
 use shell_core::GlassProfile;
-use shell_ui::RectF;
 
-use super::glass::{LensSource, liquid_lens};
-use super::paint::{blend_straight, inset_rect, with_alpha};
-use super::palette::Palette;
-use super::spring;
+use crate::canvas::Canvas;
+use crate::color::{blend_straight, with_alpha};
+use crate::geom::{RectF, inset_rect};
+use crate::glass_surface::{LensSource, liquid_lens};
+use crate::motion::spring_step;
+use crate::tokens::ThemeTokens;
 
-// A capsule track holding a capsule knob, in DIPs.
-pub(crate) const TRACK_WIDTH: f32 = 50.0;
-pub(crate) const TRACK_HEIGHT: f32 = 24.0;
-pub(crate) const KNOB_WIDTH: f32 = 30.0;
-pub(crate) const KNOB_HEIGHT: f32 = 20.0;
-pub(crate) const INSET: f32 = 2.0;
-/// How far the knob's centre travels from off to on.
-pub(crate) const TRAVEL: f32 = TRACK_WIDTH - INSET * 2.0 - KNOB_WIDTH;
+// Canonical Golden Gate switch dimensions in DIPs.
+pub const TRACK_WIDTH: f32 = 50.0;
+pub const TRACK_HEIGHT: f32 = 24.0;
+pub const KNOB_WIDTH: f32 = 30.0;
+pub const KNOB_HEIGHT: f32 = 20.0;
+pub const INSET: f32 = 2.0;
+/// Distance the knob's center travels from off to on (in DIPs).
+pub const TRAVEL: f32 = TRACK_WIDTH - INSET * 2.0 - KNOB_WIDTH;
 
-/// Spring-driven state of the switch being pressed, dragged or flipped. `K` names the switch.
+/// Spring-driven state of the switch currently being pressed, dragged, or flipped.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SwitchMotion<K> {
+pub struct SwitchMotion<K> {
     pub control: K,
-    /// Knob position: 0 = off, 1 = on; overshoots a little as it lands.
+    /// Knob position: 0 = off, 1 = on; overshoots gently as it lands.
     pub position: f32,
     /// 0 = solid white knob, 1 = Liquid Glass lens.
     pub morph: f32,
@@ -33,28 +34,23 @@ pub(crate) struct SwitchMotion<K> {
 }
 
 /// How one switch is drawn this frame.
-#[derive(Clone, Copy)]
-pub(crate) struct SwitchLook {
-    /// 0 = off, 1 = on.
-    pub(crate) position: f32,
-    /// 0 = solid knob, 1 = Liquid Glass lens.
-    pub(crate) morph: f32,
-    pub(crate) stretch: f32,
-    pub(crate) hovered: bool,
-    pub(crate) focused: bool,
-    pub(crate) dimmed: bool,
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SwitchLook {
+    pub position: f32,
+    pub morph: f32,
+    pub stretch: f32,
+    pub hovered: bool,
+    pub focused: bool,
+    pub dimmed: bool,
 }
 
-/// The iOS 26 Liquid Glass switch: a capsule knob on a capsule track. Pressed (or flipping)
-/// the knob swells past the track into a clear lens that bends the track under it, stretches
-/// as it travels, and condenses back into a solid white knob where it lands.
-pub(crate) fn draw_switch(
+/// Draws the Golden Gate Liquid Glass switch.
+pub fn draw_switch(
     canvas: &mut Canvas<'_>,
     track: RectF,
     look: SwitchLook,
     glass: GlassProfile,
-    dark: bool,
-    palette: &Palette,
+    tokens: &ThemeTokens,
     s: f32,
 ) {
     let SwitchLook {
@@ -67,9 +63,9 @@ pub(crate) fn draw_switch(
     } = look;
     let fill = position.clamp(0.0, 1.0);
     let (off, on) = if hovered {
-        (palette.switch_off_hover, palette.blue_hover)
+        (tokens.switch_off_hover, tokens.blue_hover)
     } else {
-        (palette.switch_off, palette.blue)
+        (tokens.switch_off, tokens.blue)
     };
     let track_color = blend_straight(off, on, fill);
     let track_color = if dimmed {
@@ -82,7 +78,7 @@ pub(crate) fn draw_switch(
         canvas.fill_rounded_rect(
             inset_rect(track, -3.0 * s),
             radius + 3.0 * s,
-            with_alpha(palette.blue, 0.45),
+            with_alpha(tokens.blue, 0.45),
         );
     }
     canvas.fill_rounded_rect(track, radius, track_color);
@@ -92,8 +88,6 @@ pub(crate) fn draw_switch(
     let center_x = track.x + inset + base_w * 0.5 + TRAVEL * s * position.clamp(-0.08, 1.08);
     let grow = morph.max(-0.15);
     let stretch = stretch.clamp(-0.2, 0.3);
-    // Swells taller than the track (its edges then bend through the glass) but stays short
-    // of its ends, so the track still frames it.
     let knob_w = ((KNOB_WIDTH + 6.0 * grow) * (1.0 + stretch) * s).max(8.0 * s);
     let knob_h = ((KNOB_HEIGHT + 11.0 * grow) / (1.0 + stretch * 0.7) * s).max(8.0 * s);
     let knob = RectF::new(
@@ -104,7 +98,6 @@ pub(crate) fn draw_switch(
     );
     let knob_radius = knob_h.min(knob_w) * 0.5;
     let liquid = morph.clamp(0.0, 1.0);
-    // The lens bends the track as drawn, before the knob's own shadow lands on it.
     let lens_source = (liquid > 0.0).then(|| LensSource::capture(canvas, knob));
     canvas.draw_rounded_shadow(
         knob,
@@ -114,10 +107,10 @@ pub(crate) fn draw_switch(
         with_alpha(0xFF_000000, 0.24 * (1.0 - liquid) + 0.05 * liquid),
     );
     if let Some(source) = lens_source {
-        liquid_lens(canvas, knob, source, s, glass, dark);
+        liquid_lens(canvas, knob, source, s, glass, tokens.dark);
     }
     let solid = (1.0 - liquid).powf(1.6) * if dimmed { 0.7 } else { 1.0 };
-    canvas.fill_rounded_rect(knob, knob_radius, with_alpha(palette.knob, solid));
+    canvas.fill_rounded_rect(knob, knob_radius, with_alpha(tokens.knob, solid));
     canvas.stroke_rounded_rect_specular(
         knob,
         knob_radius,
@@ -126,31 +119,25 @@ pub(crate) fn draw_switch(
     );
 }
 
-/// Springs behind the Liquid Glass switch (iOS 26): pressed, the knob swells into a lens;
-/// it can be dragged across; flipped, it slides over with a small overshoot while still
-/// glass, then condenses back into a solid knob.
-pub(crate) struct SwitchPhysics<K> {
-    pub(crate) control: Option<K>,
-    /// 0 = off, 1 = on.
-    pub(crate) position: f32,
-    pub(crate) velocity: f32,
-    pub(crate) morph: f32,
-    pub(crate) morph_velocity: f32,
-    pub(crate) pressed: bool,
-    /// Where the press began (pointer x, knob position) when it began on the switch itself,
-    /// so the knob can be dragged.
-    pub(crate) grab: Option<(f32, f32)>,
-    pub(crate) dragged: bool,
-    pub(crate) last_step: Option<Instant>,
+/// Spring controller behind the Liquid Glass switch (supports press, drag, keyboard flip, and
+/// settles cleanly to 0% idle).
+pub struct SwitchPhysics<K> {
+    pub control: Option<K>,
+    pub position: f32,
+    pub velocity: f32,
+    pub morph: f32,
+    pub morph_velocity: f32,
+    pub pressed: bool,
+    pub grab: Option<(f32, f32)>,
+    pub dragged: bool,
+    pub last_step: Option<Instant>,
 }
 
 impl<K: Copy + PartialEq> SwitchPhysics<K> {
-    pub(crate) const SETTLE: f32 = 0.004;
-    /// Pointer travel (in DIPs) before a press becomes a drag.
-    pub(crate) const DRAG_SLOP: f32 = 3.0;
+    pub const SETTLE: f32 = 0.004;
+    pub const DRAG_SLOP: f32 = 3.0;
 
-    /// Takes over `control`, starting from where its knob is drawn now.
-    pub(crate) fn begin(&mut self, control: K, on: bool) {
+    pub fn begin(&mut self, control: K, on: bool) {
         if self.control != Some(control) {
             *self = Self {
                 control: Some(control),
@@ -160,15 +147,14 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         }
     }
 
-    pub(crate) fn press(&mut self, control: K, on: bool, grab_x: Option<f32>) {
+    pub fn press(&mut self, control: K, on: bool, grab_x: Option<f32>) {
         self.begin(control, on);
         self.pressed = true;
         self.dragged = false;
         self.grab = grab_x.map(|x| (x, self.position));
     }
 
-    /// Follows the pointer while the knob is held. `travel` is the knob's run in pixels.
-    pub(crate) fn drag(&mut self, x: f32, travel: f32, scale: f32) -> bool {
+    pub fn drag(&mut self, x: f32, travel: f32, scale: f32) -> bool {
         let Some((x0, from)) = self.grab.filter(|_| self.pressed) else {
             return false;
         };
@@ -183,23 +169,20 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         changed
     }
 
-    /// The press ends: `Some(on)` when it was a drag, which decides by where the knob was
-    /// let go; `None` for a click.
-    pub(crate) fn release(&mut self) -> Option<bool> {
+    pub fn release(&mut self) -> Option<bool> {
         let dragged = std::mem::take(&mut self.dragged).then_some(self.position >= 0.5);
         self.pressed = false;
         self.grab = None;
         dragged
     }
 
-    pub(crate) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.pressed = false;
         self.dragged = false;
         self.grab = None;
     }
 
-    pub(crate) fn morph_target(&self, target: f32) -> f32 {
-        // Glass while held and while it travels; solid once it has landed.
+    pub fn morph_target(&self, target: f32) -> f32 {
         if self.pressed || (self.position - target).abs() > 0.12 {
             1.0
         } else {
@@ -207,13 +190,11 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         }
     }
 
-    /// A switch stays live from press (or flip) until `step` finds it settled.
-    pub(crate) fn is_moving(&self) -> bool {
+    pub fn is_moving(&self) -> bool {
         self.control.is_some()
     }
 
-    /// Integrates to `now` toward `on`. Returns whether the knob changed.
-    pub(crate) fn step(&mut self, now: Instant, on: Option<bool>) -> bool {
+    pub fn step(&mut self, now: Instant, on: Option<bool>) -> bool {
         let (Some(_), Some(on)) = (self.control, on) else {
             *self = Self::default();
             return false;
@@ -230,17 +211,10 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
             let h = left.min(1.0 / 240.0);
             left -= h;
             if !self.dragged {
-                spring(
-                    &mut self.position,
-                    &mut self.velocity,
-                    target,
-                    260.0,
-                    0.68,
-                    h,
-                );
+                spring_step(&mut self.position, &mut self.velocity, target, 260.0, 0.68, h);
             }
             let goal = self.morph_target(target);
-            spring(
+            spring_step(
                 &mut self.morph,
                 &mut self.morph_velocity,
                 goal,
@@ -256,19 +230,18 @@ impl<K: Copy + PartialEq> SwitchPhysics<K> {
         (self.position, self.morph) != before
     }
 
-    pub(crate) fn settled(&self, target: f32) -> bool {
+    pub fn settled(&self, target: f32) -> bool {
         (self.position - target).abs() < Self::SETTLE
             && self.velocity.abs() < 0.01
             && self.morph.abs() < Self::SETTLE
             && self.morph_velocity.abs() < 0.01
     }
 
-    pub(crate) fn motion(&self) -> Option<SwitchMotion<K>> {
+    pub fn motion(&self) -> Option<SwitchMotion<K>> {
         self.control.map(|control| SwitchMotion {
             control,
             position: self.position,
             morph: self.morph,
-            // Leans into the travel like a drop of liquid.
             stretch: (self.velocity.abs() * 0.035).min(0.3),
         })
     }
@@ -287,5 +260,27 @@ impl<K> Default for SwitchPhysics<K> {
             dragged: false,
             last_step: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn switch_flips_through_liquid_lens_and_settles_idle() {
+        let mut phys = SwitchPhysics::default();
+        phys.begin(1u8, false);
+        let start = Instant::now();
+        let mut peaked_morph = 0.0f32;
+        for i in 1..=300 {
+            phys.step(start + Duration::from_millis(i * 8), Some(true));
+            if let Some(m) = phys.motion() {
+                peaked_morph = peaked_morph.max(m.morph);
+            }
+        }
+        assert!(peaked_morph > 0.5, "switch should swell into a liquid lens");
+        assert!(!phys.is_moving(), "switch must settle to 0% idle");
     }
 }

@@ -1,6 +1,6 @@
 //! Procedural monochrome glyphs for the Settings sidebar squircles.
 
-use crate::app_kit::sdf::{circle, glyph_mask, ring, rounded_box, rounded_box_outline, segment};
+use mako_ui::sdf::{circle, glyph_mask, ring, rounded_box, rounded_box_outline, segment};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SidebarGlyph {

@@ -14,7 +14,7 @@ use crate::model::{
 };
 use crate::sort::sort_entries;
 use crate::tags::{TagColor, TagStore};
-use crate::theme::FinderTheme;
+use crate::theme::{FinderTheme, FinderThemeMode};
 
 /// Multi-selection state supporting single-click, Ctrl-toggle, Shift-range, and Ctrl+A.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -648,6 +648,9 @@ impl FinderTab {
 #[derive(Debug, Clone)]
 pub struct FinderModel {
     pub config: FinderConfig,
+    pub appearance: shell_core::Appearance,
+    pub os_dark: bool,
+    pub backdrop_luma: Option<f32>,
     pub theme: FinderTheme,
     pub tabs: Vec<FinderTab>,
     pub active_tab: usize,
@@ -671,10 +674,15 @@ impl FinderModel {
         initial_location: FinderLocation,
         utc_offset_secs: i32,
     ) -> Self {
+        let os_dark = config.theme == FinderThemeMode::Dark;
+        let appearance = shell_core::Appearance::default();
         let theme = FinderTheme::from_mode(config.theme);
         let tab = FinderTab::new(1, initial_location);
         Self {
             config,
+            appearance,
+            os_dark,
+            backdrop_luma: None,
             theme,
             tabs: vec![tab],
             active_tab: 0,
@@ -689,6 +697,22 @@ impl FinderModel {
             window_focused: true,
             utc_offset_secs,
         }
+    }
+
+    /// Updates live Mako `Appearance` (interface theme, accent color, glass profile) and
+    /// recomputes `FinderTheme` from `mako_ui::ThemeTokens`. Returns whether the dark polarity changed.
+    pub fn apply_appearance(&mut self, appearance: shell_core::Appearance, os_dark: bool) -> bool {
+        let was_dark = self.theme.mode == FinderThemeMode::Dark;
+        self.appearance = appearance;
+        self.os_dark = os_dark;
+        let dark = appearance.interface.dark(os_dark);
+        self.config.theme = if dark {
+            FinderThemeMode::Dark
+        } else {
+            FinderThemeMode::Light
+        };
+        self.theme = FinderTheme::from_appearance(&appearance, os_dark);
+        was_dark != dark
     }
 
     pub fn active_tab(&self) -> &FinderTab {

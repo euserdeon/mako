@@ -29,7 +29,7 @@ mod windows_finder {
     use anyhow::Context;
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
-        FinderTheme, FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
+        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
         unix_secs_to_local_datetime,
     };
     use finder_render::{
@@ -43,9 +43,9 @@ mod windows_finder {
     use platform_windows::{
         FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow,
         FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
-        SingleInstanceGuard, Win32DirWatcher, Win32FileIconProvider, Win32Filesystem,
-        Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2, finder_vk,
-        local_utc_offset_secs, primary_monitor_metrics, windows_apps_use_dark_theme,
+        SingleInstanceGuard, WallpaperProbe, Win32DirWatcher, Win32FileIconProvider,
+        Win32Filesystem, Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2,
+        finder_vk, local_utc_offset_secs, primary_monitor_metrics, windows_apps_use_dark_theme,
     };
     use shell_core::{Appearance, DockConfig, IconBitmap, ScreenRect};
     use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
@@ -800,9 +800,38 @@ mod windows_finder {
         height: usize,
         last_tick: Instant,
         animating: bool,
+        wallpaper: WallpaperProbe,
     }
 
     impl FinderApp {
+        fn sample_wallpaper(&mut self, window: &MakoAppWindow) {
+            let frame = window.window_rect();
+            let sb_w = (self.controller.layout.sidebar_rect.right().round() as i32)
+                .clamp(1, frame.width.max(1));
+            let col = ScreenRect::new(frame.x, frame.y, sb_w, frame.height);
+            let luma = self.wallpaper.luminance(col);
+            if luma.is_some() && luma != self.controller.model.backdrop_luma {
+                self.controller.model.backdrop_luma = luma;
+                self.controller.mark_dirty(DirtyRegion::SIDEBAR);
+            }
+        }
+
+        fn apply_appearance(
+            &mut self,
+            appearance: Appearance,
+            os_dark: bool,
+            window: &mut MakoAppWindow,
+        ) {
+            let dark_changed = self.controller.model.apply_appearance(appearance, os_dark);
+            if dark_changed {
+                let dark = self.controller.model.theme.mode == FinderThemeMode::Dark;
+                window.set_dark_mode(dark);
+            }
+            if self.glass_follows_dock {
+                self.glass_dark_mode = appearance.glass_mode(os_dark).is_dark();
+            }
+            self.controller.mark_dirty(DirtyRegion::FULL);
+        }
         fn save_config(&mut self, window: &MakoAppWindow) {
             if !window.is_maximized() {
                 self.controller.model.config.window_rect = Some(window.window_rect());
@@ -1616,8 +1645,11 @@ mod windows_finder {
                         window.focus_and_restore();
                     }
                     DockMessage::ThemeChanged { mode } => {
-                        // Dock Appearance controls Liquid Glass context menus only — never the Finder window.
                         self.glass_dark_mode = matches!(mode, IpcThemeMode::Dark);
+                    }
+                    DockMessage::AppearanceChanged { appearance } => {
+                        let os_dark = self.controller.model.os_dark;
+                        self.apply_appearance(appearance, os_dark, window);
                     }
                     DockMessage::FocusWindow => {
                         window.focus_and_restore();
@@ -1728,6 +1760,7 @@ mod windows_finder {
             match event {
                 FinderWindowEvent::WorkerWake => {
                     let t_wake = perf::is_enabled().then(Instant::now);
+                    self.sample_wallpaper(window);
                     self.drain_worker_messages(window);
                     self.render_if_dirty(window);
                     if let Some(start) = t_wake {
@@ -1787,18 +1820,17 @@ mod windows_finder {
                     self.render_if_dirty(window);
                 }
                 FinderWindowEvent::SystemThemeChanged(dark) => {
-                    let next = if dark {
-                        FinderThemeMode::Dark
-                    } else {
-                        FinderThemeMode::Light
-                    };
-                    if self.controller.model.config.theme != next {
-                        self.controller.model.config.theme = next;
-                        self.controller.model.theme = FinderTheme::from_mode(next);
-                        window.set_dark_mode(dark);
-                        self.controller.mark_dirty(DirtyRegion::FULL);
-                        self.render_if_dirty(window);
-                    }
+                    let appearance = self.controller.model.appearance;
+                    self.apply_appearance(appearance, dark, window);
+                    self.render_if_dirty(window);
+                }
+                FinderWindowEvent::WallpaperChanged => {
+                    let wake = self.wake;
+                    self.wallpaper.load_with_wake(move || wake.wake());
+                }
+                FinderWindowEvent::MoveFinished => {
+                    self.sample_wallpaper(window);
+                    self.render_if_dirty(window);
                 }
                 FinderWindowEvent::MouseMove { x, y, mods } => {
                     let effects = self.controller.handle_input(UiInput::PointerMove {
@@ -2038,6 +2070,9 @@ mod windows_finder {
             initial_location.clone(),
             local_utc_offset_secs(),
         );
+        if let Some((appearance, os_dark)) = load_global_dock_glass(&base_dir) {
+            model.apply_appearance(appearance, os_dark);
+        }
         // Populate Favorites/OneDrive/Tags immediately; drives stream in asynchronously via `fs-worker`.
         model.rebuild_sidebar(&known_folders, Vec::new());
 
@@ -2128,7 +2163,12 @@ mod windows_finder {
             height: ch as usize,
             last_tick: Instant::now(),
             animating: false,
+            wallpaper: WallpaperProbe::default(),
         };
+        {
+            let wake_handle = app.wake;
+            app.wallpaper.load_with_wake(move || wake_handle.wake());
+        }
         app.sync_watcher();
         app.ensure_animation_timer(&mut window);
         app.render_if_dirty(&mut window);

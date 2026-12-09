@@ -9,10 +9,13 @@ use shell_core::calendar::{
 };
 use shell_ui::RectF;
 
+use mako_ui::geom::inflate;
+use mako_ui::widgets::switch;
+use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
+
 use super::editor::{DeleteScope, EditorOutcome};
 use super::layout::pixels;
-use crate::app_kit::switch;
-use crate::app_kit::text_field::{Clipboard, FieldEvent, TextField};
+use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{WinModifiers, vk};
 
 /// Everything in the alarm editor that can hold the keyboard focus.
@@ -275,7 +278,7 @@ impl AlarmEditor {
             }
             AlarmField::Time | AlarmField::Label => {
                 let field = self.text_field_mut(focus).expect("a text field");
-                match field.key(key, mods, clipboard) {
+                match field.key(to_ui_key(key), to_ui_modifiers(mods), clipboard) {
                     FieldEvent::Edited => {
                         self.touched = true;
                         EditorOutcome::Redraw
@@ -534,7 +537,7 @@ impl AlarmsLayout {
         }
         let row = self.rows.iter().find(|row| row.rect.contains(x, y))?;
         // A little room around the switch, so it is easy to hit.
-        let reach = crate::app_kit::inflate(row.switch, 6.0);
+        let reach = inflate(row.switch, 6.0);
         Some(if reach.contains(x, y) {
             AlarmHit::Switch(row.id)
         } else {

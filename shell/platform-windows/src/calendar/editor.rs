@@ -7,7 +7,9 @@ use shell_core::calendar::{
     ALERT_CHOICES, CalendarData, Date, DateTime, Event, ItemId, Repeat, RepeatUnit, TimeOfDay,
 };
 
-use crate::app_kit::text_field::{Clipboard, FieldEvent, TextField};
+use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
+
+use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{WinModifiers, vk};
 
 /// Everything in the editor that can hold the keyboard focus.
@@ -449,7 +451,7 @@ impl Editor {
             }
             Title | Location | Notes | StartDate | StartTime | EndDate | EndTime => {
                 let field = self.text_field_mut(focus).expect("a text field");
-                match field.key(key, mods, clipboard) {
+                match field.key(to_ui_key(key), to_ui_modifiers(mods), clipboard) {
                     FieldEvent::Moved | FieldEvent::Edited => EditorOutcome::Redraw,
                     FieldEvent::Kept | FieldEvent::Ignored => EditorOutcome::Kept,
                 }

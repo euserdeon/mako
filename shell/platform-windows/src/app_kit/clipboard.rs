@@ -8,7 +8,7 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 
-use super::text_field::Clipboard;
+use mako_ui::widgets::text_field::Clipboard;
 use crate::tracker::to_wide_null;
 
 const CF_UNICODETEXT: u32 = 13;

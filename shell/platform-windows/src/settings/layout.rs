@@ -221,7 +221,7 @@ pub(super) enum Control {
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
-pub(super) use crate::app_kit::chrome::NavButton;
+pub(super) use mako_ui::widgets::chrome::NavButton;
 
 impl Control {
     /// A switch's state, `(on, dimmed)`: `None` for controls that are not switches.
@@ -248,7 +248,7 @@ impl Control {
 }
 
 /// Size of the iOS 26 / Tahoe switch: a capsule track holding a capsule knob.
-pub(super) use crate::app_kit::switch;
+pub(super) use mako_ui::widgets::switch;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowButton {

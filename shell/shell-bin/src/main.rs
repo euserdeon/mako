@@ -1804,7 +1804,9 @@ mod windows_app {
                 self.show_row_change(window);
             }
 
-            if self.is_main() && previous_mode.is_dark() != next_mode.is_dark() {
+            if self.is_main() {
+                let next_appearance = self.appearance;
+                let dark_changed = previous_mode.is_dark() != next_mode.is_dark();
                 let ipc_mode = if self.theme.mode.is_dark() {
                     IpcThemeMode::Dark
                 } else {
@@ -1813,10 +1815,19 @@ mod windows_app {
                 let _ = std::thread::Builder::new()
                     .name("mako-dock-ipc-tx".to_string())
                     .spawn(move || {
+                        let pipe = default_pipe_name();
                         let _ = send_dock_message(
-                            &default_pipe_name(),
-                            &DockMessage::ThemeChanged { mode: ipc_mode },
+                            &pipe,
+                            &DockMessage::AppearanceChanged {
+                                appearance: next_appearance,
+                            },
                         );
+                        if dark_changed {
+                            let _ = send_dock_message(
+                                &pipe,
+                                &DockMessage::ThemeChanged { mode: ipc_mode },
+                            );
+                        }
                     });
             }
         }

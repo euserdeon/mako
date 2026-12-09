@@ -435,6 +435,7 @@ name = "finder-core"
 version = "0.1.0"
 dependencies = [
  "mako-chrome",
+ "mako-ui",
  "serde",
  "serde_json",
  "shell-core",
@@ -448,8 +449,8 @@ version = "0.1.0"
 dependencies = [
  "finder-core",
  "finder-ui",
- "fontdue",
  "mako-chrome",
+ "mako-ui",
  "shell-core",
  "shell-ports",
  "shell-render",
@@ -463,6 +464,7 @@ version = "0.1.0"
 dependencies = [
  "finder-core",
  "mako-chrome",
+ "mako-ui",
  "shell-core",
  "shell-ports",
  "shell-ui",
@@ -761,6 +763,18 @@ dependencies = [
  "mako-chrome",
  "shell-ipc",
  "windows",
+]
+
+[[package]]
+name = "mako-ui"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "mako-chrome",
+ "shell-core",
+ "shell-ports",
+ "shell-ui",
+ "tidal-glass",
 ]
 
 [[package]]
@@ -1180,6 +1194,7 @@ dependencies = [
  "finder-render",
  "finder-ui",
  "mako-chrome",
+ "mako-ui",
  "shell-core",
  "shell-ipc",
  "shell-ports",
@@ -1460,6 +1475,7 @@ dependencies = [
 name = "shell-render"
 version = "0.1.0"
 dependencies = [
+ "mako-ui",
  "shell-core",
  "shell-ui",
  "tidal-glass",

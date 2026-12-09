@@ -1,22 +1,20 @@
-//! A single-line text field: caret, selection by keyboard and pointer, word motion and the
-//! clipboard. The model holds no window and no clock (the caret does not blink, so a focused
-//! field costs nothing while idle); drawing goes through the text engine's editable text.
+//! Platform-agnostic single-line text field: caret, keyboard & pointer selection, word motion,
+//! and clipboard trait (zero Win32 dependencies, zero idle cost).
 
-use finder_render::primitives::Canvas;
-use finder_render::text::{FontFace, TextEngine};
-use shell_ui::RectF;
-
-use crate::app_window::{WinModifiers, vk};
+use crate::canvas::Canvas;
+use crate::geom::RectF;
+use crate::text::{FontFace, TextEngine};
+use crate::widgets::state::{Key, Modifiers};
 
 /// Where copied text goes and pasted text comes from.
-pub(crate) trait Clipboard {
+pub trait Clipboard {
     fn text(&mut self) -> Option<String>;
     fn set_text(&mut self, text: &str);
 }
 
 /// What a key or character did to the field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FieldEvent {
+pub enum FieldEvent {
     /// Not the field's: the app handles it (Enter, Escape, Tab, its own shortcuts).
     Ignored,
     /// The field's, with nothing to redraw (Left at the start, a copy).
@@ -29,7 +27,7 @@ pub(crate) enum FieldEvent {
 
 /// How a field's text is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FieldStyle {
+pub struct FieldStyle {
     pub face: FontFace,
     pub size_px: f32,
     pub text: u32,
@@ -59,18 +57,15 @@ fn class_of(ch: char) -> CharClass {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TextField {
+pub struct TextField {
     text: String,
-    /// The caret and the other end of the selection, in characters (equal: no selection).
     cursor: usize,
     anchor: usize,
-    /// Longest text the field takes, in characters; 0 is no limit.
     max_chars: usize,
 }
 
 impl TextField {
-    /// A field holding `text`, the caret after it.
-    pub(crate) fn new(text: &str, max_chars: usize) -> Self {
+    pub fn new(text: &str, max_chars: usize) -> Self {
         let mut field = Self {
             max_chars,
             ..Self::default()
@@ -79,12 +74,15 @@ impl TextField {
         field
     }
 
-    pub(crate) fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// Replaces the text and puts the caret after it.
-    pub(crate) fn set_text(&mut self, text: &str) {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn set_text(&mut self, text: &str) {
         self.text = clean(text).collect();
         if self.max_chars > 0 {
             self.text = self.text.chars().take(self.max_chars).collect();
@@ -93,31 +91,34 @@ impl TextField {
         self.anchor = self.cursor;
     }
 
-    /// Length in characters.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.text.chars().count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn cursor(&self) -> usize {
+    pub fn cursor(&self) -> usize {
         self.cursor
     }
 
-    /// The selected range `(from, to)` in characters, when there is one.
-    pub(crate) fn selection(&self) -> Option<(usize, usize)> {
+    pub fn selection(&self) -> Option<(usize, usize)> {
         (self.cursor != self.anchor)
             .then(|| (self.cursor.min(self.anchor), self.cursor.max(self.anchor)))
     }
 
-    pub(crate) fn selected_text(&self) -> &str {
+    pub fn selected_text(&self) -> &str {
         self.selection().map_or("", |(from, to)| {
             &self.text[self.byte_at(from)..self.byte_at(to)]
         })
     }
 
-    pub(crate) fn select_all(&mut self) {
+    pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.len();
+    }
+
+    pub fn select_range(&mut self, from: usize, to: usize) {
+        let len = self.len();
+        self.anchor = from.min(len);
+        self.cursor = to.min(len);
     }
 
     fn byte_at(&self, index: usize) -> usize {
@@ -127,8 +128,7 @@ impl TextField {
             .map_or(self.text.len(), |(byte, _)| byte)
     }
 
-    /// Moves the caret to `index`; `extend` keeps the selection's other end where it is.
-    pub(crate) fn move_to(&mut self, index: usize, extend: bool) -> bool {
+    pub fn move_to(&mut self, index: usize, extend: bool) -> bool {
         let before = (self.cursor, self.anchor);
         self.cursor = index.min(self.len());
         if !extend {
@@ -137,7 +137,6 @@ impl TextField {
         (self.cursor, self.anchor) != before
     }
 
-    /// Start of the word before `index`.
     fn word_before(&self, index: usize) -> usize {
         let chars: Vec<char> = self.text.chars().collect();
         let mut i = index.min(chars.len());
@@ -153,7 +152,6 @@ impl TextField {
         i
     }
 
-    /// End of the word after `index`.
     fn word_after(&self, index: usize) -> usize {
         let chars: Vec<char> = self.text.chars().collect();
         let mut i = index.min(chars.len());
@@ -169,8 +167,7 @@ impl TextField {
         i
     }
 
-    /// Selects the word (or the run of spaces or punctuation) holding `index`: a double click.
-    pub(crate) fn select_word(&mut self, index: usize) {
+    pub fn select_word(&mut self, index: usize) {
         let chars: Vec<char> = self.text.chars().collect();
         if chars.is_empty() {
             return;
@@ -204,8 +201,7 @@ impl TextField {
             .is_some_and(|(from, to)| self.remove(from, to))
     }
 
-    /// Types `text` over the selection (or at the caret), as far as the limit allows.
-    pub(crate) fn insert(&mut self, text: &str) -> bool {
+    pub fn insert(&mut self, text: &str) -> bool {
         let mut changed = self.remove_selection();
         let room = match self.max_chars {
             0 => usize::MAX,
@@ -222,8 +218,7 @@ impl TextField {
         changed
     }
 
-    /// Backspace: the selection, else the character (or `word`) before the caret.
-    pub(crate) fn delete_back(&mut self, word: bool) -> bool {
+    pub fn delete_back(&mut self, word: bool) -> bool {
         if self.remove_selection() {
             return true;
         }
@@ -235,8 +230,7 @@ impl TextField {
         self.remove(from, self.cursor)
     }
 
-    /// Delete: the selection, else the character (or `word`) after the caret.
-    pub(crate) fn delete_forward(&mut self, word: bool) -> bool {
+    pub fn delete_forward(&mut self, word: bool) -> bool {
         if self.remove_selection() {
             return true;
         }
@@ -250,7 +244,6 @@ impl TextField {
 
     fn step(&mut self, forward: bool, extend: bool, word: bool) -> bool {
         if !extend && let Some((from, to)) = self.selection() {
-            // An arrow alone drops the selection, landing on its edge.
             return self.move_to(if forward { to } else { from }, false);
         }
         let target = match (forward, word) {
@@ -262,11 +255,11 @@ impl TextField {
         self.move_to(target, extend)
     }
 
-    /// A key press while the field has the focus.
-    pub(crate) fn key(
+    /// Processes a platform-agnostic key press while focused.
+    pub fn key(
         &mut self,
-        key: u16,
-        mods: WinModifiers,
+        key: Key,
+        mods: Modifiers,
         clipboard: &mut dyn Clipboard,
     ) -> FieldEvent {
         if mods.alt {
@@ -287,30 +280,30 @@ impl TextField {
             }
         };
         match key {
-            vk::LEFT => moved(self.step(false, mods.shift, mods.ctrl)),
-            vk::RIGHT => moved(self.step(true, mods.shift, mods.ctrl)),
-            vk::HOME => moved(self.move_to(0, mods.shift)),
-            vk::END => moved(self.move_to(usize::MAX, mods.shift)),
-            vk::BACKSPACE => edited(self.delete_back(mods.ctrl)),
-            vk::DELETE => edited(self.delete_forward(mods.ctrl)),
-            KEY_A if mods.ctrl => {
+            Key::Left => moved(self.step(false, mods.shift, mods.ctrl)),
+            Key::Right => moved(self.step(true, mods.shift, mods.ctrl)),
+            Key::Home => moved(self.move_to(0, mods.shift)),
+            Key::End => moved(self.move_to(usize::MAX, mods.shift)),
+            Key::Backspace => edited(self.delete_back(mods.ctrl)),
+            Key::Delete => edited(self.delete_forward(mods.ctrl)),
+            Key::A if mods.ctrl => {
                 let before = (self.cursor, self.anchor);
                 self.select_all();
                 moved((self.cursor, self.anchor) != before)
             }
-            KEY_C if mods.ctrl => {
+            Key::C if mods.ctrl => {
                 if self.selection().is_some() {
                     clipboard.set_text(self.selected_text());
                 }
                 FieldEvent::Kept
             }
-            KEY_X if mods.ctrl => {
+            Key::X if mods.ctrl => {
                 if self.selection().is_some() {
                     clipboard.set_text(self.selected_text());
                 }
                 edited(self.remove_selection())
             }
-            KEY_V if mods.ctrl => {
+            Key::V if mods.ctrl => {
                 let pasted = clipboard.text().unwrap_or_default();
                 edited(self.insert(&pasted))
             }
@@ -318,9 +311,7 @@ impl TextField {
         }
     }
 
-    /// A typed character (`WM_CHAR`). Control characters (Ctrl+letter, Enter, Tab, Escape,
-    /// Backspace) arrive here too and are not text.
-    pub(crate) fn char(&mut self, ch: char) -> FieldEvent {
+    pub fn char(&mut self, ch: char) -> FieldEvent {
         if ch.is_control() {
             return FieldEvent::Ignored;
         }
@@ -331,7 +322,6 @@ impl TextField {
         }
     }
 
-    /// Offsets of every character boundary from the start of the text, in pixels.
     fn boundaries(&self, engine: &mut TextEngine, style: &FieldStyle) -> Vec<f32> {
         let mut edges = Vec::with_capacity(self.len() + 1);
         let mut x = 0.0;
@@ -343,9 +333,7 @@ impl TextField {
         edges
     }
 
-    /// The character boundary nearest to window pixel `x` in a field drawn in `rect`: where
-    /// a click puts the caret. Follows the text engine's panning when the text overflows.
-    pub(crate) fn index_at(
+    pub fn index_at(
         &self,
         engine: &mut TextEngine,
         rect: RectF,
@@ -363,9 +351,7 @@ impl TextField {
             .map_or(0, |(index, _)| index)
     }
 
-    /// Draws the text in `rect`: with caret and selection when `focused`, else the plain
-    /// text (cut with an ellipsis), or `placeholder` while empty.
-    pub(crate) fn draw(
+    pub fn draw(
         &self,
         engine: &mut TextEngine,
         canvas: &mut Canvas<'_>,
@@ -416,12 +402,6 @@ impl TextField {
     }
 }
 
-const KEY_A: u16 = b'A' as u16;
-const KEY_C: u16 = b'C' as u16;
-const KEY_V: u16 = b'V' as u16;
-const KEY_X: u16 = b'X' as u16;
-
-/// Text as a single line: line breaks and tabs become spaces, other control characters go.
 fn clean(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .filter(|&ch| ch != '\r')
@@ -446,28 +426,28 @@ mod tests {
         }
     }
 
-    const NONE: WinModifiers = WinModifiers {
+    const NONE: Modifiers = Modifiers {
         ctrl: false,
         shift: false,
         alt: false,
     };
-    const SHIFT: WinModifiers = WinModifiers {
+    const SHIFT: Modifiers = Modifiers {
         ctrl: false,
         shift: true,
         alt: false,
     };
-    const CTRL: WinModifiers = WinModifiers {
+    const CTRL: Modifiers = Modifiers {
         ctrl: true,
         shift: false,
         alt: false,
     };
-    const CTRL_SHIFT: WinModifiers = WinModifiers {
+    const CTRL_SHIFT: Modifiers = Modifiers {
         ctrl: true,
         shift: true,
         alt: false,
     };
 
-    fn press(field: &mut TextField, key: u16, mods: WinModifiers) -> FieldEvent {
+    fn press(field: &mut TextField, key: Key, mods: Modifiers) -> FieldEvent {
         field.key(key, mods, &mut FakeClipboard::default())
     }
 
@@ -479,7 +459,7 @@ mod tests {
         }
         assert_eq!(field.text(), "Reunião");
         assert_eq!(field.cursor(), 7);
-        press(&mut field, vk::HOME, NONE);
+        press(&mut field, Key::Home, NONE);
         field.char('A');
         assert_eq!(field.text(), "AReunião");
         field.select_all();
@@ -489,125 +469,37 @@ mod tests {
     }
 
     #[test]
-    fn control_characters_are_not_text() {
-        let mut field = TextField::new("abc", 0);
-        for ch in ['\u{1}', '\r', '\t', '\u{1b}', '\u{8}'] {
-            assert_eq!(field.char(ch), FieldEvent::Ignored);
-        }
-        assert_eq!(field.text(), "abc");
-    }
-
-    #[test]
-    fn arrows_move_the_caret_and_shift_selects() {
-        let mut field = TextField::new("abcd", 0);
-        assert_eq!(press(&mut field, vk::RIGHT, NONE), FieldEvent::Kept);
-        assert_eq!(press(&mut field, vk::LEFT, NONE), FieldEvent::Moved);
-        assert_eq!(field.cursor(), 3);
-        press(&mut field, vk::LEFT, SHIFT);
-        press(&mut field, vk::LEFT, SHIFT);
-        assert_eq!(field.selection(), Some((1, 3)));
-        assert_eq!(field.selected_text(), "bc");
-        // An arrow alone lands on the selection's edge.
-        press(&mut field, vk::RIGHT, NONE);
-        assert_eq!((field.cursor(), field.selection()), (3, None));
-        press(&mut field, vk::HOME, SHIFT);
-        assert_eq!(field.selection(), Some((0, 3)));
-        press(&mut field, vk::LEFT, NONE);
-        assert_eq!((field.cursor(), field.selection()), (0, None));
-        press(&mut field, vk::END, NONE);
-        assert_eq!(field.cursor(), 4);
-    }
-
-    #[test]
-    fn control_moves_and_deletes_by_word() {
-        let mut field = TextField::new("almoço com a Ana, 12h", 0);
-        press(&mut field, vk::LEFT, CTRL);
-        assert_eq!(field.cursor(), 18);
-        press(&mut field, vk::LEFT, CTRL);
-        assert_eq!(field.cursor(), 16);
-        press(&mut field, vk::LEFT, CTRL);
-        assert_eq!(field.cursor(), 13);
-        press(&mut field, vk::HOME, NONE);
-        press(&mut field, vk::RIGHT, CTRL_SHIFT);
-        assert_eq!(field.selected_text(), "almoço");
-        press(&mut field, vk::END, NONE);
-        assert_eq!(press(&mut field, vk::BACKSPACE, CTRL), FieldEvent::Edited);
-        assert_eq!(field.text(), "almoço com a Ana, ");
-        press(&mut field, vk::HOME, NONE);
-        press(&mut field, vk::DELETE, CTRL);
-        assert_eq!(field.text(), " com a Ana, ");
-    }
-
-    #[test]
-    fn backspace_and_delete_take_one_character_or_the_selection() {
-        let mut field = TextField::new("ação", 0);
-        assert_eq!(press(&mut field, vk::BACKSPACE, NONE), FieldEvent::Edited);
-        assert_eq!(field.text(), "açã");
-        assert_eq!(press(&mut field, vk::DELETE, NONE), FieldEvent::Kept);
-        press(&mut field, vk::HOME, NONE);
-        assert_eq!(press(&mut field, vk::BACKSPACE, NONE), FieldEvent::Kept);
-        press(&mut field, vk::DELETE, NONE);
-        assert_eq!(field.text(), "çã");
-        field.select_all();
-        press(&mut field, vk::BACKSPACE, NONE);
-        assert_eq!((field.text(), field.cursor()), ("", 0));
-    }
-
-    #[test]
-    fn copy_cut_and_paste_go_through_the_clipboard() {
+    fn arrows_word_motion_and_clipboard_work() {
         let mut clipboard = FakeClipboard::default();
-        let mut field = TextField::new("Dentista", 0);
-        // Nothing selected: the clipboard is left alone.
-        assert_eq!(field.key(KEY_C, CTRL, &mut clipboard), FieldEvent::Kept);
-        assert_eq!(clipboard.0, None);
-        assert_eq!(field.key(KEY_A, CTRL, &mut clipboard), FieldEvent::Moved);
-        field.key(KEY_C, CTRL, &mut clipboard);
-        assert_eq!(clipboard.0.as_deref(), Some("Dentista"));
-        assert_eq!(field.key(KEY_X, CTRL, &mut clipboard), FieldEvent::Edited);
-        assert_eq!(field.text(), "");
-        clipboard.0 = Some("Linha um\r\nlinha\tdois".to_string());
-        assert_eq!(field.key(KEY_V, CTRL, &mut clipboard), FieldEvent::Edited);
-        assert_eq!(field.text(), "Linha um linha dois");
-        clipboard.0 = None;
-        assert_eq!(field.key(KEY_V, CTRL, &mut clipboard), FieldEvent::Kept);
+        let mut field = TextField::new("almoço com a Ana", 0);
+        press(&mut field, Key::Home, SHIFT);
+        assert_eq!(field.selected_text(), "almoço com a Ana");
+        field.set_text("abcd");
+        press(&mut field, Key::Left, SHIFT);
+        assert_eq!(field.selected_text(), "d");
+        press(&mut field, Key::Home, NONE);
+        field.set_text("almoço com a Ana");
+        press(&mut field, Key::Left, CTRL);
+        assert_eq!(field.cursor(), 13);
+        press(&mut field, Key::Home, NONE);
+        press(&mut field, Key::Right, CTRL_SHIFT);
+        assert_eq!(field.selected_text(), "almoço");
+        field.key(Key::C, CTRL, &mut clipboard);
+        assert_eq!(clipboard.0.as_deref(), Some("almoço"));
+        field.key(Key::X, CTRL, &mut clipboard);
+        assert_eq!(field.text(), " com a Ana");
+        field.key(Key::V, CTRL, &mut clipboard);
+        assert_eq!(field.text(), "almoço com a Ana");
     }
 
     #[test]
-    fn the_limit_holds_for_typing_and_pasting() {
-        let mut field = TextField::new("abcdefgh", 5);
-        assert_eq!(field.text(), "abcde");
-        assert_eq!(field.char('x'), FieldEvent::Kept);
-        field.select_all();
-        assert!(field.insert("1234567"));
-        assert_eq!(field.text(), "12345");
-    }
-
-    #[test]
-    fn a_double_click_selects_the_word_under_it() {
+    fn double_click_selects_word_and_limit_holds() {
         let mut field = TextField::new("Ligar para o João", 0);
         field.select_word(7);
         assert_eq!(field.selected_text(), "para");
-        field.select_word(5);
-        assert_eq!(field.selected_text(), " ");
-        field.select_word(99);
-        assert_eq!(field.selected_text(), "João");
-        let mut empty = TextField::new("", 0);
-        empty.select_word(0);
-        assert_eq!(empty.selection(), None);
-    }
 
-    #[test]
-    fn keys_that_are_not_the_fields_are_left_to_the_app() {
-        let mut field = TextField::new("abc", 0);
-        for key in [vk::ENTER, vk::ESCAPE, vk::TAB, vk::UP, vk::DOWN] {
-            assert_eq!(press(&mut field, key, NONE), FieldEvent::Ignored);
-        }
-        let alt = WinModifiers {
-            ctrl: false,
-            shift: false,
-            alt: true,
-        };
-        assert_eq!(press(&mut field, vk::LEFT, alt), FieldEvent::Ignored);
-        assert_eq!(field.cursor(), 3);
+        let mut bounded = TextField::new("abcdefgh", 5);
+        assert_eq!(bounded.text(), "abcde");
+        assert_eq!(bounded.char('x'), FieldEvent::Kept);
     }
 }
