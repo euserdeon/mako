@@ -9,7 +9,10 @@
 //!   when a window touches below the bar, hysteresis-protected adaptive ink polarity, and smooth
 //!   fullscreen auto-hide slide.
 
-use shell_core::{Language, TopBarItemId, TopBarMenuKind, TopBarSystemItem, ui_strings};
+use shell_core::{
+    Language, MAX_PINNED_TRAY_BAR_ICONS, TopBarItemId, TopBarMenuKind, TopBarSystemItem,
+    ui_strings,
+};
 use tidal_glass::math::{Spring1D, SpringParams};
 
 use crate::dock_layout::RectF;
@@ -61,6 +64,8 @@ impl MenuBarLayout {
         active_app_name: &str,
         show_battery: bool,
         battery_pct_text: Option<&str>,
+        show_tray: bool,
+        pinned_tray_count: usize,
         clock_text: &str,
         mut measure_text: F,
     ) -> Self
@@ -78,7 +83,8 @@ impl MenuBarLayout {
         let item_gap = (1.5 * s).round();
 
         // 1. Lay out the right block first (right-to-left) so system controls never clip.
-        let mut right_slots: Vec<MenuBarSlot> = Vec::with_capacity(5);
+        let mut right_slots: Vec<MenuBarSlot> =
+            Vec::with_capacity(6 + pinned_tray_count.min(MAX_PINNED_TRAY_BAR_ICONS));
         let mut cursor_r = width_px - edge_pad;
 
         // Clock (rightmost)
@@ -152,6 +158,44 @@ impl MenuBarLayout {
                 icon_width: bat_icon_w,
             });
             cursor_r -= item_gap;
+        }
+
+        // System Tray chevron + individually pinned tray icons (when visible).
+        if show_tray {
+            let tray_icon_w = (13.5 * s).round();
+            let tray_w = tray_icon_w + icon_pad_x * 2.0;
+            cursor_r -= tray_w;
+            right_slots.push(MenuBarSlot {
+                id: TopBarItemId::Right(TopBarSystemItem::Tray),
+                rect: RectF::new(cursor_r, pill_y, tray_w, pill_h),
+                label: String::new(),
+                bold: false,
+                icon_width: tray_icon_w,
+            });
+            cursor_r -= item_gap;
+
+            // Leave guaranteed breathing room for the left Mako emblem + active app name + center gap.
+            let min_left_reserve = edge_pad + (156.0 * s).round() + (MENU_BAR_MIN_CENTER_GAP_DIP * s).round();
+            let pin_icon_w = (16.0 * s).round();
+            let pin_pad_x = (6.0 * s).round();
+            let pin_w = pin_icon_w + pin_pad_x * 2.0;
+            let max_pins = pinned_tray_count.min(MAX_PINNED_TRAY_BAR_ICONS);
+            // Lay out right-to-left (pin N-1 down to 0) so after `reverse()` pins read 0..N-1 left-to-right.
+            // If space is tight, keep the first pinned icons (lowest index) by checking how many fit first.
+            let available_for_pins = (cursor_r - min_left_reserve).max(0.0);
+            let fitting = ((available_for_pins + item_gap) / (pin_w + item_gap)).floor() as usize;
+            let pin_count = max_pins.min(fitting);
+            for idx in (0..pin_count).rev() {
+                cursor_r -= pin_w;
+                right_slots.push(MenuBarSlot {
+                    id: TopBarItemId::TrayPin(idx as u8),
+                    rect: RectF::new(cursor_r, pill_y, pin_w, pill_h),
+                    label: String::new(),
+                    bold: false,
+                    icon_width: pin_icon_w,
+                });
+                cursor_r -= item_gap;
+            }
         }
 
         right_slots.reverse();
@@ -468,6 +512,8 @@ mod tests {
             "Visual Studio Code",
             true,
             None,
+            true,
+            3,
             "Qua 1 Abr  09:41",
             fake_measure,
         );
@@ -480,12 +526,19 @@ mod tests {
         let first_right = layout
             .slots
             .iter()
-            .filter(|s| matches!(s.id, TopBarItemId::Right(_)))
+            .filter(|s| matches!(s.id, TopBarItemId::Right(_) | TopBarItemId::TrayPin(_)))
             .map(|s| s.rect.x)
             .fold(f32::INFINITY, f32::min);
         assert!(first_right - last_left >= MENU_BAR_MIN_CENTER_GAP_DIP - 1.0);
+        // Pinned tray icons sit left-to-right (0, 1, 2) immediately before the Tray chevron.
+        let pin0 = layout.slot_for(TopBarItemId::TrayPin(0)).unwrap();
+        let pin2 = layout.slot_for(TopBarItemId::TrayPin(2)).unwrap();
+        let tray = layout
+            .slot_for(TopBarItemId::Right(TopBarSystemItem::Tray))
+            .unwrap();
+        assert!(pin0.rect.x < pin2.rect.x && pin2.rect.right() <= tray.rect.x);
 
-        // Even on a very narrow screen with an ultra-long app name, blocks stay separated.
+        // Even on a very narrow screen with an ultra-long app name & 8 pins, blocks stay separated.
         let narrow = MenuBarLayout::compute(
             640.0,
             1.0,
@@ -493,6 +546,8 @@ mod tests {
             "Aplicativo Com Um Nome Absurdamente Extenso Para Testar Truncamento",
             true,
             Some("88%"),
+            true,
+            8,
             "Qua 1 Abr  09:41",
             fake_measure,
         );
@@ -505,7 +560,7 @@ mod tests {
         let n_right = narrow
             .slots
             .iter()
-            .filter(|s| matches!(s.id, TopBarItemId::Right(_)))
+            .filter(|s| matches!(s.id, TopBarItemId::Right(_) | TopBarItemId::TrayPin(_)))
             .map(|s| s.rect.x)
             .fold(f32::INFINITY, f32::min);
         assert!(n_right - n_left >= MENU_BAR_MIN_CENTER_GAP_DIP - 1.0);
@@ -538,12 +593,19 @@ mod tests {
             "Finder",
             false,
             None,
+            false,
+            0,
             "Wed Apr 1  9:41 AM",
             fake_measure,
         );
         assert!(
             layout
                 .slot_for(TopBarItemId::Right(TopBarSystemItem::Battery))
+                .is_none()
+        );
+        assert!(
+            layout
+                .slot_for(TopBarItemId::Right(TopBarSystemItem::Tray))
                 .is_none()
         );
         let first = layout.slots.first().unwrap().id;
