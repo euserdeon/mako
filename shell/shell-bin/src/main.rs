@@ -20,7 +20,7 @@ mod windows_app {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
@@ -28,15 +28,15 @@ mod windows_app {
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
     use platform_windows::{
-        AlertLook, AlertService, AppBarNotice, AsyncWindowTracker, BarItemJob, ContextMenuAction,
-        ContextMenuState, DockIconTargets, DockIpcServer, DockLaunchTrace, DockWakeHandle,
-        DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay,
-        LayeredDockWindow, MonitorEntry, SingleInstanceGuard, SpotlightHotkeyGuard,
+        AlertLook, AlertService, AppBarNotice, AsyncTrayRefresher, AsyncWindowTracker, BarItemJob,
+        ContextMenuAction, ContextMenuState, DockIconTargets, DockIpcServer, DockLaunchTrace,
+        DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon,
+        GpuDockOverlay, LayeredDockWindow, MonitorEntry, SingleInstanceGuard, SpotlightHotkeyGuard,
         SystemStatusWorker, TaskbarReplacementGuard, TopBarEffect, TopBarModalJob, TopMenuBarHost,
-        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
-        WinEventHookGuard, WindowAnimator, WindowShadowGuard, WindowTopSettleAnimator,
-        all_monitors_metrics, display_metrics, display_rect_of_window, displays,
-        enable_per_monitor_v2, end_process_after, is_active_window, is_autostart_enabled,
+        TraySyncSlot, Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard,
+        Win32WindowTracker, WinEventHookGuard, WindowAnimator, WindowShadowGuard,
+        WindowTopSettleAnimator, all_monitors_metrics, display_metrics, display_rect_of_window,
+        displays, enable_per_monitor_v2, end_process_after, is_active_window, is_autostart_enabled,
         open_shell_target, primary_monitor_metrics, probe_monitors_window_context,
         query_battery_status_fast, resolve_active_app, restore_leftover_taskbar_state,
         run_probe_dwm_visual, set_autostart_enabled, shell_diag, shutdown_recovery_watchdog,
@@ -49,8 +49,10 @@ mod windows_app {
     use shell_core::{
         ActiveAppInfo, Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
         DockHideMode, DockModel, DockSlide, DockTheme, DockThemeMode, DockVisibility, GlassMode,
-        IconBitmap, Language, MenuBarConfig, MonitorMetrics, NetworkStatus, PinnedApp, PowerMode,
-        ScreenRect, TopBarItemId, VisibilityInput, WindowId, WindowInfo, dock_anchor,
+        IconBitmap, Language, MAX_PINNED_TRAY_BAR_ICONS, MenuBarConfig, MonitorMetrics,
+        NetworkStatus, PinnedApp, PowerMode, ScreenRect, TopBarItemId, TopBarSystemItem,
+        TrayIconEntry, VisibilityInput, WindowId, WindowInfo, dock_anchor,
+        select_pinned_tray_items,
     };
     use shell_ipc::{
         DockMessage, FinderMessage, IpcThemeMode, default_pipe_name, send_dock_message,
@@ -318,6 +320,7 @@ mod windows_app {
         Item {
             monitor_idx: usize,
             item_id: TopBarItemId,
+            secondary_click: bool,
         },
         Spotlight,
     }
@@ -347,6 +350,12 @@ mod windows_app {
         network: NetworkStatus,
         /// Battery, network and Spotlight data for the top menu bar (main Dock only).
         status_worker: Option<SystemStatusWorker>,
+        /// Saved normalized keys of System Tray apps pinned onto the top menu bar.
+        pinned_tray_keys: Vec<String>,
+        /// Shared mailbox for live pin/snapshot updates coming from the Tray popover.
+        tray_sync_slot: TraySyncSlot,
+        /// Event-driven off-thread tray refresher (0% CPU at idle, main Dock only).
+        tray_refresher: Option<AsyncTrayRefresher>,
         window_settle: WindowTopSettleAnimator,
         pending_modal: Option<DeferredTopBarModal>,
         spotlight_hotkey: Option<SpotlightHotkeyGuard>,
@@ -626,6 +635,9 @@ mod windows_app {
                 battery: BatteryStatus::default(),
                 network: NetworkStatus::default(),
                 status_worker: None,
+                pinned_tray_keys: Vec::new(),
+                tray_sync_slot: Arc::new(Mutex::new(None)),
+                tray_refresher: None,
                 window_settle: WindowTopSettleAnimator::new(),
                 pending_modal: None,
                 spotlight_hotkey: None,
@@ -992,6 +1004,23 @@ mod windows_app {
             }
             self.monitor = primary_monitor_metrics();
             self.save_config();
+            if !self.top_bar.is_empty() {
+                self.top_bar.relayout_all(
+                    self.resolved_lang(),
+                    &self.active_app,
+                    self.battery,
+                    &self.menu_bar_cfg,
+                    self.replace_taskbar,
+                );
+                self.top_bar
+                    .present_all(&self.theme, self.battery, &self.network);
+                if self.menu_bar_cfg.show_tray.is_visible(self.replace_taskbar)
+                    && !self.pinned_tray_keys.is_empty()
+                    && let Some(refresher) = &mut self.tray_refresher
+                {
+                    refresher.request_refresh(&self.pinned_tray_keys, true);
+                }
+            }
             self.refresh_geometry_and_buffers();
             self.render_and_present(window);
         }
@@ -1155,6 +1184,28 @@ mod windows_app {
             self.menu_bar_cfg.clock_24h.unwrap_or(self.system_24h)
         }
 
+        fn apply_tray_snapshot(&mut self, live_items: &[TrayIconEntry]) {
+            let next = select_pinned_tray_items(
+                live_items,
+                &self.pinned_tray_keys,
+                MAX_PINNED_TRAY_BAR_ICONS,
+            );
+            if next != self.top_bar.pinned_tray {
+                self.top_bar.pinned_tray = next;
+                if !self.top_bar.is_empty() {
+                    self.top_bar.relayout_all(
+                        self.resolved_lang(),
+                        &self.active_app,
+                        self.battery,
+                        &self.menu_bar_cfg,
+                        self.replace_taskbar,
+                    );
+                    self.top_bar
+                        .present_all(&self.theme, self.battery, &self.network);
+                }
+            }
+        }
+
         /// Follows the app in front, whose name and menus the top menu bar shows.
         fn track_active_app(&mut self) {
             let next = resolve_active_app(&self.windows, self.last_active_hwnd, self.shell_pid);
@@ -1171,6 +1222,7 @@ mod windows_app {
                     &self.active_app,
                     self.battery,
                     &self.menu_bar_cfg,
+                    self.replace_taskbar,
                 );
                 self.top_bar
                     .present_all(&self.theme, self.battery, &self.network);
@@ -1235,10 +1287,17 @@ mod windows_app {
                     &self.active_app,
                     self.battery,
                     &self.menu_bar_cfg,
+                    self.replace_taskbar,
                 );
                 self.update_top_bar_window_context(window);
                 self.top_bar
                     .present_all(&self.theme, self.battery, &self.network);
+                if self.menu_bar_cfg.show_tray.is_visible(self.replace_taskbar)
+                    && !self.pinned_tray_keys.is_empty()
+                    && let Some(refresher) = &mut self.tray_refresher
+                {
+                    refresher.request_refresh(&self.pinned_tray_keys, true);
+                }
             }
             if self.menu_bar_cfg.search_hotkey_enabled && self.spotlight_hotkey.is_none() {
                 self.spotlight_hotkey = SpotlightHotkeyGuard::register(window.hwnd()).ok();
@@ -1280,7 +1339,15 @@ mod windows_app {
                 &self.active_app,
                 self.battery,
                 &self.menu_bar_cfg,
+                self.replace_taskbar,
             );
+            if previous.show_tray != next.show_tray
+                && next.show_tray.is_visible(self.replace_taskbar)
+                && !self.pinned_tray_keys.is_empty()
+                && let Some(refresher) = &mut self.tray_refresher
+            {
+                refresher.request_refresh(&self.pinned_tray_keys, true);
+            }
             if previous.auto_hide_fullscreen != next.auto_hide_fullscreen {
                 self.update_top_bar_window_context(window);
             }
@@ -1362,6 +1429,7 @@ mod windows_app {
             // The top bars give their strips back first, like the Docks below.
             self.window_settle.cancel_all();
             self.top_bar.destroy_all();
+            self.tray_refresher = None;
             self.spotlight_hotkey = None;
             let main = match &mut self.role {
                 DockRole::Main(main) => main,
@@ -1727,6 +1795,7 @@ mod windows_app {
             );
             // `set_appearance` writes the menu bar too (Settings → Menu Bar).
             cfg.set_appearance(self.appearance, mode);
+            cfg.pinned_tray_items = self.pinned_tray_keys.clone();
             if let Err(err) = cfg.save(&self.config_path) {
                 diag_log(&format!("saving dock config failed: {err}"));
                 return false;
@@ -2489,6 +2558,13 @@ mod windows_app {
                             }
                             self.render_and_present(window);
                         }
+                        if !self.pinned_tray_keys.is_empty()
+                            && self.menu_bar_cfg.enabled
+                            && self.menu_bar_cfg.show_tray.is_visible(self.replace_taskbar)
+                            && let Some(refresher) = &mut self.tray_refresher
+                        {
+                            refresher.request_refresh(&self.pinned_tray_keys, false);
+                        }
                     }
                     self.update_top_bar_window_context(window);
                 }
@@ -2524,6 +2600,7 @@ mod windows_app {
                                 &self.active_app,
                                 self.battery,
                                 &self.menu_bar_cfg,
+                                self.replace_taskbar,
                             );
                             self.top_bar
                                 .present_all(&self.theme, self.battery, &self.network);
@@ -2552,6 +2629,7 @@ mod windows_app {
                                 &self.active_app,
                                 self.battery,
                                 &self.menu_bar_cfg,
+                                self.replace_taskbar,
                             );
                             self.top_bar
                                 .present_all(&self.theme, self.battery, &self.network);
@@ -2569,10 +2647,11 @@ mod windows_app {
                     active,
                 } => {
                     let mut wake = false;
+                    let pinned = &self.top_bar.pinned_tray;
                     if let Some(bar) = self.top_bar.bars.get_mut(monitor_idx) {
                         bar.ui.set_focus_state(active, active, true, &bar.layout);
                         wake = bar.ui.is_animating();
-                        bar.present(&self.theme, self.battery, &self.network);
+                        bar.present(&self.theme, self.battery, &self.network, pinned);
                     }
                     if wake {
                         self.wake_animation(window);
@@ -2582,19 +2661,44 @@ mod windows_app {
                 DockWindowEvent::MenuBarSetTheme { mode } => {
                     self.apply_top_bar_effect(TopBarEffect::SetTheme(mode), window);
                 }
+                DockWindowEvent::MenuBarTraySync => {
+                    let update = self
+                        .tray_sync_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take());
+                    if let Some((next_pins, live_items)) = update {
+                        let pins_changed = self.pinned_tray_keys != next_pins;
+                        self.pinned_tray_keys = next_pins;
+                        if pins_changed {
+                            self.save_config();
+                        }
+                        self.apply_tray_snapshot(&live_items);
+                    }
+                }
+                DockWindowEvent::TrayReady => {
+                    if let Some(items) = self
+                        .tray_refresher
+                        .as_ref()
+                        .and_then(|r| r.take_latest(&self.pinned_tray_keys))
+                    {
+                        self.apply_tray_snapshot(&items);
+                    }
+                }
                 DockWindowEvent::MenuBarMouseMove {
                     monitor_idx,
                     local_x,
                     local_y,
                 } => {
                     let mut wake = false;
+                    let pinned = &self.top_bar.pinned_tray;
                     if let Some(bar) = self.top_bar.bars.get_mut(monitor_idx) {
                         let hit = bar.layout.hit_test(local_x, local_y);
                         if hit != bar.ui.hovered {
                             bar.ui
                                 .set_focus_state(hit, bar.ui.active, true, &bar.layout);
                             wake = bar.ui.is_animating();
-                            bar.present(&self.theme, self.battery, &self.network);
+                            bar.present(&self.theme, self.battery, &self.network, pinned);
                         }
                     }
                     if wake {
@@ -2603,6 +2707,7 @@ mod windows_app {
                 }
                 DockWindowEvent::MenuBarMouseLeave { monitor_idx } => {
                     let mut wake = false;
+                    let pinned = &self.top_bar.pinned_tray;
                     if let Some(bar) = self.top_bar.bars.get_mut(monitor_idx)
                         && bar.ui.hovered.is_some()
                     {
@@ -2613,7 +2718,7 @@ mod windows_app {
                             &bar.layout,
                         );
                         wake = bar.ui.is_animating();
-                        bar.present(&self.theme, self.battery, &self.network);
+                        bar.present(&self.theme, self.battery, &self.network, pinned);
                     }
                     if wake {
                         self.wake_animation(window);
@@ -2639,18 +2744,44 @@ mod windows_app {
                             self.pending_modal = Some(DeferredTopBarModal::Item {
                                 monitor_idx,
                                 item_id,
+                                secondary_click: false,
                             });
                             window.queue_top_bar_modal();
                         }
                     }
                 }
+                DockWindowEvent::MenuBarRightClick {
+                    monitor_idx,
+                    local_x,
+                    local_y,
+                } => {
+                    if let Some(bar) = self.top_bar.bars.get(monitor_idx)
+                        && let Some(item_id) = bar.layout.hit_test(local_x, local_y)
+                        && matches!(
+                            item_id,
+                            TopBarItemId::TrayPin(_)
+                                | TopBarItemId::Right(TopBarSystemItem::Tray)
+                        )
+                    {
+                        if window.context_menu_open() {
+                            window.dismiss_popup(false);
+                        }
+                        self.pending_modal = Some(DeferredTopBarModal::Item {
+                            monitor_idx,
+                            item_id,
+                            secondary_click: true,
+                        });
+                        window.queue_top_bar_modal();
+                    }
+                }
                 DockWindowEvent::MenuBarLiveFrame { monitor_idx } => {
                     let mut wake = false;
+                    let pinned = &self.top_bar.pinned_tray;
                     if let Some(bar) = self.top_bar.bars.get_mut(monitor_idx)
                         && bar.on_live_frame()
                     {
                         wake = bar.ui.is_animating();
-                        bar.present(&self.theme, self.battery, &self.network);
+                        bar.present(&self.theme, self.battery, &self.network, pinned);
                     }
                     if wake {
                         self.wake_animation(window);
@@ -2840,6 +2971,7 @@ mod windows_app {
                 DeferredTopBarModal::Item {
                     monitor_idx,
                     item_id,
+                    secondary_click,
                 } => {
                     let (monitor, scrub_targets) = self
                         .top_bar
@@ -2852,6 +2984,7 @@ mod windows_app {
                     Some(TopBarModalJob::BarItem(Box::new(BarItemJob {
                         monitor_idx,
                         initial_item: item_id,
+                        secondary_click,
                         notify_hwnd_raw: window.hwnd().0 as isize,
                         monitor,
                         theme: self.theme.clone(),
@@ -2867,6 +3000,9 @@ mod windows_app {
                         network: snap.network,
                         control_center: snap.control_center,
                         spotlight_catalog: snap.spotlight_catalog,
+                        pinned_tray_keys: self.pinned_tray_keys.clone(),
+                        pinned_tray_items: self.top_bar.pinned_tray.clone(),
+                        tray_sync_slot: Arc::clone(&self.tray_sync_slot),
                         scrub_targets,
                         dcomp_ctx,
                         capture_source,
@@ -3072,11 +3208,14 @@ mod windows_app {
         app.battery = battery;
         app.network = network;
         app.status_worker = Some(status_worker);
+        app.pinned_tray_keys = config.pinned_tray_items.clone();
         app.spotlight_hotkey = spotlight_hotkey;
 
         // Pre-populate startup icons synchronously so Frame #0 renders crisp icons with zero pop-in.
         app.ensure_all_icons(false);
         app.rebuild_top_bars(&mut window);
+        // Start the `Shell_TrayWnd` proxy AFTER `ABE_TOP` AppBars are registered with Explorer.
+        app.tray_refresher = Some(AsyncTrayRefresher::start(window.hwnd()));
 
         // Best-effort startup sync of the Dock's Liquid Glass theme to any already-running Finder
         // (covers Finder launched before Dock or Dock launched with `--dark`/`--light`).

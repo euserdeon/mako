@@ -148,6 +148,11 @@ pub enum DockWindowEvent {
         local_x: f32,
         local_y: f32,
     },
+    MenuBarRightClick {
+        monitor_idx: usize,
+        local_x: f32,
+        local_y: f32,
+    },
     MenuBarLiveFrame {
         monitor_idx: usize,
     },
@@ -162,6 +167,10 @@ pub enum DockWindowEvent {
     MenuBarSetTheme {
         mode: DockThemeMode,
     },
+    /// System Tray popover or pinned bar menu updated `pinned_tray_items` / live snapshot.
+    MenuBarTraySync,
+    /// `AsyncTrayRefresher` finished an off-thread tray discovery pass.
+    TrayReady,
     CloseRequested,
 }
 
@@ -1764,6 +1773,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 | WM_APP_WINDOWS_READY
                 | WM_APP_ICON_READY
                 | WM_APP_DOCK_IPC
+                | crate::menu_bar_controller::WM_APP_MENUBAR_TRAY_SYNC
+                | crate::system_tray::WM_APP_TRAY_READY
         ) {
             // The producer coalesces this message until the UI consumes it.
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
@@ -1804,7 +1815,7 @@ unsafe extern "system" fn dock_wnd_proc(
         return LRESULT(0);
     }
     if msg == taskbar_created_message() {
-        if hwnd == ctx.window.hwnd {
+        if hwnd == ctx.window.hwnd && !crate::system_tray::is_recent_self_taskbar_broadcast() {
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::ExplorerRestarted);
         }
@@ -1999,6 +2010,14 @@ unsafe extern "system" fn dock_wnd_proc(
                         local_y: ly,
                     },
                 ),
+                crate::menu_bar_window::MENUBAR_EV_RIGHT_CLICK => ctx.handler.on_event(
+                    ctx.window,
+                    DockWindowEvent::MenuBarRightClick {
+                        monitor_idx,
+                        local_x: lx,
+                        local_y: ly,
+                    },
+                ),
                 MENUBAR_EV_LIVE_FRAME => ctx.handler.on_event(
                     ctx.window,
                     DockWindowEvent::MenuBarLiveFrame { monitor_idx },
@@ -2033,6 +2052,16 @@ unsafe extern "system" fn dock_wnd_proc(
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::MenuBarSetTheme { mode });
             }
+            return LRESULT(0);
+        }
+        crate::menu_bar_controller::WM_APP_MENUBAR_TRAY_SYNC => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::MenuBarTraySync);
+            return LRESULT(0);
+        }
+        crate::system_tray::WM_APP_TRAY_READY => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::TrayReady);
             return LRESULT(0);
         }
         WM_APP_ANIM_VSYNC => {

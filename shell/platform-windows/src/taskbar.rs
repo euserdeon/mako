@@ -15,8 +15,8 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible, SW_HIDE,
-    SW_SHOW, ShowWindow, ShowWindowAsync,
+    FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    SW_HIDE, SW_SHOW, ShowWindow, ShowWindowAsync,
 };
 
 /// `ABS_AUTOHIDE` (shellapi.h): the taskbar hides automatically and reserves no strip.
@@ -89,7 +89,9 @@ impl TopBarAppBarGuard {
         let mut abd = self.base_data();
         if !self.registered {
             // SAFETY: `abd.cbSize` is initialized and `self.hwnd` is a valid top-level window.
-            let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+            let ok = crate::system_tray::with_tray_proxy_lowered(|| unsafe {
+                SHAppBarMessage(ABM_NEW, &mut abd)
+            });
             if ok == 0 {
                 return;
             }
@@ -103,14 +105,14 @@ impl TopBarAppBarGuard {
             bottom: sr.y + self.height_px,
         };
         // SAFETY: Valid `APPBARDATA` struct for `ABM_QUERYPOS` and `ABM_SETPOS`.
-        unsafe {
+        crate::system_tray::with_tray_proxy_lowered(|| unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             abd.rc.left = sr.x;
             abd.rc.right = sr.right();
             abd.rc.top = sr.y;
             abd.rc.bottom = sr.y + self.height_px;
             SHAppBarMessage(ABM_SETPOS, &mut abd);
-        }
+        });
         self.last_applied = Some(Instant::now());
     }
 
@@ -145,9 +147,9 @@ impl TopBarAppBarGuard {
         if self.registered {
             let mut abd = self.base_data();
             // SAFETY: Unregisters the previously registered Top AppBar handle.
-            unsafe {
+            crate::system_tray::with_tray_proxy_lowered(|| unsafe {
                 SHAppBarMessage(ABM_REMOVE, &mut abd);
-            }
+            });
             self.registered = false;
             self.last_applied = None;
         }
@@ -409,11 +411,34 @@ fn clear_saved_state() {
     let _ = std::fs::remove_file(saved_state_path());
 }
 
+/// Locates Explorer's own primary `Shell_TrayWnd`, skipping any in-process proxy window created
+/// by Mako's System Tray monitor (`pid == std::process::id()`).
+pub(crate) fn explorer_tray_window() -> Option<HWND> {
+    let self_pid = std::process::id();
+    let mut prev = HWND::default();
+    for _ in 0..16 {
+        // SAFETY: Enumerates top-level `Shell_TrayWnd` windows without mutating them.
+        let Ok(next) = (unsafe {
+            FindWindowExW(None, Some(prev), w!("Shell_TrayWnd"), PCWSTR::null())
+        }) else {
+            break;
+        };
+        if next.is_invalid() {
+            break;
+        }
+        let mut pid = 0u32;
+        // SAFETY: Read-only process id query on a live HWND.
+        unsafe { GetWindowThreadProcessId(next, Some(&raw mut pid)) };
+        if pid != 0 && pid != self_pid {
+            return Some(next);
+        }
+        prev = next;
+    }
+    None
+}
+
 fn tray_window() -> Option<HWND> {
-    // SAFETY: Read-only lookup of Explorer's taskbar.
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-        .ok()
-        .filter(|hwnd| !hwnd.is_invalid())
+    explorer_tray_window()
 }
 
 fn tray_data() -> APPBARDATA {
@@ -428,16 +453,18 @@ fn tray_data() -> APPBARDATA {
 fn taskbar_state() -> u32 {
     let mut data = tray_data();
     // SAFETY: `data.cbSize` is set; `ABM_GETSTATE` only reads it.
-    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 }
+    crate::system_tray::with_tray_proxy_lowered(|| unsafe {
+        SHAppBarMessage(ABM_GETSTATE, &mut data) as u32
+    })
 }
 
 fn set_taskbar_state(state: u32) {
     let mut data = tray_data();
     data.lParam = LPARAM(state as isize);
     // SAFETY: `data.cbSize` is set; `lParam` carries the new state.
-    unsafe {
+    crate::system_tray::with_tray_proxy_lowered(|| unsafe {
         SHAppBarMessage(ABM_SETSTATE, &mut data);
-    }
+    });
 }
 
 /// Turns "automatically hide" on, only if it is off: setting it again makes Explorer show the

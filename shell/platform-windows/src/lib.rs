@@ -75,6 +75,8 @@ pub mod single_instance;
 #[cfg(windows)]
 pub mod system_status;
 #[cfg(windows)]
+pub mod system_tray;
+#[cfg(windows)]
 pub mod taskbar;
 #[cfg(all(test, windows))]
 mod test_png;
@@ -155,11 +157,13 @@ pub use icons::Win32IconProvider;
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
 pub use menu_bar_controller::{
-    BarItemJob, TopBarEffect, TopBarModalJob, TopBarSessionContext, run_spotlight_dialog,
-    run_top_bar_item_session,
+    BarItemJob, TopBarEffect, TopBarModalJob, TopBarSessionContext, TraySyncSlot,
+    WM_APP_MENUBAR_TRAY_SYNC, run_spotlight_dialog, run_top_bar_item_session,
 };
 #[cfg(windows)]
-pub use menu_bar_window::{BarScrubTarget, MonitorMenuBar, TopMenuBarHost};
+pub use menu_bar_window::{
+    BarScrubTarget, MENUBAR_EV_RIGHT_CLICK, MonitorMenuBar, TopMenuBarHost,
+};
 #[cfg(windows)]
 pub use menu_styler::Win32MenuStylerGuard;
 #[cfg(windows)]
@@ -175,6 +179,11 @@ pub use system_status::{
     SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator, open_shell_target,
     probe_monitors_window_context, query_battery_status, query_battery_status_fast,
     query_network_status, resolve_active_app,
+};
+#[cfg(windows)]
+pub use system_tray::{
+    AsyncTrayRefresher, TrayAction, TrayInvokeOutcome, WM_APP_TRAY_READY, invoke_tray_icon,
+    open_native_tray_overflow, query_tray_icons,
 };
 #[cfg(windows)]
 pub use taskbar::{
