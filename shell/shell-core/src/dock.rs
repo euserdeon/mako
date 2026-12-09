@@ -72,6 +72,9 @@ pub struct DockConfig {
     pub reveal_delay_ms: u32,
     #[serde(default)]
     pub menu_bar: MenuBarConfig,
+    /// Normalized keys of System Tray apps pinned directly onto the top menu bar.
+    #[serde(default)]
+    pub pinned_tray_items: Vec<String>,
 }
 
 const fn default_true() -> bool {
@@ -162,6 +165,36 @@ impl DockConfig {
             apps_scope: DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
             menu_bar: MenuBarConfig::default(),
+            pinned_tray_items: Vec::new(),
+        }
+    }
+
+    /// Returns whether `tray_key` is pinned directly onto the top menu bar.
+    pub fn is_tray_pinned(&self, tray_key: &str) -> bool {
+        let norm = tray_key.trim().to_ascii_lowercase();
+        !norm.is_empty()
+            && self
+                .pinned_tray_items
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&norm))
+    }
+
+    /// Toggles pinning `tray_key` on the top menu bar and returns the new pinned state.
+    pub fn toggle_tray_pin(&mut self, tray_key: &str) -> bool {
+        let norm = tray_key.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self
+            .pinned_tray_items
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(&norm))
+        {
+            self.pinned_tray_items.remove(pos);
+            false
+        } else {
+            self.pinned_tray_items.push(norm);
+            true
         }
     }
 
@@ -632,6 +665,7 @@ impl DockModel {
             apps_scope: DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
             menu_bar: MenuBarConfig::default(),
+            pinned_tray_items: Vec::new(),
         }
     }
 }
@@ -995,9 +1029,13 @@ mod tests {
 
     #[test]
     fn config_roundtrip_json() {
-        let cfg = DockConfig::default_windows_pins();
+        let mut cfg = DockConfig::default_windows_pins();
+        assert!(cfg.toggle_tray_pin("Discord"));
+        assert!(cfg.is_tray_pinned("discord"));
         let json = cfg.to_json_pretty().expect("serialize");
         let parsed = DockConfig::from_json_str(&json).expect("deserialize");
         assert_eq!(cfg, parsed);
+        assert!(!cfg.toggle_tray_pin("discord"));
+        assert!(!cfg.is_tray_pinned("discord"));
     }
 }

@@ -2,6 +2,7 @@ use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::{
     AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
     DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme, LanguagePreference,
+    TrayDisplayMode,
 };
 use shell_ui::RectF;
 
@@ -212,6 +213,8 @@ pub(super) enum Control {
     MenuBarBattery(BatteryDisplayMode),
     /// Menu Bar → `Show battery percentage`.
     MenuBarBatteryPercentage,
+    /// Menu Bar → `System tray`.
+    MenuBarTray(TrayDisplayMode),
     /// Menu Bar → `Clock`: Windows' own format (`None`), or 24-hour (`Some(true)`) / 12-hour.
     MenuBarClock(Option<bool>),
     /// Menu Bar → `Language` of the menu bar and the Dock's menus.
@@ -958,6 +961,21 @@ impl Layout {
                 true,
                 &mut y,
             );
+            let (row, bottom) = segmented_row(
+                "System tray",
+                &[
+                    (Control::MenuBarTray(TrayDisplayMode::Auto), "Automatic"),
+                    (Control::MenuBarTray(TrayDisplayMode::Always), "Always"),
+                    (Control::MenuBarTray(TrayDisplayMode::Never), "Never"),
+                ],
+                inner_x,
+                y,
+                inner_w,
+                true,
+                true,
+            );
+            segmented.push(row);
+            y = bottom;
             for (label, choices) in [
                 (
                     "Clock",

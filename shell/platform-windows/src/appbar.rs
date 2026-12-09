@@ -140,7 +140,9 @@ impl Win32AppBarHost {
         let mut abd = self.base_data();
         if !self.registered {
             // SAFETY: `abd.cbSize` is initialized and `self.hwnd` is valid.
-            let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+            let ok = crate::system_tray::with_tray_proxy_lowered(|| unsafe {
+                SHAppBarMessage(ABM_NEW, &mut abd)
+            });
             if ok == 0 {
                 return Err(PortError::OsError {
                     op: "SHAppBarMessage(ABM_NEW)",
@@ -154,9 +156,9 @@ impl Win32AppBarHost {
         let height = height_px.max(1);
         abd.rc = to_rect(edge_strip(monitor, self.edge, height));
         // SAFETY: Valid `APPBARDATA` struct for `ABM_QUERYPOS`.
-        unsafe {
+        crate::system_tray::with_tray_proxy_lowered(|| unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        }
+        });
         let wanted = fix_strip(from_rect(abd.rc), self.edge, height);
         // Setting the same strip again makes Windows notify every appbar, which answer by asking
         // again: two bars on one edge would bounce forever (RetroBar #1423).
@@ -165,9 +167,9 @@ impl Win32AppBarHost {
         }
         abd.rc = to_rect(wanted);
         // SAFETY: Valid `APPBARDATA` struct for `ABM_SETPOS`.
-        unsafe {
+        crate::system_tray::with_tray_proxy_lowered(|| unsafe {
             SHAppBarMessage(ABM_SETPOS, &mut abd);
-        }
+        });
         self.granted = Some(from_rect(abd.rc));
         Ok(())
     }
@@ -182,9 +184,9 @@ impl AppBarHost for Win32AppBarHost {
         if self.registered {
             let mut abd = self.base_data();
             // SAFETY: Unregisters the previously registered AppBar handle.
-            unsafe {
+            crate::system_tray::with_tray_proxy_lowered(|| unsafe {
                 SHAppBarMessage(ABM_REMOVE, &mut abd);
-            }
+            });
             self.registered = false;
             self.granted = None;
         }

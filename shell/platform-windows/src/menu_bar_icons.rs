@@ -2,7 +2,7 @@
 //! including the bespoke minimalist monochrome Mako Shark silhouette, Battery, Wi-Fi/Ethernet,
 //! Search Loupe, Control Center stacked toggles, and Control Center panel glyphs.
 
-use shell_core::{BatteryStatus, NetworkKind};
+use shell_core::{BatteryStatus, IconBitmap, NetworkKind};
 
 /// Premultiplied BGRA pixel helper (`0xAARRGGBB`).
 #[inline]
@@ -624,6 +624,171 @@ pub fn draw_control_center_icon(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 6. System Tray Chevron Icon (minimalist monochrome upward chevron in subtle capsule)
+// ---------------------------------------------------------------------------
+
+/// Draws the minimalist System Tray chevron (`^`) centered at `(cx, cy)` on the top menu bar.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tray_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let half_w = 4.4 * scale;
+    let half_h = 2.4 * scale;
+    let stroke = (1.55 * scale).max(1.1);
+    let half_stroke = stroke * 0.5;
+
+    let min_x = ((cx - half_w - stroke).floor() as i32 - 2).max(0);
+    let max_x = ((cx + half_w + stroke).ceil() as i32 + 2).min(bw as i32 - 1);
+    let min_y = ((cy - half_h - stroke).floor() as i32 - 2).max(0);
+    let max_y = ((cy + half_h + stroke).ceil() as i32 + 2).min(bh as i32 - 1);
+
+    let ax = cx - half_w;
+    let ay = cy + half_h;
+    let tip_x = cx;
+    let tip_y = cy - half_h;
+    let bx = cx + half_w;
+    let by = cy + half_h;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let x = px as f32 + 0.5;
+            let y = py as f32 + 0.5;
+            let d_l = sd_segment(x, y, ax, ay, tip_x, tip_y) - half_stroke;
+            let d_r = sd_segment(x, y, tip_x, tip_y, bx, by) - half_stroke;
+            let cov = cov_from_sd(d_l.min(d_r));
+            if cov > 0.01 {
+                if shadow_alpha > 0.01 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
+            }
+        }
+    }
+}
+
+/// Blits an individually pinned System Tray app icon centered at `(cx, cy)` inside `size_px`.
+///
+/// Colorful icons keep their true colors in `menu_bar_glass.hlsl`; monochrome icons and fallback
+/// badges automatically inherit the bar's adaptive ink polarity.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_tray_pin_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    size_px: f32,
+    icon: Option<&IconBitmap>,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let dst_sz = size_px.round().max(10.0) as i32;
+    let x0 = (cx - dst_sz as f32 * 0.5).round() as i32;
+    let y0 = (cy - dst_sz as f32 * 0.5).round() as i32;
+    let radius = (dst_sz as f32 * 0.22).max(2.0);
+
+    if let Some(bmp) = icon
+        && bmp.width > 0
+        && bmp.height > 0
+        && bmp.bgra_premul.len() >= (bmp.width as usize) * (bmp.height as usize)
+    {
+        let sw = bmp.width as usize;
+        let sh = bmp.height as usize;
+        let half = dst_sz as f32 * 0.5;
+        for dy in 0..dst_sz {
+            let py = y0 + dy;
+            if py < 0 || py >= bh as i32 {
+                continue;
+            }
+            let sy0 = dy as usize * sh / dst_sz as usize;
+            let sy1 = ((dy as usize + 1) * sh / dst_sz as usize)
+                .max(sy0 + 1)
+                .min(sh);
+            for dx in 0..dst_sz {
+                let px = x0 + dx;
+                if px < 0 || px >= bw as i32 {
+                    continue;
+                }
+                let d = sd_rounded_box(
+                    dx as f32 + 0.5 - half,
+                    dy as f32 + 0.5 - half,
+                    half,
+                    half,
+                    radius,
+                );
+                let cov = cov_from_sd(d);
+                if cov <= 0.01 {
+                    continue;
+                }
+                let sx0 = dx as usize * sw / dst_sz as usize;
+                let sx1 = ((dx as usize + 1) * sw / dst_sz as usize)
+                    .max(sx0 + 1)
+                    .min(sw);
+                let mut sum = [0u32; 4];
+                for sy in sy0..sy1 {
+                    for &p in &bmp.bgra_premul[sy * sw + sx0..sy * sw + sx1] {
+                        sum[0] += p & 0xFF;
+                        sum[1] += (p >> 8) & 0xFF;
+                        sum[2] += (p >> 16) & 0xFF;
+                        sum[3] += (p >> 24) & 0xFF;
+                    }
+                }
+                let n = ((sy1 - sy0) * (sx1 - sx0)) as f32;
+                let factor = cov * alpha_scale;
+                let b = ((sum[0] as f32 / n) * factor).round().clamp(0.0, 255.0) as u32;
+                let g = ((sum[1] as f32 / n) * factor).round().clamp(0.0, 255.0) as u32;
+                let r = ((sum[2] as f32 / n) * factor).round().clamp(0.0, 255.0) as u32;
+                let a = ((sum[3] as f32 / n) * factor).round().clamp(0.0, 255.0) as u32;
+                if a > 0 {
+                    let out = (a << 24) | (r << 16) | (g << 8) | b;
+                    blend_over(&mut buf[py as usize * bw + px as usize], out);
+                }
+            }
+        }
+        return;
+    }
+
+    // Fallback when no executable icon bitmap was resolved: crisp monochrome rounded-square dot.
+    let half = dst_sz as f32 * 0.38;
+    let stroke = (1.35 * (size_px / 16.0)).max(1.0);
+    let min_x = (cx - half - 2.0).floor().max(0.0) as i32;
+    let max_x = (cx + half + 2.0).ceil().min(bw as f32 - 1.0) as i32;
+    let min_y = (cy - half - 2.0).floor().max(0.0) as i32;
+    let max_y = (cy + half + 2.0).ceil().min(bh as f32 - 1.0) as i32;
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let d = sd_rounded_box(
+                px as f32 + 0.5 - cx,
+                py as f32 + 0.5 - cy,
+                half,
+                half,
+                half * 0.42,
+            );
+            let ring_cov = cov_from_sd(d.abs() - stroke * 0.5);
+            let dot_cov = cov_from_sd(
+                (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - half * 0.34,
+            );
+            let cov = ring_cov.max(dot_cov);
+            if cov > 0.01 {
+                if shadow_alpha > 0.01 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,6 +861,14 @@ mod tests {
             buf.fill(0);
             draw_control_center_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
             assert!(buf.iter().any(|&p| (p >> 24) > 128), "control center icon empty at {scale}x");
+
+            buf.fill(0);
+            draw_tray_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "tray icon empty at {scale}x");
+
+            buf.fill(0);
+            blit_tray_pin_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, 16.0 * scale, None, (255, 255, 255), 1.0, 0.2);
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "tray pin fallback empty at {scale}x");
         }
     }
 }

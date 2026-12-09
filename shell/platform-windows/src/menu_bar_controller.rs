@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use shell_core::{
     ActiveAppInfo, BatteryStatus, ControlCenterState, DockTheme, DockThemeMode, Language,
-    MenuBarConfig, NetworkStatus, PinnedApp, SpotlightItem, TopBarItemId, TopBarMenuKind,
-    TopBarSystemItem, WindowId, WindowInfo, display_name_from_exe, normalize_app_id,
-    should_show_in_dock, ui_strings,
+    MAX_PINNED_TRAY_BAR_ICONS, MenuBarConfig, NetworkStatus, PinnedApp, SpotlightItem,
+    TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry, WindowId, WindowInfo,
+    display_name_from_exe, normalize_app_id, should_show_in_dock, ui_strings,
 };
 use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
@@ -28,13 +29,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
 use crate::dpi::MonitorEntry;
-use crate::glass_menu::{GlassBackdropContext, GlassMenuOutcome, show_glass_menu_with_scrub};
+use crate::glass_menu::{
+    GlassBackdropContext, GlassMenuOutcome, show_glass_menu, show_glass_menu_with_scrub,
+};
 use crate::glass_panels::{
     ForceQuitAppEntry, PanelOutcome, show_about_mako_dialog, show_battery_panel,
     show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel,
     show_force_quit_dialog, show_info_card_dialog, show_network_panel, show_spotlight_search,
+    show_tray_panel,
 };
 use crate::menu_bar_window::BarScrubTarget;
+use crate::system_tray::{TrayAction, invoke_tray_icon, query_tray_icons};
 use crate::system_status::{
     WindowSnapMode, bring_app_windows_to_front, focus_window_id, hide_app_windows,
     hide_other_apps, lock_workstation, minimize_window_id, open_shell_target,
@@ -50,6 +55,13 @@ pub const WM_APP_MENUBAR_SET_ACTIVE: u32 = 0x8000 + 43;
 /// Message posted by an out-of-borrow `TopBarModalJob` when Control Center's Appearance switch
 /// picks a theme (`WPARAM`: `encode_theme_mode`), applied at once while the panel stays open.
 pub const WM_APP_MENUBAR_SET_THEME: u32 = 0x8000 + 46;
+
+/// Message posted by an out-of-borrow `TopBarModalJob` when the System Tray popover or a pinned
+/// tray icon menu updates `pinned_tray_items` / live tray entries while the session is active.
+pub const WM_APP_MENUBAR_TRAY_SYNC: u32 = 0x8000 + 48;
+
+/// Shared mailbox used to stream live System Tray pin changes and snapshots back to `DockApp`.
+pub type TraySyncSlot = Arc<Mutex<Option<(Vec<String>, Vec<TrayIconEntry>)>>>;
 
 const THEME_MODES: [DockThemeMode; 4] = [
     DockThemeMode::Light,
@@ -83,6 +95,7 @@ pub fn encode_top_bar_item(item: Option<TopBarItemId>) -> isize {
                 .unwrap_or(0) as isize;
             100 + idx
         }
+        Some(TopBarItemId::TrayPin(idx)) => 200 + isize::from(idx),
     }
 }
 
@@ -94,11 +107,14 @@ pub fn decode_top_bar_item(raw: isize) -> Option<TopBarItemId> {
             .get((raw - 1) as usize)
             .copied()
             .map(TopBarItemId::Left)
-    } else {
+    } else if raw < 200 {
         TopBarSystemItem::ALL
             .get((raw - 100) as usize)
             .copied()
             .map(TopBarItemId::Right)
+    } else {
+        let idx = (raw - 200) as usize;
+        (idx < MAX_PINNED_TRAY_BAR_ICONS).then_some(TopBarItemId::TrayPin(idx as u8))
     }
 }
 
@@ -170,6 +186,11 @@ const CMD_HELP_SEARCH: u32 = 801;
 const CMD_HELP_SHORTCUTS: u32 = 802;
 const CMD_HELP_ABOUT: u32 = 803;
 
+const CMD_TRAY_PIN_OPEN: u32 = 900;
+const CMD_TRAY_PIN_NATIVE_MENU: u32 = 901;
+const CMD_TRAY_PIN_UNPIN: u32 = 902;
+const CMD_TRAY_PIN_OPEN_PANEL: u32 = 903;
+
 /// Effect returned to `DockApp` after a top menu bar interaction completes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TopBarEffect {
@@ -198,6 +219,9 @@ pub struct TopBarSessionContext<'a> {
     pub network: &'a NetworkStatus,
     pub control_center: &'a ControlCenterState,
     pub spotlight_catalog: &'a [SpotlightItem],
+    pub pinned_tray_keys: &'a [String],
+    pub pinned_tray_items: &'a [TrayIconEntry],
+    pub secondary_click: bool,
     pub scrub_targets: &'a [BarScrubTarget],
     pub backdrop: GlassBackdropContext<'a>,
 }
@@ -206,6 +230,7 @@ pub struct TopBarSessionContext<'a> {
 pub struct BarItemJob {
     pub monitor_idx: usize,
     pub initial_item: TopBarItemId,
+    pub secondary_click: bool,
     pub notify_hwnd_raw: isize,
     pub monitor: MonitorEntry,
     pub theme: DockTheme,
@@ -221,6 +246,9 @@ pub struct BarItemJob {
     pub network: NetworkStatus,
     pub control_center: ControlCenterState,
     pub spotlight_catalog: Vec<SpotlightItem>,
+    pub pinned_tray_keys: Vec<String>,
+    pub pinned_tray_items: Vec<TrayIconEntry>,
+    pub tray_sync_slot: TraySyncSlot,
     pub scrub_targets: Vec<BarScrubTarget>,
     pub dcomp_ctx: Option<Rc<DCompContext>>,
     pub capture_source: Option<CaptureSource>,
@@ -249,6 +277,7 @@ impl TopBarModalJob {
                 let BarItemJob {
                     monitor_idx,
                     initial_item,
+                    secondary_click,
                     notify_hwnd_raw,
                     monitor,
                     theme,
@@ -264,6 +293,9 @@ impl TopBarModalJob {
                     network,
                     control_center,
                     spotlight_catalog,
+                    pinned_tray_keys,
+                    pinned_tray_items,
+                    tray_sync_slot,
                     scrub_targets,
                     dcomp_ctx,
                     capture_source,
@@ -293,6 +325,9 @@ impl TopBarModalJob {
                     network: &network,
                     control_center: &control_center,
                     spotlight_catalog: &spotlight_catalog,
+                    pinned_tray_keys: &pinned_tray_keys,
+                    pinned_tray_items: &pinned_tray_items,
+                    secondary_click,
                     scrub_targets: &scrub_targets,
                     backdrop,
                 };
@@ -314,6 +349,12 @@ impl TopBarModalJob {
                         notify(WM_APP_MENUBAR_SET_ACTIVE, monitor_idx, encoded);
                     },
                     |mode| notify(WM_APP_MENUBAR_SET_THEME, encode_theme_mode(mode), 0),
+                    |pins, items| {
+                        if let Ok(mut guard) = tray_sync_slot.lock() {
+                            *guard = Some((pins.to_vec(), items.to_vec()));
+                        }
+                        notify(WM_APP_MENUBAR_TRAY_SYNC, 0, 0);
+                    },
                 )
             }
             Self::Spotlight {
@@ -348,9 +389,10 @@ impl TopBarModalJob {
 pub(crate) fn scrubs_to(item: TopBarItemId) -> bool {
     !matches!(
         item,
-        TopBarItemId::Right(
-            TopBarSystemItem::Search | TopBarSystemItem::ControlCenter | TopBarSystemItem::Clock
-        )
+        TopBarItemId::TrayPin(_)
+            | TopBarItemId::Right(
+                TopBarSystemItem::Search | TopBarSystemItem::ControlCenter | TopBarSystemItem::Clock
+            )
     )
 }
 
@@ -358,15 +400,22 @@ pub(crate) fn scrubs_to(item: TopBarItemId) -> bool {
 /// click, along the bar's menus under the pointer (`scrubs_to`).
 ///
 /// `on_theme` applies a theme picked in Control Center at once (the Dock, the bars, Settings),
-/// the panel staying open; the session's later popups use it too.
+/// the panel staying open; `on_tray_sync` applies System Tray pin edits live while the popover
+/// stays open.
 pub fn run_top_bar_item_session(
     initial_item: TopBarItemId,
     ctx: &TopBarSessionContext<'_>,
     mut on_active_changed: impl FnMut(Option<TopBarItemId>),
     on_theme: impl Fn(DockThemeMode),
+    on_tray_sync: impl Fn(&[String], &[TrayIconEntry]),
 ) -> TopBarEffect {
     let mut current = Some(initial_item);
     let mut effect = TopBarEffect::None;
+    let live_pins = RefCell::new(ctx.pinned_tray_keys.to_vec());
+    let sync_pins = |pins: &[String], items: &[TrayIconEntry]| {
+        *live_pins.borrow_mut() = pins.to_vec();
+        on_tray_sync(pins, items);
+    };
     // Scrubbing along the bar passes over what opens only on a click.
     let scrub_targets: Vec<BarScrubTarget> = ctx
         .scrub_targets
@@ -432,9 +481,125 @@ pub fn run_top_bar_item_session(
                     GlassMenuOutcome::Dismissed => break,
                 }
             }
+            TopBarItemId::TrayPin(idx) => {
+                let Some(entry) = ctx.pinned_tray_items.get(usize::from(idx)) else {
+                    break;
+                };
+                if !ctx.secondary_click {
+                    on_active_changed(None);
+                    let _ = invoke_tray_icon(
+                        &entry.uia_name,
+                        entry.exe_path.as_deref(),
+                        TrayAction::Primary,
+                    );
+                    break;
+                }
+                let strings = ui_strings(ctx.lang);
+                let open_label = format!("{} {}", strings.tray_open_app, entry.title);
+                let entries = vec![
+                    item(
+                        CMD_TRAY_PIN_OPEN,
+                        &open_label,
+                        GlassMenuIcon::None,
+                        None,
+                        false,
+                        false,
+                    ),
+                    item(
+                        CMD_TRAY_PIN_NATIVE_MENU,
+                        strings.tray_native_menu,
+                        GlassMenuIcon::None,
+                        None,
+                        false,
+                        false,
+                    ),
+                    GlassMenuEntry::Separator,
+                    item(
+                        CMD_TRAY_PIN_UNPIN,
+                        strings.tray_unpin_bar,
+                        GlassMenuIcon::Unpin,
+                        None,
+                        false,
+                        false,
+                    ),
+                    item(
+                        CMD_TRAY_PIN_OPEN_PANEL,
+                        strings.tray_open_panel,
+                        GlassMenuIcon::None,
+                        None,
+                        false,
+                        false,
+                    ),
+                ];
+                let anchor = (target.screen_rect.right(), target.screen_rect.bottom());
+                if let Some(cmd) = show_glass_menu(
+                    anchor,
+                    mon_rect,
+                    AnchorPlacement::BelowRight,
+                    ctx.theme,
+                    dpi,
+                    &entries,
+                    backdrop,
+                ) {
+                    match cmd {
+                        CMD_TRAY_PIN_OPEN => {
+                            on_active_changed(None);
+                            let _ = invoke_tray_icon(
+                                &entry.uia_name,
+                                entry.exe_path.as_deref(),
+                                TrayAction::Primary,
+                            );
+                        }
+                        CMD_TRAY_PIN_NATIVE_MENU => {
+                            on_active_changed(None);
+                            let _ = invoke_tray_icon(
+                                &entry.uia_name,
+                                entry.exe_path.as_deref(),
+                                TrayAction::ContextMenu,
+                            );
+                        }
+                        CMD_TRAY_PIN_UNPIN => {
+                            let mut next_pins = live_pins.borrow().clone();
+                            next_pins.retain(|k| !k.trim().eq_ignore_ascii_case(&entry.id));
+                            let remaining: Vec<TrayIconEntry> = ctx
+                                .pinned_tray_items
+                                .iter()
+                                .filter(|it| !it.id.eq_ignore_ascii_case(&entry.id))
+                                .cloned()
+                                .collect();
+                            sync_pins(&next_pins, &remaining);
+                        }
+                        CMD_TRAY_PIN_OPEN_PANEL => {
+                            current = Some(TopBarItemId::Right(TopBarSystemItem::Tray));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                break;
+            }
             TopBarItemId::Right(sys_item) => {
                 let anchor = (target.screen_rect.right(), target.screen_rect.bottom());
                 let outcome = match sys_item {
+                    TopBarSystemItem::Tray => {
+                        let pins = live_pins.borrow().clone();
+                        let fresh = query_tray_icons(&pins);
+                        // Also keep the menu bar's live pinned icons fresh on open.
+                        sync_pins(&pins, &fresh);
+                        show_tray_panel(
+                            anchor,
+                            mon_rect,
+                            ctx.theme,
+                            dpi,
+                            fresh,
+                            pins,
+                            ctx.lang,
+                            backdrop,
+                            &scrub_targets,
+                            Some(item_id),
+                            &sync_pins,
+                        )
+                    }
                     TopBarSystemItem::Battery => {
                         let fresh = query_battery_status_fast(ctx.battery.power_mode);
                         show_battery_panel(

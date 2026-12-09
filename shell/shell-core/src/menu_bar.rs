@@ -14,6 +14,30 @@ pub enum BatteryDisplayMode {
     Never,
 }
 
+/// Controls visibility of the System Tray item (and pinned tray icons) in the top menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayDisplayMode {
+    /// Automatically show whenever Mako is replacing the Windows taskbar.
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl TrayDisplayMode {
+    pub const fn is_visible(self, replace_taskbar: bool) -> bool {
+        match self {
+            Self::Auto => replace_taskbar,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+}
+
+/// Maximum number of individually pinned System Tray icons displayed directly on the top menu bar.
+pub const MAX_PINNED_TRAY_BAR_ICONS: usize = 8;
+
 /// Persistent configuration for the Mako top menu bar, embedded inside `dock.json`.
 ///
 /// Settings → Menu Bar edits it; it travels with [`crate::Appearance`] to the Dock.
@@ -28,6 +52,9 @@ pub struct MenuBarConfig {
     pub show_battery: BatteryDisplayMode,
     #[serde(default)]
     pub show_battery_percentage: bool,
+    /// Visibility of the System Tray button and pinned tray app icons in the top menu bar.
+    #[serde(default)]
+    pub show_tray: TrayDisplayMode,
     /// `None` = follow Windows regional 12h/24h format, `Some(true)` = 24h, `Some(false)` = 12h.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_24h: Option<bool>,
@@ -50,6 +77,7 @@ impl Default for MenuBarConfig {
             multi_monitor: true,
             show_battery: BatteryDisplayMode::Auto,
             show_battery_percentage: false,
+            show_tray: TrayDisplayMode::Auto,
             clock_24h: None,
             language: LanguagePreference::Auto,
             auto_hide_fullscreen: true,
@@ -87,6 +115,7 @@ impl TopBarMenuKind {
 /// Right-side system status and control items (left to right).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TopBarSystemItem {
+    Tray,
     Battery,
     Network,
     Search,
@@ -95,7 +124,8 @@ pub enum TopBarSystemItem {
 }
 
 impl TopBarSystemItem {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Tray,
         Self::Battery,
         Self::Network,
         Self::Search,
@@ -109,6 +139,263 @@ impl TopBarSystemItem {
 pub enum TopBarItemId {
     Left(TopBarMenuKind),
     Right(TopBarSystemItem),
+    /// An individually pinned System Tray icon sitting directly on the menu bar (`0..MAX_PINNED_TRAY_BAR_ICONS`).
+    TrayPin(u8),
+}
+
+/// Snapshot of a live third-party application icon discovered in the Windows System Tray.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayIconEntry {
+    /// Stable normalized key used for pinning (`exe` stem when known, otherwise normalized title).
+    pub id: String,
+    /// Short human-readable app title shown in the Tray popover and context menu.
+    pub title: String,
+    /// Cleaned live tooltip text from Windows (may include status info like "OBS — Recording").
+    pub tooltip: String,
+    /// Exact raw UI Automation element name used to re-locate and invoke the live icon.
+    pub uia_name: String,
+    /// Resolved executable path when matched against `NotifyIconSettings` or running processes.
+    pub exe_path: Option<String>,
+    /// Premultiplied BGRA app icon bitmap when resolved.
+    pub icon: Option<IconBitmap>,
+    /// Whether this icon lives inside the Windows overflow flyout rather than the main tray strip.
+    pub is_overflow: bool,
+    /// Whether the user has pinned this app directly onto Mako's top menu bar.
+    pub is_pinned: bool,
+}
+
+/// Strips Unicode bidirectional control characters and collapses multi-line Windows tray tooltips
+/// into a crisp single-line label.
+pub fn sanitize_tray_tooltip(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let mut parts = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Produces a stable, lowercase pin key for a tray item (`exe` stem when known, else normalized title).
+pub fn normalize_tray_pin_key(exe_path: Option<&str>, title: &str) -> String {
+    if let Some(exe) = exe_path {
+        let id = crate::window::normalize_app_id(exe, title);
+        if !id.is_empty() && id != "app" {
+            return id;
+        }
+    }
+    let clean = sanitize_tray_tooltip(title);
+    let mut out = String::with_capacity(clean.len());
+    let mut prev_sep = false;
+    for ch in clean.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('-').to_string();
+    if trimmed.is_empty() {
+        "tray-item".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Returns `true` for built-in Windows shell/taskbar buttons that Mako already replaces natively
+/// (clock, battery, network, volume, notification center, overflow chevron, show desktop).
+pub fn is_builtin_windows_tray_item(name: &str, automation_id: &str, class_name: &str) -> bool {
+    let aid = automation_id.trim().to_ascii_lowercase();
+    let cls = class_name.trim().to_ascii_lowercase();
+    let lower = sanitize_tray_tooltip(name).to_ascii_lowercase();
+
+    if aid.contains("showhiddenicons")
+        || aid.contains("chevron")
+        || aid.contains("clockbutton")
+        || aid.contains("systemtrayicon")
+        || aid.contains("notificationcenter")
+        || aid.contains("showdesktop")
+        || aid.contains("actioncenter")
+        || aid.contains("controlcenter")
+        || aid.contains("omnibutton")
+        || aid.contains("quicksettings")
+        || aid.contains("inputindicator")
+        || aid == "taskbarframe"
+    {
+        return true;
+    }
+
+    if cls.contains("showhiddenicons")
+        || cls.contains("clock")
+        || cls.contains("omnibutton")
+        || cls.contains("notificationcenter")
+        || cls.contains("showdesktop")
+        || cls.contains("quicksettings")
+    {
+        return true;
+    }
+
+    // Filter standard localized built-in tooltips (EN-US & PT-BR) when automation_id is generic.
+    const BUILTIN_EXACT: &[&str] = &[
+        "show hidden icons",
+        "mostrar ícones ocultos",
+        "mostrar icones ocultos",
+        "notification chevron",
+        "show desktop",
+        "mostrar área de trabalho",
+        "mostrar area de trabalho",
+        "action center",
+        "central de ações",
+        "central de acoes",
+        "notification center",
+        "central de notificações",
+        "central de notificacoes",
+        "system clock",
+        "relógio do sistema",
+        "relogio do sistema",
+    ];
+    if BUILTIN_EXACT.iter().any(|&b| lower == b) {
+        return true;
+    }
+
+    // Built-in Windows 11 / 10 system tray tooltips (Volume, Network, Battery, Notifications, Input)
+    // that Mako already provides natively in the top menu bar and Control Center.
+    const BUILTIN_SUBSTRINGS: &[&str] = &[
+        "alto-falantes",
+        "alto falantes",
+        "fones de ouvido",
+        "fone de ouvido",
+        "sem áudio",
+        "sem audio",
+        "mudo",
+        "dispositivo de áudio",
+        "dispositivo de audio",
+        "speakers",
+        "headphones",
+        "headset",
+        "volume",
+        "muted",
+        "audio device",
+        "acesso à internet",
+        "acesso a internet",
+        "sem acesso à internet",
+        "sem acesso a internet",
+        "internet access",
+        "no internet access",
+        "status da bateria",
+        "battery status",
+        "disponível (conectada)",
+        "disponivel (conectada)",
+        "available (plugged in)",
+        "teclado virtual",
+        "touch keyboard",
+        "windows ink",
+        "reunir agora",
+        "meet now",
+    ];
+    if BUILTIN_SUBSTRINGS.iter().any(|&sub| lower.contains(sub)) {
+        return true;
+    }
+
+    if lower.starts_with("network ")
+        || lower.starts_with("rede ")
+        || lower.starts_with("rede:")
+        || lower.starts_with("network:")
+        || lower.starts_with("wi-fi")
+        || lower.starts_with("ethernet")
+        || lower.starts_with("som:")
+        || lower.starts_with("sound:")
+        || lower.starts_with("bateria")
+        || lower.starts_with("battery")
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Returns `true` for tray icons owned by built-in Windows shell host executables that Mako
+/// already replaces (Volume, Network, Battery, Notifications, Input), while keeping useful
+/// hardware utilities like Safely Remove Hardware / USB Eject.
+pub fn is_builtin_windows_tray_exe(exe_path: Option<&str>, tooltip: &str) -> bool {
+    let tip_lc = sanitize_tray_tooltip(tooltip).to_ascii_lowercase();
+    // Always preserve USB / external media safe-removal icons even if hosted by Explorer.
+    if tip_lc.contains("remover hardware")
+        || tip_lc.contains("ejetar")
+        || tip_lc.contains("safely remove")
+        || tip_lc.contains("eject")
+    {
+        return false;
+    }
+    if is_builtin_windows_tray_item(&tip_lc, "", "") {
+        return true;
+    }
+    let Some(exe) = exe_path else {
+        return false;
+    };
+    let stem = crate::window::normalize_app_id(exe, "");
+    matches!(
+        stem.as_str(),
+        "explorer"
+            | "shellexperiencehost"
+            | "shellhost"
+            | "startmenuexperiencehost"
+            | "searchhost"
+            | "textinputhost"
+            | "ctfmon"
+            | "sndvol"
+            | "sndvolsso"
+            | "monotificationux"
+            | "systemsettings"
+    )
+}
+
+/// Selects live tray items that are pinned by the user, preserving the user's pin order
+/// and capping at `max_count`.
+pub fn select_pinned_tray_items(
+    items: &[TrayIconEntry],
+    pinned_keys: &[String],
+    max_count: usize,
+) -> Vec<TrayIconEntry> {
+    if max_count == 0 || pinned_keys.is_empty() || items.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(pinned_keys.len().min(max_count));
+    for key in pinned_keys {
+        if out.len() >= max_count {
+            break;
+        }
+        let norm = key.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if let Some(found) = items.iter().find(|it| it.id == norm)
+            && !out.iter().any(|existing: &TrayIconEntry| existing.id == found.id)
+        {
+            let mut pinned = found.clone();
+            pinned.is_pinned = true;
+            out.push(pinned);
+        }
+    }
+    out
 }
 
 /// A window belonging to the currently active application.
@@ -847,5 +1134,104 @@ mod tests {
         assert!(exact > prefix);
         assert!(prefix > subseq);
         assert!(fuzzy_score("xyz", "Finder").is_none());
+    }
+
+    #[test]
+    fn tray_display_mode_auto_follows_replace_taskbar_and_survives_old_json() {
+        assert!(TrayDisplayMode::Auto.is_visible(true));
+        assert!(!TrayDisplayMode::Auto.is_visible(false));
+        assert!(TrayDisplayMode::Always.is_visible(false));
+        assert!(!TrayDisplayMode::Never.is_visible(true));
+
+        let legacy_json = r#"{"enabled":true,"multi_monitor":true}"#;
+        let cfg: MenuBarConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.show_tray, TrayDisplayMode::Auto);
+
+        let rt = serde_json::to_string(&MenuBarConfig {
+            show_tray: TrayDisplayMode::Always,
+            ..MenuBarConfig::default()
+        })
+        .unwrap();
+        let parsed: MenuBarConfig = serde_json::from_str(&rt).unwrap();
+        assert_eq!(parsed.show_tray, TrayDisplayMode::Always);
+    }
+
+    #[test]
+    fn tray_tooltip_sanitization_and_builtin_filtering_work() {
+        let raw = "\u{202A}Microsoft 365\nEm segundo plano\u{202C}";
+        assert_eq!(
+            sanitize_tray_tooltip(raw),
+            "Microsoft 365 · Em segundo plano"
+        );
+        assert_eq!(
+            normalize_tray_pin_key(Some(r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"), "OBS"),
+            "obs64"
+        );
+        assert_eq!(normalize_tray_pin_key(None, "Parsec 150-104a"), "parsec-150-104a");
+
+        assert!(is_builtin_windows_tray_item(
+            "Mostrar ícones ocultos",
+            "SystemTrayIcon",
+            "SystemTray.ShowHiddenIconsButton"
+        ));
+        assert!(is_builtin_windows_tray_item("Show Hidden Icons", "", ""));
+        assert!(!is_builtin_windows_tray_item(
+            "Discord",
+            "NotifyItemIcon",
+            "SystemTray.NormalButton"
+        ));
+        assert!(!is_builtin_windows_tray_item(
+            "OBS Studio",
+            "NotifyItemIcon",
+            "SystemTray.NotifyIconView"
+        ));
+
+        // Built-in Volume / Network / Battery / Explorer icons are filtered out, while USB eject stays.
+        assert!(is_builtin_windows_tray_exe(
+            Some(r"C:\Windows\explorer.exe"),
+            "Alto-falantes (Realtek Audio): 74%"
+        ));
+        assert!(is_builtin_windows_tray_exe(
+            Some(r"C:\Windows\System32\SndVol.exe"),
+            "Volume"
+        ));
+        assert!(is_builtin_windows_tray_exe(
+            Some(r"C:\Windows\explorer.exe"),
+            "Rede: Acesso à Internet"
+        ));
+        assert!(!is_builtin_windows_tray_exe(
+            Some(r"C:\Windows\explorer.exe"),
+            "Remover Hardware com Segurança e Ejetar Mídia"
+        ));
+        assert!(!is_builtin_windows_tray_exe(
+            Some(r"C:\Users\Daniel\AppData\Local\Discord\app\Discord.exe"),
+            "Discord"
+        ));
+    }
+
+    #[test]
+    fn select_pinned_tray_items_preserves_order_and_caps_max() {
+        let make = |id: &str| TrayIconEntry {
+            id: id.to_string(),
+            title: id.to_string(),
+            tooltip: id.to_string(),
+            uia_name: id.to_string(),
+            exe_path: None,
+            icon: None,
+            is_overflow: true,
+            is_pinned: false,
+        };
+        let live = vec![make("steam"), make("discord"), make("obs64")];
+        let pins = vec![
+            "obs64".to_string(),
+            "missing".to_string(),
+            "discord".to_string(),
+            "obs64".to_string(),
+        ];
+        let selected = select_pinned_tray_items(&live, &pins, 2);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].id, "obs64");
+        assert_eq!(selected[1].id, "discord");
+        assert!(selected[0].is_pinned);
     }
 }
