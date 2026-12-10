@@ -1,5 +1,5 @@
-//! One alert banner, off screen: where its parts are, how its glass grows out of a drop at the
-//! corner and back into it, and how it is painted: the overlay (words and buttons, and, over the
+//! One alert banner, off screen: where its parts are, how it slides in from the screen's right
+//! edge and back out, and how it is painted: the overlay (words and buttons, and, over the
 //! system's plain blur, a shadow and a rim) and the mask (where that blur shows). The Dock's own
 //! glass shader shades, lights and shadows the glass itself. No window in here.
 
@@ -16,7 +16,7 @@ use crate::calendar::glyphs::{Glyph, mask as glyph_mask};
 pub(crate) const CARD_WIDTH: f32 = 356.0;
 pub(crate) const CARD_HEIGHT: f32 = 114.0;
 const RADIUS: f32 = 22.0;
-/// Room around the card in its window, for the shadow and the spring's overshoot.
+/// Room around the card in its window, for the shadow.
 pub(crate) const MARGIN: f32 = 24.0;
 /// Between two cards of the stack, and between the stack and the screen's edges.
 pub(crate) const GAP: f32 = 10.0;
@@ -24,14 +24,15 @@ const PAD: f32 = 14.0;
 const ICON: f32 = 40.0;
 const BUTTON_HEIGHT: f32 = 30.0;
 const BUTTON_GAP: f32 = 8.0;
-/// The drop the glass grows out of and shrinks back into.
-const DROP: f32 = 40.0;
-/// Heavy, viscous glass: it settles without wobbling about.
+/// A banner gliding down the stack: it settles without wobbling about.
 const STIFFNESS: f32 = 240.0;
 const ZETA: f32 = 0.86;
-/// The second axis follows the first this late: height first on the way in, width first on
-/// the way out, so the drop pulls into a teardrop before it spreads.
-const AXIS_LAG: f32 = 0.032;
+/// The slide in and out: quick, and it stops where it goes without passing it.
+const SLIDE_STIFFNESS: f32 = 260.0;
+const SLIDE_ZETA: f32 = 1.0;
+/// Where a leaving card heads, past the edge it leaves by: its spring slows down near the end,
+/// which is then out of sight.
+const SLIDE_OUT: f32 = -0.5;
 /// Orange, as alarm clocks and timers are.
 const ALARM_ORANGE: u32 = 0xFF_FF9F0A;
 /// The Timer's green, as its tile in the Calendar's sidebar.
@@ -100,6 +101,24 @@ impl BannerLayout {
         }
     }
 
+    /// The same card `dx` pixels further right in the same window.
+    pub(crate) fn slid(&self, dx: f32) -> Self {
+        let slid = |rect: RectF| RectF::new(rect.x + dx, rect.y, rect.width, rect.height);
+        Self {
+            card: slid(self.card),
+            icon: slid(self.icon),
+            title: slid(self.title),
+            detail: slid(self.detail),
+            buttons: self.buttons.iter().copied().map(slid).collect(),
+            ..*self
+        }
+    }
+
+    /// The card's corner radius.
+    pub(crate) fn radius(&self) -> f32 {
+        RADIUS * self.scale
+    }
+
     /// What is at (`x`, `y`) in the window, if the card is there.
     pub(crate) fn hit(&self, x: f32, y: f32) -> Option<Part> {
         if !contains(self.card, x, y) {
@@ -118,127 +137,75 @@ fn contains(rect: RectF, x: f32, y: f32) -> bool {
     x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
 }
 
-fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
-    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// The glass's shape on its way in and out: `tall` and `wide` run from 0 (the drop) to 1 (the
-/// card), each on its own spring.
+/// The card's way in from the screen's right edge and back out by it, whole all along: `at` runs
+/// from 0 (just out of sight) to 1 (at its place).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Morph {
-    tall: f32,
-    tall_v: f32,
-    wide: f32,
-    wide_v: f32,
+pub(crate) struct Slide {
+    at: f32,
+    velocity: f32,
     target: f32,
-    /// Seconds before the following axis starts after the leading one.
-    lag: f32,
 }
 
-impl Morph {
-    /// A drop at the corner, about to grow into the card.
+impl Slide {
+    /// Out of sight, about to come in.
     pub(crate) fn opening() -> Self {
         Self {
-            tall: 0.0,
-            tall_v: 0.0,
-            wide: 0.0,
-            wide_v: 0.0,
+            at: 0.0,
+            velocity: 0.0,
             target: 1.0,
-            lag: AXIS_LAG,
         }
     }
 
-    /// The whole card, at rest (reduced motion, and tests).
+    /// At its place, at rest (reduced motion, and tests).
     pub(crate) fn opened() -> Self {
         Self {
-            tall: 1.0,
-            wide: 1.0,
-            lag: 0.0,
+            at: 1.0,
             ..Self::opening()
         }
     }
 
     pub(crate) fn close(&mut self) {
-        if self.target != 0.0 {
-            self.target = 0.0;
-            self.lag = AXIS_LAG;
-        }
+        self.target = SLIDE_OUT;
     }
 
     pub(crate) fn closing(&self) -> bool {
-        self.target == 0.0
+        self.target <= 0.0
     }
 
-    /// Gone: back to a drop and faded out, on both axes.
+    /// Gone: out of sight again.
     pub(crate) fn closed(&self) -> bool {
-        self.closing() && self.tall.max(self.wide) < 0.03
+        self.closing() && self.at <= 0.0
     }
 
     pub(crate) fn step(&mut self, dt: f32) {
-        let dt = dt.clamp(0.0, 0.05);
-        let opening = self.target > 0.5;
-        // Height leads on the way in, width on the way out.
-        let (lead, lead_v, follow, follow_v) = if opening {
-            (
-                &mut self.tall,
-                &mut self.tall_v,
-                &mut self.wide,
-                &mut self.wide_v,
-            )
-        } else {
-            (
-                &mut self.wide,
-                &mut self.wide_v,
-                &mut self.tall,
-                &mut self.tall_v,
-            )
-        };
-        spring(lead, lead_v, self.target, STIFFNESS, ZETA, dt);
-        if self.lag > 0.0 {
-            self.lag -= dt;
-        } else {
-            spring(follow, follow_v, self.target, STIFFNESS, ZETA, dt);
+        spring(
+            &mut self.at,
+            &mut self.velocity,
+            self.target,
+            SLIDE_STIFFNESS,
+            SLIDE_ZETA,
+            dt.clamp(0.0, 0.05),
+        );
+        if (self.at - self.target).abs() < 0.001 && self.velocity.abs() < 0.02 {
+            self.finish();
         }
     }
 
     pub(crate) fn settled(&self) -> bool {
-        let near = |x: f32, v: f32| (x - self.target).abs() < 0.002 && v.abs() < 0.02;
-        self.lag <= 0.0 && near(self.tall, self.tall_v) && near(self.wide, self.wide_v)
+        self.at == self.target && self.velocity == 0.0
     }
 
     /// Snaps to where it is going.
     pub(crate) fn finish(&mut self) {
-        self.tall = self.target;
-        self.wide = self.target;
-        self.tall_v = 0.0;
-        self.wide_v = 0.0;
-        self.lag = 0.0;
+        self.at = self.target;
+        self.velocity = 0.0;
     }
 
-    /// The glass now, and its corner radius: anchored at the card's top right corner, and
-    /// thinner while it overshoots in width (narrower in height), as a liquid keeps its volume.
-    pub(crate) fn shape(&self, card: RectF, scale: f32) -> (RectF, f32) {
-        let drop = DROP * scale;
-        let (tall, wide) = (self.tall.clamp(0.0, 1.08), self.wide.clamp(0.0, 1.08));
-        let mut width = drop + (card.width - drop) * wide;
-        let mut height = drop + (card.height - drop) * tall;
-        height -= (wide - 1.0).max(0.0) * card.height * 0.28;
-        width -= (tall - 1.0).max(0.0) * card.width * 0.12;
-        let (width, height) = (width.max(2.0), height.max(2.0));
-        let rect = RectF::new(card.x + card.width - width, card.y, width, height);
-        let radius = (RADIUS * scale).min(height * 0.5).min(width * 0.5);
-        (rect, radius)
-    }
-
-    /// How much the words and buttons show: they come once the glass is nearly the card.
-    pub(crate) fn content(&self) -> f32 {
-        smoothstep(0.6, 0.98, self.tall.min(self.wide))
-    }
-
-    /// How much the glass itself shows: the drop fades in as it forms and out as it goes.
-    pub(crate) fn opacity(&self) -> f32 {
-        smoothstep(0.0, 0.3, self.tall.max(self.wide))
+    /// How far right of its place the card is, in whole pixels so its words stay sharp: at
+    /// most out of its window, which ends at the screen's edge but for the shadow's room.
+    pub(crate) fn offset(&self, layout: &BannerLayout) -> f32 {
+        let way = layout.width as f32 - layout.card.x;
+        (way * (1.0 - self.at).clamp(0.0, 1.0)).round()
     }
 }
 
@@ -344,14 +311,12 @@ fn erase_glass(pixels: &mut [u32], width: usize, glass: RectF, r: f32) {
     });
 }
 
-/// Everything over the glass: as the glass reaches the card, the icon, the words and the
-/// buttons; and over a plain blur (`BannerLook::paints_glass`), its shadow, a veil and the rim.
+/// Everything over the glass: the icon, the words and the buttons; and over a plain blur (`BannerLook::paints_glass`), its shadow, a veil and the rim.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_overlay(
     canvas: &mut Canvas<'_>,
     text: &mut TextEngine,
     layout: &BannerLayout,
-    morph: &Morph,
     alert: &Alert,
     strings: &CalendarStrings,
     look: BannerLook,
@@ -359,23 +324,12 @@ pub(crate) fn paint_overlay(
 ) {
     canvas.pixels.fill(0);
     let s = layout.scale;
-    let (glass, radius) = morph.shape(layout.card, s);
-    let shown = morph.opacity();
-    if shown <= 0.0 {
-        return;
-    }
     let dark = look.dark;
     if look.paints_glass {
-        paint_plain_glass(canvas, layout, glass, radius, dark, shown);
+        paint_plain_glass(canvas, layout, dark);
     }
-
-    let content = morph.content();
-    if content <= 0.0 {
-        return;
-    }
-    let mut inside = canvas.with_clip(ClipRect::from_rect_f(glass));
+    let mut inside = canvas.with_clip(ClipRect::from_rect_f(layout.card));
     let canvas = &mut inside;
-    let fade = |argb: u32| with_alpha(argb, content);
     let (primary, secondary) = if dark {
         (0xF2_FFFFFF, 0xA6_EBEBF5)
     } else {
@@ -388,7 +342,7 @@ pub(crate) fn paint_overlay(
         _ => ALARM_ORANGE,
     }) | 0xFF00_0000;
     let icon = layout.icon;
-    canvas.fill_rounded_rect(icon, 11.0 * s, fade(tile));
+    canvas.fill_rounded_rect(icon, 11.0 * s, tile);
     let glyph = match alert.kind {
         AlertKind::Alarm => Glyph::Alarm,
         AlertKind::Timer => Glyph::Timer,
@@ -403,7 +357,7 @@ pub(crate) fn paint_overlay(
         side,
         (icon.center_x() - side as f32 * 0.5).round() as i32,
         (icon.center_y() - side as f32 * 0.5).round() as i32,
-        fade(0xFF_FFFFFF),
+        0xFF_FFFFFF,
     );
 
     text.draw_text_in_rect(
@@ -412,7 +366,7 @@ pub(crate) fn paint_overlay(
         layout.title,
         FontFace::Semibold,
         14.5 * s,
-        fade(primary),
+        primary,
     );
     text.draw_text_in_rect(
         canvas,
@@ -420,7 +374,7 @@ pub(crate) fn paint_overlay(
         layout.detail,
         FontFace::Regular,
         12.5 * s,
-        fade(secondary),
+        secondary,
     );
 
     let last = alert.actions.len().saturating_sub(1);
@@ -450,61 +404,44 @@ pub(crate) fn paint_overlay(
         };
         // A soft halo lifts each button off the glass, which may be as white as it is.
         let halo = if dark { 0x40_000000 } else { 0x22_000000 };
-        canvas.draw_rounded_shadow(rect, r, 5.0 * s, 0.0, fade(halo));
-        canvas.fill_rounded_rect(rect, r, fade(fill));
+        canvas.draw_rounded_shadow(rect, r, 5.0 * s, 0.0, halo);
+        canvas.fill_rounded_rect(rect, r, fill);
         let (top, bottom) = if dark {
             (0x40_FFFFFF, 0x10_FFFFFF)
         } else {
             (0xD0_FFFFFF, 0x30_FFFFFF)
         };
-        canvas.stroke_rounded_rect_specular(rect, r, fade(top), fade(bottom));
+        canvas.stroke_rounded_rect_specular(rect, r, top, bottom);
         text.draw_text_centered(
             canvas,
             action.label(strings),
             rect,
             FontFace::Semibold,
             13.0 * s,
-            fade(label),
+            label,
         );
     }
 }
 
 /// What the system's plain blur lacks: a shadow under the glass, a veil for the words, a rim.
-fn paint_plain_glass(
-    canvas: &mut Canvas<'_>,
-    layout: &BannerLayout,
-    glass: RectF,
-    radius: f32,
-    dark: bool,
-    shown: f32,
-) {
+fn paint_plain_glass(canvas: &mut Canvas<'_>, layout: &BannerLayout, dark: bool) {
     let s = layout.scale;
+    let (glass, radius) = (layout.card, layout.radius());
     let shadow = if dark { 0x6A_000000 } else { 0x3A_000000 };
     // The primitive leaves its rectangle's inside empty: pushing it down would leave an
     // unshaded strip under the glass, so its top comes down instead.
     let drop = (7.0 * s).min(glass.height * 0.5);
     let low = RectF::new(glass.x, glass.y + drop, glass.width, glass.height - drop);
-    canvas.draw_rounded_shadow(
-        low,
-        radius,
-        20.0 * s,
-        drop.min(2.0),
-        with_alpha(shadow, shown),
-    );
+    canvas.draw_rounded_shadow(low, radius, 20.0 * s, drop.min(2.0), shadow);
     erase_glass(canvas.pixels, layout.width as usize, glass, radius);
     let veil = if dark { 0x22_1C1C1E } else { 0x2E_FFFFFF };
-    canvas.fill_rounded_rect(glass, radius, with_alpha(veil, shown));
+    canvas.fill_rounded_rect(glass, radius, veil);
     let (rim_top, rim_bottom) = if dark {
         (0x58_FFFFFF, 0x1C_FFFFFF)
     } else {
         (0xC8_FFFFFF, 0x40_FFFFFF)
     };
-    canvas.stroke_rounded_rect_specular(
-        glass,
-        radius,
-        with_alpha(rim_top, shown),
-        with_alpha(rim_bottom, shown),
-    );
+    canvas.stroke_rounded_rect_specular(glass, radius, rim_top, rim_bottom);
 }
 
 #[cfg(test)]
@@ -558,17 +495,17 @@ mod tests {
         timer.title = "Macarrão".into();
         timer.detail = "Terminou · 10 min".into();
         let ring = alert(vec![AlertAction::Snooze, AlertAction::Stop]);
-        let mut growing = Morph::opening();
-        for _ in 0..7 {
-            growing.step(1.0 / 120.0);
+        let mut arriving = Slide::opening();
+        for _ in 0..10 {
+            arriving.step(1.0 / 120.0);
         }
-        for (name, dark, scale, alert, morph, pointer) in [
+        for (name, dark, scale, alert, slide, pointer) in [
             (
                 "light-alarm",
                 false,
                 1.0f32,
                 &ring,
-                Morph::opened(),
+                Slide::opened(),
                 Pointer::default(),
             ),
             (
@@ -576,7 +513,7 @@ mod tests {
                 true,
                 1.5,
                 &ring,
-                Morph::opened(),
+                Slide::opened(),
                 Pointer {
                     hover: Some(Part::Button(1)),
                     pressed: None,
@@ -587,7 +524,7 @@ mod tests {
                 false,
                 1.0,
                 &reminder,
-                Morph::opened(),
+                Slide::opened(),
                 Pointer::default(),
             ),
             (
@@ -595,29 +532,28 @@ mod tests {
                 true,
                 1.0,
                 &timer,
-                Morph::opened(),
+                Slide::opened(),
                 Pointer::default(),
             ),
             (
-                "light-alarm-growing",
+                "light-alarm-sliding",
                 false,
                 1.0,
                 &ring,
-                growing,
+                arriving,
                 Pointer::default(),
             ),
         ] {
             let layout = BannerLayout::new(scale, alert.actions.len());
             let (w, h) = (layout.width as usize, layout.height as usize);
-            let (glass, radius) = morph.shape(layout.card, scale);
+            let layout = layout.slid(slide.offset(&layout));
             let mut mask = vec![0u32; w * h];
-            paint_mask(&mut mask, w, h, glass, radius);
+            paint_mask(&mut mask, w, h, layout.card, layout.radius());
             let mut overlay = vec![0u32; w * h];
             paint_overlay(
                 &mut Canvas::new(&mut overlay, w, h),
                 &mut text,
                 &layout,
-                &morph,
                 alert,
                 strings,
                 BannerLook {
@@ -697,46 +633,68 @@ mod tests {
     }
 
     #[test]
-    fn the_glass_grows_from_a_drop_settles_and_goes_back() {
-        let card = BannerLayout::new(1.5, 2).card;
-        let mut morph = Morph::opening();
-        let (drop, _) = morph.shape(card, 1.5);
-        assert!(drop.width < card.width * 0.25 && drop.height < card.height * 0.6);
+    fn a_banner_slides_in_whole_from_the_edge_stops_and_slides_back_out() {
+        for scale in [1.0, 1.5, 2.0] {
+            let layout = BannerLayout::new(scale, 2);
+            let mut slide = Slide::opening();
+            let out = layout.slid(slide.offset(&layout));
+            assert!(out.card.x >= layout.width as f32, "it starts out of sight");
+            let mut last = slide.offset(&layout);
+            let mut frames = 0;
+            while !slide.settled() {
+                slide.step(1.0 / 120.0);
+                frames += 1;
+                assert!(frames < 90, "in well under a second");
+                let dx = slide.offset(&layout);
+                assert!(
+                    dx <= last && dx >= 0.0,
+                    "leftwards only, never past its place"
+                );
+                last = dx;
+                let now = layout.slid(dx);
+                assert_eq!(
+                    (now.card.y, now.card.width, now.card.height),
+                    (layout.card.y, layout.card.width, layout.card.height),
+                    "the card keeps its shape"
+                );
+                // Its parts go with it.
+                assert_eq!(
+                    now.buttons[1].x - now.card.x,
+                    layout.buttons[1].x - layout.card.x
+                );
+                assert_eq!(now.title.x - now.card.x, layout.title.x - layout.card.x);
+            }
+            assert_eq!(slide.offset(&layout), 0.0);
+            assert_eq!(layout.slid(0.0), layout);
+
+            slide.close();
+            assert!(slide.closing() && !slide.closed());
+            let mut frames = 0;
+            while !slide.closed() {
+                slide.step(1.0 / 120.0);
+                frames += 1;
+                assert!(frames < 40, "gone in a third of a second");
+            }
+            let gone = layout.slid(slide.offset(&layout));
+            assert!(gone.card.x >= layout.width as f32);
+        }
+        let mut still = Slide::opened();
+        assert!(still.settled());
+        still.close();
+        still.finish();
+        assert!(still.closed(), "without motion it goes at once");
+    }
+
+    #[test]
+    fn a_banner_still_sliding_is_hit_where_it_is() {
+        let layout = BannerLayout::new(1.0, 2);
+        let button = layout.buttons[0];
+        let slid = layout.slid(100.0);
         assert_eq!(
-            drop.x + drop.width,
-            card.x + card.width,
-            "anchored at the corner"
+            slid.hit(button.center_x() + 100.0, button.center_y()),
+            Some(Part::Button(0))
         );
-        assert_eq!(morph.content(), 0.0);
-        // Height first: a teardrop before it spreads.
-        for _ in 0..4 {
-            morph.step(1.0 / 120.0);
-        }
-        let (early, _) = morph.shape(card, 1.5);
-        assert!(early.height / card.height > early.width / card.width);
-        let mut frames = 0;
-        while !morph.settled() {
-            morph.step(1.0 / 120.0);
-            frames += 1;
-            let (glass, radius) = morph.shape(card, 1.5);
-            let window = BannerLayout::new(1.5, 2);
-            assert!(glass.x >= 0.0 && glass.y + glass.height <= window.height as f32);
-            assert!(radius <= glass.height * 0.5 + 0.01);
-            assert!(frames < 240, "settles in under two seconds");
-        }
-        assert!(frames < 90, "settles in {frames} frames");
-        assert_eq!(morph.content(), 1.0);
-        let (full, _) = morph.shape(card, 1.5);
-        assert!((full.width - card.width).abs() < 1.0 && (full.height - card.height).abs() < 1.0);
-        morph.close();
-        assert!(morph.closing() && !morph.closed());
-        let mut frames = 0;
-        while !morph.closed() {
-            morph.step(1.0 / 120.0);
-            frames += 1;
-            assert!(frames < 240);
-        }
-        assert!(morph.opacity() < 0.05);
+        assert_eq!(slid.hit(layout.card.x + 50.0, layout.card.y + 50.0), None);
     }
 
     #[test]
@@ -757,8 +715,7 @@ mod tests {
     fn the_mask_covers_the_glass_and_the_overlay_paints_words_and_buttons() {
         let layout = BannerLayout::new(1.5, 2);
         let (w, h) = (layout.width as usize, layout.height as usize);
-        let morph = Morph::opened();
-        let (glass, radius) = morph.shape(layout.card, 1.5);
+        let (glass, radius) = (layout.card, layout.radius());
         let mut mask = vec![0u32; w * h];
         paint_mask(&mut mask, w, h, glass, radius);
         let at = |pixels: &[u32], x: f32, y: f32| pixels[y as usize * w + x as usize];
@@ -782,7 +739,6 @@ mod tests {
                 &mut canvas,
                 &mut text,
                 &layout,
-                &morph,
                 &alert,
                 strings,
                 look,
@@ -807,23 +763,21 @@ mod tests {
                 .count();
             assert!(title_ink > 20, "the title is drawn");
         }
-        // Before the glass is the card, no words.
+        // Out of sight, nothing of it is left in the window.
         let mut canvas = Canvas::new(&mut overlay, w, h);
         paint_overlay(
             &mut canvas,
             &mut text,
-            &layout,
-            &Morph::opening(),
+            &layout.slid(Slide::opening().offset(&layout)),
             &alert,
             strings,
             BannerLook {
                 dark: false,
                 accent: 0xFF_0A84FF,
-                paints_glass: true,
+                paints_glass: false,
             },
             Pointer::default(),
         );
-        let main = layout.buttons[1];
-        assert_eq!(at(&overlay, main.center_x(), main.center_y()) >> 24, 0);
+        assert!(overlay.iter().all(|&px| px == 0));
     }
 }

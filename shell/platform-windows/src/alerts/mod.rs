@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use self::banner::{
-    BannerLayout, BannerLook, Glide, Morph, Part, Pointer, paint_mask, paint_overlay, slot_top,
+    BannerLayout, BannerLook, Glide, Part, Pointer, Slide, paint_mask, paint_overlay, slot_top,
 };
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
@@ -547,7 +547,7 @@ struct Banner {
     glass: Glass,
     alert: Alert,
     layout: BannerLayout,
-    morph: Morph,
+    slide: Slide,
     glide: Glide,
     left: i32,
     pointer: Pointer,
@@ -580,62 +580,60 @@ impl Banner {
     }
 
     fn rings(&self) -> bool {
-        self.alert.rings() && !self.silenced && !self.morph.closing()
+        self.alert.rings() && !self.silenced && !self.slide.closing()
     }
 
     fn close(&mut self, motion: bool) {
-        self.morph.close();
+        self.slide.close();
         if !motion {
-            self.morph.finish();
+            self.slide.finish();
         }
         self.deadline = None;
     }
 
-    /// Paints the words and buttons and shows them on the glass as it is shaped now;
-    /// `reshaped` when the glass changed shape (a plain blur then takes its new mask).
+    /// Where the card and its parts are now, on their way in or out.
+    fn layout_now(&self) -> BannerLayout {
+        self.layout.slid(self.slide.offset(&self.layout))
+    }
+
+    /// Paints the words and buttons and shows them on the glass where it is now; `moved` when
+    /// the glass moved in its window (a plain blur then takes its new mask).
     fn present(
         &mut self,
         text: &mut TextEngine,
         look: &AlertLook,
-        reshaped: bool,
+        moved: bool,
     ) -> windows::core::Result<()> {
         let (w, h) = (self.layout.width as usize, self.layout.height as usize);
         let strings = calendar_strings(look_language(look));
+        let layout = self.layout_now();
         let mut canvas = Canvas::new(&mut self.overlay, w, h);
         let plain = matches!(self.glass, Glass::Plain(_));
         paint_overlay(
             &mut canvas,
             text,
-            &self.layout,
-            &self.morph,
+            &layout,
             &self.alert,
             strings,
             banner_look(look, plain),
             self.pointer,
         );
         self.dirty = false;
-        let (glass, radius) = self.morph.shape(self.layout.card, self.layout.scale);
+        let (glass, radius) = (layout.card, layout.radius());
         match &mut self.glass {
             Glass::Shader(shader) => {
-                let material = shader_material(
-                    glass,
-                    radius,
-                    self.morph.opacity(),
-                    self.layout.scale,
-                    &look.theme,
-                );
+                let material = shader_material(glass, radius, layout.scale, &look.theme);
                 shader.present(Some(&self.overlay), material, false)?;
                 Ok(())
             }
             Glass::Plain(backdrop) => {
                 let rect = ScreenRect::new(0, 0, self.layout.width, self.layout.height);
-                if reshaped {
+                if moved {
                     paint_mask(&mut self.mask, w, h, glass, radius);
-                    backdrop.present(rect, &self.mask, &self.overlay)?;
+                    backdrop.present(rect, &self.mask, &self.overlay)
                 } else {
-                    backdrop.present_overlay(rect, &self.overlay)?;
+                    backdrop.present_overlay(rect, &self.overlay)
                 }
-                backdrop.set_opacity(self.morph.opacity())
             }
         }
     }
@@ -671,21 +669,15 @@ impl Banner {
 }
 
 /// The Dock's clear glass, as every popup of the Dock and the top bar is, shaped as `glass`
-/// with corners of `radius`, at `opacity`.
-fn shader_material(
-    glass: RectF,
-    radius: f32,
-    opacity: f32,
-    scale: f32,
-    theme: &DockTheme,
-) -> MenuMaterial {
+/// with corners of `radius`.
+fn shader_material(glass: RectF, radius: f32, scale: f32, theme: &DockTheme) -> MenuMaterial {
     let frame = compute_fade_morph_frame(
         glass.center_x(),
         glass.center_y(),
         glass.width,
         glass.height,
         radius,
-        opacity,
+        1.0,
     );
     let mut morph_fx = frame.morph_fx;
     // Not the menus' paper-like frost.
@@ -856,7 +848,7 @@ impl Service {
     }
 
     fn open_banners(&self) -> usize {
-        self.banners.iter().filter(|b| !b.morph.closing()).count()
+        self.banners.iter().filter(|b| !b.slide.closing()).count()
     }
 
     fn show(&mut self, alert: Alert) {
@@ -865,14 +857,14 @@ impl Service {
         for banner in &mut self.banners {
             if banner.alert.item == alert.item
                 && banner.alert.kind == alert.kind
-                && !banner.morph.closing()
+                && !banner.slide.closing()
             {
                 banner.close(motion);
             }
         }
         // Room for one more: the oldest gives way.
         while self.open_banners() >= MAX_BANNERS {
-            let Some(oldest) = self.banners.iter().rposition(|b| !b.morph.closing()) else {
+            let Some(oldest) = self.banners.iter().rposition(|b| !b.slide.closing()) else {
                 break;
             };
             self.unanswered(oldest);
@@ -971,10 +963,10 @@ impl Service {
             glass,
             alert,
             layout,
-            morph: if self.motion() {
-                Morph::opening()
+            slide: if self.motion() {
+                Slide::opening()
             } else {
-                Morph::opened()
+                Slide::opened()
             },
             glide: Glide::at(top),
             left,
@@ -1063,7 +1055,7 @@ impl Service {
         let motion = self.motion();
         let mut slot = 0;
         for banner in &mut self.banners {
-            if banner.morph.closing() {
+            if banner.slide.closing() {
                 continue;
             }
             banner.glide.target = slot_top(place.top, slot, place.scale);
@@ -1141,7 +1133,7 @@ impl Service {
             let Some(deadline) = banner.deadline else {
                 continue;
             };
-            if deadline > now || banner.morph.closing() {
+            if deadline > now || banner.slide.closing() {
                 continue;
             }
             if banner.alert.kind == AlertKind::Reminder {
@@ -1169,19 +1161,19 @@ impl Service {
             banner.present_backdrop();
             return;
         }
-        if banner.morph.closing() {
+        if banner.slide.closing() {
             return;
         }
         let before = banner.pointer;
         let mut act = None;
         match input {
-            Input::Move(x, y) => banner.pointer.hover = banner.layout.hit(x, y),
+            Input::Move(x, y) => banner.pointer.hover = banner.layout_now().hit(x, y),
             Input::Down(x, y) => {
-                banner.pointer.hover = banner.layout.hit(x, y);
+                banner.pointer.hover = banner.layout_now().hit(x, y);
                 banner.pointer.pressed = banner.pointer.hover;
             }
             Input::Up(x, y) => {
-                let at = banner.layout.hit(x, y);
+                let at = banner.layout_now().hit(x, y);
                 if at.is_some() && at == banner.pointer.pressed {
                     act = at;
                 }
@@ -1260,7 +1252,7 @@ impl Service {
         }
         if !self.motion() {
             for banner in &mut self.banners {
-                banner.morph.finish();
+                banner.slide.finish();
                 banner.glide = Glide::at(banner.glide.target);
             }
         }
@@ -1269,33 +1261,33 @@ impl Service {
     fn animating(&self) -> bool {
         self.banners
             .iter()
-            .any(|b| !b.morph.settled() || !b.glide.settled() || b.dirty)
+            .any(|b| !b.slide.settled() || !b.glide.settled() || b.dirty)
     }
 
-    /// One frame: the glass grows or shrinks, banners glide to their places, and what changed
+    /// One frame: banners slide in or out and glide to their places, and what changed
     /// is painted. Nothing at all once every banner is at rest.
     fn frame(&mut self, dt: f32) {
         let Some(text) = self.text.as_mut() else {
             return;
         };
         for banner in &mut self.banners {
-            let morphing = !banner.morph.settled();
-            if morphing {
-                banner.morph.step(dt);
+            let sliding = !banner.slide.settled();
+            if sliding {
+                banner.slide.step(dt);
             }
             if !banner.glide.settled() {
                 banner.glide.step(dt);
                 banner.move_to(banner.glide.at);
             }
-            if (morphing || banner.dirty)
-                && let Err(err) = banner.present(text, &self.look, morphing)
+            if (sliding || banner.dirty)
+                && let Err(err) = banner.present(text, &self.look, sliding)
             {
                 eprintln!("alerts: presenting a banner: {err}");
-                banner.morph.finish();
+                banner.slide.finish();
             }
         }
         let before = self.banners.len();
-        self.banners.retain(|banner| !banner.morph.closed());
+        self.banners.retain(|banner| !banner.slide.closed());
         if self.banners.len() != before {
             self.restack(false);
             self.resound();
@@ -1390,30 +1382,30 @@ mod tests {
         reminder.detail = "Em 15 min · 15:30 – 16:15".into();
         reminder.color = Some(0xFF_0A84FF);
         reminder.actions = vec![AlertAction::Close, AlertAction::Open];
-        let mut growing = Morph::opening();
-        for _ in 0..9 {
-            growing.step(1.0 / 120.0);
+        let mut arriving = Slide::opening();
+        for _ in 0..10 {
+            arriving.step(1.0 / 120.0);
         }
         let hover = Pointer {
             hover: Some(Part::Button(1)),
             pressed: None,
         };
         let shots = [
-            ("alarm", &ring, Morph::opened(), Pointer::default(), 1.0f32),
-            ("reminder-hover", &reminder, Morph::opened(), hover, 1.0),
-            ("alarm-growing", &ring, growing, Pointer::default(), 1.0),
+            ("alarm", &ring, Slide::opened(), Pointer::default(), 1.0f32),
+            ("reminder-hover", &reminder, Slide::opened(), hover, 1.0),
+            ("alarm-sliding", &ring, arriving, Pointer::default(), 1.0),
             (
                 "alarm-1.5x",
                 &ring,
-                Morph::opened(),
+                Slide::opened(),
                 Pointer::default(),
                 1.5,
             ),
         ];
-        for (shot, alert, morph, pointer, scale) in &shots {
+        for (shot, alert, slide, pointer, scale) in &shots {
             let layout = BannerLayout::new(*scale, alert.actions.len());
             let (w, h) = (layout.width as u32, layout.height as u32);
-            let (glass, radius) = morph.shape(layout.card, *scale);
+            let layout = layout.slid(slide.offset(&layout));
             // Rows: the backdrops; columns: light, then dark.
             let (sheet_w, sheet_h) = (w as usize * 2, h as usize * 3);
             let mut sheet = vec![0u8; sheet_w * sheet_h * 3];
@@ -1428,13 +1420,12 @@ mod tests {
                     &mut Canvas::new(&mut overlay, w as usize, h as usize),
                     &mut text,
                     &layout,
-                    morph,
                     alert,
                     strings,
                     look,
                     *pointer,
                 );
-                let material = shader_material(glass, radius, morph.opacity(), *scale, theme);
+                let material = shader_material(layout.card, layout.radius(), *scale, theme);
                 for row in 0..3 {
                     let backdrop = desktop(row, w, h);
                     let out = gpu.render((w, h), &backdrop, &overlay, material).unwrap();
