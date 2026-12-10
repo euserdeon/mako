@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::DockLaunchTrace;
-use crate::dock_capture::{CaptureSource, intersection};
+use crate::dock_capture::{CaptureSource, GlassCaptures, intersection};
 use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
 use crate::glass_menu::HighResTimer;
 use crate::probe_dwm_visual::capture_log;
@@ -91,8 +91,8 @@ struct IconTargetMap {
     pill_center: ScreenRect,
     /// The Dock's glass on screen: a screen copy on the overlay is left out there.
     glass: ScreenRect,
-    /// The capture behind the Dock's glass, which leaves the overlay out during a Genie.
-    glass_capture: Option<CaptureSource>,
+    /// The captures behind the shell's glass, which leave the overlay out during a Genie.
+    glass_captures: GlassCaptures,
     /// The Docks on the other displays (with a Dock on every display): a window on one of
     /// them goes into that Dock's icon.
     others: Vec<OtherDockTargets>,
@@ -171,16 +171,19 @@ impl DockIconTargets {
         self.0.read().map(|map| map.glass).unwrap_or_default()
     }
 
-    /// The capture the Dock's glass is drawn from. A Genie leaves the overlay out of it, so the
-    /// Dock does not show the window being sucked into it in its own glass.
-    pub fn set_glass_capture(&self, source: Option<CaptureSource>) {
+    /// The captures the shell's glass is drawn from. A Genie leaves the overlay out of them, so
+    /// a Dock does not show the window being sucked into it in its own glass.
+    pub fn set_glass_captures(&self, captures: GlassCaptures) {
         if let Ok(mut map) = self.0.write() {
-            map.glass_capture = source;
+            map.glass_captures = captures;
         }
     }
 
-    pub(crate) fn glass_capture(&self) -> Option<CaptureSource> {
-        self.0.read().ok().and_then(|map| map.glass_capture.clone())
+    pub(crate) fn glass_captures(&self) -> Vec<CaptureSource> {
+        self.0
+            .read()
+            .map(|map| map.glass_captures.all())
+            .unwrap_or_default()
     }
 
     /// Where the icons of the Dock on another display (`display`) are now.
@@ -1102,7 +1105,7 @@ fn worker_main(
         // The Dock's glass must never see a copy of itself on the overlay (`shell_glass`); it
         // gets the overlay's frames from its capture, a Genie's excepted (`GlassFeed`).
         renderer.set_shell_glass(targets.glass());
-        renderer.set_glass_capture(targets.glass_capture());
+        renderer.set_glass_captures(targets.glass_captures());
 
         // 4. Drain WinEvent hooks delivered during `pump_messages()`.
         //    Defer `HookEvent::Hide` to after the batch so same-batch `MinimizeStart`, `Cloaked`,

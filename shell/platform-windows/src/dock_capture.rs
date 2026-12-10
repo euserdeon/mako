@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -667,6 +667,16 @@ struct CaptureWorker {
 pub struct CaptureSource(Arc<CaptureWorker>);
 
 impl CaptureSource {
+    /// A capture with no crop yet, which follows the display of the first one asked of it: for
+    /// glass on a display with no Dock to share one with. It ends with its last holder.
+    pub fn start(ctx: &DCompContext) -> Option<Self> {
+        // SAFETY: The crops go to surfaces of this same context.
+        let adapter = unsafe { ctx.dxgi_device().ok()?.GetAdapter() }.ok()?;
+        // Its first place is the Dock's, which is not there: it is given up at once.
+        let dock = DockCapture::start_preferred(HWND::default(), &[], adapter).ok()?;
+        Some(dock.source())
+    }
+
     pub(crate) fn uses_dwm_visual(&self) -> bool {
         self.0.backend == CaptureBackend::DwmVisual
     }
@@ -806,6 +816,34 @@ impl CaptureSource {
             slot,
             generation,
         })
+    }
+}
+
+/// The captures behind the shell's glass, one for each display that has any, the main Dock's
+/// first. The main Dock keeps the list; the window tracker has them all take in what opened or
+/// closed, and the window animations hand them the overlay's frames.
+#[derive(Clone, Default)]
+pub struct GlassCaptures(Arc<RwLock<Vec<CaptureSource>>>);
+
+impl GlassCaptures {
+    pub fn set(&self, captures: Vec<CaptureSource>) {
+        let old = match self.0.write() {
+            Ok(mut list) => std::mem::replace(&mut *list, captures),
+            Err(_) => return,
+        };
+        // Outside the lock: the last holder of a capture waits for it to end.
+        drop(old);
+    }
+
+    pub(crate) fn all(&self) -> Vec<CaptureSource> {
+        self.0.read().map(|list| list.clone()).unwrap_or_default()
+    }
+
+    /// A window opened, closed or came forward, on whichever display.
+    pub(crate) fn request_visual_refresh(&self) {
+        for capture in self.all() {
+            capture.request_visual_refresh();
+        }
     }
 }
 

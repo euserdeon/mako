@@ -193,7 +193,6 @@ impl GpuMenuBarPresenter {
         ctx: &DCompContext,
         hwnd: HWND,
         rect: ScreenRect,
-        capture_source: Option<&CaptureSource>,
     ) -> Result<Self> {
         let size = (rect.width.max(1) as u32, rect.height.max(1) as u32);
         let device = ctx.device();
@@ -248,20 +247,8 @@ impl GpuMenuBarPresenter {
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging1))?;
         }
 
-        let uses_dwm = capture_source.is_some_and(CaptureSource::uses_dwm_visual);
-        let capture = capture_source.and_then(|src| src.subscribe(hwnd));
-        if let Some(cap) = &capture {
-            if uses_dwm {
-                let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
-                set_excluded_from_live_preview(hwnd, true);
-            } else {
-                let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
-            }
-            cap.request(rect, size);
-        }
-
         Ok(Self {
-            capture,
+            capture: None,
             device: device.clone(),
             context: ctx.immediate_context().clone(),
             target,
@@ -282,6 +269,32 @@ impl GpuMenuBarPresenter {
             uploaded: None,
             last_median_luma: None,
         })
+    }
+
+    /// Follows the desktop through `source` from now on. What is drawn stays until its first
+    /// frame comes.
+    fn set_capture(&mut self, hwnd: HWND, source: &CaptureSource) {
+        let Some(capture) = source.subscribe(hwnd) else {
+            return;
+        };
+        // SAFETY: `hwnd` is this presenter's own window.
+        unsafe {
+            if source.uses_dwm_visual() {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                set_excluded_from_live_preview(hwnd, true);
+            } else {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
+        capture.request(
+            self.rect,
+            (
+                self.rect.width.max(1) as u32,
+                self.rect.height.max(1) as u32,
+            ),
+        );
+        self.crops = std::array::from_fn(|_| None);
+        self.capture = Some(capture);
     }
 
     fn pull_live_backdrop(&mut self) -> bool {
@@ -838,6 +851,8 @@ pub struct MonitorMenuBar {
     appbar: Option<TopBarAppBarGuard>,
     tag_ptr: *mut BarWndTag,
     gpu: Option<GpuMenuBarPresenter>,
+    /// The capture was started for this bar: there is no Dock on its display to share one with.
+    own_capture: bool,
     cpu: Option<CpuLayeredBar>,
     fonts: BarFontSet,
     fg_buf: Vec<u32>,
@@ -855,7 +870,6 @@ impl MonitorMenuBar {
         monitor_idx: usize,
         notify_hwnd: HWND,
         dcomp_ctx: Option<&Rc<DCompContext>>,
-        capture_source: Option<&CaptureSource>,
         register_appbar: bool,
     ) -> Option<Self> {
         ensure_bar_window_class();
@@ -918,8 +932,7 @@ impl MonitorMenuBar {
         // manages `rcWork` exclusively so Explorer never fights over the hidden bottom taskbar strip!
         let appbar = register_appbar.then(|| TopBarAppBarGuard::register(hwnd, sr, rect.height));
 
-        let gpu = dcomp_ctx
-            .and_then(|ctx| GpuMenuBarPresenter::new(ctx, hwnd, rect, capture_source).ok());
+        let gpu = dcomp_ctx.and_then(|ctx| GpuMenuBarPresenter::new(ctx, hwnd, rect).ok());
         let cpu = if gpu.is_none() {
             CpuLayeredBar::new(rect.width as u32, rect.height as u32)
         } else {
@@ -950,6 +963,7 @@ impl MonitorMenuBar {
             appbar,
             tag_ptr,
             gpu,
+            own_capture: false,
             cpu,
             fonts: BarFontSet::new(monitor.metrics.dpi_scale),
             fg_buf: vec![0u32; pixels],
@@ -965,6 +979,60 @@ impl MonitorMenuBar {
     pub fn reassert_appbar(&mut self) {
         if let Some(ab) = &mut self.appbar {
             ab.reassert_if_drifted(self.monitor.metrics.screen_rect, self.rect.height);
+        }
+    }
+
+    /// Explorer started again and has forgotten every appbar: this one is registered afresh.
+    pub fn renew_appbar(&mut self) {
+        if let Some(ab) = &mut self.appbar {
+            ab.renew();
+        }
+    }
+
+    /// The capture this bar's glass is drawn from, of its own display.
+    pub fn capture_source(&self) -> Option<CaptureSource> {
+        let capture = self.gpu.as_ref()?.capture.as_ref()?;
+        Some(capture.source())
+    }
+
+    /// The capture started for this bar alone, if it has one (`start_capture`).
+    pub fn own_capture(&self) -> Option<CaptureSource> {
+        self.capture_source().filter(|_| self.own_capture)
+    }
+
+    /// Draws the bar's glass from `source`, the capture of the Dock on this display.
+    pub fn share_capture(&mut self, source: &CaptureSource) {
+        if self
+            .capture_source()
+            .is_some_and(|current| current.same_as(source))
+        {
+            return;
+        }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_capture(self.hwnd, source);
+            self.own_capture = false;
+        }
+        self.sync_capture_pace();
+    }
+
+    /// Draws the bar's glass from a capture of its own, started now unless it has one already.
+    pub fn start_capture(&mut self, ctx: &DCompContext) {
+        if self.own_capture().is_some() {
+            return;
+        }
+        if let Some(gpu) = &mut self.gpu
+            && let Some(source) = CaptureSource::start(ctx)
+        {
+            gpu.set_capture(self.hwnd, &source);
+            self.own_capture = true;
+        }
+        self.sync_capture_pace();
+    }
+
+    /// The wallpaper changed. A Dock tells its own capture.
+    pub fn refresh_own_wallpaper(&self) {
+        if let Some(source) = self.own_capture() {
+            source.request_wallpaper_refresh();
         }
     }
 
@@ -1442,13 +1510,14 @@ impl TopMenuBarHost {
         self.bars.clear();
     }
 
+    /// A bar on each of `monitors` that has one, with no capture behind its glass yet
+    /// (`MonitorMenuBar::share_capture`, `start_capture`).
     pub fn rebuild_monitors(
         &mut self,
         monitors: &[MonitorEntry],
         cfg: &MenuBarConfig,
         notify_hwnd: HWND,
         dcomp_ctx: Option<&Rc<DCompContext>>,
-        capture_source: Option<&CaptureSource>,
         register_appbar: bool,
     ) {
         self.bars.clear();
@@ -1464,7 +1533,6 @@ impl TopMenuBarHost {
                 idx,
                 notify_hwnd,
                 dcomp_ctx,
-                capture_source,
                 register_appbar,
             ) {
                 self.bars.push(bar);

@@ -19,10 +19,11 @@ use crate::dock_capture::{CaptureSource, CropLock, SharedCrop, intersection};
 pub(super) struct GlassFeed {
     /// The texture handed over: as large as the overlay's surface, each part at its place there.
     crop: Option<Arc<SharedCrop>>,
-    /// The parts copied for the frame about to be presented (screen px).
-    copied: Vec<ScreenRect>,
-    /// Whether the capture has a frame of ours.
-    feeding: bool,
+    /// The parts copied for the frame about to be presented (screen px), for each capture with
+    /// a crop under it.
+    copied: Vec<(CaptureSource, Vec<ScreenRect>)>,
+    /// The captures that have a frame of ours.
+    feeding: Vec<CaptureSource>,
 }
 
 impl GlassFeed {
@@ -30,7 +31,7 @@ impl GlassFeed {
         Self {
             crop: None,
             copied: Vec::new(),
-            feeding: false,
+            feeding: Vec::new(),
         }
     }
 
@@ -42,16 +43,20 @@ impl GlassFeed {
         (device, context): (&ID3D11Device, &ID3D11DeviceContext),
         frame: &ID3D11Texture2D,
         bounds: ScreenRect,
-        source: Option<&CaptureSource>,
+        sources: &[CaptureSource],
         shown: bool,
     ) {
         self.copied.clear();
-        let Some(source) = source.filter(|source| source.uses_dwm_visual()) else {
-            return;
-        };
-        let parts = feed_parts(&source.client_regions(), bounds);
-        if !shown || parts.is_empty() {
-            self.end(Some(source));
+        let mut wanted = Vec::new();
+        for source in sources.iter().filter(|source| source.uses_dwm_visual()) {
+            let parts = feed_parts(&source.client_regions(), bounds);
+            if shown && !parts.is_empty() {
+                wanted.push((source.clone(), parts));
+            } else {
+                self.end_where(|fed| fed.same_as(source));
+            }
+        }
+        if wanted.is_empty() {
             return;
         }
         let size = (bounds.width.max(1) as u32, bounds.height.max(1) as u32);
@@ -70,7 +75,7 @@ impl GlassFeed {
         let Ok(Some(lock)) = CropLock::acquire(crop.mutex()) else {
             return;
         };
-        for part in &parts {
+        for part in wanted.iter().flat_map(|(_, parts)| parts) {
             let (x, y) = ((part.x - bounds.x) as u32, (part.y - bounds.y) as u32);
             let src = D3D11_BOX {
                 left: x,
@@ -89,29 +94,41 @@ impl GlassFeed {
         // SAFETY: Submits the copies before the keyed mutex goes to the capture.
         unsafe { context.Flush() };
         drop(lock);
-        self.copied = parts;
+        self.copied = wanted;
     }
 
-    /// Hands the frame just presented to the capture, if `copy` copied it.
-    pub(super) fn publish(&mut self, source: Option<&CaptureSource>, bounds: ScreenRect) {
-        if self.copied.is_empty() {
-            return;
-        }
-        let (Some(source), Some(crop)) = (source, &self.crop) else {
+    /// Hands the frame just presented to the captures `copy` copied it for.
+    pub(super) fn publish(&mut self, bounds: ScreenRect) {
+        let Some(crop) = &self.crop else {
             return;
         };
-        source.feed_overlay(crop, (bounds.x, bounds.y), std::mem::take(&mut self.copied));
-        self.feeding = true;
+        for (source, parts) in self.copied.drain(..) {
+            source.feed_overlay(crop, (bounds.x, bounds.y), parts);
+            if !self.feeding.iter().any(|fed| fed.same_as(&source)) {
+                self.feeding.push(source);
+            }
+        }
     }
 
     /// The overlay went (or a Genie took it): its frames leave the glass.
-    pub(super) fn end(&mut self, source: Option<&CaptureSource>) {
+    pub(super) fn end(&mut self) {
         self.copied.clear();
-        if std::mem::take(&mut self.feeding)
-            && let Some(source) = source
-        {
-            source.end_overlay_feed();
-        }
+        self.end_where(|_| true);
+    }
+
+    /// Only `sources` are fed from now on: the frames leave the others.
+    pub(super) fn keep_only(&mut self, sources: &[CaptureSource]) {
+        self.end_where(|fed| !sources.iter().any(|source| source.same_as(fed)));
+    }
+
+    fn end_where(&mut self, ends: impl Fn(&CaptureSource) -> bool) {
+        self.feeding.retain(|fed| {
+            let ends = ends(fed);
+            if ends {
+                fed.end_overlay_feed();
+            }
+            !ends
+        });
     }
 
     /// Lets the texture go with the overlay's surface (after a long idle).

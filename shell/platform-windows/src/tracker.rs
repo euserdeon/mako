@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::DockLaunchTrace;
-use crate::dock_capture::CaptureSource;
+use crate::dock_capture::GlassCaptures;
 use crate::dwm_capture::WakeEvent;
 use crate::taskbar::TaskbarEnforceHandle;
 use crate::window::FocusReturn;
@@ -822,7 +822,7 @@ pub struct AsyncWindowTracker {
 impl AsyncWindowTracker {
     pub fn start(
         dock_hwnd: HWND,
-        capture_source: Option<CaptureSource>,
+        captures: GlassCaptures,
         taskbar_enforce: TaskbarEnforceHandle,
         initial_windows: Vec<WindowInfo>,
     ) -> Result<Self, PortError> {
@@ -843,7 +843,7 @@ impl AsyncWindowTracker {
                 window_sync_loop(
                     &worker_shared,
                     dock_raw,
-                    capture_source,
+                    &captures,
                     taskbar_enforce,
                     initial_windows,
                 )
@@ -889,7 +889,7 @@ impl Drop for AsyncWindowTracker {
 fn window_sync_loop(
     shared: &AsyncTrackerShared,
     dock_raw: isize,
-    capture_source: Option<CaptureSource>,
+    captures: &GlassCaptures,
     taskbar_enforce: TaskbarEnforceHandle,
     initial_windows: Vec<WindowInfo>,
 ) {
@@ -944,10 +944,8 @@ fn window_sync_loop(
             }
         }
 
-        if (flags & FLAG_VISUAL) != 0
-            && let Some(ref src) = capture_source
-        {
-            src.request_visual_refresh();
+        if (flags & FLAG_VISUAL) != 0 {
+            captures.request_visual_refresh();
         }
         if (flags & (FLAG_STRUCTURAL | FLAG_TASKBAR)) != 0 {
             taskbar_enforce.enforce_hidden_if_unfocused();
@@ -1478,9 +1476,13 @@ mod tests {
     #[test]
     fn async_window_tracker_starts_and_stops_cleanly_at_idle() {
         let taskbar = crate::taskbar::TaskbarReplacementGuard::new();
-        let tracker =
-            AsyncWindowTracker::start(HWND::default(), None, taskbar.enforce_handle(), Vec::new())
-                .expect("AsyncWindowTracker::start");
+        let tracker = AsyncWindowTracker::start(
+            HWND::default(),
+            GlassCaptures::default(),
+            taskbar.enforce_handle(),
+            Vec::new(),
+        )
+        .expect("AsyncWindowTracker::start");
         assert!(tracker.take_latest().is_none());
         drop(tracker);
     }

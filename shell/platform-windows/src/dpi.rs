@@ -230,6 +230,33 @@ pub fn all_monitors_metrics() -> Vec<MonitorEntry> {
     monitors
 }
 
+/// Whether the displays themselves changed between two readings: one came or went, or changed
+/// place, size or scale. Their work areas do not count, as Mako's own bars change those.
+pub fn displays_changed(before: &[MonitorEntry], now: &[MonitorEntry]) -> bool {
+    before.len() != now.len()
+        || before.iter().zip(now).any(|(a, b)| {
+            (a.hmon_raw, a.is_primary, a.metrics.screen_rect)
+                != (b.hmon_raw, b.is_primary, b.metrics.screen_rect)
+                || (a.metrics.dpi_scale - b.metrics.dpi_scale).abs() > 1e-3
+        })
+}
+
+/// The one of `monitors` at this place on screen, if any.
+fn monitor_at(monitors: &[MonitorEntry], x: i32, y: i32) -> Option<MonitorEntry> {
+    monitors
+        .iter()
+        .find(|monitor| monitor.metrics.screen_rect.contains(x, y))
+        .copied()
+}
+
+/// The one of `monitors` the pointer is on, if there is telling.
+pub fn pointer_monitor(monitors: &[MonitorEntry]) -> Option<MonitorEntry> {
+    let mut at = POINT::default();
+    // SAFETY: Read-only query into a stack local.
+    unsafe { GetCursorPos(&mut at) }.ok()?;
+    monitor_at(monitors, at.x, at.y)
+}
+
 /// Detects the current Windows user UI language (`pt-BR` vs `en-US`).
 pub fn system_ui_language() -> Language {
     let mut buf = [0u16; 85];
@@ -253,5 +280,57 @@ pub fn system_prefers_24h_clock() -> bool {
         fmt.contains('H')
     } else {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(hmon_raw: isize, screen: ScreenRect, dpi_scale: f32) -> MonitorEntry {
+        MonitorEntry {
+            metrics: MonitorMetrics {
+                screen_rect: screen,
+                work_area: screen,
+                dpi_scale,
+            },
+            is_primary: hmon_raw == 1,
+            hmon_raw,
+        }
+    }
+
+    fn two() -> Vec<MonitorEntry> {
+        vec![
+            monitor(1, ScreenRect::new(0, 0, 1920, 1080), 1.0),
+            monitor(2, ScreenRect::new(-1920, 94, 1920, 1080), 1.0),
+        ]
+    }
+
+    #[test]
+    fn a_change_on_any_display_counts_but_not_its_work_area() {
+        assert!(!displays_changed(&two(), &two()));
+
+        let mut now = two();
+        now[1].metrics.work_area.y += 28;
+        assert!(!displays_changed(&two(), &now), "a bar reserved its strip");
+
+        let mut now = two();
+        now[1].metrics.screen_rect.width = 2560;
+        assert!(displays_changed(&two(), &now), "the second one's size");
+
+        let mut now = two();
+        now[1].metrics.dpi_scale = 1.5;
+        assert!(displays_changed(&two(), &now), "the second one's scale");
+
+        assert!(displays_changed(&two(), &two()[..1]), "one went");
+        assert!(displays_changed(&two()[..1], &two()), "one came");
+    }
+
+    #[test]
+    fn the_monitor_at_a_point_is_the_one_it_is_on() {
+        let on = |x, y| monitor_at(&two(), x, y).map(|monitor| monitor.hmon_raw);
+        assert_eq!(on(10, 10), Some(1));
+        assert_eq!(on(-5, 500), Some(2));
+        assert_eq!(on(-5, 10), None, "above the second one");
     }
 }

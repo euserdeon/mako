@@ -112,7 +112,7 @@ pub use comp_backdrop::HostBackdrop;
 #[cfg(windows)]
 pub use dcomp::DCompContext;
 #[cfg(windows)]
-pub use dock_capture::CaptureSource;
+pub use dock_capture::{CaptureSource, GlassCaptures};
 #[cfg(windows)]
 pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
 #[cfg(windows)]
@@ -120,8 +120,8 @@ pub use dock_launch_log::DockLaunchTrace;
 #[cfg(windows)]
 pub use dpi::{
     DisplayInfo, MonitorEntry, all_monitors_metrics, display_metrics, display_rect_of_window,
-    displays, enable_per_monitor_v2, primary_monitor_metrics, system_prefers_24h_clock,
-    system_ui_language, trim_process_working_set,
+    displays, displays_changed, enable_per_monitor_v2, pointer_monitor, primary_monitor_metrics,
+    system_prefers_24h_clock, system_ui_language, trim_process_working_set,
 };
 #[cfg(windows)]
 pub use finder_fonts::Win32FontSource;

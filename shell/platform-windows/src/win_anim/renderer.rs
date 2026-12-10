@@ -791,8 +791,9 @@ pub(crate) struct OverlayRenderer {
     hidden_at: Option<Instant>,
     idle_since: Option<Instant>,
     anims: [Option<ActiveAnimation>; MAX_CONCURRENT_ANIMS],
-    /// The capture behind the Dock's glass. The overlay stays out of it (`set_glass_capture`).
-    glass_capture: Option<CaptureSource>,
+    /// The captures behind the shell's glass (`GlassCaptures`). The overlay stays out of them
+    /// (`set_glass_captures`).
+    glass_captures: Vec<CaptureSource>,
     /// Hands each frame to that capture instead, as it is drawn.
     glass_feed: GlassFeed,
 }
@@ -841,32 +842,27 @@ impl OverlayRenderer {
             hidden_at: None,
             idle_since: None,
             anims: std::array::from_fn(|_| None),
-            glass_capture: None,
+            glass_captures: Vec::new(),
             glass_feed: GlassFeed::new(),
         })
     }
 
-    /// The capture behind the Dock's glass, if the Dock has one. The overlay is left out of it
+    /// The captures behind the shell's glass, on every display. The overlay is left out of them
     /// for good (DWM's shared visual would take it in only when rebuilt, each rebuild stalling
     /// the glass): its frames reach the glass through `glass_feed` as they are drawn.
-    pub(crate) fn set_glass_capture(&mut self, source: Option<CaptureSource>) {
-        let same = match (&self.glass_capture, &source) {
-            (Some(current), Some(next)) => current.same_as(next),
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            return;
+    pub(crate) fn set_glass_captures(&mut self, sources: Vec<CaptureSource>) {
+        for source in &sources {
+            if !self.glass_captures.iter().any(|known| known.same_as(source)) {
+                source.set_transient_excluded(&[self.overlay_hwnd.0 as isize], Duration::ZERO);
+            }
         }
-        self.glass_feed.end(self.glass_capture.as_ref());
-        if let Some(source) = &source {
-            source.set_transient_excluded(&[self.overlay_hwnd.0 as isize], Duration::ZERO);
-        }
-        self.glass_capture = source;
+        self.glass_feed.keep_only(&sources);
+        self.glass_captures = sources;
     }
 
+    /// The capture behind the main Dock's glass.
     pub(crate) fn glass_capture(&self) -> Option<&CaptureSource> {
-        self.glass_capture.as_ref()
+        self.glass_captures.first()
     }
 
     /// Where a screen copy is left out under the Dock's glass now (`hole_rect`), if anywhere.
@@ -1163,7 +1159,7 @@ impl OverlayRenderer {
             (self.dcomp.device(), self.dcomp.immediate_context()),
             &backbuffer,
             self.surface_bounds,
-            self.glass_capture.as_ref(),
+            &self.glass_captures,
             shown_to_glass,
         );
         drop(rtv);
@@ -1180,8 +1176,7 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return None;
         }
-        self.glass_feed
-            .publish(self.glass_capture.as_ref(), self.surface_bounds);
+        self.glass_feed.publish(self.surface_bounds);
         // Frame 0 starts the count: the gap to the first moving frame is part of the motion.
         PRESENTS.swap(0, Ordering::Relaxed);
         WORST_PRESENT_GAP_US.store(0, Ordering::Relaxed);
@@ -1494,7 +1489,7 @@ impl OverlayRenderer {
             (self.dcomp.device(), self.dcomp.immediate_context()),
             &backbuffer,
             self.surface_bounds,
-            self.glass_capture.as_ref(),
+            &self.glass_captures,
             shown_to_glass,
         );
         drop(rtv);
@@ -1505,8 +1500,7 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return report;
         }
-        self.glass_feed
-            .publish(self.glass_capture.as_ref(), self.surface_bounds);
+        self.glass_feed.publish(self.surface_bounds);
         PRESENTS.fetch_add(1, Ordering::Relaxed);
         note_present();
 
@@ -1595,7 +1589,7 @@ impl OverlayRenderer {
 
     fn hide_overlay(&mut self) {
         // The glass keeps the last frame until its capture has the desktop as it is after it.
-        self.glass_feed.end(self.glass_capture.as_ref());
+        self.glass_feed.end();
         if self.visible {
             if let Some(surface) = &self.surface
                 && let Ok(bb) = surface.backbuffer()

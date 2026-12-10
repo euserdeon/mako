@@ -28,16 +28,17 @@ mod windows_app {
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
     use platform_windows::{
-        AlertLook, AlertService, AppBarNotice, AsyncWindowTracker, BarItemJob, ContextMenuAction,
-        ContextMenuState, DockIconTargets, DockIpcServer, DockLaunchTrace, DockWakeHandle,
-        DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GpuDockIcon, GpuDockOverlay,
-        LayeredDockWindow, MonitorEntry, SingleInstanceGuard, SpotlightHotkeyGuard,
-        SystemStatusWorker, TaskbarReplacementGuard, TopBarEffect, TopBarModalJob, TopMenuBarHost,
-        Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker,
-        WinEventHookGuard, WindowAnimator, WindowShadowGuard, WindowTopSettleAnimator,
-        all_monitors_metrics, display_metrics, display_rect_of_window, displays,
-        enable_per_monitor_v2, end_process_after, is_active_window, is_autostart_enabled,
-        open_shell_target, primary_monitor_metrics, probe_monitors_window_context,
+        AlertLook, AlertService, AppBarNotice, AsyncWindowTracker, BarItemJob, CaptureSource,
+        ContextMenuAction, ContextMenuState, DisplayInfo, DockIconTargets, DockIpcServer,
+        DockLaunchTrace, DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard,
+        GlassCaptures, GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MonitorEntry,
+        SingleInstanceGuard, SpotlightHotkeyGuard, SystemStatusWorker, TaskbarReplacementGuard,
+        TopBarEffect, TopBarModalJob, TopMenuBarHost, Win32AppBarHost, Win32IconProvider,
+        Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard, WindowAnimator,
+        WindowShadowGuard, WindowTopSettleAnimator, all_monitors_metrics, display_metrics,
+        display_rect_of_window, displays, displays_changed, enable_per_monitor_v2,
+        end_process_after, is_active_window, is_autostart_enabled, open_shell_target,
+        pointer_monitor, primary_monitor_metrics, probe_monitors_window_context,
         query_battery_status_fast, resolve_active_app, restore_leftover_taskbar_state,
         run_probe_dwm_visual, set_autostart_enabled, shell_diag, shutdown_recovery_watchdog,
         spawn_launch_app, spawn_notify_calendar, spawn_notify_finder_language,
@@ -434,6 +435,8 @@ mod windows_app {
         Started {
             device: String,
             wake: DockWakeHandle,
+            /// What its glass is drawn from: the menu bar of its display shares it.
+            capture: Option<CaptureSource>,
         },
         /// Its window closed.
         Gone(String),
@@ -468,6 +471,8 @@ mod windows_app {
         window_sync: Option<AsyncWindowTracker>,
         /// The Docks on the other displays (`Show Dock on: All Displays`).
         others: Vec<OtherDock>,
+        /// The captures behind the glass of every display (`sync_glass_captures`).
+        glass_captures: GlassCaptures,
         taskbar: TaskbarReplacementGuard,
         menu_styler: Win32MenuStylerGuard,
         ipc_rx: Receiver<FinderMessage>,
@@ -488,7 +493,25 @@ mod windows_app {
         notes: Sender<DockNote>,
         /// Known once its window is up (`DockRequest::Started`).
         wake: Option<DockWakeHandle>,
+        /// What its glass is drawn from, known with `wake`.
+        capture: Option<CaptureSource>,
         thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MainServices {
+        /// The Dock on the display at `screen`, if one other than the main one is there.
+        fn other_dock_at(
+            &self,
+            displays: &[DisplayInfo],
+            screen: ScreenRect,
+        ) -> Option<&OtherDock> {
+            let display = displays
+                .iter()
+                .find(|display| display.metrics.screen_rect == screen)?;
+            self.others
+                .iter()
+                .find(|dock| dock.device == display.device)
+        }
     }
 
     impl OtherDock {
@@ -504,6 +527,26 @@ mod windows_app {
             self.thread
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
+        }
+    }
+
+    /// Where a menu bar's glass gets the desktop behind it.
+    #[derive(Debug, PartialEq)]
+    enum BarCapture<S> {
+        /// From the Dock on the same display, so there is one capture for both.
+        Share(S),
+        /// That Dock is still starting: from it, once it is up.
+        Wait,
+        /// From one of its own.
+        Own,
+    }
+
+    /// `dock`: the Dock on the bar's display, if there is one: whether it is up, and its capture.
+    fn bar_capture<S>(dock: Option<(bool, Option<S>)>) -> BarCapture<S> {
+        match dock {
+            Some((_, Some(capture))) => BarCapture::Share(capture),
+            Some((false, None)) => BarCapture::Wait,
+            Some((true, None)) | None => BarCapture::Own,
         }
     }
 
@@ -830,7 +873,7 @@ mod windows_app {
 
         /// Starts a Dock on each display that should have one and stops the others (main Dock
         /// only).
-        fn reconcile_other_docks(&mut self) {
+        fn reconcile_other_docks(&mut self, window: &LayeredDockWindow) {
             let DockRole::Main(main) = &mut self.role else {
                 return;
             };
@@ -888,9 +931,76 @@ mod windows_app {
                     device,
                     notes: notes_tx,
                     wake: None,
+                    capture: None,
                     thread,
                 });
             }
+            self.sync_glass_captures(window, true);
+        }
+
+        /// Gives each menu bar the capture of its own display (main Dock only): the Dock's there,
+        /// or one of its own, which is only started with `start` (without it the Docks are about
+        /// to be looked over, and the display may be getting one).
+        fn sync_glass_captures(&mut self, window: &LayeredDockWindow, start: bool) {
+            let DockRole::Main(main) = &self.role else {
+                return;
+            };
+            let displays = displays();
+            for bar in &mut self.top_bar.bars {
+                let screen = bar.monitor.metrics.screen_rect;
+                let dock = if bar.monitor.is_primary {
+                    Some((true, window.capture_source()))
+                } else {
+                    main.other_dock_at(&displays, screen)
+                        .map(|dock| (dock.wake.is_some(), dock.capture.clone()))
+                };
+                match bar_capture(dock) {
+                    BarCapture::Share(capture) => bar.share_capture(&capture),
+                    BarCapture::Own if start => {
+                        if let Some(ctx) = window.dcomp_ctx() {
+                            bar.start_capture(ctx);
+                        }
+                    }
+                    BarCapture::Own | BarCapture::Wait => {}
+                }
+            }
+            let docks = main.others.iter().filter_map(|dock| dock.capture.clone());
+            let bars = self.top_bar.bars.iter().filter_map(|bar| bar.own_capture());
+            main.glass_captures.set(
+                window
+                    .capture_source()
+                    .into_iter()
+                    .chain(docks)
+                    .chain(bars)
+                    .collect(),
+            );
+        }
+
+        /// The capture for the glass of a menu or panel opening on `monitor`: the one that display
+        /// has, or one that goes with it.
+        fn capture_for(
+            &self,
+            monitor: &MonitorEntry,
+            window: &LayeredDockWindow,
+        ) -> Option<CaptureSource> {
+            let screen = monitor.metrics.screen_rect;
+            let bar = self
+                .top_bar
+                .bars
+                .iter()
+                .find(|bar| bar.monitor.metrics.screen_rect == screen);
+            if let Some(capture) = bar.and_then(|bar| bar.capture_source()) {
+                return Some(capture);
+            }
+            if monitor.is_primary {
+                return window.capture_source();
+            }
+            let DockRole::Main(main) = &self.role else {
+                return None;
+            };
+            main.other_dock_at(&displays(), screen)
+                .and_then(|dock| dock.capture.clone())
+                .or_else(|| CaptureSource::start(window.dcomp_ctx()?))
         }
 
         /// The main Dock: what the other Docks asked for.
@@ -902,20 +1012,27 @@ mod windows_app {
             let tracker = self.tracker;
             for request in requests {
                 match request {
-                    DockRequest::Started { device, wake } => {
+                    DockRequest::Started {
+                        device,
+                        wake,
+                        capture,
+                    } => {
                         if let DockRole::Main(main) = &mut self.role
                             && let Some(other) =
                                 main.others.iter_mut().find(|other| other.device == device)
                         {
                             other.wake = Some(wake);
+                            other.capture = capture;
                             // Whatever it was told before its window was up.
                             wake.wake();
                         }
+                        self.sync_glass_captures(window, true);
                     }
                     DockRequest::Gone(device) => {
                         if let DockRole::Main(main) = &mut self.role {
                             main.others.retain(|other| other.device != device);
                         }
+                        self.sync_glass_captures(window, true);
                     }
                     DockRequest::Restore { win, icon, trace } => {
                         if !self.try_restore(win, icon, trace) {
@@ -1221,10 +1338,21 @@ mod windows_app {
             }
         }
 
+        /// The wallpaper may have changed: each Dock's capture was told with its window, and here
+        /// the ones the menu bars started for themselves are.
+        fn refresh_bar_wallpapers(&self) {
+            for bar in &self.top_bar.bars {
+                bar.refresh_own_wallpaper();
+            }
+        }
+
         fn rebuild_top_bars(&mut self, window: &mut LayeredDockWindow) {
+            // The bars belong to the main Dock, on whichever display.
+            if !self.is_main() {
+                return;
+            }
             self.monitors = all_monitors_metrics();
             self.window_settle.cancel_all();
-            let cap = window.capture_source();
             // Release the old bars' `ABE_TOP` appbars first. Each bar reserves its strip as a real
             // appbar, as the Dock does: Mako never writes the work area itself, and with the
             // taskbar replaced it is set to automatically hide, so it reserves nothing.
@@ -1234,9 +1362,9 @@ mod windows_app {
                 &self.menu_bar_cfg,
                 window.hwnd(),
                 window.dcomp_ctx(),
-                cap.as_ref(),
                 true,
             );
+            self.sync_glass_captures(window, false);
             self.monitor = primary_monitor_metrics();
             window.set_menubar_status_timer(self.menu_bar_cfg.enabled);
             if self.menu_bar_cfg.enabled {
@@ -1271,6 +1399,7 @@ mod windows_app {
             if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor) {
                 // Bars come and go with their appbar strips, so the Dock re-measures too.
                 self.rebuild_top_bars(window);
+                self.sync_glass_captures(window, true);
                 self.refresh_geometry_and_buffers();
                 self.render_and_present(window);
                 return;
@@ -1843,7 +1972,7 @@ mod windows_app {
             self.apply_menu_bar(appearance.menu_bar, window);
             let dock = self.appearance.dock;
             if previous_dock.displays != dock.displays {
-                self.reconcile_other_docks();
+                self.reconcile_other_docks(window);
             }
             if (previous_dock.displays, previous_dock.apps_scope)
                 != (dock.displays, dock.apps_scope)
@@ -2751,7 +2880,10 @@ mod windows_app {
                         || (next_mon.dpi_scale - self.monitor.dpi_scale).abs() > 1e-3;
                     let work_area_changed = next_mon.work_area != self.monitor.work_area;
                     self.set_monitor(next_mon);
-                    if screen_or_dpi_changed {
+                    // On any display, for the main Dock: there is a menu bar on each.
+                    let displays_changed =
+                        self.is_main() && displays_changed(&self.monitors, &all_monitors_metrics());
+                    if screen_or_dpi_changed || displays_changed {
                         // A monitor added or a scale change brings Explorer's taskbars back.
                         if let DockRole::Main(main) = &mut self.role {
                             main.taskbar.reapply();
@@ -2759,12 +2891,13 @@ mod windows_app {
                         self.apply_appbar_if_enabled();
                         self.rebuild_top_bars(window);
                     }
+                    self.refresh_bar_wallpapers();
                     if screen_or_dpi_changed || work_area_changed {
                         self.refresh_geometry_and_buffers();
                         self.render_and_present(window);
                     }
                     // Displays came or went: a Dock for each, and the apps on each.
-                    self.reconcile_other_docks();
+                    self.reconcile_other_docks(window);
                     if filters_by_display(
                         self.appearance.dock.displays,
                         self.appearance.dock.apps_scope,
@@ -2834,6 +2967,9 @@ mod windows_app {
                     if let DockRole::Main(main) = &mut self.role {
                         main.taskbar.reapply();
                     }
+                    for bar in &mut self.top_bar.bars {
+                        bar.renew_appbar();
+                    }
                     self.appbar.forget_registration();
                     self.set_monitor(self.read_monitor());
                     self.apply_appbar_if_enabled();
@@ -2842,6 +2978,8 @@ mod windows_app {
                     self.update_visibility(window);
                 }
                 DockWindowEvent::SystemThemeChanged => {
+                    // It comes with a new wallpaper or desktop colour too.
+                    self.refresh_bar_wallpapers();
                     let dark = windows_apps_use_dark_theme();
                     if dark != self.os_dark {
                         self.os_dark = dark;
@@ -2865,27 +3003,29 @@ mod windows_app {
         fn take_top_bar_modal(&mut self, window: &mut LayeredDockWindow) -> Option<TopBarModalJob> {
             let modal = self.pending_modal.take()?;
             let dcomp_ctx = window.dcomp_ctx().cloned();
-            let capture_source = window.capture_source();
             let lang = self.resolved_lang();
             let use_24h = self.resolved_24h();
             let worker = self.status_worker.as_ref()?;
 
             match modal {
                 DeferredTopBarModal::Spotlight => {
-                    let primary = self.monitors.first().copied().unwrap_or(MonitorEntry {
-                        metrics: self.monitor,
-                        is_primary: true,
-                        hmon_raw: 0,
-                    });
+                    // Where the pointer is, as that is where one is looking.
+                    let monitor = pointer_monitor(&self.monitors)
+                        .or_else(|| self.monitors.first().copied())
+                        .unwrap_or(MonitorEntry {
+                            metrics: self.monitor,
+                            is_primary: true,
+                            hmon_raw: 0,
+                        });
                     let spotlight_catalog = worker.spotlight_catalog();
                     worker.request_spotlight_refresh(self.model.pinned().to_vec(), lang);
                     Some(TopBarModalJob::Spotlight {
-                        monitor: primary,
+                        monitor,
                         theme: Box::new(self.theme.clone()),
                         lang,
                         spotlight_catalog,
                         dcomp_ctx,
-                        capture_source,
+                        capture_source: self.capture_for(&monitor, window),
                     })
                 }
                 DeferredTopBarModal::Item {
@@ -2921,7 +3061,7 @@ mod windows_app {
                         spotlight_catalog: snap.spotlight_catalog,
                         scrub_targets,
                         dcomp_ctx,
-                        capture_source,
+                        capture_source: self.capture_for(&monitor, window),
                     })))
                 }
             }
@@ -3025,9 +3165,11 @@ mod windows_app {
         } else {
             None
         };
+        let glass_captures = GlassCaptures::default();
+        glass_captures.set(window.capture_source().into_iter().collect());
         let window_sync = AsyncWindowTracker::start(
             window.hwnd(),
-            window.capture_source(),
+            glass_captures.clone(),
             taskbar.enforce_handle(),
             initial_windows.clone(),
         )
@@ -3067,7 +3209,7 @@ mod windows_app {
         let icon_targets = DockIconTargets::new();
         icon_targets.watch(window.ipc_wake_handle());
         // A Genie must not show in the Dock's own glass (the other animations do).
-        icon_targets.set_glass_capture(window.capture_source());
+        icon_targets.set_glass_captures(glass_captures.clone());
         let mut window_animator = WindowAnimator::new(window.dock_hwnd_raw(), icon_targets.clone());
         window_animator.apply_settings(appearance.animations);
 
@@ -3085,6 +3227,7 @@ mod windows_app {
             win_hooks,
             window_sync,
             others: Vec::new(),
+            glass_captures,
             taskbar,
             menu_styler,
             ipc_rx,
@@ -3156,7 +3299,7 @@ mod windows_app {
         app.look_for_cover();
         app.update_visibility(&mut window);
         // `Show Dock on: All Displays`: a Dock on each of the other displays.
-        app.reconcile_other_docks();
+        app.reconcile_other_docks(&window);
         diag_log(&format!(
             "started: monitor={:?} work_area={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} gpu_icons={}",
             app.monitor.screen_rect,
@@ -3260,6 +3403,7 @@ mod windows_app {
             link.ask(DockRequest::Started {
                 device: device.clone(),
                 wake,
+                capture: window.capture_source(),
             });
         }
         app.render_and_present(&mut window);
@@ -3282,7 +3426,23 @@ mod windows_app {
 
     #[cfg(test)]
     mod tests {
-        use super::dock_needs_frame;
+        use super::{BarCapture, bar_capture, dock_needs_frame};
+
+        #[test]
+        fn a_menu_bar_shares_the_capture_of_the_dock_on_its_display() {
+            assert_eq!(bar_capture(Some((true, Some(7)))), BarCapture::Share(7));
+            assert_eq!(
+                bar_capture::<i32>(Some((false, None))),
+                BarCapture::Wait,
+                "its Dock is on the way: no second capture meanwhile"
+            );
+            assert_eq!(
+                bar_capture::<i32>(Some((true, None))),
+                BarCapture::Own,
+                "a Dock without one"
+            );
+            assert_eq!(bar_capture::<i32>(None), BarCapture::Own, "no Dock there");
+        }
 
         #[test]
         fn still_dock_is_not_rendered_for_bar_only_ticks() {
