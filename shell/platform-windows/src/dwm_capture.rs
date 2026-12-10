@@ -1198,9 +1198,10 @@ pub(crate) fn dwm_capture_loop(
                     let now = Instant::now();
                     last_refresh_at = Some(now);
                     if !need_new_session {
-                        // A parked frame is from before this, so complete: it is kept, as the
-                        // ones that come next may not be.
-                        if settle_until.is_none()
+                        // A parked frame is from before this, so complete (unless the rebuild
+                        // before it is still settling): it is kept, as the ones that come next
+                        // may not be.
+                        if settle_until.is_none_or(|until| now >= until)
                             && let Some(frame) = parked.take()
                             && keep_frame(&device, &context, &mut last_desktop, &frame).is_some()
                         {
@@ -2020,6 +2021,48 @@ mod tests {
             Some((0, 220, 80)),
             "a slow crop must catch up with the last change"
         );
+        menu_cap.set_pace(CapturePace::Live);
+        pump(150);
+
+        // (c3) A hidden Dock sleeps through rebuild after rebuild, and comes back in the middle of
+        // one (a window goes into it): its glass starts from the desktop as it was right before
+        // that rebuild, never from one long gone.
+        for (color, want) in [
+            (0x0000_FFFF, (255, 255, 0)),
+            (0x00FF_0000, (0, 0, 255)),
+            (0x0050_DC00, (0, 220, 80)),
+        ] {
+            dock_cap.set_pace(CapturePace::Asleep);
+            menu_cap.set_pace(CapturePace::Asleep);
+            pump(150);
+            dock_cap.request_visual_refresh();
+            pump(30);
+            // The last change there is falls inside the first rebuild; then nothing moves.
+            paint(color);
+            pump(300);
+            let _ = dock_cap.with_frame(true, |_| {});
+            dock_cap.request_visual_refresh();
+            pump(20);
+            dock_cap.set_pace(CapturePace::Live);
+            let woke = Instant::now();
+            let mut seen = Vec::new();
+            while woke.elapsed() < Duration::from_millis(300) {
+                pump(5);
+                dock_cap.with_frame(true, |frame| {
+                    if let Some(f) = frame {
+                        let size = (f.region.width as u32, f.region.height as u32);
+                        seen.push((
+                            woke.elapsed().as_millis(),
+                            read_center_rgb(&reader_dev, &reader_ctx, &f.crop, size.0, size.1),
+                        ));
+                    }
+                });
+            }
+            assert!(
+                !seen.is_empty() && seen.iter().all(|(_, rgb)| *rgb == want),
+                "a crop awake again showed an old desktop, not {want:?}: {seen:?}"
+            );
+        }
         menu_cap.set_pace(CapturePace::Live);
         pump(150);
 

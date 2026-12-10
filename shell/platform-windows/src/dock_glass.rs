@@ -45,12 +45,18 @@ const MAX_ADAPTIVE_BLUR_FACTOR: f32 = 1.35;
 const ADAPTATION_SECONDS: f32 = 0.14;
 const HLSL: &str = include_str!("dock_glass.hlsl");
 
+/// The part of the desktop behind a Dock whose pill is `slid` px below where it rests. It is the
+/// one at rest all the way: the glass of a Dock sliding off the display sees nothing else, and a
+/// part that went with it would leave the display. Nothing would be captured for it, and the Dock
+/// would come back with the desktop of when it left.
 fn dock_capture_rect(
     canvas: ScreenRect,
     [_, y, _, h]: [f32; 4],
+    slid: f32,
     scale: f32,
     blur: f32,
 ) -> ScreenRect {
+    let y = y - slid;
     let margin = (CAPTURE_PADDING_DIPS * scale + blur + 2.0).ceil() as i32;
     // Include the liquid bulge and reserve the full hover width before the pill expands.
     let pull = (16.0 * scale).ceil() as i32;
@@ -860,6 +866,7 @@ impl GpuDockGlass {
         &mut self,
         canvas: ScreenRect,
         [x, y, w, h]: [f32; 4],
+        slid: f32,
         radius: f32,
         theme: &DockTheme,
         overlay: &GpuDockOverlay<'_>,
@@ -904,7 +911,7 @@ impl GpuDockGlass {
                 blur
             };
             capture.request(
-                dock_capture_rect(canvas, [x, y, w, h], scale, max_blur),
+                dock_capture_rect(canvas, [x, y, w, h], slid, scale, max_blur),
                 (
                     size.0 + MAX_CAPTURE_MARGIN * 2,
                     size.1 + MAX_CAPTURE_MARGIN * 2,
@@ -1150,11 +1157,25 @@ mod tests {
         let expanded = [10.0, 88.0, 560.0, 66.0];
         let scale = 1.1;
         let blur = 1.20 * scale;
-        let region = dock_capture_rect(canvas, resting, scale, blur);
+        let region = dock_capture_rect(canvas, resting, 0.0, scale, blur);
 
-        assert_eq!(region, dock_capture_rect(canvas, expanded, scale, blur));
+        assert_eq!(region, dock_capture_rect(canvas, expanded, 0.0, scale, blur));
         assert!(region.x < canvas.x && region.right() > canvas.right());
         assert!(region.y < canvas.y + 88 && region.bottom() > canvas.y + 154);
+    }
+
+    #[test]
+    fn a_dock_off_the_display_still_has_the_desktop_behind_its_place() {
+        let display = ScreenRect::new(0, 0, 1920, 1080);
+        let canvas = ScreenRect::new(600, 900, 720, 180);
+        let rest = [80.0, 104.0, 560.0, 66.0];
+        let behind = dock_capture_rect(canvas, rest, 0.0, 1.0, 1.2);
+        for slid in [12.0, 60.0, 140.0] {
+            let pill = [rest[0], rest[1] + slid, rest[2], rest[3]];
+            assert_eq!(dock_capture_rect(canvas, pill, slid, 1.0, 1.2), behind);
+        }
+        // The capture follows the display the middle of it is on.
+        assert!(display.contains(behind.x + behind.width / 2, behind.y + behind.height / 2));
     }
 
     #[test]

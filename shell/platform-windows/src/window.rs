@@ -1054,10 +1054,12 @@ impl LayeredDockWindow {
         self.gpu_glass_error.as_deref()
     }
 
+    /// Draws the Dock; `slid` is how far (px) its pill is below where it rests.
     pub fn present_gpu_scene(
         &mut self,
         rect: ScreenRect,
         pill: [f32; 4],
+        slid: f32,
         radius: f32,
         theme: &DockTheme,
         overlay: &GpuDockOverlay<'_>,
@@ -1068,7 +1070,7 @@ impl LayeredDockWindow {
             .as_mut()
             .ok_or(PortError::Unsupported("D3D11 Dock glass"))?;
         let result = glass
-            .present_scene(rect, pill, radius, theme, overlay)
+            .present_scene(rect, pill, slid, radius, theme, overlay)
             .map_err(|error| PortError::OsError {
                 op: "D3D11 Dock scene",
                 message: error.to_string(),

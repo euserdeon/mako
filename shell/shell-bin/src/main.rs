@@ -1663,6 +1663,7 @@ mod windows_app {
                 if let Err(err) = window.present_gpu_scene(
                     self.window_rect,
                     [pill.x, pill.y, pill.width, pill.height],
+                    self.slide_dy,
                     self.scene.pill_corner_radius,
                     &self.theme,
                     &overlay,

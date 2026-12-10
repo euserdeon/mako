@@ -700,7 +700,8 @@ impl CaptureSource {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Where the crops are on screen now (the Dock's glass, the menu bar, open menus).
+    /// Where the crops are on screen now (the Dock's glass, the menu bar, open menus), but for
+    /// those asleep.
     pub(crate) fn client_regions(&self) -> Vec<ScreenRect> {
         self.0.shared.state.lock().map_or_else(
             |_| Vec::new(),
@@ -708,8 +709,9 @@ impl CaptureSource {
                 state
                     .requests()
                     .into_iter()
-                    .flatten()
-                    .map(|request| request.requested)
+                    .zip(state.paces())
+                    .filter(|(_, pace)| *pace != CapturePace::Asleep)
+                    .filter_map(|(request, _)| Some(request?.requested))
                     .collect()
             },
         )
@@ -1361,6 +1363,7 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
             return;
         }
         let requests = state.requests();
+        let paces = state.paces();
         drop(state);
         let Some(desktop) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) else {
             continue;
@@ -1372,6 +1375,12 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
                 continue;
             };
             let lane = &mut lanes[slot];
+            if paces[slot] == CapturePace::Asleep {
+                // It misses this one: awake again, it starts from a whole image.
+                lane.clear_copied();
+                reseeded[slot] = None;
+                continue;
+            }
             if !lane.needs_seed(region)
                 && !changed(
                     dup,
@@ -1417,8 +1426,11 @@ fn needs_reseed(
         return false;
     };
     let mut restart = false;
+    let paces = state.paces();
     for (slot, request) in state.requests().into_iter().enumerate() {
-        if let Some(region) = request.and_then(|r| CaptureRegion::new(r, output)) {
+        if paces[slot] != CapturePace::Asleep
+            && let Some(region) = request.and_then(|r| CaptureRegion::new(r, output))
+        {
             let key = Some((region.request.generation, region.screen));
             if reseeded[slot] != key && lanes[slot].needs_seed(region) {
                 reseeded[slot] = key;
