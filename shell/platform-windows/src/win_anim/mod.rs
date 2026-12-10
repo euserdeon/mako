@@ -35,6 +35,7 @@ use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplay
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
@@ -80,7 +81,7 @@ const CAPTION_CLOSE_HOLD: Duration = Duration::from_millis(350);
 const CAPTION_GUESS_HOLD: Duration = Duration::from_millis(150);
 /// Longest a shortcut waits for the foreground window's capture (there was no press to start
 /// it early).
-const KEY_CAPTURE_WAIT: Duration = Duration::from_millis(90);
+const KEY_CAPTURE_WAIT: Duration = Duration::from_millis(45);
 
 #[derive(Default)]
 struct IconTargetMap {
@@ -956,6 +957,9 @@ fn worker_main(
                             .is_some()
                     {
                         schedule_cache_refresh(raw, &winrt_device, &wake, &mut registry, &mut in_flight);
+                        if let Some(button) = button {
+                            prewarm_caption(raw, button, settings, &targets, &registry, &mut renderer);
+                        }
                     }
                 }
                 WorkerCmd::CaptionRelease {
@@ -1615,13 +1619,52 @@ fn handle_dock_minimize(
 /// A snapshot this recent still shows the window as it is when its minimize button is clicked.
 const CAPTION_SNAPSHOT_FRESH: Duration = Duration::from_millis(250);
 /// Longest the caption minimize waits for the window's capture to arrive.
-const CAPTION_CAPTURE_WAIT: Duration = Duration::from_millis(50);
+const CAPTION_CAPTURE_WAIT: Duration = Duration::from_millis(35);
+
+/// The minimize or close button of `raw` was pressed: gets the surface its animation will need
+/// ready now, so that none is made while the release is held back.
+fn prewarm_caption(
+    raw: isize,
+    button: caption::CaptionButton,
+    settings: WindowAnimationSettings,
+    targets: &DockIconTargets,
+    registry: &KnownWindowRegistry,
+    renderer: &mut OverlayRenderer,
+) {
+    let Some(src) = extended_frame_bounds(HWND(raw as *mut c_void)).filter(|r| !r.is_empty())
+    else {
+        return;
+    };
+    let bounds = match button {
+        caption::CaptionButton::Close if settings.top_scale_active() => {
+            Some(monitor_bounds_for_rect(src))
+        }
+        caption::CaptionButton::Minimize if settings.genie_active() => {
+            let app_id = registry.get(raw).map(|m| m.app_id.clone());
+            targets
+                .rect_for_window(WindowId(raw as u64), app_id.as_deref())
+                .map(|icon| compute_genie_surface_and_target(src, icon).0)
+        }
+        _ => None,
+    };
+    if let Some(bounds) = bounds {
+        renderer.prewarm_surface(bounds);
+    }
+}
+
+/// Waits for a capture's next frame, or anything else for the worker, until `deadline`.
+fn wait_for_frame(wake: &WakeEvent, deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    // SAFETY: A bounded wait on the worker's own event.
+    unsafe { WaitForSingleObject(wake.handle(), (left.as_millis() as u32).clamp(1, 8)) };
+}
 
 /// Completes the pending snapshot capture of `raw` right now, waiting up to `wait` for its
 /// frame (the capture's frame pool is free-threaded, so it arrives without the message loop).
 fn finish_cache_refresh_now(
     raw: isize,
     wait: Duration,
+    wake: &WakeEvent,
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
@@ -1647,8 +1690,10 @@ fn finish_cache_refresh_now(
         if Instant::now() >= deadline {
             break None;
         }
-        thread::sleep(Duration::from_millis(1));
+        wait_for_frame(wake, deadline);
     };
+    // What woke these waits may have been meant for the worker's loop: it looks again.
+    wake.signal();
     let Some(frame) = frame else {
         capture_log(&format!("genie: caption hwnd={raw:#x} capture not ready"));
         return;
@@ -1690,6 +1735,7 @@ const DRAWN_COVERAGE: f32 = 0.02;
 fn capture_shown_window(
     raw: isize,
     wait: Duration,
+    wake: &WakeEvent,
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
@@ -1715,7 +1761,7 @@ fn capture_shown_window(
     if let Some(session) = in_flight[idx].win_session.as_ref() {
         while Instant::now() < deadline {
             let Some(frame) = session.try_take_frame() else {
-                thread::sleep(Duration::from_millis(1));
+                wait_for_frame(wake, deadline);
                 continue;
             };
             let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) else {
@@ -1741,6 +1787,8 @@ fn capture_shown_window(
             out.texture = Some(tex);
             break;
         }
+        // As in `finish_cache_refresh_now`.
+        wake.signal();
     }
     in_flight.swap_remove(idx);
     out
@@ -1781,7 +1829,7 @@ fn caption_hold(
     if !fresh {
         schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
     }
-    finish_cache_refresh_now(raw, capture_wait, in_flight, cache, cached_hwnds, renderer);
+    finish_cache_refresh_now(raw, capture_wait, wake, in_flight, cache, cached_hwnds, renderer);
     if let Some(cap) = live {
         let hwnd = HWND(raw as *mut c_void);
         if let (Some(win_rc), Some(ext_rc)) = (raw_window_rect(hwnd), extended_frame_bounds(hwnd)) {
@@ -2899,7 +2947,7 @@ fn poll_in_flight_captures(
         schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
     }
     for (raw, ext_rc, monitor, btex, shown_at) in deferred_open {
-        if start_open_animation(raw, ext_rc, monitor, btex, shown_at, in_flight, cache, cached_hwnds, renderer) {
+        if start_open_animation(raw, ext_rc, monitor, btex, shown_at, wake, in_flight, cache, cached_hwnds, renderer) {
             *force_immediate_frame = true;
             schedule_live_secondary_capture(raw, ext_rc, winrt_device, wake, in_flight);
         } else {
@@ -2920,12 +2968,13 @@ fn start_open_animation(
     monitor: ScreenRect,
     backdrop: GpuTexture,
     shown_at: Instant,
+    wake: &WakeEvent,
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
     renderer: &mut OverlayRenderer,
 ) -> bool {
-    finish_cache_refresh_now(raw, OPEN_WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+    finish_cache_refresh_now(raw, OPEN_WINDOW_CAPTURE_WAIT, wake, in_flight, cache, cached_hwnds, renderer);
     let hwnd = HWND(raw as *mut c_void);
     // SAFETY: Read-only window state queries.
     let on_screen = unsafe { IsWindow(Some(hwnd)) }.as_bool()
@@ -3060,7 +3109,7 @@ fn show_launched_window(
         renderer.hide_if_idle();
         return false;
     };
-    let first = capture_shown_window(raw, launch::WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+    let first = capture_shown_window(raw, launch::WINDOW_CAPTURE_WAIT, wake, in_flight, cache, cached_hwnds, renderer);
     let frame = first
         .texture
         .filter(|_| extended_frame_bounds(hwnd) == Some(window));
@@ -3127,7 +3176,7 @@ fn activate_window(
     }
     renderer.prewarm_surface(target.monitor);
     schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
-    finish_cache_refresh_now(raw, ACTIVATE_WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+    finish_cache_refresh_now(raw, ACTIVATE_WINDOW_CAPTURE_WAIT, wake, in_flight, cache, cached_hwnds, renderer);
 
     // SAFETY: Read-only window state queries.
     let unchanged = unsafe {

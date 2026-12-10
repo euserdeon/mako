@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,7 +19,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
     GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
@@ -41,9 +44,19 @@ const HTCAPTION: isize = 2;
 const HTMINBUTTON: isize = 8;
 const HTMAXBUTTON: isize = 9;
 const HTCLOSE: isize = 20;
-/// Longest the hook holds the mouse release while a fresh capture is taken and the first
-/// animation frame goes up (well under the system's low-level hook timeout).
-const ACK_WAIT: Duration = Duration::from_millis(90);
+/// While a hook runs, no input reaches any app: these three are the longest it ever takes.
+///
+/// A press is let through after this long even if the app under it has not said yet what was
+/// pressed; the answer is still taken when it comes, in time for the release.
+const PRESS_WAIT: Duration = Duration::from_millis(8);
+/// A mouse release, all told: finding it still on the button, and the first animation frame
+/// going up over the window (11 ms in the median, 18 ms for nine in ten).
+const RELEASE_WAIT: Duration = Duration::from_millis(50);
+/// A shortcut key: as a release, but the window's capture may have to be started too.
+const KEY_WAIT: Duration = Duration::from_millis(60);
+/// How far the mouse may move between press and release and still be on the very same spot of
+/// the button, with no need to ask the app again.
+const SAME_SPOT_PX: i32 = 2;
 /// Widest caption button searched for when an app draws its own (Firefox: 46 px at 100%).
 const MAX_BUTTON_PX: i32 = 140;
 /// How far in from the window's left edge Mac-style buttons are looked for.
@@ -51,11 +64,9 @@ const LEFT_BUTTONS_SCAN_PX: i32 = 180;
 /// The buttons corner at 100% scale: as tall as a caption, three Windows buttons wide.
 const CORNER_H: f32 = 40.0;
 const CORNER_W: f32 = 140.0;
-/// Longest a shortcut key is held back while the foreground window is captured.
-const KEY_ACK_WAIT: Duration = Duration::from_millis(130);
 /// How far the release may drift up or down from the press and still count as a click.
 const RELEASE_SLOP_PX: i32 = 12;
-/// Most time spent asking an app where its buttons are, per click.
+/// Most time spent mapping an app's caption row, per click (on the probe's thread).
 const PROBE_BUDGET: Duration = Duration::from_millis(20);
 
 /// A window button the hook acts on.
@@ -70,7 +81,8 @@ pub(super) type Ack = Arc<(Mutex<bool>, Condvar)>;
 struct HookState {
     queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
     wake: Arc<WakeEvent>,
-    armed: Option<Armed>,
+    /// What the last press near some caption buttons was on.
+    probe: Option<Probe>,
     /// A shortcut key is held down: its auto-repeat is not a new shortcut.
     key_held: bool,
 }
@@ -84,13 +96,111 @@ fn zone_contains(z: Zone, pt: POINT) -> bool {
 
 /// What the mouse went down on: a known minimize or close button, or (`button: None`) the
 /// corner where an app that tells Windows nothing draws its own buttons.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Armed {
     hwnd: isize,
+    /// Where the press was.
+    at: POINT,
     button: Option<CaptionButton>,
     /// Where the release must land, for anything the app draws itself. The release is checked
     /// against it, because right after the press the app is busy and too slow to ask again.
     zone: Option<Zone>,
+}
+
+/// Asks apps what a press was on, on a thread of its own: an app slow to answer must not hold
+/// up the mouse for everyone.
+struct Probe {
+    jobs: Sender<(u64, POINT)>,
+    answer: Arc<(Mutex<Answer>, Condvar)>,
+    thread: JoinHandle<()>,
+}
+
+/// The answer about one press.
+#[derive(Default)]
+struct Answer {
+    press: u64,
+    ready: bool,
+    armed: Option<Armed>,
+}
+
+impl Probe {
+    /// `look` finds what is at a point and tells the worker about it.
+    fn start(look: impl Fn(POINT) -> Option<Armed> + Send + 'static) -> Option<Self> {
+        let (jobs, queue) = mpsc::channel::<(u64, POINT)>();
+        let answer = Arc::new((Mutex::new(Answer::default()), Condvar::new()));
+        let out = Arc::clone(&answer);
+        let thread = thread::Builder::new()
+            .name("mako-caption-probe".into())
+            .spawn(move || {
+                while let Ok(mut job) = queue.recv() {
+                    // Only the last press matters.
+                    while let Ok(newer) = queue.try_recv() {
+                        job = newer;
+                    }
+                    let (press, pt) = job;
+                    let armed = look(pt);
+                    let (lock, cv) = &*out;
+                    if let Ok(mut answer) = lock.lock()
+                        && answer.press == press
+                    {
+                        answer.ready = true;
+                        answer.armed = armed;
+                        cv.notify_all();
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            jobs,
+            answer,
+            thread,
+        })
+    }
+
+    /// Asks about a press at `pt`, and gives the answer up to `wait` to come.
+    fn press(&self, pt: POINT, wait: Duration) {
+        let (lock, cv) = &*self.answer;
+        let Ok(mut answer) = lock.lock() else {
+            return;
+        };
+        *answer = Answer {
+            press: answer.press.wrapping_add(1),
+            ..Answer::default()
+        };
+        if self.jobs.send((answer.press, pt)).is_ok() {
+            let _ = cv.wait_timeout_while(answer, wait, |answer| !answer.ready);
+        }
+    }
+
+    /// A press on nothing of interest: whatever was known of the one before is over.
+    fn forget(&self) {
+        if let Ok(mut answer) = self.answer.0.lock() {
+            *answer = Answer {
+                press: answer.press.wrapping_add(1),
+                ready: true,
+                armed: None,
+            };
+        }
+    }
+
+    /// What the last press was on, once: an answer still to come is given up to `wait`.
+    fn take(&self, wait: Duration) -> Option<Armed> {
+        let (lock, cv) = &*self.answer;
+        let answer = lock.lock().ok()?;
+        // Nothing pressed yet, and nothing on its way.
+        if answer.press == 0 {
+            return None;
+        }
+        let (mut answer, _) = cv
+            .wait_timeout_while(answer, wait, |answer| !answer.ready)
+            .ok()?;
+        answer.armed.take()
+    }
+
+    fn stop(self) {
+        drop(self.jobs);
+        let _ = self.thread.join();
+    }
 }
 
 thread_local! {
@@ -111,14 +221,38 @@ impl CaptionWatch {
         let thread = thread::Builder::new()
             .name("mako-caption-watch".into())
             .spawn(move || {
+                let (to, waker) = (Arc::clone(&queue), Arc::clone(&wake));
+                let probe = Probe::start(move |pt| {
+                    let hit = caption_under(pt)?;
+                    // Any press near the caption buttons refreshes the window's snapshot, so a
+                    // minimize or close that follows animates the window as it looks now.
+                    push(
+                        &to,
+                        &waker,
+                        WorkerCmd::CaptionArm {
+                            hwnd: hit.hwnd,
+                            hit: hit.hit,
+                            button: hit.button,
+                        },
+                    );
+                    (hit.button.is_some() || hit.zone.is_some()).then_some(Armed {
+                        hwnd: hit.hwnd,
+                        at: pt,
+                        button: hit.button,
+                        zone: hit.zone,
+                    })
+                });
                 STATE.with(|s| {
                     *s.borrow_mut() = Some(HookState {
                         queue,
                         wake,
-                        armed: None,
+                        probe,
                         key_held: false,
                     });
                 });
+                // The pointer waits for this thread on every move, however busy the machine is.
+                // SAFETY: Raises the current thread's own priority.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
                 // SAFETY: Low-level hooks on this thread, removed before it exits.
                 let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) };
                 let keys = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), None, 0) }.ok();
@@ -138,6 +272,10 @@ impl CaptionWatch {
                     if let Some(keys) = keys {
                         let _ = UnhookWindowsHookEx(keys);
                     }
+                }
+                let state = STATE.with(|s| s.borrow_mut().take());
+                if let Some(probe) = state.and_then(|state| state.probe) {
+                    probe.stop();
                 }
             })
             .ok()?;
@@ -239,7 +377,7 @@ fn on_key(msg: u32, vk: u32, flags: KBDLLHOOKSTRUCT_FLAGS) {
     };
     send_and_wait(
         |ack| WorkerCmd::KeyShortcut { hwnd, button, ack },
-        KEY_ACK_WAIT,
+        KEY_WAIT,
     );
 }
 
@@ -252,7 +390,7 @@ fn send_and_wait(make: impl FnOnce(Ack) -> WorkerCmd, wait: Duration) {
         let Some(state) = state.as_ref() else {
             return false;
         };
-        push(state, make(Arc::clone(&ack)));
+        push(&state.queue, &state.wake, make(Arc::clone(&ack)));
         true
     });
     if !sent {
@@ -269,39 +407,30 @@ fn on_button(msg: u32, pt: POINT) {
         on_release(pt);
         return;
     }
-    let under = caption_under(pt);
+    // Most presses are nowhere near a caption: those are not even asked about.
+    let near = near_caption(pt).is_some();
     STATE.with(|s| {
-        let mut state = s.borrow_mut();
-        let Some(state) = state.as_mut() else {
+        let state = s.borrow();
+        let Some(probe) = state.as_ref().and_then(|state| state.probe.as_ref()) else {
             return;
         };
-        state.armed = under
-            .filter(|c| c.button.is_some() || c.zone.is_some())
-            .map(|c| Armed {
-                hwnd: c.hwnd,
-                button: c.button,
-                zone: c.zone,
-            });
-        // Any press near the caption buttons refreshes the window's snapshot, so a minimize
-        // or close that follows animates the window as it looks now.
-        if let Some(c) = under {
-            push(
-                state,
-                WorkerCmd::CaptionArm {
-                    hwnd: c.hwnd,
-                    hit: c.hit,
-                    button: c.button,
-                },
-            );
+        if near {
+            probe.press(pt, PRESS_WAIT);
+        } else {
+            probe.forget();
         }
     });
 }
 
 /// The mouse came up: if it is still on the button it went down on, the app is about to act
 /// on it, so the worker puts the animation's first frame up now (the hook holds the release
-/// until it is on screen, at most `ACK_WAIT`).
+/// until it is on screen, at most `RELEASE_WAIT` from now).
 fn on_release(pt: POINT) {
-    let Some(armed) = STATE.with(|s| s.borrow_mut().as_mut().and_then(|st| st.armed.take())) else {
+    let until = Instant::now() + RELEASE_WAIT;
+    let Some(armed) = STATE.with(|s| {
+        let state = s.borrow();
+        state.as_ref()?.probe.as_ref()?.take(PRESS_WAIT)
+    }) else {
         return;
     };
     let still_on = released_on(armed, pt);
@@ -315,13 +444,13 @@ fn on_release(pt: POINT) {
     let (hwnd, button) = (armed.hwnd, armed.button);
     send_and_wait(
         |ack| WorkerCmd::CaptionRelease { hwnd, button, ack },
-        ACK_WAIT,
+        until.saturating_duration_since(Instant::now()),
     );
 }
 
 /// Whether the release at `pt` is on the armed button. A self-drawn button is checked against
 /// where it was found on the press, with no call into the app; a button the window reports
-/// itself takes one hit test.
+/// itself takes one hit test, unless the mouse never left the spot.
 fn released_on(armed: Armed, pt: POINT) -> bool {
     // SAFETY: Read-only window queries; the hit test is a bounded `SendMessageTimeoutW`.
     unsafe {
@@ -341,15 +470,20 @@ fn released_on(armed: Armed, pt: POINT) -> bool {
             Some(CaptionButton::Close) => HTCLOSE,
             None => return false,
         };
-        hit_test(root, pt) == Some(want)
+        same_spot(armed.at, pt) || hit_test(root, pt) == Some(want)
     }
 }
 
-fn push(state: &HookState, cmd: WorkerCmd) {
-    if let Ok(mut q) = state.queue.lock() {
+/// Whether a release at `b` is where the press at `a` was, to a pixel or two.
+fn same_spot(a: POINT, b: POINT) -> bool {
+    (a.x - b.x).abs() <= SAME_SPOT_PX && (a.y - b.y).abs() <= SAME_SPOT_PX
+}
+
+fn push(queue: &Mutex<VecDeque<WorkerCmd>>, wake: &WakeEvent, cmd: WorkerCmd) {
+    if let Ok(mut q) = queue.lock() {
         q.push_back(cmd);
     }
-    state.wake.signal();
+    wake.signal();
 }
 
 /// A press near the caption buttons of a top-level window.
@@ -392,7 +526,15 @@ unsafe fn hit_test(root: HWND, pt: POINT) -> Option<isize> {
 /// button-sized client islands at the left edge (Mac-style, close first), or the button-sized
 /// slot just left of a reported maximize button.
 fn caption_under(pt: POINT) -> Option<CaptionHit> {
-    // SAFETY: Read-only window queries; hit tests are bounded `SendMessageTimeoutW` calls.
+    let (root, frame) = near_caption(pt)?;
+    // SAFETY: A window handle just found; hit tests are bounded `SendMessageTimeoutW` calls.
+    unsafe { classify(root, frame, pt) }
+}
+
+/// The top-level window of another app whose caption buttons may be near `pt`, and its frame:
+/// told from where things are alone, with no call into the app.
+fn near_caption(pt: POINT) -> Option<(HWND, RECT)> {
+    // SAFETY: Read-only window queries.
     unsafe {
         let child = WindowFromPoint(pt);
         if child.is_invalid() {
@@ -407,14 +549,14 @@ fn caption_under(pt: POINT) -> Option<CaptionHit> {
         if pid == std::process::id() {
             return None;
         }
-        classify(root, pt)
+        Some((root, buttons_near(root, pt)?))
     }
 }
 
-/// [`caption_under`] for a known top-level window `root` under `pt`.
+/// The frame of `root`, if `pt` is near where its caption buttons may be.
 ///
-/// SAFETY: `root` is a window handle; hit tests are bounded `SendMessageTimeoutW` calls.
-unsafe fn classify(root: HWND, pt: POINT) -> Option<CaptionHit> {
+/// SAFETY: `root` is a window handle; the queries only read.
+unsafe fn buttons_near(root: HWND, pt: POINT) -> Option<RECT> {
     // SAFETY: See the function contract.
     unsafe {
         let mut win = RECT::default();
@@ -442,9 +584,16 @@ unsafe fn classify(root: HWND, pt: POINT) -> Option<CaptionHit> {
         let top_row = pt.y <= frame.top + 88;
         let near_corner = top_row
             && (pt.x >= frame.right - 420 || pt.x <= frame.left + LEFT_BUTTONS_SCAN_PX);
-        if !near_dwm && !near_corner {
-            return None;
-        }
+        (near_dwm || near_corner).then_some(frame)
+    }
+}
+
+/// [`caption_under`] for a known top-level window `root` with its frame, `pt` near its buttons.
+///
+/// SAFETY: `root` is a window handle; hit tests are bounded `SendMessageTimeoutW` calls.
+unsafe fn classify(root: HWND, frame: RECT, pt: POINT) -> Option<CaptionHit> {
+    // SAFETY: See the function contract.
+    unsafe {
         let hwnd = root.0 as isize;
         let dpi = GetDpiForWindow(root);
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
@@ -697,6 +846,60 @@ pub(super) fn signal(ack: &Ack) {
 mod tests {
     use super::*;
 
+    /// A probe whose app takes `delay` to answer that the close button was pressed.
+    fn probe(delay: Duration) -> Probe {
+        Probe::start(move |at| {
+            thread::sleep(delay);
+            Some(Armed {
+                hwnd: 7,
+                at,
+                button: Some(CaptionButton::Close),
+                zone: None,
+            })
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_slow_app_holds_up_neither_the_press_nor_a_release_elsewhere() {
+        let pt = POINT { x: 10, y: 20 };
+        let slow = probe(Duration::from_millis(400));
+        assert!(slow.take(PRESS_WAIT).is_none(), "nothing pressed yet");
+        let start = Instant::now();
+        slow.press(pt, PRESS_WAIT);
+        assert!(slow.take(PRESS_WAIT).is_none(), "let go before the answer");
+        assert!(start.elapsed() < Duration::from_millis(250), "{:?}", start.elapsed());
+
+        // The answer that then comes is still good for a release after it, once.
+        let armed = slow.take(Duration::from_secs(5)).unwrap();
+        assert_eq!((armed.hwnd, armed.at.x), (7, 10));
+        assert!(slow.take(PRESS_WAIT).is_none());
+
+        // The answer about a press that another one followed is not about that one.
+        slow.press(pt, Duration::ZERO);
+        slow.forget();
+        thread::sleep(Duration::from_millis(500));
+        assert!(slow.take(PRESS_WAIT).is_none());
+        slow.stop();
+    }
+
+    #[test]
+    fn a_quick_app_has_answered_by_the_time_the_press_goes_through() {
+        let quick = probe(Duration::ZERO);
+        quick.press(POINT { x: 1, y: 1 }, Duration::from_secs(5));
+        assert!(quick.take(Duration::ZERO).is_some());
+        quick.press(POINT { x: 5, y: 1 }, Duration::from_secs(5));
+        assert_eq!(quick.take(Duration::ZERO).unwrap().at.x, 5);
+        quick.stop();
+    }
+
+    #[test]
+    fn a_click_that_does_not_move_is_on_the_same_spot() {
+        let at = POINT { x: -100, y: 40 };
+        assert!(same_spot(at, at) && same_spot(at, POINT { x: -98, y: 39 }));
+        assert!(!same_spot(at, POINT { x: -97, y: 40 }));
+    }
+
     #[test]
     fn three_leading_islands_are_close_minimize_maximize() {
         // The row of a Firefox theme with Mac-style buttons, as the window reports it.
@@ -775,7 +978,7 @@ mod live_survey {
             let mut out = Vec::new();
             for (label, x) in [("R-15", f.right - 15), ("R-60", f.right - 60), ("R-105", f.right - 105), ("L+18", f.left + 18), ("L+38", f.left + 38)] {
                 let pt = POINT { x, y: f.top + 16 };
-                let c = classify(h, pt);
+                let c = buttons_near(h, pt).and_then(|frame| classify(h, frame, pt));
                 out.push(format!(
                     "{label}:{}",
                     match c {
