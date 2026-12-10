@@ -1668,7 +1668,7 @@ mod tests {
                 let row = layout.popup(id).unwrap();
                 let mut list = scene.open_list(&layout, row, &appearance, now);
                 list.highlight(Some(1));
-                let shown = if name.contains("fading") { 110 } else { 1000 };
+                let shown = if name.contains("fading") { 55 } else { 1000 };
                 list.step(now + Duration::from_millis(shown));
                 list
             });

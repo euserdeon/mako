@@ -3,7 +3,7 @@
 //!
 //! The list is a pane of [`glass_panel`] drawn from the window's own pixels, so it refracts the
 //! page it lies on and costs nothing once it rests. It measures like Mako's other menus and
-//! comes and goes with their fade alone: it never slides or grows.
+//! comes and goes with their fade alone, only quicker: it never slides or grows.
 
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,9 @@ const ROW_PAD: f32 = 16.0;
 const MARGIN: f32 = 8.0;
 /// How far the list's shadow reaches.
 const SHADOW: f32 = 26.0;
+/// How many times quicker than a menu's the list's fade is: 110 ms in and 60 ms out. It is small
+/// and lies right where the pointer already is.
+const FADE_SPEED: f32 = 2.0;
 /// A press this long, or a pointer carried this far, picks on release, as in a menu dragged
 /// through; a shorter one is a click, which leaves the list open.
 const HOLD: Duration = Duration::from_millis(350);
@@ -160,7 +163,7 @@ impl<Id: Copy> PopupList<Id> {
 
     /// Takes the fade to `now`; whether anything changed.
     pub fn step(&mut self, now: Instant) -> bool {
-        let since = |then: Instant| now.saturating_duration_since(then).as_secs_f32();
+        let since = |then: Instant| now.saturating_duration_since(then).as_secs_f32() * FADE_SPEED;
         let alpha = match self.closing {
             Some((at, from)) => from * close_fade_alpha(since(at)),
             None => open_fade_alpha(since(self.opened)),
@@ -526,7 +529,7 @@ mod tests {
         let mut list = open(BUTTON, 1, start);
         let place = list.rect;
         let mut last = 0.0;
-        for ms in (8..=240).step_by(8) {
+        for ms in (8..=112).step_by(8) {
             list.step(at(ms));
             assert!(list.alpha >= last, "only ever more of it");
             assert_eq!(list.rect, place, "it neither moves nor grows");
@@ -534,13 +537,13 @@ mod tests {
         }
         assert_eq!(list.alpha, 1.0);
         assert!(!list.is_moving(), "an open list asks for no frames");
-        assert!(!list.step(at(300)));
+        assert!(!list.step(at(200)));
 
         list.close(at(1000));
         assert!(!list.is_open() && list.is_moving());
-        list.step(at(1040));
+        list.step(at(1030));
         assert!(list.alpha > 0.0 && list.alpha < 1.0);
-        list.step(at(1200));
+        list.step(at(1061));
         assert!(list.is_gone());
         assert_eq!(list.rect, place);
     }
@@ -549,11 +552,11 @@ mod tests {
     fn closed_midway_it_fades_out_from_where_it_was() {
         let start = Instant::now();
         let mut list = open(BUTTON, 1, start);
-        list.step(start + Duration::from_millis(90));
+        list.step(start + Duration::from_millis(50));
         let shown = list.alpha;
         assert!(shown > 0.0 && shown < 1.0);
-        list.close(start + Duration::from_millis(90));
-        list.step(start + Duration::from_millis(91));
+        list.close(start + Duration::from_millis(50));
+        list.step(start + Duration::from_millis(51));
         assert!(list.alpha <= shown);
     }
 
