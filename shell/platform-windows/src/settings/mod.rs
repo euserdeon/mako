@@ -1815,8 +1815,28 @@ mod tests {
                 true,
                 Page::Appearance,
             ),
+            (
+                "light-maximized",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::Appearance,
+            ),
+            (
+                "dock-dark-maximized",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                0.0,
+                false,
+                Page::DesktopDock,
+            ),
         ] {
-            let (w, h) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
+            let (w, h) = if name.ends_with("maximized") {
+                (1920, 1052)
+            } else {
+                ((782.0 * scale) as u32, (720.0 * scale) as u32)
+            };
             let mut layout = Layout::new(w, h, scale, 0.0, page, strings);
             layout = Layout::new(w, h, scale, scroll.min(layout.max_scroll), page, strings);
             let mut appearance = Appearance {

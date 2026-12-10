@@ -606,8 +606,10 @@ impl Layout {
         // Content column: a single airy macOS preferences pane.
         let pane_x = column_width;
         let pane = pixels(RectF::new(pane_x, 0.0, (w - pane_x).max(1.0), h), scale);
-        let content_x = pane_x + 16.0;
-        let card_w = (w - content_x - 20.0).max(1.0);
+        // In a wide window the cards keep a width that can be read across, in the middle.
+        let room = (w - pane_x - 36.0).max(1.0);
+        let card_w = room.min(CONTENT_MAX_WIDTH);
+        let content_x = pane_x + 16.0 + ((room - card_w) * 0.5).floor();
         // Toolbar row: the glass `< >` pill and the title share the traffic lights' centre
         // line, with the pill clear of the floating sidebar like a Tahoe toolbar item.
         let toolbar_center = (lights.close.center_y() / scale).round();
@@ -627,7 +629,7 @@ impl Layout {
             RectF::new(
                 pane_x + 92.0,
                 toolbar_center - 16.0,
-                (card_w - 76.0).max(1.0),
+                (room - 76.0).max(1.0),
                 32.0,
             ),
             scale,
@@ -1319,6 +1321,8 @@ impl Layout {
     }
 }
 
+/// The widest the cards get, however wide the window.
+const CONTENT_MAX_WIDTH: f32 = 720.0;
 /// A slider row: label, value and rail on one line, the end captions under the rail.
 const SLIDER_ROW_HEIGHT: f32 = 54.0;
 /// Where the rail runs, down from the top of its row.
@@ -1819,6 +1823,44 @@ mod tests {
                 assert_eq!(first.max_scroll, other.max_scroll, "{page:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_maximized_window_keeps_the_cards_readable_and_in_the_middle() {
+        for (scale, page) in [1.0f32, 1.25, 2.0]
+            .into_iter()
+            .flat_map(|s| [(s, Page::Appearance), (s, Page::MenuBar)])
+        {
+            let layout = Layout::new(
+                (1920.0 * scale) as u32,
+                (1052.0 * scale) as u32,
+                scale,
+                0.0,
+                page,
+                ENGLISH,
+            );
+            let pane = layout.pane;
+            for (_, card) in &layout.cards {
+                assert!(
+                    (card.width - CONTENT_MAX_WIDTH * scale).abs() <= 1.0,
+                    "{page:?}"
+                );
+                let (left, right) = (card.x - pane.x, pane.right() - card.right());
+                // The margins of a narrow window differ by 4, as the scroll bar is on the right.
+                assert!((left - right).abs() <= 6.0 * scale, "{left} and {right}");
+            }
+            for (control, rect) in &layout.controls {
+                let card = layout.cards[0].1;
+                assert!(
+                    rect.x >= card.x && rect.right() <= card.right(),
+                    "{control:?} is outside the cards"
+                );
+            }
+        }
+        // As wide as it opens, they still reach both margins.
+        let layout = Layout::new(782, 720, 1.0, 0.0, Page::Appearance, ENGLISH);
+        assert_eq!(layout.cards[0].1.x, layout.pane.x + 16.0);
+        assert_eq!(layout.cards[0].1.right(), layout.pane.right() - 20.0);
     }
 
     #[test]
