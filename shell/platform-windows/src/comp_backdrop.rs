@@ -744,6 +744,10 @@ impl DrawingSurface {
                     pitch,
                     0,
                 );
+                // Sent now: left alone, the driver keeps the pixels of every upload until some
+                // hundred MB have piled up, then stops this thread for 60-200 ms to clear them.
+                // A maximized window got there every 15 frames.
+                context.Flush();
                 device.GetDeviceRemovedReason()
             }
         })();

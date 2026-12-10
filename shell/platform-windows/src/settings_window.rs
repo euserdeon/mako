@@ -1257,6 +1257,42 @@ mod tests {
         );
     }
 
+    /// How long a frame of a maximized Settings takes to hand over, the window hidden:
+    /// `cargo test --release -p platform-windows settings_present_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures presenting time"]
+    fn settings_present_cost() {
+        for (w, h) in [(1920, 1052)] {
+            let mut window =
+                SettingsWindow::create_settings(ScreenRect::new(0, 0, w, h), false, true).unwrap();
+            let (width, height, _) = window.client_size_and_dpi();
+            let frame = vec![0xFF_E9EAED; width as usize * height as usize];
+            window.set_glass_width(250.0);
+            let (w, h) = (width as i32, height as i32);
+            for (name, rect) in [
+                ("whole", ScreenRect::new(0, 0, w, h)),
+                ("pane", ScreenRect::new(250, 0, w - 250, h)),
+                ("one row", ScreenRect::new(250, 300, w - 250, 54)),
+            ] {
+                let mut times: Vec<f32> = (0..240)
+                    .map(|_| {
+                        // SAFETY: Waits for the display, as the window's own pacer does.
+                        let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+                        let start = std::time::Instant::now();
+                        window.present_rects(width, height, &frame, &[rect]).unwrap();
+                        start.elapsed().as_secs_f32() * 1000.0
+                    })
+                    .collect();
+                times.sort_by(f32::total_cmp);
+                let late = times.iter().filter(|&&ms| ms > 8.0).count();
+                eprintln!(
+                    "{w}x{h} {name}: {:.2} ms, worst {:.2} ms, {late} over 8 ms",
+                    times[120], times[239]
+                );
+            }
+        }
+    }
+
     #[test]
     fn settings_host_presents_full_and_dirty_frames_while_hidden() {
         for use_backdrop in [true, false] {

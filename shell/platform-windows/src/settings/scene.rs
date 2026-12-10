@@ -1794,7 +1794,7 @@ mod tests {
         assert!(cut.is_empty(), "too long for their place: {cut:?}");
     }
 
-    /// How long each part of Settings takes to draw, at 100% and 200%:
+    /// How long each part of Settings takes to draw, at 100% and 200%, and maximized:
     /// `cargo test --release -p platform-windows settings_draw_cost -- --ignored --nocapture`
     #[test]
     #[ignore = "measures drawing time"]
@@ -1803,8 +1803,7 @@ mod tests {
         use shell_ports::FontSourcePort;
 
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
-        for scale in [1.0f32, 2.0] {
-            let (w, h) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
+        for (w, h, scale) in [(782, 720, 1.0f32), (1564, 1440, 2.0), (1920, 1052, 1.0)] {
             let mut frame = vec![0u32; (w * h) as usize];
             for page in [Page::Appearance, Page::DesktopDock, Page::MenuBar] {
                 let layout = Layout::new(w, h, scale, 0.0, page, ENGLISH);
@@ -1836,7 +1835,7 @@ mod tests {
                         })
                         .collect();
                     times.sort_by(f32::total_cmp);
-                    eprintln!("{scale}x {page:?} {name}: {:.2} ms", times[times.len() / 2]);
+                    eprintln!("{w}x{h} at {scale}x {page:?} {name}: {:.2} ms", times[times.len() / 2]);
                 }
             }
         }
