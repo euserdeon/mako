@@ -26,7 +26,7 @@ use super::{Scene, View, card_veil, drop_shadow, focus_ring, section_tile, today
 use crate::app_kit::chrome::blit_toolbar_icon;
 use crate::app_kit::glass_button::{ButtonMotion, ButtonTone};
 use crate::app_kit::inflate;
-use crate::app_kit::paint::{blend_straight, straight_to_premul, with_alpha};
+use crate::app_kit::paint::{blend_straight, fill_sdf, with_alpha};
 use crate::app_kit::palette::Palette;
 use crate::app_kit::sdf::segment;
 use crate::app_kit::text_field::FieldStyle;
@@ -88,24 +88,6 @@ const fn action_tone(action: TimerAction) -> Tone {
         TimerAction::Pause => Tone::Hold,
         TimerAction::Cancel => Tone::Plain,
         TimerAction::Delete => Tone::Stop,
-    }
-}
-
-/// Fills where `distance` (in pixels, negative inside) puts a shape, with soft edges, inside
-/// `bounds`.
-fn fill_sdf(canvas: &mut Canvas<'_>, bounds: RectF, argb: u32, distance: impl Fn(f32, f32) -> f32) {
-    let clip = RenderClip::from_rect_f(bounds).intersect(canvas.clip);
-    if clip.is_empty() {
-        return;
-    }
-    for y in clip.y0..clip.y1 {
-        let py = y as f32 + 0.5;
-        for x in clip.x0..clip.x1 {
-            let coverage = (0.5 - distance(x as f32 + 0.5, py)).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(argb, coverage)));
-            }
-        }
     }
 }
 

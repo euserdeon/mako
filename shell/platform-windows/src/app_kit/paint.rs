@@ -87,6 +87,29 @@ pub(crate) fn rounded_rect_sdf(px: f32, py: f32, rect: RectF, radius: f32) -> (f
     (distance, nx.copysign(dx), ny.copysign(dy))
 }
 
+/// Fills where `distance` (in pixels, negative inside) puts a shape, with soft edges, inside
+/// `bounds`.
+pub(crate) fn fill_sdf(
+    canvas: &mut Canvas<'_>,
+    bounds: RectF,
+    argb: u32,
+    distance: impl Fn(f32, f32) -> f32,
+) {
+    let clip = RenderClip::from_rect_f(bounds).intersect(canvas.clip);
+    if clip.is_empty() {
+        return;
+    }
+    for y in clip.y0..clip.y1 {
+        let py = y as f32 + 0.5;
+        for x in clip.x0..clip.x1 {
+            let coverage = (0.5 - distance(x as f32 + 0.5, py)).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(argb, coverage)));
+            }
+        }
+    }
+}
+
 /// Raises the veil's opacity as the wallpaper's luminance works against the theme.
 pub(crate) fn adaptive_veil(panel: u32, dark: bool, luma: Option<f32>) -> u32 {
     let Some(luma) = luma else {

@@ -306,7 +306,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     language_region: "Idioma",
     language: "Idioma do Mako",
     language_hint: "Menus, painéis e os apps do próprio Mako",
-    language_system: "Do Windows",
+    language_system: "O Mesmo do Windows",
     // Sliders: their names, the ends of their tracks and their values.
     size: "Tamanho",
     magnification: "Ampliação",
@@ -388,7 +388,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     hide_dock: "Ocultar o Dock automaticamente",
     never: "Nunca",
     always: "Sempre",
-    when_covered: "Se Coberto",
+    when_covered: "Quando Coberto",
     show_dock_on: "Mostrar o Dock em",
     show_apps_from: "Mostrar apps de",
     main_display: "Tela Principal",

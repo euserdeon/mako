@@ -21,6 +21,7 @@ use shell_ipc::{
 };
 use shell_ports::{FontSourcePort, PortError};
 
+use crate::app_kit::popup::Release;
 use crate::app_kit::sidebar::SidebarRows;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_kit::{inflate, spring};
@@ -34,7 +35,7 @@ use crate::settings_window::{
 use crate::{primary_monitor_metrics, system_ui_language};
 
 use self::layout::{
-    Control, Layout, MinimizeEffect, NavButton, Page, SliderId, WindowButton, switch,
+    Control, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton, switch,
 };
 use self::scene::{Lights, Scene, SliderMotion, View};
 
@@ -221,36 +222,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
     let mut window = SettingsWindow::create_settings(rect, appearance.interface.dark(os_dark), true)?;
     let (tx, rx) = mpsc::channel();
     let size = window.client_size_and_dpi();
-    let mut app = SettingsApp {
-        preview: PreviewSender::start(config_path),
-        inbox: rx,
-        size,
-        scene: Scene::new(&Win32FontSource.load_ui_fonts()),
-        page: Page::default(),
-        history: PageHistory::default(),
-        layout: Layout::new(size.0, size.1, size.2, 0.0, Page::default(), strings_for(&appearance)),
-        view: View {
-            appearance,
-            os_dark,
-            dock_has_optics: true,
-            ..View::default()
-        },
-        frame: Vec::new(),
-        damage: Damage::Full,
-        present_failures: 0,
-        scroll_goal: 0.0,
-        scroll_tick: None,
-        drag: None,
-        pressed: None,
-        lights_anim: ChromeAnimation::from_state(&Lights::default().state),
-        lights_tick: None,
-        host_dark: appearance.interface.dark(os_dark),
-        closing: false,
-        knob: KnobPhysics::default(),
-        switch: SwitchPhysics::default(),
-        sidebar: SidebarPhysics::default(),
-        wallpaper: WallpaperProbe::default(),
-    };
+    let mut app = SettingsApp::new(PreviewSender::start(config_path), rx, size, appearance, os_dark);
     app.wallpaper.load(window.wake_handle());
     loop {
         let server = SettingsIpcServer::start(tx.clone(), window.wake_handle());
@@ -499,6 +471,47 @@ struct SettingsApp {
 }
 
 impl SettingsApp {
+    fn new(
+        preview: PreviewSender,
+        inbox: Receiver<SettingsMessage>,
+        size: (u32, u32, f32),
+        appearance: Appearance,
+        os_dark: bool,
+    ) -> Self {
+        let mut app = Self {
+            preview,
+            inbox,
+            size,
+            scene: Scene::new(&Win32FontSource.load_ui_fonts()),
+            page: Page::default(),
+            history: PageHistory::default(),
+            layout: Layout::new(size.0, size.1, size.2, 0.0, Page::default(), strings_for(&appearance)),
+            view: View {
+                appearance,
+                os_dark,
+                dock_has_optics: true,
+                ..View::default()
+            },
+            frame: Vec::new(),
+            damage: Damage::Full,
+            present_failures: 0,
+            scroll_goal: 0.0,
+            scroll_tick: None,
+            drag: None,
+            pressed: None,
+            lights_anim: ChromeAnimation::from_state(&Lights::default().state),
+            lights_tick: None,
+            host_dark: appearance.interface.dark(os_dark),
+            closing: false,
+            knob: KnobPhysics::default(),
+            switch: SwitchPhysics::default(),
+            sidebar: SidebarPhysics::default(),
+            wallpaper: WallpaperProbe::default(),
+        };
+        app.fit_popups();
+        app
+    }
+
     fn set_appearance(&mut self, appearance: Appearance) {
         if self.view.appearance != appearance {
             let chrome = self.view.appearance.accent != appearance.accent
@@ -506,7 +519,17 @@ impl SettingsApp {
             let language = self.view.appearance.menu_bar.language != appearance.menu_bar.language;
             self.view.appearance = appearance;
             if language {
+                // What an open list says is in the old language: it goes, as it is.
+                self.close_list();
                 self.update_layout(self.layout.scroll);
+            } else {
+                self.fit_popups();
+                if let Some(list) = self.view.list.as_mut().filter(|list| list.is_open()) {
+                    list.checked = self
+                        .layout
+                        .popup(list.id)
+                        .and_then(|row| row.chosen(&appearance));
+                }
             }
             self.damage.mark(if chrome || language {
                 Damage::Full
@@ -558,7 +581,117 @@ impl SettingsApp {
         }
     }
 
+    /// Opens a row's list over its button: from the keyboard, or by a press at `pointer`.
+    fn open_list(&mut self, id: Popup, pointer: Option<(f32, f32)>) {
+        // The page holds still under an open list.
+        match pointer {
+            Some(_) => self.scroll_goal = self.layout.scroll,
+            None => self.update_layout(self.scroll_goal),
+        }
+        let Some(row) = self.layout.popup(id) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut list = self
+            .scene
+            .open_list(&self.layout, row, &self.view.appearance, now);
+        match pointer {
+            Some((x, y)) => {
+                list.press(x, y, true, now);
+            }
+            None => {
+                list.highlight(list.checked);
+            }
+        }
+        self.view.list = Some(list);
+        self.view.hovered = None;
+        self.pressed = None;
+        self.damage.mark(Damage::Pane);
+    }
+
+    /// Fades the open list out, if there is one.
+    fn close_list(&mut self) {
+        if let Some(list) = &mut self.view.list {
+            list.close(Instant::now());
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Picks the choice at `index` of the open list.
+    fn choose(&mut self, index: usize) {
+        let control = self
+            .view
+            .list
+            .as_ref()
+            .and_then(|list| self.layout.popup(list.id))
+            .and_then(|row| row.choices.get(index))
+            .map(|&(control, _)| control);
+        self.close_list();
+        if let Some(control) = control {
+            self.activate(control);
+        }
+    }
+
+    fn list_is_open(&self) -> bool {
+        self.view.list.as_ref().is_some_and(|list| list.is_open())
+    }
+
+    /// Input while a list is open goes to it alone, as in any menu: a press elsewhere closes it
+    /// and does nothing more. Whether `event` was such input.
+    fn list_event(&mut self, event: &SettingsWindowEvent) -> bool {
+        let Some(list) = self.view.list.as_mut().filter(|list| list.is_open()) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut changed = false;
+        let mut picked = Release::Keep;
+        match *event {
+            SettingsWindowEvent::MouseMove { x, y, .. } => changed = list.point_at(x, y),
+            SettingsWindowEvent::MouseLeave => changed = list.highlight(None),
+            SettingsWindowEvent::MouseDown { x, y, .. }
+            | SettingsWindowEvent::DoubleClick { x, y, .. } => {
+                changed = true;
+                if !list.press(x, y, false, now) {
+                    picked = Release::Dismiss;
+                }
+            }
+            SettingsWindowEvent::MouseUp {
+                x, y, button: 0, ..
+            } => picked = list.release(x, y, now),
+            SettingsWindowEvent::MouseUp { .. } | SettingsWindowEvent::Wheel { .. } => {}
+            SettingsWindowEvent::KeyDown { vk, .. } => match vk {
+                vk::UP => changed = list.step_highlight(false),
+                vk::DOWN => changed = list.step_highlight(true),
+                vk::HOME | vk::PAGE_UP => changed = list.highlight(Some(0)),
+                vk::END | vk::PAGE_DOWN => {
+                    let last = list.len().checked_sub(1);
+                    changed = list.highlight(last);
+                }
+                vk::ENTER | vk::SPACE => {
+                    picked = list.highlighted().map_or(Release::Dismiss, Release::Choose);
+                }
+                vk::ESCAPE | vk::TAB => picked = Release::Dismiss,
+                _ => {}
+            },
+            SettingsWindowEvent::Char(typed) => changed = list.type_to(typed),
+            _ => return false,
+        }
+        if changed {
+            self.damage.mark(Damage::Pane);
+        }
+        match picked {
+            Release::Keep => {}
+            Release::Choose(index) => self.choose(index),
+            Release::Dismiss => self.close_list(),
+        }
+        true
+    }
+
     fn activate(&mut self, control: Control) {
+        if let Control::Popup(id) = control {
+            self.open_list(id, None);
+            return;
+        }
         if let Some((on, _)) = control.toggle_state(&self.view.appearance) {
             // The knob slides over from where it is drawn (keyboard flips included).
             self.switch.begin(control, on);
@@ -570,7 +703,7 @@ impl SettingsApp {
             Control::Tint(value) => appearance.glass.tint_color = value,
             Control::Preset(value) => appearance.glass = value.apply(appearance.glass),
             Control::Reset => appearance.glass = GlassProfile::default(),
-            Control::Slider(_) | Control::Unavailable(_) => {}
+            Control::Slider(_) | Control::Popup(_) | Control::Unavailable(_) => {}
             Control::ToggleAnimations => {
                 appearance.animations.enabled = !appearance.animations.enabled;
             }
@@ -642,6 +775,7 @@ impl SettingsApp {
         self.pressed = None;
         self.view.hovered = None;
         self.view.keyboard_focus = None;
+        self.view.list = None;
         self.view.slider_motion = None;
         self.view.switch_motion = None;
         self.knob = KnobPhysics::default();
@@ -692,6 +826,12 @@ impl SettingsApp {
             strings_for(&self.view.appearance),
         );
         self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
+        self.fit_popups();
+    }
+
+    fn fit_popups(&mut self) {
+        self.scene
+            .fit_popups(&mut self.layout, &self.view.appearance);
     }
 
     fn set_focused(&mut self, focused: bool) {
@@ -741,6 +881,14 @@ impl SettingsApp {
             self.damage.mark(Damage::Sidebar);
         }
         self.view.sidebar = self.sidebar.motion();
+        if let Some(list) = &mut self.view.list {
+            if list.step(now) {
+                self.damage.mark(Damage::Pane);
+            }
+            if list.is_gone() {
+                self.view.list = None;
+            }
+        }
     }
 
     fn needs_frame(&self, minimized: bool) -> bool {
@@ -750,6 +898,7 @@ impl SettingsApp {
                 || self.switch.is_moving()
                 || self.sidebar.is_moving(&self.layout)
                 || self.lights_anim.is_animating()
+                || self.view.list.as_ref().is_some_and(|list| list.is_moving())
                 || self.needs_paint())
     }
 
@@ -800,6 +949,8 @@ impl SettingsApp {
         let size = window.client_size_and_dpi();
         if self.size != size {
             self.size = size;
+            // An open list was placed in the old size.
+            self.view.list = None;
             self.update_layout(self.layout.scroll);
             self.sidebar.snap(&self.layout);
             self.view.sidebar = self.sidebar.motion();
@@ -876,7 +1027,9 @@ impl SettingsApp {
 
 impl SettingsWindowHandler for SettingsApp {
     fn is_drag_area(&self, x: f32, y: f32) -> bool {
-        x >= self.layout.sidebar.right()
+        // A press on the title bar with a list open only closes the list.
+        !self.list_is_open()
+            && x >= self.layout.sidebar.right()
             && y < self.layout.viewport.y
             && !self.layout.nav_pill.contains(x, y)
     }
@@ -894,6 +1047,10 @@ impl SettingsWindowHandler for SettingsApp {
     }
 
     fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
+        if self.list_event(&event) {
+            window.set_animating(self.needs_frame(window.is_minimized()));
+            return;
+        }
         match event {
             SettingsWindowEvent::MouseMove { x, y, mods } => {
                 let hover = self.layout.hit(x, y);
@@ -943,6 +1100,11 @@ impl SettingsWindowHandler for SettingsApp {
                 self.lights_changed(changed);
                 if self.view.keyboard_focus.take().is_some() {
                     self.damage.mark(Damage::Pane);
+                }
+                // A menu opens on the press, and can be dragged through until the release.
+                if let Some(Control::Popup(id)) = self.pressed {
+                    window.capture_pointer();
+                    self.open_list(id, Some((x, y)));
                 }
                 if let Some(control) = self.pressed
                     && let Some((on, _)) = control.toggle_state(&self.view.appearance)
@@ -1054,6 +1216,11 @@ impl SettingsWindowHandler for SettingsApp {
                         self.activate(control);
                     }
                 }
+                vk::UP | vk::DOWN => {
+                    if let Some(Control::Popup(id)) = self.view.keyboard_focus {
+                        self.open_list(id, None);
+                    }
+                }
                 vk::LEFT | vk::RIGHT => {
                     if let Some(Control::Slider(slider)) = self.view.keyboard_focus {
                         let dark = self.view.os_dark;
@@ -1078,6 +1245,7 @@ impl SettingsWindowHandler for SettingsApp {
                     self.drag = None;
                     self.pressed = None;
                     self.switch.cancel();
+                    self.close_list();
                     self.set_nav_pointer(None, None);
                 }
                 self.set_focused(focused);
@@ -1150,6 +1318,153 @@ mod tests {
         assert!(!knob.is_moving());
     }
 
+    /// Settings with no window, whose edits go nowhere.
+    fn offscreen_app(page: Page) -> SettingsApp {
+        let preview = PreviewSender {
+            state: Arc::new((Mutex::new(PreviewState::default()), Condvar::new())),
+            thread: None,
+        };
+        let mut appearance = Appearance::default();
+        appearance.menu_bar.language = shell_core::LanguagePreference::EnUs;
+        let mut app =
+            SettingsApp::new(preview, mpsc::channel().1, (782, 720, 1.0), appearance, true);
+        app.show_page(page, 0.0);
+        app.sidebar.snap(&app.layout);
+        app.damage = Damage::Clean;
+        app
+    }
+
+    fn key(vk: u16) -> SettingsWindowEvent {
+        SettingsWindowEvent::KeyDown {
+            vk,
+            mods: Default::default(),
+        }
+    }
+
+    /// Lets the list's fade run its course, as the window's frames would.
+    fn settle(app: &mut SettingsApp) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.damage = Damage::Clean;
+            app.step_motion();
+            if app.damage == Damage::Clean && !app.needs_frame(false) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the list never comes to rest");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_list_is_worked_from_the_keyboard_and_rests_open_and_closed() {
+        let mut app = offscreen_app(Page::General);
+        assert!(!app.list_event(&key(vk::DOWN)), "nothing is open yet");
+        app.select_next_control(false);
+        assert_eq!(
+            app.view.keyboard_focus,
+            Some(Control::Popup(Popup::Language))
+        );
+        app.activate(Control::Popup(Popup::Language));
+        assert!(app.list_is_open() && app.needs_frame(false));
+        settle(&mut app);
+        assert!(app.list_is_open(), "open, it asks for no frames");
+
+        // Escape leaves the choice as it was.
+        app.list_event(&key(vk::DOWN));
+        assert!(app.list_event(&key(vk::ESCAPE)));
+        assert!(!app.list_is_open());
+        settle(&mut app);
+        assert!(app.view.list.is_none());
+        assert_eq!(app.layout.strings.general, "General");
+
+        // Down from English, and Enter: all of Settings is in Portuguese at once.
+        app.activate(Control::Popup(Popup::Language));
+        app.list_event(&key(vk::DOWN));
+        app.list_event(&key(vk::ENTER));
+        assert_eq!(
+            app.view.appearance.menu_bar.language,
+            shell_core::LanguagePreference::PtBr
+        );
+        assert_eq!(app.layout.strings.general, "Geral");
+        assert!(!app.list_is_open());
+        settle(&mut app);
+        assert!(app.view.list.is_none());
+        assert_eq!(
+            app.view.keyboard_focus,
+            Some(Control::Popup(Popup::Language)),
+            "the keyboard is back on the button"
+        );
+    }
+
+    #[test]
+    fn an_open_list_takes_the_input_until_a_press_elsewhere_closes_it() {
+        let mods = Default::default();
+        let mut app = offscreen_app(Page::DesktopDock);
+        let button = app.layout.popup(Popup::DockHide).unwrap().button;
+        let (x, y) = (button.center_x(), button.center_y());
+        app.open_list(Popup::DockHide, Some((x, y)));
+        let click = SettingsWindowEvent::MouseUp {
+            x,
+            y,
+            button: 0,
+            mods,
+        };
+        assert!(app.list_event(&click) && app.list_is_open());
+
+        // The page neither scrolls nor lights up under it.
+        let wheel = SettingsWindowEvent::Wheel {
+            x,
+            y,
+            delta_x: 0.0,
+            delta_y: -3.0,
+            mods,
+        };
+        assert!(app.list_event(&wheel));
+        assert_eq!(app.scroll_goal, app.layout.scroll);
+        let (_, switch) = *app
+            .layout
+            .controls
+            .iter()
+            .find(|(control, _)| *control == Control::ToggleLaunchBounce)
+            .unwrap();
+        let (x, y) = (switch.x + 4.0, switch.center_y());
+        assert!(app.list_event(&SettingsWindowEvent::MouseMove { x, y, mods }));
+        assert_eq!(app.view.hovered, None);
+        assert!(!app.is_drag_area(app.layout.title.center_x(), 4.0));
+
+        // A press on a switch closes the list and leaves the switch alone.
+        let before = app.view.appearance;
+        assert!(app.list_event(&SettingsWindowEvent::MouseDown {
+            x,
+            y,
+            button: 0,
+            mods,
+        }));
+        assert!(!app.list_is_open() && app.pressed.is_none());
+        assert_eq!(app.view.appearance, before);
+        assert!(app.is_drag_area(app.layout.title.center_x(), 4.0));
+    }
+
+    #[test]
+    fn a_list_follows_the_dock_and_goes_with_its_pane() {
+        let mut app = offscreen_app(Page::DesktopDock);
+        app.activate(Control::Popup(Popup::DockHide));
+        // Changed elsewhere, the check moves and the list stays.
+        let mut appearance = app.view.appearance;
+        appearance.dock.hide_mode = shell_core::DockHideMode::WhenCovered;
+        app.set_appearance(appearance);
+        assert!(app.list_is_open());
+        assert_eq!(app.view.list.as_ref().unwrap().checked, Some(2));
+        // In another language it would say the wrong thing: it closes.
+        appearance.menu_bar.language = shell_core::LanguagePreference::PtBr;
+        app.set_appearance(appearance);
+        assert!(!app.list_is_open());
+
+        app.activate(Control::Popup(Popup::DockHide));
+        app.navigate(Page::General);
+        assert!(app.view.list.is_none());
+    }
+
     /// Renders Settings offscreen to PNGs for visual review (no window is created):
     /// `MAKO_SETTINGS_SNAPSHOT_DIR=<dir> cargo test -p platform-windows settings_snapshot -- --ignored`
     /// `MAKO_SETTINGS_SNAPSHOT_LANG=pt-BR` draws them in another language.
@@ -1166,12 +1481,53 @@ mod tests {
         );
         let strings = settings_strings(lang);
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        let now = Instant::now();
         for (name, interface, scale, scroll, sliding, page) in [
             (
-                "dark",
+                "general-list-dark",
                 shell_core::InterfaceTheme::Dark,
                 1.0f32,
                 0.0f32,
+                false,
+                Page::General,
+            ),
+            (
+                "general-list-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                0.0,
+                false,
+                Page::General,
+            ),
+            (
+                "dock-list-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-list-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-list-fading-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                0.0,
                 false,
                 Page::Appearance,
             ),
@@ -1303,8 +1659,25 @@ mod tests {
                 appearance.dock.animate_launch = false;
                 appearance.dock.hide_mode = shell_core::DockHideMode::WhenCovered;
             }
+            scene.fit_popups(&mut layout, &appearance);
+            let list = name.contains("-list").then(|| {
+                let id = match page {
+                    Page::DesktopDock => Popup::DockHide,
+                    _ => Popup::Language,
+                };
+                let row = layout.popup(id).unwrap();
+                let mut list = scene.open_list(&layout, row, &appearance, now);
+                list.highlight(Some(1));
+                let shown = if name.contains("fading") { 110 } else { 1000 };
+                list.step(now + Duration::from_millis(shown));
+                list
+            });
             let view = View {
                 appearance,
+                list,
+                // The button under the pointer, and the one with the keyboard.
+                keyboard_focus: name.ends_with("list-light")
+                    .then_some(Control::Popup(Popup::DockDisplays)),
                 dock_has_optics: true,
                 focused: true,
                 slider_motion: sliding.then(|| SliderMotion {

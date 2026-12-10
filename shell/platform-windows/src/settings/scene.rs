@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use finder_core::FinderTheme;
 use finder_render::{
@@ -22,15 +23,15 @@ use crate::app_kit::paint::{
     rounded_rect_sdf, straight_to_premul, with_alpha,
 };
 use crate::app_kit::palette::Palette;
-use crate::app_kit::segmented::{Segment, draw_segmented};
+use crate::app_kit::popup::{self, ButtonLook, PopupList};
 pub(super) use crate::app_kit::sidebar::SidebarMotion;
 use crate::app_kit::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile};
 use crate::app_kit::switch::{SwitchLook, draw_switch};
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
-    ColorKind, ColorRow, Control, Layout, MinimizeEffect, Page, SegmentedRow,
-    SidebarRow, SliderId, SliderRow, TileChoice, ToggleRow,
+    ColorKind, ColorRow, Control, Layout, Page, Popup, PopupRow, SidebarRow,
+    SliderId, SliderRow, TileChoice, ToggleRow,
 };
 
 #[derive(Default)]
@@ -42,6 +43,8 @@ pub(super) struct View {
     pub lights: Lights,
     pub hovered: Option<Control>,
     pub keyboard_focus: Option<Control>,
+    /// The list a pop-up button opened, until it has faded out.
+    pub list: Option<PopupList<Popup>>,
     /// Page history on the toolbar pill.
     pub nav: NavState,
     /// The slider whose knob is (or is settling back from being) liquid.
@@ -87,6 +90,38 @@ impl Scene {
             lake: lake_preview(),
             strings: settings_strings(Language::default()),
         }
+    }
+
+    /// Draws each pop-up button of `layout` in around the choice it shows.
+    pub fn fit_popups(&mut self, layout: &mut Layout, appearance: &Appearance) {
+        let s = layout.scale;
+        layout.fit_popups(appearance, |label| {
+            popup::button_width(popup::label_width(&mut self.text, label, s), s)
+        });
+    }
+
+    /// The list of `row`'s choices, opening over its button.
+    pub fn open_list(
+        &mut self,
+        layout: &Layout,
+        row: &PopupRow,
+        appearance: &Appearance,
+        now: Instant,
+    ) -> PopupList<Popup> {
+        let labels: Vec<_> = row.choices.iter().map(|&(_, label)| label).collect();
+        let widest = labels.iter().fold(0.0, |widest: f32, label| {
+            widest.max(popup::label_width(&mut self.text, label, layout.scale))
+        });
+        PopupList::open(
+            row.id,
+            row.button,
+            labels,
+            row.chosen(appearance),
+            widest,
+            layout.pane,
+            layout.scale,
+            now,
+        )
     }
 
     pub fn draw(
@@ -487,14 +522,14 @@ impl Scene {
             }
             self.draw_toggle_row(&mut content, layout, row, view, palette, s);
         }
-        for row in &layout.segmented {
+        for row in &layout.popups {
             if RenderClip::from_rect_f(row.rect)
                 .intersect(content.clip)
                 .is_empty()
             {
                 continue;
             }
-            self.draw_segmented_row(&mut content, row, view, palette, s);
+            self.draw_popup_row(&mut content, row, view, palette, s);
         }
 
         if layout.max_scroll > 0.0 {
@@ -512,6 +547,11 @@ impl Scene {
             content.fill_rounded_rect(bar, (2.0 * s).round(), with_alpha(palette.secondary, 0.48));
         }
         self.draw_header(canvas, layout, view, palette, s);
+        // Over everything: a list near the top reaches up past the header.
+        if let Some(list) = &view.list {
+            let glass = view.appearance.glass;
+            popup::draw_list(canvas, &mut self.text, list, glass, palette, dark);
+        }
     }
 
     fn draw_header(
@@ -939,11 +979,11 @@ impl Scene {
         }
     }
 
-    /// A label and a segmented control (the preset control's look) in one row.
-    fn draw_segmented_row(
+    /// A label and the pop-up button with its choice in one row.
+    fn draw_popup_row(
         &mut self,
         canvas: &mut Canvas<'_>,
-        row: &SegmentedRow,
+        row: &PopupRow,
         view: &View,
         palette: &Palette,
         s: f32,
@@ -954,78 +994,38 @@ impl Scene {
                 palette.separator,
             );
         }
-        let anims = view.appearance.animations;
-        // Genie / Scale only matters while window animations are on.
-        let dimmed = !row.enabled
-            || row
-                .segments
-                .iter()
-                .any(|(control, _, _)| matches!(control, Control::Minimize(_)))
-                && !anims.enabled
-            // Which apps each Dock shows only matters with a Dock on every display.
-            || row
-                .segments
-                .iter()
-                .any(|(control, _, _)| matches!(control, Control::DockApps(_)))
-                && view.appearance.dock.displays == shell_core::DockDisplays::Main
-            // The bar's own options only matter while it shows.
-            || row.segments.iter().any(|(control, _, _)| {
-                matches!(
-                    control,
-                    Control::MenuBarHide(_)
-                        | Control::MenuBarDisplays(_)
-                        | Control::MenuBarBattery(_)
-                        | Control::MenuBarClock(_)
-                )
-            }) && !view.appearance.menu_bar.enabled;
-        let fade = |color: u32| {
-            if dimmed {
-                with_alpha(color, 0.45)
-            } else {
-                color
-            }
-        };
+        let dimmed = row.dimmed(&view.appearance);
         self.text.draw_text_in_rect(
             canvas,
             row.label,
             RectF::new(
                 row.rect.x,
                 row.rect.y,
-                (row.track.x - row.rect.x - 8.0 * s).max(1.0),
+                (row.button.x - row.rect.x - 8.0 * s).max(1.0),
                 row.rect.height,
             ),
             FontFace::Regular,
             (13.0 * s).round(),
-            fade(palette.primary),
+            with_alpha(palette.primary, if dimmed { 0.45 } else { 1.0 }),
         );
-        let bar = view.appearance.menu_bar;
-        let selected = |control: Control| match control {
-            Control::Minimize(MinimizeEffect::Genie) => anims.genie_minimize,
-            Control::Minimize(MinimizeEffect::Scale) => !anims.genie_minimize,
-            Control::Unavailable(option) => option.is_on(),
-            Control::DockHide(mode) => view.appearance.dock.hide_mode == mode,
-            Control::DockDisplays(displays) => view.appearance.dock.displays == displays,
-            Control::DockApps(scope) => view.appearance.dock.apps_scope == scope,
-            Control::MenuBarHide(full_screen) => bar.auto_hide_fullscreen == full_screen,
-            Control::MenuBarDisplays(all) => bar.multi_monitor == all,
-            Control::MenuBarBattery(mode) => bar.show_battery == mode,
-            Control::MenuBarClock(format) => bar.clock_24h == format,
-            Control::Language(language) => bar.language == language,
-            _ => false,
-        };
-        let segments: Vec<Segment<'_>> = row
-            .segments
-            .iter()
-            .map(|&(control, label, rect)| Segment {
-                rect,
-                label,
-                selected: selected(control),
-                hovered: row.enabled && view.hovered == Some(control),
-                focused: row.enabled && view.focused && view.keyboard_focus == Some(control),
+        let button = Some(Control::Popup(row.id));
+        let choice = row.chosen(&view.appearance);
+        let list = view.list.as_ref().filter(|list| list.id == row.id);
+        popup::draw_button(
+            canvas,
+            &mut self.text,
+            row.button,
+            choice.map_or("", |index| row.choices[index].1),
+            ButtonLook {
+                hovered: row.enabled && view.hovered == button,
+                open: list.is_some_and(|list| list.is_open()),
+                focused: view.focused && view.keyboard_focus == button,
                 dimmed,
-            })
-            .collect();
-        draw_segmented(canvas, &mut self.text, row.track, &segments, palette, s);
+                covered: list.map_or(0.0, |list| list.shown()),
+            },
+            palette,
+            s,
+        );
     }
 
     fn draw_color_row(
@@ -1613,6 +1613,7 @@ mod tests {
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
         scene.text.watch_cut();
         let mut cut = Vec::new();
+        let now = Instant::now();
         // Tall enough for a whole pane at once.
         let (width, height) = (782u32, 1400u32);
         let mut frame = vec![0u32; (width * height) as usize];
@@ -1623,15 +1624,15 @@ mod tests {
                 Page::DesktopDock,
                 Page::MenuBar,
             ] {
-                let layout =
+                let mut layout =
                     Layout::new(width, height, 1.0, 0.0, page, settings_strings(lang));
                 assert_eq!(layout.max_scroll, 0.0, "all of {page:?} is drawn");
-                // Selected segments are bolder, so wider: each one is tried.
+                // Every choice is tried on its button, and every list open.
                 for choice in 0..3 {
                     let mut view = View::default();
                     let appearance = &mut view.appearance;
-                    for row in &layout.segmented {
-                        match row.segments[choice.min(row.segments.len() - 1)].0 {
+                    for row in &layout.popups {
+                        match row.choices[choice.min(row.choices.len() - 1)].0 {
                             Control::Language(v) => appearance.menu_bar.language = v,
                             Control::DockHide(v) => appearance.dock.hide_mode = v,
                             Control::DockDisplays(v) => appearance.dock.displays = v,
@@ -1643,14 +1644,22 @@ mod tests {
                             _ => {}
                         }
                     }
-                    scene.draw(
-                        &mut Canvas::new(&mut frame, width as usize, height as usize),
-                        &layout,
-                        &view,
-                        true,
-                        ScreenRect::new(0, 0, width as i32, height as i32),
-                    );
-                    cut.extend(scene.text.take_cut().into_iter().map(|text| (lang, page, text)));
+                    scene.fit_popups(&mut layout, &view.appearance);
+                    for open in 0..layout.popups.len().max(1) {
+                        view.list = layout.popups.get(open).map(|row| {
+                            let mut list = scene.open_list(&layout, row, &view.appearance, now);
+                            list.step(now + std::time::Duration::from_secs(1));
+                            list
+                        });
+                        scene.draw(
+                            &mut Canvas::new(&mut frame, width as usize, height as usize),
+                            &layout,
+                            &view,
+                            true,
+                            ScreenRect::new(0, 0, width as i32, height as i32),
+                        );
+                        cut.extend(scene.text.take_cut().into_iter().map(|text| (lang, page, text)));
+                    }
                 }
             }
         }

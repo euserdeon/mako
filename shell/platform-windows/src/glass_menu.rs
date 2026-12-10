@@ -389,11 +389,11 @@ fn rasterize_label(font: &OwnedFont, text: &str, row_height: i32) -> Option<Rend
     })
 }
 
-const MENU_ITEM_HEIGHT_DIPS: f32 = 28.0;
+pub(crate) const MENU_ITEM_HEIGHT_DIPS: f32 = 28.0;
 
 /// Keeps the selection arcs centered on the outer corners at the first and last rows.
 #[inline]
-fn concentric_menu_radii(scale: f32) -> (f32, f32, f32) {
+pub(crate) fn concentric_menu_radii(scale: f32) -> (f32, f32, f32) {
     let inset = (6.0 * scale).round();
     let pill_radius = (MENU_ITEM_HEIGHT_DIPS * scale).round() * 0.5;
     (pill_radius + inset, inset, pill_radius)

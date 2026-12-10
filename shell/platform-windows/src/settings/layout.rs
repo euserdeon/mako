@@ -173,10 +173,26 @@ impl Unavailable {
         matches!(self, Self::PositionBottom | Self::TitleBarZoom)
     }
 
-    /// Whether the option is drawn as a switch (the rest are segments).
+    /// Whether the option is drawn as a switch (the rest are choices in a list).
     pub const fn is_switch(self) -> bool {
         matches!(self, Self::MinimizeIntoIcon | Self::Recents)
     }
+}
+
+/// A row whose choices are in the list its pop-up button opens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Popup {
+    DockPosition,
+    Minimize,
+    TitleBarDoubleClick,
+    DockHide,
+    DockDisplays,
+    DockApps,
+    MenuBarHide,
+    MenuBarDisplays,
+    MenuBarBattery,
+    MenuBarClock,
+    Language,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,6 +206,8 @@ pub(super) enum Control {
     Slider(SliderId),
     ToggleAnimations,
     ToggleTopScale,
+    /// The button that opens a row's list. The choices in it are controls of their own.
+    Popup(Popup),
     Minimize(MinimizeEffect),
     ToggleLaunchBounce,
     ToggleIndicators,
@@ -243,8 +261,29 @@ impl Control {
             _ => return None,
         })
     }
+
+    /// Whether `appearance` has this choice of a list.
+    fn is_chosen(self, appearance: &Appearance) -> bool {
+        let bar = appearance.menu_bar;
+        match self {
+            Self::Minimize(effect) => {
+                appearance.animations.genie_minimize == (effect == MinimizeEffect::Genie)
+            }
+            Self::Unavailable(option) => option.is_on(),
+            Self::DockHide(mode) => appearance.dock.hide_mode == mode,
+            Self::DockDisplays(displays) => appearance.dock.displays == displays,
+            Self::DockApps(scope) => appearance.dock.apps_scope == scope,
+            Self::MenuBarHide(full_screen) => bar.auto_hide_fullscreen == full_screen,
+            Self::MenuBarDisplays(all) => bar.multi_monitor == all,
+            Self::MenuBarBattery(mode) => bar.show_battery == mode,
+            Self::MenuBarClock(format) => bar.clock_24h == format,
+            Self::Language(language) => bar.language == language,
+            _ => false,
+        }
+    }
 }
 
+use crate::app_kit::popup;
 /// Size of the iOS 26 / Tahoe switch: a capsule track holding a capsule knob.
 pub(super) use crate::app_kit::switch;
 
@@ -304,15 +343,45 @@ pub(super) struct ToggleRow {
     pub enabled: bool,
 }
 
-/// A row with a label and a segmented control on its right.
+/// A row with a label and, on its right, a pop-up button that opens the list of its choices.
 #[derive(Clone)]
-pub(super) struct SegmentedRow {
+pub(super) struct PopupRow {
+    pub id: Popup,
     pub label: &'static str,
     pub rect: RectF,
-    pub track: RectF,
-    pub segments: Vec<(Control, &'static str, RectF)>,
+    /// The widest the button may be.
+    column: RectF,
+    /// The button, around its choice once [`Layout::fit_popups`] knows how wide that is.
+    pub button: RectF,
+    pub choices: Vec<(Control, &'static str)>,
     pub divider: bool,
     pub enabled: bool,
+}
+
+impl PopupRow {
+    /// The choice `appearance` has, by its place in the list.
+    pub fn chosen(&self, appearance: &Appearance) -> Option<usize> {
+        self.choices
+            .iter()
+            .position(|(control, _)| control.is_chosen(appearance))
+    }
+
+    /// Whether the row recedes: it is not there yet, or what it sets does not apply right now.
+    pub fn dimmed(&self, appearance: &Appearance) -> bool {
+        !self.enabled
+            || match self.id {
+                // Genie / Scale only matters while window animations are on.
+                Popup::Minimize => !appearance.animations.enabled,
+                // Which apps each Dock shows only matters with a Dock on every display.
+                Popup::DockApps => appearance.dock.displays == DockDisplays::Main,
+                // The bar's own options only matter while it shows.
+                Popup::MenuBarHide
+                | Popup::MenuBarDisplays
+                | Popup::MenuBarBattery
+                | Popup::MenuBarClock => !appearance.menu_bar.enabled,
+                _ => false,
+            }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -360,7 +429,7 @@ pub(super) struct Layout {
     pub colors: Vec<ColorRow>,
     pub sliders: Vec<SliderRow>,
     pub toggles: Vec<ToggleRow>,
-    pub segmented: Vec<SegmentedRow>,
+    pub popups: Vec<PopupRow>,
     pub controls: Vec<(Control, RectF)>,
     pub scroll: f32,
     pub max_scroll: f32,
@@ -583,7 +652,7 @@ impl Layout {
         let mut hero = RectF::new(0.0, 0.0, 0.0, 0.0);
         let mut preset_track = RectF::new(0.0, 0.0, 0.0, 0.0);
         let mut toggles: Vec<ToggleRow> = Vec::with_capacity(8);
-        let mut segmented: Vec<SegmentedRow> = Vec::with_capacity(3);
+        let mut popups: Vec<PopupRow> = Vec::with_capacity(6);
         let y = if page == Page::Appearance {
             let appearance_top = 68.0;
             let mut y = appearance_top + 12.0;
@@ -750,8 +819,9 @@ impl Layout {
                 });
                 y += SLIDER_ROW_HEIGHT;
             }
-            for (label, enabled, choices) in [
+            for (id, label, enabled, choices) in [
                 (
+                    Popup::DockPosition,
                     t.position,
                     false,
                     &[
@@ -761,6 +831,7 @@ impl Layout {
                     ][..],
                 ),
                 (
+                    Popup::Minimize,
                     t.minimize_using,
                     true,
                     &[
@@ -769,6 +840,7 @@ impl Layout {
                     ][..],
                 ),
                 (
+                    Popup::TitleBarDoubleClick,
                     t.double_click_title,
                     false,
                     &[
@@ -781,8 +853,8 @@ impl Layout {
                 ),
             ] {
                 let (row, bottom) =
-                    segmented_row(label, choices, inner_x, y, inner_w, enabled, true);
-                segmented.push(row);
+                    popup_row(id, label, choices, inner_x, y, inner_w, enabled, true);
+                popups.push(row);
                 y = bottom;
             }
             let mut add_toggle = |control, label, subtitle: &'static str, y: &mut f32| {
@@ -808,7 +880,8 @@ impl Layout {
                 &mut y,
             );
             // macOS has a switch; Mako also hides the Dock only while a window covers it.
-            let (row, bottom) = segmented_row(
+            let (row, bottom) = popup_row(
+                Popup::DockHide,
                 t.hide_dock,
                 &DockHideMode::ALL.map(|mode| (Control::DockHide(mode), mode.label(t))),
                 inner_x,
@@ -817,7 +890,7 @@ impl Layout {
                 true,
                 true,
             );
-            segmented.push(row);
+            popups.push(row);
             y = bottom;
             // Not on macOS (its delay is a hidden `defaults` key): how long the pointer rests at
             // the edge before a hidden Dock comes back.
@@ -829,18 +902,20 @@ impl Layout {
             y += SLIDER_ROW_HEIGHT;
             // Not on macOS (its Dock follows the pointer between displays): a Dock on every
             // display, each with its own apps or all of them.
-            for (label, choices) in [
+            for (id, label, choices) in [
                 (
+                    Popup::DockDisplays,
                     t.show_dock_on,
                     &DockDisplays::ALL.map(|d| (Control::DockDisplays(d), d.label(t)))[..],
                 ),
                 (
+                    Popup::DockApps,
                     t.show_apps_from,
                     &DockAppsScope::ALL.map(|s| (Control::DockApps(s), s.label(t)))[..],
                 ),
             ] {
-                let (row, bottom) = segmented_row(label, choices, inner_x, y, inner_w, true, true);
-                segmented.push(row);
+                let (row, bottom) = popup_row(id, label, choices, inner_x, y, inner_w, true, true);
+                popups.push(row);
                 y = bottom;
             }
             for (control, label, subtitle) in [
@@ -904,9 +979,17 @@ impl Layout {
             choices.extend(
                 Language::ALL.map(|lang| (Control::Language(lang.into()), lang.native_name())),
             );
-            let (row, bottom) =
-                segmented_row(t.language, &choices, inner_x, y, inner_w, true, false);
-            segmented.push(row);
+            let (row, bottom) = popup_row(
+                Popup::Language,
+                t.language,
+                &choices,
+                inner_x,
+                y,
+                inner_w,
+                true,
+                false,
+            );
+            popups.push(row);
             y = bottom;
             y += 6.0;
             cards.push((
@@ -943,8 +1026,9 @@ impl Layout {
                 false,
                 &mut y,
             );
-            for (label, choices) in [
+            for (id, label, choices) in [
                 (
+                    Popup::MenuBarHide,
                     t.hide_menu_bar,
                     &[
                         (Control::MenuBarHide(true), t.in_full_screen),
@@ -952,6 +1036,7 @@ impl Layout {
                     ][..],
                 ),
                 (
+                    Popup::MenuBarDisplays,
                     t.show_menu_bar_on,
                     &[
                         (Control::MenuBarDisplays(false), t.main_display),
@@ -959,8 +1044,8 @@ impl Layout {
                     ][..],
                 ),
             ] {
-                let (row, bottom) = segmented_row(label, choices, inner_x, y, inner_w, true, true);
-                segmented.push(row);
+                let (row, bottom) = popup_row(id, label, choices, inner_x, y, inner_w, true, true);
+                popups.push(row);
                 y = bottom;
             }
             y += 6.0;
@@ -973,7 +1058,8 @@ impl Layout {
             sections.push((t.menu_bar_controls, RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
             let controls_top = y;
-            let (row, bottom) = segmented_row(
+            let (row, bottom) = popup_row(
+                Popup::MenuBarBattery,
                 t.show_battery,
                 &[
                     (
@@ -992,7 +1078,7 @@ impl Layout {
                 true,
                 false,
             );
-            segmented.push(row);
+            popups.push(row);
             y = bottom;
             toggle(
                 Control::MenuBarBatteryPercentage,
@@ -1001,7 +1087,8 @@ impl Layout {
                 true,
                 &mut y,
             );
-            let (row, bottom) = segmented_row(
+            let (row, bottom) = popup_row(
+                Popup::MenuBarClock,
                 t.clock,
                 &[
                     (Control::MenuBarClock(None), t.automatic),
@@ -1014,7 +1101,7 @@ impl Layout {
                 true,
                 true,
             );
-            segmented.push(row);
+            popups.push(row);
             y = bottom;
             y += 6.0;
             cards.push((
@@ -1081,12 +1168,10 @@ impl Layout {
         for row in &mut toggles {
             row.rect = map(row.rect);
         }
-        for row in &mut segmented {
+        for row in &mut popups {
             row.rect = map(row.rect);
-            row.track = map(row.track);
-            for (_, _, rect) in &mut row.segments {
-                *rect = map(*rect);
-            }
+            row.column = map(row.column);
+            row.button = row.column;
         }
 
         let mut controls = Vec::with_capacity(42);
@@ -1111,13 +1196,12 @@ impl Layout {
                 .filter(|row| row.enabled)
                 .map(|row| (row.control, row.rect)),
         );
-        for row in segmented.iter().filter(|row| row.enabled) {
-            controls.extend(
-                row.segments
-                    .iter()
-                    .map(|&(control, _, rect)| (control, rect)),
-            );
-        }
+        controls.extend(
+            popups
+                .iter()
+                .filter(|row| row.enabled)
+                .map(|row| (Control::Popup(row.id), row.button)),
+        );
         controls.sort_unstable_by_key(|(_, rect)| (rect.y as i32, rect.x as i32));
 
         Self {
@@ -1149,11 +1233,32 @@ impl Layout {
             colors,
             sliders,
             toggles,
-            segmented,
+            popups,
             controls,
             scroll,
             max_scroll,
         }
+    }
+
+    /// Draws each pop-up button in around the choice `appearance` has, given how wide a button
+    /// is around a label.
+    pub fn fit_popups(&mut self, appearance: &Appearance, mut width: impl FnMut(&str) -> f32) {
+        for row in &mut self.popups {
+            let Some(index) = row.chosen(appearance) else {
+                continue;
+            };
+            let width = width(row.choices[index].1).min(row.column.width);
+            row.button.x = row.column.right() - width;
+            row.button.width = width;
+            let button = Control::Popup(row.id);
+            if let Some((_, rect)) = self.controls.iter_mut().find(|(id, _)| *id == button) {
+                *rect = row.button;
+            }
+        }
+    }
+
+    pub fn popup(&self, id: Popup) -> Option<&PopupRow> {
+        self.popups.iter().find(|row| row.id == id)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Control> {
@@ -1221,8 +1326,10 @@ const SLIDER_RAIL_Y: f32 = 21.0;
 const TOGGLE_ROW_HEIGHT: f32 = 42.0;
 const TOGGLE_ROW_HEIGHT_WITH_SUBTITLE: f32 = 54.0;
 
-/// A label on the left and a segmented control on the right of one row.
-fn segmented_row(
+/// A label on the left and a pop-up button on the right of one row.
+#[allow(clippy::too_many_arguments)]
+fn popup_row(
+    id: Popup,
     label: &'static str,
     choices: &[(Control, &'static str)],
     x: f32,
@@ -1230,39 +1337,23 @@ fn segmented_row(
     width: f32,
     enabled: bool,
     divider: bool,
-) -> (SegmentedRow, f32) {
-    let height = 44.0;
-    let track_h = 28.0;
-    let track_w = (choices.len() as f32 * 104.0).min(width * 0.56);
-    let track = RectF::new(
-        x + width - track_w,
-        y + (height - track_h) * 0.5,
-        track_w,
-        track_h,
+) -> (PopupRow, f32) {
+    let height = TOGGLE_ROW_HEIGHT;
+    let column_w = width * 0.56;
+    let column = RectF::new(
+        // The chevrons line up with the switches: the capsule around them reaches past.
+        x + width + popup::CHEVRON_PAD - column_w,
+        y + (height - popup::BUTTON_HEIGHT) * 0.5,
+        column_w,
+        popup::BUTTON_HEIGHT,
     );
-    let segment_w = (track.width - 4.0) / choices.len() as f32;
-    let segments = choices
-        .iter()
-        .enumerate()
-        .map(|(index, &(control, text))| {
-            (
-                control,
-                text,
-                RectF::new(
-                    track.x + 2.0 + index as f32 * segment_w,
-                    track.y + 2.0,
-                    segment_w,
-                    // Fills the track, 2 pt in from each edge.
-                    track_h - 4.0,
-                ),
-            )
-        })
-        .collect();
-    let row = SegmentedRow {
+    let row = PopupRow {
+        id,
         label,
         rect: RectF::new(x, y, width, height),
-        track,
-        segments,
+        column,
+        button: column,
+        choices: choices.to_vec(),
         divider,
         enabled,
     };
@@ -1455,7 +1546,7 @@ mod tests {
             assert_eq!(layout.sliders.len(), 8);
             assert_eq!(layout.colors.len(), 2);
             // The window animation switches live in Desktop & Dock now.
-            assert!(layout.toggles.is_empty() && layout.segmented.is_empty());
+            assert!(layout.toggles.is_empty() && layout.popups.is_empty());
             assert_eq!(layout.controls.len(), 39);
         }
     }
@@ -1503,29 +1594,52 @@ mod tests {
                 Control::Slider(SliderId::DockSize),
                 Control::Slider(SliderId::DockMagnification),
                 Control::Slider(SliderId::DockRevealDelay),
-                Control::Minimize(MinimizeEffect::Genie),
-                Control::Minimize(MinimizeEffect::Scale),
+                Control::Popup(Popup::Minimize),
+                Control::Popup(Popup::DockHide),
+                Control::Popup(Popup::DockDisplays),
+                Control::Popup(Popup::DockApps),
                 Control::ToggleLaunchBounce,
                 Control::ToggleIndicators,
                 Control::ToggleAnimations,
                 Control::ToggleTopScale,
-                Control::DockHide(DockHideMode::Never),
-                Control::DockHide(DockHideMode::Always),
-                Control::DockHide(DockHideMode::WhenCovered),
-                Control::DockDisplays(DockDisplays::Main),
-                Control::DockDisplays(DockDisplays::All),
-                Control::DockApps(DockAppsScope::AllDisplays),
-                Control::DockApps(DockAppsScope::ThisDisplay),
             ] {
                 assert!(controls.contains(&wanted), "{wanted:?} is interactive");
             }
             // What Mako cannot do yet is shown but never hit or focused.
-            assert!(
-                !controls
-                    .iter()
-                    .any(|control| matches!(control, Control::Unavailable(_)))
-            );
-            assert_eq!(dock.segmented.len(), 6);
+            assert!(!controls.iter().any(|control| {
+                matches!(
+                    control,
+                    Control::Unavailable(_)
+                        | Control::Popup(Popup::DockPosition | Popup::TitleBarDoubleClick)
+                )
+            }));
+            assert_eq!(dock.popups.len(), 6);
+            for (id, choices) in [
+                (
+                    Popup::Minimize,
+                    &[MinimizeEffect::Genie, MinimizeEffect::Scale].map(Control::Minimize)[..],
+                ),
+                (
+                    Popup::DockHide,
+                    &[
+                        DockHideMode::Never,
+                        DockHideMode::Always,
+                        DockHideMode::WhenCovered,
+                    ]
+                    .map(Control::DockHide)[..],
+                ),
+                (
+                    Popup::DockDisplays,
+                    &[DockDisplays::Main, DockDisplays::All].map(Control::DockDisplays)[..],
+                ),
+                (
+                    Popup::DockApps,
+                    &[DockAppsScope::AllDisplays, DockAppsScope::ThisDisplay]
+                        .map(Control::DockApps)[..],
+                ),
+            ] {
+                assert_eq!(listed(&dock, id), choices);
+            }
             assert_eq!(
                 dock.toggles.iter().filter(|row| !row.enabled).count(),
                 2,
@@ -1540,29 +1654,15 @@ mod tests {
                     .map(|row| row.rect.y)
                     .unwrap()
             };
-            let hide = dock
-                .segmented
-                .iter()
-                .find(|row| row.label == "Automatically hide the Dock")
-                .unwrap();
+            let hide = dock.popup(Popup::DockHide).unwrap();
+            assert_eq!(hide.label, "Automatically hide the Dock");
             assert!(row_y("Minimize windows into application icon") < hide.rect.y);
             assert!(hide.rect.bottom() <= row_y("Animate opening applications"));
-            assert!(
-                hide.segments
-                    .iter()
-                    .all(|(_, _, rect)| rect.width >= 80.0 * dpi)
-            );
             // The displays rows follow it, still inside the Dock card.
-            let segmented_y = |label: &str| {
-                dock.segmented
-                    .iter()
-                    .find(|row| row.label == label)
-                    .map(|row| row.rect.y)
-                    .unwrap()
-            };
-            assert!(hide.rect.y < segmented_y("Show Dock on"));
-            assert!(segmented_y("Show Dock on") < segmented_y("Show apps from"));
-            assert!(segmented_y("Show apps from") < row_y("Animate opening applications"));
+            let popup_y = |id: Popup| dock.popup(id).unwrap().rect.y;
+            assert!(hide.rect.y < popup_y(Popup::DockDisplays));
+            assert!(popup_y(Popup::DockDisplays) < popup_y(Popup::DockApps));
+            assert!(popup_y(Popup::DockApps) < row_y("Animate opening applications"));
             for &(control, rect) in &dock.controls {
                 assert_eq!(rect.x.fract(), 0.0);
                 assert!(rect.right() <= width as f32);
@@ -1570,12 +1670,10 @@ mod tests {
                     assert_eq!(dock.hit(rect.center_x(), rect.center_y()), Some(control));
                 }
             }
-            // Segments sit inside their track, on the right of the label.
-            for row in &dock.segmented {
-                assert!(row.track.x > row.rect.x + row.rect.width * 0.3);
-                for (_, _, rect) in &row.segments {
-                    assert!(rect.x >= row.track.x && rect.right() <= row.track.right() + 1.0);
-                }
+            // Buttons stay on the right of the label, in the middle of their row.
+            for row in &dock.popups {
+                assert!(row.button.x > row.rect.x + row.rect.width * 0.3);
+                assert!((row.button.center_y() - row.rect.center_y()).abs() <= 1.0);
             }
         }
     }
@@ -1607,17 +1705,11 @@ mod tests {
             let controls: Vec<_> = bar.controls.iter().map(|&(control, _)| control).collect();
             for wanted in [
                 Control::MenuBarShow,
-                Control::MenuBarHide(true),
-                Control::MenuBarHide(false),
-                Control::MenuBarDisplays(false),
-                Control::MenuBarDisplays(true),
-                Control::MenuBarBattery(BatteryDisplayMode::Auto),
-                Control::MenuBarBattery(BatteryDisplayMode::Always),
-                Control::MenuBarBattery(BatteryDisplayMode::Never),
+                Control::Popup(Popup::MenuBarHide),
+                Control::Popup(Popup::MenuBarDisplays),
+                Control::Popup(Popup::MenuBarBattery),
                 Control::MenuBarBatteryPercentage,
-                Control::MenuBarClock(None),
-                Control::MenuBarClock(Some(false)),
-                Control::MenuBarClock(Some(true)),
+                Control::Popup(Popup::MenuBarClock),
                 Control::SpotlightHotkey,
             ] {
                 assert_eq!(
@@ -1634,9 +1726,34 @@ mod tests {
                     assert_eq!(bar.hit(rect.center_x(), rect.center_y()), Some(wanted));
                 }
             }
+            for (id, choices) in [
+                (
+                    Popup::MenuBarHide,
+                    &[true, false].map(Control::MenuBarHide)[..],
+                ),
+                (
+                    Popup::MenuBarDisplays,
+                    &[false, true].map(Control::MenuBarDisplays)[..],
+                ),
+                (
+                    Popup::MenuBarBattery,
+                    &[
+                        BatteryDisplayMode::Auto,
+                        BatteryDisplayMode::Always,
+                        BatteryDisplayMode::Never,
+                    ]
+                    .map(Control::MenuBarBattery)[..],
+                ),
+                (
+                    Popup::MenuBarClock,
+                    &[None, Some(false), Some(true)].map(Control::MenuBarClock)[..],
+                ),
+            ] {
+                assert_eq!(listed(&bar, id), choices);
+            }
             // Every row sits inside its card.
-            for row in &bar.segmented {
-                let (x, y) = (row.track.center_x(), row.track.center_y());
+            for row in &bar.popups {
+                let (x, y) = (row.button.center_x(), row.button.center_y());
                 assert!(
                     bar.cards.iter().any(|(_, card)| card.contains(x, y)),
                     "{} is inside a card",
@@ -1662,14 +1779,8 @@ mod tests {
             );
 
             let general = Layout::new(780, 720, 1.0, 0.0, Page::General, t);
-            let languages: Vec<_> = general
-                .segmented
-                .iter()
-                .flat_map(|row| &row.segments)
-                .map(|&(control, label, _)| (control, label))
-                .collect();
             assert_eq!(
-                languages,
+                general.popup(Popup::Language).unwrap().choices,
                 [
                     (
                         Control::Language(LanguagePreference::Auto),
@@ -1741,34 +1852,66 @@ mod tests {
             Control::MenuBarBatteryPercentage.toggle_state(&appearance),
             Some((false, true))
         );
-        // Segments are not switches.
+        // Choices are not switches.
         assert_eq!(Control::MenuBarClock(None).toggle_state(&appearance), None);
     }
 
+    /// The choices of a row's list.
+    fn listed(layout: &Layout, id: Popup) -> Vec<Control> {
+        let choices = &layout.popup(id).unwrap().choices;
+        choices.iter().map(|&(control, _)| control).collect()
+    }
+
     #[test]
-    fn segments_fill_their_track_with_even_insets() {
+    fn popup_buttons_shrink_around_their_choice_and_are_hit_only_there() {
+        let mut appearance = Appearance::default();
         for scale in [1.0, 1.5, 2.0] {
-            let layout = Layout::new(
-                (782.0 * scale) as u32,
-                (720.0 * scale) as u32,
-                scale,
-                0.0,
-                Page::DesktopDock,
-                ENGLISH,
-            );
-            assert!(!layout.segmented.is_empty());
-            for row in &layout.segmented {
-                for &(_, _, segment) in &row.segments {
-                    let top = segment.y - row.track.y;
-                    let bottom = row.track.bottom() - segment.bottom();
-                    assert!(
-                        (top - bottom).abs() <= 1.0 && top >= 0.0,
-                        "{}: segment sits {top} from the top, {bottom} from the bottom",
-                        row.label
-                    );
-                }
+            let (width, height) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
+            let mut layout = Layout::new(width, height, scale, 0.0, Page::DesktopDock, ENGLISH);
+            let column = layout.popup(Popup::DockHide).unwrap().button;
+            for mode in DockHideMode::ALL {
+                appearance.dock.hide_mode = mode;
+                let fitted = |label: &str| label.len() as f32 * 7.0 * scale;
+                layout.fit_popups(&appearance, fitted);
+                let button = layout.popup(Popup::DockHide).unwrap().button;
+                assert_eq!(button.width, fitted(mode.label(ENGLISH)));
+                assert_eq!(button.right(), column.right(), "kept to the right");
+                assert_eq!(
+                    layout.hit(button.center_x(), button.center_y()),
+                    Some(Control::Popup(Popup::DockHide))
+                );
+                assert_eq!(layout.hit(button.x - 2.0, button.center_y()), None);
             }
+            // Never wider than its column, whatever it says.
+            layout.fit_popups(&appearance, |_| 9000.0);
+            assert_eq!(layout.popup(Popup::DockHide).unwrap().button, column);
         }
+    }
+
+    #[test]
+    fn every_list_has_its_choice_and_dims_when_it_does_not_apply() {
+        let mut appearance = Appearance::default();
+        appearance.dock.displays = DockDisplays::All;
+        let rows: Vec<PopupRow> = [Page::General, Page::DesktopDock, Page::MenuBar]
+            .into_iter()
+            .flat_map(|page| Layout::new(782, 720, 1.0, 0.0, page, ENGLISH).popups)
+            .collect();
+        for row in &rows {
+            assert!(row.chosen(&appearance).is_some(), "{:?}", row.id);
+            assert_eq!(row.dimmed(&appearance), !row.enabled, "{:?}", row.id);
+        }
+        appearance.animations.enabled = false;
+        appearance.dock.displays = DockDisplays::Main;
+        appearance.menu_bar.enabled = false;
+        let live: Vec<_> = rows
+            .iter()
+            .filter(|row| !row.dimmed(&appearance))
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(
+            live,
+            [Popup::Language, Popup::DockHide, Popup::DockDisplays]
+        );
     }
 
     #[test]

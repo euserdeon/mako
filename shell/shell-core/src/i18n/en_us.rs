@@ -306,7 +306,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     language_region: "Language",
     language: "Mako’s language",
     language_hint: "Menus, panels and Mako’s own apps",
-    language_system: "Like Windows",
+    language_system: "Same as Windows",
     // Sliders: their names, the ends of their tracks and their values.
     size: "Size",
     magnification: "Magnification",
