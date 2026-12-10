@@ -11,7 +11,7 @@ use tidal_glass::tidal_glass::{
 };
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_FAILED, WAIT_OBJECT_0,
-    WPARAM,
+    WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
@@ -48,6 +48,7 @@ use windows::core::w;
 
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::display_clock::DisplayClock;
 use crate::dock_capture::CaptureSource;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
@@ -2198,6 +2199,13 @@ fn show_glass_menu_impl(
     ) else {
         return GlassMenuOutcome::Dismissed;
     };
+    // On a display that refreshes at a pace of its own, a frame waits for that and not for the
+    // swap chain, which DWM's clock drives.
+    let clock = DisplayClock::of(monitor_rect);
+    let frame_handle = |chain: HANDLE| clock.as_ref().map_or(chain, DisplayClock::handle);
+    let dcomp_waitable = dcomp_waitable.map(frame_handle);
+    // A display being turned off may stop refreshing: the menu still gets on.
+    let frame_wait_ms = if clock.is_some() { 100 } else { INFINITE };
     runtime.scrub_targets = scrub_targets.to_vec();
     runtime.scrub_current = scrub_current;
     if backdrop.instant_open && !runtime.liquid_droplet {
@@ -2409,6 +2417,9 @@ fn show_glass_menu_impl(
             if parent_anim && let Some(wh) = dcomp_waitable {
                 // The swap chain is asked first, so queued messages never keep a ready frame
                 // waiting.
+                if !frame_slot && let Some(clock) = &clock {
+                    clock.arm();
+                }
                 // SAFETY: `wh` stays valid for the lifetime of the swapchain.
                 if !frame_slot && unsafe { WaitForSingleObject(wh, 0) } == WAIT_OBJECT_0 {
                     frame_slot = true;
@@ -2419,7 +2430,7 @@ fn show_glass_menu_impl(
                     let wait = unsafe {
                         MsgWaitForMultipleObjectsEx(
                             Some(&handles),
-                            INFINITE,
+                            frame_wait_ms,
                             QS_ALLINPUT,
                             MWMO_INPUTAVAILABLE,
                         )
@@ -2427,7 +2438,7 @@ fn show_glass_menu_impl(
                     if wait == WAIT_FAILED {
                         break;
                     }
-                    if wait == WAIT_OBJECT_0 {
+                    if wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT {
                         frame_slot = true;
                     }
                     continue;
@@ -2460,8 +2471,11 @@ fn show_glass_menu_impl(
                 }
             } else if child_anim
                 && !parent_anim
-                && let Some(cwh) = child_wh
+                && let Some(cwh) = child_wh.map(frame_handle)
             {
+                if !child_frame_slot && let Some(clock) = &clock {
+                    clock.arm();
+                }
                 // SAFETY: The submenu's swap chain owns `cwh` while it is open.
                 if !child_frame_slot && unsafe { WaitForSingleObject(cwh, 0) } == WAIT_OBJECT_0 {
                     child_frame_slot = true;
@@ -2471,7 +2485,7 @@ fn show_glass_menu_impl(
                     let wait = unsafe {
                         MsgWaitForMultipleObjectsEx(
                             Some(&handles),
-                            INFINITE,
+                            frame_wait_ms,
                             QS_ALLINPUT,
                             MWMO_INPUTAVAILABLE,
                         )
@@ -2479,7 +2493,7 @@ fn show_glass_menu_impl(
                     if wait == WAIT_FAILED {
                         break;
                     }
-                    if wait == WAIT_OBJECT_0 {
+                    if wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT {
                         child_frame_slot = true;
                     }
                     continue;

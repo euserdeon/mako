@@ -70,6 +70,7 @@ use crate::system_status::{LocalClockNow, MonitorWindowContext};
 use crate::taskbar::{TopBarAppBarGuard, WM_APP_TOPBAR_APPBAR};
 use crate::tracker::to_wide_null;
 use crate::ui_text::{self, Align, TextStyle};
+use crate::window::DwmVsyncPacer;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LUMA_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -85,6 +86,7 @@ pub const MENUBAR_EV_LEAVE: usize = 2;
 pub const MENUBAR_EV_CLICK: usize = 3;
 pub const MENUBAR_EV_LIVE_FRAME: usize = 4;
 pub const MENUBAR_EV_APPBAR_POSCHANGED: usize = 5;
+pub const MENUBAR_EV_TICK: usize = 6;
 
 /// A single screen-space interactive target on the top menu bar used for seamless menu scrubbing.
 #[derive(Debug, Clone, Copy)]
@@ -853,6 +855,9 @@ pub struct MonitorMenuBar {
     gpu: Option<GpuMenuBarPresenter>,
     /// The capture was started for this bar: there is no Dock on its display to share one with.
     own_capture: bool,
+    /// The pace of this bar's own display. The main one's bar moves with the Dock there.
+    clock: Option<DwmVsyncPacer>,
+    last_step: Option<Instant>,
     cpu: Option<CpuLayeredBar>,
     fonts: BarFontSet,
     fg_buf: Vec<u32>,
@@ -964,6 +969,15 @@ impl MonitorMenuBar {
             tag_ptr,
             gpu,
             own_capture: false,
+            clock: (!monitor.is_primary).then(|| {
+                DwmVsyncPacer::new(
+                    notify_hwnd,
+                    WM_APP_MENUBAR_EVENT,
+                    (monitor_idx << 16) | MENUBAR_EV_TICK,
+                    (monitor.hmon_raw != 0).then_some(monitor.hmon_raw),
+                )
+            }),
+            last_step: None,
             cpu,
             fonts: BarFontSet::new(monitor.metrics.dpi_scale),
             fg_buf: vec![0u32; pixels],
@@ -974,6 +988,30 @@ impl MonitorMenuBar {
             peek_dwell_start: None,
             peeking_fullscreen: false,
         })
+    }
+
+    /// A refresh of the bar's own display (`clock`): moves it on, until it is at rest.
+    pub fn tick(&mut self, theme: &DockTheme, battery: BatteryStatus, network: &NetworkStatus) {
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        clock.clear_pending();
+        let now = Instant::now();
+        let dt = self
+            .last_step
+            .map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
+        self.last_step = Some(now);
+        let moving = self.ui.is_animating() && {
+            let moving = self.ui.step(dt.clamp(0.001, 0.05));
+            self.present(theme, battery, network);
+            moving
+        };
+        if !moving {
+            self.last_step = None;
+            if let Some(clock) = &self.clock {
+                clock.set_active(false);
+            }
+        }
     }
 
     pub fn reassert_appbar(&mut self) {
@@ -1579,6 +1617,8 @@ impl TopMenuBarHost {
     }
 
     /// Steps ONLY bars that are actively animating (zero GPU/CPU draws on idle bars during Dock hover!).
+    /// One that keeps the pace of its own display is only set going (`MonitorMenuBar::tick`), and
+    /// does not count as moving here.
     pub fn step_and_present(
         &mut self,
         dt: f32,
@@ -1589,6 +1629,10 @@ impl TopMenuBarHost {
         let mut moving = false;
         for bar in &mut self.bars {
             if bar.ui.is_animating() {
+                if let Some(clock) = &bar.clock {
+                    clock.set_active(true);
+                    continue;
+                }
                 let still = bar.ui.step(dt);
                 bar.present(theme, battery, network);
                 moving |= still;

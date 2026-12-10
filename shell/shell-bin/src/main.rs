@@ -2822,6 +2822,11 @@ mod windows_app {
                         }
                     }
                 }
+                DockWindowEvent::MenuBarTick { monitor_idx } => {
+                    if let Some(bar) = self.top_bar.bars.get_mut(monitor_idx) {
+                        bar.tick(&self.theme, self.battery, &self.network);
+                    }
+                }
                 DockWindowEvent::MenuBarLiveFrame { monitor_idx } => {
                     let mut wake = false;
                     if let Some(bar) = self.top_bar.bars.get_mut(monitor_idx)

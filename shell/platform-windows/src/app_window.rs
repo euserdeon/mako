@@ -512,7 +512,7 @@ impl MakoAppWindow {
                 std::mem::size_of_val(&corner_pref) as u32,
             )
         };
-        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC);
+        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC, 0, None);
         let mut win = Self {
             hwnd,
             min_size: (min_w, min_h),

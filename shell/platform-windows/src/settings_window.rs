@@ -459,7 +459,7 @@ impl SettingsWindow {
                 )
             };
         }
-        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_SETTINGS_VSYNC);
+        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_SETTINGS_VSYNC, 0, None);
         let mut win = Self {
             hwnd,
             settings,

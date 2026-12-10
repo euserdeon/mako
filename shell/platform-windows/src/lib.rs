@@ -17,6 +17,8 @@ mod comp_backdrop;
 #[cfg(windows)]
 pub mod dcomp;
 #[cfg(windows)]
+mod display_clock;
+#[cfg(windows)]
 mod dock_capture;
 #[cfg(windows)]
 pub mod dock_edge;

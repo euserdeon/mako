@@ -865,6 +865,11 @@ impl OverlayRenderer {
         self.glass_captures.first()
     }
 
+    /// Where the overlay's surface is on screen.
+    pub(crate) fn surface_bounds(&self) -> ScreenRect {
+        self.surface_bounds
+    }
+
     /// Where a screen copy is left out under the Dock's glass now (`hole_rect`), if anywhere.
     pub(crate) fn shell_glass_hole(&self) -> Option<ScreenRect> {
         shell_glass_hole(self.pipeline.shell_glass)

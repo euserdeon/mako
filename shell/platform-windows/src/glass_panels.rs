@@ -54,6 +54,7 @@ use crate::glass_menu::{
     WM_APP_DISMISS_POPUP, close_fade_alpha, compute_fade_morph_frame, open_fade_alpha,
     park_foreground_for_next_popup,
 };
+use crate::display_clock::DisplayClock;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
     blend_over, draw_battery_icon, draw_mako_shark_icon, draw_search_icon, draw_wifi_arcs,
@@ -1446,6 +1447,7 @@ unsafe extern "system" fn panel_wnd_proc(
 fn run_frames(
     rt_ptr: *mut PanelRuntime<'_>,
     waitable: Option<HANDLE>,
+    clock: Option<&DisplayClock>,
     open_done: Option<&AtomicBool>,
 ) {
     let started = Instant::now();
@@ -1458,7 +1460,9 @@ fn run_frames(
         (*rt_ptr).fade.is_running()
     };
     // Each frame waits for the swap chain to take one (it wakes on the display's refresh after
-    // a VSync present), as the menus do; input wakes the wait too and is dispatched first.
+    // a VSync present), as the menus do; input wakes the wait too and is dispatched first. On a
+    // display that refreshes at a pace of its own, `clock` is waited for instead.
+    let waitable = waitable.map(|chain| clock.map_or(chain, DisplayClock::handle));
     let mut frame_slot = waitable.is_none();
     'frames: loop {
         // The window procedure only borrows the runtime within `DispatchMessageW`. A queue that
@@ -1489,7 +1493,10 @@ fn run_frames(
         {
             // The swap chain is asked first, so queued messages never keep a ready frame
             // waiting, and a frame comes at least every `FRAME_STALL` whatever it says.
-            // SAFETY: The swap chain owns `handle` for the panel's lifetime.
+            if let Some(clock) = clock {
+                clock.arm();
+            }
+            // SAFETY: The swap chain or the clock owns `handle` for the panel's lifetime.
             frame_slot = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0
                 || last.elapsed() >= FRAME_STALL;
             if !frame_slot {
@@ -1723,6 +1730,7 @@ fn run_glass_panel<'a>(
         PanelPresenter::Shader { shader, .. } => shader.waitable_handle(),
         PanelPresenter::Layered { .. } => None,
     };
+    let clock = DisplayClock::of(monitor_rect);
     // Scrubbing the top bar needs no timer: `scrub_on_move` reads the pointer's moves.
     let timer_ms = controller.wants_timer_ms();
     // A panel whose glass grows in by itself needs no fade in on top.
@@ -1784,13 +1792,13 @@ fn run_glass_panel<'a>(
 
     let mut msg = MSG::default();
     if fades_in {
-        run_frames(rt_ptr, waitable, Some(&done));
+        run_frames(rt_ptr, waitable, clock.as_ref(), Some(&done));
     }
     while !done.load(Ordering::Acquire) {
         // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
         if unsafe { (*rt_ptr).controller.is_animating() || (*rt_ptr).dirty } {
             // A hover, a press or a toggle set the panel moving: play it, then idle again.
-            run_frames(rt_ptr, waitable, Some(&done));
+            run_frames(rt_ptr, waitable, clock.as_ref(), Some(&done));
             continue;
         }
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -1828,7 +1836,7 @@ fn run_glass_panel<'a>(
             },
             None => runtime.fade.closing_from(),
         };
-        run_frames(&raw mut runtime, waitable, None);
+        run_frames(&raw mut runtime, waitable, clock.as_ref(), None);
     }
     if hands_back_foreground {
         // A top-bar panel keeps the foreground in Mako as it closes: the next popup takes it

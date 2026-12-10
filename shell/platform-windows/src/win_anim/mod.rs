@@ -46,6 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::DockLaunchTrace;
+use crate::display_clock::DisplayClock;
 use crate::dock_capture::{CaptureSource, GlassCaptures, intersection};
 use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
 use crate::glass_menu::HighResTimer;
@@ -876,6 +877,8 @@ fn worker_main(
     let mut cache = SnapshotCache::default();
     let pace_timer = HighResTimer::new();
     let frame_period = primary_vsync_period();
+    // The clock of the display the overlay is on, if that is not DWM's, and where it was then.
+    let mut own_clock: (ScreenRect, Option<DisplayClock>) = (ScreenRect::default(), None);
 
     let mut hook_events: Vec<HookEvent> = Vec::with_capacity(64);
     let mut batch_hides: Vec<isize> = Vec::with_capacity(8);
@@ -1303,7 +1306,16 @@ fn worker_main(
                 force_immediate_frame = false;
                 // Draw the frame as it should look when it reaches the screen (the coming
                 // vblank), then wake just after that vblank for the following one.
-                let shown_at = next_vblank(render_now, frame_period);
+                let bounds = renderer.surface_bounds();
+                if own_clock.0 != bounds {
+                    own_clock = (bounds, DisplayClock::of(bounds));
+                }
+                let own_refresh = own_clock.1.as_ref().and_then(|clock| {
+                    clock.arm();
+                    clock.next_after(render_now)
+                });
+                let shown_at =
+                    own_refresh.unwrap_or_else(|| next_vblank(render_now, frame_period));
                 let report = renderer.render_frame(shown_at);
                 dock_icons = report.dock_icons;
                 for raw in report.fired_restores {
@@ -1330,6 +1342,8 @@ fn worker_main(
         } else {
             next_frame_at = None;
             force_immediate_frame = false;
+            // Asked for anew by the next animation: the display may change its rate by then.
+            own_clock = (ScreenRect::default(), None);
             dock_icons.clear();
             renderer.maybe_release_idle_surface(now);
             if now.duration_since(last_stale_evict) >= Duration::from_secs(5) {
