@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use shell_core::i18n::{fill, finder_strings};
 use shell_ports::{DriveVolume, FsEntryRaw, KnownFolderKind};
 
 use crate::tags::TagColor;
@@ -115,80 +116,79 @@ impl FileKind {
             || matches!(ext, "svg" | "csv" | "dockerfile" | "makefile" | "license")
     }
 
-    /// English macOS Finder "Kind" column label.
+    /// macOS Finder "Kind" column label, in the language this process speaks.
     pub fn display_label(self, ext: &str) -> String {
-        match self {
-            Self::Folder => "Folder".to_string(),
-            Self::Drive => "Volume".to_string(),
-            Self::Pdf => "PDF Document".to_string(),
-            Self::Shortcut => "Alias".to_string(),
-            Self::Application => "Application".to_string(),
+        let t = finder_strings();
+        // A format's own name goes into the sentence as its language wants it.
+        let of = |text: &str, format: &str| fill(text, &[&format]);
+        let plain = match self {
+            Self::Folder => t.folder,
+            Self::Drive => t.volume,
+            Self::Pdf => t.pdf_document,
+            Self::Shortcut => t.alias,
+            Self::Application => t.application,
             Self::Image => match ext {
-                "png" => "PNG Image".to_string(),
-                "jpg" | "jpeg" => "JPEG Image".to_string(),
-                "webp" => "WebP Image".to_string(),
-                "gif" => "GIF Image".to_string(),
-                "svg" => "SVG Image".to_string(),
-                "bmp" => "BMP Image".to_string(),
-                "ico" => "Icon Image".to_string(),
-                _ => "Image".to_string(),
+                "png" => return of(t.image_of, "PNG"),
+                "jpg" | "jpeg" => return of(t.image_of, "JPEG"),
+                "webp" => return of(t.image_of, "WebP"),
+                "gif" => return of(t.image_of, "GIF"),
+                "svg" => return of(t.image_of, "SVG"),
+                "bmp" => return of(t.image_of, "BMP"),
+                "ico" => t.icon_image,
+                _ => t.image,
             },
             Self::Audio => match ext {
-                "mp3" => "MP3 Audio".to_string(),
-                "wav" => "WAV Audio".to_string(),
-                "flac" => "FLAC Audio".to_string(),
-                _ => "Audio".to_string(),
+                "mp3" => return of(t.audio_of, "MP3"),
+                "wav" => return of(t.audio_of, "WAV"),
+                "flac" => return of(t.audio_of, "FLAC"),
+                _ => t.audio,
             },
             Self::Video => match ext {
-                "mp4" => "MPEG-4 Movie".to_string(),
-                "mov" => "QuickTime Movie".to_string(),
-                "mkv" => "MKV Video".to_string(),
-                "webm" => "WebM Video".to_string(),
-                _ => "Video".to_string(),
+                "mp4" => return of(t.movie_of, "MPEG-4"),
+                "mov" => return of(t.movie_of, "QuickTime"),
+                "mkv" => return of(t.video_of, "MKV"),
+                "webm" => return of(t.video_of, "WebM"),
+                _ => t.video,
             },
             Self::Code => match ext {
-                "rs" => "Rust Source".to_string(),
-                "toml" => "TOML Document".to_string(),
-                "json" => "JSON Document".to_string(),
-                "ts" | "tsx" => "TypeScript Source".to_string(),
-                "js" | "jsx" => "JavaScript Source".to_string(),
-                "py" => "Python Script".to_string(),
-                "c" | "h" => "C Source".to_string(),
-                "cpp" | "hpp" => "C++ Source".to_string(),
-                "html" => "HTML Document".to_string(),
-                "css" | "scss" => "Stylesheet".to_string(),
-                "ps1" => "PowerShell Script".to_string(),
-                "sh" => "Shell Script".to_string(),
-                _ => "Source Code".to_string(),
+                "rs" => return of(t.source_of, "Rust"),
+                "toml" => return of(t.document_of, "TOML"),
+                "json" => return of(t.document_of, "JSON"),
+                "ts" | "tsx" => return of(t.source_of, "TypeScript"),
+                "js" | "jsx" => return of(t.source_of, "JavaScript"),
+                "py" => return of(t.script_of, "Python"),
+                "c" | "h" => return of(t.source_of, "C"),
+                "cpp" | "hpp" => return of(t.source_of, "C++"),
+                "html" => return of(t.document_of, "HTML"),
+                "css" | "scss" => t.stylesheet,
+                "ps1" => return of(t.script_of, "PowerShell"),
+                "sh" => return of(t.script_of, "Shell"),
+                _ => t.source_code,
             },
             Self::Archive => match ext {
-                "zip" => "ZIP Archive".to_string(),
-                "7z" => "7-Zip Archive".to_string(),
-                "rar" => "RAR Archive".to_string(),
-                "tar" | "gz" | "xz" | "zst" => "Compressed Archive".to_string(),
-                "iso" => "Disk Image".to_string(),
-                _ => "Archive".to_string(),
+                "zip" => return of(t.archive_of, "ZIP"),
+                "7z" => return of(t.archive_of, "7-Zip"),
+                "rar" => return of(t.archive_of, "RAR"),
+                "tar" | "gz" | "xz" | "zst" => t.compressed_archive,
+                "iso" => t.disk_image,
+                _ => t.archive,
             },
             Self::Document => match ext {
-                "doc" | "docx" => "Word Document".to_string(),
-                "xls" | "xlsx" => "Spreadsheet".to_string(),
-                "csv" => "CSV Document".to_string(),
-                "ppt" | "pptx" => "Presentation".to_string(),
-                _ => "Document".to_string(),
+                "doc" | "docx" => return of(t.document_of, "Word"),
+                "xls" | "xlsx" => t.spreadsheet,
+                "csv" => return of(t.document_of, "CSV"),
+                "ppt" | "pptx" => t.presentation,
+                _ => t.document,
             },
             Self::Text => match ext {
-                "md" | "markdown" => "Markdown Document".to_string(),
-                "log" => "Log File".to_string(),
-                _ => "Plain Text".to_string(),
+                "md" | "markdown" => return of(t.document_of, "Markdown"),
+                "log" => t.log_file,
+                _ => t.plain_text,
             },
-            Self::Unknown => {
-                if ext.is_empty() {
-                    "Document".to_string()
-                } else {
-                    format!("{} File", ext.to_ascii_uppercase())
-                }
-            }
-        }
+            Self::Unknown if ext.is_empty() => t.document,
+            Self::Unknown => return of(t.file_of, &ext.to_ascii_uppercase()),
+        };
+        plain.to_string()
     }
 }
 
@@ -287,11 +287,11 @@ impl FileEntry {
             extension: String::new(),
             kind: FileKind::Drive,
             kind_label: if vol.is_removable {
-                "Removable Volume".to_string()
+                finder_strings().removable_volume.to_string()
             } else if vol.is_network {
-                "Network Volume".to_string()
+                finder_strings().network_volume.to_string()
             } else {
-                "Local Volume".to_string()
+                finder_strings().local_volume.to_string()
             },
             folder_glyph: SpecialFolderGlyph::Generic,
             tags: Vec::new(),
@@ -347,11 +347,11 @@ impl FinderLocation {
     pub fn title(&self) -> String {
         match self {
             Self::Directory(path) => directory_display_title(path),
-            Self::Recents => "Recents".to_string(),
-            Self::Applications => "Applications".to_string(),
-            Self::ThisPc => "This PC".to_string(),
+            Self::Recents => finder_strings().recents.to_string(),
+            Self::Applications => finder_strings().applications.to_string(),
+            Self::ThisPc => finder_strings().this_pc.to_string(),
             Self::Tag(color) => color.label().to_string(),
-            Self::Search { query, .. } => format!("Search: \"{query}\""),
+            Self::Search { query, .. } => fill(finder_strings().search_title, &[query]),
         }
     }
 
@@ -379,7 +379,7 @@ pub fn directory_display_title(path: &Path) -> String {
     let s = path.to_string_lossy();
     let trimmed = s.trim_end_matches(['\\', '/']);
     if trimmed.len() == 2 && trimmed.ends_with(':') {
-        return format!("Drive ({trimmed})");
+        return fill(finder_strings().drive_title, &[&trimmed]);
     }
     if trimmed.is_empty() {
         "/".to_string()

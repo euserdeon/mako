@@ -75,6 +75,8 @@ pub mod system_status;
 #[cfg(windows)]
 pub mod taskbar;
 #[cfg(all(test, windows))]
+mod finder_snapshot;
+#[cfg(all(test, windows))]
 mod test_png;
 #[cfg(windows)]
 pub mod tracker;
@@ -180,7 +182,7 @@ pub use taskbar::{
 #[cfg(windows)]
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
-    spawn_notify_calendar, spawn_notify_settings, spawn_open_calendar, spawn_open_or_launch_finder,
+    spawn_notify_calendar, spawn_notify_finder_language, spawn_notify_settings, spawn_open_calendar, spawn_open_or_launch_finder,
     spawn_open_settings,
 };
 #[cfg(windows)]

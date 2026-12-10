@@ -13,6 +13,7 @@ use finder_core::{
 use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
 };
+use shell_core::i18n::{fill, finder_strings};
 use shell_ui::RectF;
 
 use crate::hit_test::{FinderHitTarget, hit_test};
@@ -952,7 +953,7 @@ impl FinderController {
                         let tab = self.model.active_tab_mut();
                         tab.is_loading = false;
                         tab.loading_message = None;
-                        tab.load_error = Some("Connection canceled by user.".to_string());
+                        tab.load_error = Some(finder_strings().connection_canceled.to_string());
                         self.recompute_layout();
                         self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
                     }
@@ -1142,7 +1143,7 @@ impl FinderController {
                         let tab = self.model.active_tab_mut();
                         tab.is_loading = false;
                         tab.loading_message = None;
-                        tab.load_error = Some("Connection canceled by user.".to_string());
+                        tab.load_error = Some(finder_strings().connection_canceled.to_string());
                         self.recompute_layout();
                         self.mark_dirty(DirtyRegion::CONTENT.union(DirtyRegion::STATUS));
                     }
@@ -1622,14 +1623,14 @@ impl FinderController {
             if is_network {
                 let target_name = net_label.unwrap_or_else(|| loc.title());
                 self.model.active_tab_mut().loading_message =
-                    Some(format!("Connecting to {target_name}..."));
+                    Some(fill(finder_strings().connecting_to, &[&target_name]));
                 if let Some(dir) = loc.as_dir_path() {
                     self.model
                         .set_drive_state(dir, DriveConnectionState::Connecting);
                 }
             } else {
                 self.model.active_tab_mut().loading_message =
-                    Some(format!("Opening {}...", loc.title()));
+                    Some(fill(finder_strings().opening_place, &[&loc.title()]));
             }
             self.content_scroll.jump_to(0.0);
             self.miller_scroll_x.jump_to(0.0);
@@ -1704,9 +1705,12 @@ impl FinderController {
         tab.entries.clear();
         tab.visible_indices.clear();
         tab.loading_message = Some(if is_network {
-            format!("Connecting to {}...", net_label.unwrap_or_else(|| loc.title()))
+            fill(
+                finder_strings().connecting_to,
+                &[&net_label.unwrap_or_else(|| loc.title())],
+            )
         } else {
-            format!("Loading {}...", loc.title())
+            fill(finder_strings().loading_place, &[&loc.title()])
         });
         if is_network && let Some(dir) = location.as_dir_path() {
             self.model

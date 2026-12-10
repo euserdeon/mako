@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use shell_core::CoreError;
+use shell_core::i18n::finder_strings;
 
 /// The seven classic macOS Finder sidebar tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -30,15 +31,17 @@ impl TagColor {
         Self::Gray,
     ];
 
-    pub const fn label(self) -> &'static str {
+    /// The tag's name, in the language this process speaks.
+    pub fn label(self) -> &'static str {
+        let t = finder_strings();
         match self {
-            Self::Red => "Red",
-            Self::Orange => "Orange",
-            Self::Yellow => "Yellow",
-            Self::Green => "Green",
-            Self::Blue => "Blue",
-            Self::Purple => "Purple",
-            Self::Gray => "Gray",
+            Self::Red => t.red,
+            Self::Orange => t.orange,
+            Self::Yellow => t.yellow,
+            Self::Green => t.green,
+            Self::Blue => t.blue,
+            Self::Purple => t.purple,
+            Self::Gray => t.gray,
         }
     }
 

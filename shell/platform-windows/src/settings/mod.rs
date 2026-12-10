@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use finder_render::primitives::Canvas;
 use mako_chrome::{ChromeAction, ChromeAnimation};
+use shell_core::i18n::{SettingsStrings, settings_strings};
 use shell_core::{Appearance, DockConfig, GlassProfile, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
@@ -30,7 +31,7 @@ use crate::app_window::windows_apps_use_dark_theme;
 use crate::settings_window::{
     SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
 };
-use crate::primary_monitor_metrics;
+use crate::{primary_monitor_metrics, system_ui_language};
 
 use self::layout::{
     Control, Layout, MinimizeEffect, NavButton, Page, SliderId, WindowButton, switch,
@@ -194,6 +195,11 @@ fn save_appearance(config_path: &Path, appearance: Appearance) {
     }
 }
 
+/// What Settings says with `appearance`'s language.
+fn strings_for(appearance: &Appearance) -> &'static SettingsStrings {
+    settings_strings(appearance.menu_bar.language.resolve(system_ui_language()))
+}
+
 /// Runs the Settings app on the calling thread until its window closes.
 pub fn run_settings_app() -> Result<(), PortError> {
     let config_path = default_dock_config_path();
@@ -222,7 +228,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         scene: Scene::new(&Win32FontSource.load_ui_fonts()),
         page: Page::default(),
         history: PageHistory::default(),
-        layout: Layout::new(size.0, size.1, size.2, 0.0, Page::default()),
+        layout: Layout::new(size.0, size.1, size.2, 0.0, Page::default(), strings_for(&appearance)),
         view: View {
             appearance,
             os_dark,
@@ -497,9 +503,16 @@ impl SettingsApp {
         if self.view.appearance != appearance {
             let chrome = self.view.appearance.accent != appearance.accent
                 || self.view.appearance.interface != appearance.interface;
+            let language = self.view.appearance.menu_bar.language != appearance.menu_bar.language;
             self.view.appearance = appearance;
-            self.damage
-                .mark(if chrome { Damage::Full } else { Damage::Pane });
+            if language {
+                self.update_layout(self.layout.scroll);
+            }
+            self.damage.mark(if chrome || language {
+                Damage::Full
+            } else {
+                Damage::Pane
+            });
         }
     }
 
@@ -588,7 +601,7 @@ impl SettingsApp {
                     !appearance.menu_bar.show_battery_percentage;
             }
             Control::MenuBarClock(format) => appearance.menu_bar.clock_24h = format,
-            Control::MenuBarLanguage(language) => appearance.menu_bar.language = language,
+            Control::Language(language) => appearance.menu_bar.language = language,
             Control::SpotlightHotkey => {
                 appearance.menu_bar.search_hotkey_enabled =
                     !appearance.menu_bar.search_hotkey_enabled;
@@ -670,7 +683,14 @@ impl SettingsApp {
 
     fn update_layout(&mut self, scroll: f32) {
         let (w, h, dpi) = self.size;
-        self.layout = Layout::new(w, h, dpi, scroll, self.page);
+        self.layout = Layout::new(
+            w,
+            h,
+            dpi,
+            scroll,
+            self.page,
+            strings_for(&self.view.appearance),
+        );
         self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
     }
 
@@ -1087,6 +1107,9 @@ impl SettingsWindowHandler for SettingsApp {
 mod tests {
     use super::scene::{SidebarMotion, SwitchMotion};
     use super::*;
+    use shell_core::i18n::en_us::SETTINGS;
+
+    const ENGLISH: &SettingsStrings = &SETTINGS;
 
     #[test]
     fn liquid_knob_pops_stretches_with_speed_and_settles_solid() {
@@ -1129,6 +1152,7 @@ mod tests {
 
     /// Renders Settings offscreen to PNGs for visual review (no window is created):
     /// `MAKO_SETTINGS_SNAPSHOT_DIR=<dir> cargo test -p platform-windows settings_snapshot -- --ignored`
+    /// `MAKO_SETTINGS_SNAPSHOT_LANG=pt-BR` draws them in another language.
     #[test]
     #[ignore = "writes PNG snapshots for manual review"]
     fn settings_snapshot() {
@@ -1136,6 +1160,11 @@ mod tests {
             return;
         };
         std::fs::create_dir_all(&dir).unwrap();
+        let lang = std::env::var("MAKO_SETTINGS_SNAPSHOT_LANG").map_or_else(
+            |_| shell_core::Language::default(),
+            |tag| shell_core::Language::from_locale_tag(&tag),
+        );
+        let strings = settings_strings(lang);
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
         for (name, interface, scale, scroll, sliding, page) in [
             (
@@ -1195,6 +1224,22 @@ mod tests {
                 Page::DesktopDock,
             ),
             (
+                "general-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                0.0,
+                false,
+                Page::General,
+            ),
+            (
+                "general-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                0.0,
+                false,
+                Page::General,
+            ),
+            (
                 "menubar-dark",
                 shell_core::InterfaceTheme::Dark,
                 1.0,
@@ -1244,12 +1289,13 @@ mod tests {
             ),
         ] {
             let (w, h) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
-            let mut layout = Layout::new(w, h, scale, 0.0, page);
-            layout = Layout::new(w, h, scale, scroll.min(layout.max_scroll), page);
+            let mut layout = Layout::new(w, h, scale, 0.0, page, strings);
+            layout = Layout::new(w, h, scale, scroll.min(layout.max_scroll), page, strings);
             let mut appearance = Appearance {
                 interface,
                 ..Appearance::default()
             };
+            appearance.menu_bar.language = lang.into();
             // The dock "sliding" shots also catch a switch mid-flip (glass), a hovered off
             // switch and live history on the toolbar pill.
             let dock_motion = sliding && page == Page::DesktopDock;
@@ -1497,8 +1543,8 @@ mod tests {
     #[test]
     fn sidebar_selection_glides_to_the_new_page_and_settles() {
         let (w, h, dpi) = (782, 720, 1.0);
-        let appearance_page = Layout::new(w, h, dpi, 0.0, Page::Appearance);
-        let dock_page = Layout::new(w, h, dpi, 0.0, Page::DesktopDock);
+        let appearance_page = Layout::new(w, h, dpi, 0.0, Page::Appearance, ENGLISH);
+        let dock_page = Layout::new(w, h, dpi, 0.0, Page::DesktopDock, ENGLISH);
         let from = SidebarPhysics::row_center(&appearance_page, Page::Appearance).unwrap();
         let to = SidebarPhysics::row_center(&dock_page, Page::DesktopDock).unwrap();
 
@@ -1528,7 +1574,7 @@ mod tests {
 
     #[test]
     fn sidebar_hover_fades_in_on_its_row_and_out_on_leave() {
-        let layout = Layout::new(782, 720, 1.0, 0.0, Page::Appearance);
+        let layout = Layout::new(782, 720, 1.0, 0.0, Page::Appearance, ENGLISH);
         let dock_row = SidebarPhysics::row_center(&layout, Page::DesktopDock).unwrap();
         let mut physics = SidebarPhysics::default();
         let start = Instant::now();

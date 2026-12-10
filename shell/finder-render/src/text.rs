@@ -42,6 +42,8 @@ pub struct TextEngine {
     cache: HashMap<GlyphKey, CachedGlyph>,
     /// Gentle stem-darkening gamma LUT for crisp macOS-like legibility on dark & light backgrounds.
     gamma_lut: [u8; 256],
+    /// The texts cut to fit, while a test watches them.
+    cut: Option<Vec<String>>,
 }
 
 impl Default for TextEngine {
@@ -80,6 +82,7 @@ impl TextEngine {
             mono,
             cache: HashMap::with_capacity(512),
             gamma_lut,
+            cut: None,
         }
     }
 
@@ -321,10 +324,24 @@ impl TextEngine {
         );
     }
 
+    /// From here on, keeps the texts that had to be cut to fit: a test reads them to find the
+    /// labels a translation made too long.
+    pub fn watch_cut(&mut self) {
+        self.cut = Some(Vec::new());
+    }
+
+    /// The texts cut since the last call, when they are being watched.
+    pub fn take_cut(&mut self) -> Vec<String> {
+        self.cut.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     /// Truncates `text` to fit within `max_width`, appending `"…"` if truncated.
     pub fn ellipsize(&mut self, text: &str, face: FontFace, size_px: f32, max_width: f32) -> String {
         if self.measure_width(text, face, size_px) <= max_width {
             return text.to_string();
+        }
+        if let Some(cut) = &mut self.cut {
+            cut.push(text.to_string());
         }
         let ellipsis = "...";
         let ell_w = self.measure_width(ellipsis, face, size_px);

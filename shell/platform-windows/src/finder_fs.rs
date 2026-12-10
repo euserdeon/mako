@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use shell_core::i18n::{fill, finder_strings};
 use shell_core::IconBitmap;
 use shell_ports::{
     ClipboardFiles, DriveVolume, FileIconPort, FilesystemPort, FsEntryRaw, KnownFolderKind,
@@ -375,13 +376,13 @@ impl FilesystemPort for Win32Filesystem {
             let display_name = if !label.is_empty() {
                 format!("{label} ({letter})")
             } else if drive_type == DRIVE_REMOVABLE_TYPE {
-                format!("Removable Disk ({letter})")
+                fill(finder_strings().removable_disk, &[&letter])
             } else if is_network {
-                format!("Network Drive ({letter})")
+                fill(finder_strings().network_drive, &[&letter])
             } else if is_optical {
-                format!("Optical Drive ({letter})")
+                fill(finder_strings().optical_drive, &[&letter])
             } else {
-                format!("Local Disk ({letter})")
+                fill(finder_strings().local_disk, &[&letter])
             };
 
             drives.push(DriveVolume {
@@ -584,7 +585,7 @@ impl FilesystemPort for Win32Filesystem {
 
     fn create_folder(&self, parent: &Path, name: &str) -> Result<PathBuf, PortError> {
         let base = if name.trim().is_empty() {
-            "Untitled Folder"
+            finder_strings().untitled_folder
         } else {
             name.trim()
         };

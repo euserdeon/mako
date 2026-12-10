@@ -5,6 +5,7 @@
 //! Pure logic: the host feeds what it knows (pointer, windows, menus) with the time, and gets
 //! back whether the Dock shows and when to ask again. Nothing here polls or keeps a timer.
 
+use crate::i18n::SettingsStrings;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -27,11 +28,11 @@ pub enum DockHideMode {
 impl DockHideMode {
     pub const ALL: [Self; 3] = [Self::Never, Self::Always, Self::WhenCovered];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::Never => "Never",
-            Self::Always => "Always",
-            Self::WhenCovered => "When Covered",
+            Self::Never => t.never,
+            Self::Always => t.always,
+            Self::WhenCovered => t.when_covered,
         }
     }
 

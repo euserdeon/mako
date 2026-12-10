@@ -7,6 +7,7 @@ use finder_render::{
     text::{FontFace, TextEngine},
 };
 use mako_chrome::TrafficLightRasterCache;
+use shell_core::i18n::{Language, SettingsStrings, settings_strings};
 use shell_core::{
     AccentColor, Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect,
 };
@@ -72,6 +73,8 @@ pub(super) struct Scene {
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(SidebarGlyph, u32), Vec<u8>>,
     lake: IconBitmap,
+    /// What Settings says, as the layout being drawn has it.
+    strings: &'static SettingsStrings,
 }
 
 impl Scene {
@@ -82,6 +85,7 @@ impl Scene {
             traffic_cache: TrafficLightRasterCache::new(),
             glyphs: HashMap::new(),
             lake: lake_preview(),
+            strings: settings_strings(Language::default()),
         }
     }
 
@@ -93,6 +97,7 @@ impl Scene {
         backdrop: bool,
         damage: ScreenRect,
     ) {
+        self.strings = layout.strings;
         let dark = view.appearance.interface.dark(view.os_dark);
         let finder = if dark {
             FinderTheme::dark()
@@ -200,7 +205,7 @@ impl Scene {
         if !layout.compact {
             self.text.draw_text_in_rect(
                 canvas,
-                "Search",
+                self.strings.search,
                 RectF::new(
                     search.x + (29.0 * s).round(),
                     search.y,
@@ -378,7 +383,7 @@ impl Scene {
             {
                 continue;
             }
-            let standalone = matches!(*title, "Appearance" | "Liquid Glass");
+            let standalone = [self.strings.appearance, self.strings.liquid_glass].contains(title);
             self.text.draw_text_in_rect(
                 &mut content,
                 title,
@@ -391,11 +396,11 @@ impl Scene {
                 ((if standalone { 14.0 } else { 13.0 }) * s).round(),
                 palette.primary,
             );
-            if *title == "Material" && rect.width >= 280.0 * s {
+            if *title == self.strings.material && rect.width >= 280.0 * s {
                 let note = if view.dock_has_optics {
-                    "Applied live to the Dock and menus"
+                    self.strings.material_live
                 } else {
-                    "Tint preview only"
+                    self.strings.material_preview
                 };
                 self.text.draw_text_right(
                     &mut content,
@@ -544,7 +549,7 @@ impl Scene {
         );
         self.text.draw_text_in_rect(
             canvas,
-            layout.page.title(),
+            layout.page.title(self.strings),
             layout.title,
             FontFace::Semibold,
             (17.0 * s).round(),
@@ -588,7 +593,7 @@ impl Scene {
         );
         self.text.draw_text_centered(
             canvas,
-            theme.label(),
+            theme.label(self.strings),
             choice.label,
             if selected {
                 FontFace::Semibold
@@ -674,7 +679,7 @@ impl Scene {
             );
             self.text.draw_text_in_rect(
                 canvas,
-                "Search",
+                self.strings.search,
                 RectF::new(
                     address.x + 22.0 * s,
                     top,
@@ -696,7 +701,7 @@ impl Scene {
             canvas.fill_rounded_rect(caption, 7.0 * s, surface);
             self.text.draw_text_in_rect(
                 canvas,
-                "Emerald Bay, Lake Tahoe",
+                self.strings.hero_caption,
                 RectF::new(
                     caption.x + 7.0 * s,
                     caption.y,
@@ -811,7 +816,7 @@ impl Scene {
         );
         self.text.draw_text_centered(
             canvas,
-            mode.label(),
+            mode.label(self.strings),
             choice.label,
             if selected {
                 FontFace::Semibold
@@ -840,7 +845,7 @@ impl Scene {
         let focused = view.focused && view.keyboard_focus == Some(control);
         let (label, selected) = match control {
             Control::Preset(preset) => (
-                preset.label(),
+                preset.label(self.strings),
                 preset.apply(view.appearance.glass) == view.appearance.glass,
             ),
             Control::Reset => {
@@ -862,7 +867,7 @@ impl Scene {
                 }
                 self.text.draw_text_centered(
                     canvas,
-                    "Reset",
+                    self.strings.reset,
                     rect,
                     FontFace::Regular,
                     (12.0 * s).round(),
@@ -963,8 +968,7 @@ impl Scene {
                 .iter()
                 .any(|(control, _, _)| matches!(control, Control::DockApps(_)))
                 && view.appearance.dock.displays == shell_core::DockDisplays::Main
-            // The bar's own options only matter while it shows (its language also names the
-            // Dock's menus, so that row stays lit).
+            // The bar's own options only matter while it shows.
             || row.segments.iter().any(|(control, _, _)| {
                 matches!(
                     control,
@@ -1006,7 +1010,7 @@ impl Scene {
             Control::MenuBarDisplays(all) => bar.multi_monitor == all,
             Control::MenuBarBattery(mode) => bar.show_battery == mode,
             Control::MenuBarClock(format) => bar.clock_24h == format,
-            Control::MenuBarLanguage(language) => bar.language == language,
+            Control::Language(language) => bar.language == language,
             _ => false,
         };
         let segments: Vec<Segment<'_>> = row
@@ -1055,7 +1059,7 @@ impl Scene {
         );
         self.text.draw_text_right(
             canvas,
-            current.label(),
+            current.label(self.strings),
             RectF::new(
                 row.row.right() - (74.0 * s).round(),
                 row.row.y,
@@ -1208,7 +1212,7 @@ impl Scene {
         );
         self.text.draw_text_in_rect(
             canvas,
-            row.id.label(),
+            row.id.label(self.strings),
             label,
             FontFace::Regular,
             (13.0 * s).round(),
@@ -1227,7 +1231,7 @@ impl Scene {
             track.width,
             rail_h,
         );
-        let (low, high) = row.id.captions();
+        let (low, high) = row.id.captions(self.strings);
         let caption = RectF::new(rail.x, rail.bottom() + 9.0 * s, rail.width, 15.0 * s);
         let caption_color = fade(with_alpha(palette.secondary, 0.9));
         self.text.draw_text_in_rect(
@@ -1309,7 +1313,7 @@ impl Scene {
             with_alpha(0xFF_FFFFFF, 0.55 - 0.25 * liquid),
             with_alpha(0xFF_000000, 0.14 * solid + 0.04),
         );
-        let text = row.id.value_text(&view.appearance, view.os_dark);
+        let text = row.id.value_text(&view.appearance, view.os_dark, self.strings);
         self.text.draw_text_right(
             canvas,
             &text,
@@ -1595,8 +1599,63 @@ fn draw_thumbnail_ring(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shell_core::i18n::en_us::SETTINGS;
+
+    const ENGLISH: &SettingsStrings = &SETTINGS;
     use crate::app_kit::paint::adaptive_veil;
     use mako_chrome::ChromeAnimSnapshot;
+
+    #[test]
+    fn every_label_fits_in_every_language() {
+        use crate::finder_fonts::Win32FontSource;
+        use shell_ports::FontSourcePort;
+
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        scene.text.watch_cut();
+        let mut cut = Vec::new();
+        // Tall enough for a whole pane at once.
+        let (width, height) = (782u32, 1400u32);
+        let mut frame = vec![0u32; (width * height) as usize];
+        for lang in Language::ALL {
+            for page in [
+                Page::General,
+                Page::Appearance,
+                Page::DesktopDock,
+                Page::MenuBar,
+            ] {
+                let layout =
+                    Layout::new(width, height, 1.0, 0.0, page, settings_strings(lang));
+                assert_eq!(layout.max_scroll, 0.0, "all of {page:?} is drawn");
+                // Selected segments are bolder, so wider: each one is tried.
+                for choice in 0..3 {
+                    let mut view = View::default();
+                    let appearance = &mut view.appearance;
+                    for row in &layout.segmented {
+                        match row.segments[choice.min(row.segments.len() - 1)].0 {
+                            Control::Language(v) => appearance.menu_bar.language = v,
+                            Control::DockHide(v) => appearance.dock.hide_mode = v,
+                            Control::DockDisplays(v) => appearance.dock.displays = v,
+                            Control::DockApps(v) => appearance.dock.apps_scope = v,
+                            Control::MenuBarHide(v) => appearance.menu_bar.auto_hide_fullscreen = v,
+                            Control::MenuBarDisplays(v) => appearance.menu_bar.multi_monitor = v,
+                            Control::MenuBarBattery(v) => appearance.menu_bar.show_battery = v,
+                            Control::MenuBarClock(v) => appearance.menu_bar.clock_24h = v,
+                            _ => {}
+                        }
+                    }
+                    scene.draw(
+                        &mut Canvas::new(&mut frame, width as usize, height as usize),
+                        &layout,
+                        &view,
+                        true,
+                        ScreenRect::new(0, 0, width as i32, height as i32),
+                    );
+                    cut.extend(scene.text.take_cut().into_iter().map(|text| (lang, page, text)));
+                }
+            }
+        }
+        assert!(cut.is_empty(), "too long for their place: {cut:?}");
+    }
 
     #[test]
     fn sidebar_veil_thickens_only_where_the_wallpaper_fights_the_theme() {
@@ -1635,7 +1694,7 @@ mod tests {
     fn sidebar_search_stays_legible_over_black_and_white_in_both_layouts() {
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
         for width in [500, 780] {
-            let layout = Layout::new(width, 720, 1.0, 0.0, Page::Appearance);
+            let layout = Layout::new(width, 720, 1.0, 0.0, Page::Appearance, ENGLISH);
             let search = layout.search;
             for dark in [false, true] {
                 let theme = if dark {
@@ -1697,7 +1756,7 @@ mod tests {
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             for interface in [InterfaceTheme::Light, InterfaceTheme::Dark] {
                 let (w, h) = ((780.0 * dpi) as u32, (720.0 * dpi) as u32);
-                let layout = Layout::new(w, h, dpi, 0.0, Page::Appearance);
+                let layout = Layout::new(w, h, dpi, 0.0, Page::Appearance, ENGLISH);
                 let mut view = View {
                     focused: true,
                     dock_has_optics: true,

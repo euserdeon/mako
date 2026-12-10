@@ -1195,7 +1195,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         }
         CMD_HELP_SHORTCUTS => {
             let lines = vec![
-                (s.mako_search.to_string(), "Alt + Space".to_string()),
+                (s.mako_search.to_string(), format!("Alt + {}", s.key_space)),
                 (s.quit_mako_restore.to_string(), "Ctrl + Alt + Shift + F11".to_string()),
                 (s.close_window.to_string(), "Alt + F4 / Ctrl + W".to_string()),
                 (s.new_finder_window.to_string(), "Ctrl + N".to_string()),

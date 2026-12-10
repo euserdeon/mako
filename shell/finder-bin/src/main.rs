@@ -45,9 +45,13 @@ mod windows_finder {
         FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
         SingleInstanceGuard, Win32DirWatcher, Win32FileIconProvider, Win32Filesystem,
         Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2, finder_vk,
-        local_utc_offset_secs, primary_monitor_metrics, windows_apps_use_dark_theme,
+        local_utc_offset_secs, primary_monitor_metrics, system_ui_language, windows_apps_use_dark_theme,
     };
-    use shell_core::{Appearance, DockConfig, IconBitmap, ScreenRect};
+    use shell_core::i18n::{fill, finder_strings};
+    use shell_core::{
+        Appearance, DockConfig, IconBitmap, Language, LanguagePreference, ScreenRect,
+        set_active_language,
+    };
     use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
     use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind, PortError};
 
@@ -121,6 +125,46 @@ mod windows_finder {
         Some((dock_cfg.appearance(), windows_apps_use_dark_theme()))
     }
 
+    /// The language chosen for Mako in Settings (`dock.json`).
+    fn chosen_language(base_dir: &Path) -> Language {
+        load_global_dock_glass(base_dir)
+            .map_or_else(LanguagePreference::default, |(appearance, _)| {
+                appearance.menu_bar.language
+            })
+            .resolve(system_ui_language())
+    }
+
+    fn window_title(model: &FinderModel) -> String {
+        fill(finder_strings().window_title, &[&model.active_tab().title()])
+    }
+
+    /// The user's own folders, each by its name in the language Finder is in.
+    fn discover_known_folders(fs: &Win32Filesystem) -> Vec<(KnownFolderKind, String, PathBuf)> {
+        let t = finder_strings();
+        [
+            (KnownFolderKind::Desktop, t.desktop),
+            (KnownFolderKind::Documents, t.documents),
+            (KnownFolderKind::Downloads, t.downloads),
+            (KnownFolderKind::Pictures, t.pictures),
+            (KnownFolderKind::Music, t.music),
+            (KnownFolderKind::Videos, t.videos),
+            (KnownFolderKind::Home, t.home),
+            (KnownFolderKind::OneDrive, "OneDrive"),
+        ]
+        .into_iter()
+        .filter_map(|(kind, name)| {
+            let path = fs.known_folder_path(kind)?;
+            // Home goes by the user's name.
+            let own = path.file_name().and_then(|n| n.to_str());
+            let label = match kind {
+                KnownFolderKind::Home => own.unwrap_or(name),
+                _ => name,
+            };
+            Some((kind, label.to_string(), path))
+        })
+        .collect()
+    }
+
     fn now_local_datetime(utc_offset_secs: i32) -> LocalDateTime {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -137,13 +181,13 @@ mod windows_finder {
             || lower.contains("0x8007003b")
             || lower.contains("0x800704b3")
         {
-            format!("{title} is currently disconnected or unreachable.")
+            fill(finder_strings().unreachable, &[&title])
         } else if lower.contains("access is denied") || lower.contains("0x80070005") {
-            format!("Access to {title} was denied.")
+            fill(finder_strings().access_denied, &[&title])
         } else if lower.contains("0x80070003") || lower.contains("path not found") {
-            format!("{title} could not be found or is offline.")
+            fill(finder_strings().not_found, &[&title])
         } else {
-            format!("Could not open {title}. Check connection and try again.")
+            fill(finder_strings().could_not_open, &[&title])
         }
     }
 
@@ -536,10 +580,10 @@ mod windows_finder {
                                 }
                             }
                             FsJob::CreateFolder { parent } => {
-                                let res = fs.create_folder(&parent, "Untitled Folder");
+                                let res = fs.create_folder(&parent, finder_strings().untitled_folder);
                                 let (created_folder, notice) = match res {
                                     Ok(p) => (Some(p), None),
-                                    Err(e) => (None, Some(format!("Create folder failed: {e}"))),
+                                    Err(e) => (None, Some(fill(finder_strings().create_folder_failed, &[&e]))),
                                 };
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
                                     renamed: None,
@@ -552,7 +596,7 @@ mod windows_finder {
                                 let res = fs.rename_item(&from, &new_name);
                                 let (renamed, notice) = match res {
                                     Ok(to) => (Some((from, to)), None),
-                                    Err(e) => (None, Some(format!("Rename failed: {e}"))),
+                                    Err(e) => (None, Some(fill(finder_strings().rename_failed, &[&e]))),
                                 };
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
                                     renamed,
@@ -565,7 +609,7 @@ mod windows_finder {
                                 let notice = fs
                                     .copy_items(&sources, &dst_dir)
                                     .err()
-                                    .map(|e| format!("Copy failed: {e}"));
+                                    .map(|e| fill(finder_strings().copy_failed, &[&e]));
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
                                     renamed: None,
                                     created_folder: None,
@@ -577,7 +621,7 @@ mod windows_finder {
                                 let notice = fs
                                     .move_items(&sources, &dst_dir)
                                     .err()
-                                    .map(|e| format!("Move failed: {e}"));
+                                    .map(|e| fill(finder_strings().move_failed, &[&e]));
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
                                     renamed: None,
                                     created_folder: None,
@@ -589,7 +633,7 @@ mod windows_finder {
                                 let notice = fs
                                     .trash_items(&paths)
                                     .err()
-                                    .map(|e| format!("Move to Recycle Bin failed: {e}"));
+                                    .map(|e| fill(finder_strings().trash_failed, &[&e]));
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
                                     renamed: None,
                                     created_folder: None,
@@ -601,7 +645,7 @@ mod windows_finder {
                                 let notice = fs
                                     .delete_permanent(&paths)
                                     .err()
-                                    .map(|e| format!("Delete failed: {e}"));
+                                    .map(|e| fill(finder_strings().delete_failed, &[&e]));
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
                                     renamed: None,
                                     created_folder: None,
@@ -1045,7 +1089,7 @@ mod windows_finder {
                                 tagged_paths,
                             });
                         }
-                        window.set_title(&format!("{} - Mako Finder", self.controller.model.active_tab().title()));
+                        window.set_title(&window_title(&self.controller.model));
                         self.sync_watcher();
                         self.ensure_animation_timer(window);
                     }
@@ -1351,8 +1395,10 @@ mod windows_finder {
                         self.controller
                             .model
                             .rebuild_sidebar(&self.known_folders, drives);
+                        self.controller.model.relabel_drives();
                         self.controller.recompute_layout();
-                        self.controller.mark_dirty(DirtyRegion::SIDEBAR);
+                        self.controller
+                            .mark_dirty(DirtyRegion::SIDEBAR.union(DirtyRegion::CONTENT));
                     }
                     WorkerMsg::LocationChunk {
                         tab_id,
@@ -1619,6 +1665,11 @@ mod windows_finder {
                         // Dock Appearance controls Liquid Glass context menus only — never the Finder window.
                         self.glass_dark_mode = matches!(mode, IpcThemeMode::Dark);
                     }
+                    DockMessage::LanguageChanged { language } => {
+                        if set_active_language(language) {
+                            self.speak_again(window);
+                        }
+                    }
                     DockMessage::FocusWindow => {
                         window.focus_and_restore();
                     }
@@ -1666,6 +1717,21 @@ mod windows_finder {
             if !ipc_effects.is_empty() {
                 self.dispatch_effects(window, ipc_effects);
             }
+        }
+
+        /// Says everything again after the language changed: what is drawn reads the new texts
+        /// by itself, and the names kept in the model are made anew. Drives are named by a
+        /// worker, and take their names when it answers.
+        fn speak_again(&mut self, window: &mut FinderWindowCtx<'_>) {
+            self.known_folders = discover_known_folders(&self.fs);
+            let model = &mut self.controller.model;
+            let drives = std::mem::take(&mut model.drives);
+            model.rebuild_sidebar(&self.known_folders, drives);
+            model.relabel_entries();
+            let _ = self.fs_tx.send(FsJob::LoadSidebarDrives);
+            window.set_title(&window_title(&self.controller.model));
+            self.controller.recompute_layout();
+            self.controller.mark_dirty(DirtyRegion::FULL);
         }
 
         fn ensure_animation_timer(&mut self, window: &mut MakoAppWindow) {
@@ -1951,6 +2017,7 @@ mod windows_finder {
         perf::init(cli.perf_trace, cli.perf_trace_file.clone());
 
         let base_dir = appdata_dir();
+        set_active_language(chosen_language(&base_dir));
         let config_path = base_dir.join("finder.json");
         let tags_path = base_dir.join("finder_tags.json");
 
@@ -1971,29 +2038,7 @@ mod windows_finder {
         let fs = Win32Filesystem;
 
         // Discover well-known user folders and live volumes for the sidebar.
-        let mut known_folders = Vec::new();
-        for (kind, default_label) in [
-            (KnownFolderKind::Desktop, "Desktop"),
-            (KnownFolderKind::Documents, "Documents"),
-            (KnownFolderKind::Downloads, "Downloads"),
-            (KnownFolderKind::Pictures, "Pictures"),
-            (KnownFolderKind::Music, "Music"),
-            (KnownFolderKind::Videos, "Videos"),
-            (KnownFolderKind::Home, "Home"),
-            (KnownFolderKind::OneDrive, "OneDrive"),
-        ] {
-            if let Some(path) = fs.known_folder_path(kind) {
-                let label = if kind == KnownFolderKind::Home {
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(default_label)
-                        .to_string()
-                } else {
-                    default_label.to_string()
-                };
-                known_folders.push((kind, label, path));
-            }
-        }
+        let known_folders = discover_known_folders(&fs);
         let home_dir = fs
             .known_folder_path(KnownFolderKind::Home)
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
@@ -2044,7 +2089,7 @@ mod windows_finder {
         let dark_mode = model.config.theme == FinderThemeMode::Dark;
         let mut window = FinderWindow::create(
             win_rect,
-            &format!("{} - Mako Finder", model.active_tab().title()),
+            &window_title(&model),
             dark_mode,
         )
         .context("failed to create Finder window")?;

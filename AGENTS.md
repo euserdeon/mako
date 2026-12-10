@@ -34,6 +34,10 @@ left out or not verified; never drop it silently.
 - Tests must not be intrusive: no real windows or focus stealing in unit tests.
 - Never run `cargo fmt --all`. Format only the files you touched, if at all.
 - Never commit secrets.
+- **No text in code**: everything Mako shows comes from `shell-core/src/i18n/`, one file per
+  language (`en_us.rs` is the default, `pt_br.rs`). Add the field to the struct in `mod.rs` and
+  to every language; a missing one does not compile, and `no_loose_text` fails on text written
+  elsewhere. A new language is a new file, a `Language` variant and its `native_name`.
 
 ## Checks
 

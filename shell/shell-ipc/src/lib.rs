@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use shell_core::calendar::{Date, ItemId, Section};
-use shell_core::{Appearance, ScreenRect};
+use shell_core::{Appearance, Language, ScreenRect};
 use thiserror::Error;
 
 /// Errors returned by IPC message framing or pipe client I/O.
@@ -41,6 +41,8 @@ pub enum IpcThemeMode {
 pub enum DockMessage {
     OpenAt { path: PathBuf },
     ThemeChanged { mode: IpcThemeMode },
+    /// The language chosen in Settings changed: say everything again in it.
+    LanguageChanged { language: Language },
     FocusWindow,
     NewFolder,
     SetViewMode { mode: String },
@@ -387,6 +389,9 @@ mod tests {
     #[test]
     fn dock_messages_round_trip_json() {
         let cases = [
+            DockMessage::LanguageChanged {
+                language: Language::PtBr,
+            },
             DockMessage::OpenAt {
                 path: PathBuf::from(r"C:\Users\Daniel\Downloads"),
             },

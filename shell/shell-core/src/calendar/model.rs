@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::date::{Date, DateTime, TimeOfDay, Weekday, WeekdaySet};
+use super::strings::{DEFAULT_CALENDAR_COLORS, calendar_strings};
+use crate::i18n::Language;
 
 /// Identifies an event, alarm, timer, calendar or world clock within `CalendarData`.
 pub type ItemId = u64;
@@ -448,6 +450,24 @@ impl CalendarData {
         }
     }
 
+    /// Names the calendars a new file starts with in `lang`. Only those still as they were made,
+    /// by name and colour: one the user named is theirs.
+    pub fn translate_default_calendars(&mut self, lang: Language) {
+        let names = calendar_strings(lang).default_calendars;
+        for calendar in &mut self.calendars {
+            let made_as = Language::ALL.into_iter().find_map(|from| {
+                calendar_strings(from)
+                    .default_calendars
+                    .into_iter()
+                    .zip(DEFAULT_CALENDAR_COLORS)
+                    .position(|(name, color)| calendar.name == name && calendar.color == color)
+            });
+            if let Some(index) = made_as {
+                calendar.name = names[index].to_string();
+            }
+        }
+    }
+
     pub fn calendar(&self, id: ItemId) -> Option<&CalendarInfo> {
         self.calendars.iter().find(|c| c.id == id)
     }
@@ -621,6 +641,26 @@ mod tests {
             ..Event::default()
         };
         assert!(!data.shows(&hidden));
+    }
+
+    #[test]
+    fn the_calendars_mako_made_follow_the_language_and_the_users_own_do_not() {
+        let names = |data: &CalendarData| -> Vec<String> {
+            data.calendars.iter().map(|c| c.name.clone()).collect()
+        };
+        let mut data = CalendarData::default();
+        let [blue, purple, green] = DEFAULT_CALENDAR_COLORS;
+        data.ensure_calendars(&[
+            ("Pessoal", blue),
+            ("Trabalho", purple),
+            ("Escola", green),
+            // Someone's own calendar that happens to have a default's name.
+            ("Família", 0xFF_FF9500),
+        ]);
+        data.translate_default_calendars(Language::EnUs);
+        assert_eq!(names(&data), ["Personal", "Work", "Escola", "Família"]);
+        data.translate_default_calendars(Language::PtBr);
+        assert_eq!(names(&data), ["Pessoal", "Trabalho", "Escola", "Família"]);
     }
 
     #[test]

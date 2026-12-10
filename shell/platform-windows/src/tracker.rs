@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use shell_core::{Appearance, WindowId, WindowInfo, normalize_app_id};
+use shell_core::{Appearance, Language, WindowId, WindowInfo, normalize_app_id};
 use shell_ipc::{
     CalendarMessage, DockMessage, IpcError, IpcThemeMode, SettingsMessage,
     default_calendar_pipe_name, default_pipe_name, default_settings_pipe_name,
@@ -333,6 +333,45 @@ pub fn spawn_open_calendar(message: CalendarMessage) {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 if send_calendar_message(&pipe, &message).is_ok() {
                     return;
+                }
+            }
+        });
+}
+
+/// The language Finder has not been told yet.
+static FINDER_LANGUAGE: Mutex<Option<Language>> = Mutex::new(None);
+
+/// Tells an open Finder window which language Mako speaks now. With no Finder running there is
+/// nobody to tell: it reads the language as it starts.
+pub fn spawn_notify_finder_language(language: Language) {
+    /// One teller at a time, so that Finder always ends on the last language.
+    static TELLING: Mutex<()> = Mutex::new(());
+    *FINDER_LANGUAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(language);
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-finder".into())
+        .spawn(|| {
+            let _telling = TELLING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(language) = FINDER_LANGUAGE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            else {
+                return;
+            };
+            let message = DockMessage::LanguageChanged { language };
+            // The pipe is busy while Finder reads another message: try again shortly.
+            for _ in 0..8 {
+                match send_dock_message(&default_pipe_name(), &message) {
+                    Err(IpcError::Io { source, .. })
+                        if source.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                    _ => return,
                 }
             }
         });

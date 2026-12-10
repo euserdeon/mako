@@ -338,6 +338,7 @@ pub fn run_calendar_app() -> Result<(), PortError> {
         .zip(DEFAULT_CALENDAR_COLORS)
         .collect();
     data.ensure_calendars(&defaults);
+    data.translate_default_calendars(lang);
     let new_file = data.calendars.len() != calendars;
 
     let work_areas: Vec<ScreenRect> = all_monitors_metrics()
@@ -1967,6 +1968,7 @@ impl CalendarApp {
     fn localize(&mut self, lang: Language, h24: bool) {
         if self.lang != lang || self.state.h24 != h24 {
             self.lang = lang;
+            self.data.translate_default_calendars(lang);
             self.strings = calendar_strings(lang);
             self.ui = ui_strings(lang);
             self.state.h24 = h24;
@@ -6929,12 +6931,16 @@ mod tests {
 
     /// Renders the Calendar offscreen to PNGs for visual review (no window is created):
     /// `MAKO_CALENDAR_SNAPSHOT_DIR=<dir> cargo test -p platform-windows calendar_snapshot -- --ignored`
+    /// `MAKO_CALENDAR_SNAPSHOT_LANG=en-US` draws every one in that language.
     #[test]
     #[ignore = "writes PNG snapshots for manual review"]
     fn calendar_snapshot() {
         let Some(dir) = std::env::var_os("MAKO_CALENDAR_SNAPSHOT_DIR").map(PathBuf::from) else {
             return;
         };
+        let only_lang = std::env::var("MAKO_CALENDAR_SNAPSHOT_LANG")
+            .ok()
+            .map(|tag| Language::from_locale_tag(&tag));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, interface, scale, size, shot) in [
             (
@@ -7313,11 +7319,12 @@ mod tests {
             if shot == "month" && scale == 1.5 {
                 data.calendars[2].visible = false;
             }
-            let lang = if matches!(shot, "english" | "world-empty") {
-                Language::EnUs
-            } else {
-                Language::PtBr
+            let lang = match &only_lang {
+                Some(lang) => *lang,
+                None if matches!(shot, "english" | "world-empty") => Language::EnUs,
+                None => Language::PtBr,
             };
+            data.translate_default_calendars(lang);
             let mut app = CalendarApp::new(
                 data,
                 None,

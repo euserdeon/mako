@@ -1,4 +1,6 @@
-//! English macOS Finder formatting helpers for file sizes, timestamps, and status bar.
+//! macOS Finder formatting helpers for file sizes, timestamps, and status bar.
+
+use shell_core::i18n::{Language, active_language, fill, finder_strings, ui_strings};
 
 /// Decomposed local civil date/time (no external chrono/time crate required).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,11 +65,7 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
-const MONTH_ABBR: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// Formats a Unix timestamp in macOS English Finder style:
+/// Formats a Unix timestamp in macOS Finder style (in English):
 /// - `"Today at 14:27"`
 /// - `"Yesterday at 09:15"`
 /// - `"May 5, 2026 at 15:26"`
@@ -82,19 +80,21 @@ pub fn format_macos_date(
     let dt = unix_secs_to_local_datetime(unix_secs, utc_offset_secs);
     let delta_days = now_local.days_since_epoch() - dt.days_since_epoch();
 
-    if delta_days == 0 {
-        format!("Today at {:02}:{:02}", dt.hour, dt.minute)
-    } else if delta_days == 1 {
-        format!("Yesterday at {:02}:{:02}", dt.hour, dt.minute)
-    } else {
-        let month_name = MONTH_ABBR
-            .get((dt.month.saturating_sub(1)) as usize)
-            .copied()
-            .unwrap_or("Jan");
-        format!(
-            "{month_name} {}, {} at {:02}:{:02}",
-            dt.day, dt.year, dt.hour, dt.minute
-        )
+    let t = finder_strings();
+    let time = format!("{:02}:{:02}", dt.hour, dt.minute);
+    match delta_days {
+        0 => fill(t.today_at, &[&time]),
+        1 => fill(t.yesterday_at, &[&time]),
+        _ => {
+            let months = ui_strings(active_language()).months_short;
+            let month = months[(dt.month.clamp(1, 12) - 1) as usize];
+            // Within a sentence, Portuguese writes a month small.
+            let month = match active_language() {
+                Language::PtBr => month.to_lowercase(),
+                Language::EnUs => month.to_string(),
+            };
+            fill(t.date_at, &[&month, &dt.day, &dt.year, &time])
+        }
     }
 }
 
@@ -146,16 +146,17 @@ pub fn format_bytes_short(bytes: u64) -> String {
 /// - `"56 items, 104 GB available"`
 /// - `"1 of 56 selected, 104 GB available"`
 pub fn format_status_bar(total_items: usize, selected_count: usize, free_bytes: Option<u64>) -> String {
+    let t = finder_strings();
     let count_part = if selected_count > 0 {
-        format!("{selected_count} of {total_items} selected")
+        fill(t.selected, &[&selected_count, &total_items])
     } else if total_items == 1 {
-        "1 item".to_string()
+        t.one_item.to_string()
     } else {
-        format!("{total_items} items")
+        fill(t.items, &[&total_items])
     };
 
     match free_bytes {
-        Some(free) => format!("{count_part}, {} available", format_bytes_short(free)),
+        Some(free) => fill(t.available, &[&count_part, &format_bytes_short(free)]),
         None => count_part,
     }
 }
@@ -163,6 +164,7 @@ pub fn format_status_bar(total_items: usize, selected_count: usize, free_bytes: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shell_core::i18n::with_language;
 
     #[test]
     fn formats_today_yesterday_and_full_dates() {
@@ -187,6 +189,26 @@ mod tests {
             format_macos_date(may5_secs, 0, now),
             "May 5, 2026 at 15:26"
         );
+    }
+
+    #[test]
+    fn dates_and_counts_read_naturally_in_portuguese() {
+        with_language(Language::PtBr, || {
+            let now = unix_secs_to_local_datetime(days_from_civil(2026, 12, 4) * 86_400, 0);
+            let at = |y, m, d| days_from_civil(y, m, d) * 86_400 + 15 * 3600 + 26 * 60;
+            assert_eq!(
+                format_macos_date(at(2026, 12, 4), 0, now),
+                "Hoje às 15:26"
+            );
+            assert_eq!(
+                format_macos_date(at(2026, 5, 5), 0, now),
+                "5 de mai de 2026 às 15:26"
+            );
+            assert_eq!(
+                format_status_bar(56, 3, Some(104 * 1024 * 1024 * 1024)),
+                "3 de 56 selecionados, 104 GB disponíveis"
+            );
+        });
     }
 
     #[test]

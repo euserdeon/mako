@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
+use shell_core::i18n::{active_language, finder_strings, ui_strings};
 use shell_core::{Appearance, DockTheme, DockThemeMode, ScreenRect};
 use shell_ports::PortError;
 
@@ -370,7 +371,9 @@ impl PendingFinderMenu {
         const ID_NEW_TAB: u32 = 116;
         const ID_TAG_BASE: u32 = 200;
 
-        let tag_names = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Gray"];
+        let t = finder_strings();
+        // In the order of `active_tags_mask`.
+        let tag_names = [t.red, t.orange, t.yellow, t.green, t.blue, t.purple, t.gray];
         let build_tag_items = || -> Vec<GlassMenuEntry> {
             tag_names
                 .iter()
@@ -404,11 +407,11 @@ impl PendingFinderMenu {
         if spec.is_toolbar_tags_only {
             entries.extend(build_tag_items());
         } else if spec.is_toolbar_more_only {
-            entries.push(item(ID_NEW_TAB, "New Tab", GlassMenuIcon::NewTab, Some("Ctrl+T"), false, false));
+            entries.push(item(ID_NEW_TAB, t.new_tab, GlassMenuIcon::NewTab, Some("Ctrl+T"), false, false));
             if spec.can_create_folder {
                 entries.push(item(
                     ID_NEW_FOLDER,
-                    "New Folder",
+                    t.new_folder,
                     GlassMenuIcon::NewFolder,
                     Some("Ctrl+Shift+N"),
                     false,
@@ -418,7 +421,7 @@ impl PendingFinderMenu {
             entries.push(GlassMenuEntry::Separator);
             entries.push(item(
                 ID_FOLDERS_FIRST,
-                "Keep Folders on Top",
+                t.folders_on_top,
                 GlassMenuIcon::Folder,
                 None,
                 spec.folders_first,
@@ -426,7 +429,7 @@ impl PendingFinderMenu {
             ));
             entries.push(item(
                 ID_HIDDEN,
-                "Show Hidden Files",
+                t.show_hidden,
                 GlassMenuIcon::QuickLook,
                 Some("Ctrl+H"),
                 spec.show_hidden,
@@ -435,7 +438,7 @@ impl PendingFinderMenu {
             entries.push(GlassMenuEntry::Separator);
             entries.push(item(
                 ID_TERMINAL,
-                "Open in Terminal",
+                t.open_in_terminal,
                 GlassMenuIcon::Terminal,
                 None,
                 false,
@@ -443,43 +446,43 @@ impl PendingFinderMenu {
             ));
             entries.push(item(
                 ID_EXPLORER,
-                "Reveal in Explorer",
+                t.reveal_in_explorer,
                 GlassMenuIcon::Reveal,
                 None,
                 false,
                 false,
             ));
         } else if spec.is_item_menu {
-            entries.push(item(ID_OPEN, "Open", GlassMenuIcon::Open, Some("Enter"), false, false));
+            entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, Some("Enter"), false, false));
             if spec.is_single_item {
                 entries.push(item(
                     ID_QUICKLOOK,
-                    "Quick Look",
+                    t.quick_look,
                     GlassMenuIcon::QuickLook,
-                    Some("Space"),
+                    Some(ui_strings(active_language()).key_space),
                     false,
                     false,
                 ));
             }
             entries.push(GlassMenuEntry::Separator);
-            entries.push(item(ID_CUT, "Cut", GlassMenuIcon::Cut, Some("Ctrl+X"), false, false));
-            entries.push(item(ID_COPY, "Copy", GlassMenuIcon::Copy, Some("Ctrl+C"), false, false));
+            entries.push(item(ID_CUT, t.cut, GlassMenuIcon::Cut, Some("Ctrl+X"), false, false));
+            entries.push(item(ID_COPY, t.copy, GlassMenuIcon::Copy, Some("Ctrl+C"), false, false));
             if spec.can_paste {
-                entries.push(item(ID_PASTE, "Paste", GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
+                entries.push(item(ID_PASTE, t.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
             }
             if spec.is_single_item {
-                entries.push(item(ID_RENAME, "Rename", GlassMenuIcon::Rename, Some("F2"), false, false));
+                entries.push(item(ID_RENAME, t.rename, GlassMenuIcon::Rename, Some("F2"), false, false));
             }
             entries.push(GlassMenuEntry::Separator);
             entries.push(GlassMenuEntry::Submenu {
-                label: "Tags".to_string(),
+                label: t.tags.to_string(),
                 icon: GlassMenuIcon::Tag,
                 items: build_tag_items(),
             });
             entries.push(GlassMenuEntry::Separator);
             entries.push(item(
                 ID_TERMINAL,
-                "Open in Terminal",
+                t.open_in_terminal,
                 GlassMenuIcon::Terminal,
                 None,
                 false,
@@ -487,7 +490,7 @@ impl PendingFinderMenu {
             ));
             entries.push(item(
                 ID_EXPLORER,
-                "Reveal in Explorer",
+                t.reveal_in_explorer,
                 GlassMenuIcon::Reveal,
                 None,
                 false,
@@ -496,7 +499,7 @@ impl PendingFinderMenu {
             if spec.is_single_item {
                 entries.push(item(
                     ID_PROPS,
-                    "Get Info / Properties",
+                    t.get_info,
                     GlassMenuIcon::Info,
                     None,
                     false,
@@ -506,7 +509,7 @@ impl PendingFinderMenu {
             entries.push(GlassMenuEntry::Separator);
             entries.push(item(
                 ID_TRASH,
-                "Move to Recycle Bin",
+                t.move_to_trash,
                 GlassMenuIcon::Trash,
                 Some("Del"),
                 false,
@@ -514,7 +517,7 @@ impl PendingFinderMenu {
             ));
             entries.push(item(
                 ID_DELETE_PERM,
-                "Delete Permanently",
+                t.delete_permanently,
                 GlassMenuIcon::Delete,
                 Some("Shift+Del"),
                 false,
@@ -524,7 +527,7 @@ impl PendingFinderMenu {
             if spec.can_create_folder {
                 entries.push(item(
                     ID_NEW_FOLDER,
-                    "New Folder",
+                    t.new_folder,
                     GlassMenuIcon::NewFolder,
                     Some("Ctrl+Shift+N"),
                     false,
@@ -532,14 +535,14 @@ impl PendingFinderMenu {
                 ));
             }
             if spec.can_paste {
-                entries.push(item(ID_PASTE, "Paste", GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
+                entries.push(item(ID_PASTE, t.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
             }
             if !entries.is_empty() {
                 entries.push(GlassMenuEntry::Separator);
             }
             entries.push(item(
                 ID_TERMINAL,
-                "Open in Terminal",
+                t.open_in_terminal,
                 GlassMenuIcon::Terminal,
                 None,
                 false,
@@ -547,7 +550,7 @@ impl PendingFinderMenu {
             ));
             entries.push(item(
                 ID_EXPLORER,
-                "Reveal in Explorer",
+                t.reveal_in_explorer,
                 GlassMenuIcon::Reveal,
                 None,
                 false,
@@ -556,7 +559,7 @@ impl PendingFinderMenu {
             entries.push(GlassMenuEntry::Separator);
             entries.push(item(
                 ID_HIDDEN,
-                "Show Hidden Files",
+                t.show_hidden,
                 GlassMenuIcon::QuickLook,
                 Some("Ctrl+H"),
                 spec.show_hidden,

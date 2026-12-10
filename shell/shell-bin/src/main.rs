@@ -40,9 +40,10 @@ mod windows_app {
         open_shell_target, primary_monitor_metrics, probe_monitors_window_context,
         query_battery_status_fast, resolve_active_app, restore_leftover_taskbar_state,
         run_probe_dwm_visual, set_autostart_enabled, shell_diag, shutdown_recovery_watchdog,
-        spawn_launch_app, spawn_notify_calendar, spawn_notify_settings,
-        spawn_open_or_launch_finder, spawn_open_settings, system_prefers_24h_clock,
-        system_ui_language, wait_answering_messages, windows_apps_use_dark_theme,
+        spawn_launch_app, spawn_notify_calendar, spawn_notify_finder_language,
+        spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_settings,
+        system_prefers_24h_clock, system_ui_language, wait_answering_messages,
+        windows_apps_use_dark_theme,
     };
     use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
     use shell_core::dock_visibility::NEAR_EDGE_DIPS;
@@ -1783,6 +1784,9 @@ mod windows_app {
             let previous_hide = self.appearance.dock.hide_mode;
             let previous_dock = self.appearance.dock;
             if self.appearance != appearance {
+                let spoken = |of: &Appearance| of.menu_bar.language.resolve(self.system_lang);
+                let language = spoken(&appearance);
+                let language_changed = spoken(&self.appearance) != language;
                 self.appearance = appearance;
                 if let DockRole::Main(main) = &mut self.role {
                     main.window_animator.apply_settings(appearance.animations);
@@ -1790,6 +1794,9 @@ mod windows_app {
                     // Whoever changed it (Settings, the Dock's menu, the top bar), an open
                     // Calendar follows: theme, accent, glass and language.
                     spawn_notify_calendar(appearance);
+                    if language_changed {
+                        spawn_notify_finder_language(language);
+                    }
                 }
             }
             let theme = dock_theme(appearance, self.os_dark);

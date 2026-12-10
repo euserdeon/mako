@@ -31,6 +31,7 @@ pub struct MenuBarConfig {
     /// `None` = follow Windows regional 12h/24h format, `Some(true)` = 24h, `Some(false)` = 12h.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_24h: Option<bool>,
+    /// What all of Mako speaks, not only the menu bar.
     #[serde(default)]
     pub language: LanguagePreference,
     #[serde(default = "default_true")]
@@ -51,7 +52,7 @@ impl Default for MenuBarConfig {
             show_battery: BatteryDisplayMode::Auto,
             show_battery_percentage: false,
             clock_24h: None,
-            language: LanguagePreference::Auto,
+            language: LanguagePreference::default(),
             auto_hide_fullscreen: true,
             search_hotkey_enabled: true,
         }

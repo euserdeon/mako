@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use shell_core::IconBitmap;
+use shell_core::i18n::finder_strings;
 use shell_ports::DriveVolume;
 
 use crate::config::FinderConfig;
 use crate::model::{
-    FileEntry, FinderLocation, SidebarIconKind, SidebarItem, SidebarSection, SortColumn, SortOrder,
+    FileEntry, FileKind, FinderLocation, SidebarIconKind, SidebarItem, SidebarSection, SortColumn, SortOrder,
     ViewMode,
 };
 use crate::sort::sort_entries;
@@ -746,18 +747,19 @@ impl FinderModel {
         drives: Vec<DriveVolume>,
     ) {
         use shell_ports::KnownFolderKind;
+        let t = finder_strings();
         self.drives = drives;
 
         let mut favorites = Vec::new();
         favorites.push(SidebarItem {
             id: "fav:recents".to_string(),
-            label: "Recents".to_string(),
+            label: t.recents.to_string(),
             icon: SidebarIconKind::Recents,
             location: FinderLocation::Recents,
         });
         favorites.push(SidebarItem {
             id: "fav:applications".to_string(),
-            label: "Applications".to_string(),
+            label: t.applications.to_string(),
             icon: SidebarIconKind::Applications,
             location: FinderLocation::Applications,
         });
@@ -794,7 +796,7 @@ impl FinderModel {
         let mut locations = Vec::new();
         locations.push(SidebarItem {
             id: "loc:thispc".to_string(),
-            label: "This PC".to_string(),
+            label: t.this_pc.to_string(),
             icon: SidebarIconKind::ThisPc,
             location: FinderLocation::ThisPc,
         });
@@ -818,7 +820,7 @@ impl FinderModel {
             .collect();
 
         let mut sections = vec![SidebarSection {
-            title: "Favorites".to_string(),
+            title: t.favorites.to_string(),
             items: favorites,
         }];
         if !onedrive_items.is_empty() {
@@ -828,14 +830,50 @@ impl FinderModel {
             });
         }
         sections.push(SidebarSection {
-            title: "Locations".to_string(),
+            title: t.locations.to_string(),
             items: locations,
         });
         sections.push(SidebarSection {
-            title: "Tags".to_string(),
+            title: t.tags.to_string(),
             items: tags,
         });
         self.sidebar_sections = sections;
+    }
+
+    /// Names every loaded entry's kind again, in the language this process speaks now, and puts
+    /// what is sorted by kind in order. Drives are named with their volumes
+    /// ([`Self::relabel_drives`]).
+    pub fn relabel_entries(&mut self) {
+        let relabel = |entry: &mut FileEntry| {
+            if entry.kind != FileKind::Drive {
+                entry.kind_label = entry.kind.display_label(&entry.extension);
+            }
+        };
+        let config = &self.config;
+        for tab in &mut self.tabs {
+            tab.entries.iter_mut().for_each(relabel);
+            for column in &mut tab.miller_columns {
+                column.entries.iter_mut().for_each(relabel);
+            }
+            if config.sort_column == SortColumn::Kind {
+                tab.resort(config.sort_column, config.sort_order, config.folders_first);
+            }
+        }
+    }
+
+    /// Names the drives on show in "This PC" as their volumes are named now.
+    pub fn relabel_drives(&mut self) {
+        for tab in &mut self.tabs {
+            for entry in &mut tab.entries {
+                if entry.kind == FileKind::Drive
+                    && let Some(volume) = self.drives.iter().find(|d| d.root_path == entry.path)
+                {
+                    let named = FileEntry::from_drive(volume);
+                    entry.name = named.name;
+                    entry.kind_label = named.kind_label;
+                }
+            }
+        }
     }
 
     /// Applies updated tag colors from `self.tag_store` to all loaded entries across tabs.
@@ -939,6 +977,60 @@ mod tests {
         assert_eq!(sel.sorted_indices(), vec![2, 3, 4, 5]);
         sel.toggle(3);
         assert_eq!(sel.sorted_indices(), vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn a_new_language_renames_kinds_and_drives_and_leaves_file_names() {
+        use shell_core::i18n::{Language, with_language};
+
+        let drive = |name: &str| DriveVolume {
+            root_path: PathBuf::from(r"C:\"),
+            label: String::new(),
+            display_name: name.to_string(),
+            total_bytes: 2,
+            free_bytes: 1,
+            is_removable: false,
+            is_network: false,
+        };
+        let shown = |model: &FinderModel| -> Vec<(String, String)> {
+            let entries = &model.active_tab().entries;
+            entries
+                .iter()
+                .map(|e| (e.name.clone(), e.kind_label.clone()))
+                .collect()
+        };
+        let pair = |name: &str, kind: &str| (name.to_string(), kind.to_string());
+
+        let mut model = FinderModel::new(
+            FinderConfig::default(),
+            TagStore::new(),
+            FinderLocation::ThisPc,
+            0,
+        );
+        model.active_tab_mut().entries = vec![
+            FileEntry::from_drive(&drive("Local Disk (C:)")),
+            raw_dir("Projects", r"C:\Projects"),
+        ];
+        assert_eq!(
+            shown(&model),
+            [
+                pair("Local Disk (C:)", "Local Volume"),
+                pair("Projects", "Folder")
+            ]
+        );
+        with_language(Language::PtBr, || {
+            model.relabel_entries();
+            // The drives are named when their volumes are read again.
+            model.rebuild_sidebar(&[], vec![drive("Disco Local (C:)")]);
+            model.relabel_drives();
+            assert_eq!(
+                shown(&model),
+                [
+                    pair("Disco Local (C:)", "Volume Local"),
+                    pair("Projects", "Pasta")
+                ]
+            );
+        });
     }
 
     #[test]
