@@ -69,7 +69,7 @@ use self::layout::{
 };
 use self::scene::{
     ClockView, DragView, MiniSlide, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates,
-    button_key, card_shadow,
+    button_key, card_shadow, card_veil,
 };
 use self::stopwatch::{LAP_H, StopwatchHit, has_current_lap};
 use self::timeline::{SNAP_MINUTES, STRIP_LANES, scroll_to_minute};
@@ -483,7 +483,7 @@ enum Press {
     SearchText,
     /// The editor's switch: it can be dragged across.
     Switch,
-    /// The event editor's card between its controls, pressed at `(x, y)`: a drag moves it.
+    /// The open card between its controls, pressed at `(x, y)`: a drag moves it.
     Card { x: f32, y: f32 },
     /// A timed event among the hours: a click opens it, a drag moves it, or, by its lower
     /// edge, changes when it ends.
@@ -644,7 +644,7 @@ enum Pass {
     Page,
     /// The page into the base, as it is.
     PageAndEditors,
-    /// The event editor's card being carried, over the frame.
+    /// The open card being carried, over the frame.
     CarriedCard,
 }
 
@@ -740,7 +740,7 @@ impl CardPop {
     /// Draws the card's shadows once, as they are at rest, and lays the card over them.
     fn build_sprite(&mut self) {
         let (_, _, w, h) = self.region;
-        let m = (52.0 * self.scale).ceil() as usize;
+        let m = (CARD_REACH * self.scale).ceil() as usize;
         let (sw, sh) = (w + 2 * m, h + 2 * m);
         let mut sprite = vec![0u32; sw * sh];
         {
@@ -812,7 +812,7 @@ impl CardPop {
 
     /// What it covers now and at rest, with room for its shadow.
     fn bounds(&self, s: f32) -> RectF {
-        inflate(union(self.card(), self.placed().0), 52.0 * s)
+        inflate(union(self.card(), self.placed().0), CARD_REACH * s)
     }
 
     /// Lays the card over `frame`, `w` by `h`, inside `clip`: its veil first, then its
@@ -1114,6 +1114,18 @@ fn fill_shade(frame: &mut [u32], w: usize, h: usize, rect: RectF, shade: u32) {
 }
 
 /// The part `a` and `b` share; empty (no width or height) when they do not meet.
+fn rect_f(rect: ScreenRect) -> RectF {
+    RectF::new(
+        rect.x as f32,
+        rect.y as f32,
+        rect.width as f32,
+        rect.height as f32,
+    )
+}
+
+/// How far around an open card its shadow reaches, in DIPs.
+const CARD_REACH: f32 = 52.0;
+
 fn intersect(a: RectF, b: RectF) -> RectF {
     let (x, y) = (a.x.max(b.x), a.y.max(b.y));
     RectF::new(
@@ -1237,6 +1249,9 @@ struct CalendarApp {
     /// The event editor's card carried under the pointer, by where it rested when picked up.
     /// It is drawn afresh over the page at each step, so its glass shows what it is over.
     card_drag: Option<RectF>,
+    /// Where the open card was carried to by hand, in DIPs from the window's corner: it stays
+    /// there while it is open.
+    card_at: Option<(f32, f32)>,
     /// The page as drawn, under what moves over it (a card on its way, a fade, a zoom): those
     /// are laid over a copy of it, so the page is not drawn again while they move.
     base: Vec<u32>,
@@ -1331,6 +1346,7 @@ impl CalendarApp {
                 alarms: &[],
                 alarms_scroll: 0.0,
                 alarm_editor: None,
+                card_at: None,
                 clocks: ClockContent::default(),
             },
         );
@@ -1379,6 +1395,7 @@ impl CalendarApp {
             area: None,
             card_pop: None,
             card_drag: None,
+            card_at: None,
             base: Vec::new(),
             overlay: None,
             selection: RectGlide::default(),
@@ -1480,16 +1497,12 @@ impl CalendarApp {
         self.state.keyboard_focus = None;
         self.press = None;
         self.alarm_editor = Some(editor);
+        self.card_at = None;
         self.update_layout();
         self.damage = Damage::Full;
-        if let Some(card) = self.alarm_card() {
+        if let Some(card) = self.open_card() {
             self.begin_pop(card, true);
         }
-    }
-
-    /// The alarm editor's card, where it is laid out.
-    fn alarm_card(&self) -> Option<RectF> {
-        Some(self.layout.alarms.as_ref()?.editor.as_ref()?.card)
     }
 
     /// Starts the card that is there (`card`, laid out) fading in, or out. A card closing
@@ -1520,7 +1533,7 @@ impl CalendarApp {
                 pop
             }
         };
-        pop.veil = alarm.then_some(if dark { 0x38_000000 } else { 0x14_000000 });
+        pop.veil = alarm.then_some(card_veil(dark));
         (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
         let bounds = pop.bounds(s);
         self.card_pop = Some(pop);
@@ -1576,9 +1589,11 @@ impl CalendarApp {
     }
 
     fn close_alarm_editor(&mut self, how: Close) {
-        if let Some(card) = self.alarm_card().filter(|_| self.alarm_editor.is_some()) {
-            self.begin_pop(card, false);
-        }
+        let Some(card) = self.open_card().filter(|_| self.alarm_editor.is_some()) else {
+            return;
+        };
+        self.drop_card();
+        self.begin_pop(card, false);
         let Some(editor) = self.alarm_editor.take() else {
             return;
         };
@@ -1774,6 +1789,7 @@ impl CalendarApp {
                 world_scroll: self.world_scroll,
                 picker: self.picker.as_ref(),
             },
+            card_at: self.card_at,
         };
         let mut layout = Layout::new(w, h, scale, self.section, &content(self.agenda_scroll));
         let scroll = self.agenda_scroll.clamp(0.0, layout.agenda_max_scroll);
@@ -2196,6 +2212,7 @@ impl CalendarApp {
             let pane = self.layout.pane;
             self.dismiss_editor();
             self.dismiss_alarm_editor();
+            self.drop_card();
             self.card_pop = None;
             self.mini_slide = None;
             self.fades.clear();
@@ -2285,18 +2302,14 @@ impl CalendarApp {
             self.reveal(place);
         }
         self.editor = Some(OpenEditor { editor, anchor });
+        self.card_at = None;
         self.update_layout();
         // The sidebar changes only when a focus ring left it.
         self.damage
             .mark(if focused { Damage::Full } else { Damage::Pane });
-        if let Some(card) = self.editor_card() {
+        if let Some(card) = self.open_card() {
             self.begin_pop(card, true);
         }
-    }
-
-    /// The event editor's card, where it is laid out.
-    fn editor_card(&self) -> Option<RectF> {
-        Some(self.layout.editor.as_ref()?.card)
     }
 
     /// Opens the editor on a new event on `day`.
@@ -2353,8 +2366,11 @@ impl CalendarApp {
     }
 
     fn close_editor(&mut self, how: Close) {
+        if self.editor.is_none() {
+            return;
+        }
         self.drop_card();
-        if let Some(card) = self.editor_card() {
+        if let Some(card) = self.open_card() {
             self.begin_pop(card, false);
         }
         let Some(open) = self.editor.take() else {
@@ -2398,56 +2414,43 @@ impl CalendarApp {
         });
     }
 
-    /// Carries the event editor's card `(dx, dy)` from where it rested, kept inside the window.
+    /// Carries the open card, whichever it is, `(dx, dy)` from where it rested, kept inside the
+    /// window.
     /// The page is drawn once without it; the card is drawn afresh over a copy of the page at
     /// each step, so its glass shows what it is over as it goes.
     fn drag_card(&mut self, dx: f32, dy: f32) {
         let s = self.layout.scale;
-        let Some(card) = self.layout.editor.as_ref().map(|layout| layout.card) else {
+        let Some(card) = self.open_card().filter(|_| self.card_pop.is_none()) else {
             return;
         };
-        if self.editor.is_none() || self.card_pop.is_some() {
-            return;
-        }
         let from = match self.card_drag {
             Some(from) => from,
             None => {
                 // The page where it rested is drawn again, without it.
-                self.damage_area(inflate(card, 52.0 * s));
+                self.damage_area(inflate(card, CARD_REACH * s));
                 self.card_drag = Some(card);
                 card
             }
         };
-        let (w, h, _) = self.size;
-        let margin = (12.0 * s).round();
-        let reach = |from: f32, size: f32, room: f32| {
-            let low = margin - from;
-            (low, (room - margin - size - from).max(low))
-        };
-        let (low_x, high_x) = reach(from.x, from.width, w as f32);
-        let (low_y, high_y) = reach(from.y, from.height, h as f32);
-        let x = from.x + dx.clamp(low_x, high_x).round();
-        let y = from.y + dy.clamp(low_y, high_y).round();
-        if (x, y) == (card.x, card.y) {
-            return;
-        }
-        if let Some(open) = self.editor.as_mut() {
-            open.editor.placed = Some((x / s, y / s));
-        }
+        // The layout keeps it inside the window.
+        self.card_at = Some(((from.x + dx).round() / s, (from.y + dy).round() / s));
         self.update_layout();
         let after = self.open_card().unwrap_or(card);
-        self.compose_area(inflate(union(card, after), 52.0 * s));
+        if after == card {
+            return;
+        }
+        self.compose_area(inflate(union(card, after), CARD_REACH * s));
     }
 
-    /// Sets the carried card down where it is: the editor stays there while it is open, drawn
-    /// into the page again.
+    /// Sets the carried card down where it is: it stays there while it is open, drawn into the
+    /// page again.
     fn drop_card(&mut self) {
         if self.card_drag.take().is_none() {
             return;
         }
         self.scene.let_card_page_go();
         if let Some(card) = self.open_card() {
-            self.damage_area(inflate(card, 52.0 * self.layout.scale));
+            self.damage_area(inflate(card, CARD_REACH * self.layout.scale));
         }
     }
 
@@ -2705,6 +2708,7 @@ impl CalendarApp {
 
     fn open_picker(&mut self) {
         self.picker = Some(CityPicker::new(self.lang));
+        self.card_at = None;
         self.state.keyboard_focus = None;
         self.press = None;
         self.update_layout();
@@ -2712,6 +2716,7 @@ impl CalendarApp {
     }
 
     fn close_picker(&mut self) {
+        self.drop_card();
         if self.picker.take().is_some() {
             self.press = None;
             self.update_layout();
@@ -2740,6 +2745,7 @@ impl CalendarApp {
         if known.is_none() {
             self.save();
         }
+        self.drop_card();
         self.picker = None;
         self.press = None;
         self.update_layout();
@@ -3014,9 +3020,14 @@ impl CalendarApp {
                 self.damage.mark(Damage::Pane);
             }
         }
+        let covered = self.on_card(x, y);
         let lights = &mut self.state.lights.state;
-        let changed =
-            lights.on_pointer_move(&self.layout.lights, x, y) | lights.on_alt_changed(mods.alt);
+        let pointed = if covered {
+            lights.on_pointer_leave()
+        } else {
+            lights.on_pointer_move(&self.layout.lights, x, y)
+        };
+        let changed = pointed | lights.on_alt_changed(mods.alt);
         self.lights_changed(changed);
     }
 
@@ -3040,19 +3051,35 @@ impl CalendarApp {
         let double = double && hit == self.last_press;
         self.last_press = hit;
         let timeline_view = self.layout.timeline.is_some();
-        let changed = self
-            .state
-            .lights
-            .state
-            .on_pointer_down(&self.layout.lights, x, y);
-        self.lights_changed(changed);
+        // A card carried over the window's buttons covers them.
+        if !self.on_card(x, y) {
+            let changed = self
+                .state
+                .lights
+                .state
+                .on_pointer_down(&self.layout.lights, x, y);
+            self.lights_changed(changed);
+        }
         if self.state.keyboard_focus.take().is_some() {
             self.damage = Damage::Full;
+        }
+        // Between its controls, the open card can be picked up and moved.
+        if matches!(
+            hit,
+            Some(
+                Hit::Editor(EditorHit::Card)
+                    | Hit::Alarm(AlarmHit::Card)
+                    | Hit::World(WorldHit::Card)
+            )
+        ) {
+            self.press = Some(Press::Card { x, y });
+            ask.capture = true;
+            return ask;
         }
         if self.editor.is_some() {
             match hit {
                 Some(Hit::Editor(target)) => {
-                    ask.capture = self.editor_pressed(target, (x, y), mods, double)
+                    ask.capture = self.editor_pressed(target, x, mods, double)
                 }
                 // The second press of the double click that opened the editor.
                 _ if double => {}
@@ -3063,9 +3090,9 @@ impl CalendarApp {
         }
         if self.alarm_editor.is_some() {
             match hit {
-                Some(Hit::Alarm(
-                    target @ (AlarmHit::Field(_) | AlarmHit::Previous(_) | AlarmHit::Card),
-                )) => ask.capture = self.alarm_editor_pressed(target, x, mods, double),
+                Some(Hit::Alarm(target @ (AlarmHit::Field(_) | AlarmHit::Previous(_)))) => {
+                    ask.capture = self.alarm_editor_pressed(target, x, mods, double)
+                }
                 // The second press of the double click that opened the editor.
                 _ if double => {}
                 _ => self.dismiss_alarm_editor(),
@@ -3083,7 +3110,6 @@ impl CalendarApp {
                     self.press = Some(Press::Control(target));
                     self.damage.mark(Damage::Pane);
                 }
-                Some(Hit::World(WorldHit::Card)) => {}
                 // The second press of the double click that opened the picker.
                 _ if double => {}
                 // A click outside only puts the picker away.
@@ -3154,16 +3180,12 @@ impl CalendarApp {
     fn editor_pressed(
         &mut self,
         target: EditorHit,
-        (x, y): (f32, f32),
+        x: f32,
         mods: WinModifiers,
         double: bool,
     ) -> bool {
         let field = match target {
-            // Between its controls, the card can be picked up and moved.
-            EditorHit::Card => {
-                self.press = Some(Press::Card { x, y });
-                return true;
-            }
+            EditorHit::Card => return false,
             EditorHit::Field(field) | EditorHit::Previous(field) => field,
         };
         let index = self.field_index(field, x);
@@ -4145,7 +4167,11 @@ impl CalendarApp {
             let area = union(before, pop.bounds(s));
             let (veiled, opening) = (pop.veil.is_some(), pop.opening);
             // The page under it stays as drawn: only the card (and its veil) moves over it.
-            let reach = if veiled { self.pane_rect() } else { area };
+            let reach = if veiled {
+                union(self.pane_rect(), area)
+            } else {
+                area
+            };
             self.compose_area(reach);
             if !moving {
                 self.card_pop = None;
@@ -4207,15 +4233,43 @@ impl CalendarApp {
         });
     }
 
-    /// The open editor's card: the event editor's or the alarm editor's.
+    /// The card open over the window, whichever it is: the event editor's, the alarm editor's or
+    /// the city picker's.
     fn open_card(&self) -> Option<RectF> {
-        if self.editor.is_some() {
-            Some(self.layout.editor.as_ref()?.card)
-        } else if self.alarm_editor.is_some() {
-            self.alarm_card()
-        } else {
-            None
+        self.layout.card()
+    }
+
+    /// Whether `(x, y)` is on the open card.
+    fn on_card(&self, x: f32, y: f32) -> bool {
+        self.open_card().is_some_and(|card| card.contains(x, y))
+    }
+
+    /// `draw`, a part of the window to be drawn afresh, with all of the open card when the card
+    /// reaches over the sidebar and `draw` touches it. The pane and the sidebar are repainted
+    /// apart, and half a card's glass cannot see what lies under the other half.
+    fn with_card_over_sidebar(&self, draw: ScreenRect) -> ScreenRect {
+        // On its way, or carried, it is not in the page.
+        let resting = self.card_pop.is_none() && self.card_drag.is_none();
+        let Some(card) = self.open_card().filter(|_| resting) else {
+            return draw;
+        };
+        let reach = inflate(card, CARD_REACH * self.layout.scale);
+        let touched = intersect(rect_f(draw), reach);
+        if reach.x >= self.layout.pane.x || touched.width <= 0.0 || touched.height <= 0.0 {
+            return draw;
         }
+        let (w, h, _) = self.size;
+        screen_rect(reach, w as i32, h as i32).map_or(draw, |reach| union_screen(draw, reach))
+    }
+
+    /// Whether `draw` is only part of the open card, with nothing moving under it: the scene
+    /// copies the card's glass back there, whatever the card is over.
+    fn within_card(&self, draw: ScreenRect) -> bool {
+        let still = !self.backdrop_moves() && !self.sidebar.is_moving(&self.layout);
+        self.open_card().is_some_and(|card| {
+            let on_card = intersect(rect_f(draw), inset_rect(card, 1.0));
+            still && on_card == rect_f(draw)
+        })
     }
 
     /// Repaints what is on the open editor's card, which was `before` the change: its pane of
@@ -4225,7 +4279,13 @@ impl CalendarApp {
         match (before, self.open_card()) {
             // Within its edge, so the scene sees part of the card and keeps its glass.
             (Some(was), Some(card)) if was == card => self.damage_area(inset_rect(card, 1.0)),
-            _ => self.damage.mark(Damage::Pane),
+            (was, _) => {
+                self.damage.mark(Damage::Pane);
+                // What it no longer covers, over the sidebar too.
+                if let Some(was) = was {
+                    self.damage_area(inflate(was, CARD_REACH * self.layout.scale));
+                }
+            }
         }
     }
 
@@ -4421,8 +4481,11 @@ impl CalendarApp {
         let area = self.area.take().and_then(|r| screen_rect(r, w, h));
         let overlay = self.overlay.take().and_then(|r| screen_rect(r, w, h));
         let draw = match (self.take_whole_damage(w, h, pane_x), area) {
-            (Some(a), Some(b)) => Some(union_screen(a, b)),
-            (damage, area) => damage.or(area),
+            (None, Some(area)) if self.within_card(area) => Some(area),
+            (Some(a), Some(b)) => Some(self.with_card_over_sidebar(union_screen(a, b))),
+            (damage, area) => damage
+                .or(area)
+                .map(|draw| self.with_card_over_sidebar(draw)),
         };
         let show = match (draw, overlay) {
             (Some(a), Some(b)) => union_screen(a, b),
@@ -4496,7 +4559,11 @@ impl CalendarApp {
             };
             self.draw_frame(rect, backdrop, pass);
             // The page under a carried card changed: its glass is blurred from it afresh.
-            self.scene.let_card_page_go();
+            if self.card_drag.is_some() {
+                self.scene.forget_card_glass();
+            } else {
+                self.scene.let_card_page_go();
+            }
         }
         if let Some(region) = unseen {
             // Drawn with the card on it to take the card, then put back as it was.
@@ -4563,10 +4630,7 @@ impl CalendarApp {
                 .map(|open| &open.editor),
             slide,
             runtime: &self.runtime,
-            alarm_editor: self
-                .alarm_editor
-                .as_ref()
-                .filter(|_| pass == Pass::PageAndEditors),
+            alarm_editor: self.alarm_editor.as_ref().filter(|_| editors),
             buttons: &self.buttons,
             pill: self.pill.motion(),
             // At rest the marks are drawn on their days, as ever.
@@ -4597,8 +4661,12 @@ impl CalendarApp {
                     utc_ms: now_ms,
                     zones: self.zones,
                 }),
-                picker: self.picker.as_ref(),
+                picker: self.picker.as_ref().filter(|_| editors),
             },
+            // A card on its way brings its own veil.
+            veil: (self.alarm_editor.is_some()
+                && (self.card_pop.is_none() || pass == Pass::PageAndEditors))
+                || self.picker.is_some(),
         };
         if pass == Pass::CarriedCard {
             // The page under it stays put while it is carried: blurred once, not at each step.
@@ -4606,7 +4674,7 @@ impl CalendarApp {
                 .hold_card_page(&self.base, (w, h), &self.layout, &view);
             let mut frame = Canvas::new(&mut self.frame, w, h);
             self.scene
-                .draw_editor_over(&mut frame, &self.layout, &view, rect);
+                .draw_card_over(&mut frame, &self.layout, &view, rect);
             return;
         }
         self.scene.draw(
@@ -4677,6 +4745,9 @@ impl SettingsWindowHandler for CalendarApp {
     }
 
     fn window_button_at(&self, x: f32, y: f32) -> Option<crate::WindowButtonKind> {
+        if self.on_card(x, y) {
+            return None;
+        }
         let lights = &self.layout.lights;
         [
             (lights.close, crate::WindowButtonKind::Close),
@@ -6018,34 +6089,65 @@ mod tests {
         assert_matches_a_whole_repaint(&mut app);
     }
 
-    #[test]
-    fn the_event_editors_card_is_carried_over_the_page_with_live_glass_and_stays_where_it_is_put() {
-        for interface in [
-            shell_core::InterfaceTheme::Light,
-            shell_core::InterfaceTheme::Dark,
-        ] {
-            carry_the_event_editors_card(interface);
-        }
-    }
+    type OpenCard = fn(&mut CalendarApp);
 
-    fn carry_the_event_editors_card(interface: shell_core::InterfaceTheme) {
+    /// Opens the card of each section that has one, by the way the user does.
+    const CARDS: [(Section, OpenCard); 3] = [
+        (Section::Calendar, |app| {
+            app.new_event(Date::new(2026, 12, 16))
+        }),
+        (Section::Alarms, CalendarApp::new_alarm),
+        (Section::WorldClock, CalendarApp::open_picker),
+    ];
+
+    /// An app showing `section`, at rest and painted.
+    fn painted_app(section: Section, interface: shell_core::InterfaceTheme) -> CalendarApp {
         let mut app = app_with(&[]);
         app.set_appearance(Appearance {
             interface,
             ..Appearance::default()
         });
-        let day = Date::new(2026, 12, 16);
-        app.select(day);
-        let start = Instant::now();
-        run_frames(&mut app, start);
+        app.show_section(section);
+        run_frames(&mut app, Instant::now());
         let (w, h, _) = app.size;
         app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
-        app.new_event(day);
+        app
+    }
+
+    /// A point of the open card between its controls, where it is picked up.
+    fn card_grip(app: &CalendarApp) -> (f32, f32) {
+        let card = app.open_card().unwrap();
+        let (x, y) = (card.x + 4.0, card.y + 20.0);
+        assert!(matches!(
+            app.layout.hit(x, y),
+            Some(
+                Hit::Editor(EditorHit::Card)
+                    | Hit::Alarm(AlarmHit::Card)
+                    | Hit::World(WorldHit::Card)
+            )
+        ));
+        (x, y)
+    }
+
+    #[test]
+    fn every_card_is_carried_over_the_window_with_live_glass_and_stays_where_it_is_put() {
+        for (section, open) in CARDS {
+            for interface in [
+                shell_core::InterfaceTheme::Light,
+                shell_core::InterfaceTheme::Dark,
+            ] {
+                carry_the_card(painted_app(section, interface), open);
+            }
+        }
+    }
+
+    fn carry_the_card(mut app: CalendarApp, open: OpenCard) {
+        let start = Instant::now();
+        let (_, h, _) = app.size;
+        open(&mut app);
         paint_frames(&mut app, start + Duration::from_secs(5));
-        let open = app.layout.editor.as_ref().unwrap();
-        let (card, save) = (open.card, open.field(EditorField::Save).unwrap());
-        let (x, y) = (card.x + 6.0, card.center_y());
-        assert_eq!(app.layout.hit(x, y), Some(Hit::Editor(EditorHit::Card)));
+        let card = app.open_card().unwrap();
+        let (x, y) = card_grip(&app);
         assert!(
             app.pressed(x, y, NO_MODS, false).capture,
             "held while it is carried"
@@ -6054,14 +6156,14 @@ mod tests {
         app.pointer_moved(x + 1.0, y, NO_MODS);
         assert!(app.card_drag.is_none());
         // Picked up: where it rested is drawn once, without it.
-        app.pointer_moved(x - 150.0, y - 40.0, NO_MODS);
+        app.pointer_moved(x - 30.0, y + 10.0, NO_MODS);
         assert!(app.card_drag.is_some());
         let first = app.take_frame().unwrap();
         assert!(first.draw.is_some());
         app.render_frame(first, true);
         // Carried, it is drawn over the page as it was drawn: the page is not drawn again.
         for step in 1..=10 {
-            app.pointer_moved(x - 150.0 - step as f32 * 5.0, y - 40.0, NO_MODS);
+            app.pointer_moved(x - 30.0 - step as f32 * 5.0, y + 10.0, NO_MODS);
             let frame = app.take_frame().unwrap();
             assert_eq!(frame.draw, None);
             app.render_frame(frame, true);
@@ -6070,32 +6172,90 @@ mod tests {
         let carried = app.card_drag.take();
         assert_matches_a_whole_repaint(&mut app);
         app.card_drag = carried;
-        app.released(x - 200.0, y - 40.0);
+        app.released(x - 80.0, y + 10.0);
         assert!(app.card_drag.is_none());
-        let open = app.layout.editor.as_ref().unwrap();
-        assert_eq!((open.card.x, open.card.y), (card.x - 200.0, card.y - 40.0));
-        let moved = open.field(EditorField::Save).unwrap();
+        let moved = app.open_card().unwrap();
+        assert_eq!((moved.x, moved.y), (card.x - 80.0, card.y + 10.0));
         assert_eq!(
-            (moved.x, moved.y),
-            (save.x - 200.0, save.y - 40.0),
+            card_grip(&app),
+            (x - 80.0, y + 10.0),
             "its controls go with it"
         );
         let frame = app.take_frame().unwrap();
         app.render_frame(frame, true);
         assert_matches_a_whole_repaint(&mut app);
         // Flung far off, it stays inside the window.
-        let card_now = app.layout.editor.as_ref().unwrap().card;
-        let (x, y) = (card_now.x + 6.0, card_now.center_y());
+        let (x, y) = card_grip(&app);
         app.pressed(x, y, NO_MODS, false);
         app.pointer_moved(x - 5000.0, y + 5000.0, NO_MODS);
         app.released(x - 5000.0, y + 5000.0);
-        let kept = app.layout.editor.as_ref().unwrap().card;
+        let kept = app.open_card().unwrap();
         assert!(kept.x >= 0.0 && kept.bottom() <= h as f32, "{kept:?}");
-        // Opened again, it is back by its day.
+        // Opened again, it is back where it opens.
         app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.open_card().is_none());
         run_frames(&mut app, start + Duration::from_secs(20));
-        app.new_event(day);
-        assert_eq!(app.layout.editor.as_ref().unwrap().card, card);
+        open(&mut app);
+        assert_eq!(app.open_card().unwrap(), card);
+    }
+
+    #[test]
+    fn a_card_put_over_the_sidebar_covers_it_and_whatever_repaints_under_it() {
+        for (section, open) in CARDS {
+            for interface in [
+                shell_core::InterfaceTheme::Light,
+                shell_core::InterfaceTheme::Dark,
+            ] {
+                let mut app = painted_app(section, interface);
+                let (w, _, _) = app.size;
+                let bare = app.frame.clone();
+                open(&mut app);
+                paint_frames(&mut app, Instant::now() + Duration::from_secs(5));
+                let (x, y) = card_grip(&app);
+                app.pressed(x, y, NO_MODS, false);
+                // Into the corner, over the window's buttons.
+                app.pointer_moved(x - 3000.0, y - 3000.0, NO_MODS);
+                paint_frames(&mut app, Instant::now() + Duration::from_secs(10));
+                app.released(x - 3000.0, y - 3000.0);
+                paint_frames(&mut app, Instant::now() + Duration::from_secs(15));
+                let card = app.open_card().unwrap();
+                let edge = app.layout.pane.x;
+                assert!(card.x < edge && card.right() > edge, "{card:?}");
+                // It is on the sidebar, not under it.
+                let covered = (card.y as usize + 20..card.bottom() as usize - 20)
+                    .flat_map(|y| {
+                        (card.x as usize + 20..edge as usize).map(move |x| y * w as usize + x)
+                    })
+                    .filter(|&at| app.frame[at] != bare[at])
+                    .count();
+                let area = (card.height as usize - 40) * (edge as usize - card.x as usize - 20);
+                assert!(covered * 10 > area * 9, "{covered} of {area}");
+                assert_matches_a_whole_repaint(&mut app);
+                // What lies under it repaints without painting over it, nor leaving a seam.
+                for part in [Damage::Sidebar, Damage::Pane, Damage::Lights, Damage::Full] {
+                    app.damage = part;
+                    let frame = app.take_frame().unwrap();
+                    app.render_frame(frame, true);
+                    assert_matches_a_whole_repaint(&mut app);
+                }
+                // The pointer finds the card there, not the window's buttons or the sidebar.
+                let close = app.layout.lights.close;
+                let (x, y) = (close.center_x(), close.center_y());
+                assert!(card.contains(x, y));
+                assert_eq!(app.window_button_at(x, y), None);
+                app.pressed(x, y, NO_MODS, false);
+                assert_eq!(app.released(x, y).chrome, None);
+                assert!(app.open_card().is_some() && app.section == section);
+                // Closing, it leaves the sidebar as it was.
+                app.key(vk::ESCAPE, NO_MODS);
+                if app.open_card().is_some() {
+                    app.key(vk::ESCAPE, NO_MODS);
+                }
+                paint_frames(&mut app, Instant::now() + Duration::from_secs(20));
+                assert!(app.open_card().is_none());
+                assert_matches_a_whole_repaint(&mut app);
+            }
+        }
     }
 
     #[test]
@@ -6778,6 +6938,34 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for (name, interface, scale, size, shot) in [
             (
+                "light-card-over-sidebar",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "over-calendar",
+            ),
+            (
+                "dark-card-over-sidebar",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "over-calendar",
+            ),
+            (
+                "light-alarm-over-sidebar",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "over-alarms",
+            ),
+            (
+                "dark-picker-over-sidebar",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "over-world",
+            ),
+            (
                 "light",
                 shell_core::InterfaceTheme::Light,
                 1.0f32,
@@ -7437,6 +7625,18 @@ mod tests {
                         pop.progress = 0.5;
                         pop.velocity = 4.0;
                     }
+                }
+                // A card carried over the sidebar.
+                "over-calendar" | "over-alarms" | "over-world" => {
+                    let at = ["over-calendar", "over-alarms", "over-world"]
+                        .iter()
+                        .position(|name| *name == shot)
+                        .unwrap();
+                    let (section, open) = CARDS[at];
+                    app.show_section(section);
+                    open(&mut app);
+                    app.card_at = Some((70.0, 120.0));
+                    app.update_layout();
                 }
                 "today-press" => {
                     let today = center(app.layout.today);

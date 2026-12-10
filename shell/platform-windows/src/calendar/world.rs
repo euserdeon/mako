@@ -6,7 +6,7 @@ use shell_core::calendar::cities::{City, search_cities};
 use shell_core::calendar::{DateTime, ItemId};
 use shell_ui::RectF;
 
-use super::layout::pixels;
+use super::layout::{FloatingCard, pixels, shift_all};
 use super::zones::ZoneOffset;
 use crate::app_kit::text_field::{Clipboard, FieldEvent, TextField};
 use crate::app_window::{WinModifiers, vk};
@@ -195,6 +195,27 @@ pub(super) struct PickerLayout {
     /// Each result on show (by its place among them) and where it is.
     pub rows: Vec<(usize, RectF)>,
     pub max_scroll: f32,
+}
+
+impl FloatingCard for PickerLayout {
+    fn card(&self) -> RectF {
+        self.card
+    }
+
+    fn shift(&mut self, dx: f32, dy: f32) {
+        shift_all(
+            [
+                &mut self.card,
+                &mut self.heading,
+                &mut self.search,
+                &mut self.list,
+            ]
+            .into_iter()
+            .chain(self.rows.iter_mut().map(|(_, rect)| rect)),
+            dx,
+            dy,
+        );
+    }
 }
 
 impl PickerLayout {

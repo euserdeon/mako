@@ -209,6 +209,14 @@ pub(super) struct View<'a> {
     pub mini_slide: Option<MiniSlide<'a>>,
     /// The timer, the stopwatch and the world clock.
     pub clocks: ClockView<'a>,
+    /// Whether the pane lies under the veil of a card opened like a sheet (`card_veil`).
+    pub veil: bool,
+}
+
+/// What lies over the pane under the alarm editor and the city picker, as under a sheet: what
+/// is behind recedes a little.
+pub(super) const fn card_veil(dark: bool) -> u32 {
+    if dark { 0x38_000000 } else { 0x14_000000 }
 }
 
 /// What the Timer, Stopwatch and World Clock sections are drawn from.
@@ -374,7 +382,7 @@ impl Scene {
         self.card_glass.forget();
     }
 
-    /// Keeps `page`, `w` by `h`, blurred over `pane` for the card's glass to be drawn from while
+    /// Keeps `page`, `w` by `h`, blurred all over for the card's glass to be drawn from while
     /// it is carried over it; a page already held is kept.
     pub fn hold_card_page(
         &mut self,
@@ -385,7 +393,8 @@ impl Scene {
     ) {
         if !self.card_glass.holds_page() {
             let glass = view.state.appearance.glass;
-            let frost = Frost::under(page, w, h, layout.pane, layout.scale, glass);
+            let all = RectF::new(0.0, 0.0, w as f32, h as f32);
+            let frost = Frost::under(page, w, h, all, layout.scale, glass);
             self.card_glass.hold_page(frost);
         }
     }
@@ -504,21 +513,52 @@ impl Scene {
         if !pane.clip.is_empty() {
             self.draw_pane(&mut pane, layout, view, &palette);
         }
+        self.draw_open_card(&mut canvas, layout, view, &palette);
     }
 
-    /// The event editor's card alone over `frame`, inside `damage` and the pane: its glass
-    /// is drawn from what `frame` holds under it, so a card being carried shows what it is
-    /// over.
-    pub fn draw_editor_over(
+    /// The card open over the window, whichever it is: over the sidebar as over the pane.
+    fn draw_open_card(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+    ) {
+        let s = layout.scale;
+        match layout.section {
+            Section::Calendar => {
+                if let (Some(editor), Some(card)) = (view.editor, layout.editor.as_ref()) {
+                    self.draw_editor(canvas, card, editor, view, palette, s);
+                }
+            }
+            Section::Alarms => {
+                let card = layout.alarms.as_ref().and_then(|list| list.editor.as_ref());
+                if let (Some(editor), Some(card)) = (view.alarm_editor, card) {
+                    self.draw_alarm_editor(canvas, card, editor, view, palette, s);
+                }
+            }
+            Section::WorldClock => {
+                let card = layout
+                    .world
+                    .as_ref()
+                    .and_then(|world| world.picker.as_ref());
+                if let (Some(picker), Some(card)) = (view.clocks.picker, card) {
+                    self.draw_city_picker(canvas, card, picker, view, palette, s);
+                }
+            }
+            Section::Timer | Section::Stopwatch => {}
+        }
+    }
+
+    /// The open card alone over `frame`, inside `damage`: its glass is drawn from what `frame`
+    /// holds under it, so a card being carried shows what it is over.
+    pub fn draw_card_over(
         &mut self,
         frame: &mut Canvas<'_>,
         layout: &Layout,
         view: &View<'_>,
         damage: ScreenRect,
     ) {
-        let (Some(editor), Some(card)) = (view.editor, layout.editor.as_ref()) else {
-            return;
-        };
         let palette = Self::palette(view.state);
         let damage = RectF::new(
             damage.x as f32,
@@ -527,12 +567,11 @@ impl Scene {
             damage.height as f32,
         );
         let mut canvas = frame.with_clip(RenderClip::from_rect_f(damage));
-        let mut pane = canvas.with_clip(RenderClip::from_rect_f(layout.pane));
-        if pane.clip.is_empty() {
+        if canvas.clip.is_empty() {
             return;
         }
         self.icons.ensure_scale(layout.scale);
-        self.draw_editor(&mut pane, card, editor, view, &palette, layout.scale);
+        self.draw_open_card(&mut canvas, layout, view, &palette);
     }
 
     fn draw_sidebar(
@@ -907,9 +946,6 @@ impl Scene {
         }
         if let Some(drag) = view.state.drag {
             self.draw_drag(canvas, layout, view, drag, s);
-        }
-        if let (Some(editor), Some(card)) = (view.editor, layout.editor.as_ref()) {
-            self.draw_editor(canvas, card, editor, view, palette, s);
         }
     }
 
@@ -2880,10 +2916,8 @@ impl Scene {
                 }
             }
         }
-        if let (Some(editor), Some(card)) = (view.alarm_editor, list.editor.as_ref()) {
-            // Like a sheet: what is behind recedes a little.
-            canvas.fill_rect(layout.pane, if dark { 0x38_000000 } else { 0x14_000000 });
-            self.draw_alarm_editor(canvas, card, editor, view, palette, s);
+        if view.veil {
+            canvas.fill_rect(layout.pane, card_veil(dark));
         }
     }
 
@@ -3437,6 +3471,7 @@ mod tests {
                     alarms: &[],
                     alarms_scroll: 0.0,
                     alarm_editor: None,
+                    card_at: None,
                     clocks: super::super::layout::ClockContent::default(),
                 },
             );
@@ -3467,6 +3502,7 @@ mod tests {
                 slide: None,
                 runtime: &Runtime::default(),
                 alarm_editor: None,
+                veil: false,
                 buttons: &ButtonPhysics::default(),
                 pill: None,
                 selection: None,
@@ -3597,6 +3633,7 @@ mod tests {
                     alarms: &[],
                     alarms_scroll: 0.0,
                     alarm_editor: None,
+                    card_at: None,
                     clocks: super::super::layout::ClockContent::default(),
                 },
             );
@@ -3630,6 +3667,7 @@ mod tests {
                 slide: None,
                 runtime: &Runtime::default(),
                 alarm_editor: None,
+                veil: false,
                 buttons: &ButtonPhysics::default(),
                 pill: None,
                 selection: None,

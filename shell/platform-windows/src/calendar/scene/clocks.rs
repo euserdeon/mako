@@ -22,7 +22,7 @@ use super::super::timers::{
     ComposerField, ComposerLayout, PRESETS, RING_WIDTH, TimerAction, TimerHit, TimerRow, actions,
 };
 use super::super::world::{CityPicker, CityRow, PickerLayout, WorldHit, WorldNow};
-use super::{Scene, View, drop_shadow, focus_ring, section_tile, today_red, visible};
+use super::{Scene, View, card_veil, drop_shadow, focus_ring, section_tile, today_red, visible};
 use crate::app_kit::chrome::blit_toolbar_icon;
 use crate::app_kit::glass_button::{ButtonMotion, ButtonTone};
 use crate::app_kit::inflate;
@@ -786,11 +786,8 @@ impl Scene {
                 }
             }
         }
-        if let (Some(picker), Some(card)) = (view.clocks.picker, world.picker.as_ref()) {
-            let dark = view.state.dark();
-            // Like a sheet: what is behind recedes a little.
-            canvas.fill_rect(layout.pane, if dark { 0x38_000000 } else { 0x14_000000 });
-            self.draw_city_picker(canvas, card, picker, view, palette, s);
+        if view.veil {
+            canvas.fill_rect(layout.pane, card_veil(view.state.dark()));
         }
     }
 
@@ -935,7 +932,7 @@ impl Scene {
     }
 
     /// The card that finds a city: a search field and what it finds, each with its time.
-    fn draw_city_picker(
+    pub(super) fn draw_city_picker(
         &mut self,
         canvas: &mut Canvas<'_>,
         card: &PickerLayout,

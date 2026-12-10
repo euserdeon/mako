@@ -180,6 +180,59 @@ pub(super) struct AgendaRow {
     pub rect: RectF,
 }
 
+/// The card open over the window, whichever it is (an event's editor, an alarm's, the city
+/// picker): all it takes to carry it about. A card that is one of these can be dragged.
+pub(super) trait FloatingCard {
+    /// The card itself.
+    fn card(&self) -> RectF;
+
+    /// Moves the card and everything on it.
+    fn shift(&mut self, dx: f32, dy: f32);
+
+    /// Puts the card's corner at `at` (pixels), as far as it stays inside a window `width` by
+    /// `height`.
+    fn place(&mut self, at: (f32, f32), width: f32, height: f32, s: f32) {
+        let card = self.card();
+        let margin = (CARD_MARGIN * s).round();
+        let inside = |at: f32, size: f32, room: f32| {
+            at.clamp(margin, (room - size - margin).max(margin)).round()
+        };
+        self.shift(
+            inside(at.0, card.width, width) - card.x,
+            inside(at.1, card.height, height) - card.y,
+        );
+    }
+}
+
+/// How near the window's edges a card can be carried, in DIPs.
+const CARD_MARGIN: f32 = 12.0;
+
+/// Moves each of `rects` by `(dx, dy)`.
+pub(super) fn shift_all<'a>(rects: impl IntoIterator<Item = &'a mut RectF>, dx: f32, dy: f32) {
+    for rect in rects {
+        *rect = RectF::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+    }
+}
+
+impl FloatingCard for EditorLayout {
+    fn card(&self) -> RectF {
+        self.card
+    }
+
+    /// The day it points at stays where it is.
+    fn shift(&mut self, dx: f32, dy: f32) {
+        shift_all(
+            [&mut self.card, &mut self.rule, &mut self.button_rule]
+                .into_iter()
+                .chain(&mut self.prompt)
+                .chain(self.labels.iter_mut().map(|(_, rect)| rect))
+                .chain(self.fields.iter_mut().map(|(_, rect)| rect)),
+            dx,
+            dy,
+        );
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct EditorLayout {
     pub card: RectF,
@@ -259,6 +312,8 @@ pub(super) struct Content<'a> {
     pub alarm_editor: Option<&'a AlarmEditor>,
     /// The timer, the stopwatch and the world clock.
     pub clocks: ClockContent<'a>,
+    /// Where the open card was carried to by hand, in DIPs from the window's corner.
+    pub card_at: Option<(f32, f32)>,
 }
 
 /// What the Timer, Stopwatch and World Clock sections are laid out from. Scrolls are in DIPs.
@@ -723,7 +778,7 @@ impl Layout {
             WorldLayout::new(area, &ids, clocks.world_scroll, clocks.picker, pane, scale)
         });
 
-        Self {
+        let mut layout = Self {
             scale,
             section,
             view,
@@ -761,6 +816,36 @@ impl Layout {
             timers,
             stopwatch,
             world,
+        };
+        if let (Some((x, y)), Some(card)) = (content.card_at, layout.floating_card()) {
+            card.place((x * scale, y * scale), w * scale, h * scale, scale);
+        }
+        layout
+    }
+
+    /// The card open over the window.
+    fn floating_card(&mut self) -> Option<&mut dyn FloatingCard> {
+        match self.section {
+            Section::Calendar => self.editor.as_mut().map(|card| card as _),
+            Section::Alarms => {
+                let card = self.alarms.as_mut()?.editor.as_mut()?;
+                Some(card)
+            }
+            Section::WorldClock => {
+                let card = self.world.as_mut()?.picker.as_mut()?;
+                Some(card)
+            }
+            Section::Timer | Section::Stopwatch => None,
+        }
+    }
+
+    /// Where the card open over the window is.
+    pub fn card(&self) -> Option<RectF> {
+        match self.section {
+            Section::Calendar => Some(self.editor.as_ref()?.card),
+            Section::Alarms => Some(self.alarms.as_ref()?.editor.as_ref()?.card),
+            Section::WorldClock => Some(self.world.as_ref()?.picker.as_ref()?.card),
+            Section::Timer | Section::Stopwatch => None,
         }
     }
 
@@ -1155,8 +1240,6 @@ fn editor_layout(
         None => pane.x + ((pane.width - card_w) * 0.5).round(),
     };
     let y = anchor.map_or((height - card_h) * 0.5, |cell| cell.y - (24.0 * s).round());
-    // Moved by hand, it stays where it was put (inside the window still).
-    let (x, y) = editor.placed.map_or((x, y), |(x, y)| (x * s, y * s));
     let x = x
         .clamp(margin, (width - card_w - margin).max(margin))
         .round();
@@ -1343,6 +1426,7 @@ mod tests {
                 alarms: &[],
                 alarms_scroll: 0.0,
                 alarm_editor: None,
+                card_at: None,
                 clocks: ClockContent::default(),
             },
         )
