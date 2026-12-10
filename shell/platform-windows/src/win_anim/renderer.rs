@@ -27,9 +27,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32_FLOAT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, HTTRANSPARENT,
-    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, IsIconic,
+    IsWindow, IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes,
     SetWindowPos, ShowWindow, WM_NCHITTEST,
     WNDCLASSW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -37,12 +37,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, s, w};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::CaptureSource;
+use crate::dock_capture::{CaptureSource, intersection};
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::tracker::{RESTORE_SIGNAL_ABORTED, RESTORE_SIGNAL_READY};
 
 use super::capture::{GpuTexture, extended_frame_bounds, is_window_cloaked};
 use super::glass_feed::GlassFeed;
+use super::DockPlace;
 
 /// `Send`-safe cancellation token mirroring `ActivationContext::{latest, id}` (B2).
 #[derive(Clone)]
@@ -322,8 +323,8 @@ const _: () = assert!(size_of::<AnimParamsCb>() == 160);
 /// Margin kept clear of a screen copy around the Dock's glass (its edge and shadow).
 const SHELL_GLASS_MARGIN: i32 = 6;
 
-/// The part of a screen copy left out under the Dock's glass: the glass and its margin.
-pub(crate) fn shell_glass_hole(glass: ScreenRect) -> Option<ScreenRect> {
+/// The part of a screen copy left out under a Dock's glass: the glass and its margin.
+fn glass_hole(glass: ScreenRect) -> Option<ScreenRect> {
     (!glass.is_empty()).then(|| {
         ScreenRect::new(
             glass.x - SHELL_GLASS_MARGIN,
@@ -332,6 +333,24 @@ pub(crate) fn shell_glass_hole(glass: ScreenRect) -> Option<ScreenRect> {
             glass.height + 2 * SHELL_GLASS_MARGIN,
         )
     })
+}
+
+/// Which of the Docks' glasses a screen copy at `copy` has in it (the most of), and the part of
+/// the copy to leave out under it.
+pub(crate) fn hole_in_copy(
+    glasses: impl IntoIterator<Item = ScreenRect>,
+    copy: ScreenRect,
+) -> Option<(usize, ScreenRect)> {
+    let shared = |hole: ScreenRect| {
+        let part = intersection(hole, copy);
+        i64::from(part.width.max(0)) * i64::from(part.height.max(0))
+    };
+    glasses
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, glass)| Some((at, glass_hole(glass)?)))
+        .filter(|&(_, hole)| shared(hole) > 0)
+        .max_by_key(|&(_, hole)| shared(hole))
 }
 
 /// Scale an activation starts from: a maximized window moves less, as on macOS.
@@ -466,8 +485,8 @@ pub(crate) struct GpuAnimPipeline {
     blend_premul: ID3D11BlendState,
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
-    /// The Dock's glass on screen, kept clear of screen copies (`hole_rect`).
-    pub(crate) shell_glass: ScreenRect,
+    /// Each Dock's glass on screen, kept clear of screen copies (`hole_rect`).
+    pub(crate) shell_glass: Vec<ScreenRect>,
 }
 
 impl GpuAnimPipeline {
@@ -606,7 +625,7 @@ impl GpuAnimPipeline {
             blend_premul: blend_premul.ok_or(E_FAIL)?,
             sampler: sampler.ok_or(E_FAIL)?,
             rasterizer: rasterizer.ok_or(E_FAIL)?,
-            shell_glass: ScreenRect::default(),
+            shell_glass: Vec::new(),
         })
     }
 
@@ -681,8 +700,8 @@ impl GpuAnimPipeline {
             // A screen copy has the Dock in it, which sits above the overlay: drawn there, the
             // Dock's glass (which sees the overlay) would show a copy of the Dock behind itself.
             // Left out, it sees what is really behind it.
-            hole_rect: match shell_glass_hole(self.shell_glass) {
-                Some(h) if anim.kind == AnimKind::ScaleActivate => {
+            hole_rect: match hole_in_copy(self.shell_glass.iter().copied(), anim.backdrop_rect) {
+                Some((_, h)) if anim.kind == AnimKind::ScaleActivate => {
                     [h.x as f32, h.y as f32, h.width as f32, h.height as f32]
                 }
                 _ => [0.0; 4],
@@ -783,7 +802,8 @@ pub(crate) struct OverlayRenderer {
     pipeline: GpuAnimPipeline,
     gpu_event_query: Option<ID3D11Query>,
     overlay_hwnd: HWND,
-    dock_hwnd: isize,
+    /// The Docks on screen, in the order of the pipeline's `shell_glass`.
+    docks: Vec<DockPlace>,
     surface: Option<DCompWindowSurface>,
     surface_bounds: ScreenRect,
     visible: bool,
@@ -819,7 +839,7 @@ pub(crate) fn hides_from_dock_glass<'a>(kinds: impl IntoIterator<Item = &'a Anim
 }
 
 impl OverlayRenderer {
-    pub(crate) fn new(dock_hwnd: isize) -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         let dcomp = DCompContext::new()?;
         let pipeline = GpuAnimPipeline::new(dcomp.device()).ok()?;
         let overlay_hwnd = create_overlay_window()?;
@@ -835,7 +855,7 @@ impl OverlayRenderer {
             pipeline,
             gpu_event_query: query,
             overlay_hwnd,
-            dock_hwnd,
+            docks: Vec::new(),
             surface: None,
             surface_bounds: ScreenRect::default(),
             visible: false,
@@ -860,19 +880,19 @@ impl OverlayRenderer {
         self.glass_captures = sources;
     }
 
-    /// The capture behind the main Dock's glass.
-    pub(crate) fn glass_capture(&self) -> Option<&CaptureSource> {
-        self.glass_captures.first()
-    }
-
     /// Where the overlay's surface is on screen.
     pub(crate) fn surface_bounds(&self) -> ScreenRect {
         self.surface_bounds
     }
 
-    /// Where a screen copy is left out under the Dock's glass now (`hole_rect`), if anywhere.
-    pub(crate) fn shell_glass_hole(&self) -> Option<ScreenRect> {
-        shell_glass_hole(self.pipeline.shell_glass)
+    /// Where a screen copy at `copy` is left out under a Dock's glass now (`hole_rect`), if
+    /// anywhere, and the capture that glass is drawn from.
+    pub(crate) fn shell_glass_hole(
+        &self,
+        copy: ScreenRect,
+    ) -> Option<(ScreenRect, Option<&CaptureSource>)> {
+        let (at, hole) = hole_in_copy(self.pipeline.shell_glass.iter().copied(), copy)?;
+        Some((hole, self.docks.get(at)?.capture.as_ref()))
     }
 
     pub(crate) fn dcomp(&self) -> &DCompContext {
@@ -883,10 +903,23 @@ impl OverlayRenderer {
         self.overlay_hwnd
     }
 
-    /// Where the Dock's glass is now (see `hole_rect`). While the overlay is up it also keeps
-    /// every place the glass has been since (`held_glass`).
-    pub(crate) fn set_shell_glass(&mut self, glass: ScreenRect) {
-        self.pipeline.shell_glass = held_glass(self.visible, self.pipeline.shell_glass, glass);
+    /// Where each Dock and its glass are now (see `hole_rect`). While the overlay is up it also
+    /// keeps every place a glass has been since (`held_glass`).
+    pub(crate) fn set_docks(&mut self, docks: Vec<DockPlace>) {
+        let glasses = docks
+            .iter()
+            .map(|dock| {
+                let held = self
+                    .docks
+                    .iter()
+                    .position(|known| known.hwnd == dock.hwnd && known.display == dock.display)
+                    .and_then(|at| self.pipeline.shell_glass.get(at).copied())
+                    .unwrap_or_default();
+                held_glass(self.visible, held, dock.glass)
+            })
+            .collect();
+        self.pipeline.shell_glass = glasses;
+        self.docks = docks;
     }
 
     pub(crate) fn has_active(&self) -> bool {
@@ -1557,7 +1590,8 @@ impl OverlayRenderer {
     }
 
     /// Bulletproof Z-order placement: promotes `overlay_hwnd` into the topmost band FIRST so it
-    /// can never fall behind normal app windows, then tucks it right behind `dock_hwnd` when visible.
+    /// can never fall behind normal app windows, then tucks it right behind the Docks that show
+    /// on its displays.
     fn show_overlay_in_z_order(&mut self, bounds: ScreenRect) {
         // SAFETY: Positions click-through overlay without stealing activation.
         unsafe {
@@ -1570,24 +1604,14 @@ impl OverlayRenderer {
                 bounds.height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            if self.dock_hwnd != 0 {
-                let dock = HWND(self.dock_hwnd as *mut c_void);
-                let dock_is_topmost = IsWindow(Some(dock)).as_bool()
-                    && IsWindowVisible(dock).as_bool()
-                    && (GetWindowLongPtrW(dock, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-                if dock_is_topmost {
-                    let _ = SetWindowPos(
-                        self.overlay_hwnd,
-                        Some(dock),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                }
-            }
         }
+        let docks: Vec<HWND> = self
+            .docks
+            .iter()
+            .filter(|dock| !intersection(dock.display, bounds).is_empty())
+            .map(|dock| HWND(dock.hwnd as *mut c_void))
+            .collect();
+        crate::z_order::put_behind(self.overlay_hwnd, &docks);
         self.visible = true;
         self.hidden_at = None;
     }
@@ -1741,6 +1765,19 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_copy_leaves_out_the_dock_of_its_own_display() {
+        let first = ScreenRect::new(400, 1000, 1100, 70);
+        let second = ScreenRect::new(-1500, 1090, 700, 70);
+        let at = |copy| hole_in_copy([first, second], copy).map(|(at, _)| at);
+        assert_eq!(at(ScreenRect::new(0, 0, 1920, 1080)), Some(0));
+        assert_eq!(at(ScreenRect::new(-1920, 94, 1920, 1080)), Some(1));
+        assert_eq!(at(ScreenRect::new(-1920, 94, 1920, 500)), None, "clear of both");
+        // Across both displays: the one it has the most of.
+        assert_eq!(at(ScreenRect::new(-1000, 94, 1600, 1080)), Some(1));
+        assert_eq!(hole_in_copy([ScreenRect::default()], second), None, "not laid out yet");
+    }
+
+    #[test]
     fn a_dock_sliding_away_under_a_screen_copy_leaves_no_picture_of_itself() {
         let rest = ScreenRect::new(400, 1000, 1100, 70);
         let lower = ScreenRect::new(400, 1060, 1100, 70);
@@ -1873,7 +1910,7 @@ mod tests {
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
         use windows::core::Interface;
 
-        let Some(mut renderer) = OverlayRenderer::new(0) else {
+        let Some(mut renderer) = OverlayRenderer::new() else {
             return;
         };
         assert!(renderer.gpu_event_query.is_some());
@@ -2179,8 +2216,12 @@ mod tests {
             needs_close_cleanup: false,
             hold: None,
         };
-        // The Dock's glass, in screen pixels, along the bottom of the overlay.
-        pipeline.shell_glass = ScreenRect::new(130, 270, 40, 16);
+        // The Docks' glass, in screen pixels: the main one's on another display, and the one
+        // along the bottom of the overlay.
+        pipeline.shell_glass = vec![
+            ScreenRect::new(2130, 270, 40, 16),
+            ScreenRect::new(130, 270, 40, 16),
+        ];
         // Frame 0: the window is not drawn yet, only the screen copy.
         let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
         let at = |x: i32, y: i32| pixels[((y - overlay.y) * overlay.width + (x - overlay.x)) as usize];
@@ -2190,7 +2231,7 @@ mod tests {
         assert_eq!(at(150, 240), 0xFF40_6080, "the copy everywhere else");
         assert_eq!(at(130 - SHELL_GLASS_MARGIN - 1, 278), 0xFF40_6080, "just outside the margin");
 
-        pipeline.shell_glass = ScreenRect::default();
+        pipeline.shell_glass = Vec::new();
         let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
         assert_eq!(
             pixels[((278 - overlay.y) * overlay.width + (150 - overlay.x)) as usize],
@@ -2242,7 +2283,7 @@ mod tests {
             needs_close_cleanup: false,
             hold: None,
         };
-        pipeline.shell_glass = ScreenRect::new(130, 270, 40, 16);
+        pipeline.shell_glass = vec![ScreenRect::new(130, 270, 40, 16)];
         let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
         let at =
             |x: i32, y: i32| pixels[((y - overlay.y) * overlay.width + (x - overlay.x)) as usize];
@@ -2256,7 +2297,7 @@ mod tests {
         assert_eq!(at(150, 240), 0xFF40_6080, "the screen copy everywhere else");
 
         // The Dock's glass has moved since (sliding away): beyond the patch the hole stays clear.
-        pipeline.shell_glass = ScreenRect::new(130, 270, 60, 16);
+        pipeline.shell_glass = vec![ScreenRect::new(130, 270, 60, 16)];
         let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.0, now);
         let at =
             |x: i32, y: i32| pixels[((y - overlay.y) * overlay.width + (x - overlay.x)) as usize];

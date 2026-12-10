@@ -10,8 +10,8 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+    GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongW, HWND_TOPMOST,
+    IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
 };
 
 /// The most windows looked at above one: far more than a desktop stacks there, so a z-order
@@ -65,6 +65,53 @@ pub(crate) fn keep_on_top(hwnd: HWND) -> bool {
     true
 }
 
+/// The last of `wanted` met going down from one of them, `first`, through what is `below` it.
+fn lowest<T: Copy + PartialEq>(first: T, below: impl IntoIterator<Item = T>, wanted: &[T]) -> T {
+    below
+        .into_iter()
+        .filter(|window| wanted.contains(window))
+        .last()
+        .unwrap_or(first)
+}
+
+/// Puts `hwnd` right behind all of `fronts` that show and are always on top, so behind the
+/// lowest of them. Leaves it where it is when there is none.
+pub(crate) fn put_behind(hwnd: HWND, fronts: &[HWND]) {
+    let fronts: Vec<HWND> = fronts
+        .iter()
+        .copied()
+        // SAFETY: Plain read; a window that is gone does not show.
+        .filter(|&front| unsafe { IsWindowVisible(front) }.as_bool() && is_topmost(front))
+        .collect();
+    let front = match fronts[..] {
+        [] => return,
+        [only] => only,
+        [first, ..] => {
+            let mut at = first;
+            let below = std::iter::from_fn(|| {
+                // SAFETY: Plain read of the z-order.
+                at = unsafe { GetWindow(at, GW_HWNDNEXT) }
+                    .ok()
+                    .filter(|next| !next.is_invalid())?;
+                Some(at)
+            });
+            lowest(first, below.take(MAX_WALK), &fronts)
+        }
+    };
+    // SAFETY: Restacks one of this process's own windows; nothing else about it changes.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(front),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +125,13 @@ mod tests {
         // split in two): under the apps either way.
         assert!(buried([false]));
         assert!(buried([true, true, false, true]));
+    }
+
+    #[test]
+    fn the_lowest_of_several_windows_is_the_last_one_met_going_down() {
+        let docks = ['a', 'b'];
+        assert_eq!(lowest('a', ['x', 'b', 'y'], &docks), 'b');
+        assert_eq!(lowest('b', ['y', 'z'], &docks), 'b', "the other is above");
     }
 
     #[test]

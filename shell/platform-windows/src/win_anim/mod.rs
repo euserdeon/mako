@@ -47,7 +47,7 @@ use windows::core::PCWSTR;
 
 use crate::DockLaunchTrace;
 use crate::display_clock::DisplayClock;
-use crate::dock_capture::{CaptureSource, GlassCaptures, intersection};
+use crate::dock_capture::{CaptureSource, GlassCaptures};
 use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
 use crate::glass_menu::HighResTimer;
 use crate::probe_dwm_visual::capture_log;
@@ -90,8 +90,9 @@ struct IconTargetMap {
     by_window: HashMap<WindowId, ScreenRect>,
     by_app: HashMap<String, ScreenRect>,
     pill_center: ScreenRect,
-    /// The Dock's glass on screen: a screen copy on the overlay is left out there.
-    glass: ScreenRect,
+    /// Every Dock on screen: the overlay goes behind them, and a screen copy on it is left out
+    /// under their glass.
+    on_screen: Vec<DockPlace>,
     /// The captures behind the shell's glass, which leave the overlay out during a Genie.
     glass_captures: GlassCaptures,
     /// The Docks on the other displays (with a Dock on every display): a window on one of
@@ -101,6 +102,20 @@ struct IconTargetMap {
     busy: Vec<ScreenRect>,
     /// The Docks to wake when `busy` changes.
     docks: Vec<DockWakeHandle>,
+}
+
+/// A Dock on screen, the main one or another display's.
+#[derive(Clone)]
+pub struct DockPlace {
+    /// The window that Dock is drawn on.
+    pub hwnd: isize,
+    /// The display it is on.
+    pub display: ScreenRect,
+    /// Where it draws now: its glass, and its icons where they rise above it (magnified,
+    /// bouncing). It moves with hover, magnification and the slide.
+    pub glass: ScreenRect,
+    /// What its glass is drawn from.
+    pub capture: Option<CaptureSource>,
 }
 
 /// Where the icons of a Dock on another display are.
@@ -148,28 +163,36 @@ impl DockIconTargets {
         by_window: HashMap<WindowId, ScreenRect>,
         by_app: HashMap<String, ScreenRect>,
         pill_center: ScreenRect,
-        glass: ScreenRect,
     ) {
         if let Ok(mut map) = self.0.write() {
             map.by_window = by_window;
             map.by_app = by_app;
             map.pill_center = pill_center;
-            map.glass = glass;
         }
     }
 
-    /// Where the main Dock draws now: its glass, and its icons where they rise above it
-    /// (magnified, bouncing). It moves with hover, magnification and the slide. Screen copies
-    /// of window animations leave it out (`hole_rect`).
-    pub fn set_glass(&self, glass: ScreenRect) {
+    /// Where a Dock is now, for the window animations on its display.
+    pub fn place_dock(&self, place: DockPlace) {
         if let Ok(mut map) = self.0.write() {
-            map.glass = glass;
+            match map.on_screen.iter_mut().find(|dock| dock.hwnd == place.hwnd) {
+                Some(dock) => *dock = place,
+                None => map.on_screen.push(place),
+            }
         }
     }
 
-    /// Where the Dock's glass is on screen (empty before the Dock has laid out).
-    pub(crate) fn glass(&self) -> ScreenRect {
-        self.0.read().map(|map| map.glass).unwrap_or_default()
+    /// The Dock drawn on `hwnd` went away.
+    pub fn forget_dock(&self, hwnd: isize) {
+        if let Ok(mut map) = self.0.write() {
+            map.on_screen.retain(|dock| dock.hwnd != hwnd);
+        }
+    }
+
+    pub(crate) fn docks(&self) -> Vec<DockPlace> {
+        self.0
+            .read()
+            .map(|map| map.on_screen.clone())
+            .unwrap_or_default()
     }
 
     /// The captures the shell's glass is drawn from. A Genie leaves the overlay out of them, so
@@ -484,6 +507,8 @@ fn primary_vsync_period() -> Duration {
 
 enum WorkerCmd {
     UpdateSettings(WindowAnimationSettings),
+    /// The displays or their wallpapers may have changed.
+    RefreshWallpapers,
     DockMinimize {
         hwnd: isize,
         icon_rect: ScreenRect,
@@ -569,7 +594,6 @@ impl Drop for WorkerHandle {
 
 /// Top-level facade owned by `DockApp` coordinating GPU Genie + Top-to-Bottom Scale animations.
 pub struct WindowAnimator {
-    dock_hwnd: isize,
     targets: DockIconTargets,
     settings: WindowAnimationSettings,
     sys_anim_guard: SystemAnimationGuard,
@@ -577,9 +601,8 @@ pub struct WindowAnimator {
 }
 
 impl WindowAnimator {
-    pub fn new(dock_hwnd: isize, targets: DockIconTargets) -> Self {
+    pub fn new(targets: DockIconTargets) -> Self {
         Self {
-            dock_hwnd,
             targets,
             settings: WindowAnimationSettings {
                 enabled: false,
@@ -604,13 +627,21 @@ impl WindowAnimator {
             if let Some(worker) = &self.worker {
                 worker.send(WorkerCmd::UpdateSettings(next));
             } else {
-                self.worker = spawn_worker(self.dock_hwnd, self.targets.clone(), next);
+                self.worker = spawn_worker(self.targets.clone(), next);
             }
         } else {
             if let Some(mut worker) = self.worker.take() {
                 worker.shutdown();
             }
             self.sys_anim_guard.restore();
+        }
+    }
+
+    /// The displays or their wallpapers may have changed: what animations show behind a window
+    /// must follow.
+    pub fn refresh_wallpapers(&self) {
+        if let Some(worker) = &self.worker {
+            worker.send(WorkerCmd::RefreshWallpapers);
         }
     }
 
@@ -739,7 +770,6 @@ impl Drop for WindowAnimator {
 }
 
 fn spawn_worker(
-    dock_hwnd: isize,
     targets: DockIconTargets,
     initial_settings: WindowAnimationSettings,
 ) -> Option<WorkerHandle> {
@@ -754,7 +784,7 @@ fn spawn_worker(
     let thread = thread::Builder::new()
         .name("mako-win-anim".into())
         .spawn(move || {
-            worker_main(dock_hwnd, targets, initial_settings, wake_t, queue_t, cached_t);
+            worker_main(targets, initial_settings, wake_t, queue_t, cached_t);
         })
         .ok()?;
 
@@ -832,7 +862,6 @@ struct InFlightCapture {
 }
 
 fn worker_main(
-    dock_hwnd: isize,
     targets: DockIconTargets,
     mut settings: WindowAnimationSettings,
     wake: Arc<WakeEvent>,
@@ -852,7 +881,7 @@ fn worker_main(
     // SAFETY: Raises only this dedicated worker thread's priority; 0% CPU when blocked in kernel wait.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 
-    let Some(mut renderer) = OverlayRenderer::new(dock_hwnd) else {
+    let Some(mut renderer) = OverlayRenderer::new() else {
         capture_log("genie: worker exit: overlay renderer unavailable");
         return;
     };
@@ -938,6 +967,11 @@ fn worker_main(
                 WorkerCmd::Shutdown => {
                     running = false;
                     break;
+                }
+                WorkerCmd::RefreshWallpapers => {
+                    if let Some(bc) = &mut backdrop_cap {
+                        bc.refresh_wallpapers();
+                    }
                 }
                 WorkerCmd::UpdateSettings(next) => {
                     settings = next;
@@ -1105,9 +1139,9 @@ fn worker_main(
             break;
         }
 
-        // The Dock's glass must never see a copy of itself on the overlay (`shell_glass`); it
+        // A Dock's glass must never see a copy of itself on the overlay (`shell_glass`); it
         // gets the overlay's frames from its capture, a Genie's excepted (`GlassFeed`).
-        renderer.set_shell_glass(targets.glass());
+        renderer.set_docks(targets.docks());
         renderer.set_glass_captures(targets.glass_captures());
 
         // 4. Drain WinEvent hooks delivered during `pump_messages()`.
@@ -3320,11 +3354,8 @@ const ACTIVATE_GLASS_PATCH_WAIT: Duration = Duration::from_millis(24);
 /// What the Dock's glass sees behind itself where a window coming forward (or an app opening)
 /// overlaps it (`GlassPatch`), or `None` when they do not meet or it does not arrive in time.
 fn activation_glass_patch(renderer: &OverlayRenderer, window: ScreenRect) -> Option<GlassPatch> {
-    let hole = renderer.shell_glass_hole()?;
-    if intersection(hole, window).is_empty() {
-        return None;
-    }
-    let source = renderer.glass_capture()?;
+    let (hole, source) = renderer.shell_glass_hole(window)?;
+    let source = source?;
     let dcomp = renderer.dcomp();
     let (tex, rect) = glass_crop_to_gpu(
         dcomp.device(),
@@ -3436,6 +3467,25 @@ mod tests {
             None,
             "a Dock not laid out yet has nowhere to go"
         );
+    }
+
+    #[test]
+    fn each_dock_has_one_place_until_it_goes() {
+        let targets = DockIconTargets::new();
+        let place = |hwnd, x| DockPlace {
+            hwnd,
+            display: ScreenRect::new(x, 0, 1920, 1080),
+            glass: ScreenRect::new(x + 400, 1000, 1100, 70),
+            capture: None,
+        };
+        targets.place_dock(place(1, 0));
+        targets.place_dock(place(2, -1920));
+        // The second one's display moved.
+        targets.place_dock(place(2, 1920));
+        let at: Vec<_> = targets.docks().iter().map(|dock| (dock.hwnd, dock.display.x)).collect();
+        assert_eq!(at, [(1, 0), (2, 1920)]);
+        targets.forget_dock(2);
+        assert_eq!(targets.docks().len(), 1);
     }
 
     #[test]
@@ -3563,7 +3613,7 @@ mod smoke {
         let (raw, tid) = rx.recv().unwrap();
         thread::sleep(Duration::from_millis(400));
 
-        let mut animator = WindowAnimator::new(0, DockIconTargets::new());
+        let mut animator = WindowAnimator::new(DockIconTargets::new());
         animator.apply_settings(WindowAnimationSettings::default());
         thread::sleep(Duration::from_millis(600));
         eprintln!("genie enabled: {}", animator.genie_enabled());

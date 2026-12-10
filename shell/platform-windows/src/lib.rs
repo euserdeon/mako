@@ -190,7 +190,7 @@ pub use tracker::{
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;
 #[cfg(windows)]
-pub use win_anim::{DockIconTargets, WindowAnimator};
+pub use win_anim::{DockIconTargets, DockPlace, WindowAnimator};
 #[cfg(windows)]
 pub use window::{
     ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,

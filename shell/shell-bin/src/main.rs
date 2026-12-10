@@ -30,13 +30,13 @@ mod windows_app {
     use platform_windows::{
         AlertLook, AlertService, AppBarNotice, AsyncWindowTracker, BarItemJob, CaptureSource,
         ContextMenuAction, ContextMenuState, DisplayInfo, DockIconTargets, DockIpcServer,
-        DockLaunchTrace, DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard,
-        GlassCaptures, GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MonitorEntry,
-        SingleInstanceGuard, SpotlightHotkeyGuard, SystemStatusWorker, TaskbarReplacementGuard,
-        TopBarEffect, TopBarModalJob, TopMenuBarHost, Win32AppBarHost, Win32IconProvider,
-        Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard, WindowAnimator,
-        WindowShadowGuard, WindowTopSettleAnimator, all_monitors_metrics, display_metrics,
-        display_rect_of_window, displays, displays_changed, enable_per_monitor_v2,
+        DockLaunchTrace, DockPlace, DockWakeHandle, DockWindowEvent, DockWindowHandler,
+        EmergencyHotkeyGuard, GlassCaptures, GpuDockIcon, GpuDockOverlay, LayeredDockWindow,
+        MonitorEntry, SingleInstanceGuard, SpotlightHotkeyGuard, SystemStatusWorker,
+        TaskbarReplacementGuard, TopBarEffect, TopBarModalJob, TopMenuBarHost, Win32AppBarHost,
+        Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
+        WindowAnimator, WindowShadowGuard, WindowTopSettleAnimator, all_monitors_metrics,
+        display_metrics, display_rect_of_window, displays, displays_changed, enable_per_monitor_v2,
         end_process_after, is_active_window, is_autostart_enabled, open_shell_target,
         pointer_monitor, primary_monitor_metrics, probe_monitors_window_context,
         query_battery_status_fast, resolve_active_app, restore_leftover_taskbar_state,
@@ -1340,7 +1340,10 @@ mod windows_app {
 
         /// The wallpaper may have changed: each Dock's capture was told with its window, and here
         /// the ones the menu bars started for themselves are.
-        fn refresh_bar_wallpapers(&self) {
+        fn refresh_wallpapers(&self) {
+            if let DockRole::Main(main) = &self.role {
+                main.window_animator.refresh_wallpapers();
+            }
             for bar in &self.top_bar.bars {
                 bar.refresh_own_wallpaper();
             }
@@ -1593,7 +1596,19 @@ mod windows_app {
             )
         }
 
-        fn sync_icon_targets(&self) {
+        /// Tells the window animations where this Dock is: they go behind it, and keep their
+        /// screen copies out of wherever it draws.
+        fn place_dock(&self, window: &LayeredDockWindow) {
+            self.icon_targets.place_dock(DockPlace {
+                hwnd: window.dock_hwnd_raw(),
+                display: self.monitor.screen_rect,
+                glass: self.drawn_screen_rect(),
+                capture: window.capture_source(),
+            });
+        }
+
+        fn sync_icon_targets(&self, window: &LayeredDockWindow) {
+            self.place_dock(window);
             let mut by_window = HashMap::with_capacity(self.model.items().len() * 2);
             let mut by_app = HashMap::with_capacity(self.model.items().len());
             for (idx, item) in self.model.items().iter().enumerate() {
@@ -1613,8 +1628,7 @@ mod windows_app {
                 size,
             );
             if self.is_main() {
-                self.icon_targets
-                    .update(by_window, by_app, pill_center, self.drawn_screen_rect());
+                self.icon_targets.update(by_window, by_app, pill_center);
             } else {
                 self.icon_targets.update_other(
                     self.monitor.screen_rect,
@@ -1800,14 +1814,10 @@ mod windows_app {
                     diag_log(&format!("present failed: {err}"));
                 }
                 self.install_gpu_hit_region(window, false);
-                // Every frame, hover and animation included: window animations keep screen
-                // copies out of the Dock wherever it draws (the main Dock's), its icons above the
-                // glass too.
-                if self.is_main() {
-                    self.icon_targets.set_glass(self.drawn_screen_rect());
-                }
+                // Every frame, hover and animation included.
+                self.place_dock(window);
                 if !self.is_hovering && !self.is_animating {
-                    self.sync_icon_targets();
+                    self.sync_icon_targets(window);
                 }
                 return;
             }
@@ -1865,7 +1875,7 @@ mod windows_app {
             ));
             // Genie targets are the icons at rest, with the Dock slid away too.
             if !self.is_hovering && !self.is_animating {
-                self.sync_icon_targets();
+                self.sync_icon_targets(window);
             }
         }
 
@@ -2334,7 +2344,7 @@ mod windows_app {
                         // genie targets: publish the settled layout now (an app that just opened
                         // or closed moved the icons).
                         if !self.is_hovering {
-                            self.sync_icon_targets();
+                            self.sync_icon_targets(window);
                         }
                         if window.has_gpu_glass() {
                             self.install_gpu_hit_region(window, true);
@@ -2896,7 +2906,7 @@ mod windows_app {
                         self.apply_appbar_if_enabled();
                         self.rebuild_top_bars(window);
                     }
-                    self.refresh_bar_wallpapers();
+                    self.refresh_wallpapers();
                     if screen_or_dpi_changed || work_area_changed {
                         self.refresh_geometry_and_buffers();
                         self.render_and_present(window);
@@ -2984,7 +2994,7 @@ mod windows_app {
                 }
                 DockWindowEvent::SystemThemeChanged => {
                     // It comes with a new wallpaper or desktop colour too.
-                    self.refresh_bar_wallpapers();
+                    self.refresh_wallpapers();
                     let dark = windows_apps_use_dark_theme();
                     if dark != self.os_dark {
                         self.os_dark = dark;
@@ -3215,7 +3225,7 @@ mod windows_app {
         icon_targets.watch(window.ipc_wake_handle());
         // A Genie must not show in the Dock's own glass (the other animations do).
         icon_targets.set_glass_captures(glass_captures.clone());
-        let mut window_animator = WindowAnimator::new(window.dock_hwnd_raw(), icon_targets.clone());
+        let mut window_animator = WindowAnimator::new(icon_targets.clone());
         window_animator.apply_settings(appearance.animations);
 
         let (request_tx, requests) = mpsc::channel();
@@ -3300,7 +3310,7 @@ mod windows_app {
         // 8. Present initial Dock frame (keep hot render pages resident — no working-set eviction
         //    so the very first hover & right-click are 100% page-fault free!) and enter event loop.
         app.render_and_present(&mut window);
-        app.sync_icon_targets();
+        app.sync_icon_targets(&window);
         app.look_for_cover();
         app.update_visibility(&mut window);
         // `Show Dock on: All Displays`: a Dock on each of the other displays.
@@ -3412,7 +3422,7 @@ mod windows_app {
             });
         }
         app.render_and_present(&mut window);
-        app.sync_icon_targets();
+        app.sync_icon_targets(&window);
         app.look_for_cover();
         app.update_visibility(&mut window);
         diag_log(&format!(
@@ -3422,10 +3432,12 @@ mod windows_app {
             app.model.items().len(),
         ));
         app.icon_targets.watch(wake);
+        let hwnd = window.dock_hwnd_raw();
         window.run_event_loop(&mut app);
         app.icon_targets.unwatch(wake);
         // Its windows go into the main Dock again.
         app.icon_targets.remove_other(app.monitor.screen_rect);
+        app.icon_targets.forget_dock(hwnd);
         Ok(())
     }
 

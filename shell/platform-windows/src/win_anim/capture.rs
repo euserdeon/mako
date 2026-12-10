@@ -903,6 +903,14 @@ pub(crate) fn monitor_bounds_for_hwnd(hwnd: HWND) -> ScreenRect {
     monitor_bounds_from_hmonitor(hmon)
 }
 
+/// Each display's bounds, as `monitor_bounds_for_hwnd` gives them.
+fn display_rects() -> Vec<ScreenRect> {
+    crate::dpi::all_monitors_metrics()
+        .iter()
+        .map(|monitor| monitor.metrics.screen_rect)
+        .collect()
+}
+
 /// The work area (the monitor minus reserved strips: the Dock, the taskbar) of the monitor
 /// nearest `hwnd`.
 pub(crate) fn work_area_for_hwnd(hwnd: HWND) -> ScreenRect {
@@ -989,6 +997,39 @@ impl Drop for OwnedThumbnail {
     }
 }
 
+/// One display's wallpaper, decoded on a thread of its own.
+struct DisplayWallpaper {
+    display: ScreenRect,
+    loader: WallpaperLoader,
+    /// Counts what was asked of `loader`, which looks again at each new one.
+    epoch: u64,
+    asked_at: Instant,
+    /// The last one decoded: a changed wallpaper takes its place once it is ready.
+    tex: Option<WallpaperGpuTexture>,
+}
+
+impl DisplayWallpaper {
+    /// How long a wallpaper may take to come before the plain desktop colour is used.
+    const WAIT: Duration = Duration::from_secs(2);
+
+    fn load(display: ScreenRect, wake: &Arc<WakeEvent>) -> Self {
+        let loader = WallpaperLoader::start(Arc::clone(wake));
+        loader.request(display, 1, false);
+        Self {
+            display,
+            loader,
+            epoch: 1,
+            asked_at: Instant::now(),
+            tex: None,
+        }
+    }
+
+    fn reload(&mut self) {
+        self.epoch += 1;
+        self.loader.request(self.display, self.epoch, true);
+    }
+}
+
 /// Dedicated on-demand excluded-window backdrop capturer (B1) using `DwmpCreateSharedMultiWindowVisual`
 /// and `WallpaperCompositor`. Stays at **0% GPU/CPU in idle** because the WGC session is only opened
 /// for 1 single frame during Open or Maximize transitions and closed immediately afterwards.
@@ -1002,9 +1043,11 @@ pub(crate) struct BackdropCapturer {
     thumb: OwnedThumbnail,
     _host_hwnd: OwnedHostHwnd,
     wallpaper_compositor: WallpaperCompositor,
-    wallpaper_loader: WallpaperLoader,
-    wallpaper_bounds: Option<ScreenRect>,
-    wallpaper_tex: WallpaperGpuTexture,
+    wake: Arc<WakeEvent>,
+    /// One for each display: they may differ, and do once cut to each display's size.
+    wallpapers: Vec<DisplayWallpaper>,
+    /// Stands in for a wallpaper that never came (`DisplayWallpaper::WAIT`).
+    plain_desktop: WallpaperGpuTexture,
     cached_backdrop: Option<(ScreenRect, Option<isize>, GpuTexture, Instant)>,
 }
 
@@ -1021,7 +1064,7 @@ impl BackdropCapturer {
         }
         let api = DwmPrivateApi::load().ok()?;
         let wallpaper_compositor = WallpaperCompositor::new(device).ok()?;
-        let initial_wallpaper =
+        let plain_desktop =
             create_immutable_bgra_srv(device, 1, 1, &[current_desktop_bg_bgra()]).ok()?;
         let (compositor, dcomp_dev2) = create_interop_compositor(dxgi).ok()?;
         let dcomp_dev_ptr: *mut c_void = if let Ok(dev) = compositor.cast::<IDCompositionDevice>() {
@@ -1072,9 +1115,10 @@ impl BackdropCapturer {
         // SAFETY: Commits initial composition tree.
         let _ = unsafe { dcomp_dev2.Commit() };
 
-        let wallpaper_loader = WallpaperLoader::start(wake);
-        let primary = crate::dpi::primary_monitor_metrics().screen_rect;
-        wallpaper_loader.request(primary, 1, false);
+        let wallpapers = display_rects()
+            .into_iter()
+            .map(|display| DisplayWallpaper::load(display, &wake))
+            .collect();
 
         Some(Self {
             api,
@@ -1086,28 +1130,52 @@ impl BackdropCapturer {
             thumb,
             _host_hwnd: host_hwnd,
             wallpaper_compositor,
-            wallpaper_loader,
-            wallpaper_bounds: Some(primary),
-            wallpaper_tex: initial_wallpaper,
+            wake,
+            wallpapers,
+            plain_desktop,
             cached_backdrop: None,
         })
     }
 
     pub(crate) fn poll_wallpaper(&mut self, device: &ID3D11Device) {
-        if let Some(loaded) = self.wallpaper_loader.take_ready()
-            && let Ok(tex) =
-                create_immutable_bgra_srv(device, loaded.width, loaded.height, &loaded.pixels_bgra)
-        {
-            self.wallpaper_bounds = Some(loaded.bounds);
-            self.wallpaper_tex = tex;
+        for wallpaper in &mut self.wallpapers {
+            if let Some(loaded) = wallpaper.loader.take_ready()
+                && let Ok(tex) =
+                    create_immutable_bgra_srv(device, loaded.width, loaded.height, &loaded.pixels_bgra)
+            {
+                wallpaper.tex = Some(tex);
+                // What was put together with the one before.
+                self.cached_backdrop = None;
+            }
         }
     }
 
-    pub(crate) fn request_wallpaper_for(&mut self, bounds: ScreenRect) {
-        if self.wallpaper_bounds != Some(bounds) {
-            self.wallpaper_bounds = Some(bounds);
-            self.wallpaper_loader.request(bounds, 1, false);
+    /// The displays or their wallpapers may have changed: looks at each again (one that did not
+    /// change is not decoded anew).
+    pub(crate) fn refresh_wallpapers(&mut self) {
+        let displays = display_rects();
+        self.wallpapers.retain(|known| displays.contains(&known.display));
+        for wallpaper in &mut self.wallpapers {
+            wallpaper.reload();
         }
+        for display in displays {
+            self.load_wallpaper(display);
+        }
+    }
+
+    fn load_wallpaper(&mut self, display: ScreenRect) {
+        if !self.wallpapers.iter().any(|known| known.display == display) {
+            self.wallpapers.push(DisplayWallpaper::load(display, &self.wake));
+        }
+    }
+
+    /// The wallpaper of `display`. `None` while it is still on its way: better no animation than
+    /// one over another display's.
+    fn wallpaper_for(&self, display: ScreenRect) -> Option<&WallpaperGpuTexture> {
+        let wallpaper = self.wallpapers.iter().find(|known| known.display == display)?;
+        wallpaper.tex.as_ref().or_else(|| {
+            (wallpaper.asked_at.elapsed() > DisplayWallpaper::WAIT).then_some(&self.plain_desktop)
+        })
     }
 
     /// Starts a 1-frame excluded-window DWM visual capture for `monitor_bounds`.
@@ -1120,7 +1188,7 @@ impl BackdropCapturer {
         excluded: &[HWND],
         wake: &Arc<WakeEvent>,
     ) -> Option<PendingWgcSession> {
-        self.request_wallpaper_for(monitor_bounds);
+        self.load_wallpaper(monitor_bounds);
         let _ = self.capture_root.SetSize(windows_numerics::Vector2::new(
             monitor_bounds.width as f32,
             monitor_bounds.height as f32,
@@ -1171,6 +1239,8 @@ impl BackdropCapturer {
         monitor_bounds: ScreenRect,
         excluded_hwnd: Option<isize>,
     ) -> Option<GpuTexture> {
+        // Nothing to do before the wallpaper is there.
+        self.wallpaper_for(monitor_bounds)?;
         let surface = frame.Surface().ok()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
         // SAFETY: Extracts D3D11 texture from the WGC visual frame.
@@ -1211,7 +1281,7 @@ impl BackdropCapturer {
                     context,
                     &out_rtv,
                     &desktop_srv,
-                    &self.wallpaper_tex,
+                    self.wallpaper_for(monitor_bounds)?,
                     (0, 0),
                     (w, h),
                     None,
