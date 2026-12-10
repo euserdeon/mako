@@ -20,6 +20,7 @@ use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
 use shell_ports::{FontSourcePort, PortError};
+use shell_ui::RectF;
 
 use crate::app_kit::popup::Release;
 use crate::app_kit::sidebar::SidebarRows;
@@ -244,7 +245,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         drop(window);
         window = SettingsWindow::create_settings(rect, app.host_dark, false)?;
         app.present_failures = 0;
-        app.damage = Damage::Full;
+        app.damage = Damage::FULL;
     }
 }
 
@@ -292,28 +293,78 @@ fn push_bounded(stack: &mut Vec<(Page, f32)>, entry: (Page, f32)) {
     stack.push(entry);
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Damage {
-    #[default]
-    Clean,
-    Pane,
-    Lights,
-    /// The sidebar column (its pills glide).
-    Sidebar,
-    Full,
+/// What of the window has to be drawn again: all of it, or a few rectangles.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Damage {
+    full: bool,
+    parts: Vec<RectF>,
 }
 
 impl Damage {
-    fn mark(&mut self, next: Self) {
-        if *self == Self::Clean {
-            *self = next;
-        } else if *self != next {
-            *self = Self::Full;
+    const CLEAN: Self = Self {
+        full: false,
+        parts: Vec::new(),
+    };
+    const FULL: Self = Self {
+        full: true,
+        parts: Vec::new(),
+    };
+
+    fn mark(&mut self, part: RectF) {
+        if !self.full && part.width > 0.0 && part.height > 0.0 && !self.parts.contains(&part) {
+            self.parts.push(part);
         }
     }
 
-    fn needs_frame(self, scroll: f32, target: f32) -> bool {
-        self != Self::Clean || scroll != target
+    fn needs_frame(&self, scroll: f32, target: f32) -> bool {
+        *self != Self::CLEAN || scroll != target
+    }
+
+    /// The rectangles to draw in a window of `size`, none over another. `whole` are places to
+    /// draw all of or nothing: glass, which blurs what is around each of its pixels.
+    fn rects(&self, size: (i32, i32), whole: &[RectF]) -> Vec<ScreenRect> {
+        let window = ScreenRect::new(0, 0, size.0, size.1);
+        if self.full {
+            return vec![window];
+        }
+        let snap = |rect: &RectF| {
+            let x = (rect.x.floor() as i32).max(0);
+            let y = (rect.y.floor() as i32).max(0);
+            let right = (rect.right().ceil() as i32).min(window.width);
+            let bottom = (rect.bottom().ceil() as i32).min(window.height);
+            Some(ScreenRect::new(x, y, right - x, bottom - y)).filter(|rect| !rect.is_empty())
+        };
+        let meet = |a: ScreenRect, b: ScreenRect| {
+            a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+        };
+        let join = |a: ScreenRect, b: ScreenRect| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            let (right, bottom) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+            ScreenRect::new(x, y, right - x, bottom - y)
+        };
+        let whole: Vec<_> = whole.iter().filter_map(snap).collect();
+        let mut rects: Vec<ScreenRect> = Vec::new();
+        for mut rect in self.parts.iter().filter_map(snap) {
+            // Taking in what it meets, it may come to meet more.
+            loop {
+                let before = rect;
+                for &glass in whole.iter().filter(|&&glass| meet(glass, before)) {
+                    rect = join(rect, glass);
+                }
+                rects.retain(|&other| {
+                    let apart = !meet(other, rect);
+                    if !apart {
+                        rect = join(rect, other);
+                    }
+                    apart
+                });
+                if rect == before {
+                    break;
+                }
+            }
+            rects.push(rect);
+        }
+        rects
     }
 }
 
@@ -493,7 +544,7 @@ impl SettingsApp {
                 ..View::default()
             },
             frame: Vec::new(),
-            damage: Damage::Full,
+            damage: Damage::FULL,
             present_failures: 0,
             scroll_goal: 0.0,
             scroll_tick: None,
@@ -517,7 +568,7 @@ impl SettingsApp {
             let chrome = self.view.appearance.accent != appearance.accent
                 || self.view.appearance.interface != appearance.interface;
             let language = self.view.appearance.menu_bar.language != appearance.menu_bar.language;
-            self.view.appearance = appearance;
+            let before = std::mem::replace(&mut self.view.appearance, appearance);
             if language {
                 // What an open list says is in the old language: it goes, as it is.
                 self.close_list();
@@ -531,11 +582,113 @@ impl SettingsApp {
                         .and_then(|row| row.chosen(&appearance));
                 }
             }
-            self.damage.mark(if chrome || language {
-                Damage::Full
+            if chrome || language {
+                self.damage = Damage::FULL;
+            } else if before.glass != appearance.glass {
+                // The toolbar's pill, the knobs and the pictures are made of it.
+                self.mark_pane();
             } else {
-                Damage::Pane
-            });
+                self.mark_changed_rows(&before);
+                self.mark_list();
+            }
+        }
+    }
+
+    fn mark_pane(&mut self) {
+        self.damage.mark(self.layout.pane);
+    }
+
+    /// The strip over the pane with its title and the `< >` pill, as far as it fades out.
+    fn header(&self) -> RectF {
+        let Layout {
+            pane,
+            viewport,
+            scale,
+            ..
+        } = &self.layout;
+        RectF::new(pane.x, 0.0, pane.width, viewport.y + 4.0 * scale)
+    }
+
+    fn mark_lights(&mut self) {
+        let group = self.layout.lights.group_rect;
+        self.damage
+            .mark(RectF::new(group.x, group.y, group.width, group.height));
+    }
+
+    /// A part of the pane, with room for the rings, shadows and lenses around it.
+    fn mark_in_pane(&mut self, rect: RectF) {
+        let around = inflate(rect, 12.0 * self.layout.scale);
+        let x = around.x.max(self.layout.pane.x);
+        self.damage
+            .mark(RectF::new(x, around.y, around.right() - x, around.height));
+    }
+
+    fn mark_control(&mut self, control: Option<Control>) {
+        let place = self
+            .layout
+            .controls
+            .iter()
+            .find(|(id, _)| Some(*id) == control);
+        if let Some(&(_, rect)) = place {
+            self.mark_in_pane(rect);
+        }
+    }
+
+    /// The open list, and the button it fades in over.
+    fn mark_list(&mut self) {
+        if let Some(list) = &self.view.list {
+            let (id, region) = (list.id, list.region());
+            self.mark_in_pane(region);
+            self.mark_control(Some(Control::Popup(id)));
+        }
+    }
+
+    /// The rows that do not show what they did with the appearance `before`.
+    fn mark_changed_rows(&mut self, before: &Appearance) {
+        let (now, dark) = (&self.view.appearance, self.view.os_dark);
+        let layout = &self.layout;
+        let switches = layout
+            .toggles
+            .iter()
+            .filter(|row| row.control.toggle_state(before) != row.control.toggle_state(now))
+            .map(|row| row.rect);
+        let sliders = layout
+            .sliders
+            .iter()
+            .filter(|row| {
+                let shows = |a| (row.id.fraction(a, dark), row.id.matters(a));
+                shows(before) != shows(now)
+            })
+            .map(|row| row.rect);
+        let popups = layout
+            .popups
+            .iter()
+            .filter(|row| {
+                let shows = |a| (row.chosen(a), row.dimmed(a));
+                shows(before) != shows(now)
+            })
+            .map(|row| row.rect);
+        let changed: Vec<RectF> = switches.chain(sliders).chain(popups).collect();
+        for rect in changed {
+            self.mark_in_pane(rect);
+        }
+    }
+
+    /// The sidebar's rows under its pills, as `view` has them.
+    fn mark_pills(&mut self) {
+        let Some(row) = self.layout.sidebar_rows.first().map(|row| row.rect) else {
+            return;
+        };
+        let motion = self.view.sidebar;
+        let hover = (motion.hover_alpha > 0.0).then_some(motion.hover_y);
+        for center in motion.selection_y.into_iter().chain(hover) {
+            // The whole of every row that it touches: their labels change as it passes.
+            self.damage.mark(RectF::new(
+                0.0,
+                center - row.height * 1.5 - 2.0,
+                self.layout.pane.x,
+                row.height * 3.0 + 4.0,
+            ));
         }
     }
 
@@ -560,7 +713,8 @@ impl SettingsApp {
         let luma = self.wallpaper.luminance(column);
         if luma.is_some() && luma != self.view.backdrop_luma {
             self.view.backdrop_luma = luma;
-            self.damage = Damage::Full;
+            let pane = self.layout.pane;
+            self.damage.mark(RectF::new(0.0, 0.0, pane.x, pane.height));
         }
     }
 
@@ -572,7 +726,7 @@ impl SettingsApp {
                     window.focus_and_restore();
                     self.set_focused(window.is_active());
                     self.present_failures = 0;
-                    self.damage = Damage::Full;
+                    self.damage = Damage::FULL;
                 }
                 SettingsMessage::AppearanceChanged { appearance } => {
                     self.set_appearance(appearance);
@@ -603,17 +757,19 @@ impl SettingsApp {
                 list.highlight(list.checked);
             }
         }
+        // One still fading out elsewhere goes at once.
+        self.mark_list();
         self.view.list = Some(list);
-        self.view.hovered = None;
+        self.mark_list();
+        self.set_hovered(None);
         self.pressed = None;
-        self.damage.mark(Damage::Pane);
     }
 
     /// Fades the open list out, if there is one.
     fn close_list(&mut self) {
         if let Some(list) = &mut self.view.list {
             list.close(Instant::now());
-            self.damage.mark(Damage::Pane);
+            self.mark_list();
         }
     }
 
@@ -677,7 +833,7 @@ impl SettingsApp {
             _ => return false,
         }
         if changed {
-            self.damage.mark(Damage::Pane);
+            self.mark_list();
         }
         match picked {
             Release::Keep => {}
@@ -783,7 +939,7 @@ impl SettingsApp {
         self.scroll_goal = scroll;
         self.update_layout(scroll);
         self.sync_nav();
-        self.damage = Damage::Full;
+        self.damage = Damage::FULL;
     }
 
     /// Mirrors history onto the pill: which halves are live.
@@ -793,7 +949,25 @@ impl SettingsApp {
         nav.can_back = self.history.can(NavButton::Back);
         nav.can_forward = self.history.can(NavButton::Forward);
         if *nav != before {
-            self.damage.mark(Damage::Pane);
+            self.damage.mark(self.header());
+        }
+    }
+
+    /// The pointer is over `control`, or over nothing.
+    fn set_hovered(&mut self, control: Option<Control>) {
+        let before = std::mem::replace(&mut self.view.hovered, control);
+        if before != control {
+            self.mark_control(before);
+            self.mark_control(control);
+        }
+    }
+
+    /// The keyboard is on `control`, or on nothing.
+    fn set_keyboard_focus(&mut self, control: Option<Control>) {
+        let before = std::mem::replace(&mut self.view.keyboard_focus, control);
+        if before != control {
+            self.mark_control(before);
+            self.mark_control(control);
         }
     }
 
@@ -803,7 +977,7 @@ impl SettingsApp {
         if nav.hovered != hovered || nav.pressed != pressed {
             nav.hovered = hovered;
             nav.pressed = pressed;
-            self.damage.mark(Damage::Pane);
+            self.damage.mark(self.header());
         }
     }
 
@@ -845,11 +1019,11 @@ impl SettingsApp {
         if changed {
             self.lights_anim.sync_targets(&self.view.lights.state);
             self.view.lights.anim = self.lights_anim.snapshot();
-            self.damage.mark(Damage::Lights);
+            self.mark_lights();
         }
     }
 
-    /// Advances the knob's springs to now; marks the pane dirty while anything moves.
+    /// Advances the springs to now; marks what moves.
     fn step_motion(&mut self) {
         let now = Instant::now();
         let dt = self
@@ -857,35 +1031,44 @@ impl SettingsApp {
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.05));
         if self.lights_anim.step(dt) {
             self.view.lights.anim = self.lights_anim.snapshot();
-            self.damage.mark(Damage::Lights);
+            self.mark_lights();
         }
         self.lights_tick = self.lights_anim.is_animating().then_some(now);
         let dragging = match self.drag {
             Some(Control::Slider(slider)) => Some(slider),
             _ => None,
         };
-        if self.knob.step(Instant::now(), dragging, self.layout.scale) {
-            self.damage.mark(Damage::Pane);
+        let moved = self.knob.step(Instant::now(), dragging, self.layout.scale);
+        let before = std::mem::replace(&mut self.view.slider_motion, self.knob.motion());
+        if moved || before != self.view.slider_motion {
+            for motion in [before, self.view.slider_motion].into_iter().flatten() {
+                self.mark_control(Some(Control::Slider(motion.parameter)));
+            }
         }
-        self.view.slider_motion = self.knob.motion();
         let on = self
             .switch
             .control
             .and_then(|control| control.toggle_state(&self.view.appearance))
             .map(|(on, _)| on);
-        if self.switch.step(now, on) {
-            self.damage.mark(Damage::Pane);
-        }
-        self.view.switch_motion = self.switch.motion();
-        if self.sidebar.step(now, &self.layout) {
-            self.damage.mark(Damage::Sidebar);
-        }
-        self.view.sidebar = self.sidebar.motion();
-        if let Some(list) = &mut self.view.list {
-            if list.step(now) {
-                self.damage.mark(Damage::Pane);
+        let moved = self.switch.step(now, on);
+        let before = std::mem::replace(&mut self.view.switch_motion, self.switch.motion());
+        if moved || before != self.view.switch_motion {
+            for motion in [before, self.view.switch_motion].into_iter().flatten() {
+                self.mark_control(Some(motion.control));
             }
-            if list.is_gone() {
+        }
+        self.sidebar.step(now, &self.layout);
+        if self.view.sidebar != self.sidebar.motion() {
+            self.mark_pills();
+            self.view.sidebar = self.sidebar.motion();
+            self.mark_pills();
+        }
+        if let Some(list) = &mut self.view.list {
+            let (changed, gone) = (list.step(now), list.is_gone());
+            if changed || gone {
+                self.mark_list();
+            }
+            if gone {
                 self.view.list = None;
             }
         }
@@ -924,7 +1107,7 @@ impl SettingsApp {
             None => 0,
         };
         let (id, rect) = self.layout.controls[index];
-        self.view.keyboard_focus = Some(id);
+        self.set_keyboard_focus(Some(id));
         let viewport = self.layout.viewport;
         let shift = if rect.y < viewport.y {
             rect.y - viewport.y - 4.0
@@ -935,7 +1118,6 @@ impl SettingsApp {
         };
         self.scroll_goal = self.layout.scroll;
         self.scroll_by(shift / self.layout.scale);
-        self.damage.mark(Damage::Pane);
     }
 
     fn close(&mut self, window: &SettingsWindow) {
@@ -954,11 +1136,38 @@ impl SettingsApp {
             self.update_layout(self.layout.scroll);
             self.sidebar.snap(&self.layout);
             self.view.sidebar = self.sidebar.motion();
-            self.damage = Damage::Full;
+            self.damage = Damage::FULL;
         }
         if self.closing || window.is_minimized() {
             return;
         }
+        let rects = self.draw_frame(window.has_glass_backdrop());
+        if rects.is_empty() {
+            return;
+        }
+        let dark = self.view.appearance.interface.dark(self.view.os_dark);
+        if self.host_dark != dark {
+            window.set_dark_mode(dark);
+            self.host_dark = dark;
+        }
+        let (w, h, _) = self.size;
+        match window.present_rects(w, h, &self.frame, &rects) {
+            Ok(()) => self.present_failures = 0,
+            Err(err) => {
+                self.damage = Damage::FULL;
+                self.present_failures += 1;
+                if self.present_failures == PRESENT_ATTEMPTS {
+                    eprintln!("presenting Mako Settings: {err}");
+                    if window.has_glass_backdrop() {
+                        window.request_close();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Brings what moves to now and draws what changed into `frame`; the rectangles it drew.
+    fn draw_frame(&mut self, backdrop: bool) -> Vec<ScreenRect> {
         self.step_motion();
         if self.scroll_goal != self.layout.scroll {
             let now = Instant::now();
@@ -968,59 +1177,47 @@ impl SettingsApp {
             let next = scroll_step(self.layout.scroll, self.scroll_goal, dt);
             self.update_layout(next);
             self.scroll_tick = (self.scroll_goal != self.layout.scroll).then_some(now);
-            self.damage.mark(Damage::Pane);
+            self.mark_pane();
         } else {
             self.scroll_tick = None;
         }
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
-        let rect = match std::mem::take(&mut self.damage) {
-            Damage::Clean => return,
-            Damage::Pane => ScreenRect::new(
-                self.layout.pane.x as i32,
-                0,
-                w as i32 - self.layout.pane.x as i32,
-                h as i32,
-            ),
-            Damage::Lights => {
-                let r = self.layout.lights.group_rect;
-                ScreenRect::new(
-                    r.x.floor() as i32,
-                    r.y.floor() as i32,
-                    r.right().ceil() as i32 - r.x.floor() as i32,
-                    r.bottom().ceil() as i32 - r.y.floor() as i32,
-                )
-            }
-            Damage::Sidebar => {
-                ScreenRect::new(0, 0, (self.layout.pane.x.ceil() as i32).min(w as i32), h as i32)
-            }
-            Damage::Full => ScreenRect::new(0, 0, w as i32, h as i32),
-        };
-        let dark = self.view.appearance.interface.dark(self.view.os_dark);
-        if self.host_dark != dark {
-            window.set_dark_mode(dark);
-            self.host_dark = dark;
-        }
+        let mut glass = vec![self.header()];
+        glass.extend(self.view.list.as_ref().map(|list| {
+            let (region, pane) = (list.region(), self.layout.pane);
+            let x = region.x.max(pane.x);
+            RectF::new(x, region.y, region.right() - x, region.height)
+        }));
+        let rects = std::mem::take(&mut self.damage).rects((w as i32, h as i32), &glass);
         self.frame.resize(w * h, 0);
-        self.scene.draw(
-            &mut Canvas::new(&mut self.frame, w, h),
-            &self.layout,
-            &self.view,
-            window.has_glass_backdrop(),
-            rect,
-        );
-        match window.present_rects(w as u32, h as u32, &self.frame, &[rect]) {
-            Ok(()) => self.present_failures = 0,
-            Err(err) => {
-                self.damage = Damage::Full;
-                self.present_failures += 1;
-                if self.present_failures == PRESENT_ATTEMPTS {
-                    eprintln!("presenting Mako Settings: {err}");
-                    if window.has_glass_backdrop() {
-                        window.request_close();
-                    }
-                }
-            }
+        for &rect in &rects {
+            self.scene.draw(
+                &mut Canvas::new(&mut self.frame, w, h),
+                &self.layout,
+                &self.view,
+                backdrop,
+                rect,
+            );
+        }
+        rects
+    }
+
+    /// The pointer moved to (`x`, `y`): what is under it lights up, and what it holds follows.
+    fn pointer_moved(&mut self, x: f32, y: f32, alt: bool) {
+        self.set_hovered(self.layout.hit(x, y));
+        let pressed = self.view.nav.pressed;
+        self.set_nav_pointer(self.layout.nav_at(x, y), pressed);
+        self.sidebar.set_hovered(self.layout.page_at(x, y));
+        let lights = &mut self.view.lights.state;
+        let changed = lights.on_pointer_move(&self.layout.lights, x, y) | lights.on_alt_changed(alt);
+        self.lights_changed(changed);
+        if let Some(drag) = self.drag {
+            self.drag_to(drag, x);
+        }
+        let travel = switch::TRAVEL * self.layout.scale;
+        if self.switch.drag(x, travel, self.layout.scale) {
+            self.mark_control(self.switch.control);
         }
     }
 }
@@ -1052,37 +1249,11 @@ impl SettingsWindowHandler for SettingsApp {
             return;
         }
         match event {
-            SettingsWindowEvent::MouseMove { x, y, mods } => {
-                let hover = self.layout.hit(x, y);
-                if self.view.hovered != hover {
-                    self.view.hovered = hover;
-                    self.damage.mark(Damage::Pane);
-                }
-                let pressed = self.view.nav.pressed;
-                self.set_nav_pointer(self.layout.nav_at(x, y), pressed);
-                if self.sidebar.set_hovered(self.layout.page_at(x, y)) {
-                    self.damage.mark(Damage::Sidebar);
-                }
-                let lights = &mut self.view.lights.state;
-                let changed =
-                    lights.on_pointer_move(&self.layout.lights, x, y) | lights.on_alt_changed(mods.alt);
-                self.lights_changed(changed);
-                if let Some(drag) = self.drag {
-                    self.drag_to(drag, x);
-                }
-                let travel = switch::TRAVEL * self.layout.scale;
-                if self.switch.drag(x, travel, self.layout.scale) {
-                    self.damage.mark(Damage::Pane);
-                }
-            }
+            SettingsWindowEvent::MouseMove { x, y, mods } => self.pointer_moved(x, y, mods.alt),
             SettingsWindowEvent::MouseLeave => {
-                if self.view.hovered.take().is_some() {
-                    self.damage.mark(Damage::Pane);
-                }
+                self.set_hovered(None);
                 self.set_nav_pointer(None, None);
-                if self.sidebar.set_hovered(None) {
-                    self.damage.mark(Damage::Sidebar);
-                }
+                self.sidebar.set_hovered(None);
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
@@ -1098,9 +1269,7 @@ impl SettingsWindowHandler for SettingsApp {
                 self.pressed = self.layout.hit(x, y);
                 let changed = self.view.lights.state.on_pointer_down(&self.layout.lights, x, y);
                 self.lights_changed(changed);
-                if self.view.keyboard_focus.take().is_some() {
-                    self.damage.mark(Damage::Pane);
-                }
+                self.set_keyboard_focus(None);
                 // A menu opens on the press, and can be dragged through until the release.
                 if let Some(Control::Popup(id)) = self.pressed {
                     window.capture_pointer();
@@ -1118,7 +1287,7 @@ impl SettingsWindowHandler for SettingsApp {
                         window.capture_pointer();
                     }
                     self.switch.press(control, on, grab);
-                    self.damage.mark(Damage::Pane);
+                    self.mark_control(Some(control));
                 }
                 if let Some(control @ Control::Slider(_)) = self.pressed {
                     let row = self
@@ -1174,7 +1343,7 @@ impl SettingsWindowHandler for SettingsApp {
                         Some(ChromeAction::Minimize) => window.minimize(),
                         Some(ChromeAction::ToggleMaximize) => {
                             window.toggle_maximize();
-                            self.damage = Damage::Full;
+                            self.damage = Damage::FULL;
                         }
                         _ => {}
                     }
@@ -1235,7 +1404,7 @@ impl SettingsWindowHandler for SettingsApp {
             },
             SettingsWindowEvent::SystemThemeChanged(dark) => {
                 self.view.os_dark = dark;
-                self.damage = Damage::Full;
+                self.damage = Damage::FULL;
             }
             SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
             SettingsWindowEvent::WallpaperChanged => self.wallpaper.load(window.wake_handle()),
@@ -1249,18 +1418,16 @@ impl SettingsWindowHandler for SettingsApp {
                     self.set_nav_pointer(None, None);
                 }
                 self.set_focused(focused);
-                if self.view.keyboard_focus.is_some() {
-                    self.damage = Damage::Full;
-                }
+                self.mark_control(self.view.keyboard_focus);
             }
             SettingsWindowEvent::PaintRequested => {
-                self.damage = Damage::Full;
+                self.damage = Damage::FULL;
             }
             SettingsWindowEvent::Resized { .. } => {
                 if !window.has_glass_backdrop() {
                     self.present_failures = 0;
                 }
-                self.damage = Damage::Full;
+                self.damage = Damage::FULL;
             }
             SettingsWindowEvent::AnimationTick => self.paint(window),
             SettingsWindowEvent::WorkerWake => self.handle_inbox(window),
@@ -1330,7 +1497,7 @@ mod tests {
             SettingsApp::new(preview, mpsc::channel().1, (782, 720, 1.0), appearance, true);
         app.show_page(page, 0.0);
         app.sidebar.snap(&app.layout);
-        app.damage = Damage::Clean;
+        app.damage = Damage::CLEAN;
         app
     }
 
@@ -1345,9 +1512,9 @@ mod tests {
     fn settle(app: &mut SettingsApp) {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            app.damage = Damage::Clean;
+            app.damage = Damage::CLEAN;
             app.step_motion();
-            if app.damage == Damage::Clean && !app.needs_frame(false) {
+            if app.damage == Damage::CLEAN && !app.needs_frame(false) {
                 return;
             }
             assert!(Instant::now() < deadline, "the list never comes to rest");
@@ -1975,6 +2142,162 @@ mod tests {
         assert_eq!(physics.motion().hover_alpha, 0.0);
     }
 
+    /// Draws what `app` changed, and checks that the window is then, to the pixel, as if all of
+    /// it had been drawn. The share of the window that was drawn.
+    fn draw_and_check(app: &mut SettingsApp, what: &str) -> f32 {
+        let rects = app.draw_frame(true);
+        let (w, h) = (app.size.0 as usize, app.size.1 as usize);
+        let mut whole = vec![0u32; w * h];
+        app.scene.forget_pictures();
+        app.scene.draw(
+            &mut Canvas::new(&mut whole, w, h),
+            &app.layout,
+            &app.view,
+            true,
+            ScreenRect::new(0, 0, w as i32, h as i32),
+        );
+        if let Some(at) = whole.iter().zip(&app.frame).position(|(a, b)| a != b) {
+            panic!(
+                "{what}: pixel ({}, {}) is {:08x}, not {:08x}, after drawing {rects:?}; {} differ",
+                at % w,
+                at / w,
+                app.frame[at],
+                whole[at],
+                whole.iter().zip(&app.frame).filter(|(a, b)| a != b).count()
+            );
+        }
+        let drawn: i32 = rects.iter().map(|rect| rect.width * rect.height).sum();
+        drawn as f32 / (w * h) as f32
+    }
+
+    /// Frames until nothing moves, each checked; the largest share of the window drawn.
+    fn run_and_check(app: &mut SettingsApp, what: &str) -> f32 {
+        let mut most: f32 = 0.0;
+        for _ in 0..400 {
+            most = most.max(draw_and_check(app, what));
+            if !app.needs_frame(false) {
+                return most;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        panic!("{what}: never comes to rest");
+    }
+
+    #[test]
+    fn drawing_only_what_changed_leaves_the_window_as_drawing_it_all() {
+        for page in [Page::Appearance, Page::DesktopDock, Page::MenuBar] {
+            for (scale, scroll) in [(1.0, 0.0f32), (1.25, 61.0)] {
+                let mut app = offscreen_app(page);
+                app.size = ((782.0 * scale) as u32, (720.0 * scale) as u32, scale);
+                app.update_layout(0.0);
+                app.sidebar.snap(&app.layout);
+                app.view.focused = true;
+                app.scroll_goal = scroll.min(app.layout.max_scroll);
+                app.damage = Damage::FULL;
+                run_and_check(&mut app, "first");
+                // The pointer passes over every control, the sidebar, the lights and the pill.
+                let controls = app.layout.controls.clone();
+                let back = app.layout.nav_back;
+                let over = controls
+                    .iter()
+                    .map(|(_, rect)| (rect.center_x(), rect.center_y()))
+                    .chain([(60.0, 200.0), (60.0, 290.0), (24.0, 24.0)])
+                    .chain([(back.center_x(), back.center_y())]);
+                for (x, y) in over {
+                    app.pointer_moved(x, y, false);
+                    let share = draw_and_check(&mut app, "hover");
+                    assert!(share < 0.4, "{page:?}: {share} of the window at ({x}, {y})");
+                }
+                run_and_check(&mut app, "hover at rest");
+                // So does the keyboard, scrolling along.
+                for _ in 0..controls.len().min(12) {
+                    app.select_next_control(false);
+                    draw_and_check(&mut app, "focus");
+                }
+                run_and_check(&mut app, "focus at rest");
+            }
+        }
+    }
+
+    #[test]
+    fn controls_at_work_draw_little_more_than_themselves() {
+        let mut app = offscreen_app(Page::DesktopDock);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "first");
+
+        // Two switches flipped, the second while the first still slides.
+        app.activate(Control::ToggleLaunchBounce);
+        draw_and_check(&mut app, "switch");
+        app.activate(Control::ToggleIndicators);
+        let share = run_and_check(&mut app, "switches");
+        assert!(share < 0.2, "a switch drew {share} of the window");
+
+        // A slider dragged and let go.
+        let (slider, track) = {
+            let row = &app.layout.sliders[0];
+            (Control::Slider(row.id), app.layout.slider_track(row.rect))
+        };
+        app.drag = Some(slider);
+        for step in 0..6 {
+            app.pointer_moved(track.x + track.width * step as f32 / 6.0, track.y, false);
+            thread::sleep(Duration::from_millis(8));
+            let share = draw_and_check(&mut app, "slider");
+            assert!(share < 0.3, "a slider drew {share} of the window");
+        }
+        app.drag = None;
+        run_and_check(&mut app, "slider let go");
+
+        // Lists: one closed by choosing, which changes other rows too, and one right after.
+        app.activate(Control::Popup(Popup::DockHide));
+        run_and_check(&mut app, "list");
+        app.list_event(&key(vk::DOWN));
+        draw_and_check(&mut app, "list highlight");
+        app.list_event(&key(vk::ENTER));
+        draw_and_check(&mut app, "list closing");
+        app.activate(Control::Popup(Popup::DockDisplays));
+        run_and_check(&mut app, "next list");
+        app.close_list();
+        run_and_check(&mut app, "list gone");
+
+        // Glass is everywhere in the pane.
+        let mut appearance = app.view.appearance;
+        appearance.glass.shadow_strength *= 0.5;
+        appearance.glass.tint_color = shell_core::AccentColor::Green;
+        app.set_appearance(appearance);
+        run_and_check(&mut app, "glass");
+    }
+
+    #[test]
+    fn damage_takes_in_the_glass_it_meets_and_never_overlaps() {
+        let glass = [RectF::new(0.0, 0.0, 100.0, 20.0)];
+        let mut damage = Damage::default();
+        damage.mark(RectF::new(0.0, 50.0, 10.0, 10.0));
+        damage.mark(RectF::new(50.0, 50.0, 10.5, 10.0));
+        assert_eq!(
+            damage.rects((100, 100), &glass),
+            [
+                ScreenRect::new(0, 50, 10, 10),
+                ScreenRect::new(50, 50, 11, 10)
+            ]
+        );
+        // This one joins the two, and reaches the glass.
+        damage.mark(RectF::new(5.0, 15.0, 50.0, 40.0));
+        assert_eq!(
+            damage.rects((100, 100), &glass),
+            [ScreenRect::new(0, 0, 100, 60)]
+        );
+        damage.mark(RectF::new(-9.0, 90.0, 300.0, 300.0));
+        assert_eq!(
+            damage.rects((100, 100), &glass)[1],
+            ScreenRect::new(0, 90, 100, 10)
+        );
+        assert_eq!(
+            Damage::FULL.rects((100, 100), &glass),
+            [ScreenRect::new(0, 0, 100, 100)]
+        );
+    }
+
     #[test]
     fn page_history_is_bounded() {
         let mut history = PageHistory::default();
@@ -1986,10 +2309,10 @@ mod tests {
 
     #[test]
     fn settled_settings_does_not_request_another_frame() {
-        let mut damage = Damage::Clean;
+        let mut damage = Damage::CLEAN;
         assert!(!damage.needs_frame(17.0, 17.0));
         assert!(damage.needs_frame(17.0, 30.0));
-        damage.mark(Damage::Pane);
+        damage.mark(RectF::new(0.0, 0.0, 9.0, 9.0));
         assert!(damage.needs_frame(30.0, 30.0));
         let _ = std::mem::take(&mut damage);
         assert!(!damage.needs_frame(30.0, 30.0));

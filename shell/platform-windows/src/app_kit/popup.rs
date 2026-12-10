@@ -179,6 +179,11 @@ impl<Id: Copy> PopupList<Id> {
         }
     }
 
+    /// All that it paints: itself and its shadow.
+    pub fn region(&self) -> RectF {
+        inflate(self.rect, SHADOW * self.s)
+    }
+
     /// How much of it shows, 0 to 1.
     pub fn shown(&self) -> f32 {
         self.alpha
@@ -373,8 +378,7 @@ pub(crate) fn draw_list<Id: Copy>(
     palette: &Palette,
     dark: bool,
 ) {
-    let region =
-        RenderClip::from_rect_f(inflate(list.rect, SHADOW * list.s)).intersect(canvas.clip);
+    let region = RenderClip::from_rect_f(list.region()).intersect(canvas.clip);
     if list.alpha <= 0.0 || region.is_empty() {
         return;
     }

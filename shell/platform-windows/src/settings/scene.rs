@@ -70,12 +70,92 @@ pub(super) struct SliderMotion {
     pub stretch: f32,
 }
 
+/// A picture of the Appearance pane that looks the same from frame to frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Picture {
+    /// The miniature desktop of a choice, without its ring and label.
+    Tile(Control),
+    /// The photo under the glass sample.
+    Photo,
+}
+
+/// The pictures as they were drawn, copied back instead of drawn again. Each is opaque: it
+/// covers its rectangle up to the corners, where the card shows.
+#[derive(Default)]
+struct Pictures {
+    /// The card's colour and the scale they were drawn for.
+    look: (u32, f32),
+    kept: Vec<(Picture, ScreenRect, Vec<u32>)>,
+}
+
+impl Pictures {
+    /// Forgets them all if they were drawn for another card or scale.
+    fn look(&mut self, card: u32, scale: f32) {
+        if self.look != (card, scale) {
+            self.look = (card, scale);
+            self.kept.clear();
+        }
+    }
+
+    /// Where `rect` is, if on whole pixels, as the layout has it.
+    fn place(rect: RectF) -> Option<ScreenRect> {
+        let whole = [rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .all(|side| side.fract() == 0.0);
+        whole.then_some(ScreenRect::new(
+            rect.x as i32,
+            rect.y as i32,
+            rect.width as i32,
+            rect.height as i32,
+        ))
+    }
+
+    /// Copies `picture` to `rect`, or returns `false` for it to be drawn.
+    fn put(&self, canvas: &mut Canvas<'_>, picture: Picture, rect: RectF) -> bool {
+        let Some(at) = Self::place(rect) else {
+            return false;
+        };
+        let Some((_, _, pixels)) = self.kept.iter().find(|(id, size, _)| {
+            *id == picture && (size.width, size.height) == (at.width, at.height)
+        }) else {
+            return false;
+        };
+        let part = canvas.clip.intersect(RenderClip::from_rect_f(rect));
+        if part.is_empty() {
+            return true;
+        }
+        let width = (part.x1 - part.x0) as usize;
+        for y in part.y0..part.y1 {
+            let from = ((y - at.y) * at.width + part.x0 - at.x) as usize;
+            let to = y as usize * canvas.width + part.x0 as usize;
+            canvas.pixels[to..to + width].copy_from_slice(&pixels[from..from + width]);
+        }
+        true
+    }
+
+    /// Keeps `picture`, just drawn at `rect`, if all of it was.
+    fn keep(&mut self, canvas: &Canvas<'_>, picture: Picture, rect: RectF) {
+        let region = RenderClip::from_rect_f(rect);
+        let Some(at) = Self::place(rect).filter(|_| canvas.clip.intersect(region) == region) else {
+            return;
+        };
+        let mut pixels = Vec::with_capacity((at.width * at.height) as usize);
+        for y in at.y..at.bottom() {
+            let from = y as usize * canvas.width + at.x as usize;
+            pixels.extend_from_slice(&canvas.pixels[from..from + at.width as usize]);
+        }
+        self.kept.retain(|(id, ..)| *id != picture);
+        self.kept.push((picture, at, pixels));
+    }
+}
+
 pub(super) struct Scene {
     text: TextEngine,
     icons: MacIconAtlas,
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(SidebarGlyph, u32), Vec<u8>>,
     lake: IconBitmap,
+    pictures: Pictures,
     /// What Settings says, as the layout being drawn has it.
     strings: &'static SettingsStrings,
 }
@@ -88,8 +168,15 @@ impl Scene {
             traffic_cache: TrafficLightRasterCache::new(),
             glyphs: HashMap::new(),
             lake: lake_preview(),
+            pictures: Pictures::default(),
             strings: settings_strings(Language::default()),
         }
+    }
+
+    /// Draws every picture anew the next time.
+    #[cfg(test)]
+    pub fn forget_pictures(&mut self) {
+        self.pictures.kept.clear();
     }
 
     /// Draws each pop-up button of `layout` in around the choice it shows.
@@ -140,6 +227,7 @@ impl Scene {
             FinderTheme::light()
         };
         let palette = Palette::new(&finder, dark);
+        self.pictures.look(palette.card, layout.scale);
         let damage = RectF::new(
             damage.x as f32,
             damage.y as f32,
@@ -388,10 +476,18 @@ impl Scene {
             self.draw_header(canvas, layout, view, palette, s);
             return;
         }
+        // What is drawn may reach past its own rectangle: rings, shadows and lenses do.
+        let reach = (12.0 * s).ceil() as i32;
+        let near = RenderClip {
+            x0: content.clip.x0 - reach,
+            y0: content.clip.y0 - reach,
+            x1: content.clip.x1 + reach,
+            y1: content.clip.y1 + reach,
+        };
 
         for (_, rect) in &layout.cards {
             if RenderClip::from_rect_f(*rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -413,7 +509,7 @@ impl Scene {
 
         for (title, rect) in &layout.sections {
             if RenderClip::from_rect_f(*rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -450,7 +546,7 @@ impl Scene {
 
         for choice in &layout.interface {
             if RenderClip::from_rect_f(choice_hit(choice))
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -459,30 +555,30 @@ impl Scene {
         }
         if layout.page == Page::Appearance
             && !RenderClip::from_rect_f(layout.hero)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
         {
             self.draw_hero(&mut content, layout.hero, view, palette, s);
         }
         for choice in &layout.modes {
             if RenderClip::from_rect_f(choice_hit(choice))
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
             }
-            self.draw_mode_tile(&mut content, choice, view, palette, s, dark);
+            self.draw_mode_tile(&mut content, choice, view, palette, s);
         }
         if layout.page == Page::Appearance
             && !RenderClip::from_rect_f(layout.preset_track)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
         {
             self.draw_preset_track(&mut content, layout, view, palette, s);
         }
         for (control, rect) in &layout.presets {
             if RenderClip::from_rect_f(*rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -491,7 +587,7 @@ impl Scene {
         }
         for (index, row) in layout.colors.iter().enumerate() {
             if RenderClip::from_rect_f(row.row)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -506,7 +602,7 @@ impl Scene {
         }
         for row in &layout.sliders {
             if RenderClip::from_rect_f(row.rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -515,7 +611,7 @@ impl Scene {
         }
         for row in &layout.toggles {
             if RenderClip::from_rect_f(row.rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -524,7 +620,7 @@ impl Scene {
         }
         for row in &layout.popups {
             if RenderClip::from_rect_f(row.rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -612,14 +708,18 @@ impl Scene {
         let hovered = view.hovered == Some(choice.control);
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
         let radius = (9.0 * s).round();
-        draw_desktop_thumbnail(canvas, choice.tile, theme, s);
-        round_corners(
-            canvas,
-            choice.tile,
-            radius,
-            straight_to_premul(palette.card),
-        );
-        canvas.stroke_rounded_rect_specular(choice.tile, radius, 0x22_FFFFFF, 0x22_000000);
+        let picture = Picture::Tile(choice.control);
+        if !self.pictures.put(canvas, picture, choice.tile) {
+            draw_desktop_thumbnail(canvas, choice.tile, theme, s);
+            round_corners(
+                canvas,
+                choice.tile,
+                radius,
+                straight_to_premul(palette.card),
+            );
+            canvas.stroke_rounded_rect_specular(choice.tile, radius, 0x22_FFFFFF, 0x22_000000);
+            self.pictures.keep(canvas, picture, choice.tile);
+        }
         // The ring goes on after the corner mask, which would otherwise paint over the ring
         // where it crosses the tile's square bounding-box corners.
         draw_thumbnail_ring(
@@ -658,8 +758,11 @@ impl Scene {
         s: f32,
     ) {
         let radius = (12.0 * s).round();
-        canvas.fill_rounded_rect(rect, radius, 0xFF_38464B);
-        canvas.blit_bitmap(&self.lake, rect, 1.0);
+        if !self.pictures.put(canvas, Picture::Photo, rect) {
+            canvas.fill_rounded_rect(rect, radius, 0xFF_38464B);
+            canvas.blit_bitmap(&self.lake, rect, 1.0);
+            self.pictures.keep(canvas, Picture::Photo, rect);
+        }
 
         let profile = view.appearance.glass;
         let mode = view.appearance.glass_mode(view.os_dark);
@@ -764,7 +867,6 @@ impl Scene {
         view: &View,
         palette: &Palette,
         s: f32,
-        dark: bool,
     ) {
         let Control::Mode(mode) = choice.control else {
             return;
@@ -774,7 +876,47 @@ impl Scene {
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
         let tile = choice.tile;
         let radius = (11.0 * s).round();
+        let picture = Picture::Tile(choice.control);
+        if !self.pictures.put(canvas, picture, tile) {
+            self.draw_mode_picture(canvas, mode, tile, radius, palette, s);
+            self.pictures.keep(canvas, picture, tile);
+        }
+        draw_thumbnail_ring(
+            canvas,
+            tile,
+            radius,
+            selected,
+            hovered || focused,
+            palette,
+            s,
+        );
+        self.text.draw_text_centered(
+            canvas,
+            mode.label(self.strings),
+            choice.label,
+            if selected {
+                FontFace::Semibold
+            } else {
+                FontFace::Regular
+            },
+            (10.5 * s).round(),
+            if selected {
+                palette.primary
+            } else {
+                palette.secondary
+            },
+        );
+    }
 
+    fn draw_mode_picture(
+        &self,
+        canvas: &mut Canvas<'_>,
+        mode: GlassMode,
+        tile: RectF,
+        radius: f32,
+        palette: &Palette,
+        s: f32,
+    ) {
         // A miniature desktop: the wallpaper with a menu bar and a Dock in this glass style.
         canvas.fill_rounded_rect(tile, radius, 0xFF_38464B);
         canvas.blit_bitmap(&self.lake, tile, 1.0);
@@ -841,35 +983,9 @@ impl Scene {
             GlassMode::DynamicLight => paint(canvas, false, true),
             GlassMode::DynamicDark => paint(canvas, true, true),
         }
-        let _ = dark;
         // Mask last, so the photo, menu bar and Dock all share the thumbnail's corners.
         round_corners(canvas, tile, radius, straight_to_premul(palette.card));
         canvas.stroke_rounded_rect_specular(tile, radius, 0x22_FFFFFF, 0x22_000000);
-        draw_thumbnail_ring(
-            canvas,
-            tile,
-            radius,
-            selected,
-            hovered || focused,
-            palette,
-            s,
-        );
-        self.text.draw_text_centered(
-            canvas,
-            mode.label(self.strings),
-            choice.label,
-            if selected {
-                FontFace::Semibold
-            } else {
-                FontFace::Regular
-            },
-            (10.5 * s).round(),
-            if selected {
-                palette.primary
-            } else {
-                palette.secondary
-            },
-        );
     }
 
     fn draw_preset(
@@ -1586,8 +1702,20 @@ fn draw_thumbnail_ring(
         .clip
         .intersect(RenderClip::from_rect_f(inset_rect(tile, -(outer + 1.0))));
     for y in area.y0.max(0)..area.y1 {
+        // The ring lies outside the tile: a row skips all of it but the corners.
+        let cy = y as f32 + 0.5;
+        let inside = if cy > tile.y + radius && cy < tile.bottom() - radius {
+            tile.x..tile.right()
+        } else if cy > tile.y && cy < tile.bottom() {
+            tile.x + radius..tile.right() - radius
+        } else {
+            0.0..0.0
+        };
         for x in area.x0.max(0)..area.x1 {
-            let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, tile, radius);
+            if inside.contains(&(x as f32 + 0.5)) {
+                continue;
+            }
+            let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, cy, tile, radius);
             let coverage = (d - inner + 0.5).min(outer - d + 0.5).clamp(0.0, 1.0);
             if coverage > 0.0 {
                 canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, coverage)));
@@ -1664,6 +1792,54 @@ mod tests {
             }
         }
         assert!(cut.is_empty(), "too long for their place: {cut:?}");
+    }
+
+    /// How long each part of Settings takes to draw, at 100% and 200%:
+    /// `cargo test --release -p platform-windows settings_draw_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures drawing time"]
+    fn settings_draw_cost() {
+        use crate::finder_fonts::Win32FontSource;
+        use shell_ports::FontSourcePort;
+
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        for scale in [1.0f32, 2.0] {
+            let (w, h) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
+            let mut frame = vec![0u32; (w * h) as usize];
+            for page in [Page::Appearance, Page::DesktopDock, Page::MenuBar] {
+                let layout = Layout::new(w, h, scale, 0.0, page, ENGLISH);
+                let view = View::default();
+                let (pane_x, w, h) = (layout.pane.x as i32, w as i32, h as i32);
+                let header = layout.viewport.y as i32;
+                let row = layout.sliders.first().map(|row| row.rect);
+                let row = row.or(layout.toggles.first().map(|row| row.rect)).unwrap();
+                let row = ScreenRect::new(pane_x, row.y as i32, w - pane_x, row.height as i32);
+                for (name, rect) in [
+                    ("one row", row),
+                    ("whole", ScreenRect::new(0, 0, w, h)),
+                    ("sidebar", ScreenRect::new(0, 0, pane_x, h)),
+                    ("pane", ScreenRect::new(pane_x, 0, w - pane_x, h)),
+                    ("header", ScreenRect::new(pane_x, 0, w - pane_x, header)),
+                    ("below header", ScreenRect::new(pane_x, header + 8, w - pane_x, h - header - 8)),
+                ] {
+                    let mut times: Vec<f32> = (0..24)
+                        .map(|_| {
+                            let start = Instant::now();
+                            scene.draw(
+                                &mut Canvas::new(&mut frame, w as usize, h as usize),
+                                &layout,
+                                &view,
+                                true,
+                                rect,
+                            );
+                            start.elapsed().as_secs_f32() * 1000.0
+                        })
+                        .collect();
+                    times.sort_by(f32::total_cmp);
+                    eprintln!("{scale}x {page:?} {name}: {:.2} ms", times[times.len() / 2]);
+                }
+            }
+        }
     }
 
     #[test]
