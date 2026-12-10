@@ -514,8 +514,37 @@ pub(crate) struct CaptureRequest {
     pub(crate) capacity: (u32, u32),
 }
 
+/// How soon a client needs the desktop's changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CapturePace {
+    /// Each as it comes: its glass is on screen.
+    #[default]
+    Live,
+    /// A few times a second at most: nothing of it shows, but something is told from it.
+    Slow,
+    /// Not until it changes pace: it is off the screen.
+    Asleep,
+}
+
+impl CapturePace {
+    const SLOW: Duration = Duration::from_millis(250);
+
+    /// How long until a crop last looked at `since` ago, if ever, is to be looked at again;
+    /// `None` for not at all.
+    pub(crate) fn wait(self, since: Option<Duration>) -> Option<Duration> {
+        match self {
+            Self::Live => Some(Duration::ZERO),
+            Self::Slow => {
+                Some(since.map_or(Duration::ZERO, |since| Self::SLOW.saturating_sub(since)))
+            }
+            Self::Asleep => None,
+        }
+    }
+}
+
 struct CaptureClient {
     request: CaptureRequest,
+    pace: CapturePace,
     frame: Option<CaptureFrame>,
     unread: bool,
     suppress_notify: bool,
@@ -530,6 +559,7 @@ impl CaptureClient {
                 requested: ScreenRect::default(),
                 capacity: (0, 0),
             },
+            pace: CapturePace::Live,
             frame: None,
             unread: false,
             suppress_notify: false,
@@ -596,6 +626,12 @@ impl State {
                 .map(|client| client.request)
                 .filter(|r| !r.requested.is_empty())
         })
+    }
+
+    pub(crate) fn paces(&self) -> [CapturePace; MAX_CAPTURE_CLIENTS] {
+        self.clients
+            .each_ref()
+            .map(|client| client.as_ref().map(|c| c.pace).unwrap_or_default())
     }
 
     pub(crate) fn client_hwnds(&self) -> [Option<isize>; MAX_CAPTURE_CLIENTS] {
@@ -906,6 +942,22 @@ impl DockCapture {
         {
             client.request.requested = region;
             client.request.capacity = capacity;
+            shared.notify();
+        }
+    }
+
+    /// How soon this crop needs what changes behind it. The shared-visual backend leaves the
+    /// desktop's frames alone, at no GPU cost, while no client needs them; the newest is at hand
+    /// for when one does.
+    pub(crate) fn set_pace(&self, pace: CapturePace) {
+        let shared = &self.source.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && let Some(client) = &mut state.clients[self.slot]
+            && client.request.generation == self.generation
+            && client.pace != pace
+        {
+            client.pace = pace;
+            drop(state);
             shared.notify();
         }
     }
@@ -1486,6 +1538,18 @@ fn move_touches_crop(region: D3D11_BOX, movement: &DXGI_OUTDUPL_MOVE_RECT) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crop_is_looked_at_as_soon_as_its_pace_says() {
+        let ms = Duration::from_millis;
+        for since in [None, Some(ms(1)), Some(ms(9000))] {
+            assert_eq!(CapturePace::Live.wait(since), Some(ms(0)));
+            assert_eq!(CapturePace::Asleep.wait(since), None);
+        }
+        assert_eq!(CapturePace::Slow.wait(None), Some(ms(0)));
+        assert_eq!(CapturePace::Slow.wait(Some(ms(100))), Some(ms(150)));
+        assert_eq!(CapturePace::Slow.wait(Some(ms(400))), Some(ms(0)));
+    }
 
     #[test]
     fn mouse_updates_without_dirty_regions_do_not_count_as_desktop_damage() {

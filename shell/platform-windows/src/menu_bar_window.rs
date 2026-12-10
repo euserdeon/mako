@@ -44,17 +44,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, PostMessageW,
+    GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
     UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, Result, s, w};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
+use crate::dock_capture::{
+    CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
+};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile_source};
 use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
@@ -71,6 +73,8 @@ use crate::ui_text::{self, Align, TextStyle};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LUMA_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// The bar window's timer for a luminance still to be asked for or read.
+const LUMA_TIMER: usize = 1;
 
 /// Custom message posted from a top menu bar HWND to the primary Dock HWND on bar interaction.
 pub const WM_APP_MENUBAR_EVENT: u32 = 0x8000 + 40;
@@ -173,6 +177,8 @@ struct GpuMenuBarPresenter {
     luma_pending: [bool; 2],
     luma_write_idx: usize,
     last_luma_dispatch: Option<Instant>,
+    /// What is behind the bar changed since its luminance was last asked for.
+    luma_stale: bool,
     overlay: Texture,
     /// One per capture buffer (`CROP_SLOTS`): a frame names the buffer it arrived in.
     crops: [Option<RenderCrop>; CROP_SLOTS],
@@ -268,6 +274,7 @@ impl GpuMenuBarPresenter {
             luma_pending: [false, false],
             luma_write_idx: 0,
             last_luma_dispatch: None,
+            luma_stale: false,
             overlay,
             crops: std::array::from_fn(|_| None),
             backdrop: None,
@@ -370,11 +377,12 @@ impl GpuMenuBarPresenter {
         }
 
         // Dispatch a new async GPU sample at most once every 250 ms.
-        let due = self
-            .last_luma_dispatch
-            .is_none_or(|t| t.elapsed() >= LUMA_POLL_INTERVAL);
+        let due = self.luma_stale
+            && self
+                .last_luma_dispatch
+                .is_none_or(|t| t.elapsed() >= LUMA_POLL_INTERVAL);
         if due
-            && !self.luma_pending[self.luma_write_idx]
+            && !self.luma_pending.contains(&true)
             && let Some(crop) = self.backdrop.as_ref().filter(|c| !c.region.is_empty())
         {
             let constants = MenuBarShaderConstants {
@@ -424,13 +432,21 @@ impl GpuMenuBarPresenter {
                 self.context.OMSetRenderTargets(None, None);
                 self.context
                     .CopyResource(&self.luma_staging[self.luma_write_idx], &self.luma_rt);
+                // A clear bar presents nothing that would send it on.
+                self.context.Flush();
             }
             self.luma_pending[self.luma_write_idx] = true;
             self.luma_write_idx = 1 - self.luma_write_idx;
             self.last_luma_dispatch = Some(Instant::now());
+            self.luma_stale = false;
         }
 
         self.last_median_luma
+    }
+
+    /// Whether a luminance is still to be asked for, or to be read.
+    fn luma_unfinished(&self) -> bool {
+        self.luma_stale || self.luma_pending.contains(&true)
     }
 
     fn present(
@@ -778,7 +794,11 @@ unsafe extern "system" fn menubar_wnd_proc(
             };
             return LRESULT(0);
         }
-        WM_APP_LIVE_FRAME => {
+        WM_APP_LIVE_FRAME | WM_TIMER => {
+            if msg == WM_TIMER {
+                // SAFETY: Each timer is for one look; `on_live_frame` sets the next.
+                let _ = unsafe { KillTimer(Some(hwnd), wparam.0) };
+            }
             let _ = unsafe {
                 PostMessageW(
                     Some(target),
@@ -1158,6 +1178,7 @@ impl MonitorMenuBar {
         battery: BatteryStatus,
         network: &NetworkStatus,
     ) {
+        self.sync_capture_pace();
         let hide = self.ui.hide_fraction.value.clamp(0.0, 1.0);
         let offset_y = -(hide * (self.rect.height as f32 + 2.0)).round() as i32;
         if offset_y != self.last_offset_y {
@@ -1280,18 +1301,42 @@ impl MonitorMenuBar {
     /// Consumes a live desktop frame and returns `true` ONLY if the bar visually needs a present
     /// (skips unnecessary swapchain presents on transparent clean desktop!).
     pub fn on_live_frame(&mut self) -> bool {
-        if let Some(gpu) = &mut self.gpu
-            && gpu.pull_live_backdrop()
-        {
-            let prev_dark = self.ui.dark_ink_target;
-            if let Some(luma) = gpu.poll_median_luminance() {
-                self.ui.update_backdrop_luminance(luma);
-            }
-            let polarity_flipped = self.ui.dark_ink_target != prev_dark;
-            let frost_visible = self.ui.frost_mix.value > 0.002;
-            return frost_visible || polarity_flipped;
+        let Some(gpu) = &mut self.gpu else {
+            return false;
+        };
+        let changed = gpu.pull_live_backdrop();
+        gpu.luma_stale |= changed;
+        if !gpu.luma_unfinished() {
+            return false;
         }
-        false
+        let prev_dark = self.ui.dark_ink_target;
+        if let Some(luma) = gpu.poll_median_luminance() {
+            self.ui.update_backdrop_luminance(luma);
+        }
+        if gpu.luma_unfinished() {
+            // The last change there is has no other after it to have its luminance read by.
+            // SAFETY: A timer on this thread's own window, the same one each time.
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    LUMA_TIMER,
+                    LUMA_POLL_INTERVAL.as_millis() as u32,
+                    None,
+                )
+            };
+        }
+        let polarity_flipped = self.ui.dark_ink_target != prev_dark;
+        let frost_visible = changed && self.ui.frost_mix.value > 0.002;
+        frost_visible || polarity_flipped
+    }
+
+    /// The desktop behind the bar is followed live only while its frost shows: clear, all that
+    /// is told from it is the ink's colour, and nothing at all once the bar has slid away.
+    fn sync_capture_pace(&self) {
+        let Some(capture) = self.gpu.as_ref().and_then(|gpu| gpu.capture.as_ref()) else {
+            return;
+        };
+        capture.set_pace(capture_pace(&self.ui));
     }
 
     pub fn update_window_context(
@@ -1327,6 +1372,7 @@ impl MonitorMenuBar {
             self.peeking_fullscreen = false;
             self.ui.set_hidden_for_fullscreen(false);
         }
+        self.sync_capture_pace();
     }
 }
 
@@ -1347,6 +1393,17 @@ impl Drop for MonitorMenuBar {
             let _ = unsafe { Box::from_raw(self.tag_ptr) };
             self.tag_ptr = std::ptr::null_mut();
         }
+    }
+}
+
+/// How soon the bar needs the desktop's changes, as it looks now.
+fn capture_pace(ui: &MenuBarUiState) -> CapturePace {
+    if ui.hide_fraction.target >= 1.0 && ui.hide_fraction.is_settled() {
+        CapturePace::Asleep
+    } else if ui.frost_mix.target > 0.0 || ui.frost_mix.value > 0.002 {
+        CapturePace::Live
+    } else {
+        CapturePace::Slow
     }
 }
 
@@ -1499,6 +1556,28 @@ impl Default for TopMenuBarHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_frosted_bar_follows_the_desktop_live() {
+        let mut ui = MenuBarUiState::new(true);
+        let settle = |ui: &mut MenuBarUiState| while ui.step(0.016) {};
+        assert_eq!(capture_pace(&ui), CapturePace::Slow, "clear");
+        ui.set_window_touching_top(true);
+        assert_eq!(capture_pace(&ui), CapturePace::Live, "before the frost shows");
+        settle(&mut ui);
+        assert_eq!(capture_pace(&ui), CapturePace::Live);
+        ui.set_window_touching_top(false);
+        assert_eq!(capture_pace(&ui), CapturePace::Live, "still fading");
+        settle(&mut ui);
+        assert_eq!(capture_pace(&ui), CapturePace::Slow);
+        ui.set_window_touching_top(true);
+        ui.set_hidden_for_fullscreen(true);
+        assert_eq!(capture_pace(&ui), CapturePace::Live, "still sliding away");
+        settle(&mut ui);
+        assert_eq!(capture_pace(&ui), CapturePace::Asleep);
+        ui.set_hidden_for_fullscreen(false);
+        assert_eq!(capture_pace(&ui), CapturePace::Live, "as it starts to come back");
+    }
 
     #[test]
     fn menu_bar_hlsl_shaders_compile_cleanly() {

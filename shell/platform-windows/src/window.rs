@@ -917,6 +917,9 @@ impl LayeredDockWindow {
             return;
         }
         self.hidden = hidden;
+        if let Some(glass) = &self.gpu_glass {
+            glass.set_asleep(hidden);
+        }
         // SAFETY: Shows or hides this Dock's own windows without activating them.
         unsafe {
             if hidden {

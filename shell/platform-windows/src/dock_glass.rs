@@ -34,7 +34,7 @@ use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{
-    CROP_SLOTS, CaptureBackend, CaptureFrame, CaptureSource, CropLock, DockCapture, SharedCrop,
+    CROP_SLOTS, CaptureBackend, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture, SharedCrop,
     intersection,
 };
 use crate::probe_dwm_visual::{capture_log, set_excluded_from_live_preview};
@@ -955,6 +955,18 @@ impl GpuDockGlass {
     pub(crate) fn set_suppress_live_notify(&self, suppress: bool) {
         if let Some(capture) = &self.capture {
             capture.set_suppress_notify(suppress);
+        }
+    }
+
+    /// The Dock went off the screen, or is about to come back: its glass needs no desktop in
+    /// between.
+    pub(crate) fn set_asleep(&self, asleep: bool) {
+        if let Some(capture) = &self.capture {
+            capture.set_pace(if asleep {
+                CapturePace::Asleep
+            } else {
+                CapturePace::Live
+            });
         }
     }
 

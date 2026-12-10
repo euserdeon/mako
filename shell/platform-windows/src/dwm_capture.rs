@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use shell_core::ScreenRect;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+    GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -51,8 +52,8 @@ use windows_numerics::Vector2;
 
 use crate::dcomp::DCompContext;
 use crate::dock_capture::{
-    CaptureOutput, CaptureRegion, CropComparison, CropLane, CropLock, MAX_CAPTURE_CLIENTS,
-    OverlayFeed, Shared, SharedCrop, intersection, output_for, publish_crop,
+    CaptureOutput, CapturePace, CaptureRegion, CropComparison, CropLane, CropLock,
+    MAX_CAPTURE_CLIENTS, OverlayFeed, Shared, SharedCrop, intersection, output_for, publish_crop,
 };
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::dock_launch_log::glass_trace;
@@ -253,6 +254,26 @@ impl Drop for WgcSession {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
+}
+
+/// Copies a WGC frame into `cache`, and gives its buffer back to the pool.
+fn keep_frame(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    cache: &mut Option<CachedDesktop>,
+    frame: &Direct3D11CaptureFrame,
+) -> Option<ID3D11ShaderResourceView> {
+    let copied = (|| {
+        let access = frame.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?;
+        // SAFETY: The surface of a WGC frame is a D3D11 texture.
+        let tex = unsafe { access.GetInterface::<ID3D11Texture2D>() }.ok()?;
+        let (cached_tex, cached_srv) = ensure_vram_copy(device, cache, &tex)?;
+        // SAFETY: Pure GPU VRAM copy before `Close` returns the WGC buffer.
+        unsafe { context.CopyResource(&cached_tex, &tex) };
+        Some(cached_srv)
+    })();
+    let _ = frame.Close();
+    copied
 }
 
 unsafe extern "system" fn host_wnd_proc(
@@ -852,6 +873,33 @@ impl OpenedFeed {
     }
 }
 
+/// When a crop was last looked at, and whether anything was left for the next time.
+#[derive(Default)]
+struct LaneClock {
+    /// The client it was for: another one in its slot starts afresh.
+    generation: u64,
+    last: Option<Instant>,
+    behind: bool,
+}
+
+impl LaneClock {
+    /// How long until the crop of client `generation` is to be looked at; `None` while it sleeps.
+    fn wait(&mut self, generation: u64, pace: CapturePace, now: Instant) -> Option<Duration> {
+        if self.generation != generation {
+            *self = Self {
+                generation,
+                ..Self::default()
+            };
+        }
+        pace.wait(self.last.map(|last| now.saturating_duration_since(last)))
+    }
+
+    fn looked(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.behind = false;
+    }
+}
+
 pub(crate) fn dwm_capture_loop(
     adapter: &IDXGIAdapter,
     shared: &Arc<Shared>,
@@ -1004,6 +1052,10 @@ pub(crate) fn dwm_capture_loop(
     let mut last_refresh_at: Option<Instant> = None;
     let mut last_desktop: Option<CachedDesktop> = None;
     let mut lanes: [CropLane; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|_| CropLane::default());
+    // When each crop was last looked at, for which client, and whether the desktop changed since.
+    let mut clocks: [LaneClock; MAX_CAPTURE_CLIENTS] = Default::default();
+    // The newest desktop frame while no crop is due: nothing is copied or drawn until one is.
+    let mut parked: Option<Direct3D11CaptureFrame> = None;
     let mut msg = MSG::default();
     // Settle window after a visual refresh (see `REFRESH_SETTLE_WINDOW`) and the newest frame
     // received inside it. Held frames are copied into their own texture, so `last_desktop`
@@ -1034,6 +1086,7 @@ pub(crate) fn dwm_capture_loop(
         let (
             stop,
             requests,
+            paces,
             client_hwnds,
             refresh_epoch,
             wallpaper_epoch,
@@ -1048,6 +1101,7 @@ pub(crate) fn dwm_capture_loop(
             (
                 state.stop,
                 state.requests(),
+                state.paces(),
                 state.client_hwnds(),
                 state.refresh_epoch,
                 state.wallpaper_epoch,
@@ -1144,6 +1198,14 @@ pub(crate) fn dwm_capture_loop(
                     let now = Instant::now();
                     last_refresh_at = Some(now);
                     if !need_new_session {
+                        // A parked frame is from before this, so complete: it is kept, as the
+                        // ones that come next may not be.
+                        if settle_until.is_none()
+                            && let Some(frame) = parked.take()
+                            && keep_frame(&device, &context, &mut last_desktop, &frame).is_some()
+                        {
+                            clocks.iter_mut().for_each(|clock| clock.behind = true);
+                        }
                         settle_until = Some(now + REFRESH_SETTLE_WINDOW);
                     }
                     glass_trace(format_args!(
@@ -1154,6 +1216,7 @@ pub(crate) fn dwm_capture_loop(
             }
 
             if need_new_session {
+                parked = None;
                 wgc = None;
                 last_desktop = None;
                 held = None;
@@ -1169,7 +1232,8 @@ pub(crate) fn dwm_capture_loop(
                     && let Ok(pool) = Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
+                        // One may be parked: two are left for what comes after it.
+                        3,
                         item_size,
                     )
                     && let Ok(session) = pool.CreateCaptureSession(&item)
@@ -1213,30 +1277,36 @@ pub(crate) fn dwm_capture_loop(
         // Consume latest WGC frame (only when desktop content actually changed -> 0% GPU in idle).
         // Always copy into our owned VRAM `cached` texture BEFORE closing the WGC frame so
         // `lanes[slot].update_composited` never reads from a pool buffer after `frame.Close()`.
+        // While no crop is due the frame stays parked instead, untouched.
         let mut fresh_desktop: Option<(ScreenRect, ID3D11ShaderResourceView)> = None;
-        if frame_ready.swap(false, Ordering::AcqRel)
-            && let Some(session) = &wgc
-        {
-            let mut latest_frame = None;
-            while let Ok(frame) = session.pool.TryGetNextFrame() {
-                if let Some(prev) = latest_frame.replace(frame) {
-                    let _ = prev.Close();
+        let looked = Instant::now();
+        let waits: [Option<Duration>; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|slot| {
+            let output = CaptureOutput {
+                bounds: wgc.as_ref()?.bounds,
+                rotation: 0,
+            };
+            let region = CaptureRegion::new(requests[slot]?, output)?;
+            clocks[slot].wait(region.request.generation, paces[slot], looked)
+        });
+        let due = waits.map(|wait| wait == Some(Duration::ZERO));
+        if let Some(session) = &wgc {
+            if frame_ready.swap(false, Ordering::AcqRel) {
+                while let Ok(frame) = session.pool.TryGetNextFrame() {
+                    if let Some(prev) = parked.replace(frame) {
+                        let _ = prev.Close();
+                    }
                 }
             }
-            if let Some(frame) = latest_frame {
+            if due.contains(&true)
+                && let Some(frame) = parked.take()
+            {
                 let settling = settle_until.is_some_and(|until| Instant::now() < until);
                 let cache = if settling {
                     &mut held_desktop
                 } else {
                     &mut last_desktop
                 };
-                if let Ok(surface) = frame.Surface()
-                    && let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>()
-                    && let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
-                    && let Some((cached_tex, cached_srv)) = ensure_vram_copy(&device, cache, &tex)
-                {
-                    // SAFETY: Pure GPU VRAM copy before `frame.Close()` returns the WGC buffer.
-                    unsafe { context.CopyResource(&cached_tex, &tex) };
+                if let Some(cached_srv) = keep_frame(&device, &context, cache, &frame) {
                     if settling {
                         held = Some((session.bounds, cached_srv));
                         glass_trace(format_args!("frame held inside refresh settle window"));
@@ -1246,7 +1316,6 @@ pub(crate) fn dwm_capture_loop(
                         glass_trace(format_args!("frame consumed"));
                     }
                 }
-                let _ = frame.Close();
             }
         }
         if settle_until.is_some_and(|until| Instant::now() >= until) {
@@ -1319,11 +1388,16 @@ pub(crate) fn dwm_capture_loop(
                 let Some(region) = request.and_then(|r| CaptureRegion::new(r, output)) else {
                     continue;
                 };
+                clocks[slot].behind = true;
+                if !due[slot] {
+                    continue;
+                }
                 let overlay = layer.and_then(|(f, opened)| opened.layer(f, region.screen, bounds));
                 if overlay.is_some() && feed_lock.is_none() {
                     feed_retry = true;
                     continue;
                 }
+                clocks[slot].looked(looked);
                 if let Ok(Some(frame)) = lanes[slot].update_composited(
                     (&device, &context),
                     region,
@@ -1356,7 +1430,9 @@ pub(crate) fn dwm_capture_loop(
                     && touched
                         .iter()
                         .any(|rect| !intersection(*rect, region.screen).is_empty());
-                if !(wallpaper_changed || overlay_moved || lanes[slot].needs_seed(region)) {
+                clocks[slot].behind |=
+                    wallpaper_changed || overlay_moved || lanes[slot].needs_seed(region);
+                if !(clocks[slot].behind && due[slot]) {
                     continue;
                 }
                 let overlay =
@@ -1365,6 +1441,7 @@ pub(crate) fn dwm_capture_loop(
                     feed_retry = true;
                     continue;
                 }
+                clocks[slot].looked(looked);
                 if let Ok(Some(frame)) = lanes[slot].update_composited(
                     (&device, &context),
                     region,
@@ -1429,11 +1506,19 @@ pub(crate) fn dwm_capture_loop(
                 })
             });
             let retry_wait = feed_retry.then_some(Duration::from_millis(1));
+            // A slow crop with something new to see wakes this when its time comes.
+            let slow_wait = waits
+                .iter()
+                .zip(&clocks)
+                .filter(|(_, clock)| clock.behind || parked.is_some())
+                .filter_map(|(wait, _)| wait.filter(|wait| !wait.is_zero()))
+                .min();
             let wait_ms = refresh_wait
                 .into_iter()
                 .chain(held_wait)
                 .chain(linger_wait)
                 .chain(retry_wait)
+                .chain(slow_wait)
                 .min()
                 .map_or(INFINITE, |rem| rem.as_millis().clamp(1, 120) as u32);
             let handles = [wake_event.handle()];
@@ -1889,6 +1974,54 @@ mod tests {
             idle_wakes, 0,
             "Static scene must deliver 0 GPU frames in idle (got {idle_wakes})"
         );
+
+        // (c2) Asleep, a crop gets nothing however the desktop changes; awake again, it has the
+        // last of it at once, though nothing changes any more.
+        use crate::dock_capture::CapturePace;
+        let paint = |color: u32| unsafe {
+            BG_COLORREF.store(color, Ordering::Release);
+            let _ = InvalidateRect(Some(bg.0), None, true);
+            let _ = UpdateWindow(bg.0);
+        };
+        dock_cap.set_pace(CapturePace::Asleep);
+        menu_cap.set_pace(CapturePace::Asleep);
+        pump(60);
+        for color in [0x0000_FFFF, 0x00FF_0000, 0x0050_DC00, 0x00FF_FF00] {
+            paint(color);
+            pump(60);
+        }
+        assert!(
+            dock_cap.with_frame(true, |_| ()).is_none()
+                && menu_cap.with_frame(true, |_| ()).is_none(),
+            "a sleeping crop was drawn"
+        );
+        dock_cap.set_pace(CapturePace::Live);
+        assert_eq!(
+            wait_for_center(
+                &dock_cap,
+                (&reader_dev, &reader_ctx),
+                (0, 255, 255),
+                Duration::from_millis(400)
+            ),
+            Some((0, 255, 255)),
+            "the last change must be there on waking"
+        );
+        // Slow, one change is seen without another having to follow it.
+        menu_cap.set_pace(CapturePace::Slow);
+        pump(40);
+        paint(0x0050_DC00);
+        assert_eq!(
+            wait_for_center(
+                &menu_cap,
+                (&reader_dev, &reader_ctx),
+                (0, 220, 80),
+                Duration::from_secs(1)
+            ),
+            Some((0, 220, 80)),
+            "a slow crop must catch up with the last change"
+        );
+        menu_cap.set_pace(CapturePace::Live);
+        pump(150);
 
         // (d) Window churn reaches the shared visual only through a visual refresh, and DWM's
         // first compositions after that refresh are partial (bare wallpaper where windows are).
