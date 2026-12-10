@@ -2,8 +2,9 @@ use shell_core::{Language, MonitorMetrics, ScreenRect, WindowId};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Globalization::{GetLocaleInfoEx, GetUserDefaultLocaleName, LOCALE_SSHORTTIME};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows::core::PCWSTR;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -11,6 +12,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::core::BOOL;
 
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -43,6 +45,29 @@ pub fn primary_monitor_metrics() -> MonitorMetrics {
     // SAFETY: `MonitorFromPoint` with `MONITOR_DEFAULTTOPRIMARY` always returns a valid HMONITOR.
     let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     metrics_of(hmon)
+}
+
+/// Metrics of the monitor that most of `rect` is on, or the nearest one.
+pub(crate) fn monitor_metrics_at(rect: ScreenRect) -> MonitorMetrics {
+    let rect = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.right(),
+        bottom: rect.bottom(),
+    };
+    // SAFETY: A pure query; `MONITOR_DEFAULTTONEAREST` always returns a valid HMONITOR.
+    metrics_of(unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// Metrics of the monitor the pointer is on, where a new window belongs: the main one if there
+/// is no telling.
+pub(crate) fn pointer_monitor_metrics() -> MonitorMetrics {
+    let mut at = POINT::default();
+    // SAFETY: Read-only query into a stack local.
+    match unsafe { GetCursorPos(&mut at) } {
+        Ok(()) => monitor_metrics_at(ScreenRect::new(at.x, at.y, 1, 1)),
+        Err(_) => primary_monitor_metrics(),
+    }
 }
 
 /// One display: its device name (`\\.\DISPLAY2`, what a Dock on it is known by), whether it

@@ -299,8 +299,6 @@ pub struct SettingsWindow {
     settings: bool,
     dib: Option<WindowDib>,
     host_backdrop: Option<HostBackdrop>,
-    backdrop_mask: Vec<u32>,
-    backdrop_mask_ready: bool,
     dcomp_ctx: Option<Arc<DCompContext>>,
     vsync_pacer: DwmVsyncPacer,
     anim_active: bool,
@@ -467,8 +465,6 @@ impl SettingsWindow {
             settings,
             dib: None,
             host_backdrop,
-            backdrop_mask: Vec::new(),
-            backdrop_mask_ready: false,
             dcomp_ctx,
             vsync_pacer,
             anim_active: false,
@@ -517,6 +513,14 @@ impl SettingsWindow {
         // SAFETY: Queries outer window screen rect for config persistence.
         let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
         ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    /// Only the left `width` pixels of the window, its sidebar, let what is behind it through.
+    pub(crate) fn set_glass_width(&mut self, width: f32) {
+        if let Some(backdrop) = &mut self.host_backdrop {
+            // At worst glass goes on being blurred under what is opaque.
+            let _ = backdrop.set_glass_width(width);
+        }
     }
 
     pub fn has_glass_backdrop(&self) -> bool {
@@ -651,13 +655,7 @@ impl SettingsWindow {
         if let Some(ref mut hb) = self.host_backdrop {
             let rect = ScreenRect::new(0, 0, width as i32, height as i32);
             return hb
-                .present_overlay_solid_mask(
-                    rect,
-                    pixels,
-                    &mut self.backdrop_mask,
-                    &mut self.backdrop_mask_ready,
-                    dirty_rects,
-                )
+                .present_overlay_solid_mask(rect, pixels, dirty_rects)
                 .map_err(|e| PortError::OsError {
                     op: "HostBackdrop::present",
                     message: e.to_string(),
@@ -1267,6 +1265,7 @@ mod tests {
             let (width, height, _) = window.client_size_and_dpi();
             let mut frame = vec![0xFF_E9EAED; width as usize * height as usize];
             let client = ScreenRect::new(0, 0, width as i32, height as i32);
+            window.set_glass_width(220.0);
             window.present_rects(width, height, &frame, &[client]).unwrap();
             let patch = ScreenRect::new(24, 25, 12, 12);
             for y in patch.y..patch.bottom() {

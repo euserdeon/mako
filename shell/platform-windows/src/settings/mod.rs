@@ -33,7 +33,8 @@ use crate::app_window::windows_apps_use_dark_theme;
 use crate::settings_window::{
     SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
 };
-use crate::{primary_monitor_metrics, system_ui_language};
+use crate::dpi::pointer_monitor_metrics;
+use crate::system_ui_language;
 
 use self::layout::{
     Control, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton, switch,
@@ -208,7 +209,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
     let appearance = DockConfig::load_or_create(&config_path)
         .map(|config| config.appearance())
         .unwrap_or_default();
-    let monitor = primary_monitor_metrics();
+    let monitor = pointer_monitor_metrics();
     let area = monitor.work_area;
     let scale = monitor.dpi_scale;
     let width = ((782.0 * scale).round() as i32).min(area.width - 20);
@@ -224,7 +225,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
     let (tx, rx) = mpsc::channel();
     let size = window.client_size_and_dpi();
     let mut app = SettingsApp::new(PreviewSender::start(config_path), rx, size, appearance, os_dark);
-    app.wallpaper.load(window.wake_handle());
+    app.wallpaper.load(window.window_rect(), window.wake_handle());
     loop {
         let server = SettingsIpcServer::start(tx.clone(), window.wake_handle());
         // A new window is drawn while hidden and shown by the event loop (with the opening
@@ -704,6 +705,7 @@ impl SettingsApp {
     /// Re-reads how bright the wallpaper is behind the sidebar.
     fn sample_wallpaper(&mut self, window: &SettingsWindow) {
         let frame = window.window_rect();
+        self.wallpaper.follow(frame, window.wake_handle());
         let column = ScreenRect::new(
             frame.x,
             frame.y,
@@ -1151,6 +1153,7 @@ impl SettingsApp {
             self.host_dark = dark;
         }
         let (w, h, _) = self.size;
+        window.set_glass_width(self.layout.pane.x);
         match window.present_rects(w, h, &self.frame, &rects) {
             Ok(()) => self.present_failures = 0,
             Err(err) => {
@@ -1407,7 +1410,9 @@ impl SettingsWindowHandler for SettingsApp {
                 self.damage = Damage::FULL;
             }
             SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
-            SettingsWindowEvent::WallpaperChanged => self.wallpaper.load(window.wake_handle()),
+            SettingsWindowEvent::WallpaperChanged => {
+                self.wallpaper.load(window.window_rect(), window.wake_handle());
+            }
             SettingsWindowEvent::FocusChanged(focused) => {
                 if !focused {
                     window.release_pointer();
@@ -2195,6 +2200,10 @@ mod tests {
                 app.scroll_goal = scroll.min(app.layout.max_scroll);
                 app.damage = Damage::FULL;
                 run_and_check(&mut app, "first");
+                // The window blurs what is behind the sidebar only (`set_glass_width`).
+                let pane = app.layout.pane.x.ceil() as usize;
+                let mut rows = app.frame.chunks_exact(app.size.0 as usize);
+                assert!(rows.all(|row| row[pane..].iter().all(|px| px >> 24 == 0xFF)));
                 // The pointer passes over every control, the sidebar, the lights and the pill.
                 let controls = app.layout.controls.clone();
                 let back = app.layout.nav_back;

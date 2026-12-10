@@ -14,9 +14,10 @@ use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionBackdropBrush, CompositionDrawingSurface, CompositionEffectBrush,
-    CompositionEffectSourceParameter, CompositionGraphicsDevice, CompositionMaskBrush,
-    CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
+    CompositionBackdropBrush, CompositionBitmapInterpolationMode, CompositionDrawingSurface,
+    CompositionEffectBrush, CompositionEffectSourceParameter, CompositionGraphicsDevice,
+    CompositionMaskBrush, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual,
+    SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -163,6 +164,14 @@ pub struct HostBackdrop {
     backdrop_visual: SpriteVisual,
     overlay_visual: SpriteVisual,
     mask_surface: DrawingSurface,
+    /// The whole glass shows: its mask is one white pixel, stretched over it.
+    solid: bool,
+    /// Whether the mask of a solid glass was drawn: from the first frame on.
+    mask_ready: bool,
+    /// Whether all of the overlay was drawn in this size.
+    overlay_ready: bool,
+    /// How much of the window, from the left, has glass behind it; all of it when `None`.
+    glass_width: Option<f32>,
     overlay_surface: DrawingSurface,
     mask_brush: CompositionMaskBrush,
     host_brush: CompositionBackdropBrush,
@@ -291,7 +300,7 @@ impl HostBackdrop {
         dark_mode: bool,
         settings: bool,
     ) -> Result<Self> {
-        Self::create(hwnd, rect, dxgi, |transparent| {
+        Self::create(hwnd, rect, dxgi, true, |transparent| {
             Self::window_material(dark_mode, transparent, settings)
         })
     }
@@ -312,7 +321,7 @@ impl HostBackdrop {
         saturation: f32,
         tone_curve: BackdropToneCurve,
     ) -> Result<Self> {
-        Self::create(hwnd, rect, dxgi, |transparent| Material {
+        Self::create(hwnd, rect, dxgi, false, |transparent| Material {
             tint,
             blur,
             saturation,
@@ -344,6 +353,7 @@ impl HostBackdrop {
         hwnd: HWND,
         rect: ScreenRect,
         dxgi: &IDXGIDevice,
+        solid: bool,
         material: impl FnOnce(bool) -> Material,
     ) -> Result<Self> {
         let enabled = 1i32;
@@ -366,11 +376,17 @@ impl HostBackdrop {
         // SAFETY: Both rendering devices use the same BGRA-capable DXGI device.
         let graphics = unsafe { interop.CreateGraphicsDevice(dxgi) }?;
 
-        // The full canvas keeps the blur sampling region larger than the masked glass.
-        let mask_surface = DrawingSurface::new(&graphics, size)?;
+        // A menu's full canvas keeps the blur sampling region larger than the masked glass.
+        let mask_size = if solid { ONE_PIXEL } else { size };
+        let mask_surface = DrawingSurface::new(&graphics, mask_size)?;
         let overlay_surface = DrawingSurface::new(&graphics, size)?;
         let mask_brush = compositor.CreateMaskBrush()?;
-        mask_brush.SetMask(&mask_surface.brush(&compositor)?)?;
+        let mask = mask_surface.brush(&compositor)?;
+        if solid {
+            mask.SetStretch(CompositionStretch::Fill)?;
+            mask.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::NearestNeighbor)?;
+        }
+        mask_brush.SetMask(&mask)?;
         let host_brush = compositor.CreateHostBackdropBrush()?;
         let material = material(settings.enabled());
         material.apply(&compositor, &mask_brush, &host_brush)?;
@@ -396,6 +412,10 @@ impl HostBackdrop {
             backdrop_visual,
             overlay_visual,
             mask_surface,
+            solid,
+            mask_ready: false,
+            overlay_ready: false,
+            glass_width: None,
             overlay_surface,
             mask_brush,
             host_brush,
@@ -411,16 +431,41 @@ impl HostBackdrop {
         // Check the real upload path while the window is still hidden so an unsupported
         // graphics device can take the legacy path before the UI starts.
         let empty = vec![0; surface_pixels(size)?];
-        backdrop.present(rect, &empty, &empty)?;
+        if solid {
+            backdrop.mask_surface.upload(ONE_PIXEL, &[0])?;
+            backdrop.overlay_surface.upload(size, &empty)?;
+        } else {
+            backdrop.present(rect, &empty, &empty)?;
+        }
         Ok(backdrop)
     }
 
     fn set_visual_size(&mut self, size: SizeInt32) -> Result<()> {
         let visual_size = Vector2::new(size.Width as f32, size.Height as f32);
-        self.backdrop_visual.SetSize(visual_size)?;
+        self.backdrop_visual.SetSize(self.glass_size(size))?;
         self.overlay_visual.SetSize(visual_size)?;
         if let Some((geometry, _)) = &self.corner {
             geometry.SetSize(visual_size)?;
+        }
+        Ok(())
+    }
+
+    fn glass_size(&self, size: SizeInt32) -> Vector2 {
+        let width = size.Width as f32;
+        Vector2::new(
+            self.glass_width.map_or(width, |glass| glass.min(width)),
+            size.Height as f32,
+        )
+    }
+
+    /// Only the left `width` pixels of the window let what is behind it through: the rest of
+    /// what it shows is opaque, and no glass is blurred under that.
+    pub(crate) fn set_glass_width(&mut self, width: f32) -> Result<()> {
+        // Its blurred edge stays out of sight, under what is opaque.
+        let width = Some((width + GLASS_EDGE).ceil());
+        if self.glass_width != width {
+            self.glass_width = width;
+            self.backdrop_visual.SetSize(self.glass_size(self.size))?;
         }
         Ok(())
     }
@@ -491,7 +536,7 @@ impl HostBackdrop {
     ) -> Result<()> {
         let size = surface_size(rect);
         let total = surface_pixels(size)?;
-        if mask.len() < total || overlay.len() < total {
+        if self.solid || mask.len() < total || overlay.len() < total {
             return Err(E_INVALIDARG.into());
         }
         if size != self.size {
@@ -507,38 +552,32 @@ impl HostBackdrop {
         Ok(())
     }
 
-    /// Presents a premultiplied-BGRA foreground `overlay` over a full-window opaque backdrop mask,
-    /// re-uploading the mask surface only on first frame or window resize (zero steady-state allocs).
+    /// Presents a premultiplied-BGRA foreground `overlay` over a window's glass: all of it at
+    /// first and in a new size, `dirty_rects` of it from then on.
     pub(crate) fn present_overlay_solid_mask(
         &mut self,
         rect: ScreenRect,
         overlay: &[u32],
-        mask_scratch: &mut Vec<u32>,
-        mask_ready: &mut bool,
         dirty_rects: &[ScreenRect],
     ) -> Result<()> {
         let size = surface_size(rect);
         let total = surface_pixels(size)?;
-        if overlay.len() < total {
+        if !self.solid || overlay.len() < total {
             return Err(E_INVALIDARG.into());
         }
-        let resized = size != self.size;
-        if resized {
-            self.mask_surface.surface.Resize(size)?;
+        if size != self.size {
             self.overlay_surface.surface.Resize(size)?;
             self.set_visual_size(size)?;
             self.size = size;
-            *mask_ready = false;
+            self.overlay_ready = false;
         }
-        if !*mask_ready {
-            if mask_scratch.len() != total {
-                mask_scratch.resize(total, 0xFFFF_FFFF);
-            } else {
-                mask_scratch.fill(0xFFFF_FFFF);
-            }
-            self.mask_surface.upload(size, mask_scratch)?;
+        if !self.mask_ready {
+            self.mask_surface.upload(ONE_PIXEL, &[0xFFFF_FFFF])?;
+            self.mask_ready = true;
+        }
+        if !self.overlay_ready {
             self.overlay_surface.upload(size, overlay)?;
-            *mask_ready = true;
+            self.overlay_ready = true;
             return Ok(());
         }
         for r in dirty_rects {
@@ -600,6 +639,14 @@ mod settings_material_tests {
         }
     }
 }
+
+const ONE_PIXEL: SizeInt32 = SizeInt32 {
+    Width: 1,
+    Height: 1,
+};
+
+/// How far a window's glass goes on under what is opaque, in pixels: past the reach of its blur.
+const GLASS_EDGE: f32 = 32.0;
 
 fn surface_pixels(size: SizeInt32) -> Result<usize> {
     (size.Width as usize)

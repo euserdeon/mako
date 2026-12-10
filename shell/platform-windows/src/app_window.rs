@@ -392,8 +392,6 @@ pub struct MakoAppWindow {
     min_size: (i32, i32),
     dib: Option<WindowDib>,
     host_backdrop: Option<HostBackdrop>,
-    backdrop_mask: Vec<u32>,
-    backdrop_mask_ready: bool,
     dcomp_ctx: Option<Arc<DCompContext>>,
     vsync_pacer: DwmVsyncPacer,
     anim_active: bool,
@@ -520,8 +518,6 @@ impl MakoAppWindow {
             min_size: (min_w, min_h),
             dib: None,
             host_backdrop,
-            backdrop_mask: Vec::new(),
-            backdrop_mask_ready: false,
             dcomp_ctx,
             vsync_pacer,
             anim_active: false,
@@ -735,13 +731,7 @@ impl MakoAppWindow {
         if let Some(ref mut hb) = self.host_backdrop {
             let rect = ScreenRect::new(0, 0, width as i32, height as i32);
             return hb
-                .present_overlay_solid_mask(
-                    rect,
-                    pixels,
-                    &mut self.backdrop_mask,
-                    &mut self.backdrop_mask_ready,
-                    dirty_rects,
-                )
+                .present_overlay_solid_mask(rect, pixels, dirty_rects)
                 .map_err(|e| PortError::OsError {
                     op: "HostBackdrop::present",
                     message: e.to_string(),

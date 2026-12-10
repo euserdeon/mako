@@ -50,6 +50,7 @@ use crate::app_kit::text_field::FieldEvent;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_kit::{inflate, spring};
 use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
+use crate::dpi::pointer_monitor_metrics;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::CalendarIpcServer;
 use crate::settings::default_dock_config_path;
@@ -58,9 +59,7 @@ use crate::settings_window::{
     WinCursor,
 };
 use crate::system_status::LocalClockNow;
-use crate::{
-    all_monitors_metrics, primary_monitor_metrics, system_prefers_24h_clock, system_ui_language,
-};
+use crate::{all_monitors_metrics, system_prefers_24h_clock, system_ui_language};
 
 use self::alarms::{AlarmEditor, AlarmField, AlarmHit};
 use self::editor::{DeleteScope, Editor, EditorField, EditorOutcome, default_start};
@@ -345,7 +344,7 @@ pub fn run_calendar_app() -> Result<(), PortError> {
         .iter()
         .map(|monitor| monitor.metrics.work_area)
         .collect();
-    let rect = opening_rect(data.settings.window, &work_areas, primary_monitor_metrics());
+    let rect = opening_rect(data.settings.window, &work_areas, pointer_monitor_metrics());
     let os_dark = windows_apps_use_dark_theme();
     let mut window = SettingsWindow::create_app(
         AppWindowSpec::CALENDAR,
@@ -376,7 +375,8 @@ pub fn run_calendar_app() -> Result<(), PortError> {
     if new_file {
         app.save();
     }
-    app.wallpaper.load(window.wake_handle());
+    app.wallpaper
+        .load(window.window_rect(), window.wake_handle());
     loop {
         let server = CalendarIpcServer::start(tx.clone(), window.wake_handle());
         let day_watch = DayWatch::start(window.wake_handle(), app.watch.clone());
@@ -4377,6 +4377,7 @@ impl CalendarApp {
     /// Re-reads how bright the wallpaper is behind the sidebar.
     fn sample_wallpaper(&mut self, window: &SettingsWindow) {
         let frame = window.window_rect();
+        self.wallpaper.follow(frame, window.wake_handle());
         let column = ScreenRect::new(
             frame.x,
             frame.y,
@@ -4707,6 +4708,7 @@ impl CalendarApp {
         }
         let rect = self.render_frame(damage, window.has_glass_backdrop());
         let (w, h, _) = self.size;
+        window.set_glass_width(self.layout.pane.x);
         match window.present_rects(w, h, &self.frame, &[rect]) {
             Ok(()) => self.present_failures = 0,
             Err(err) => {
@@ -4851,7 +4853,10 @@ impl SettingsWindowHandler for CalendarApp {
                 self.damage = Damage::Full;
             }
             SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
-            SettingsWindowEvent::WallpaperChanged => self.wallpaper.load(window.wake_handle()),
+            SettingsWindowEvent::WallpaperChanged => {
+                self.wallpaper
+                    .load(window.window_rect(), window.wake_handle());
+            }
             SettingsWindowEvent::FocusChanged(focused) => {
                 if focused {
                     self.refresh_today();
@@ -4909,6 +4914,23 @@ mod tests {
     /// Half past ten on the morning of `TODAY`.
     fn fixed_clock() -> (Date, TimeOfDay) {
         (TODAY, TimeOfDay::new(10, 30))
+    }
+
+    /// The window blurs what is behind the sidebar only (`set_glass_width`).
+    #[test]
+    fn nothing_but_the_sidebar_is_see_through() {
+        use CalendarView::{Day, Month, Week, Year};
+        for view in [Day, Week, Month, Year] {
+            let mut app = app_with(&[]);
+            app.show_view(view);
+            run_frames(&mut app, Instant::now());
+            let (w, h, _) = app.size;
+            app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+            let pane = app.layout.pane.x.ceil() as usize;
+            let opaque = |row: &[u32]| row[pane..].iter().all(|px| px >> 24 == 0xFF);
+            assert!(app.frame.chunks_exact(w as usize).all(opaque), "{view:?}");
+            assert!(app.frame[..pane].iter().any(|px| px >> 24 < 0xFF));
+        }
     }
 
     fn app_with(events: &[(&str, Date, u8)]) -> CalendarApp {
