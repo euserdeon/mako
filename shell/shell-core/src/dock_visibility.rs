@@ -67,6 +67,8 @@ pub struct VisibilityInput {
     pub reveal_delay: Duration,
     /// The pointer is within `NEAR_EDGE_DIPS` of the edge, on or off the strip.
     pub near_edge: bool,
+    /// A window is on its way into the Dock or out of it: it is there to take it or give it.
+    pub receiving: bool,
     /// A menu of the Dock is open or a button is held on it: it never hides under the user.
     pub engaged: bool,
 }
@@ -131,7 +133,8 @@ impl DockVisibility {
             return self.state(false);
         }
 
-        let holding = input.over_dock || input.engaged || input.at_edge || input.near_edge;
+        let holding =
+            input.over_dock || input.engaged || input.receiving || input.at_edge || input.near_edge;
         if self.shown {
             self.reveal_at = None;
             if holding {
@@ -142,8 +145,8 @@ impl DockVisibility {
             }
         } else {
             self.hide_at = None;
-            if input.over_dock || input.engaged {
-                // Back on the Dock while it slides away.
+            if input.over_dock || input.engaged || input.receiving {
+                // Back on the Dock while it slides away, or a window is coming to it.
                 self.shown = true;
                 self.reveal_at = None;
             } else if input.at_edge || (input.near_edge && self.reveal_at.is_some()) {
@@ -317,6 +320,33 @@ mod tests {
             v.update(covered, ms(5_000)).shown,
             "a window under a kept Dock changes nothing"
         );
+    }
+
+    #[test]
+    fn a_window_on_its_way_to_a_hidden_dock_brings_it_and_keeps_it_until_it_is_in() {
+        for mode in [DockHideMode::Always, DockHideMode::WhenCovered] {
+            let mut v = DockVisibility::new();
+            let covered = VisibilityInput {
+                covered: true,
+                ..input(mode)
+            };
+            let receiving = VisibilityInput {
+                receiving: true,
+                ..covered
+            };
+            v.update(covered, ms(0));
+            assert!(!v.update(covered, HIDE_DELAY).shown);
+            assert!(v.update(receiving, ms(1_000)).shown, "at once, no delay");
+            assert!(v.update(receiving, ms(5_000)).shown);
+            assert!(v.update(covered, ms(5_001)).shown, "it lingers a moment");
+            assert!(!v.update(covered, ms(5_001) + HIDE_DELAY).shown);
+            // A game or a video keeps its display to itself.
+            let game = VisibilityInput {
+                full_screen: true,
+                ..receiving
+            };
+            assert!(!v.update(game, ms(9_000)).shown);
+        }
     }
 
     #[test]

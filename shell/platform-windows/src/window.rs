@@ -76,7 +76,7 @@ const MENUBAR_STATUS_TIMER_ID: usize = 4;
 const VISIBILITY_TIMER_ID: usize = 5;
 
 /// Thread-safe handle allowing background IPC threads to wake the Dock UI loop.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DockWakeHandle(isize);
 
 impl DockWakeHandle {
@@ -928,7 +928,16 @@ impl LayeredDockWindow {
                 // The next hit region places (and shows) the input window again.
                 self.last_input_rect = ScreenRect::default();
             } else {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                // On top of a window animation already running: a window goes in behind it.
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             }
         }
     }

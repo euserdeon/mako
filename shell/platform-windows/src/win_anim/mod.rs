@@ -52,6 +52,7 @@ use crate::glass_menu::HighResTimer;
 use crate::probe_dwm_visual::capture_log;
 use crate::taskbar::update_recovery_min_animate;
 use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
+use crate::window::DockWakeHandle;
 
 use capture::{
     BackdropCapturer, CachedSnapshot, GpuTexture, LiveWindowCapture, PendingWgcSession,
@@ -95,6 +96,10 @@ struct IconTargetMap {
     /// The Docks on the other displays (with a Dock on every display): a window on one of
     /// them goes into that Dock's icon.
     others: Vec<OtherDockTargets>,
+    /// The icons that windows are going into or coming out of now.
+    busy: Vec<ScreenRect>,
+    /// The Docks to wake when `busy` changes.
+    docks: Vec<DockWakeHandle>,
 }
 
 /// Where the icons of a Dock on another display are.
@@ -204,6 +209,44 @@ impl DockIconTargets {
     pub fn remove_other(&self, display: ScreenRect) {
         if let Ok(mut map) = self.0.write() {
             map.others.retain(|dock| dock.display != display);
+        }
+    }
+
+    /// Wakes `dock` whenever a window starts going into a Dock or coming out of one, and when
+    /// it is done (`receiving`).
+    pub fn watch(&self, dock: DockWakeHandle) {
+        if let Ok(mut map) = self.0.write()
+            && !map.docks.contains(&dock)
+        {
+            map.docks.push(dock);
+        }
+    }
+
+    pub fn unwatch(&self, dock: DockWakeHandle) {
+        if let Ok(mut map) = self.0.write() {
+            map.docks.retain(|other| *other != dock);
+        }
+    }
+
+    /// Whether a window is going into the Dock on `display` or coming out of it.
+    pub fn receiving(&self, display: ScreenRect) -> bool {
+        self.0.read().is_ok_and(|map| {
+            map.busy
+                .iter()
+                .any(|icon| display.contains(icon.x + icon.width / 2, icon.y + icon.height / 2))
+        })
+    }
+
+    fn set_busy(&self, icons: Vec<ScreenRect>) {
+        let docks = match self.0.write() {
+            Ok(mut map) if map.busy != icons => {
+                map.busy = icons;
+                map.docks.clone()
+            }
+            _ => return,
+        };
+        for dock in docks {
+            dock.wake();
         }
     }
 
@@ -841,6 +884,8 @@ fn worker_main(
     let mut active_fg_hwnd: isize = 0;
     let mut pending_launch: Option<launch::PendingLaunch> = None;
     let mut next_frame_at: Option<Instant> = None;
+    // The Dock icons the last frame had windows going into, and those the Docks were told of.
+    let (mut dock_icons, mut called_icons) = (Vec::new(), Vec::new());
     let mut force_immediate_frame = false;
     let mut last_stale_evict = Instant::now();
     let mut running = true;
@@ -1257,6 +1302,7 @@ fn worker_main(
                 // vblank), then wake just after that vblank for the following one.
                 let shown_at = next_vblank(render_now, frame_period);
                 let report = renderer.render_frame(shown_at);
+                dock_icons = report.dock_icons;
                 for raw in report.fired_restores {
                     recently_restored.insert(raw, render_now);
                 }
@@ -1281,6 +1327,7 @@ fn worker_main(
         } else {
             next_frame_at = None;
             force_immediate_frame = false;
+            dock_icons.clear();
             renderer.maybe_release_idle_surface(now);
             if now.duration_since(last_stale_evict) >= Duration::from_secs(5) {
                 cache.evict_stale(now, active_fg_hwnd);
@@ -1296,6 +1343,12 @@ fn worker_main(
             }
         }
 
+        // 7b. A hidden Dock comes for a window on its way to it, and goes once it is in.
+        if dock_icons != called_icons {
+            called_icons.clone_from(&dock_icons);
+            targets.set_busy(dock_icons.clone());
+        }
+
         // 8. Exact kernel wait waking immediately on messages/WGC/commands OR exact `HighResTimer` tick.
         watchdog.idle();
         wait_next_cycle(
@@ -1309,6 +1362,7 @@ fn worker_main(
         );
     }
     drop(live);
+    targets.set_busy(Vec::new());
 
     // Drain any pending callbacks on shutdown so windows aren't left un-restored/un-minimized.
     for mut cap in in_flight.drain(..) {
@@ -3377,6 +3431,24 @@ mod tests {
         assert_eq!(targets.0.read().unwrap().others.len(), 1, "one entry per display");
         targets.remove_other(second);
         assert!(targets.0.read().unwrap().others.is_empty());
+    }
+
+    #[test]
+    fn only_the_dock_a_window_goes_into_is_called_and_only_until_it_is_in() {
+        let targets = DockIconTargets::new();
+        let first = ScreenRect::new(0, 0, 1920, 1080);
+        let second = ScreenRect::new(1920, 0, 2560, 1440);
+        let calls = |targets: &DockIconTargets| (targets.receiving(first), targets.receiving(second));
+        assert_eq!(calls(&targets), (false, false));
+        targets.set_busy(vec![ScreenRect::new(2000, 1380, 48, 48)]);
+        assert_eq!(calls(&targets), (false, true));
+        targets.set_busy(vec![
+            ScreenRect::new(2000, 1380, 48, 48),
+            ScreenRect::new(900, 1000, 48, 48),
+        ]);
+        assert_eq!(calls(&targets), (true, true));
+        targets.set_busy(Vec::new());
+        assert_eq!(calls(&targets), (false, false));
     }
 
     #[test]

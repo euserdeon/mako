@@ -1409,7 +1409,9 @@ mod windows_app {
             window.request_quit();
         }
 
+        /// Where an icon is with the Dock in place, also while it is slid away or on its way.
         fn icon_screen_rect(&self, idx: usize) -> ScreenRect {
+            let top = self.window_rect.y as f32 - self.slide_dy;
             // By item, not by position: while an icon shrinks out of the row the scene holds an
             // extra slot for it, so scene positions and model indices disagree.
             if let Some(slot) = self
@@ -1420,7 +1422,7 @@ mod windows_app {
             {
                 ScreenRect::new(
                     self.window_rect.x + slot.rect.x.round() as i32,
-                    self.window_rect.y + slot.rect.y.round() as i32,
+                    (top + slot.rect.y).round() as i32,
                     slot.rect.width.round().max(1.0) as i32,
                     slot.rect.height.round().max(1.0) as i32,
                 )
@@ -1429,7 +1431,7 @@ mod windows_app {
                 let size = self.theme.base_icon_size.round().max(32.0) as i32;
                 ScreenRect::new(
                     self.window_rect.x + pill.center_x().round() as i32 - size / 2,
-                    self.window_rect.y + pill.center_y().round() as i32 - size / 2,
+                    (top + pill.center_y()).round() as i32 - size / 2,
                     size,
                     size,
                 )
@@ -1476,7 +1478,8 @@ mod windows_app {
             let size = self.theme.base_icon_size.round().max(32.0) as i32;
             let pill_center = ScreenRect::new(
                 self.window_rect.x + pill.center_x().round() as i32 - size / 2,
-                self.window_rect.y + pill.center_y().round() as i32 - size / 2,
+                (self.window_rect.y as f32 - self.slide_dy + pill.center_y()).round() as i32
+                    - size / 2,
                 size,
                 size,
             );
@@ -1673,7 +1676,7 @@ mod windows_app {
                 if self.is_main() {
                     self.icon_targets.set_glass(self.drawn_screen_rect());
                 }
-                if !self.is_hovering && !self.is_animating && self.slide.value() == 0.0 {
+                if !self.is_hovering && !self.is_animating {
                     self.sync_icon_targets();
                 }
                 return;
@@ -1730,8 +1733,8 @@ mod windows_app {
                 hit_w.max(16),
                 (hit_bottom - hit_y).max(16),
             ));
-            // Genie targets are the icons at rest: kept while the Dock is slid away.
-            if !self.is_hovering && !self.is_animating && self.slide.value() == 0.0 {
+            // Genie targets are the icons at rest, with the Dock slid away too.
+            if !self.is_hovering && !self.is_animating {
                 self.sync_icon_targets();
             }
         }
@@ -1948,6 +1951,7 @@ mod windows_app {
                 at_edge: self.at_edge,
                 near_edge,
                 reveal_delay: self.appearance.dock.reveal_delay(),
+                receiving: self.icon_targets.receiving(self.monitor.screen_rect),
                 engaged: self.pressed || window.context_menu_open(),
             };
             let now = self.clock.elapsed();
@@ -2199,7 +2203,7 @@ mod windows_app {
                         // The frame just presented was still an animating one, so it skipped the
                         // genie targets: publish the settled layout now (an app that just opened
                         // or closed moved the icons).
-                        if !self.is_hovering && self.slide.value() == 0.0 {
+                        if !self.is_hovering {
                             self.sync_icon_targets();
                         }
                         if window.has_gpu_glass() {
@@ -2710,6 +2714,8 @@ mod windows_app {
                     }
                 }
                 DockWindowEvent::IpcWake => {
+                    // It may be a window on its way into the Dock, or done.
+                    self.update_visibility(window);
                     let DockRole::Main(main) = &self.role else {
                         self.handle_notes(window);
                         return;
@@ -3058,6 +3064,7 @@ mod windows_app {
         );
 
         let icon_targets = DockIconTargets::new();
+        icon_targets.watch(window.ipc_wake_handle());
         // A Genie must not show in the Dock's own glass (the other animations do).
         icon_targets.set_glass_capture(window.capture_source());
         let mut window_animator = WindowAnimator::new(window.dock_hwnd_raw(), icon_targets.clone());
@@ -3264,7 +3271,9 @@ mod windows_app {
             app.window_rect,
             app.model.items().len(),
         ));
+        app.icon_targets.watch(wake);
         window.run_event_loop(&mut app);
+        app.icon_targets.unwatch(wake);
         // Its windows go into the main Dock again.
         app.icon_targets.remove_other(app.monitor.screen_rect);
         Ok(())

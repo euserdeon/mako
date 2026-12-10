@@ -266,6 +266,8 @@ pub(crate) struct RenderFrameReport {
     /// Restored windows that just showed under the overlay: capture a fresh frame of each.
     pub(crate) confirmed_restores: Vec<isize>,
     pub(crate) completed_closes: Vec<isize>,
+    /// The Dock icons that windows are going into or coming out of now.
+    pub(crate) dock_icons: Vec<ScreenRect>,
 }
 
 /// Whether the fresh frame of a restored window has finished fading in, or waiting for it has
@@ -1416,6 +1418,15 @@ impl OverlayRenderer {
                 continue;
             }
         }
+
+        // One held on its first frame may never go: the Dock is not called for it yet.
+        report.dock_icons.extend(
+            self.anims
+                .iter()
+                .flatten()
+                .filter(|anim| anim.hold.is_none() && hides_from_dock_glass([&anim.kind]))
+                .map(|anim| anim.dst_rect),
+        );
 
         let Some(bounds) = self.active_overlay_bounds() else {
             self.hide_overlay();
