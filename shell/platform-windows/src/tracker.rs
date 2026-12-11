@@ -38,9 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     OBJID_WINDOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -62,7 +62,9 @@ const FLAG_NAMECHANGE: u32 = 1 << 1;
 const FLAG_STOP: u32 = 1 << 2;
 /// The set of visible windows or their Z-order may have changed, so the shared DWM visual behind
 /// the Dock glass must be rebuilt. `EVENT_OBJECT_CREATE` alone never sets this: apps create many
-/// hidden top-level windows while starting, and a window only matters once it is shown.
+/// hidden top-level windows while starting, and a window only matters once it is shown. Nor does
+/// `EVENT_OBJECT_DESTROY`: a window that was on screen is hidden first, even when its process is
+/// killed, and one already gone cannot be told from a control inside an app.
 const FLAG_VISUAL: u32 = 1 << 3;
 /// Explorer showed one of its taskbars again (on any display): hide it again at once, before
 /// the pointer can use it. Its own flag because taskbars are tool windows, which the structural
@@ -1082,6 +1084,11 @@ unsafe extern "system" fn win_event_proc(
     if !is_system_ev && (id_object != OBJID_WINDOW.0 || id_child != 0) {
         return;
     }
+    // Controls and panes inside an app come and go all the time, and change neither what the Dock
+    // lists nor the windows behind the glass.
+    if !is_system_ev && is_child_window(hwnd) {
+        return;
+    }
     // Filter background `EVENT_OBJECT_NAMECHANGE` noise (browser tabs, terminals, media players)
     // to only wake on the active foreground window's title change.
     if event == EVENT_OBJECT_NAMECHANGE && unsafe { GetForegroundWindow() } != hwnd {
@@ -1113,6 +1120,13 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+/// A window inside another one. A window already gone is not told apart, so not one.
+fn is_child_window(hwnd: HWND) -> bool {
+    // SAFETY: Read-only style query; 0 for a window that no longer exists.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    (style & WS_CHILD.0) != 0
+}
+
 /// One of Explorer's taskbars, on the primary display or another one.
 fn is_taskbar(hwnd: HWND) -> bool {
     let mut buf = [0u16; 32];
@@ -1125,7 +1139,7 @@ fn is_taskbar(hwnd: HWND) -> bool {
 fn event_flags(event: u32) -> u32 {
     match event {
         EVENT_OBJECT_NAMECHANGE => FLAG_NAMECHANGE,
-        EVENT_OBJECT_CREATE => FLAG_STRUCTURAL,
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY => FLAG_STRUCTURAL,
         _ => FLAG_STRUCTURAL | FLAG_VISUAL,
     }
 }
@@ -1353,13 +1367,48 @@ mod tests {
     }
 
     #[test]
+    fn a_control_inside_an_app_is_not_one_of_its_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        // Neither is ever shown.
+        let make = |style: WINDOW_STYLE, parent: Option<HWND>| {
+            // SAFETY: A system class, and windows this test destroys itself.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    None,
+                    style,
+                    0,
+                    0,
+                    8,
+                    8,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap()
+        };
+        let window = make(WS_POPUP, None);
+        let control = make(WS_CHILD, Some(window));
+        assert!(!is_child_window(window));
+        assert!(is_child_window(control));
+        // SAFETY: Takes its child with it.
+        unsafe { DestroyWindow(window) }.unwrap();
+        assert!(!is_child_window(window), "gone: it may have been a window");
+    }
+
+    #[test]
     fn only_visibility_and_z_order_events_rebuild_the_dock_visual() {
-        assert_eq!(event_flags(EVENT_OBJECT_CREATE) & FLAG_VISUAL, 0);
+        assert_eq!(event_flags(EVENT_OBJECT_CREATE), FLAG_STRUCTURAL);
+        assert_eq!(event_flags(EVENT_OBJECT_DESTROY), FLAG_STRUCTURAL);
         assert_eq!(event_flags(EVENT_OBJECT_NAMECHANGE), FLAG_NAMECHANGE);
         for event in [
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_HIDE,
-            EVENT_OBJECT_DESTROY,
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_MINIMIZESTART,
             EVENT_SYSTEM_MINIMIZEEND,

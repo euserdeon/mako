@@ -479,7 +479,7 @@ fn same_spot(a: POINT, b: POINT) -> bool {
     (a.x - b.x).abs() <= SAME_SPOT_PX && (a.y - b.y).abs() <= SAME_SPOT_PX
 }
 
-fn push(queue: &Mutex<VecDeque<WorkerCmd>>, wake: &WakeEvent, cmd: WorkerCmd) {
+pub(super) fn push(queue: &Mutex<VecDeque<WorkerCmd>>, wake: &WakeEvent, cmd: WorkerCmd) {
     if let Ok(mut q) = queue.lock() {
         q.push_back(cmd);
     }

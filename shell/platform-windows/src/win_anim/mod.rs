@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::window_moves::WindowMoves;
 use crate::DockLaunchTrace;
 use crate::display_clock::DisplayClock;
 use crate::dock_capture::{CaptureSource, GlassCaptures};
@@ -61,7 +62,10 @@ use capture::{
     glass_crop_to_gpu, is_fullscreen_or_game, is_window_cloaked, monitor_bounds_for_hwnd,
     monitor_bounds_for_rect, raw_window_rect, screen_crop_to_gpu,
 };
-use hooks::{AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events};
+use hooks::{
+    AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events, foreground_maximize_change,
+    push_hook_event,
+};
 use renderer::{
     ActivationToken, ActiveAnimation, AnimKind, GlassPatch, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
     MAX_OVERLAY_WIDTH, OverlayRenderer, activate_start_rect, union_screen_rects,
@@ -554,6 +558,8 @@ enum WorkerCmd {
         button: caption::CaptionButton,
         ack: caption::Ack,
     },
+    /// What another thread heard of a window, taken with the hook events of the same cycle.
+    Heard(HookEvent),
     Shutdown,
 }
 
@@ -901,6 +907,14 @@ fn worker_main(
     );
     let mut hooks = AnimWinEventHooks::install();
     let _caption = caption::CaptionWatch::start(Arc::clone(&queue), Arc::clone(&wake));
+    let _moves = WindowMoves::watch({
+        let (queue, wake) = (Arc::clone(&queue), Arc::clone(&wake));
+        move |hwnd| {
+            if let Some(change) = foreground_maximize_change(hwnd) {
+                caption::push(&queue, &wake, WorkerCmd::Heard(change));
+            }
+        }
+    });
     capture_log("genie: worker ready");
     let mut registry = KnownWindowRegistry::new(std::process::id());
     let mut cache = SnapshotCache::default();
@@ -968,6 +982,7 @@ fn worker_main(
                     running = false;
                     break;
                 }
+                WorkerCmd::Heard(event) => push_hook_event(event),
                 WorkerCmd::RefreshWallpapers => {
                     if let Some(bc) = &mut backdrop_cap {
                         bc.refresh_wallpapers();
@@ -2171,7 +2186,7 @@ fn handle_hook_event(
                 renderer.prewarm_surface(monitor_bounds_for_hwnd(hwnd));
                 *deferred_fg_capture = Some((raw, Instant::now() + FOREGROUND_SETTLE_DELAY));
             } else {
-                hooks.clear_foreground_hook();
+                hooks.clear_foreground();
             }
         }
         HookEvent::CaptureStart(raw) => {

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use shell_core::ScreenRect;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -313,6 +313,10 @@ pub(crate) struct LiveWindowCapture {
 /// Longest gap between two copies of the live foreground frame into the snapshot cache.
 pub(crate) const LIVE_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(300);
 
+/// Shortest gap between two of its frames: DWM draws the window again for each, so not at the
+/// display's rate, but often enough for the last one to be the window as it was a moment ago.
+const LIVE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+
 impl LiveWindowCapture {
     pub(crate) fn start(
         winrt_device: &IDirect3DDevice,
@@ -334,6 +338,9 @@ impl LiveWindowCapture {
         let session = pool.CreateCaptureSession(&item)?;
         session.SetIsBorderRequired(false)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
+        let _ = session.SetMinUpdateInterval(TimeSpan {
+            duration: (LIVE_FRAME_INTERVAL.as_nanos() / 100) as i64,
+        });
 
         let latest = Arc::new(std::sync::Mutex::new(None));
         let dirty = Arc::new(AtomicBool::new(false));

@@ -9,7 +9,9 @@
 //!
 //! Nothing polls: with the pointer away and no window moving, none of this runs.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use shell_core::ScreenRect;
 use shell_core::dock_visibility::{covers_dock, is_full_screen};
@@ -20,19 +22,19 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
-    GA_ROOT, GWLP_USERDATA, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-    HWND_TOPMOST, IsIconic, IsZoomed, LWA_ALPHA, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT, GWLP_USERDATA,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsIconic,
+    IsZoomed, LWA_ALPHA, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
+use crate::window_moves::WindowMoves;
 use crate::window_query;
 
 /// The pointer came onto (`wParam` 1) or left (`wParam` 0) the Dock's edge strip.
@@ -231,29 +233,60 @@ unsafe extern "system" fn trigger_proc(
 // Out-of-context hooks call back on the thread that set them: the Dock's. Each Dock (one per
 // display, each on its own thread) has its own of these.
 thread_local! {
-    static COVER_TARGET: Cell<isize> = const { Cell::new(0) };
-    static COVER_PENDING: Cell<bool> = const { Cell::new(false) };
-    static MOVING: Cell<bool> = const { Cell::new(false) };
+    static COVER: RefCell<Option<Arc<Cover>>> = const { RefCell::new(None) };
+}
+
+/// What a Dock's hooks and the windows that move (`WindowMoves`, on its own thread) share.
+struct Cover {
+    target: isize,
+    pending: AtomicBool,
+    /// A window is being dragged.
+    moving: AtomicBool,
+}
+
+impl Cover {
+    /// Asks the Dock to look, once until it has.
+    fn changed(&self) {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: Posts to the Dock's own window; a failed post clears the flag for the next.
+        let posted = unsafe {
+            PostMessageW(
+                Some(window_query::hwnd(self.target)),
+                WM_APP_DOCK_COVER,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+        if posted.is_err() {
+            self.pending.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// Window events that may change what covers the Dock, or whether an app is full screen. One
 /// per thread (the Dock's); unhooked on drop.
 pub struct CoverWatch {
     hooks: Vec<HWINEVENTHOOK>,
+    moves: Option<WindowMoves>,
 }
 
 impl CoverWatch {
     /// Starts reporting to the Dock window `target` (`WM_APP_DOCK_COVER`).
     pub fn install(target: HWND) -> Self {
-        COVER_TARGET.set(target.0 as isize);
-        COVER_PENDING.set(false);
+        let cover = Arc::new(Cover {
+            target: target.0 as isize,
+            pending: AtomicBool::new(false),
+            moving: AtomicBool::new(false),
+        });
+        COVER.set(Some(Arc::clone(&cover)));
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         let hooks = ranges
@@ -265,18 +298,29 @@ impl CoverWatch {
                 (!hook.is_invalid()).then_some(hook)
             })
             .collect();
-        Self { hooks }
+        let moves = WindowMoves::watch(move |_| {
+            // A drag: look once it ends instead of at every step.
+            if !cover.moving.load(Ordering::Acquire) {
+                cover.changed();
+            }
+        });
+        Self { hooks, moves }
     }
 
     /// The Dock is looking now: the next event posts again.
     pub fn take_pending() {
-        COVER_PENDING.set(false);
+        COVER.with_borrow(|cover| {
+            if let Some(cover) = cover {
+                cover.pending.store(false, Ordering::Release);
+            }
+        });
     }
 }
 
 impl Drop for CoverWatch {
     fn drop(&mut self) {
-        COVER_TARGET.set(0);
+        self.moves = None;
+        COVER.set(None);
         for hook in self.hooks.drain(..) {
             // SAFETY: Hooks set by `install` on this thread.
             let _ = unsafe { UnhookWinEvent(hook) };
@@ -293,19 +337,18 @@ unsafe extern "system" fn cover_event(
     _thread: u32,
     _time: u32,
 ) {
+    let Some(cover) = COVER.with_borrow(Clone::clone) else {
+        return;
+    };
     match event {
         EVENT_SYSTEM_MOVESIZESTART => {
-            // A drag: look once it ends instead of at every step.
-            MOVING.set(true);
+            cover.moving.store(true, Ordering::Release);
             return;
         }
-        EVENT_SYSTEM_MOVESIZEEND => MOVING.set(false),
+        EVENT_SYSTEM_MOVESIZEEND => cover.moving.store(false, Ordering::Release),
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => {}
         _ => {
             if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.0.is_null() {
-                return;
-            }
-            if event == EVENT_OBJECT_LOCATIONCHANGE && MOVING.get() {
                 return;
             }
             // SAFETY: Plain read; only top-level windows can cover the Dock.
@@ -314,21 +357,7 @@ unsafe extern "system" fn cover_event(
             }
         }
     }
-    let target = COVER_TARGET.get();
-    if target != 0 && !COVER_PENDING.replace(true) {
-        // SAFETY: Posts to the Dock's own window; a failed post clears the flag for the next.
-        let posted = unsafe {
-            PostMessageW(
-                Some(window_query::hwnd(target)),
-                WM_APP_DOCK_COVER,
-                WPARAM(0),
-                LPARAM(0),
-            )
-        };
-        if posted.is_err() {
-            COVER_PENDING.set(false);
-        }
-    }
+    cover.changed();
 }
 
 /// The window filling `monitor` full screen (a game, a video, a browser), if any: the app in

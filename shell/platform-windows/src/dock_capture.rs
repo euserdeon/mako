@@ -480,20 +480,23 @@ impl CropComparison {
         // This runs on the capture worker, never on the Dock UI thread, so it can afford to wait
         // for the GPU: right after a full-monitor copy the query routinely needs more than 1 ms,
         // and treating that as "changed" published identical frames (idle GPU wake-ups).
-        // 250 us high-resolution waits keep the latency tight without ever sleeping 15.6 ms.
+        // High-resolution waits, the first one of 250 us and each longer than the last, keep the
+        // latency tight without waking over and over for a GPU that is slow to answer.
         let deadline = Instant::now() + COMPARISON_BUDGET;
+        let mut pause = Duration::from_micros(250);
         while Instant::now() < deadline {
             match self
                 .timer
                 .as_ref()
-                .and_then(|timer| timer.arm(Duration::from_micros(250)))
+                .and_then(|timer| timer.arm(pause))
             {
                 // SAFETY: `h` is a valid high-resolution waitable timer handle.
                 Some(h) => unsafe {
                     let _ = WaitForSingleObject(h, 2);
                 },
-                None => thread::sleep(Duration::from_micros(250)),
+                None => thread::sleep(pause),
             }
+            pause = (pause * 2).min(Duration::from_millis(1));
             if let Some(res) = poll()? {
                 return Ok(res);
             }

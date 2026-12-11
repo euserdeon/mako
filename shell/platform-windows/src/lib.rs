@@ -91,6 +91,8 @@ pub mod win_anim;
 #[cfg(windows)]
 pub mod window;
 #[cfg(windows)]
+mod window_moves;
+#[cfg(windows)]
 mod window_query;
 #[cfg(windows)]
 mod window_shadows;
