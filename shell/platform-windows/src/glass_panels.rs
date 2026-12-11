@@ -134,7 +134,7 @@ enum TextAlign {
     Right,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct UiRect {
     x: f32,
     y: f32,
@@ -161,6 +161,105 @@ impl UiRect {
     fn bottom(&self) -> f32 {
         self.y + self.h
     }
+    fn inflate(&self, pad: f32) -> Self {
+        Self::new(
+            self.x - pad,
+            self.y - pad,
+            self.w + pad * 2.0,
+            self.h + pad * 2.0,
+        )
+    }
+    fn union(&self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.right().max(other.right());
+        let y1 = self.bottom().max(other.bottom());
+        Self::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
+    fn intersects_clip(&self, ox: f32, oy: f32, clip: [f32; 4]) -> bool {
+        ox + self.x < clip[2]
+            && ox + self.right() > clip[0]
+            && oy + self.y < clip[3]
+            && oy + self.bottom() > clip[1]
+    }
+}
+
+/// Which part of a panel's CPU-drawn foreground pixels changed during a frame step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ContentDirty {
+    /// Pure GPU animation (e.g. `GlassTile` lift/scale or droplet morph while `ink == 0`):
+    /// skip `draw_content()` and `UpdateSubresource` completely.
+    None,
+    /// Only content inside this card-local rectangle changed: clear, clip, redraw and upload
+    /// only this sub-rectangle (`D3D11_BOX`).
+    Rect(UiRect),
+    /// Full panel content changed.
+    All,
+}
+
+impl ContentDirty {
+    fn is_dirty(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::Rect(a), Self::Rect(b)) => Self::Rect(a.union(b)),
+        }
+    }
+}
+
+/// Pre-scaled, corner-rounded album cover cached per `(bitmap, size, radius)` so 120 Hz redraws
+/// never re-run area averaging + `sd_rounded_box` on a 160x160 cover every frame.
+struct CachedCoverArt {
+    key: (u32, u32, usize, u32, u32, u32),
+    w: usize,
+    h: usize,
+    pixels: Vec<u32>,
+}
+
+/// Downscales `bitmap` (area-averaged) into `dw x dh` premultiplied BGRA with rounded corners.
+fn prebake_rounded_bitmap(bitmap: &IconBitmap, dw: usize, dh: usize, radius: f32) -> Vec<u32> {
+    let (bw, bh) = (bitmap.width as usize, bitmap.height as usize);
+    let mut out_buf = vec![0u32; dw * dh];
+    if bw == 0 || bh == 0 || dw == 0 || dh == 0 || bitmap.bgra_premul.len() < bw * bh {
+        return out_buf;
+    }
+    let hw = dw as f32 * 0.5;
+    let hh = dh as f32 * 0.5;
+    for dy in 0..dh {
+        let sy0 = dy * bh / dh;
+        let sy1 = ((dy + 1) * bh / dh).max(sy0 + 1).min(bh);
+        let ry = dy as f32 + 0.5 - hh;
+        let row_off = dy * dw;
+        for dx in 0..dw {
+            let d = sd_rounded_box(dx as f32 + 0.5 - hw, ry, hw, hh, radius);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let sx0 = dx * bw / dw;
+            let sx1 = ((dx + 1) * bw / dw).max(sx0 + 1).min(bw);
+            let mut sum = [0u32; 4];
+            for sy in sy0..sy1 {
+                for &p in &bitmap.bgra_premul[sy * bw + sx0..sy * bw + sx1] {
+                    sum[0] += p & 0xFF;
+                    sum[1] += (p >> 8) & 0xFF;
+                    sum[2] += (p >> 16) & 0xFF;
+                    sum[3] += (p >> 24) & 0xFF;
+                }
+            }
+            let inv_n = cov / ((sy1 - sy0) * (sx1 - sx0)) as f32;
+            let b = (sum[0] as f32 * inv_n).round().clamp(0.0, 255.0) as u32;
+            let g = (sum[1] as f32 * inv_n).round().clamp(0.0, 255.0) as u32;
+            let r = (sum[2] as f32 * inv_n).round().clamp(0.0, 255.0) as u32;
+            let a = (sum[3] as f32 * inv_n).round().clamp(0.0, 255.0) as u32;
+            out_buf[row_off + dx] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    out_buf
 }
 
 struct PanelCanvas<'a> {
@@ -266,22 +365,63 @@ impl<'a> PanelCanvas<'a> {
         (255, 69, 58)
     }
 
+    /// Clamps an inclusive pixel bounding box `(min_x..=max_x, min_y..=max_y)` to the buffer
+    /// and to `self.clip` (matching `plot`'s exact pixel-center `px + 0.5` semantics).
+    #[inline]
+    fn clip_bounds(&self, min_x: i32, max_x: i32, min_y: i32, max_y: i32) -> (i32, i32, i32, i32) {
+        let mut x0 = min_x.max(0);
+        let mut x1 = max_x.min(self.w as i32 - 1);
+        let mut y0 = min_y.max(0);
+        let mut y1 = max_y.min(self.h as i32 - 1);
+        if let Some([cx0, cy0, cx1, cy1]) = self.clip {
+            x0 = x0.max((cx0 - 0.5).ceil() as i32);
+            x1 = x1.min((cx1 - 0.5).ceil() as i32 - 1);
+            y0 = y0.max((cy0 - 0.5).ceil() as i32);
+            y1 = y1.min((cy1 - 0.5).ceil() as i32 - 1);
+        }
+        (x0, x1, y0, y1)
+    }
+
     fn fill_rounded_rect(&mut self, r: UiRect, radius: f32, rgb: (u8, u8, u8), alpha: f32) {
         let cx = self.ox + r.cx();
         let cy = self.oy + r.cy();
         let hw = r.w * 0.5;
         let hh = r.h * 0.5;
         let rad = radius.min(hw).min(hh);
-        let min_x = ((cx - hw).floor() as i32 - 1).max(0);
-        let max_x = ((cx + hw).ceil() as i32 + 1).min(self.w as i32 - 1);
-        let min_y = ((cy - hh).floor() as i32 - 1).max(0);
-        let max_y = ((cy + hh).ceil() as i32 + 1).min(self.h as i32 - 1);
+        let (min_x, max_x, min_y, max_y) = self.clip_bounds(
+            (cx - hw).floor() as i32 - 1,
+            (cx + hw).ceil() as i32 + 1,
+            (cy - hh).floor() as i32 - 1,
+            (cy + hh).ceil() as i32 + 1,
+        );
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let eff_alpha = alpha * self.ink;
+        let solid_a = (eff_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        if solid_a == 0 {
+            return;
+        }
+        let solid_px = premul_argb(rgb.0, rgb.1, rgb.2, solid_a);
+        let inner_x = (hw - rad).max(0.0);
+        let inner_y = (hh - rad).max(0.0);
+        let full_x = (hw - 0.5).max(0.0);
+        let full_y = (hh - 0.5).max(0.0);
         for py in min_y..=max_y {
+            let dy = (py as f32 + 0.5 - cy).abs();
+            let row_off = py as usize * self.w;
+            let in_flat_y = dy <= inner_y;
+            let in_full_y = dy <= full_y;
             for px in min_x..=max_x {
-                let d = sd_rounded_box(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, hw, hh, rad);
+                let dx = (px as f32 + 0.5 - cx).abs();
+                if (in_flat_y && dx <= full_x) || (in_full_y && dx <= inner_x) {
+                    blend_over(&mut self.buf[row_off + px as usize], solid_px);
+                    continue;
+                }
+                let d = sd_rounded_box(dx, dy, hw, hh, rad);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.004 {
-                    self.plot(px, py, cov, rgb, alpha);
+                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, eff_alpha);
                 }
             }
         }
@@ -345,16 +485,42 @@ impl<'a> PanelCanvas<'a> {
     fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, rgb: (u8, u8, u8), alpha: f32) {
         let gx = self.ox + cx;
         let gy = self.oy + cy;
-        let min_x = ((gx - radius).floor() as i32 - 1).max(0);
-        let max_x = ((gx + radius).ceil() as i32 + 1).min(self.w as i32 - 1);
-        let min_y = ((gy - radius).floor() as i32 - 1).max(0);
-        let max_y = ((gy + radius).ceil() as i32 + 1).min(self.h as i32 - 1);
+        let (min_x, max_x, min_y, max_y) = self.clip_bounds(
+            (gx - radius).floor() as i32 - 1,
+            (gx + radius).ceil() as i32 + 1,
+            (gy - radius).floor() as i32 - 1,
+            (gy + radius).ceil() as i32 + 1,
+        );
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let eff_alpha = alpha * self.ink;
+        let solid_a = (eff_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        if solid_a == 0 {
+            return;
+        }
+        let solid_px = premul_argb(rgb.0, rgb.1, rgb.2, solid_a);
+        let outer = radius + 0.5;
+        let outer2 = outer * outer;
+        let inner = (radius - 0.5).max(0.0);
+        let inner2 = inner * inner;
         for py in min_y..=max_y {
+            let dy = py as f32 + 0.5 - gy;
+            let dy2 = dy * dy;
+            let row_off = py as usize * self.w;
             for px in min_x..=max_x {
-                let d = (px as f32 + 0.5 - gx).hypot(py as f32 + 0.5 - gy) - radius;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let dx = px as f32 + 0.5 - gx;
+                let r2 = dx * dx + dy2;
+                if r2 >= outer2 {
+                    continue;
+                }
+                if r2 <= inner2 {
+                    blend_over(&mut self.buf[row_off + px as usize], solid_px);
+                    continue;
+                }
+                let cov = (outer - r2.sqrt()).clamp(0.0, 1.0);
                 if cov > 0.004 {
-                    self.plot(px, py, cov, rgb, alpha);
+                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, eff_alpha);
                 }
             }
         }
@@ -485,17 +651,43 @@ impl<'a> PanelCanvas<'a> {
         let gy = self.oy + cy;
         let blur = blur.max(0.5);
         let reach = radius + blur;
-        let min_x = ((gx - reach).floor() as i32 - 1).max(0);
-        let max_x = ((gx + reach).ceil() as i32 + 1).min(self.w as i32 - 1);
-        let min_y = ((gy - reach).floor() as i32 - 1).max(0);
-        let max_y = ((gy + reach).ceil() as i32 + 1).min(self.h as i32 - 1);
+        let (min_x, max_x, min_y, max_y) = self.clip_bounds(
+            (gx - reach).floor() as i32 - 1,
+            (gx + reach).ceil() as i32 + 1,
+            (gy - reach).floor() as i32 - 1,
+            (gy + reach).ceil() as i32 + 1,
+        );
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let eff_alpha = alpha * self.ink;
+        let solid_a = (eff_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        if solid_a == 0 {
+            return;
+        }
+        let solid_px = premul_argb(rgb.0, rgb.1, rgb.2, solid_a);
+        let reach2 = reach * reach;
+        let inner = (radius - blur).max(0.0);
+        let inner2 = inner * inner;
+        let inv_2blur = 1.0 / (2.0 * blur);
         for py in min_y..=max_y {
+            let dy = py as f32 + 0.5 - gy;
+            let dy2 = dy * dy;
+            let row_off = py as usize * self.w;
             for px in min_x..=max_x {
-                let dist = (px as f32 + 0.5 - gx).hypot(py as f32 + 0.5 - gy);
-                let t = ((reach - dist) / (2.0 * blur)).clamp(0.0, 1.0);
+                let dx = px as f32 + 0.5 - gx;
+                let r2 = dx * dx + dy2;
+                if r2 >= reach2 {
+                    continue;
+                }
+                if inner > 0.0 && r2 <= inner2 {
+                    blend_over(&mut self.buf[row_off + px as usize], solid_px);
+                    continue;
+                }
+                let t = ((reach - r2.sqrt()) * inv_2blur).clamp(0.0, 1.0);
                 let cov = t * t * (3.0 - 2.0 * t);
                 if cov > 0.004 {
-                    self.plot(px, py, cov, rgb, alpha);
+                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, eff_alpha);
                 }
             }
         }
@@ -522,35 +714,78 @@ impl<'a> PanelCanvas<'a> {
         let off_a = if self.dark { 0.13 } else { 0.42 };
         let body_a = (off_a + (1.0 - off_a) * on + 0.10 * lift * (1.0 - on)).min(1.0);
         let rim_w = 1.4 * s;
-        let min_x = ((gx - radius).floor() as i32 - 1).max(0);
-        let max_x = ((gx + radius).ceil() as i32 + 1).min(self.w as i32 - 1);
-        let min_y = ((gy - radius).floor() as i32 - 1).max(0);
-        let max_y = ((gy + radius).ceil() as i32 + 1).min(self.h as i32 - 1);
+        let inv_rim_w = 1.0 / rim_w;
+        let inv_r = 1.0 / radius.max(1.0);
+        let (min_x, max_x, min_y, max_y) = self.clip_bounds(
+            (gx - radius).floor() as i32 - 1,
+            (gx + radius).ceil() as i32 + 1,
+            (gy - radius).floor() as i32 - 1,
+            (gy + radius).ceil() as i32 + 1,
+        );
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let outer = radius + 0.5;
+        let outer2 = outer * outer;
+        // Inside `inner_rim`, `cov == 1.0` and `rim == 0.0`, so shading depends ONLY on `py`!
+        let inner_rim = (radius - rim_w).min(radius - 0.5).max(0.0);
+        let inner_rim2 = inner_rim * inner_rim;
+        let ink = self.ink;
+        let rim_fade = 1.0 - 0.75 * on;
+        let low_factor = 0.14 * (1.0 - on);
+
         for py in min_y..=max_y {
+            let dy = py as f32 + 0.5 - gy;
+            let dy2 = dy * dy;
+            if dy2 >= outer2 {
+                continue;
+            }
+            let ny = dy * inv_r;
+            let sheen = (0.5 - 0.5 * ny).clamp(0.0, 1.0);
+            let shade = mix_rgb((236, 239, 246), (255, 255, 255), 1.0 - (1.0 - sheen) * on);
+            let row_a = body_a * (0.84 + 0.16 * sheen);
+            let row_px = premul_argb(
+                shade.0,
+                shade.1,
+                shade.2,
+                (row_a * ink * 255.0).round().clamp(0.0, 255.0) as u8,
+            );
+            let row_off = py as usize * self.w;
             for px in min_x..=max_x {
-                let (dx, dy) = (px as f32 + 0.5 - gx, py as f32 + 0.5 - gy);
-                let dist = dx.hypot(dy);
+                let dx = px as f32 + 0.5 - gx;
+                let r2 = dx * dx + dy2;
+                if r2 >= outer2 {
+                    continue;
+                }
+                if r2 <= inner_rim2 {
+                    blend_over(&mut self.buf[row_off + px as usize], row_px);
+                    continue;
+                }
+                let dist = r2.sqrt();
                 let d = dist - radius;
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov <= 0.004 {
                     continue;
                 }
-                let (nx, ny) = (dx / radius.max(1.0), dy / radius.max(1.0));
-                // The body: lighter at the top, as glass lit from above.
-                let sheen = (0.5 - 0.5 * ny).clamp(0.0, 1.0);
-                let shade = mix_rgb((236, 239, 246), (255, 255, 255), 1.0 - (1.0 - sheen) * on);
-                let a = body_a * (0.84 + 0.16 * sheen);
-                self.plot(px, py, cov, shade, a);
-                // The rim: a bright line lit from the top left, as on a thick glass bead.
-                let rim = (1.0 - (-d).max(0.0) / rim_w).clamp(0.0, 1.0);
+                plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, shade, row_a * ink);
+                let rim = (1.0 - (-d).max(0.0) * inv_rim_w).clamp(0.0, 1.0);
                 if rim > 0.0 {
+                    let nx = dx * inv_r;
                     let lit = (-(nx * 0.5 + ny * 0.86)).clamp(0.0, 1.0);
-                    let rim_a = rim * (0.28 + 0.62 * lit) * (1.0 - 0.75 * on);
-                    self.plot(px, py, cov, (255, 255, 255), rim_a);
-                    if !self.dark {
-                        // The bubble's lower edge, so it reads on light glass.
-                        let low = rim * ny.max(0.0) * 0.14 * (1.0 - on);
-                        self.plot(px, py, cov, (0, 0, 0), low);
+                    let rim_a = rim * (0.28 + 0.62 * lit) * rim_fade;
+                    plot_ink_pixel(
+                        self.buf,
+                        self.w,
+                        self.h,
+                        px,
+                        py,
+                        cov,
+                        (255, 255, 255),
+                        rim_a * ink,
+                    );
+                    if !self.dark && ny > 0.0 {
+                        let low = rim * ny * low_factor;
+                        plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, (0, 0, 0), low * ink);
                     }
                 }
             }
@@ -601,72 +836,87 @@ impl<'a> PanelCanvas<'a> {
         let gx = self.ox + cx;
         let gy = self.oy + cy;
         let half = 0.5 * self.scale.max(1.0);
-        let min_x = ((gx - radius).floor() as i32 - 2).max(0);
-        let max_x = ((gx + radius).ceil() as i32 + 2).min(self.w as i32 - 1);
-        let min_y = ((gy - radius).floor() as i32 - 2).max(0);
-        let max_y = ((gy + radius).ceil() as i32 + 2).min(self.h as i32 - 1);
+        let reach = half + 0.5;
+        let (min_x, max_x, min_y, max_y) = self.clip_bounds(
+            (gx - radius - reach).floor() as i32 - 1,
+            (gx + radius + reach).ceil() as i32 + 1,
+            (gy - radius - reach).floor() as i32 - 1,
+            (gy + radius + reach).ceil() as i32 + 1,
+        );
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let outer = radius + reach;
+        let outer2 = outer * outer;
+        let inner = (radius - reach).max(0.0);
+        let inner2 = inner * inner;
+        let eff_alpha = alpha * self.ink;
         for py in min_y..=max_y {
+            let dy = py as f32 + 0.5 - gy;
+            let dy2 = dy * dy;
             for px in min_x..=max_x {
-                let d = ((px as f32 + 0.5 - gx).hypot(py as f32 + 0.5 - gy) - radius).abs() - half;
+                let dx = px as f32 + 0.5 - gx;
+                let r2 = dx * dx + dy2;
+                if r2 >= outer2 || (inner > 0.0 && r2 <= inner2) {
+                    continue;
+                }
+                let d = (r2.sqrt() - radius).abs() - half;
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.004 {
-                    self.plot(px, py, cov, rgb, alpha);
+                    plot_ink_pixel(self.buf, self.w, self.h, px, py, cov, rgb, eff_alpha);
                 }
             }
         }
     }
 
-    /// `bitmap` scaled (area-averaged) into `r`, with rounded corners.
-    fn draw_bitmap_rounded(&mut self, bitmap: &IconBitmap, r: UiRect, radius: f32) {
-        let (bw, bh) = (bitmap.width as usize, bitmap.height as usize);
-        if bw == 0 || bh == 0 || bitmap.bgra_premul.len() < bw * bh || r.w < 1.0 || r.h < 1.0 {
+    /// Blits a pre-scaled, pre-rounded premultiplied BGRA bitmap (`bw x bh`) at card rect `r`.
+    fn blit_premul_rect(&mut self, pixels: &[u32], bw: usize, bh: usize, r: UiRect) {
+        if bw == 0 || bh == 0 || pixels.len() < bw * bh {
             return;
         }
         let x0 = (self.ox + r.x).round() as i32;
         let y0 = (self.oy + r.y).round() as i32;
-        let (dw, dh) = (r.w.round() as i32, r.h.round() as i32);
-        for dy in 0..dh {
-            let py = y0 + dy;
-            if py < 0 || py >= self.h as i32 {
-                continue;
-            }
-            let sy0 = dy as usize * bh / dh as usize;
-            let sy1 = ((dy as usize + 1) * bh / dh as usize).max(sy0 + 1).min(bh);
-            for dx in 0..dw {
-                let px = x0 + dx;
-                if px < 0 || px >= self.w as i32 {
+        let (min_x, max_x, min_y, max_y) =
+            self.clip_bounds(x0, x0 + bw as i32 - 1, y0, y0 + bh as i32 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let ink = self.ink.clamp(0.0, 1.0);
+        if ink <= 0.002 {
+            return;
+        }
+        let scale_ink = ink < 0.998;
+        let ink_q = (ink * 256.0).round() as u32;
+        for py in min_y..=max_y {
+            let sy = (py - y0) as usize;
+            let src_row = sy * bw;
+            let dst_row = py as usize * self.w;
+            for px in min_x..=max_x {
+                let mut src = pixels[src_row + (px - x0) as usize];
+                if src == 0 {
                     continue;
                 }
-                let d = sd_rounded_box(
-                    dx as f32 + 0.5 - r.w * 0.5,
-                    dy as f32 + 0.5 - r.h * 0.5,
-                    r.w * 0.5,
-                    r.h * 0.5,
-                    radius,
-                );
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
+                if scale_ink {
+                    let b = ((src & 0xFF) * ink_q + 128) >> 8;
+                    let g = (((src >> 8) & 0xFF) * ink_q + 128) >> 8;
+                    let r = (((src >> 16) & 0xFF) * ink_q + 128) >> 8;
+                    let a = (((src >> 24) & 0xFF) * ink_q + 128) >> 8;
+                    src = (a << 24) | (r << 16) | (g << 8) | b;
                 }
-                let sx0 = dx as usize * bw / dw as usize;
-                let sx1 = ((dx as usize + 1) * bw / dw as usize).max(sx0 + 1).min(bw);
-                let mut sum = [0u32; 4];
-                for sy in sy0..sy1 {
-                    for &p in &bitmap.bgra_premul[sy * bw + sx0..sy * bw + sx1] {
-                        for (i, acc) in sum.iter_mut().enumerate() {
-                            *acc += (p >> (i * 8)) & 0xFF;
-                        }
-                    }
-                }
-                let n = ((sy1 - sy0) * (sx1 - sx0)) as f32;
-                let mut out = 0u32;
-                for (i, acc) in sum.iter().enumerate() {
-                    let v = (*acc as f32 / n * cov * self.ink).round().clamp(0.0, 255.0) as u32;
-                    out |= v << (i * 8);
-                }
-                blend_over(&mut self.buf[py as usize * self.w + px as usize], out);
+                blend_over(&mut self.buf[dst_row + px as usize], src);
             }
         }
+    }
+
+    /// `bitmap` scaled (area-averaged) into `r`, with rounded corners.
+    #[allow(dead_code)]
+    fn draw_bitmap_rounded(&mut self, bitmap: &IconBitmap, r: UiRect, radius: f32) {
+        let (dw, dh) = (r.w.round().max(0.0) as usize, r.h.round().max(0.0) as usize);
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let baked = prebake_rounded_bitmap(bitmap, dw, dh, radius);
+        self.blit_premul_rect(&baked, dw, dh, r);
     }
 }
 
@@ -680,6 +930,15 @@ trait GlassPanelController {
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction;
     fn on_drag(&mut self, _lx: f32, _ly: f32) -> bool {
         false
+    }
+    /// Drag variant returning the dirty card-local region so slider drags only redraw and upload
+    /// their own module.
+    fn drag_dirty(&mut self, lx: f32, ly: f32) -> ContentDirty {
+        if self.on_drag(lx, ly) {
+            ContentDirty::All
+        } else {
+            ContentDirty::None
+        }
     }
     fn on_drag_end(&mut self) {}
     fn on_key(&mut self, vk: u16) -> PanelAction {
@@ -746,6 +1005,13 @@ trait GlassPanelController {
     fn on_hover(&mut self, _pt: Option<(f32, f32)>) {}
     /// Advances the panel's own animations by `dt` seconds.
     fn animate(&mut self, _dt: f32) {}
+    /// Advances animations by `dt` seconds and reports which CPU-drawn content region changed
+    /// (`ContentDirty::None` for pure-GPU tile/morph frames; `ContentDirty::Rect` for partial
+    /// module redraws & `D3D11_BOX` uploads).
+    fn animate_dirty(&mut self, dt: f32) -> ContentDirty {
+        self.animate(dt);
+        ContentDirty::All
+    }
     /// Whether the panel's own animations still need frames; `false` once they have settled.
     fn is_animating(&self) -> bool {
         false
@@ -832,7 +1098,7 @@ struct PanelRuntime<'a> {
     /// A frame loop (`run_frames`) is drawing: redraws wait for its next frame.
     in_frames: bool,
     /// The content changed and the frame loop has not drawn it yet.
-    dirty: bool,
+    dirty: ContentDirty,
     /// `WM_MOUSELEAVE` is requested for the pointer's current visit.
     tracking_leave: bool,
     /// Asked to close at once (`WM_APP_DISMISS_POPUP`): something opens in its place, with no
@@ -914,15 +1180,30 @@ impl PanelRuntime<'_> {
     /// Draws the content and presents it on the glass's current shape.
     fn render_and_present(&mut self) {
         self.draw_content();
-        self.present(true, false);
+        self.present_dirty(true, None, false);
     }
 
     /// Shows changed content: at once, or on the frame loop's next frame while one runs.
     fn redraw(&mut self) {
+        self.redraw_dirty(ContentDirty::All);
+    }
+
+    /// Shows a specific changed region (`ContentDirty::Rect` or `ContentDirty::All`).
+    fn redraw_dirty(&mut self, dirty: ContentDirty) {
+        if !dirty.is_dirty() {
+            return;
+        }
         if self.in_frames {
-            self.dirty = true;
+            self.dirty = self.dirty.merge(dirty);
         } else {
-            self.render_and_present();
+            match dirty {
+                ContentDirty::None => {}
+                ContentDirty::Rect(r) => {
+                    let upload_rect = self.draw_content_region(Some(r));
+                    self.present_dirty(true, upload_rect, false);
+                }
+                ContentDirty::All => self.render_and_present(),
+            }
         }
     }
 
@@ -984,8 +1265,9 @@ impl PanelRuntime<'_> {
     }
 
     /// Presents the content on the glass at the fade's opacity. `upload` sends newly drawn
-    /// content; `vsync` queues the frame on the display's next refresh, which paces the fade.
-    fn present(&mut self, upload: bool, vsync: bool) {
+    /// content (full surface when `dirty_rect` is `None`, or just `dirty_rect` via `D3D11_BOX`);
+    /// `vsync` queues the frame on the display's next refresh, which paces the fade.
+    fn present_dirty(&mut self, upload: bool, dirty_rect: Option<ScreenRect>, vsync: bool) {
         let frame = self.morph_frame();
         let alpha = self.fade.alpha();
         let w = self.win_rect.width as usize;
@@ -1010,7 +1292,11 @@ impl PanelRuntime<'_> {
                 )
                 .with_tiles(&tiles[..tile_count])
                 .with_tile_flow(self.controller.glass_flow());
-                let _ = shader.present(upload.then_some(pixels.as_slice()), material, vsync);
+                let _ = shader.present_region(
+                    upload.then_some((pixels.as_slice(), dirty_rect)),
+                    material,
+                    vsync,
+                );
             }
             PanelPresenter::Layered {
                 mem_dc,
@@ -1055,11 +1341,66 @@ impl PanelRuntime<'_> {
         }
     }
 
-    /// Draws the panel's content into the presenter's pixels.
+    /// Draws the panel's full content into the presenter's pixels.
     fn draw_content(&mut self) {
+        let _ = self.draw_content_region(None);
+    }
+
+    /// Draws either the full panel (`dirty == None`) or only the card-local rectangle
+    /// `dirty == Some(r)` (on the GPU shader path), returning the window-local `ScreenRect`
+    /// to upload via `D3D11_BOX` (`None` = upload full texture).
+    fn draw_content_region(&mut self, dirty: Option<UiRect>) -> Option<ScreenRect> {
         let w = self.win_rect.width as usize;
         let h = self.win_rect.height as usize;
         let is_shader = matches!(self.presenter, PanelPresenter::Shader { .. });
+
+        if is_shader && let Some(card_rect) = dirty {
+            let x0 = ((self.cap_x + card_rect.x).floor() as i32).clamp(0, w as i32);
+            let y0 = ((self.cap_y + card_rect.y).floor() as i32).clamp(0, h as i32);
+            let x1 = ((self.cap_x + card_rect.right()).ceil() as i32).clamp(0, w as i32);
+            let y1 = ((self.cap_y + card_rect.bottom()).ceil() as i32).clamp(0, h as i32);
+            if x1 <= x0 || y1 <= y0 {
+                return Some(ScreenRect::new(0, 0, 0, 0));
+            }
+            let dst = match &mut self.presenter {
+                PanelPresenter::Shader { pixels, .. } | PanelPresenter::Layered { pixels, .. } => {
+                    pixels.as_mut_slice()
+                }
+            };
+            let (ux0, ux1) = (x0 as usize, x1 as usize);
+            for py in y0 as usize..y1 as usize {
+                dst[py * w + ux0..py * w + ux1].fill(0);
+            }
+            let mut clip = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
+            if let Some(b) = self.controller.glass_body() {
+                let (cx, cy) = (b.center[0] + self.cap_x, b.center[1] + self.cap_y);
+                let [hw, hh] = b.half_size;
+                clip = [
+                    clip[0].max(cx - hw),
+                    clip[1].max(cy - hh),
+                    clip[2].min(cx + hw),
+                    clip[3].min(cy + hh),
+                ];
+            }
+            let mut canvas = PanelCanvas {
+                buf: dst,
+                w,
+                h,
+                ox: self.cap_x,
+                oy: self.cap_y,
+                scale: self.scale,
+                dark: self.theme.mode.is_dark(),
+                fonts: &mut self.fonts,
+                accent: xrgb_to_rgb(self.palette.accent),
+                ink: 1.0,
+                clip: Some(clip),
+                // Preserve full-panel `self.hover_zones` on partial redraws.
+                hot: Vec::new(),
+            };
+            self.controller.draw(&mut canvas, self.hover_pt);
+            return Some(ScreenRect::new(x0, y0, x1 - x0, y1 - y0));
+        }
+
         let mut tiles = [GlassTile::default(); MAX_GLASS_TILES];
         let tile_count = if is_shader {
             0
@@ -1136,6 +1477,7 @@ impl PanelRuntime<'_> {
             self.controller.draw(&mut canvas, self.hover_pt);
             self.hover_zones = canvas.hot;
         }
+        None
     }
 
     fn inside_card(&self, lx: f32, ly: f32) -> bool {
@@ -1297,11 +1639,12 @@ unsafe extern "system" fn panel_wnd_proc(
                 rt.tracking_leave = unsafe { TrackMouseEvent(&mut track) }.is_ok();
             }
             if rt.dragging {
-                if rt.last_hover_render.elapsed() >= Duration::from_millis(8)
-                    && rt.controller.on_drag(lx, ly)
-                {
-                    rt.last_hover_render = Instant::now();
-                    rt.redraw();
+                if rt.last_hover_render.elapsed() >= Duration::from_millis(8) {
+                    let dirty = rt.controller.drag_dirty(lx, ly);
+                    if dirty.is_dirty() {
+                        rt.last_hover_render = Instant::now();
+                        rt.redraw_dirty(dirty);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -1523,19 +1866,28 @@ fn run_frames(
         let runtime = unsafe { &mut *rt_ptr };
         let fading = runtime.step_fade(dt);
         let animating = runtime.controller.is_animating();
-        if animating {
-            runtime.controller.animate(dt);
-        }
-        if animating || runtime.dirty {
-            runtime.dirty = false;
-            runtime.draw_content();
-            runtime.present(true, true);
+        let anim_dirty = if animating {
+            runtime.controller.animate_dirty(dt)
         } else {
-            runtime.present(false, true);
+            ContentDirty::None
+        };
+        let dirty = std::mem::replace(&mut runtime.dirty, ContentDirty::None).merge(anim_dirty);
+        match dirty {
+            ContentDirty::None => {
+                runtime.present_dirty(false, None, true);
+            }
+            ContentDirty::Rect(r) => {
+                let upload_rect = runtime.draw_content_region(Some(r));
+                runtime.present_dirty(true, upload_rect, true);
+            }
+            ContentDirty::All => {
+                runtime.draw_content();
+                runtime.present_dirty(true, None, true);
+            }
         }
         frames += 1;
         let settled = if open_done.is_some() {
-            !fading && !runtime.controller.is_animating() && !runtime.dirty
+            !fading && !runtime.controller.is_animating() && !runtime.dirty.is_dirty()
         } else {
             !fading
         };
@@ -1559,9 +1911,9 @@ fn run_frames(
     // SAFETY: As above; the loop's borrow has ended.
     let runtime = unsafe { &mut *rt_ptr };
     runtime.in_frames = false;
-    if runtime.dirty && open_done.is_some_and(|done| !done.load(Ordering::Acquire)) {
-        runtime.dirty = false;
-        runtime.render_and_present();
+    let trailing = std::mem::replace(&mut runtime.dirty, ContentDirty::None);
+    if trailing.is_dirty() && open_done.is_some_and(|done| !done.load(Ordering::Acquire)) {
+        runtime.redraw_dirty(trailing);
     }
 }
 
@@ -1767,7 +2119,7 @@ fn run_glass_panel<'a>(
             PanelFade::Shown
         },
         in_frames: false,
-        dirty: false,
+        dirty: ContentDirty::None,
         tracking_leave: false,
         dismissed: false,
     };
@@ -1796,7 +2148,7 @@ fn run_glass_panel<'a>(
     }
     while !done.load(Ordering::Acquire) {
         // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
-        if unsafe { (*rt_ptr).controller.is_animating() || (*rt_ptr).dirty } {
+        if unsafe { (*rt_ptr).controller.is_animating() || (*rt_ptr).dirty.is_dirty() } {
             // A hover, a press or a toggle set the panel moving: play it, then idle again.
             run_frames(rt_ptr, waitable, clock.as_ref(), Some(&done));
             continue;
@@ -2610,6 +2962,8 @@ struct ControlCenterPanel {
     /// Keeps Now Playing (play/pause, track, cover) current while the panel is open; `None`
     /// in tests, which read no player.
     media_watch: Option<MediaWatcher>,
+    /// Pre-scaled and corner-rounded album cover cached across frames until track or scale changes.
+    cover_cache: Option<CachedCoverArt>,
 }
 
 impl ControlCenterPanel {
@@ -2691,6 +3045,7 @@ impl ControlCenterPanel {
             source: None,
             flow: Flow::Rest,
             media_watch: None,
+            cover_cache: None,
         }
     }
 
@@ -2715,6 +3070,7 @@ impl ControlCenterPanel {
         match self.media_watch.as_ref().and_then(MediaWatcher::take) {
             Some(media) if media != self.state.media => {
                 self.state.media = media;
+                self.cover_cache = None;
                 true
             }
             _ => false,
@@ -3046,13 +3402,39 @@ impl ControlCenterPanel {
         );
     }
 
-    fn draw_media(&self, c: &mut PanelCanvas<'_>, nothing_playing: &str) {
+    fn draw_media(&mut self, c: &mut PanelCanvas<'_>, nothing_playing: &str) {
         let s = c.scale;
         let (r, _) = self.tile_px(CcTile::Media);
         let art = UiRect::new(r.x + 14.0 * s, r.y + 14.0 * s, 46.0 * s, 46.0 * s);
         let active = self.state.media.active;
         match self.state.media.thumbnail.as_ref().filter(|_| active) {
-            Some(bitmap) => c.draw_bitmap_rounded(bitmap, art, 11.0 * s),
+            Some(bitmap) => {
+                let radius = 11.0 * s;
+                let (dw, dh) = (
+                    art.w.round().max(1.0) as usize,
+                    art.h.round().max(1.0) as usize,
+                );
+                let key = (
+                    bitmap.width,
+                    bitmap.height,
+                    bitmap.bgra_premul.as_ptr() as usize,
+                    dw as u32,
+                    dh as u32,
+                    radius.to_bits(),
+                );
+                if self.cover_cache.as_ref().is_none_or(|cached| cached.key != key) {
+                    let pixels = prebake_rounded_bitmap(bitmap, dw, dh, radius);
+                    self.cover_cache = Some(CachedCoverArt {
+                        key,
+                        w: dw,
+                        h: dh,
+                        pixels,
+                    });
+                }
+                if let Some(cached) = &self.cover_cache {
+                    c.blit_premul_rect(&cached.pixels, cached.w, cached.h, art);
+                }
+            }
             None => {
                 let a = if c.dark { 0.12 } else { 0.55 };
                 c.fill_rounded_rect(art, 11.0 * s, (255, 255, 255), a);
@@ -3403,6 +3785,90 @@ impl GlassPanelController for ControlCenterPanel {
         self.night.step(dt, 150.0, 0.72);
     }
 
+    fn animate_dirty(&mut self, dt: f32) -> ContentDirty {
+        let was_flowing = !matches!(self.flow, Flow::Rest);
+        let before_any_ink = was_flowing
+            && CcTile::ALL
+                .iter()
+                .any(|&t| self.module_shape(t).ink > 0.003);
+        let before_tiles = self
+            .tiles
+            .map(|m| (m.on.value, m.pop.value, m.press.value, m.hover.value));
+        let before_buttons = self.buttons.map(|m| (m.hover.value, m.press.value));
+        let before_bright = (self.brightness_shown.value, self.brightness_grow.value);
+        let before_vol = (self.volume_shown.value, self.volume_grow.value);
+        let before_night = self.night.value;
+
+        self.animate(dt);
+
+        let now_flowing = !matches!(self.flow, Flow::Rest);
+        if was_flowing || now_flowing {
+            let after_any_ink = CcTile::ALL
+                .iter()
+                .any(|&t| self.module_shape(t).ink > 0.003);
+            return if !before_any_ink && !after_any_ink {
+                ContentDirty::None
+            } else {
+                ContentDirty::All
+            };
+        }
+
+        let moved = |a: f32, b: f32| (a - b).abs() > 1e-6;
+        let pad = 10.0 * self.scale;
+        let mut dirty = ContentDirty::None;
+        let mut mark = |tile: CcTile| {
+            dirty = dirty.merge(ContentDirty::Rect(self.tile_px(tile).0.inflate(pad)));
+        };
+
+        for tile in [
+            CcTile::Wifi,
+            CcTile::Bluetooth,
+            CcTile::Focus,
+            CcTile::Appearance,
+        ] {
+            let i = tile as usize;
+            let (bo, bp, bpr, bh) = before_tiles[i];
+            let m = self.tiles[i];
+            let hover_visible = bo < 0.999 || m.on.value < 0.999;
+            let appearance_changed =
+                tile == CcTile::Appearance && moved(before_night, self.night.value);
+            if moved(bo, m.on.value)
+                || moved(bp, m.pop.value)
+                || moved(bpr, m.press.value)
+                || (hover_visible && moved(bh, m.hover.value))
+                || appearance_changed
+            {
+                mark(tile);
+            }
+        }
+        if [CcButton::Previous, CcButton::PlayPause, CcButton::Next]
+            .into_iter()
+            .any(|b| {
+                let i = b as usize;
+                moved(before_buttons[i].0, self.buttons[i].hover.value)
+                    || moved(before_buttons[i].1, self.buttons[i].press.value)
+            })
+        {
+            mark(CcTile::Media);
+        }
+        if moved(before_bright.0, self.brightness_shown.value)
+            || moved(before_bright.1, self.brightness_grow.value)
+        {
+            mark(CcTile::Display);
+        }
+        if moved(before_vol.0, self.volume_shown.value)
+            || moved(before_vol.1, self.volume_grow.value)
+            || [CcButton::Mute, CcButton::Output].into_iter().any(|b| {
+                let i = b as usize;
+                moved(before_buttons[i].0, self.buttons[i].hover.value)
+                    || moved(before_buttons[i].1, self.buttons[i].press.value)
+            })
+        {
+            mark(CcTile::Sound);
+        }
+        dirty
+    }
+
     fn is_animating(&self) -> bool {
         let flowing = match self.flow {
             Flow::Rest => false,
@@ -3430,16 +3896,6 @@ impl GlassPanelController for ControlCenterPanel {
         self.scale = c.scale;
         let strings = ui_strings(self.lang);
         let accent = c.accent_rgb();
-        let wifi_sub = if !self.state.wifi_enabled && self.state.ethernet_connected {
-            // Wi-Fi off, but the PC is online over its cable.
-            strings.ethernet_connected
-        } else if !self.state.wifi_enabled {
-            strings.off_label
-        } else if self.state.wifi_label.is_empty() {
-            strings.on_label
-        } else {
-            self.state.wifi_label.as_str()
-        };
         let on_off = |on: bool| {
             if on {
                 strings.on_label
@@ -3454,6 +3910,7 @@ impl GlassPanelController for ControlCenterPanel {
             strings.theme_light
         };
         let (base_ox, base_oy) = (c.ox, c.oy);
+        let cull_pad = 10.0 * self.scale;
         for tile in CcTile::ALL {
             // A module's content rides with its glass as it pours out or gathers back, and
             // fades in, rising into place, as the glass parts around it.
@@ -3464,6 +3921,15 @@ impl GlassPanelController for ControlCenterPanel {
             let rest = self.rest_shape(tile);
             c.ox = base_ox + shape.center[0] - rest.center[0];
             c.oy = base_oy + shape.center[1] - rest.center[1] + shape.rise;
+            if let Some(clip) = c.clip
+                && !self
+                    .tile_px(tile)
+                    .0
+                    .inflate(cull_pad)
+                    .intersects_clip(c.ox, c.oy, clip)
+            {
+                continue;
+            }
             c.ink = shape.ink;
             match tile {
                 // A PC without Wi-Fi shows its wired connection instead.
@@ -3481,13 +3947,25 @@ impl GlassPanelController for ControlCenterPanel {
                     ),
                     accent,
                 ),
-                CcTile::Wifi => self.draw_toggle(
-                    c,
-                    tile,
-                    ToggleGlyph::Symbol(PanelGlyph::Wifi),
-                    (strings.wifi_title, wifi_sub),
-                    accent,
-                ),
+                CcTile::Wifi => {
+                    let wifi_sub = if !self.state.wifi_enabled && self.state.ethernet_connected {
+                        // Wi-Fi off, but the PC is online over its cable.
+                        strings.ethernet_connected
+                    } else if !self.state.wifi_enabled {
+                        strings.off_label
+                    } else if self.state.wifi_label.is_empty() {
+                        strings.on_label
+                    } else {
+                        self.state.wifi_label.as_str()
+                    };
+                    self.draw_toggle(
+                        c,
+                        tile,
+                        ToggleGlyph::Symbol(PanelGlyph::Wifi),
+                        (strings.wifi_title, wifi_sub),
+                        accent,
+                    );
+                }
                 CcTile::Bluetooth => self.draw_toggle(
                     c,
                     tile,
@@ -3618,6 +4096,20 @@ impl GlassPanelController for ControlCenterPanel {
 
     fn on_drag(&mut self, lx: f32, _ly: f32) -> bool {
         self.apply_slider_at(lx)
+    }
+
+    fn drag_dirty(&mut self, lx: f32, _ly: f32) -> ContentDirty {
+        if !self.apply_slider_at(lx) {
+            return ContentDirty::None;
+        }
+        let pad = 10.0 * self.scale;
+        match self.dragging_slider {
+            DragSlider::Brightness => {
+                ContentDirty::Rect(self.tile_px(CcTile::Display).0.inflate(pad))
+            }
+            DragSlider::Volume => ContentDirty::Rect(self.tile_px(CcTile::Sound).0.inflate(pad)),
+            DragSlider::None => ContentDirty::All,
+        }
     }
 
     fn on_drag_end(&mut self) {
@@ -4325,6 +4817,69 @@ impl GlassPanelController for ClockCalendarPanel {
         }
     }
 
+    fn animate_dirty(&mut self, dt: f32) -> ContentDirty {
+        let was_pouring = !matches!(self.pour.flow, CardFlow::Rest);
+        let before_any_ink = was_pouring
+            && (0..Self::BANDS).any(|band| {
+                let order = band as f32 / (Self::BANDS - 1) as f32;
+                self.pour.content(order, self.scale).0 > 0.003
+            });
+        let before_pages = self.pages.len() > 1 || self.pages.iter().any(|p| p.slide.is_moving());
+        let before_roll = self.roll;
+        let before_today_pop = self.today_pop.value;
+        let before_buttons = self
+            .buttons
+            .map(|m| (m.hover.value, m.press.value, m.pop.value));
+
+        self.animate(dt);
+
+        let now_pouring = !matches!(self.pour.flow, CardFlow::Rest);
+        if was_pouring || now_pouring {
+            let after_any_ink = (0..Self::BANDS).any(|band| {
+                let order = band as f32 / (Self::BANDS - 1) as f32;
+                self.pour.content(order, self.scale).0 > 0.003
+            });
+            return if !before_any_ink && !after_any_ink {
+                ContentDirty::None
+            } else {
+                ContentDirty::All
+            };
+        }
+
+        let moved = |a: f32, b: f32| (a - b).abs() > 1e-6;
+        let now_pages = self.pages.len() > 1 || self.pages.iter().any(|p| p.slide.is_moving());
+        if before_pages || now_pages || moved(before_today_pop, self.today_pop.value) {
+            return ContentDirty::All;
+        }
+
+        let s = self.scale;
+        let pad = Self::PAD * s;
+        let inner_w = Self::inner_w() * s;
+        let mut dirty = ContentDirty::None;
+        if moved(before_roll, self.roll) {
+            // Strictly covers `draw_clock`'s clip band (`[pad + 2.5*s, pad + 20.5*s]`) without
+            // overlapping Band 1 (`pad + 26.0*s`).
+            dirty = dirty.merge(ContentDirty::Rect(UiRect::new(
+                pad - 2.0 * s,
+                pad + 1.0 * s,
+                inner_w + 4.0 * s,
+                21.0 * s,
+            )));
+        }
+        for button in CalButton::ALL {
+            let i = button as usize;
+            let (bh, bpr, bp) = before_buttons[i];
+            let m = self.buttons[i];
+            if moved(bh, m.hover.value) || moved(bpr, m.press.value) || moved(bp, m.pop.value) {
+                // `14.0 * s` covers the `12.0 * s` arrow kick nudge and rounded highlight glow.
+                dirty = dirty.merge(ContentDirty::Rect(
+                    self.button_rect(button).inflate(14.0 * s),
+                ));
+            }
+        }
+        dirty
+    }
+
     fn is_animating(&self) -> bool {
         self.pour.is_moving()
             || self.pages.len() > 1
@@ -4342,11 +4897,16 @@ impl GlassPanelController for ClockCalendarPanel {
         let inner_w = Self::inner_w() * s;
         let base_oy = c.oy;
 
+        let band_visible = |c: &PanelCanvas<'_>, y0: f32, y1: f32| {
+            c.clip
+                .is_none_or(|clip| c.oy + y0 < clip[3] && c.oy + y1 > clip[1])
+        };
+
         // The live clock and today's date.
-        if self.enter_band(c, base_oy, 0) {
+        if self.enter_band(c, base_oy, 0) && band_visible(c, pad - 2.0 * s, pad + 26.0 * s) {
             self.draw_clock(c, UiRect::new(pad, pad - 2.0 * s, inner_w, 28.0 * s));
         }
-        if self.enter_band(c, base_oy, 1) {
+        if self.enter_band(c, base_oy, 1) && band_visible(c, pad + 26.0 * s, pad + 44.0 * s) {
             let heading = format_calendar_heading(
                 self.now.month,
                 self.now.day,
@@ -4365,7 +4925,7 @@ impl GlassPanelController for ClockCalendarPanel {
 
         // The month, turning, and its ‹ Today › buttons.
         let nav_y = Self::NAV_Y * s;
-        if self.enter_band(c, base_oy, 2) {
+        if self.enter_band(c, base_oy, 2) && band_visible(c, pad + 48.0 * s, nav_y + 30.0 * s) {
             c.draw_divider(pad, pad + inner_w, pad + 50.0 * s);
             let prev = self.button_rect(CalButton::Previous);
             let title = UiRect::new(pad, nav_y, prev.x - pad - 4.0 * s, 24.0 * s);
@@ -4417,8 +4977,8 @@ impl GlassPanelController for ClockCalendarPanel {
 
         // The weekdays' letters.
         let col_w = inner_w / 7.0;
-        if self.enter_band(c, base_oy, 3) {
-            let wd_y = Self::WEEKDAYS_Y * s;
+        let wd_y = Self::WEEKDAYS_Y * s;
+        if self.enter_band(c, base_oy, 3) && band_visible(c, wd_y - 2.0 * s, wd_y + 20.0 * s) {
             for (col, letter) in strings.weekdays_letter.iter().enumerate() {
                 c.draw_text(
                     letter,
@@ -4432,55 +4992,65 @@ impl GlassPanelController for ClockCalendarPanel {
         }
 
         // Six weeks of each month on the page, sliding under the grid's edges as it turns.
-        let today = (self.now.year, self.now.month, self.now.day);
-        let months: Vec<(MonthPage, CalendarMonth)> = self
-            .pages
-            .iter()
-            .map(|p| (*p, CalendarMonth::build(p.year, p.month, today)))
-            .collect();
         let (grid_y, row_h) = (Self::GRID_Y * s, Self::ROW_H * s);
-        let pop = 1.0 + 0.4 * self.today_pop.value;
-        for row in 0..6 {
-            if !self.enter_band(c, base_oy, 4 + row) {
-                continue;
-            }
-            let y = grid_y + row as f32 * row_h;
-            let (text_rgb, muted_rgb, accent) = (c.text_rgb(), c.muted_rgb(), c.accent_rgb());
-            c.clipped(UiRect::new(pad, y - row_h, inner_w, row_h * 3.0), |c| {
-                for (page, cal) in &months {
-                    let a = page.grid_alpha();
-                    if a <= 0.003 {
-                        continue;
-                    }
-                    let dx = page.slide.value * Self::GRID_SHIFT * s;
-                    for col in 0..7 {
-                        let cell = cal.cells[row * 7 + col];
-                        let r = UiRect::new(pad + col as f32 * col_w + dx, y, col_w, row_h);
-                        if cell.is_today {
-                            c.fill_circle(r.cx(), r.cy(), 11.0 * s * pop, accent, 0.94 * a);
-                        }
-                        let (fg, alpha) = if cell.is_today {
-                            ((255, 255, 255), 0.96)
-                        } else if cell.in_current_month {
-                            (text_rgb, 0.96)
-                        } else {
-                            (muted_rgb, 0.45)
-                        };
-                        c.draw_text(
-                            &cell.day.to_string(),
-                            r,
-                            if cell.is_today {
-                                FontRole::Semibold
-                            } else {
-                                FontRole::Small
-                            },
-                            TextAlign::Center,
-                            fg,
-                            alpha * a,
-                        );
-                    }
+        let grid_visible = c.clip.is_none_or(|clip| {
+            let top = base_oy + grid_y - row_h;
+            let bot = base_oy + grid_y + 7.0 * row_h + CardPour::INK_RISE * s;
+            top < clip[3] && bot > clip[1]
+        });
+        if grid_visible {
+            let today = (self.now.year, self.now.month, self.now.day);
+            let months: Vec<(MonthPage, CalendarMonth)> = self
+                .pages
+                .iter()
+                .map(|p| (*p, CalendarMonth::build(p.year, p.month, today)))
+                .collect();
+            let pop = 1.0 + 0.4 * self.today_pop.value;
+            for row in 0..6 {
+                if !self.enter_band(c, base_oy, 4 + row) {
+                    continue;
                 }
-            });
+                let y = grid_y + row as f32 * row_h;
+                if !band_visible(c, y - row_h, y + row_h * 2.0) {
+                    continue;
+                }
+                let (text_rgb, muted_rgb, accent) = (c.text_rgb(), c.muted_rgb(), c.accent_rgb());
+                c.clipped(UiRect::new(pad, y - row_h, inner_w, row_h * 3.0), |c| {
+                    for (page, cal) in &months {
+                        let a = page.grid_alpha();
+                        if a <= 0.003 {
+                            continue;
+                        }
+                        let dx = page.slide.value * Self::GRID_SHIFT * s;
+                        for col in 0..7 {
+                            let cell = cal.cells[row * 7 + col];
+                            let r = UiRect::new(pad + col as f32 * col_w + dx, y, col_w, row_h);
+                            if cell.is_today {
+                                c.fill_circle(r.cx(), r.cy(), 11.0 * s * pop, accent, 0.94 * a);
+                            }
+                            let (fg, alpha) = if cell.is_today {
+                                ((255, 255, 255), 0.96)
+                            } else if cell.in_current_month {
+                                (text_rgb, 0.96)
+                            } else {
+                                (muted_rgb, 0.45)
+                            };
+                            c.draw_text(
+                                &cell.day.to_string(),
+                                r,
+                                if cell.is_today {
+                                    FontRole::Semibold
+                                } else {
+                                    FontRole::Small
+                                },
+                                TextAlign::Center,
+                                fg,
+                                alpha * a,
+                            );
+                        }
+                    }
+                });
+            }
         }
 
         // Notifications, and Date & Time Settings.
@@ -4489,7 +5059,9 @@ impl GlassPanelController for ClockCalendarPanel {
             // A menu item like the one above it, as macOS's "Date & Time Settings…".
             (11, CalButton::DateSettings, strings.open_calendar_settings),
         ] {
-            if !self.enter_band(c, base_oy, band) {
+            if !self.enter_band(c, base_oy, band)
+                || !band_visible(c, Self::FOOT_Y * s - 2.0 * s, Self::HEIGHT * s)
+            {
                 continue;
             }
             if button == CalButton::Notifications {
@@ -7154,5 +7726,225 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Helper that draws a panel offscreen into a `w x h` buffer with optional card-local partial
+    /// dirty-rect clear + clip (mirroring `PanelRuntime::draw_content_region` on the shader path).
+    fn draw_panel_offscreen(
+        panel: &mut dyn GlassPanelController,
+        buf: &mut [u32],
+        (w, h): (usize, usize),
+        (ox, oy): (f32, f32),
+        scale: f32,
+        dark: bool,
+        dirty: Option<UiRect>,
+    ) {
+        let mut fonts = PanelFonts::new(scale);
+        let clip = if let Some(r) = dirty {
+            let x0 = ((ox + r.x).floor() as i32).clamp(0, w as i32);
+            let y0 = ((oy + r.y).floor() as i32).clamp(0, h as i32);
+            let x1 = ((ox + r.right()).ceil() as i32).clamp(0, w as i32);
+            let y1 = ((oy + r.bottom()).ceil() as i32).clamp(0, h as i32);
+            for py in y0 as usize..y1 as usize {
+                buf[py * w + x0 as usize..py * w + x1 as usize].fill(0);
+            }
+            Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
+        } else {
+            buf.fill(0);
+            None
+        };
+        let mut canvas = PanelCanvas {
+            buf,
+            w,
+            h,
+            ox,
+            oy,
+            scale,
+            dark,
+            fonts: &mut fonts,
+            accent: (10, 132, 255),
+            ink: 1.0,
+            clip,
+            hot: Vec::new(),
+        };
+        panel.draw(&mut canvas, None);
+    }
+
+    #[test]
+    fn control_center_pure_gpu_hover_and_opening_droplet_skip_cpu_redraw() {
+        let mut state = sample_control_center();
+        state.wifi_enabled = true;
+        let mut panel = ControlCenterPanel::new(state, DockThemeMode::Dark, 0, Language::default());
+        panel.scale = 1.5;
+        panel.on_open(true, (1000, 40));
+
+        // While the droplet expands before content starts fading in (`ink == 0`), CPU draw is skipped.
+        assert_eq!(panel.animate_dirty(FRAME), ContentDirty::None);
+        assert_eq!(panel.animate_dirty(FRAME), ContentDirty::None);
+
+        // Settle at rest.
+        settle(&mut panel);
+        assert!(!panel.is_animating());
+
+        // Hovering Media tile background (away from Prev/Play/Next buttons) only lifts GPU GlassTile.
+        let (media_r, _) = panel.tile_px(CcTile::Media);
+        panel.on_hover(Some((media_r.x + 8.0, media_r.y + 8.0)));
+        assert!(panel.is_animating());
+        assert_eq!(panel.animate_dirty(FRAME), ContentDirty::None);
+
+        // Hovering an already-ON toggle tile (Wi-Fi) also only lifts GPU GlassTile.
+        let (wifi_r, _) = panel.tile_px(CcTile::Wifi);
+        panel.on_hover(Some((wifi_r.cx(), wifi_r.cy())));
+        assert!(panel.is_animating());
+        assert_eq!(panel.animate_dirty(FRAME), ContentDirty::None);
+
+        // Hovering Display tile outside the slider track only lifts GPU GlassTile.
+        let (disp_r, _) = panel.tile_px(CcTile::Display);
+        panel.on_hover(Some((disp_r.x + 8.0, disp_r.y + 8.0)));
+        assert!(panel.is_animating());
+        assert_eq!(panel.animate_dirty(FRAME), ContentDirty::None);
+    }
+
+    #[test]
+    fn control_center_partial_redraw_matches_full_redraw_pixel_for_pixel() {
+        let scale = 1.5f32;
+        let mut state = sample_control_center();
+        state.media.active = true;
+        state.media.title = "Night Drive".to_string();
+        state.media.artist = "Synth".to_string();
+        state.media.thumbnail = Some(IconBitmap::new(
+            160,
+            160,
+            (0..160 * 160)
+                .map(|i| {
+                    let x = (i % 160) as u8;
+                    let y = (i / 160) as u8;
+                    premul_argb(x.wrapping_add(60), y.wrapping_add(40), 200, 255)
+                })
+                .collect(),
+        ));
+        let mut panel = ControlCenterPanel::new(state, DockThemeMode::Dark, 0, Language::default());
+        panel.scale = scale;
+
+        let (dw, dh) = panel.size_dip();
+        let pad = (28.0 * scale).round();
+        let w = (dw * scale).round() as usize + pad as usize * 2;
+        let h = (dh * scale).round() as usize + pad as usize * 2;
+        let mut partial_buf = vec![0u32; w * h];
+        let mut full_buf = vec![0u32; w * h];
+
+        // Initial full draw populates `cover_cache`.
+        draw_panel_offscreen(&mut panel, &mut partial_buf, (w, h), (pad, pad), scale, true, None);
+        assert!(panel.cover_cache.is_some());
+        let cover_ptr = panel.cover_cache.as_ref().unwrap().pixels.as_ptr();
+
+        // Animate only the Sound slider & Mute hover (leaves Media, Display & 4 toggles untouched).
+        panel.volume_shown.target = 0.25;
+        panel.volume_grow.target = 1.0;
+        let mute = panel.button_rect(CcButton::Mute);
+        panel.on_hover(Some((mute.cx(), mute.cy())));
+        let dirty = panel.animate_dirty(FRAME);
+        let ContentDirty::Rect(rect) = dirty else {
+            panic!("expected partial dirty rect for Sound animation, got {dirty:?}");
+        };
+        assert!(
+            rect.w * rect.h < (dw * scale) * (dh * scale) * 0.45,
+            "dirty rect should cover only Sound module: {rect:?}"
+        );
+
+        draw_panel_offscreen(
+            &mut panel,
+            &mut partial_buf,
+            (w, h),
+            (pad, pad),
+            scale,
+            true,
+            Some(rect),
+        );
+        draw_panel_offscreen(&mut panel, &mut full_buf, (w, h), (pad, pad), scale, true, None);
+        assert_eq!(
+            partial_buf, full_buf,
+            "partial Sound redraw must match full Control Center redraw pixel-for-pixel"
+        );
+        // Cover art stayed cached without reallocating across draws.
+        assert_eq!(panel.cover_cache.as_ref().unwrap().pixels.as_ptr(), cover_ptr);
+    }
+
+    #[test]
+    fn clock_calendar_rolling_second_partial_redraw_matches_full_redraw_pixel_for_pixel() {
+        let scale = 1.5f32;
+        // Opening droplet with `ink == 0` skips CPU draw.
+        let mut opening = calendar_from_clock(250.0, scale, true);
+        assert_eq!(opening.animate_dirty(FRAME), ContentDirty::None);
+
+        // At rest, rolling 1 second dirties only Band 0 (clock line) and matches full redraw exactly.
+        let mut panel = calendar_from_clock(250.0, scale, false);
+        let (dw, dh) = panel.size_dip();
+        let pad = (28.0 * scale).round();
+        let w = (dw * scale).round() as usize + pad as usize * 2;
+        let h = (dh * scale).round() as usize + pad as usize * 2;
+        let mut partial_buf = vec![0u32; w * h];
+        let mut full_buf = vec![0u32; w * h];
+
+        draw_panel_offscreen(&mut panel, &mut partial_buf, (w, h), (pad, pad), scale, false, None);
+        assert!(panel.tick(clock_at(2026, 12, 8, 9, 41, 8)));
+
+        for _ in 0..4 {
+            let dirty = panel.animate_dirty(FRAME);
+            let ContentDirty::Rect(rect) = dirty else {
+                panic!("expected clock-band partial dirty rect, got {dirty:?}");
+            };
+            assert!(
+                rect.w * rect.h < (dw * scale) * (dh * scale) * 0.15,
+                "rolling second dirty rect should stay tiny: {rect:?}"
+            );
+            draw_panel_offscreen(
+                &mut panel,
+                &mut partial_buf,
+                (w, h),
+                (pad, pad),
+                scale,
+                false,
+                Some(rect),
+            );
+            draw_panel_offscreen(&mut panel, &mut full_buf, (w, h), (pad, pad), scale, false, None);
+            assert_eq!(
+                partial_buf, full_buf,
+                "partial clock-roll redraw must match full calendar redraw pixel-for-pixel"
+            );
+        }
+    }
+
+    #[test]
+    fn prebaked_cover_art_rounds_corners_and_respects_ink_alpha() {
+        let src = IconBitmap::new(160, 160, vec![premul_argb(200, 120, 80, 255); 160 * 160]);
+        let baked = prebake_rounded_bitmap(&src, 69, 69, 16.5);
+        assert_eq!(baked.len(), 69 * 69);
+        // Corner pixel is clipped transparent; center pixel is opaque.
+        assert_eq!(baked[0] >> 24, 0);
+        assert_eq!(baked[34 * 69 + 34] >> 24, 255);
+
+        let mut buf = vec![0u32; 80 * 80];
+        let mut fonts = PanelFonts::new(1.0);
+        let mut canvas = PanelCanvas {
+            buf: &mut buf,
+            w: 80,
+            h: 80,
+            ox: 5.0,
+            oy: 5.0,
+            scale: 1.0,
+            dark: true,
+            fonts: &mut fonts,
+            accent: (10, 132, 255),
+            ink: 0.5,
+            clip: None,
+            hot: Vec::new(),
+        };
+        canvas.blit_premul_rect(&baked, 69, 69, UiRect::new(0.0, 0.0, 69.0, 69.0));
+        let center_a = buf[(5 + 34) * 80 + (5 + 34)] >> 24;
+        assert!(
+            (126..=129).contains(&center_a),
+            "expected ~50% alpha at ink=0.5, got {center_a}"
+        );
     }
 }
