@@ -191,6 +191,11 @@ impl SharedCrop {
         &self.texture
     }
 
+    /// Render target view when created with `bind_rt = true`.
+    pub(crate) fn rtv(&self) -> Option<&ID3D11RenderTargetView> {
+        self.rtv.as_ref()
+    }
+
     /// The keyed mutex both devices take (key 0) around a write or a read (`CropLock`).
     pub(crate) fn mutex(&self) -> &IDXGIKeyedMutex {
         &self.mutex
@@ -572,6 +577,15 @@ impl CaptureClient {
 
 pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
 
+/// One strip of the window-animation overlay packed into [`OverlayFeed::crop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OverlayFeedPart {
+    /// Where this strip sits on screen (physical px).
+    pub(crate) rect: ScreenRect,
+    /// Top-left texel of this strip inside [`OverlayFeed::crop`].
+    pub(crate) dst: (u32, u32),
+}
+
 /// A frame of the window-animation overlay handed to the capture (`CaptureSource::feed_overlay`).
 /// The overlay is left out of DWM's shared visual, which takes in a window shown or moved only
 /// when it is rebuilt, and each rebuild stalls the crops ~100 ms: more than half an activation,
@@ -580,11 +594,59 @@ pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
 #[derive(Clone)]
 pub(crate) struct OverlayFeed {
     /// The overlay's frame, written on the overlay's device under the crop's keyed mutex.
+    /// Packed vertically with only the strips in `parts`.
     pub(crate) crop: Arc<SharedCrop>,
-    /// Where the crop's texel (0, 0) is on screen.
-    pub(crate) origin: (i32, i32),
-    /// The parts written for this frame (screen px): where the crops are on the overlay.
-    pub(crate) rects: Vec<ScreenRect>,
+    /// The parts written for this frame (screen px + packed destination offset in `crop`).
+    pub(crate) parts: Vec<OverlayFeedPart>,
+}
+
+pub(crate) type SnapshotResult = Option<(Arc<SharedCrop>, ScreenRect)>;
+
+/// One-shot synchronous reply channel for [`CaptureSource::snapshot_rect`].
+pub(crate) struct SnapshotReply {
+    done: Mutex<Option<SnapshotResult>>,
+    cv: Condvar,
+}
+
+impl SnapshotReply {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn complete(&self, value: SnapshotResult) {
+        if let Ok(mut guard) = self.done.lock()
+            && guard.is_none()
+        {
+            *guard = Some(value);
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> SnapshotResult {
+        let Ok(mut guard) = self.done.lock() else {
+            return None;
+        };
+        let deadline = Instant::now() + timeout;
+        while guard.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let Ok((next, _)) = self.cv.wait_timeout(guard, remaining) else {
+                return None;
+            };
+            guard = next;
+        }
+        guard.take().flatten()
+    }
+}
+
+pub(crate) struct SnapshotRequest {
+    pub(crate) rect: ScreenRect,
+    pub(crate) reply: Arc<SnapshotReply>,
 }
 
 pub(crate) struct State {
@@ -604,6 +666,8 @@ pub(crate) struct State {
     pub(crate) overlay_feed: Option<OverlayFeed>,
     /// Bumped by every frame handed over and by the feed's end.
     pub(crate) overlay_feed_serial: u64,
+    /// Optional one-shot GPU desktop snapshot request (`CaptureSource::snapshot_rect`).
+    pub(crate) pending_snapshot: Option<SnapshotRequest>,
 }
 
 impl State {
@@ -619,6 +683,7 @@ impl State {
             committed_transient_epoch: 0,
             overlay_feed: None,
             overlay_feed_serial: 0,
+            pending_snapshot: None,
         }
     }
 
@@ -731,14 +796,9 @@ impl CaptureSource {
     }
 
     /// Hands the window-animation overlay's newest frame to the capture, which draws it over the
-    /// desktop in every crop it reaches (`OverlayFeed`). `rects` are the parts written. Only the
-    /// shared-visual backend takes it: Desktop Duplication sees the overlay on screen.
-    pub(crate) fn feed_overlay(
-        &self,
-        crop: &Arc<SharedCrop>,
-        origin: (i32, i32),
-        rects: Vec<ScreenRect>,
-    ) {
+    /// desktop in every crop it reaches (`OverlayFeed`). `parts` are the strips packed in `crop`.
+    /// Only the shared-visual backend takes it: Desktop Duplication sees the overlay on screen.
+    pub(crate) fn feed_overlay(&self, crop: &Arc<SharedCrop>, parts: Vec<OverlayFeedPart>) {
         if self.0.backend != CaptureBackend::DwmVisual {
             return;
         }
@@ -746,13 +806,43 @@ impl CaptureSource {
         if let Ok(mut state) = shared.state.lock() {
             state.overlay_feed = Some(OverlayFeed {
                 crop: Arc::clone(crop),
-                origin,
-                rects,
+                parts,
             });
             state.overlay_feed_serial = state.overlay_feed_serial.wrapping_add(1);
             drop(state);
             shared.notify();
         }
+    }
+
+    /// Takes a one-shot GPU snapshot of `rect` from the capture's latest complete desktop frame
+    /// (DWM shared visual backend only: excludes the Dock, menu bar, and animation overlay).
+    /// Allocates a single transient `SharedCrop` without growing any `CropLane` or `CropComparison`.
+    pub(crate) fn snapshot_rect(
+        &self,
+        rect: ScreenRect,
+        wait: Duration,
+    ) -> Option<(Arc<SharedCrop>, ScreenRect)> {
+        if self.0.backend != CaptureBackend::DwmVisual || rect.is_empty() {
+            return None;
+        }
+        let reply = SnapshotReply::new();
+        let shared = &self.0.shared;
+        {
+            let Ok(mut state) = shared.state.lock() else {
+                return None;
+            };
+            if state.stop {
+                return None;
+            }
+            if let Some(prev) = state.pending_snapshot.replace(SnapshotRequest {
+                rect,
+                reply: Arc::clone(&reply),
+            }) {
+                prev.reply.complete(None);
+            }
+        }
+        shared.notify();
+        reply.wait(wait)
     }
 
     /// The overlay went: its frames leave the crops (`OverlayFeed`).
@@ -1053,6 +1143,9 @@ impl Drop for CaptureWorker {
     fn drop(&mut self) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.stop = true;
+            if let Some(pending) = state.pending_snapshot.take() {
+                pending.reply.complete(None);
+            }
             self.shared.notify();
         }
         if let Some(worker) = self.worker.take() {

@@ -57,10 +57,11 @@ use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
 use crate::window::DockWakeHandle;
 
 use capture::{
-    BackdropCapturer, CachedSnapshot, GpuTexture, LiveWindowCapture, PendingWgcSession,
-    SnapshotCache, copy_window_frame_to_gpu, create_winrt_d3d_device, extended_frame_bounds,
-    glass_crop_to_gpu, is_fullscreen_or_game, is_window_cloaked, monitor_bounds_for_hwnd,
-    monitor_bounds_for_rect, raw_window_rect, rects_on_screen, screen_crop_to_gpu,
+    BackdropCapturer, CachedSnapshot, CoverageProbe, GpuTexture, LiveWindowCapture,
+    PendingWgcSession, SnapshotCache, capture_screen_crop_gpu, copy_window_frame_to_gpu,
+    create_winrt_d3d_device, extended_frame_bounds, glass_crop_to_gpu, is_fullscreen_or_game,
+    is_window_cloaked, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
+    rects_on_screen, screen_crop_to_gpu,
 };
 use hooks::{
     AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events, foreground_maximize_change,
@@ -918,6 +919,7 @@ fn worker_main(
     capture_log("genie: worker ready");
     let mut registry = KnownWindowRegistry::new(std::process::id());
     let mut cache = SnapshotCache::default();
+    let mut coverage_probe = CoverageProbe::default();
     let pace_timer = HighResTimer::new();
     let frame_period = primary_vsync_period();
     // The clock of the display the overlay is on, if that is not DWM's, and where it was then.
@@ -1200,6 +1202,7 @@ fn worker_main(
                     &mut in_flight,
                     &mut cache,
                     &cached_hwnds,
+                    &mut coverage_probe,
                     &mut renderer,
                 ) {
                     next_frame_at = Some(Instant::now() + frame_period);
@@ -1862,6 +1865,7 @@ const DRAWN_COVERAGE: f32 = 0.02;
 /// Like [`finish_cache_refresh_now`] for a window that just showed: its first capture can come
 /// before DWM has its content (fully transparent), so frames are taken until one has something
 /// drawn, or `wait` runs out. The drawn frame goes into the cache.
+#[allow(clippy::too_many_arguments)]
 fn capture_shown_window(
     raw: isize,
     wait: Duration,
@@ -1869,6 +1873,7 @@ fn capture_shown_window(
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    coverage_probe: &mut CoverageProbe,
     renderer: &OverlayRenderer,
 ) -> ShownWindowFrame {
     let mut out = ShownWindowFrame {
@@ -1894,14 +1899,21 @@ fn capture_shown_window(
                 wait_for_frame(wake, deadline);
                 continue;
             };
-            let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) else {
-                continue;
-            };
-            out.coverage = capture::frame_coverage(&device, &context, &tex).unwrap_or(1.0);
+            // Probe the WGC surface directly using the cached 16x16 staging texture so empty
+            // frames never allocate a full mipmapped copy or run `GenerateMips`.
+            out.coverage = coverage_probe
+                .wgc_frame_coverage(&device, &context, &frame, win_rc, ext_rc)
+                .unwrap_or(1.0);
             if out.coverage < DRAWN_COVERAGE {
                 out.empty_frames += 1;
+                let _ = frame.Close();
                 continue;
             }
+            let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) else {
+                let _ = frame.Close();
+                continue;
+            };
+            let _ = frame.Close();
             let now = Instant::now();
             cache.insert(
                 raw,
@@ -3223,6 +3235,7 @@ fn show_launched_window(
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    coverage_probe: &mut CoverageProbe,
     renderer: &mut OverlayRenderer,
 ) -> bool {
     let hwnd = HWND(raw as *mut c_void);
@@ -3248,7 +3261,16 @@ fn show_launched_window(
         renderer.hide_if_idle();
         return false;
     };
-    let first = capture_shown_window(raw, launch::WINDOW_CAPTURE_WAIT, wake, in_flight, cache, cached_hwnds, renderer);
+    let first = capture_shown_window(
+        raw,
+        launch::WINDOW_CAPTURE_WAIT,
+        wake,
+        in_flight,
+        cache,
+        cached_hwnds,
+        coverage_probe,
+        renderer,
+    );
     let frame = first
         .texture
         .filter(|_| extended_frame_bounds(hwnd) == Some(window));
@@ -3305,10 +3327,9 @@ fn activate_window(
         return None;
     };
     // A window still coming forward is already in front: drop its animation before copying
-    // the screen, and take the overlay off it (a screen copy would have it in). Something else
-    // animating (a minimize) would be frozen into the copy.
+    // the screen. Something else animating (a minimize) would be frozen into the copy.
     renderer.cancel_activations();
-    if !renderer.ready_for_screen_copy() {
+    if renderer.has_active() {
         capture_log(&format!("genie: activate hwnd={raw:#x} plain: another animation is on screen"));
         on_activate();
         return None;
@@ -3333,18 +3354,42 @@ fn activate_window(
         on_activate();
         return None;
     };
-    // The screen as it is where the window is, before it moves. What sits above the overlay
-    // (the Dock) is in it too, drawn again at the same place under itself; leaving it out would
-    // show the real window there before it has repainted (occluded apps drop their content).
-    let Some(screen_tex) = screen_crop_to_gpu(renderer.dcomp().device(), target.ext_rc) else {
-        capture_log(&format!("genie: activate hwnd={raw:#x} plain: no screen copy"));
-        on_activate();
-        return None;
+    // Prefer a pure-GPU snapshot from the live DWM capture (zero GDI `BitBlt`, zero `DwmFlush`,
+    // already excludes the Dock, menu bar, and overlay). Fall back to GDI when unavailable.
+    let (screen_tex, glass_patch) = if let Some(gpu_tex) = capture_screen_crop_gpu(
+        renderer.dcomp().device(),
+        renderer.dcomp().immediate_context(),
+        renderer.glass_captures(),
+        target.ext_rc,
+        ACTIVATE_GLASS_PATCH_WAIT,
+    ) {
+        let patch = GlassPatch {
+            tex: gpu_tex.clone(),
+            rect: target.ext_rc,
+        };
+        (gpu_tex, Some(patch))
+    } else {
+        if !renderer.ready_for_screen_copy() {
+            capture_log(&format!(
+                "genie: activate hwnd={raw:#x} plain: another animation is on screen"
+            ));
+            on_activate();
+            return None;
+        }
+        // The screen as it is where the window is, before it moves. What sits above the overlay
+        // (the Dock) is in it too, drawn again at the same place under itself; leaving it out would
+        // show the real window there before it has repainted (occluded apps drop their content).
+        let Some(screen_tex) = screen_crop_to_gpu(renderer.dcomp().device(), target.ext_rc) else {
+            capture_log(&format!("genie: activate hwnd={raw:#x} plain: no screen copy"));
+            on_activate();
+            return None;
+        };
+        // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
+        // would see the real window, already in front under the overlay, at its final size: no
+        // animation in the glass. What the glass saw there before fills that part instead.
+        let glass_patch = activation_glass_patch(renderer, target.ext_rc);
+        (screen_tex, glass_patch)
     };
-    // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
-    // would see the real window, already in front under the overlay, at its final size: no
-    // animation in the glass. What the glass saw there before fills that part instead.
-    let glass_patch = activation_glass_patch(renderer, target.ext_rc);
 
     let started_at = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,

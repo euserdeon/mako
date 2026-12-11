@@ -14,14 +14,15 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 
-use crate::dock_capture::{CaptureSource, CropLock, SharedCrop, intersection};
+use crate::dock_capture::{CaptureSource, CropLock, OverlayFeedPart, SharedCrop, intersection};
 
 pub(super) struct GlassFeed {
-    /// The texture handed over: as large as the overlay's surface, each part at its place there.
+    /// Compact vertically packed atlas holding only the strips over glass crops (~350 KB–1.6 MB
+    /// instead of an 8–18 MB full-overlay texture).
     crop: Option<Arc<SharedCrop>>,
-    /// The parts copied for the frame about to be presented (screen px), for each capture with
-    /// a crop under it.
-    copied: Vec<(CaptureSource, Vec<ScreenRect>)>,
+    /// The strips copied for the frame about to be presented (screen px + atlas offset), for each
+    /// capture with a crop under the active animation.
+    copied: Vec<(CaptureSource, Vec<OverlayFeedPart>)>,
     /// The captures that have a frame of ours.
     feeding: Vec<CaptureSource>,
 }
@@ -35,38 +36,54 @@ impl GlassFeed {
         }
     }
 
-    /// Copies the parts of `frame` (the overlay's back buffer, at `bounds` on screen) where the
-    /// glass's crops are. Call it before `Present`, and `publish` after. `shown` is false while a
-    /// Genie is on the overlay: the glass gets no frame then.
+    /// Copies the parts of the overlay's back buffer (at `bounds` on screen, with non-transparent
+    /// animation content bounded by `painted`) where the glass's crops are. Call before `Present`,
+    /// and `publish` after. `shown` is false while a Genie is on the overlay: the glass gets no
+    /// frame then.
     pub(super) fn copy(
         &mut self,
         (device, context): (&ID3D11Device, &ID3D11DeviceContext),
-        frame: &ID3D11Texture2D,
+        backbuffer: impl FnOnce() -> Option<ID3D11Texture2D>,
         bounds: ScreenRect,
+        painted: Option<ScreenRect>,
         sources: &[CaptureSource],
         shown: bool,
     ) {
         self.copied.clear();
-        let mut wanted = Vec::new();
+        let mut wanted_sources = Vec::new();
+        let mut wanted_rects = Vec::new();
         for source in sources.iter().filter(|source| source.uses_dwm_visual()) {
-            let parts = feed_parts(&source.client_regions(), bounds);
-            if shown && !parts.is_empty() {
-                wanted.push((source.clone(), parts));
+            let parts = if shown {
+                feed_parts(&source.client_regions(), bounds, painted)
+            } else {
+                Vec::new()
+            };
+            if !parts.is_empty() {
+                wanted_sources.push(source.clone());
+                wanted_rects.push(parts);
             } else {
                 self.end_where(|fed| fed.same_as(source));
             }
         }
-        if wanted.is_empty() {
+        if wanted_sources.is_empty() {
             return;
         }
-        let size = (bounds.width.max(1) as u32, bounds.height.max(1) as u32);
+        let Some(frame) = backbuffer() else {
+            return;
+        };
+        let (packed_size, packed_parts) = pack_feed_parts(&wanted_rects);
         if self
             .crop
             .as_ref()
-            .is_none_or(|crop| crop.size.0 < size.0 || crop.size.1 < size.1)
+            .is_none_or(|crop| crop.size.0 < packed_size.0 || crop.size.1 < packed_size.1)
         {
+            // Keep monotonic capacity across the strips of a display so toggling between strips
+            // doesn't reallocate mid-animation; released after idle via `release()`.
+            let alloc_size = self.crop.as_ref().map_or(packed_size, |old| {
+                (old.size.0.max(packed_size.0), old.size.1.max(packed_size.1))
+            });
             // The capture opens the new one; the old one goes once it lets it go.
-            self.crop = SharedCrop::new(device, size, false).ok().map(Arc::new);
+            self.crop = SharedCrop::new(device, alloc_size, false).ok().map(Arc::new);
         }
         let Some(crop) = &self.crop else {
             return;
@@ -75,35 +92,48 @@ impl GlassFeed {
         let Ok(Some(lock)) = CropLock::acquire(crop.mutex()) else {
             return;
         };
-        for part in wanted.iter().flat_map(|(_, parts)| parts) {
-            let (x, y) = ((part.x - bounds.x) as u32, (part.y - bounds.y) as u32);
+        for part in packed_parts.iter().flatten() {
+            let (sx, sy) = (
+                (part.rect.x - bounds.x) as u32,
+                (part.rect.y - bounds.y) as u32,
+            );
             let src = D3D11_BOX {
-                left: x,
-                top: y,
+                left: sx,
+                top: sy,
                 front: 0,
-                right: x + part.width as u32,
-                bottom: y + part.height as u32,
+                right: sx + part.rect.width as u32,
+                bottom: sy + part.rect.height as u32,
                 back: 1,
             };
-            // SAFETY: `part` lies inside both `frame` and the feed (as large as the surface), and
-            // the feed's keyed mutex is held.
+            // SAFETY: `part.rect` lies inside `bounds` (the back buffer), `part.dst` +
+            // `(width, height)` lies inside `crop` (`packed_size <= crop.size`), and the feed's
+            // keyed mutex is held.
             unsafe {
-                context.CopySubresourceRegion(crop.texture(), 0, x, y, 0, frame, 0, Some(&src));
+                context.CopySubresourceRegion(
+                    crop.texture(),
+                    0,
+                    part.dst.0,
+                    part.dst.1,
+                    0,
+                    &frame,
+                    0,
+                    Some(&src),
+                );
             }
         }
         // SAFETY: Submits the copies before the keyed mutex goes to the capture.
         unsafe { context.Flush() };
         drop(lock);
-        self.copied = wanted;
+        self.copied = wanted_sources.into_iter().zip(packed_parts).collect();
     }
 
     /// Hands the frame just presented to the captures `copy` copied it for.
-    pub(super) fn publish(&mut self, bounds: ScreenRect) {
+    pub(super) fn publish(&mut self) {
         let Some(crop) = &self.crop else {
             return;
         };
         for (source, parts) in self.copied.drain(..) {
-            source.feed_overlay(crop, (bounds.x, bounds.y), parts);
+            source.feed_overlay(crop, parts);
             if !self.feeding.iter().any(|fed| fed.same_as(&source)) {
                 self.feeding.push(source);
             }
@@ -137,13 +167,51 @@ impl GlassFeed {
     }
 }
 
-/// The parts of an overlay frame at `bounds` the glass's crops need: each crop's region on it.
-pub(super) fn feed_parts(regions: &[ScreenRect], bounds: ScreenRect) -> Vec<ScreenRect> {
+/// The parts of an overlay frame at `bounds` (painted inside `painted`, if narrowed) the glass's
+/// crops need: each crop's intersecting strip on it.
+pub(super) fn feed_parts(
+    regions: &[ScreenRect],
+    bounds: ScreenRect,
+    painted: Option<ScreenRect>,
+) -> Vec<ScreenRect> {
+    let clip = match painted {
+        Some(rect) => intersection(bounds, rect),
+        None => bounds,
+    };
+    if clip.is_empty() {
+        return Vec::new();
+    }
     regions
         .iter()
-        .map(|region| intersection(*region, bounds))
+        .map(|region| intersection(*region, clip))
         .filter(|part| !part.is_empty())
         .collect()
+}
+
+/// Packs strips from all active capture sources vertically into a tight atlas so `SharedCrop`
+/// only allocates the sum of strip heights instead of the entire overlay surface.
+pub(super) fn pack_feed_parts(sources: &[Vec<ScreenRect>]) -> ((u32, u32), Vec<Vec<OverlayFeedPart>>) {
+    let mut max_w = 1u32;
+    let mut cursor_y = 0u32;
+    let mut packed = Vec::with_capacity(sources.len());
+    for parts in sources {
+        let mut out = Vec::with_capacity(parts.len());
+        for &rect in parts {
+            if rect.is_empty() {
+                continue;
+            }
+            let w = rect.width as u32;
+            let h = rect.height as u32;
+            out.push(OverlayFeedPart {
+                rect,
+                dst: (0, cursor_y),
+            });
+            max_w = max_w.max(w);
+            cursor_y = cursor_y.saturating_add(h);
+        }
+        packed.push(out);
+    }
+    ((max_w, cursor_y.max(1)), packed)
 }
 
 #[cfg(test)]
@@ -157,13 +225,33 @@ mod tests {
         let menu_bar = ScreenRect::new(0, 0, 1920, 40);
         let other_display = ScreenRect::new(-1920, 900, 800, 120);
         assert_eq!(
-            feed_parts(&[dock, menu_bar, other_display], overlay),
+            feed_parts(&[dock, menu_bar, other_display], overlay, None),
             vec![dock, ScreenRect::new(0, 28, 1920, 12)],
             "the Dock whole, the menu bar's strip over the overlay, nothing off it"
         );
         assert!(
-            feed_parts(&[], overlay).is_empty(),
+            feed_parts(&[], overlay, None).is_empty(),
             "no crop, nothing to copy"
         );
+        // A centered window that touches neither the Dock nor the menu bar needs zero feed strips.
+        let middle_window = ScreenRect::new(300, 200, 900, 600);
+        assert!(
+            feed_parts(&[dock, menu_bar], overlay, Some(middle_window)).is_empty(),
+            "animations clear of glass must skip feed copies completely"
+        );
+    }
+
+    #[test]
+    fn pack_feed_parts_shrinks_atlas_far_below_full_overlay() {
+        let dock_a = ScreenRect::new(600, 940, 720, 140);
+        let bar_a = ScreenRect::new(0, 0, 1920, 28);
+        let dock_b = ScreenRect::new(-1500, 960, 700, 120);
+        let ((w, h), packed) = pack_feed_parts(&[vec![dock_a, bar_a], vec![dock_b]]);
+        assert_eq!((w, h), (1920, 140 + 28 + 120));
+        assert_eq!(packed[0][0], OverlayFeedPart { rect: dock_a, dst: (0, 0) });
+        assert_eq!(packed[0][1], OverlayFeedPart { rect: bar_a, dst: (0, 140) });
+        assert_eq!(packed[1][0], OverlayFeedPart { rect: dock_b, dst: (0, 168) });
+        // Packed VRAM (~2.2 MB) vs dual-monitor 3840x1174 full-overlay (~18 MB).
+        assert!((w as usize) * (h as usize) * 4 < 3 * 1024 * 1024);
     }
 }

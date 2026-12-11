@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
     D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
     D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CULL_NONE,
-    D3D11_FILL_SOLID, D3D11_FILTER_ANISOTROPIC, D3D11_INPUT_ELEMENT_DESC,
+    D3D11_FILL_SOLID, D3D11_FILTER_ANISOTROPIC, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_INPUT_ELEMENT_DESC,
     D3D11_INPUT_PER_VERTEX_DATA, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
     D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
@@ -151,6 +152,48 @@ impl AnimKind {
             Self::ScaleActivate => Duration::from_millis(200),
         }
     }
+
+    /// Only the two Genie modes curve the mesh; every `Scale*` mode transforms a flat rectangle
+    /// and draws identically with a 2-triangle strip and linear filtering.
+    pub(crate) const fn uses_curved_mesh(self) -> bool {
+        matches!(self, Self::GenieMinimize | Self::GenieRestore)
+    }
+}
+
+/// Whether Pass 2 (the window mesh) contributes any visible alpha at `progress`.
+pub(crate) fn anim_mesh_visible(kind: AnimKind, progress: f32, hold: Option<HoldWatch>) -> bool {
+    if hold == Some(HoldWatch::Launch) {
+        return false;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    match kind {
+        AnimKind::ScaleActivate | AnimKind::ScaleOpen | AnimKind::GenieRestore => p > 0.0,
+        AnimKind::ScaleClose => p < 1.0,
+        AnimKind::GenieMinimize | AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize => true,
+    }
+}
+
+/// Conservative screen bounds of non-transparent pixels drawn by `anim` (4 px pad for edge AA).
+fn anim_painted_bounds(anim: &ActiveAnimation) -> Option<ScreenRect> {
+    let mut bounds: Option<ScreenRect> = None;
+    let mut include = |r: ScreenRect, pad: i32| {
+        if r.is_empty() {
+            return;
+        }
+        let padded = ScreenRect::new(r.x - pad, r.y - pad, r.width + pad * 2, r.height + pad * 2);
+        bounds = Some(match bounds {
+            None => padded,
+            Some(acc) => union_screen_rects(acc, padded),
+        });
+    };
+    if anim.backdrop_tex.is_some() {
+        include(anim.backdrop_rect, 2);
+    }
+    if anim.hold.map(|h| h.watch) != Some(HoldWatch::Launch) {
+        include(anim.src_rect, 4);
+        include(anim.dst_rect, 4);
+    }
+    bounds
 }
 
 /// What the Dock's glass saw behind itself before a window came forward (`ScaleActivate`), from
@@ -481,9 +524,11 @@ pub(crate) struct GpuAnimPipeline {
     input_layout: ID3D11InputLayout,
     mesh_vb: ID3D11Buffer,
     mesh_ib: ID3D11Buffer,
+    quad_vb: ID3D11Buffer,
     cb: ID3D11Buffer,
     blend_premul: ID3D11BlendState,
     sampler: ID3D11SamplerState,
+    sampler_linear: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
     /// Each Dock's glass on screen, kept clear of screen copies (`hole_rect`).
     pub(crate) shell_glass: Vec<ScreenRect>,
@@ -529,8 +574,12 @@ impl GpuAnimPipeline {
             }
         }
 
-        let (mut mesh_vb, mut mesh_ib, mut cb) = (None, None, None);
-        let (mut blend_premul, mut sampler, mut rasterizer) = (None, None, None);
+        // 4-vertex strip for flat `Scale*` animations (2 triangles instead of 8,192).
+        let quad_verts: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+
+        let (mut mesh_vb, mut mesh_ib, mut quad_vb, mut cb) = (None, None, None, None);
+        let (mut blend_premul, mut sampler, mut sampler_linear, mut rasterizer) =
+            (None, None, None, None);
 
         // SAFETY: All descriptors and static vertex/index buffers are valid for device creation.
         unsafe {
@@ -565,6 +614,19 @@ impl GpuAnimPipeline {
                     ..Default::default()
                 }),
                 Some(&mut mesh_ib),
+            )?;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: (quad_verts.len() * size_of::<[f32; 2]>()) as u32,
+                    Usage: D3D11_USAGE_IMMUTABLE,
+                    BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                Some(&D3D11_SUBRESOURCE_DATA {
+                    pSysMem: quad_verts.as_ptr().cast(),
+                    ..Default::default()
+                }),
+                Some(&mut quad_vb),
             )?;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
@@ -604,6 +666,19 @@ impl GpuAnimPipeline {
             };
             device.CreateSamplerState(&samp_desc, Some(&mut sampler))?;
 
+            // Lightweight linear sampler for flat `Scale*` quads and backdrops.
+            let linear_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxAnisotropy: 1,
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            device.CreateSamplerState(&linear_desc, Some(&mut sampler_linear))?;
+
             let rast_desc = D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: D3D11_CULL_NONE,
@@ -621,9 +696,11 @@ impl GpuAnimPipeline {
             input_layout: input_layout.ok_or(E_FAIL)?,
             mesh_vb: mesh_vb.ok_or(E_FAIL)?,
             mesh_ib: mesh_ib.ok_or(E_FAIL)?,
+            quad_vb: quad_vb.ok_or(E_FAIL)?,
             cb: cb.ok_or(E_FAIL)?,
             blend_premul: blend_premul.ok_or(E_FAIL)?,
             sampler: sampler.ok_or(E_FAIL)?,
+            sampler_linear: sampler_linear.ok_or(E_FAIL)?,
             rasterizer: rasterizer.ok_or(E_FAIL)?,
             shell_glass: Vec::new(),
         })
@@ -638,9 +715,22 @@ impl GpuAnimPipeline {
         progress: f32,
         now: Instant,
     ) {
+        let draw_backdrop = anim.backdrop_tex.is_some() && !anim.backdrop_rect.is_empty();
+        let draw_mesh = anim_mesh_visible(anim.kind, progress, anim.hold.map(|h| h.watch));
+        if !draw_backdrop && !draw_mesh {
+            return;
+        }
+
         let w = overlay_bounds.width.max(1) as f32;
         let h = overlay_bounds.height.max(1) as f32;
         let entry_y = compute_genie_entry_y(anim.dst_rect);
+
+        // When the backdrop was taken from DWM's Dock-free capture (`CaptureSource::snapshot_rect`),
+        // `glass_patch` points at the same texture over `backdrop_rect`: skip punching a hole.
+        let backdrop_already_dock_free = anim.glass_patch.as_ref().is_some_and(|p| {
+            p.rect == anim.backdrop_rect
+                && anim.backdrop_tex.as_ref().is_some_and(|bg| bg.srv == p.tex.srv)
+        });
 
         // The mesh spans the whole texture, edge to edge. Pulling the UVs in by half a texel
         // (as a clamp guard) shifts every sample by up to half a texel toward the centre, which
@@ -700,21 +790,29 @@ impl GpuAnimPipeline {
             // A screen copy has the Dock in it, which sits above the overlay: drawn there, the
             // Dock's glass (which sees the overlay) would show a copy of the Dock behind itself.
             // Left out, it sees what is really behind it.
-            hole_rect: match hole_in_copy(self.shell_glass.iter().copied(), anim.backdrop_rect) {
-                Some((_, h)) if anim.kind == AnimKind::ScaleActivate => {
-                    [h.x as f32, h.y as f32, h.width as f32, h.height as f32]
+            hole_rect: if backdrop_already_dock_free {
+                [0.0; 4]
+            } else {
+                match hole_in_copy(self.shell_glass.iter().copied(), anim.backdrop_rect) {
+                    Some((_, h)) if anim.kind == AnimKind::ScaleActivate => {
+                        [h.x as f32, h.y as f32, h.width as f32, h.height as f32]
+                    }
+                    _ => [0.0; 4],
                 }
-                _ => [0.0; 4],
             },
             // The hole shows what the glass saw there before, when it was copied in time.
-            patch_rect: match &anim.glass_patch {
-                Some(p) if anim.kind == AnimKind::ScaleActivate && !p.rect.is_empty() => [
-                    p.rect.x as f32,
-                    p.rect.y as f32,
-                    p.rect.width as f32,
-                    p.rect.height as f32,
-                ],
-                _ => [0.0; 4],
+            patch_rect: if backdrop_already_dock_free {
+                [0.0; 4]
+            } else {
+                match &anim.glass_patch {
+                    Some(p) if anim.kind == AnimKind::ScaleActivate && !p.rect.is_empty() => [
+                        p.rect.x as f32,
+                        p.rect.y as f32,
+                        p.rect.width as f32,
+                        p.rect.height as f32,
+                    ],
+                    _ => [0.0; 4],
+                }
             },
         };
 
@@ -741,12 +839,12 @@ impl GpuAnimPipeline {
             context.RSSetState(&self.rasterizer);
             context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             context.OMSetBlendState(&self.blend_premul, None, 0xFFFF_FFFF);
-            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            // Pass 1 (Maximize only): opaque backdrop patch covering real window behind overlay.
+            // Pass 1 (Open / Maximize / Activate): opaque backdrop patch behind the animating window.
             if let Some(bg) = &anim.backdrop_tex
                 && !anim.backdrop_rect.is_empty()
             {
+                context.PSSetSamplers(0, Some(&[Some(self.sampler_linear.clone())]));
                 context.IASetInputLayout(None);
                 context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                 context.VSSetShader(&self.backdrop_vs, None);
@@ -758,37 +856,57 @@ impl GpuAnimPipeline {
                     2,
                     Some(&[
                         Some(bg.srv.clone()),
-                        anim.glass_patch.as_ref().map(|p| p.tex.srv.clone()),
+                        (!backdrop_already_dock_free)
+                            .then(|| anim.glass_patch.as_ref().map(|p| p.tex.srv.clone()))
+                            .flatten(),
                     ]),
                 );
                 context.Draw(4, 0);
             }
 
-            // Pass 2: 64x64 static mesh draw call for Apple Genie or Top-to-Bottom Scale.
-            let stride = size_of::<[f32; 2]>() as u32;
-            let offset = 0u32;
-            context.IASetInputLayout(&self.input_layout);
-            context.IASetVertexBuffers(
-                0,
-                1,
-                Some(&Some(self.mesh_vb.clone())),
-                Some(&stride),
-                Some(&offset),
-            );
-            context.IASetIndexBuffer(&self.mesh_ib, DXGI_FORMAT_R16_UINT, 0);
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.VSSetShader(&self.mesh_vs, None);
-            context.PSSetShader(&self.mesh_ps, None);
-            context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            context.PSSetShaderResources(
-                0,
-                Some(&[
-                    Some(anim.primary_tex.srv.clone()),
-                    anim.secondary_tex.as_ref().map(|t| t.srv.clone()),
-                ]),
-            );
-            context.DrawIndexed(GRID_INDICES as u32, 0, 0);
+            // Pass 2: 64x64 curved mesh for Genie, or a 2-triangle quad with linear filtering for
+            // flat `Scale*` animations (skipped completely when alpha == 0, e.g. `HoldWatch::Launch`).
+            if draw_mesh {
+                let stride = size_of::<[f32; 2]>() as u32;
+                let offset = 0u32;
+                let curved = anim.kind.uses_curved_mesh();
+                context.IASetInputLayout(&self.input_layout);
+                context.VSSetShader(&self.mesh_vs, None);
+                context.PSSetShader(&self.mesh_ps, None);
+                context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                context.PSSetShaderResources(
+                    0,
+                    Some(&[
+                        Some(anim.primary_tex.srv.clone()),
+                        anim.secondary_tex.as_ref().map(|t| t.srv.clone()),
+                    ]),
+                );
+                if curved {
+                    context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                    context.IASetVertexBuffers(
+                        0,
+                        1,
+                        Some(&Some(self.mesh_vb.clone())),
+                        Some(&stride),
+                        Some(&offset),
+                    );
+                    context.IASetIndexBuffer(&self.mesh_ib, DXGI_FORMAT_R16_UINT, 0);
+                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    context.DrawIndexed(GRID_INDICES as u32, 0, 0);
+                } else {
+                    context.PSSetSamplers(0, Some(&[Some(self.sampler_linear.clone())]));
+                    context.IASetVertexBuffers(
+                        0,
+                        1,
+                        Some(&Some(self.quad_vb.clone())),
+                        Some(&stride),
+                        Some(&offset),
+                    );
+                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    context.Draw(4, 0);
+                }
+            }
 
             context.PSSetShaderResources(0, Some(&[None, None, None, None]));
             context.OMSetRenderTargets(None, None);
@@ -805,8 +923,13 @@ pub(crate) struct OverlayRenderer {
     /// The Docks on screen, in the order of the pipeline's `shell_glass`.
     docks: Vec<DockPlace>,
     surface: Option<DCompWindowSurface>,
+    /// Cached RTV for `surface`'s backbuffer (dropped before `ResizeBuffers` / surface release).
+    surface_rtv: Option<ID3D11RenderTargetView>,
     surface_bounds: ScreenRect,
     visible: bool,
+    /// `true` when the last presented frame contained only static holds (`anim.hold.is_some()`)
+    /// and nothing affecting its appearance has changed since.
+    last_present_static: bool,
     /// When it was last hidden: a screen copy taken right after could still have it in.
     hidden_at: Option<Instant>,
     idle_since: Option<Instant>,
@@ -857,8 +980,10 @@ impl OverlayRenderer {
             overlay_hwnd,
             docks: Vec::new(),
             surface: None,
+            surface_rtv: None,
             surface_bounds: ScreenRect::default(),
             visible: false,
+            last_present_static: false,
             hidden_at: None,
             idle_since: None,
             anims: std::array::from_fn(|_| None),
@@ -871,6 +996,11 @@ impl OverlayRenderer {
     /// for good (DWM's shared visual would take it in only when rebuilt, each rebuild stalling
     /// the glass): its frames reach the glass through `glass_feed` as they are drawn.
     pub(crate) fn set_glass_captures(&mut self, sources: Vec<CaptureSource>) {
+        let changed = sources.len() != self.glass_captures.len()
+            || sources
+                .iter()
+                .zip(&self.glass_captures)
+                .any(|(a, b)| !a.same_as(b));
         for source in &sources {
             if !self.glass_captures.iter().any(|known| known.same_as(source)) {
                 source.set_transient_excluded(&[self.overlay_hwnd.0 as isize], Duration::ZERO);
@@ -878,6 +1008,14 @@ impl OverlayRenderer {
         }
         self.glass_feed.keep_only(&sources);
         self.glass_captures = sources;
+        if changed {
+            self.last_present_static = false;
+        }
+    }
+
+    /// Active desktop glass captures (used to take GPU-only snapshots without GDI `BitBlt`).
+    pub(crate) fn glass_captures(&self) -> &[CaptureSource] {
+        &self.glass_captures
     }
 
     /// Where the overlay's surface is on screen.
@@ -906,7 +1044,7 @@ impl OverlayRenderer {
     /// Where each Dock and its glass are now (see `hole_rect`). While the overlay is up it also
     /// keeps every place a glass has been since (`held_glass`).
     pub(crate) fn set_docks(&mut self, docks: Vec<DockPlace>) {
-        let glasses = docks
+        let glasses: Vec<ScreenRect> = docks
             .iter()
             .map(|dock| {
                 let held = self
@@ -918,6 +1056,9 @@ impl OverlayRenderer {
                 held_glass(self.visible, held, dock.glass)
             })
             .collect();
+        if self.pipeline.shell_glass != glasses {
+            self.last_present_static = false;
+        }
         self.pipeline.shell_glass = glasses;
         self.docks = docks;
     }
@@ -935,6 +1076,7 @@ impl OverlayRenderer {
         for anim in self.anims.iter_mut().flatten() {
             if anim.hwnd == hwnd && anim.kind == kind {
                 anim.backdrop_tex = Some(tex.clone());
+                self.last_present_static = false;
             }
         }
     }
@@ -973,6 +1115,9 @@ impl OverlayRenderer {
                 cancelled = true;
             }
         }
+        if cancelled {
+            self.last_present_static = false;
+        }
         if cancelled && !self.has_active() {
             self.hide_overlay();
         }
@@ -987,6 +1132,7 @@ impl OverlayRenderer {
                 .is_some_and(|a| a.hold.is_some_and(|h| h.watch == HoldWatch::Launch))
         })?;
         let anim = slot.take()?;
+        self.last_present_static = false;
         Some(LaunchCover {
             screen: anim.backdrop_tex?,
             rect: anim.backdrop_rect,
@@ -1034,6 +1180,9 @@ impl OverlayRenderer {
                 cancelled = true;
             }
         }
+        if cancelled {
+            self.last_present_static = false;
+        }
         if cancelled && !self.has_active() {
             self.hide_overlay();
         }
@@ -1064,6 +1213,7 @@ impl OverlayRenderer {
             {
                 anim.secondary_tex = Some(tex);
                 anim.secondary_attached_at = Some(now);
+                self.last_present_static = false;
                 return;
             }
         }
@@ -1078,6 +1228,7 @@ impl OverlayRenderer {
     }
 
     pub(crate) fn push_animation(&mut self, anim: ActiveAnimation) {
+        self.last_present_static = false;
         for slot in &mut self.anims {
             if slot.as_ref().is_some_and(|a| a.hwnd == anim.hwnd) {
                 *slot = Some(anim);
@@ -1118,6 +1269,23 @@ impl OverlayRenderer {
         combined
     }
 
+    fn all_active_held(&self) -> bool {
+        self.has_active() && self.anims.iter().flatten().all(|a| a.hold.is_some())
+    }
+
+    fn active_painted_bounds(&self) -> Option<ScreenRect> {
+        let mut combined: Option<ScreenRect> = None;
+        for anim in self.anims.iter().flatten() {
+            if let Some(rect) = anim_painted_bounds(anim) {
+                combined = Some(match combined {
+                    None => rect,
+                    Some(acc) => union_screen_rects(acc, rect),
+                });
+            }
+        }
+        combined
+    }
+
     /// B7: Renders Frame 0 (`progress = 0.0`), waits for GPU completion (`D3D11_QUERY_EVENT`),
     /// shows the overlay (`if need_show`), and calls `DwmFlush()` so the overlay is guaranteed
     /// on screen BEFORE `on_minimize()` hides the real window (mathematically 0 invisible frames).
@@ -1134,27 +1302,7 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return None;
         }
-        let Some(surface) = &self.surface else {
-            self.recover_from_surface_error();
-            return None;
-        };
-        let Ok(backbuffer) = surface.backbuffer() else {
-            self.recover_from_surface_error();
-            return None;
-        };
-        let mut rtv = None;
-        // SAFETY: Transient RTV for Frame 0 backbuffer, dropped before `Present`.
-        if unsafe {
-            self.dcomp
-                .device()
-                .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))
-        }
-        .is_err()
-        {
-            self.recover_from_surface_error();
-            return None;
-        }
-        let Some(rtv) = rtv else {
+        let Some(rtv) = self.surface_rtv.clone() else {
             self.recover_from_surface_error();
             return None;
         };
@@ -1193,15 +1341,20 @@ impl OverlayRenderer {
         }
 
         let shown_to_glass = !hides_from_dock_glass(self.anims.iter().flatten().map(|a| &a.kind));
+        let painted = self.active_painted_bounds();
+        let Some(surface) = &self.surface else {
+            self.recover_from_surface_error();
+            return None;
+        };
         self.glass_feed.copy(
             (self.dcomp.device(), self.dcomp.immediate_context()),
-            &backbuffer,
+            || surface.backbuffer().ok(),
             self.surface_bounds,
+            painted,
             &self.glass_captures,
             shown_to_glass,
         );
         drop(rtv);
-        drop(backbuffer);
 
         // Signal GPU event BEFORE `Present`, then wait up to 2 ms for GPU command completion.
         if let Some(q) = &self.gpu_event_query {
@@ -1214,7 +1367,8 @@ impl OverlayRenderer {
             self.recover_from_surface_error();
             return None;
         }
-        self.glass_feed.publish(self.surface_bounds);
+        self.glass_feed.publish();
+        self.last_present_static = self.all_active_held();
         // Frame 0 starts the count: the gap to the first moving frame is part of the motion.
         PRESENTS.swap(0, Ordering::Relaxed);
         WORST_PRESENT_GAP_US.store(0, Ordering::Relaxed);
@@ -1277,6 +1431,7 @@ impl OverlayRenderer {
     pub(crate) fn render_frame(&mut self, now: Instant) -> RenderFrameReport {
         let mut report = RenderFrameReport::default();
         let mut progresses = [0.0f32; MAX_CONCURRENT_ANIMS];
+        let mut state_changed = false;
 
         // Pass 1: Lifecycle evaluation & pre-draw retirement.
         for (idx, slot) in self.anims.iter_mut().enumerate() {
@@ -1295,6 +1450,7 @@ impl OverlayRenderer {
                 .is_some_and(|sig| sig.load(Ordering::Acquire) == RESTORE_SIGNAL_ABORTED);
             if superseded || aborted {
                 *slot = None;
+                state_changed = true;
                 continue;
             }
 
@@ -1310,6 +1466,7 @@ impl OverlayRenderer {
                         && !is_window_cloaked(hwnd);
                     if reappeared {
                         *slot = None;
+                        state_changed = true;
                         continue;
                     }
                 } else {
@@ -1343,6 +1500,7 @@ impl OverlayRenderer {
                             )
                         });
                         *slot = None;
+                        state_changed = true;
                         continue;
                     }
                     HoldOutcome::Minimized | HoldOutcome::Closed => {
@@ -1357,6 +1515,7 @@ impl OverlayRenderer {
                             anim.hwnd, anim.kind
                         ));
                         anim.hold = None;
+                        state_changed = true;
                     }
                 }
                 anim.started = true;
@@ -1468,31 +1627,15 @@ impl OverlayRenderer {
 
         // Pass 2: Draw & present active slots.
         let need_show = !self.visible || self.surface_bounds != bounds;
+        if self.last_present_static && !state_changed && !need_show && self.all_active_held() {
+            // Static hold frame is already on screen and fed to glass; skip redundant draw/Present.
+            return report;
+        }
         if !self.ensure_surface(bounds) {
             self.recover_from_surface_error();
             return report;
         }
-        let Some(surface) = &self.surface else {
-            self.recover_from_surface_error();
-            return report;
-        };
-        let Ok(backbuffer) = surface.backbuffer() else {
-            self.recover_from_surface_error();
-            return report;
-        };
-        let mut rtv = None;
-        // SAFETY: Transient RTV for backbuffer 0, dropped before `Present`.
-        if unsafe {
-            self.dcomp
-                .device()
-                .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))
-        }
-        .is_err()
-        {
-            self.recover_from_surface_error();
-            return report;
-        }
-        let Some(rtv) = rtv else {
+        let Some(rtv) = self.surface_rtv.clone() else {
             self.recover_from_surface_error();
             return report;
         };
@@ -1523,22 +1666,28 @@ impl OverlayRenderer {
         }
 
         let shown_to_glass = !hides_from_dock_glass(self.anims.iter().flatten().map(|a| &a.kind));
+        let painted = self.active_painted_bounds();
+        let Some(surface) = &self.surface else {
+            self.recover_from_surface_error();
+            return report;
+        };
         self.glass_feed.copy(
             (self.dcomp.device(), self.dcomp.immediate_context()),
-            &backbuffer,
+            || surface.backbuffer().ok(),
             self.surface_bounds,
+            painted,
             &self.glass_captures,
             shown_to_glass,
         );
         drop(rtv);
-        drop(backbuffer);
 
         if surface.present_gpu().is_err() {
             genie_log("genie: present failed");
             self.recover_from_surface_error();
             return report;
         }
-        self.glass_feed.publish(self.surface_bounds);
+        self.glass_feed.publish();
+        self.last_present_static = self.all_active_held();
         PRESENTS.fetch_add(1, Ordering::Relaxed);
         note_present();
 
@@ -1575,15 +1724,40 @@ impl OverlayRenderer {
         let w = bounds.width.clamp(1, 7680) as u32;
         let h = bounds.height.clamp(1, 4320) as u32;
         if let Some(surface) = &mut self.surface
-            && !surface.resize_if_needed(w, h)
+            && surface.size() != (w, h)
         {
-            self.surface = None;
+            // Release cached RTV before `ResizeBuffers` so no backbuffer references remain.
+            self.surface_rtv = None;
+            if !surface.resize_if_needed(w, h) {
+                self.surface = None;
+            }
         }
         if self.surface.is_none() {
+            self.surface_rtv = None;
             self.surface = self.dcomp.create_surface(self.overlay_hwnd, w, h, false);
         }
-        if self.surface.is_none() {
+        let Some(surface) = &self.surface else {
             return false;
+        };
+        if self.surface_rtv.is_none() {
+            let Ok(backbuffer) = surface.backbuffer() else {
+                self.surface = None;
+                return false;
+            };
+            let mut rtv = None;
+            // SAFETY: Creates one reusable RTV bound to the flip-model backbuffer until resize/drop.
+            let ok = unsafe {
+                self.dcomp
+                    .device()
+                    .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))
+            }
+            .is_ok();
+            drop(backbuffer);
+            if !ok || rtv.is_none() {
+                self.surface = None;
+                return false;
+            }
+            self.surface_rtv = rtv;
         }
         self.surface_bounds = bounds;
         true
@@ -1617,32 +1791,19 @@ impl OverlayRenderer {
     }
 
     fn hide_overlay(&mut self) {
+        self.last_present_static = false;
         // The glass keeps the last frame until its capture has the desktop as it is after it.
         self.glass_feed.end();
         if self.visible {
-            if let Some(surface) = &self.surface
-                && let Ok(bb) = surface.backbuffer()
-            {
-                let mut rtv = None;
+            if let (Some(surface), Some(rtv)) = (&self.surface, &self.surface_rtv) {
+                let clear = [0.0f32, 0.0, 0.0, 0.0];
                 // SAFETY: Presents 1 fully transparent frame before hiding so DWM holds no stale pixels.
-                if unsafe {
+                unsafe {
                     self.dcomp
-                        .device()
-                        .CreateRenderTargetView(&bb, None, Some(&mut rtv))
+                        .immediate_context()
+                        .ClearRenderTargetView(rtv, &clear);
                 }
-                .is_ok()
-                    && let Some(rtv) = rtv
-                {
-                    let clear = [0.0f32, 0.0, 0.0, 0.0];
-                    unsafe {
-                        self.dcomp
-                            .immediate_context()
-                            .ClearRenderTargetView(&rtv, &clear);
-                    }
-                    drop(rtv);
-                    drop(bb);
-                    let _ = surface.present_gpu();
-                }
+                let _ = surface.present_gpu();
             }
             // SAFETY: Hides overlay so MPO and DWM bypass it with 0% overhead at rest.
             let _ = unsafe { ShowWindow(self.overlay_hwnd, SW_HIDE) };
@@ -1655,6 +1816,8 @@ impl OverlayRenderer {
     }
 
     fn release_surface(&mut self) {
+        self.last_present_static = false;
+        self.surface_rtv = None;
         self.surface = None;
         self.glass_feed.release();
         self.idle_since = None;
@@ -2388,6 +2551,157 @@ mod tests {
             tw * th,
             &wrong[..wrong.len().min(6)]
         );
+    }
+
+    #[test]
+    fn scale_quad_matches_capture_pixel_for_pixel_and_skips_zero_alpha_pass() {
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let mut pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+
+        assert!(!anim_mesh_visible(AnimKind::ScaleActivate, 0.5, Some(HoldWatch::Launch)));
+        assert!(!anim_mesh_visible(AnimKind::ScaleActivate, 0.0, None));
+        assert!(anim_mesh_visible(AnimKind::ScaleActivate, 0.25, None));
+        assert!(!anim_mesh_visible(AnimKind::ScaleOpen, 0.0, None));
+        assert!(!anim_mesh_visible(AnimKind::ScaleClose, 1.0, None));
+        assert!(anim_mesh_visible(AnimKind::ScaleClose, 0.0, None));
+        assert!(!anim_mesh_visible(AnimKind::GenieRestore, 0.0, None));
+        assert!(anim_mesh_visible(AnimKind::GenieMinimize, 0.0, None));
+        assert!(AnimKind::GenieMinimize.uses_curved_mesh());
+        assert!(AnimKind::GenieRestore.uses_curved_mesh());
+        assert!(!AnimKind::ScaleActivate.uses_curved_mesh());
+        assert!(!AnimKind::ScaleClose.uses_curved_mesh());
+
+        let (tw, th) = (48u32, 32u32);
+        let pattern: Vec<u32> = (0..tw * th)
+            .map(|i| if (i % tw + i / tw) % 2 == 0 { 0xFFFF_FFFF } else { 0xFF18_3048 })
+            .collect();
+        let primary = test_texture(device, tw, th, &pattern);
+        let backdrop = test_texture(device, 96, 96, &vec![0xFF20_5080; 96 * 96]);
+        let overlay = ScreenRect::new(0, 0, 96, 96);
+        let window = ScreenRect::new(24, 24, tw as i32, th as i32);
+        let now = Instant::now();
+
+        // 1. ScaleActivate at progress = 1.0 using 2-triangle quad + linear sampler is pixel-exact.
+        let mut anim = ActiveAnimation {
+            hwnd: 0x42,
+            kind: AnimKind::ScaleActivate,
+            started: true,
+            started_at: now,
+            duration: AnimKind::ScaleActivate.duration(),
+            monitor_bounds: overlay,
+            src_rect: window,
+            dst_rect: activate_start_rect(window, false),
+            primary_tex: primary,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(backdrop.clone()),
+            backdrop_rect: overlay,
+            glass_patch: Some(GlassPatch {
+                tex: backdrop.clone(),
+                rect: overlay,
+            }),
+            activation: None,
+            on_restore: None,
+            restore_fired: true,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+        // Even with a Dock glass rect present, a Dock-free GPU backdrop (same SRV over backdrop_rect)
+        // must draw continuously with no transparent hole punched through it.
+        pipeline.shell_glass = vec![ScreenRect::new(10, 70, 70, 20)];
+        let pixels = draw_offscreen(device, &context, &pipeline, overlay, &anim, 1.0, now);
+        for y in 0..th as i32 {
+            for x in 0..tw as i32 {
+                let got = pixels[((window.y + y) * overlay.width + window.x + x) as usize];
+                let want = pattern[(y as u32 * tw + x as u32) as usize];
+                assert_eq!(got, want, "Scale quad mismatch at ({x}, {y})");
+            }
+        }
+        assert_eq!(
+            pixels[(80 * overlay.width + 40) as usize],
+            0xFF20_5080,
+            "Dock-free GPU backdrop must stay opaque under shell_glass"
+        );
+
+        // 2. HoldWatch::Launch skips Pass 2 even if progress > 0, drawing only the backdrop.
+        anim.hold = Some(Hold {
+            watch: HoldWatch::Launch,
+            bounds: overlay,
+            deadline: now + Duration::from_secs(1),
+        });
+        let pixels_hold = draw_offscreen(device, &context, &pipeline, overlay, &anim, 0.5, now);
+        assert!(
+            pixels_hold.iter().all(|&px| px == 0xFF20_5080),
+            "HoldWatch::Launch must skip Pass 2 and draw only the backdrop"
+        );
+    }
+
+    #[test]
+    fn cached_rtv_survives_presents_and_resizes_cleanly() {
+        let Some(mut renderer) = OverlayRenderer::new() else {
+            return;
+        };
+        let bounds_a = ScreenRect::new(0, 0, 240, 180);
+        let bounds_b = ScreenRect::new(0, 0, 320, 200);
+        let tex = test_texture(renderer.dcomp().device(), 32, 32, &[0xFF33_6699; 32 * 32]);
+        let now = Instant::now();
+
+        let make_hold = |bounds: ScreenRect| ActiveAnimation {
+            hwnd: 0x7777,
+            kind: AnimKind::ScaleActivate,
+            started: false,
+            started_at: now,
+            duration: AnimKind::ScaleActivate.duration(),
+            monitor_bounds: bounds,
+            src_rect: bounds,
+            dst_rect: bounds,
+            primary_tex: tex.clone(),
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(tex.clone()),
+            backdrop_rect: bounds,
+            glass_patch: None,
+            activation: None,
+            on_restore: None,
+            restore_fired: true,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: Some(Hold {
+                watch: HoldWatch::Launch,
+                bounds,
+                deadline: now + Duration::from_secs(1),
+            }),
+        };
+
+        assert!(renderer.present_frame_zero_and_flush(make_hold(bounds_a)).is_some());
+        assert!(renderer.surface_rtv.is_some());
+        assert!(renderer.last_present_static);
+        // Subsequent tick while static hold is unchanged skips draw/Present cleanly.
+        let _ = renderer.render_frame(now + Duration::from_millis(8));
+        assert!(renderer.last_present_static);
+
+        // Resizing drops old RTV before ResizeBuffers and recreates it cleanly.
+        assert!(renderer.present_frame_zero_and_flush(make_hold(bounds_b)).is_some());
+        assert_eq!(renderer.surface_bounds, bounds_b);
+        assert!(renderer.surface_rtv.is_some());
+
+        renderer.cancel_all();
+        assert!(renderer.surface_rtv.is_none());
+        assert!(renderer.surface.is_none());
     }
 }
 

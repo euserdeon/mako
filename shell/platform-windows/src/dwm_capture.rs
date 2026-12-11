@@ -53,7 +53,8 @@ use windows_numerics::Vector2;
 use crate::dcomp::DCompContext;
 use crate::dock_capture::{
     CaptureOutput, CapturePace, CaptureRegion, CropComparison, CropLane, CropLock,
-    MAX_CAPTURE_CLIENTS, OverlayFeed, Shared, SharedCrop, intersection, output_for, publish_crop,
+    MAX_CAPTURE_CLIENTS, OverlayFeed, OverlayFeedPart, Shared, SharedCrop, intersection, output_for,
+    publish_crop,
 };
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::dock_launch_log::glass_trace;
@@ -840,14 +841,15 @@ fn keeps_last_feed(elapsed: Duration, settling: bool, pending: bool) -> bool {
     elapsed < FEED_LINGER_MAX && (settling || pending)
 }
 
-/// The part of the overlay's frame drawn into a crop at `region`: of the parts written
-/// (`OverlayFeed::rects`), the one covering most of it, clipped to it. `None`: it does not reach.
-fn overlay_part(rects: &[ScreenRect], region: ScreenRect) -> Option<ScreenRect> {
-    rects
+/// The part of the overlay's frame drawn into a crop at `region`: of the strips written
+/// (`OverlayFeed::parts`), the one covering most of it, clipped to it. `None`: it does not reach.
+fn overlay_part(parts: &[OverlayFeedPart], region: ScreenRect) -> Option<(ScreenRect, OverlayFeedPart)> {
+    parts
         .iter()
-        .map(|rect| intersection(*rect, region))
-        .filter(|part| !part.is_empty())
-        .max_by_key(|part| i64::from(part.width) * i64::from(part.height))
+        .copied()
+        .map(|part| (intersection(part.rect, region), part))
+        .filter(|(clipped, _)| !clipped.is_empty())
+        .max_by_key(|(clipped, _)| i64::from(clipped.width) * i64::from(clipped.height))
 }
 
 /// The overlay's frame texture (`OverlayFeed`) opened on the capture's device.
@@ -883,16 +885,19 @@ impl OpenedFeed {
         region: ScreenRect,
         bounds: ScreenRect,
     ) -> Option<OverlayLayer<'_>> {
-        let part = overlay_part(&feed.rects, region)?;
+        let (clipped, part) = overlay_part(&feed.parts, region)?;
         Some(OverlayLayer {
             srv: &self.srv,
             rect: [
-                part.x - bounds.x,
-                part.y - bounds.y,
-                part.right() - bounds.x,
-                part.bottom() - bounds.y,
+                clipped.x - bounds.x,
+                clipped.y - bounds.y,
+                clipped.right() - bounds.x,
+                clipped.bottom() - bounds.y,
             ],
-            origin: [feed.origin.0 - bounds.x, feed.origin.1 - bounds.y],
+            origin: [
+                part.rect.x - bounds.x - part.dst.0 as i32,
+                part.rect.y - bounds.y - part.dst.1 as i32,
+            ],
         })
     }
 }
@@ -1191,8 +1196,9 @@ pub(crate) fn dwm_capture_loop(
             transient_epoch,
             feed,
             feed_serial,
+            pending_snapshot,
         ) = {
-            let Ok(state) = shared.state.lock() else {
+            let Ok(mut state) = shared.state.lock() else {
                 break;
             };
             (
@@ -1206,9 +1212,13 @@ pub(crate) fn dwm_capture_loop(
                 state.transient_epoch,
                 state.overlay_feed.clone(),
                 state.overlay_feed_serial,
+                state.pending_snapshot.take(),
             )
         };
         if stop {
+            if let Some(snap) = pending_snapshot {
+                snap.reply.complete(None);
+            }
             break;
         }
 
@@ -1405,7 +1415,7 @@ pub(crate) fn dwm_capture_loop(
                     }
                 }
             }
-            if due.contains(&true)
+            if (due.contains(&true) || pending_snapshot.is_some())
                 && let Some(frame) = parked.take()
             {
                 let settling = settle_until.is_some_and(|until| Instant::now() < until);
@@ -1434,6 +1444,38 @@ pub(crate) fn dwm_capture_loop(
                 // The settled frame is now the last complete one.
                 std::mem::swap(&mut last_desktop, &mut held_desktop);
             }
+        }
+
+        // One-shot GPU desktop snapshot (`CaptureSource::snapshot_rect`): composites directly into
+        // a transient `SharedCrop` from the latest complete desktop frame without growing any
+        // `CropLane` or `CropComparison` textures.
+        if let Some(snap) = pending_snapshot {
+            let source_frame = fresh_desktop.clone().or_else(|| {
+                wgc.as_ref()
+                    .zip(last_desktop.as_ref())
+                    .map(|(session, cached)| (session.bounds, cached.srv.clone()))
+            });
+            let result = source_frame.and_then(|(bounds, desktop_srv)| {
+                if snap.rect.is_empty() || intersection(snap.rect, bounds) != snap.rect {
+                    return None;
+                }
+                let size = (snap.rect.width as u32, snap.rect.height as u32);
+                let crop = SharedCrop::new(&device, size, true).ok()?;
+                let rtv = crop.rtv()?;
+                let lock = CropLock::acquire(crop.mutex()).ok().flatten()?;
+                let origin = (
+                    (snap.rect.x - bounds.x) as u32,
+                    (snap.rect.y - bounds.y) as u32,
+                );
+                wallpaper_compositor
+                    .composite(&context, rtv, &desktop_srv, &wallpaper_tex, origin, size, None)
+                    .ok()?;
+                // SAFETY: Submits the composite before releasing the cross-device keyed mutex.
+                unsafe { context.Flush() };
+                drop(lock);
+                Some((Arc::new(crop), snap.rect))
+            });
+            snap.reply.complete(result);
         }
 
         // The window-animation overlay's frames (`OverlayFeed`): a new one, or the feed's end,
@@ -1479,8 +1521,8 @@ pub(crate) fn dwm_capture_loop(
         let mut feed_retry = false;
         let touched: Vec<ScreenRect> = overlaid_rects
             .iter()
-            .chain(layer_feed.map_or(&[][..], |f| &f.rects[..]))
             .copied()
+            .chain(layer_feed.into_iter().flat_map(|f| f.parts.iter().map(|p| p.rect)))
             .collect();
 
         // Composite requested regions on the GPU (SrcOver premultiplied WGC over wallpaper, and
@@ -1590,7 +1632,8 @@ pub(crate) fn dwm_capture_loop(
                 ));
             }
             composited_feed_serial = feed_serial;
-            overlaid_rects = layer_feed.map_or_else(Vec::new, |f| f.rects.clone());
+            overlaid_rects = layer_feed
+                .map_or_else(Vec::new, |f| f.parts.iter().map(|p| p.rect).collect());
         }
 
         if wgc.is_some() && host_since.is_some_and(|since| since.elapsed() >= HOST_SHOWN_FOR) {
@@ -1761,13 +1804,15 @@ mod tests {
     fn a_crop_takes_the_part_of_the_overlay_that_covers_most_of_it() {
         let dock = ScreenRect::new(100, 900, 600, 120);
         let menu = ScreenRect::new(300, 850, 200, 100);
-        assert_eq!(overlay_part(&[menu, dock], dock), Some(dock));
+        let dock_part = OverlayFeedPart { rect: dock, dst: (0, 100) };
+        let menu_part = OverlayFeedPart { rect: menu, dst: (0, 0) };
+        assert_eq!(overlay_part(&[menu_part, dock_part], dock), Some((dock, dock_part)));
         assert_eq!(
-            overlay_part(&[menu, dock], ScreenRect::new(0, 950, 150, 40)),
-            Some(ScreenRect::new(100, 950, 50, 40)),
+            overlay_part(&[menu_part, dock_part], ScreenRect::new(0, 950, 150, 40)),
+            Some((ScreenRect::new(100, 950, 50, 40), dock_part)),
             "clipped to the crop"
         );
-        assert_eq!(overlay_part(&[dock], ScreenRect::new(0, 0, 50, 50)), None);
+        assert_eq!(overlay_part(&[dock_part], ScreenRect::new(0, 0, 50, 50)), None);
         assert_eq!(overlay_part(&[], dock), None, "nothing written");
     }
 
@@ -2418,7 +2463,7 @@ mod tests {
         let fed_at = Instant::now();
         dock_cap
             .source()
-            .feed_overlay(&feed, (dock_roi.x, dock_roi.y), vec![dock_roi]);
+            .feed_overlay(&feed, vec![OverlayFeedPart { rect: dock_roi, dst: (0, 0) }]);
         assert_eq!(
             wait_for_center(&dock_cap, reader, (0, 255, 0), Duration::from_millis(500)),
             Some((0, 255, 0)),
