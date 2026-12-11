@@ -157,8 +157,8 @@ pub use icons::Win32IconProvider;
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
 pub use menu_bar_controller::{
-    BarItemJob, TopBarEffect, TopBarModalJob, TopBarSessionContext, run_spotlight_dialog,
-    run_top_bar_item_session,
+    BarItemJob, TopBarEffect, TopBarModalJob, TopBarRefreshScope, TopBarSessionContext,
+    refresh_scope_for_item, run_spotlight_dialog, run_top_bar_item_session,
 };
 #[cfg(windows)]
 pub use menu_bar_window::{BarScrubTarget, MonitorMenuBar, TopMenuBarHost};
