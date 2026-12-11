@@ -48,7 +48,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
-    IsZoomed, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    IsIconic, IsWindowVisible, IsZoomed, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
@@ -111,6 +111,17 @@ impl SnapshotCache {
 
     pub(crate) fn peek(&self, hwnd: isize) -> Option<&CachedSnapshot> {
         self.entries.get(&hwnd)
+    }
+
+    /// The window still looks like its snapshot, if that is the one of it at `ext_rc`.
+    fn confirm(&mut self, hwnd: isize, ext_rc: ScreenRect) -> bool {
+        let Some(entry) = self.entries.get_mut(&hwnd).filter(|entry| entry.extended_bounds == ext_rc)
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        (entry.captured_at, entry.last_used_at) = (now, now);
+        true
     }
 
     pub(crate) fn mark_minimized(&mut self, hwnd: isize, minimized: bool) {
@@ -289,42 +300,130 @@ impl Drop for PendingWgcSession {
     }
 }
 
+/// What a live capture last saw of its window, and where the window was then (its rect and its
+/// visible frame): once it is minimizing or closing it no longer has them.
+struct LiveLook<F> {
+    frame: F,
+    win_rc: ScreenRect,
+    ext_rc: ScreenRect,
+    /// Already in the snapshot cache.
+    saved: bool,
+}
+
+/// What the frame callback of a live capture and the worker share. `F` is the frame.
+struct LiveState<F> {
+    /// The size of the pool's buffers: a frame of another size comes cut or padded.
+    size: SizeInt32,
+    look: Option<LiveLook<F>>,
+    /// The size the window is of now, if its frames are of another one, and since when.
+    resized: Option<(SizeInt32, Instant)>,
+    /// The worker has something to look at.
+    note: bool,
+    noted_at: Option<Instant>,
+}
+
+impl<F> LiveState<F> {
+    const fn new(size: SizeInt32) -> Self {
+        Self {
+            size,
+            look: None,
+            resized: None,
+            note: false,
+            noted_at: None,
+        }
+    }
+
+    /// A new frame of the window, of size `content`, with the window at `rects` (`None` when it
+    /// is leaving the screen). Gives back the frame to return to the pool, and whether to wake
+    /// the worker. A frame of another size never replaces the last whole one: that is how the
+    /// window looked before it was maximized.
+    fn offer(
+        &mut self,
+        frame: F,
+        content: SizeInt32,
+        rects: Option<(ScreenRect, ScreenRect)>,
+        now: Instant,
+    ) -> (Option<F>, bool) {
+        let Some((win_rc, ext_rc)) = rects else {
+            return (Some(frame), false);
+        };
+        let resized = content != self.size;
+        let spare = if resized {
+            self.resized = Some((content, now));
+            Some(frame)
+        } else if !shows_whole(content, win_rc) && !shows_whole(content, ext_rc) {
+            // Mid-resize: the next frame will match.
+            Some(frame)
+        } else {
+            self.resized = None;
+            let look = LiveLook {
+                frame,
+                win_rc,
+                ext_rc,
+                saved: false,
+            };
+            self.look.replace(look).map(|old| old.frame)
+        };
+        let wake = !self.note
+            && (resized || self.noted_at.is_none_or(|at| now.duration_since(at) >= LIVE_LOOK_AT));
+        if wake {
+            self.note = true;
+            self.noted_at = Some(now);
+        }
+        (spare, wake)
+    }
+
+    /// The window is at `win_rc` and `ext_rc` now. A window that only moved sends no new frame.
+    fn moved(&mut self, win_rc: ScreenRect, ext_rc: ScreenRect) {
+        let same = |a: ScreenRect, b: ScreenRect| (a.width, a.height) == (b.width, b.height);
+        if let Some(look) = &mut self.look
+            && same(look.win_rc, win_rc)
+            && same(look.ext_rc, ext_rc)
+        {
+            look.win_rc = win_rc;
+            look.ext_rc = ext_rc;
+        }
+    }
+}
+
+fn shows_whole(content: SizeInt32, rect: ScreenRect) -> bool {
+    content.Width == rect.width && content.Height == rect.height
+}
+
 /// A capture of the foreground window kept running, so a minimize or close the app does on
 /// its own (no click or shortcut the shell could see coming) still animates the window as it
-/// looked a moment ago. Each new frame replaces the one held before (nothing is copied, the
-/// frame just returns to the pool); the worker copies the held frame into the snapshot cache
-/// at most every `LIVE_SNAPSHOT_INTERVAL`, and only when the window has changed. A window that
-/// does not change delivers no frames, so this costs nothing while the desktop is still.
+/// looked a moment ago. Each new frame replaces the one held before and nothing is copied: the
+/// worker copies the held frame into the snapshot cache when an animation is about to need it,
+/// when the window changes size, or when another window comes to the front. A window that does
+/// not change delivers no frames, so this costs nothing while the desktop is still.
 pub(crate) struct LiveWindowCapture {
     pub(crate) hwnd: isize,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     token: i64,
-    latest: Arc<std::sync::Mutex<Option<Direct3D11CaptureFrame>>>,
-    dirty: Arc<AtomicBool>,
-    pool_size: SizeInt32,
-    /// When the held frame was last copied into the cache.
-    pub(crate) copied_at: Option<Instant>,
-    /// The window's rect and visible frame, read while it was last on screen (a window that is
-    /// minimizing or closing no longer has them).
-    pub(crate) last_rects: Option<(ScreenRect, ScreenRect)>,
+    state: Arc<std::sync::Mutex<LiveState<Direct3D11CaptureFrame>>>,
 }
 
-/// Longest gap between two copies of the live foreground frame into the snapshot cache.
-pub(crate) const LIVE_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(300);
+/// How long a window has to keep its new size before its capture starts again for it.
+const LIVE_RESIZE_SETTLE: Duration = Duration::from_millis(300);
+
+/// How often the worker looks at a window that keeps changing: it may have gone full screen.
+const LIVE_LOOK_AT: Duration = Duration::from_secs(2);
 
 /// Shortest gap between two of its frames: DWM draws the window again for each, so not at the
 /// display's rate, but often enough for the last one to be the window as it was a moment ago.
 const LIVE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
 impl LiveWindowCapture {
+    /// `resized` is the size its frames are of, where a capture before this one saw it.
     pub(crate) fn start(
         winrt_device: &IDirect3DDevice,
         hwnd: HWND,
         wake: &Arc<WakeEvent>,
+        resized: Option<SizeInt32>,
     ) -> windows::core::Result<Self> {
         let item = create_capture_item_for_window(hwnd)?;
-        let size = item.Size()?;
+        let size = resized.map_or_else(|| item.Size(), Ok)?;
         if size.Width <= 0 || size.Height <= 0 {
             return Err(E_FAIL.into());
         }
@@ -342,9 +441,9 @@ impl LiveWindowCapture {
             duration: (LIVE_FRAME_INTERVAL.as_nanos() / 100) as i64,
         });
 
-        let latest = Arc::new(std::sync::Mutex::new(None));
-        let dirty = Arc::new(AtomicBool::new(false));
-        let (latest_cb, dirty_cb, wake_cb) = (Arc::clone(&latest), Arc::clone(&dirty), Arc::clone(wake));
+        let raw = hwnd.0 as isize;
+        let state = Arc::new(std::sync::Mutex::new(LiveState::new(size)));
+        let (state_cb, wake_cb) = (Arc::clone(&state), Arc::clone(wake));
         let token = pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
             move |pool, _| {
                 let Some(pool) = pool.as_ref() else {
@@ -356,14 +455,17 @@ impl LiveWindowCapture {
                     newest = Some(frame);
                 }
                 if let Some(frame) = newest {
+                    let content = frame.ContentSize()?;
+                    let rects = rects_on_screen(HWND(raw as *mut c_void));
                     // Never call into WinRT while holding the lock: the worker takes it too, and
                     // the pool's own lock is held around this callback.
-                    let old = latest_cb.lock().ok().and_then(|mut held| held.replace(frame));
-                    if let Some(old) = old {
-                        let _ = old.Close();
+                    let (spare, wake) = state_cb.lock().map_or((None, false), |mut state| {
+                        state.offer(frame, content, rects, Instant::now())
+                    });
+                    if let Some(spare) = spare {
+                        let _ = spare.Close();
                     }
-                    // Wake the worker once per change, not once per frame.
-                    if !dirty_cb.swap(true, Ordering::AcqRel) {
+                    if wake {
                         wake_cb.signal();
                     }
                 }
@@ -372,69 +474,94 @@ impl LiveWindowCapture {
         ))?;
         session.StartCapture()?;
         Ok(Self {
-            hwnd: hwnd.0 as isize,
+            hwnd: raw,
             pool,
             session,
             token,
-            latest,
-            dirty,
-            pool_size: size,
-            copied_at: None,
-            last_rects: None,
+            state,
         })
     }
 
-    /// When the held frame should next be copied, if the window has changed since the last copy.
-    pub(crate) fn due(&self) -> Option<Instant> {
-        if !self.dirty.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(self.copied_at.map_or_else(Instant::now, |at| at + LIVE_SNAPSHOT_INTERVAL))
+    /// Whether a frame of the window is held, so the cache can have it at any moment.
+    pub(crate) fn has_look(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.look.is_some())
     }
 
-    /// Copies the held frame into a new GPU texture (cropped to the visible frame), if it shows
-    /// the window whole at its current size `win_rc`. Clears the changed flag either way.
-    pub(crate) fn copy_latest(
-        &mut self,
-        winrt_device: &IDirect3DDevice,
+    /// Whether the cache never had the held frame. One it had may be older than what is there
+    /// now, once the window is of another size or no longer in front.
+    pub(crate) fn is_unsaved(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.look.as_ref().is_some_and(|look| !look.saved))
+    }
+
+    /// When the worker should look at the window again (`look_again`), if it changed.
+    pub(crate) fn due(&self) -> Option<Instant> {
+        let state = self.state.lock().ok()?;
+        state.note.then(|| state.resized.map_or_else(Instant::now, |(_, at)| at + LIVE_RESIZE_SETTLE))
+    }
+
+    pub(crate) fn moved(&self, win_rc: ScreenRect, ext_rc: ScreenRect) {
+        if let Ok(mut state) = self.state.lock() {
+            state.moved(win_rc, ext_rc);
+        }
+    }
+
+    /// Clears what `due` told of, and gives the window's new size if it was resized: this
+    /// capture sees no more of it then, and another has to start. (New buffers for this one
+    /// would do, but a window that is still then sends no frame into them.)
+    pub(crate) fn look_again(&self) -> Option<SizeInt32> {
+        let mut state = self.state.lock().ok()?;
+        state.note = false;
+        state.resized.map(|(size, _)| size)
+    }
+
+    /// Puts the last look in the cache, as the window looks now. Whether the cache changed.
+    pub(crate) fn save_look(
+        &self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        win_rc: ScreenRect,
-        ext_rc: ScreenRect,
-    ) -> Option<GpuTexture> {
-        self.dirty.store(false, Ordering::Release);
-        self.copied_at = Some(Instant::now());
-        // Take the frame out and let go of the lock before touching it: the frame callback
-        // takes the same lock while the pool holds its own, so calling the pool (or anything
-        // that waits on it) with the lock held can deadlock this thread.
-        let frame = self.latest.lock().ok().and_then(|mut held| held.take())?;
-        let copied = (|| {
-            let content = frame.ContentSize().ok()?;
-            if content != self.pool_size {
-                return Some(Err(content));
-            }
-            if content.Width != win_rc.width || content.Height != win_rc.height {
-                // Mid-resize: the next frame will match.
-                return None;
-            }
-            copy_window_frame_to_gpu(device, context, &frame, win_rc, ext_rc).ok().map(Ok)
-        })();
-        let _ = frame.Close();
-        match copied? {
-            Ok(texture) => Some(texture),
-            Err(content) => {
-                // The window was resized: resize the buffers so the next frame is whole.
-                if content.Width > 0
-                    && content.Height > 0
-                    && self
-                        .pool
-                        .Recreate(winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)
-                        .is_ok()
-                {
-                    self.pool_size = content;
-                }
+        cache: &mut SnapshotCache,
+    ) -> bool {
+        // Taken out, as the callback must not wait for the copy; a newer one stays instead.
+        let Some(mut look) = self.state.lock().ok().and_then(|mut state| state.look.take()) else {
+            return false;
+        };
+        let mut changed = false;
+        if !(look.saved && cache.confirm(self.hwnd, look.ext_rc))
+            && let Ok(texture) =
+                copy_window_frame_to_gpu(device, context, &look.frame, look.win_rc, look.ext_rc)
+        {
+            let now = Instant::now();
+            cache.insert(
+                self.hwnd,
+                CachedSnapshot {
+                    texture,
+                    extended_bounds: look.ext_rc,
+                    // SAFETY: Read-only window state query.
+                    is_minimized: unsafe { IsIconic(HWND(self.hwnd as *mut c_void)) }.as_bool(),
+                    captured_at: now,
+                    last_used_at: now,
+                },
+            );
+            look.saved = true;
+            changed = true;
+        }
+        let spare = match self.state.lock() {
+            Ok(mut state) if state.look.is_none() => {
+                state.look = Some(look);
                 None
             }
+            _ => Some(look.frame),
+        };
+        if let Some(frame) = spare {
+            let _ = frame.Close();
+        }
+        changed
+    }
+
+    fn let_go(&self) {
+        let held = self.state.lock().ok().and_then(|mut state| state.look.take());
+        if let Some(look) = held {
+            let _ = look.frame.Close();
         }
     }
 }
@@ -442,13 +569,19 @@ impl LiveWindowCapture {
 impl Drop for LiveWindowCapture {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.token);
-        let held = self.latest.lock().ok().and_then(|mut held| held.take());
-        if let Some(frame) = held {
-            let _ = frame.Close();
-        }
+        self.let_go();
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
+}
+
+/// The rect and the visible frame of a window that is on screen.
+pub(crate) fn rects_on_screen(hwnd: HWND) -> Option<(ScreenRect, ScreenRect)> {
+    // SAFETY: Read-only window state queries.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return None;
+    }
+    Some((raw_window_rect(hwnd)?, extended_frame_bounds(hwnd)?))
 }
 
 /// Public documented `IGraphicsCaptureItemInterop` IID (`Windows.Graphics.Capture.Interop.h`).
@@ -1392,5 +1525,170 @@ mod tests {
         assert_eq!(box_rc.top, 0);
         assert_eq!(box_rc.right, 1200);
         assert_eq!(box_rc.bottom, 800);
+    }
+
+    fn size(w: i32, h: i32) -> SizeInt32 {
+        SizeInt32 { Width: w, Height: h }
+    }
+
+    /// A window's rect with the shadow margins of Windows 11, and its visible frame.
+    fn rects(x: i32, w: i32, h: i32) -> Option<(ScreenRect, ScreenRect)> {
+        Some((ScreenRect::new(x - 7, 100, w + 14, h + 7), ScreenRect::new(x, 100, w, h)))
+    }
+
+    #[test]
+    fn a_live_look_is_the_last_whole_frame_of_the_window() {
+        let mut state = LiveState::new(size(600, 400));
+        let now = Instant::now();
+        assert_eq!(state.offer(1, size(600, 400), rects(0, 600, 400), now), (None, true));
+        // Each frame takes the place of the one before, which goes back to the pool; the worker
+        // is not woken for it.
+        assert_eq!(state.offer(2, size(600, 400), rects(0, 600, 400), now), (Some(1), false));
+        // Leaving the screen, half resized, and of another size: the last whole one stays.
+        assert_eq!(state.offer(3, size(600, 400), None, now), (Some(3), false));
+        assert_eq!(state.offer(4, size(600, 400), rects(0, 900, 700), now), (Some(4), false));
+        state.note = false;
+        assert_eq!(state.offer(5, size(900, 700), rects(0, 900, 700), now), (Some(5), true));
+        assert_eq!(state.resized, Some((size(900, 700), now)));
+        let look = state.look.as_ref().unwrap();
+        assert_eq!((look.frame, look.ext_rc.width), (2, 600));
+    }
+
+    #[test]
+    fn the_worker_looks_at_a_window_that_keeps_changing_only_now_and_then() {
+        let mut state = LiveState::new(size(600, 400));
+        let start = Instant::now();
+        let woken = (0..100)
+            .filter(|tenth| {
+                let now = start + Duration::from_millis(tenth * 100);
+                let wake = state.offer((), size(600, 400), rects(0, 600, 400), now).1;
+                state.note = false;
+                wake
+            })
+            .count();
+        assert_eq!(woken, 5, "in ten seconds of ten frames each");
+    }
+
+    #[test]
+    fn a_live_look_follows_the_window_only_while_it_is_of_the_same_size() {
+        let mut state = LiveState::new(size(600, 400));
+        state.offer((), size(600, 400), rects(0, 600, 400), Instant::now());
+        let (win, ext) = rects(50, 600, 400).unwrap();
+        state.moved(win, ext);
+        assert_eq!(state.look.as_ref().unwrap().ext_rc.x, 50);
+        let (win, ext) = rects(80, 900, 700).unwrap();
+        state.moved(win, ext);
+        assert_eq!(state.look.as_ref().unwrap().ext_rc.x, 50);
+    }
+
+    /// `cargo test -p platform-windows --lib live_capture_of_a_window -- --ignored --nocapture`
+    #[test]
+    #[ignore = "shows a window on the second display"]
+    fn live_capture_of_a_window_keeps_the_look_an_animation_needs() {
+        use crate::dcomp::DCompContext;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WS_OVERLAPPEDWINDOW,
+        };
+        let pump = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                let mut msg = MSG::default();
+                // SAFETY: Standard message pump of this test's thread.
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let primary = crate::dpi::primary_monitor_metrics().screen_rect;
+        let Some(display) = display_rects().into_iter().find(|rect| *rect != primary) else {
+            return;
+        };
+        let _ro = crate::dwm_capture::RoGuard::new().unwrap();
+        let (device, context) = DCompContext::create_hardware(None).unwrap();
+        let winrt = create_winrt_d3d_device(&device.cast().unwrap()).unwrap();
+        // SAFETY: A window of a system class, shown without taking the focus.
+        let window = OwnedHostHwnd(unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Mako live capture test"),
+                WS_OVERLAPPEDWINDOW,
+                display.x + 200,
+                display.y + 150,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            hwnd
+        });
+        let hwnd = window.0;
+        let raw = hwnd.0 as isize;
+        let place = |x: i32, w: i32, h: i32| {
+            // SAFETY: Our own window.
+            unsafe {
+                SetWindowPos(hwnd, None, display.x + x, display.y + 150, w, h, SWP_NOACTIVATE | SWP_NOZORDER)
+            }
+            .unwrap();
+        };
+        pump(500);
+        let wake = Arc::new(WakeEvent::new().unwrap());
+        let mut cap = LiveWindowCapture::start(&winrt, hwnd, &wake, None).unwrap();
+        let mut cache = SnapshotCache::default();
+        let cached = |cache: &SnapshotCache| {
+            let snap = cache.peek(raw).unwrap();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: Read-only texture description.
+            unsafe { snap.texture._texture.GetDesc(&mut desc) };
+            assert_eq!(
+                (desc.Width as i32, desc.Height as i32),
+                (snap.extended_bounds.width, snap.extended_bounds.height)
+            );
+            (snap.extended_bounds, snap.is_minimized)
+        };
+
+        pump(400);
+        let (win_rc, first) = rects_on_screen(hwnd).unwrap();
+        eprintln!("buffers {:?}, rect {win_rc:?}, frame {first:?}", cap.state.lock().unwrap().size);
+        assert!(cap.has_look(), "a still window has a frame");
+        assert!(cap.save_look(&device, &context, &mut cache));
+        assert_eq!(cached(&cache), (first, false));
+        assert!(!cap.save_look(&device, &context, &mut cache), "nothing changed: no copy");
+        assert!(!cap.is_unsaved());
+        assert_eq!(cap.look_again(), None);
+
+        // Resized: the look from before stays until it is saved, and the next one is whole.
+        place(200, 900, 600);
+        pump(400);
+        assert!(cap.due().is_some());
+        cap.save_look(&device, &context, &mut cache);
+        assert_eq!(cached(&cache), (first, false), "as it was before it was resized");
+        let new = cap.look_again();
+        assert!(new.is_some());
+        cap = LiveWindowCapture::start(&winrt, hwnd, &wake, new).unwrap();
+        pump(400);
+        assert!(cap.save_look(&device, &context, &mut cache), "a still window sends a frame again");
+        let second = rects_on_screen(hwnd).unwrap().1;
+        assert_eq!(cached(&cache), (second, false));
+
+        place(300, 900, 600);
+        pump(200);
+        let (win_rc, moved) = rects_on_screen(hwnd).unwrap();
+        cap.moved(win_rc, moved);
+        cap.save_look(&device, &context, &mut cache);
+        assert_eq!(cached(&cache), (moved, false));
+
+        // SAFETY: Our own window.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+        pump(500);
+        cache.clear();
+        assert!(cap.save_look(&device, &context, &mut cache));
+        assert_eq!(cached(&cache), (moved, true), "as it was before it was minimized");
     }
 }
