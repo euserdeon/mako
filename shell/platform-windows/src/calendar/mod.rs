@@ -6127,6 +6127,8 @@ mod tests {
     /// An app showing `section`, at rest and painted.
     fn painted_app(section: Section, interface: shell_core::InterfaceTheme) -> CalendarApp {
         let mut app = app_with(&[]);
+        // The cities show the time: a minute that turns mid-test is not a frame gone wrong.
+        app.now_ms = || 1_797_000_000_000;
         app.set_appearance(Appearance {
             interface,
             ..Appearance::default()
