@@ -4,7 +4,7 @@ use shell_core::IconBitmap;
 use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
 use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
 
-use crate::color::{blend_straight, lerp_premul, straight_to_premul};
+use crate::color::{blend_straight, lerp_premul, straight_to_premul, with_alpha};
 use crate::geom::{RectF, inflate};
 use crate::sdf::rounded_rect_sdf;
 
@@ -354,11 +354,11 @@ impl<'a> Canvas<'a> {
     }
 
     /// A drop shadow cast beneath a floating glass pane without leaving an unshaded gap below
-    /// the lower edge when `drop > 2.0`.
+    /// the lower edge when `drop > 1.0`.
     pub fn drop_shadow(&mut self, pane: RectF, radius: f32, spread: f32, drop: f32, argb: u32) {
         let drop = drop.clamp(0.0, pane.height * 0.5);
         let low = RectF::new(pane.x, pane.y + drop, pane.width, pane.height - drop);
-        self.draw_rounded_shadow(low, radius, spread, drop.min(2.0), argb);
+        self.draw_rounded_shadow(low, radius, spread, drop.min(1.0), argb);
     }
 
     /// Draws the signature macOS 1px inner specular glass rim (top brighter -> bottom subtle)
@@ -431,12 +431,49 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws the Golden Gate multi-pixel outer keyboard focus ring around `rect`.
+    /// Draws an analytic outer keyboard focus ring concentric with `rect` and `radius`.
     pub fn focus_ring(&mut self, rect: RectF, radius: f32, color: u32, scale: f32) {
-        let width = (2.0 * scale).round().max(2.0) as i32;
-        for step in 1..=width {
-            let by = step as f32;
-            self.stroke_rounded_rect_specular(inflate(rect, by), radius + by, color, color);
+        const FOCUS_RING_GAP: f32 = 1.0;
+        const FOCUS_RING_WIDTH: f32 = 2.0;
+        let (gap, outer) = (
+            FOCUS_RING_GAP * scale,
+            (FOCUS_RING_GAP + FOCUS_RING_WIDTH) * scale,
+        );
+        let radius = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
+        let area = self
+            .clip
+            .intersect(ClipRect::from_rect_f(inflate(rect, outer + 1.0)));
+        for y in area.y0.max(0)..area.y1 {
+            for x in area.x0.max(0)..area.x1 {
+                let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
+                let coverage = (d - gap + 0.5).min(outer - d + 0.5).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend_pixel(x, y, straight_to_premul(with_alpha(color, coverage)));
+                }
+            }
+        }
+    }
+
+    /// Fills where `distance` (in pixels, negative inside) places a shape with anti-aliased edges
+    /// inside `bounds`.
+    pub fn fill_sdf(
+        &mut self,
+        bounds: RectF,
+        argb: u32,
+        distance: impl Fn(f32, f32) -> f32,
+    ) {
+        let clip = ClipRect::from_rect_f(bounds).intersect(self.clip);
+        if clip.is_empty() {
+            return;
+        }
+        for y in clip.y0..clip.y1 {
+            let py = y as f32 + 0.5;
+            for x in clip.x0..clip.x1 {
+                let coverage = (0.5 - distance(x as f32 + 0.5, py)).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend_pixel(x, y, straight_to_premul(with_alpha(argb, coverage)));
+                }
+            }
         }
     }
 

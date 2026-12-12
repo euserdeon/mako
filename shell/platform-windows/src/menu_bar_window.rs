@@ -44,17 +44,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, PostMessageW,
+    GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
     UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, Result, s, w};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
-use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
+use crate::dock_capture::{
+    CROP_SLOTS, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
+};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile_source};
 use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
@@ -68,9 +70,12 @@ use crate::system_status::{LocalClockNow, MonitorWindowContext};
 use crate::taskbar::{TopBarAppBarGuard, WM_APP_TOPBAR_APPBAR};
 use crate::tracker::to_wide_null;
 use crate::ui_text::{self, Align, TextStyle};
+use crate::window::DwmVsyncPacer;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LUMA_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// The bar window's timer for a luminance still to be asked for or read.
+const LUMA_TIMER: usize = 1;
 
 /// Custom message posted from a top menu bar HWND to the primary Dock HWND on bar interaction.
 pub const WM_APP_MENUBAR_EVENT: u32 = 0x8000 + 40;
@@ -81,6 +86,7 @@ pub const MENUBAR_EV_LEAVE: usize = 2;
 pub const MENUBAR_EV_CLICK: usize = 3;
 pub const MENUBAR_EV_LIVE_FRAME: usize = 4;
 pub const MENUBAR_EV_APPBAR_POSCHANGED: usize = 5;
+pub const MENUBAR_EV_TICK: usize = 6;
 
 /// A single screen-space interactive target on the top menu bar used for seamless menu scrubbing.
 #[derive(Debug, Clone, Copy)]
@@ -173,6 +179,8 @@ struct GpuMenuBarPresenter {
     luma_pending: [bool; 2],
     luma_write_idx: usize,
     last_luma_dispatch: Option<Instant>,
+    /// What is behind the bar changed since its luminance was last asked for.
+    luma_stale: bool,
     overlay: Texture,
     /// One per capture buffer (`CROP_SLOTS`): a frame names the buffer it arrived in.
     crops: [Option<RenderCrop>; CROP_SLOTS],
@@ -187,7 +195,6 @@ impl GpuMenuBarPresenter {
         ctx: &DCompContext,
         hwnd: HWND,
         rect: ScreenRect,
-        capture_source: Option<&CaptureSource>,
     ) -> Result<Self> {
         let size = (rect.width.max(1) as u32, rect.height.max(1) as u32);
         let device = ctx.device();
@@ -242,20 +249,8 @@ impl GpuMenuBarPresenter {
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging1))?;
         }
 
-        let uses_dwm = capture_source.is_some_and(CaptureSource::uses_dwm_visual);
-        let capture = capture_source.and_then(|src| src.subscribe(hwnd));
-        if let Some(cap) = &capture {
-            if uses_dwm {
-                let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
-                set_excluded_from_live_preview(hwnd, true);
-            } else {
-                let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
-            }
-            cap.request(rect, size);
-        }
-
         Ok(Self {
-            capture,
+            capture: None,
             device: device.clone(),
             context: ctx.immediate_context().clone(),
             target,
@@ -268,6 +263,7 @@ impl GpuMenuBarPresenter {
             luma_pending: [false, false],
             luma_write_idx: 0,
             last_luma_dispatch: None,
+            luma_stale: false,
             overlay,
             crops: std::array::from_fn(|_| None),
             backdrop: None,
@@ -275,6 +271,32 @@ impl GpuMenuBarPresenter {
             uploaded: None,
             last_median_luma: None,
         })
+    }
+
+    /// Follows the desktop through `source` from now on. What is drawn stays until its first
+    /// frame comes.
+    fn set_capture(&mut self, hwnd: HWND, source: &CaptureSource) {
+        let Some(capture) = source.subscribe(hwnd) else {
+            return;
+        };
+        // SAFETY: `hwnd` is this presenter's own window.
+        unsafe {
+            if source.uses_dwm_visual() {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                set_excluded_from_live_preview(hwnd, true);
+            } else {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
+        capture.request(
+            self.rect,
+            (
+                self.rect.width.max(1) as u32,
+                self.rect.height.max(1) as u32,
+            ),
+        );
+        self.crops = std::array::from_fn(|_| None);
+        self.capture = Some(capture);
     }
 
     fn pull_live_backdrop(&mut self) -> bool {
@@ -370,11 +392,12 @@ impl GpuMenuBarPresenter {
         }
 
         // Dispatch a new async GPU sample at most once every 250 ms.
-        let due = self
-            .last_luma_dispatch
-            .is_none_or(|t| t.elapsed() >= LUMA_POLL_INTERVAL);
+        let due = self.luma_stale
+            && self
+                .last_luma_dispatch
+                .is_none_or(|t| t.elapsed() >= LUMA_POLL_INTERVAL);
         if due
-            && !self.luma_pending[self.luma_write_idx]
+            && !self.luma_pending.contains(&true)
             && let Some(crop) = self.backdrop.as_ref().filter(|c| !c.region.is_empty())
         {
             let constants = MenuBarShaderConstants {
@@ -424,13 +447,21 @@ impl GpuMenuBarPresenter {
                 self.context.OMSetRenderTargets(None, None);
                 self.context
                     .CopyResource(&self.luma_staging[self.luma_write_idx], &self.luma_rt);
+                // A clear bar presents nothing that would send it on.
+                self.context.Flush();
             }
             self.luma_pending[self.luma_write_idx] = true;
             self.luma_write_idx = 1 - self.luma_write_idx;
             self.last_luma_dispatch = Some(Instant::now());
+            self.luma_stale = false;
         }
 
         self.last_median_luma
+    }
+
+    /// Whether a luminance is still to be asked for, or to be read.
+    fn luma_unfinished(&self) -> bool {
+        self.luma_stale || self.luma_pending.contains(&true)
     }
 
     fn present(
@@ -778,7 +809,11 @@ unsafe extern "system" fn menubar_wnd_proc(
             };
             return LRESULT(0);
         }
-        WM_APP_LIVE_FRAME => {
+        WM_APP_LIVE_FRAME | WM_TIMER => {
+            if msg == WM_TIMER {
+                // SAFETY: Each timer is for one look; `on_live_frame` sets the next.
+                let _ = unsafe { KillTimer(Some(hwnd), wparam.0) };
+            }
             let _ = unsafe {
                 PostMessageW(
                     Some(target),
@@ -818,6 +853,11 @@ pub struct MonitorMenuBar {
     appbar: Option<TopBarAppBarGuard>,
     tag_ptr: *mut BarWndTag,
     gpu: Option<GpuMenuBarPresenter>,
+    /// The capture was started for this bar: there is no Dock on its display to share one with.
+    own_capture: bool,
+    /// The pace of this bar's own display. The main one's bar moves with the Dock there.
+    clock: Option<DwmVsyncPacer>,
+    last_step: Option<Instant>,
     cpu: Option<CpuLayeredBar>,
     fonts: BarFontSet,
     fg_buf: Vec<u32>,
@@ -825,6 +865,7 @@ pub struct MonitorMenuBar {
     fg_dirty: bool,
     last_cpu_ink_quant: u8,
     last_offset_y: i32,
+    fullscreen_active: bool,
     peek_dwell_start: Option<Instant>,
     peeking_fullscreen: bool,
 }
@@ -835,7 +876,6 @@ impl MonitorMenuBar {
         monitor_idx: usize,
         notify_hwnd: HWND,
         dcomp_ctx: Option<&Rc<DCompContext>>,
-        capture_source: Option<&CaptureSource>,
         register_appbar: bool,
     ) -> Option<Self> {
         ensure_bar_window_class();
@@ -898,8 +938,7 @@ impl MonitorMenuBar {
         // manages `rcWork` exclusively so Explorer never fights over the hidden bottom taskbar strip!
         let appbar = register_appbar.then(|| TopBarAppBarGuard::register(hwnd, sr, rect.height));
 
-        let gpu = dcomp_ctx
-            .and_then(|ctx| GpuMenuBarPresenter::new(ctx, hwnd, rect, capture_source).ok());
+        let gpu = dcomp_ctx.and_then(|ctx| GpuMenuBarPresenter::new(ctx, hwnd, rect).ok());
         let cpu = if gpu.is_none() {
             CpuLayeredBar::new(rect.width as u32, rect.height as u32)
         } else {
@@ -930,6 +969,16 @@ impl MonitorMenuBar {
             appbar,
             tag_ptr,
             gpu,
+            own_capture: false,
+            clock: (!monitor.is_primary).then(|| {
+                DwmVsyncPacer::new(
+                    notify_hwnd,
+                    WM_APP_MENUBAR_EVENT,
+                    (monitor_idx << 16) | MENUBAR_EV_TICK,
+                    (monitor.hmon_raw != 0).then_some(monitor.hmon_raw),
+                )
+            }),
+            last_step: None,
             cpu,
             fonts: BarFontSet::new(monitor.metrics.dpi_scale),
             fg_buf: vec![0u32; pixels],
@@ -937,14 +986,93 @@ impl MonitorMenuBar {
             fg_dirty: true,
             last_cpu_ink_quant: 255,
             last_offset_y: 0,
+            fullscreen_active: false,
             peek_dwell_start: None,
             peeking_fullscreen: false,
         })
     }
 
+    /// A refresh of the bar's own display (`clock`): moves it on, until it is at rest.
+    pub fn tick(&mut self, theme: &DockTheme, battery: BatteryStatus, network: &NetworkStatus) {
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        clock.clear_pending();
+        let now = Instant::now();
+        let dt = self
+            .last_step
+            .map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
+        self.last_step = Some(now);
+        let moving = self.ui.is_animating() && {
+            let moving = self.ui.step(dt.clamp(0.001, 0.05));
+            self.present(theme, battery, network);
+            moving
+        };
+        if !moving {
+            self.last_step = None;
+            if let Some(clock) = &self.clock {
+                clock.set_active(false);
+            }
+        }
+    }
+
     pub fn reassert_appbar(&mut self) {
         if let Some(ab) = &mut self.appbar {
             ab.reassert_if_drifted(self.monitor.metrics.screen_rect, self.rect.height);
+        }
+    }
+
+    /// Explorer started again and has forgotten every appbar: this one is registered afresh.
+    pub fn renew_appbar(&mut self) {
+        if let Some(ab) = &mut self.appbar {
+            ab.renew();
+        }
+    }
+
+    /// The capture this bar's glass is drawn from, of its own display.
+    pub fn capture_source(&self) -> Option<CaptureSource> {
+        let capture = self.gpu.as_ref()?.capture.as_ref()?;
+        Some(capture.source())
+    }
+
+    /// The capture started for this bar alone, if it has one (`start_capture`).
+    pub fn own_capture(&self) -> Option<CaptureSource> {
+        self.capture_source().filter(|_| self.own_capture)
+    }
+
+    /// Draws the bar's glass from `source`, the capture of the Dock on this display.
+    pub fn share_capture(&mut self, source: &CaptureSource) {
+        if self
+            .capture_source()
+            .is_some_and(|current| current.same_as(source))
+        {
+            return;
+        }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_capture(self.hwnd, source);
+            self.own_capture = false;
+        }
+        self.sync_capture_pace();
+    }
+
+    /// Draws the bar's glass from a capture of its own, started now unless it has one already.
+    pub fn start_capture(&mut self, ctx: &DCompContext) {
+        if self.own_capture().is_some() {
+            return;
+        }
+        if let Some(gpu) = &mut self.gpu
+            && let Some(source) = CaptureSource::start(ctx)
+        {
+            gpu.set_capture(self.hwnd, &source);
+            self.own_capture = true;
+        }
+        self.sync_capture_pace();
+    }
+
+    /// The wallpaper changed. A Dock tells its own capture.
+    pub fn refresh_own_wallpaper(&self) {
+        if let Some(source) = self.own_capture() {
+            source.request_wallpaper_refresh();
         }
     }
 
@@ -1158,6 +1286,7 @@ impl MonitorMenuBar {
         battery: BatteryStatus,
         network: &NetworkStatus,
     ) {
+        self.sync_capture_pace();
         let hide = self.ui.hide_fraction.value.clamp(0.0, 1.0);
         let offset_y = -(hide * (self.rect.height as f32 + 2.0)).round() as i32;
         if offset_y != self.last_offset_y {
@@ -1280,18 +1409,42 @@ impl MonitorMenuBar {
     /// Consumes a live desktop frame and returns `true` ONLY if the bar visually needs a present
     /// (skips unnecessary swapchain presents on transparent clean desktop!).
     pub fn on_live_frame(&mut self) -> bool {
-        if let Some(gpu) = &mut self.gpu
-            && gpu.pull_live_backdrop()
-        {
-            let prev_dark = self.ui.dark_ink_target;
-            if let Some(luma) = gpu.poll_median_luminance() {
-                self.ui.update_backdrop_luminance(luma);
-            }
-            let polarity_flipped = self.ui.dark_ink_target != prev_dark;
-            let frost_visible = self.ui.frost_mix.value > 0.002;
-            return frost_visible || polarity_flipped;
+        let Some(gpu) = &mut self.gpu else {
+            return false;
+        };
+        let changed = gpu.pull_live_backdrop();
+        gpu.luma_stale |= changed;
+        if !gpu.luma_unfinished() {
+            return false;
         }
-        false
+        let prev_dark = self.ui.dark_ink_target;
+        if let Some(luma) = gpu.poll_median_luminance() {
+            self.ui.update_backdrop_luminance(luma);
+        }
+        if gpu.luma_unfinished() {
+            // The last change there is has no other after it to have its luminance read by.
+            // SAFETY: A timer on this thread's own window, the same one each time.
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    LUMA_TIMER,
+                    LUMA_POLL_INTERVAL.as_millis() as u32,
+                    None,
+                )
+            };
+        }
+        let polarity_flipped = self.ui.dark_ink_target != prev_dark;
+        let frost_visible = changed && self.ui.frost_mix.value > 0.002;
+        frost_visible || polarity_flipped
+    }
+
+    /// The desktop behind the bar is followed live only while its frost shows: clear, all that
+    /// is told from it is the ink's colour, and nothing at all once the bar has slid away.
+    fn sync_capture_pace(&self) {
+        let Some(capture) = self.gpu.as_ref().and_then(|gpu| gpu.capture.as_ref()) else {
+            return;
+        };
+        capture.set_pace(capture_pace(&self.ui));
     }
 
     pub fn update_window_context(
@@ -1300,34 +1453,83 @@ impl MonitorMenuBar {
         auto_hide_fullscreen: bool,
         has_open_menu: bool,
     ) {
+        self.fullscreen_active = ctx.fullscreen_active;
         self.ui.set_window_touching_top(ctx.top_window_touching);
-        let want_hide = auto_hide_fullscreen && ctx.fullscreen_active && !has_open_menu;
-        if want_hide {
+        let cursor = if auto_hide_fullscreen && ctx.fullscreen_active && !has_open_menu {
             let mut pt = POINT::default();
-            let cursor_ok = unsafe { GetCursorPos(&mut pt) }.is_ok();
-            let in_monitor_x = pt.x >= self.rect.x && pt.x < self.rect.right();
-            if cursor_ok && in_monitor_x && pt.y <= self.rect.y + 2 {
-                let start = *self.peek_dwell_start.get_or_insert_with(Instant::now);
-                if start.elapsed() >= Duration::from_millis(220) {
-                    self.peeking_fullscreen = true;
-                }
-            } else if cursor_ok
-                && in_monitor_x
-                && pt.y <= self.rect.bottom() + 14
-                && self.peeking_fullscreen
-            {
-                // Keep peeking while cursor remains inside the bar!
-            } else {
-                self.peek_dwell_start = None;
-                self.peeking_fullscreen = false;
-            }
-            self.ui.set_hidden_for_fullscreen(!self.peeking_fullscreen);
+            unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+        } else {
+            None
+        };
+        self.apply_fullscreen_peek(cursor, Instant::now(), auto_hide_fullscreen, has_open_menu);
+    }
+
+    /// Lightweight cursor-only fullscreen top-peek check (zero `EnumWindows` / DWM ALPC).
+    /// Returns `true` when this bar is animating and needs VSync ticks.
+    pub fn poll_fullscreen_peek(
+        &mut self,
+        cursor: Option<(i32, i32)>,
+        now: Instant,
+        auto_hide_fullscreen: bool,
+        has_open_menu: bool,
+    ) -> bool {
+        self.apply_fullscreen_peek(cursor, now, auto_hide_fullscreen, has_open_menu);
+        self.ui.is_animating()
+    }
+
+    fn apply_fullscreen_peek(
+        &mut self,
+        cursor: Option<(i32, i32)>,
+        now: Instant,
+        auto_hide_fullscreen: bool,
+        has_open_menu: bool,
+    ) {
+        let want_hide = auto_hide_fullscreen && self.fullscreen_active && !has_open_menu;
+        if want_hide {
+            let hidden = step_fullscreen_peek(
+                self.rect,
+                cursor,
+                now,
+                &mut self.peek_dwell_start,
+                &mut self.peeking_fullscreen,
+            );
+            self.ui.set_hidden_for_fullscreen(hidden);
         } else {
             self.peek_dwell_start = None;
             self.peeking_fullscreen = false;
             self.ui.set_hidden_for_fullscreen(false);
         }
+        self.sync_capture_pace();
     }
+}
+
+/// Pure fullscreen top-edge peek state transition for a single monitor's bar.
+/// Returns `true` while the bar should remain hidden (`!peeking`).
+fn step_fullscreen_peek(
+    rect: ScreenRect,
+    cursor: Option<(i32, i32)>,
+    now: Instant,
+    dwell_start: &mut Option<Instant>,
+    peeking: &mut bool,
+) -> bool {
+    if let Some((px, py)) = cursor {
+        let in_monitor_x = px >= rect.x && px < rect.right();
+        if in_monitor_x && py <= rect.y + 2 {
+            let start = *dwell_start.get_or_insert(now);
+            if now.saturating_duration_since(start) >= Duration::from_millis(220) {
+                *peeking = true;
+            }
+        } else if in_monitor_x && py <= rect.bottom() + 14 && *peeking {
+            // Keep peeking while cursor remains inside the bar!
+        } else {
+            *dwell_start = None;
+            *peeking = false;
+        }
+    } else {
+        *dwell_start = None;
+        *peeking = false;
+    }
+    !*peeking
 }
 
 impl Drop for MonitorMenuBar {
@@ -1347,6 +1549,17 @@ impl Drop for MonitorMenuBar {
             let _ = unsafe { Box::from_raw(self.tag_ptr) };
             self.tag_ptr = std::ptr::null_mut();
         }
+    }
+}
+
+/// How soon the bar needs the desktop's changes, as it looks now.
+fn capture_pace(ui: &MenuBarUiState) -> CapturePace {
+    if ui.hide_fraction.target >= 1.0 && ui.hide_fraction.is_settled() {
+        CapturePace::Asleep
+    } else if ui.frost_mix.target > 0.0 || ui.frost_mix.value > 0.002 {
+        CapturePace::Live
+    } else {
+        CapturePace::Slow
     }
 }
 
@@ -1385,13 +1598,14 @@ impl TopMenuBarHost {
         self.bars.clear();
     }
 
+    /// A bar on each of `monitors` that has one, with no capture behind its glass yet
+    /// (`MonitorMenuBar::share_capture`, `start_capture`).
     pub fn rebuild_monitors(
         &mut self,
         monitors: &[MonitorEntry],
         cfg: &MenuBarConfig,
         notify_hwnd: HWND,
         dcomp_ctx: Option<&Rc<DCompContext>>,
-        capture_source: Option<&CaptureSource>,
         register_appbar: bool,
     ) {
         self.bars.clear();
@@ -1407,7 +1621,6 @@ impl TopMenuBarHost {
                 idx,
                 notify_hwnd,
                 dcomp_ctx,
-                capture_source,
                 register_appbar,
             ) {
                 self.bars.push(bar);
@@ -1454,6 +1667,8 @@ impl TopMenuBarHost {
     }
 
     /// Steps ONLY bars that are actively animating (zero GPU/CPU draws on idle bars during Dock hover!).
+    /// One that keeps the pace of its own display is only set going (`MonitorMenuBar::tick`), and
+    /// does not count as moving here.
     pub fn step_and_present(
         &mut self,
         dt: f32,
@@ -1464,6 +1679,10 @@ impl TopMenuBarHost {
         let mut moving = false;
         for bar in &mut self.bars {
             if bar.ui.is_animating() {
+                if let Some(clock) = &bar.clock {
+                    clock.set_active(true);
+                    continue;
+                }
                 let still = bar.ui.step(dt);
                 bar.present(theme, battery, network);
                 moving |= still;
@@ -1486,7 +1705,26 @@ impl TopMenuBarHost {
     pub fn any_fullscreen_active(&self) -> bool {
         self.bars
             .iter()
-            .any(|b| b.ui.hide_fraction.target > 0.5 || b.peeking_fullscreen)
+            .any(|b| b.fullscreen_active || b.ui.hide_fraction.target > 0.5 || b.peeking_fullscreen)
+    }
+
+    /// Lightweight cursor-only check for fullscreen top-edge peek across all bars.
+    /// Avoids calling `EnumWindows` / `DwmGetWindowAttribute` on the 10 Hz heartbeat timer.
+    pub fn poll_fullscreen_peek(
+        &mut self,
+        auto_hide_fullscreen: bool,
+        has_open_menu: bool,
+    ) -> bool {
+        let mut pt = POINT::default();
+        let cursor = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y));
+        let now = Instant::now();
+        let mut needs_anim = false;
+        for bar in &mut self.bars {
+            if bar.poll_fullscreen_peek(cursor, now, auto_hide_fullscreen, has_open_menu) {
+                needs_anim = true;
+            }
+        }
+        needs_anim
     }
 }
 
@@ -1501,11 +1739,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_frosted_bar_follows_the_desktop_live() {
+        let mut ui = MenuBarUiState::new(true);
+        let settle = |ui: &mut MenuBarUiState| while ui.step(0.016) {};
+        assert_eq!(capture_pace(&ui), CapturePace::Slow, "clear");
+        ui.set_window_touching_top(true);
+        assert_eq!(capture_pace(&ui), CapturePace::Live, "before the frost shows");
+        settle(&mut ui);
+        assert_eq!(capture_pace(&ui), CapturePace::Live);
+        ui.set_window_touching_top(false);
+        assert_eq!(capture_pace(&ui), CapturePace::Live, "still fading");
+        settle(&mut ui);
+        assert_eq!(capture_pace(&ui), CapturePace::Slow);
+        ui.set_window_touching_top(true);
+        ui.set_hidden_for_fullscreen(true);
+        assert_eq!(capture_pace(&ui), CapturePace::Live, "still sliding away");
+        settle(&mut ui);
+        assert_eq!(capture_pace(&ui), CapturePace::Asleep);
+        ui.set_hidden_for_fullscreen(false);
+        assert_eq!(capture_pace(&ui), CapturePace::Live, "as it starts to come back");
+    }
+
+    #[test]
     fn menu_bar_hlsl_shaders_compile_cleanly() {
         let compiled = bar_shaders();
         assert!(
             compiled.is_ok(),
             "menu_bar_glass.hlsl failed to compile: {compiled:?}"
         );
+    }
+
+    #[test]
+    fn fullscreen_peek_dwells_keeps_open_and_hides_again() {
+        let bar = ScreenRect::new(0, 0, 1920, 28);
+        let t0 = Instant::now();
+        let mut dwell = None;
+        let mut peeking = false;
+
+        // Cursor away from top edge: stays hidden, no dwell armed.
+        assert!(step_fullscreen_peek(bar, Some((500, 300)), t0, &mut dwell, &mut peeking));
+        assert!(dwell.is_none());
+        assert!(!peeking);
+
+        // Cursor hits top edge: starts dwell, still hidden until 220 ms pass.
+        assert!(step_fullscreen_peek(bar, Some((500, 1)), t0, &mut dwell, &mut peeking));
+        assert_eq!(dwell, Some(t0));
+        assert!(!peeking);
+
+        let t_early = t0 + Duration::from_millis(150);
+        assert!(step_fullscreen_peek(bar, Some((500, 2)), t_early, &mut dwell, &mut peeking));
+        assert!(!peeking);
+
+        // Past 220 ms dwell: bar peeks open (`hidden == false`).
+        let t_open = t0 + Duration::from_millis(230);
+        assert!(!step_fullscreen_peek(bar, Some((500, 0)), t_open, &mut dwell, &mut peeking));
+        assert!(peeking);
+
+        // Moving down inside the bar keeps it peeking open.
+        assert!(!step_fullscreen_peek(
+            bar,
+            Some((500, 40)),
+            t_open + Duration::from_millis(50),
+            &mut dwell,
+            &mut peeking
+        ));
+        assert!(peeking);
+
+        // Moving below bar + 14 px hysteresis (or to another monitor) hides again.
+        assert!(step_fullscreen_peek(
+            bar,
+            Some((500, 60)),
+            t_open + Duration::from_millis(100),
+            &mut dwell,
+            &mut peeking
+        ));
+        assert!(!peeking);
+        assert!(dwell.is_none());
+
+        // Missing cursor hides cleanly.
+        assert!(step_fullscreen_peek(bar, None, t_open, &mut dwell, &mut peeking));
+        assert!(!peeking);
     }
 }

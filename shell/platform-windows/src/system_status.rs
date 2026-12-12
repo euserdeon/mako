@@ -25,10 +25,13 @@ use shell_core::{
     normalize_app_id, should_show_in_dock, ui_strings,
 };
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
+    GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionMediaProperties,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
 };
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::Display::{
@@ -36,7 +39,8 @@ use windows::Win32::Devices::Display::{
     GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM,
+    CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HLOCAL, HWND, LPARAM, LocalFree, PROPERTYKEY,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -61,14 +65,15 @@ use windows::Win32::NetworkManagement::WiFi::{
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-    STGM_READ,
+    CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Power::{
-    GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState,
+    GetSystemPowerStatus, PowerGetActiveScheme, PowerSetActiveScheme, SYSTEM_POWER_STATUS,
+    SetSuspendState,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RegCloseKey,
@@ -110,9 +115,9 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     pid: 14,
 };
 
-const GUID_POWER_SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
-const GUID_BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
-const GUID_HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+const GUID_POWER_SAVER: GUID = GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
+const GUID_BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+const GUID_HIGH_PERF: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
 
 /// Local wall-clock snapshot from Win32 `GetLocalTime`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +152,15 @@ impl LocalClockNow {
     pub fn ms_until_next_minute(&self) -> u32 {
         let elapsed_ms = u32::from(self.second) * 1000 + u32::from(self.millisecond);
         60_000u32.saturating_sub(elapsed_ms).saturating_add(35).clamp(250, 60_500)
+    }
+
+    /// Exact milliseconds until the next whole-second rollover (+20 ms margin so the timer never
+    /// fires early and misses the second flip).
+    pub fn ms_until_next_second(&self) -> u32 {
+        1_000u32
+            .saturating_sub(u32::from(self.millisecond))
+            .saturating_add(20)
+            .clamp(20, 1_050)
     }
 }
 
@@ -298,34 +312,38 @@ pub fn query_battery_status() -> BatteryStatus {
     query_battery_status_fast(query_active_power_mode())
 }
 
+/// The power plan in use, read from the power API itself (well under a millisecond, where
+/// running `powercfg` cost a process, a console host and a virus scan every time).
 pub fn query_active_power_mode() -> PowerMode {
-    let Ok(out) = Command::new("powercfg")
-        .args(["/getactivescheme"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+    let mut scheme: *mut GUID = std::ptr::null_mut();
+    // SAFETY: The call allocates the GUID it writes `scheme` to; it is freed below.
+    if unsafe { PowerGetActiveScheme(None, &mut scheme) } != ERROR_SUCCESS || scheme.is_null() {
         return PowerMode::Balanced;
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    if stdout.contains(GUID_POWER_SAVER) {
-        PowerMode::PowerSaver
-    } else if stdout.contains(GUID_HIGH_PERF) {
-        PowerMode::HighPerformance
-    } else {
-        PowerMode::Balanced
+    }
+    // SAFETY: `scheme` points at the GUID the call allocated, freed once read.
+    let mode = power_mode_of(unsafe { &*scheme });
+    // SAFETY: As above; nothing reads `scheme` after this.
+    let _ = unsafe { LocalFree(Some(HLOCAL(scheme.cast()))) };
+    mode
+}
+
+/// The power mode a power plan is: one of the user's own counts as Balanced.
+fn power_mode_of(scheme: &GUID) -> PowerMode {
+    match *scheme {
+        GUID_POWER_SAVER => PowerMode::PowerSaver,
+        GUID_HIGH_PERF => PowerMode::HighPerformance,
+        _ => PowerMode::Balanced,
     }
 }
 
 pub fn set_power_mode(mode: PowerMode) {
-    let guid = match mode {
+    let scheme = match mode {
         PowerMode::PowerSaver => GUID_POWER_SAVER,
         PowerMode::Balanced => GUID_BALANCED,
         PowerMode::HighPerformance => GUID_HIGH_PERF,
     };
-    let _ = Command::new("powercfg")
-        .args(["/setactive", guid])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    // SAFETY: `scheme` lives across the call, which only reads it.
+    let _ = unsafe { PowerSetActiveScheme(None, Some(&scheme)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -340,12 +358,14 @@ pub fn query_network_status(include_nearby: bool) -> NetworkStatus {
     let mut client = HANDLE::default();
     // SAFETY: Opens read-only WLAN handle; closed cleanly via `WlanCloseHandle` below.
     let open_rc = unsafe { WlanOpenHandle(2, None, &mut negotiated_ver, &mut client) };
+    let mut wlan_answered = false;
     if open_rc == 0 && !client.is_invalid() {
         let mut iface_list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         // SAFETY: Valid WLAN client handle.
         if unsafe { WlanEnumInterfaces(client, None, &mut iface_list_ptr) } == 0
             && !iface_list_ptr.is_null()
         {
+            wlan_answered = true;
             // SAFETY: Pointer returned by `WlanEnumInterfaces` with `dwNumberOfItems` entries.
             let num_ifaces = unsafe { (*iface_list_ptr).dwNumberOfItems } as usize;
             if num_ifaces > 0 {
@@ -443,8 +463,12 @@ pub fn query_network_status(include_nearby: bool) -> NetworkStatus {
         .sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal_pct.cmp(&a.signal_pct)));
     status.available_networks.truncate(10);
 
-    // Also query WinRT Wi-Fi radio state if WLAN didn't already confirm enabled.
+    // Also query WinRT Wi-Fi radio state if WLAN didn't already confirm enabled. When WLAN
+    // answered and lists no adapter at all (a wired desktop) there is no Wi-Fi radio to ask
+    // about, and asking every refresh costs a WinRT round trip for nothing.
+    let no_wifi_adapter = wlan_answered && !status.wifi_supported;
     if !status.wifi_enabled
+        && !no_wifi_adapter
         && let Some((avail, on)) = query_radio_state(RadioKind::WiFi)
     {
         status.wifi_supported = status.wifi_supported || avail;
@@ -910,6 +934,42 @@ mod brightness_tests {
     use super::*;
 
     #[test]
+    fn the_desktops_own_windows_are_told_by_class_and_nothing_else_is() {
+        let wide = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+        for name in DESKTOP_SHELL_CLASSES {
+            assert!(is_desktop_shell_class(&wide(name)), "{name}");
+        }
+        // As the name was matched before: whole, and to the letter's case.
+        for name in [
+            "",
+            "Progma",
+            "Progman2",
+            "progman",
+            "Chrome_WidgetWin_1",
+            "WorkerW ",
+            "Shell_TrayWnd_",
+        ] {
+            assert!(!is_desktop_shell_class(&wide(name)), "{name:?}");
+        }
+        // A name that is not text at all is no shell's either.
+        assert!(!is_desktop_shell_class(&[0xD800, 0x0050]));
+    }
+
+    #[test]
+    fn a_power_plan_is_read_by_its_guid_and_ones_own_plan_counts_as_balanced() {
+        assert_eq!(power_mode_of(&GUID_POWER_SAVER), PowerMode::PowerSaver);
+        assert_eq!(power_mode_of(&GUID_HIGH_PERF), PowerMode::HighPerformance);
+        assert_eq!(power_mode_of(&GUID_BALANCED), PowerMode::Balanced);
+        let own = GUID::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        assert_eq!(power_mode_of(&own), PowerMode::Balanced);
+        // The same plans as `powercfg /list` prints them.
+        assert_eq!(
+            format!("{GUID_POWER_SAVER:?}").to_ascii_lowercase(),
+            "a1841308-3541-4fab-bc81-f71556f20b4a"
+        );
+    }
+
+    #[test]
     fn a_wide_cover_is_cropped_to_its_centre_square() {
         // A 16:9 video frame: red bars either side of a green centre.
         let (w, h) = (16u32, 9u32);
@@ -997,9 +1057,7 @@ pub enum MediaCommand {
 
 /// The cover art is decoded this large (pixels, square): sharp in Control Center at 200%.
 const MEDIA_ART_PX: u32 = 160;
-/// How often an open Control Center re-reads what is playing.
-const MEDIA_POLL: Duration = Duration::from_millis(600);
-/// After a play/pause or skip, the player is read again this soon, once it has acted.
+/// After a play/pause or skip, re-read once this soon in case a legacy player omits SMTC events.
 const MEDIA_SETTLE: Duration = Duration::from_millis(280);
 
 /// The last track's cover, so it is decoded once per track rather than on every read.
@@ -1134,9 +1192,9 @@ fn square_cover(art: &IconBitmap, side: u32) -> IconBitmap {
     IconBitmap::new(side as u32, side as u32, px)
 }
 
-/// Keeps what is playing current while Control Center is open: a background thread reads
-/// the player every `MEDIA_POLL` (and soon after a command) and hands over each change.
-/// Dropping it stops the thread.
+/// Keeps what is playing current while Control Center is open using WinRT SMTC events
+/// (`CurrentSessionChanged`, `SessionsChanged`, `MediaPropertiesChanged`, `PlaybackInfoChanged`)
+/// with 0 idle polling. Dropping it unregisters all handlers and stops the thread.
 pub struct MediaWatcher {
     shared: Arc<(Mutex<MediaWatch>, Condvar)>,
 }
@@ -1144,14 +1202,25 @@ pub struct MediaWatcher {
 #[derive(Default)]
 struct MediaWatch {
     latest: Option<MediaPlaybackState>,
-    kicked: bool,
+    dirty: bool,
+    sessions_dirty: bool,
+    settle_at: Option<Instant>,
     stopped: bool,
+    /// Called on the watcher's thread whenever `latest` is set (`MediaWatcher::on_change`).
+    notify: Option<Box<dyn Fn() + Send>>,
 }
 
 impl MediaWatcher {
     /// Starts watching; `shown` is what the panel shows now, so only changes are handed over.
     pub fn start(shown: MediaPlaybackState) -> Self {
-        let shared = Arc::new((Mutex::new(MediaWatch::default()), Condvar::new()));
+        let shared = Arc::new((
+            Mutex::new(MediaWatch {
+                dirty: true,
+                sessions_dirty: true,
+                ..MediaWatch::default()
+            }),
+            Condvar::new(),
+        ));
         let worker = Arc::clone(&shared);
         let _ = std::thread::Builder::new()
             .name("mako-media-watch".to_string())
@@ -1168,10 +1237,28 @@ impl MediaWatcher {
             .take()
     }
 
-    /// Reads the player again shortly, after a command has had time to act.
+    /// Calls `notify` (on the watcher's thread) whenever a new state is ready to `take`, so the
+    /// one watching need not poll for it. If an initial change already arrived, fires at once.
+    pub fn on_change(&self, notify: impl Fn() + Send + 'static) {
+        let (lock, _) = &*self.shared;
+        let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if watch.stopped {
+            return;
+        }
+        let has_pending = watch.latest.is_some();
+        watch.notify = Some(Box::new(notify));
+        if has_pending && let Some(cb) = &watch.notify {
+            cb();
+        }
+    }
+
+    /// Schedules a single post-command settle check in case a fallback media-key player does not
+    /// emit SMTC events immediately.
     pub fn kick(&self) {
         let (lock, cv) = &*self.shared;
-        lock.lock().unwrap_or_else(PoisonError::into_inner).kicked = true;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .settle_at = Some(Instant::now() + MEDIA_SETTLE);
         cv.notify_one();
     }
 }
@@ -1179,55 +1266,213 @@ impl MediaWatcher {
 impl Drop for MediaWatcher {
     fn drop(&mut self) {
         let (lock, cv) = &*self.shared;
-        lock.lock().unwrap_or_else(PoisonError::into_inner).stopped = true;
+        let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        watch.stopped = true;
+        // Whoever was told of changes is going away with it.
+        watch.notify = None;
+        drop(watch);
         cv.notify_one();
     }
 }
 
-fn media_watch_loop(shared: &(Mutex<MediaWatch>, Condvar), mut shown: MediaPlaybackState) {
-    // SAFETY: COM for this worker thread (WinRT and WIC); it ends with the thread.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let (lock, cv) = shared;
-    let mut mgr = media_manager();
-    // Read at once: the panel opened with the status worker's last snapshot.
-    let mut wait = Duration::ZERO;
-    loop {
+struct SmtcManagerSub {
+    mgr: GlobalSystemMediaTransportControlsSessionManager,
+    current_token: Option<i64>,
+    sessions_token: Option<i64>,
+}
+
+impl SmtcManagerSub {
+    fn subscribe(
+        mgr: GlobalSystemMediaTransportControlsSessionManager,
+        shared: &Arc<(Mutex<MediaWatch>, Condvar)>,
+    ) -> Self {
+        let s1 = Arc::clone(shared);
+        let current_token = mgr
+            .CurrentSessionChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                CurrentSessionChangedEventArgs,
+            >::new(move |_, _| {
+                let (lock, cv) = &*s1;
+                let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                watch.dirty = true;
+                watch.sessions_dirty = true;
+                cv.notify_one();
+                Ok(())
+            }))
+            .ok();
+        let s2 = Arc::clone(shared);
+        let sessions_token = mgr
+            .SessionsChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                SessionsChangedEventArgs,
+            >::new(move |_, _| {
+                let (lock, cv) = &*s2;
+                let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                watch.dirty = true;
+                watch.sessions_dirty = true;
+                cv.notify_one();
+                Ok(())
+            }))
+            .ok();
+        Self {
+            mgr,
+            current_token,
+            sessions_token,
+        }
+    }
+}
+
+impl Drop for SmtcManagerSub {
+    fn drop(&mut self) {
+        if let Some(tok) = self.current_token.take() {
+            let _ = self.mgr.RemoveCurrentSessionChanged(tok);
+        }
+        if let Some(tok) = self.sessions_token.take() {
+            let _ = self.mgr.RemoveSessionsChanged(tok);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SmtcSessionSubs {
+    entries: Vec<(
+        GlobalSystemMediaTransportControlsSession,
+        Option<i64>,
+        Option<i64>,
+    )>,
+}
+
+impl SmtcSessionSubs {
+    fn clear(&mut self) {
+        for (session, props_tok, info_tok) in self.entries.drain(..) {
+            if let Some(tok) = props_tok {
+                let _ = session.RemoveMediaPropertiesChanged(tok);
+            }
+            if let Some(tok) = info_tok {
+                let _ = session.RemovePlaybackInfoChanged(tok);
+            }
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        mgr: &GlobalSystemMediaTransportControlsSessionManager,
+        shared: &Arc<(Mutex<MediaWatch>, Condvar)>,
+    ) {
+        self.clear();
+        let mut sessions: Vec<GlobalSystemMediaTransportControlsSession> = mgr
+            .GetSessions()
+            .ok()
+            .map(|list| list.into_iter().collect())
+            .unwrap_or_default();
+        if sessions.is_empty()
+            && let Ok(current) = mgr.GetCurrentSession()
         {
+            sessions.push(current);
+        }
+        for session in sessions {
+            let s1 = Arc::clone(shared);
+            let props_tok = session
+                .MediaPropertiesChanged(&TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSession,
+                    MediaPropertiesChangedEventArgs,
+                >::new(move |_, _| {
+                    let (lock, cv) = &*s1;
+                    lock.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
+                    cv.notify_one();
+                    Ok(())
+                }))
+                .ok();
+            let s2 = Arc::clone(shared);
+            let info_tok = session
+                .PlaybackInfoChanged(&TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSession,
+                    PlaybackInfoChangedEventArgs,
+                >::new(move |_, _| {
+                    let (lock, cv) = &*s2;
+                    lock.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
+                    cv.notify_one();
+                    Ok(())
+                }))
+                .ok();
+            self.entries.push((session, props_tok, info_tok));
+        }
+    }
+}
+
+impl Drop for SmtcSessionSubs {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn media_watch_loop(shared: &Arc<(Mutex<MediaWatch>, Condvar)>, mut shown: MediaPlaybackState) {
+    // SAFETY: COM MTA for this worker thread (WinRT and WIC); uninitialized on exit below.
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let (lock, cv) = &**shared;
+    let mgr_sub = media_manager().map(|mgr| SmtcManagerSub::subscribe(mgr, shared));
+    let mut session_subs = SmtcSessionSubs::default();
+
+    loop {
+        let resubscribe = {
             let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let deadline = Instant::now() + wait;
             loop {
                 if watch.stopped {
+                    drop(watch);
+                    drop(session_subs);
+                    drop(mgr_sub);
+                    if com_hr.is_ok() {
+                        // SAFETY: Matches successful `CoInitializeEx` on this same thread.
+                        unsafe { CoUninitialize() };
+                    }
                     return;
                 }
-                if watch.kicked {
-                    watch.kicked = false;
-                    drop(watch);
-                    std::thread::sleep(MEDIA_SETTLE);
+                if watch.dirty {
+                    watch.dirty = false;
+                    watch.settle_at = None;
+                    break std::mem::take(&mut watch.sessions_dirty);
+                }
+                if let Some(deadline) = watch.settle_at {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        watch.settle_at = None;
+                        break std::mem::take(&mut watch.sessions_dirty);
+                    }
+                    watch = cv
+                        .wait_timeout(watch, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                } else {
+                    // Park at 0.00% CPU until an SMTC event, `kick()`, or `Drop`.
+                    watch = cv.wait(watch).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        };
+
+        if let Some(sub) = &mgr_sub {
+            if resubscribe {
+                session_subs.refresh(&sub.mgr, shared);
+            }
+            let now = query_media_with(&sub.mgr);
+            if now != shown {
+                shown = now.clone();
+                let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if watch.stopped {
                     break;
                 }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
+                watch.latest = Some(now);
+                if let Some(notify) = &watch.notify {
+                    notify();
                 }
-                watch = cv
-                    .wait_timeout(watch, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
             }
         }
-        wait = MEDIA_POLL;
-        if mgr.is_none() {
-            mgr = media_manager();
-        }
-        let now = mgr.as_ref().map(query_media_with).unwrap_or_default();
-        if now != shown {
-            shown = now.clone();
-            let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if watch.stopped {
-                return;
-            }
-            watch.latest = Some(now);
-        }
+    }
+
+    drop(session_subs);
+    drop(mgr_sub);
+    if com_hr.is_ok() {
+        // SAFETY: Matches successful `CoInitializeEx` on this same thread.
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -1304,6 +1549,25 @@ pub struct MonitorWindowContext {
     pub has_focused_window: bool,
 }
 
+/// The window classes of Windows' own desktop and taskbars, which are no app's window.
+const DESKTOP_SHELL_CLASSES: [&str; 7] = [
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "EdgeUiInputTopWndClass",
+    "ApplicationManager_ImmersiveShellWindow",
+];
+
+/// Whether `class` (a window class name, UTF-16) is one of `DESKTOP_SHELL_CLASSES`. Compared
+/// as it stands: no `String` is made for each window looked at.
+fn is_desktop_shell_class(class: &[u16]) -> bool {
+    DESKTOP_SHELL_CLASSES.iter().any(|name| {
+        name.len() == class.len() && name.bytes().map(u16::from).eq(class.iter().copied())
+    })
+}
+
 pub fn probe_monitors_window_context(
     monitors: &[MonitorEntry],
     bar_height_dip: f32,
@@ -1332,39 +1596,7 @@ pub fn probe_monitors_window_context(
             return BOOL(1);
         }
 
-        // Ignore cloaked UWP/virtual-desktop windows.
-        let mut cloaked = 0u32;
-        if unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&mut cloaked as *mut u32).cast::<c_void>(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        }
-        .is_ok()
-            && cloaked != 0
-        {
-            return BOOL(1);
-        }
-
-        // Ignore Windows desktop shells & taskbars.
-        let mut cls_buf = [0u16; 64];
-        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) }.max(0) as usize;
-        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "Windows.UI.Core.CoreWindow"
-                | "EdgeUiInputTopWndClass"
-                | "ApplicationManager_ImmersiveShellWindow"
-        ) {
-            return BOOL(1);
-        }
-
+        // Fast geometry rejection BEFORE class-name queries and expensive DWM ALPC calls.
         let mut rc = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
             return BOOL(1);
@@ -1387,26 +1619,57 @@ pub fn probe_monitors_window_context(
         let sr = mon.metrics.screen_rect;
         let bar_h = (ctx.bar_height_dip * mon.metrics.dpi_scale).round() as i32;
         let is_fg = hwnd == ctx.fg;
-        if is_fg {
-            ctx.out[idx].has_focused_window = true;
-        }
-
-        // Fullscreen check: foreground window fills the entire monitor and isn't a standard framed window.
-        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-        let has_frame = (style & WS_THICKFRAME.0) != 0;
-        let covers_screen = rc.left <= sr.x + 2
-            && rc.top <= sr.y + 2
-            && rc.right >= sr.right() - 2
-            && rc.bottom >= sr.bottom() - 2;
-        if is_fg && covers_screen && (!has_caption || !has_frame) {
-            ctx.out[idx].fullscreen_active = true;
-        }
 
         // Top-touching check: maximized window or window whose top touches near/under the top bar.
         let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
         let top_touches = rc.top <= sr.y + bar_h + 10 && rc.bottom > sr.y + bar_h + 40;
-        if (zoomed || top_touches) && w >= sr.width / 4 {
+        let candidate_top_touch = (zoomed || top_touches) && w >= sr.width / 4;
+
+        // Non-foreground windows can only set `top_window_touching`; skip class + DWM ALPC when
+        // this window cannot change that bit.
+        if !is_fg && (ctx.out[idx].top_window_touching || !candidate_top_touch) {
+            return BOOL(1);
+        }
+
+        // Ignore Windows desktop shells & taskbars (zero-allocation UTF-16 comparison).
+        let mut cls_buf = [0u16; 64];
+        let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) }.max(0) as usize;
+        if is_desktop_shell_class(&cls_buf[..cls_len.min(cls_buf.len())]) {
+            return BOOL(1);
+        }
+
+        // Ignore cloaked UWP/virtual-desktop windows (deferred until last to minimize DWM ALPC).
+        let mut cloaked = 0u32;
+        if unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+
+        if is_fg {
+            ctx.out[idx].has_focused_window = true;
+            // Fullscreen check: foreground window fills the entire monitor and isn't a standard framed window.
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+            let has_frame = (style & WS_THICKFRAME.0) != 0;
+            let covers_screen = rc.left <= sr.x + 2
+                && rc.top <= sr.y + 2
+                && rc.right >= sr.right() - 2
+                && rc.bottom >= sr.bottom() - 2;
+            if covers_screen && (!has_caption || !has_frame) {
+                ctx.out[idx].fullscreen_active = true;
+            }
+        }
+
+        if candidate_top_touch {
             ctx.out[idx].top_window_touching = true;
         }
 
@@ -2187,12 +2450,23 @@ fn collect_shortcuts(
 pub const WM_APP_STATUS_READY: u32 = 0x8000 + 42;
 
 /// Cached system status snapshot read instantaneously by the UI thread with zero blocking I/O.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SystemStatusSnapshot {
     pub battery: BatteryStatus,
     pub network: NetworkStatus,
     pub control_center: ControlCenterState,
-    pub spotlight_catalog: Vec<SpotlightItem>,
+    pub spotlight_catalog: Arc<[SpotlightItem]>,
+}
+
+impl Default for SystemStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            battery: BatteryStatus::default(),
+            network: NetworkStatus::default(),
+            control_center: ControlCenterState::default(),
+            spotlight_catalog: Arc::from([]),
+        }
+    }
 }
 
 struct WorkerJobs {
@@ -2280,13 +2554,18 @@ impl SystemStatusWorker {
 
                     let mut bar_changed = false;
                     if do_basic || do_net_scan {
-                        let bat = query_battery_status();
+                        let bat = do_basic.then(query_battery_status);
                         let net = query_network_status(do_net_scan);
                         if let Ok(mut snap) = bg.snapshot.lock() {
-                            if snap.battery != bat || snap.network.kind != net.kind {
+                            if let Some(bat) = bat {
+                                if snap.battery != bat {
+                                    bar_changed = true;
+                                }
+                                snap.battery = bat;
+                            }
+                            if snap.network.kind != net.kind {
                                 bar_changed = true;
                             }
-                            snap.battery = bat;
                             snap.network = net;
                         }
                     }
@@ -2299,7 +2578,8 @@ impl SystemStatusWorker {
                     }
 
                     if let Some((pinned, lang)) = do_spot {
-                        let catalog = build_spotlight_catalog(&pinned, lang);
+                        let catalog: Arc<[SpotlightItem]> =
+                            Arc::from(build_spotlight_catalog(&pinned, lang));
                         if let Ok(mut snap) = bg.snapshot.lock() {
                             snap.spotlight_catalog = catalog;
                         }
@@ -2322,6 +2602,34 @@ impl SystemStatusWorker {
             .snapshot
             .lock()
             .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// The battery and the network alone, as `snapshot` has them: what the top bar shows. A
+    /// whole snapshot copies Spotlight's catalogue and the album cover with it.
+    pub fn battery_and_network(&self) -> (BatteryStatus, NetworkStatus) {
+        self.shared
+            .snapshot
+            .lock()
+            .map(|g| (g.battery, g.network.clone()))
+            .unwrap_or_default()
+    }
+
+    /// O(1) ref-counted handle to Spotlight's cached catalogue alone.
+    pub fn spotlight_catalog(&self) -> Arc<[SpotlightItem]> {
+        self.shared
+            .snapshot
+            .lock()
+            .map(|g| Arc::clone(&g.spotlight_catalog))
+            .unwrap_or_else(|_| Arc::from([]))
+    }
+
+    /// Clones only the cached Control Center state (only needed when opening Control Center).
+    pub fn control_center(&self) -> ControlCenterState {
+        self.shared
+            .snapshot
+            .lock()
+            .map(|g| g.control_center.clone())
             .unwrap_or_default()
     }
 
@@ -2362,5 +2670,28 @@ impl Drop for SystemStatusWorker {
         }
         // Detach without blocking exit if an OS call is mid-flight.
         let _ = self.handle.take();
+    }
+}
+
+#[cfg(test)]
+mod context_probe_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_shell_classes_match_utf16_without_allocating() {
+        for name in DESKTOP_SHELL_CLASSES {
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            assert!(
+                is_desktop_shell_class(&wide),
+                "expected {name} to be ignored"
+            );
+        }
+        for app in ["Chrome_WidgetWin_1", "Notepad", "Progman2", "progman", ""] {
+            let wide: Vec<u16> = app.encode_utf16().collect();
+            assert!(
+                !is_desktop_shell_class(&wide),
+                "expected {app:?} not to be ignored"
+            );
+        }
     }
 }

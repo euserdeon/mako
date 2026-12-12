@@ -1,3 +1,4 @@
+use crate::i18n::LanguagePreference;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -79,7 +80,7 @@ const fn default_true() -> bool {
 }
 
 const fn default_config_version() -> u32 {
-    6
+    7
 }
 
 /// The Calendar app's id in the Dock: its executable's name without the extension.
@@ -296,6 +297,11 @@ impl DockConfig {
             .any(|pin| pin.id.eq_ignore_ascii_case(CALENDAR_APP_ID))
         {
             self.pinned.push(calendar_pin());
+        }
+        // Until version 7 Mako followed Windows' language unasked, and only in part. Now all of
+        // it is in English unless another language is chosen in Settings.
+        if self.version < 7 && self.menu_bar.language == LanguagePreference::Auto {
+            self.menu_bar.language = LanguagePreference::EnUs;
         }
         self.version = default_config_version();
         true
@@ -708,7 +714,7 @@ mod tests {
         appearance.menu_bar.show_battery = crate::menu_bar::BatteryDisplayMode::Always;
         appearance.menu_bar.show_battery_percentage = true;
         appearance.menu_bar.clock_24h = Some(true);
-        appearance.menu_bar.language = crate::i18n::LanguagePreference::EnUs;
+        appearance.menu_bar.language = LanguagePreference::PtBr;
         appearance.menu_bar.search_hotkey_enabled = false;
         config.set_appearance(appearance, config.theme);
         assert_eq!(config.menu_bar, appearance.menu_bar);
@@ -968,6 +974,26 @@ mod tests {
         cfg.pinned.pop();
         assert!(!cfg.migrate());
         assert_eq!(cfg.pinned, before);
+    }
+
+    #[test]
+    fn an_older_dock_comes_to_english_once_and_a_choice_made_since_stays() {
+        let mut cfg = DockConfig::default_windows_pins();
+        cfg.version = 6;
+        cfg.menu_bar.language = LanguagePreference::Auto;
+        assert!(cfg.migrate());
+        assert_eq!(cfg.menu_bar.language, LanguagePreference::EnUs);
+
+        // Asked to follow Windows afterwards, it does.
+        cfg.menu_bar.language = LanguagePreference::Auto;
+        assert!(!cfg.migrate());
+        assert_eq!(cfg.menu_bar.language, LanguagePreference::Auto);
+
+        // A language someone had chosen is kept.
+        cfg.version = 6;
+        cfg.menu_bar.language = LanguagePreference::PtBr;
+        assert!(cfg.migrate());
+        assert_eq!(cfg.menu_bar.language, LanguagePreference::PtBr);
     }
 
     #[test]

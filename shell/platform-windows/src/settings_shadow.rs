@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HGDIOBJ, ReleaseDC, SelectObject,
+    HDC, HGDIOBJ, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -128,6 +128,8 @@ pub(crate) struct SettingsShadow {
     hwnd: HWND,
     painted: Option<Look>,
     visible: bool,
+    /// The bitmap the shadow is painted into, kept from one size to the next.
+    surface: Option<Surface>,
 }
 
 impl SettingsShadow {
@@ -163,6 +165,7 @@ impl SettingsShadow {
                 hwnd,
                 painted: None,
                 visible: false,
+                surface: None,
             })
         }
     }
@@ -184,6 +187,9 @@ impl SettingsShadow {
                 let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.visible = false;
             }
+            // Hidden (minimized, maximized): nothing to paint, so its bitmap goes too.
+            self.surface = None;
+            self.painted = None;
             return;
         };
         let margin = (MARGIN * dpi).round() as i32;
@@ -216,23 +222,36 @@ impl SettingsShadow {
         self.visible = true;
     }
 
-    fn paint(&self, look: Look, margin: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
-        let pixels = render(look, margin, w, h);
-        upload_layered(self.hwnd, &pixels, x, y, w, h)
+    fn paint(&mut self, look: Look, margin: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
+        if !self.surface.as_ref().is_some_and(|s| s.holds(w, h)) {
+            // Dropped first, so the old bitmap is gone before the new one is made.
+            self.surface = None;
+            self.surface = Surface::new(w, h);
+        }
+        let Some(surface) = self.surface.as_mut() else {
+            return false;
+        };
+        let stride = surface.width as usize;
+        render_into(surface.pixels(), stride, look, margin, w, h);
+        surface.present(self.hwnd, x, y, w, h)
     }
 }
 
-/// The shadow bitmap (premultiplied black) for a window of `look`'s size, `margin` px around.
-fn render(look: Look, margin: i32, w: i32, h: i32) -> Vec<u32> {
-    {
-        let mut pixels = vec![0u32; (w * h) as usize];
+/// How the shadow falls around a window: what one pixel of it is.
+struct Shade {
+    body: RectF,
+    radius: f32,
+    ambient: f32,
+    contact: f32,
+    ambient_sigma: f32,
+    ambient_drop: f32,
+    contact_sigma: f32,
+    contact_drop: f32,
+}
+
+impl Shade {
+    fn of(look: Look, margin: i32) -> Self {
         let s = look.dpi;
-        let body = RectF::new(
-            margin as f32,
-            margin as f32,
-            look.width as f32,
-            look.height as f32,
-        );
         // macOS: a wide, soft ambient shadow that sinks a little below the window, plus a tight
         // contact shadow hugging its edge; both lighter when the window is inactive. Each is a
         // Gaussian-blurred copy of the window shape, so there is no hard band anywhere.
@@ -242,29 +261,123 @@ fn render(look: Look, margin: i32, w: i32, h: i32) -> Vec<u32> {
             (false, true) => (0.30, 0.09),
             (false, false) => (0.14, 0.05),
         };
-        let (ambient_sigma, ambient_drop) = (14.0 * s, 10.0 * s);
-        // Wider and fainter than an outline: macOS draws no line around app windows.
-        let (contact_sigma, contact_drop) = (3.0 * s, 1.5 * s);
-        for py in 0..h {
-            let fy = py as f32 + 0.5;
-            for px in 0..w {
-                let fx = px as f32 + 0.5;
-                let d = rounded_rect_distance(fx, fy, body, look.radius);
-                // Under the window itself stays clear, so the translucent sidebar is untouched.
-                let outside = (d + 0.5).clamp(0.0, 1.0);
-                if outside <= 0.0 {
-                    continue;
+        Self {
+            body: RectF::new(
+                margin as f32,
+                margin as f32,
+                look.width as f32,
+                look.height as f32,
+            ),
+            radius: look.radius,
+            ambient,
+            contact,
+            ambient_sigma: 14.0 * s,
+            ambient_drop: 10.0 * s,
+            // Wider and fainter than an outline: macOS draws no line around app windows.
+            contact_sigma: 3.0 * s,
+            contact_drop: 1.5 * s,
+        }
+    }
+
+    /// The pixel whose centre is `(fx, fy)`: premultiplied black.
+    fn at(&self, fx: f32, fy: f32) -> u32 {
+        let d = rounded_rect_distance(fx, fy, self.body, self.radius);
+        // Under the window itself stays clear, so the translucent sidebar is untouched.
+        let outside = (d + 0.5).clamp(0.0, 1.0);
+        if outside <= 0.0 {
+            return 0;
+        }
+        let far = rounded_rect_distance(fx, fy - self.ambient_drop, self.body, self.radius);
+        let near = rounded_rect_distance(fx, fy - self.contact_drop, self.body, self.radius);
+        let shadow = 1.0
+            - (1.0 - self.ambient * gaussian_edge(far, self.ambient_sigma))
+                * (1.0 - self.contact * gaussian_edge(near, self.contact_sigma));
+        let alpha = shadow * outside;
+        ((alpha * 255.0).round() as u32) << 24
+    }
+
+    /// How far a row is past the body's straight sides, for the window's edge and for each of
+    /// the two shadows cast from above it. None of them above zero: the row crosses the body
+    /// between its corners.
+    fn rows_past(&self, fy: f32) -> [f32; 3] {
+        let (centre, height) = (self.body.center_y(), self.body.height);
+        [fy, fy - self.ambient_drop, fy - self.contact_drop]
+            .map(|y| overhang(y, centre, height, self.radius))
+    }
+}
+
+/// The shadow bitmap (premultiplied black) for a window of `look`'s size, `margin` px around.
+#[cfg(test)]
+fn render(look: Look, margin: i32, w: i32, h: i32) -> Vec<u32> {
+    let mut pixels = vec![0u32; (w * h) as usize];
+    render_into(&mut pixels, w as usize, look, margin, w, h);
+    pixels
+}
+
+/// Paints the shadow into the top-left `w` by `h` of `pixels`, whose rows are `stride` wide.
+/// Every pixel there is written, so what the buffer held before does not matter.
+///
+/// Only the corners are worked out pixel by pixel. Between them the shadow is the same all the
+/// way along a side: a row that crosses the body between its corners is the same as the row
+/// above, and the pixels above or below the body between its corners are one value a row. Both
+/// follow from the distance itself (it stops depending on the other axis there), so the bitmap
+/// is the same to the bit as shading every pixel, and a resize costs the corners, not the area.
+fn render_into(pixels: &mut [u32], stride: usize, look: Look, margin: i32, w: i32, h: i32) {
+    let (w, h) = (w.max(0) as usize, h.max(0) as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let shade = Shade::of(look, margin);
+    // The columns that lie between the body's corners. Under them the body covers the pixel
+    // only if the corner radius is at least the half pixel the edge is softened by.
+    let between = |px: usize| {
+        overhang(
+            px as f32 + 0.5,
+            shade.body.center_x(),
+            shade.body.width,
+            shade.radius,
+        ) <= 0.0
+    };
+    let (left, right) = match (0..w).find(|&px| between(px)) {
+        Some(first) if shade.radius >= 0.5 => {
+            let last = (first..w).rfind(|&px| between(px)).unwrap_or(first);
+            (first, last + 1)
+        }
+        _ => (w, w),
+    };
+    // The last row found to cross the body between its corners: the next one is a copy.
+    let mut straight: Option<usize> = None;
+    for py in 0..h {
+        let fy = py as f32 + 0.5;
+        let past = shade.rows_past(fy);
+        let start = py * stride;
+        if left < right && past.iter().all(|&q| q <= 0.0) {
+            if let Some(from) = straight {
+                pixels.copy_within(from * stride..from * stride + w, start);
+                continue;
+            }
+            straight = Some(py);
+        }
+        let row = &mut pixels[start..start + w];
+        for (px, pixel) in row.iter_mut().enumerate().take(left) {
+            *pixel = shade.at(px as f32 + 0.5, fy);
+        }
+        if left < right {
+            if past[0] <= 0.0 {
+                // Under the body.
+                row[left..right].fill(0);
+            } else if past[1] > 0.0 && past[2] > 0.0 {
+                // Above or below it, clear of the corners: one value all the way along.
+                row[left..right].fill(shade.at(left as f32 + 0.5, fy));
+            } else {
+                for (px, pixel) in row.iter_mut().enumerate().take(right).skip(left) {
+                    *pixel = shade.at(px as f32 + 0.5, fy);
                 }
-                let far = rounded_rect_distance(fx, fy - ambient_drop, body, look.radius);
-                let near = rounded_rect_distance(fx, fy - contact_drop, body, look.radius);
-                let shadow = 1.0
-                    - (1.0 - ambient * gaussian_edge(far, ambient_sigma))
-                        * (1.0 - contact * gaussian_edge(near, contact_sigma));
-                let alpha = shadow * outside;
-                pixels[(py * w + px) as usize] = ((alpha * 255.0).round() as u32) << 24;
             }
         }
-        pixels
+        for (px, pixel) in row.iter_mut().enumerate().skip(right) {
+            *pixel = shade.at(px as f32 + 0.5, fy);
+        }
     }
 }
 
@@ -286,10 +399,16 @@ impl Drop for SettingsShadow {
 }
 
 fn rounded_rect_distance(px: f32, py: f32, rect: RectF, radius: f32) -> f32 {
-    let qx = (px - rect.center_x()).abs() - (rect.width * 0.5 - radius);
-    let qy = (py - rect.center_y()).abs() - (rect.height * 0.5 - radius);
+    let qx = overhang(px, rect.center_x(), rect.width, radius);
+    let qy = overhang(py, rect.center_y(), rect.height, radius);
     let (ox, oy) = (qx.max(0.0), qy.max(0.0));
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius
+}
+
+/// How far `p` is past the straight part of a side `span` long about `centre`: above zero, it
+/// is level with a corner.
+fn overhang(p: f32, centre: f32, span: f32, radius: f32) -> f32 {
+    (p - centre).abs() - (span * 0.5 - radius)
 }
 
 /// Coverage of a Gaussian-blurred edge at signed distance `d` (0.5 on the edge).
@@ -306,57 +425,129 @@ fn erf(x: f32) -> f32 {
     (1.0 - poly * (-x * x).exp()).copysign(x)
 }
 
-/// Pushes premultiplied BGRA `pixels` to a layered window with per-pixel alpha.
-fn upload_layered(hwnd: HWND, pixels: &[u32], x: i32, y: i32, w: i32, h: i32) -> bool {
-    // SAFETY: Standard 32bpp top-down DIB section, selected into a memory DC for the
-    // duration of `UpdateLayeredWindow`; every GDI object is released before returning.
-    unsafe {
-        let screen = GetDC(None);
-        let memory = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+/// A size at least `needed`, with room to grow: a window being dragged larger asks for a few
+/// pixels more at every step, and a new bitmap at each one is what made resizing slow.
+fn roomy(needed: i32) -> i32 {
+    const STEP: i32 = 128;
+    (needed.max(1) + STEP - 1) / STEP * STEP
+}
+
+/// Whether a side `have` long holds `need` pixels without being far longer than they call for:
+/// a window made much smaller gives the memory back.
+fn fits(have: i32, need: i32) -> bool {
+    need <= have && have <= roomy(need) + 256
+}
+
+/// The bitmap the shadow is painted into and shown from: a 32bpp top-down DIB section selected
+/// into a memory DC, kept while the shadow fits in it.
+struct Surface {
+    memory: HDC,
+    bitmap: HBITMAP,
+    /// What the memory DC held before the bitmap was selected into it.
+    previous: HGDIOBJ,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
+}
+
+impl Surface {
+    /// A surface with room for `w` by `h` pixels, or `None` if GDI would not make one.
+    fn new(w: i32, h: i32) -> Option<Self> {
+        let (width, height) = (roomy(w), roomy(h));
+        // SAFETY: A memory DC and a standard 32bpp top-down DIB section selected into it. Both
+        // are released in `Drop`, or right here if the section could not be made.
+        unsafe {
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let ok = match CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(bitmap) if !bits.is_null() => {
-                std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
-                let previous = SelectObject(memory, HGDIOBJ(bitmap.0));
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let ok = UpdateLayeredWindow(
-                    hwnd,
-                    Some(screen),
-                    Some(&POINT { x, y }),
-                    Some(&SIZE { cx: w, cy: h }),
-                    Some(memory),
-                    Some(&POINT { x: 0, y: 0 }),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                )
-                .is_ok();
-                SelectObject(memory, previous);
-                let _ = DeleteObject(HGDIOBJ(HBITMAP(bitmap.0).0));
-                ok
+            };
+            let mut bits = std::ptr::null_mut();
+            match CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) if !bits.is_null() => {
+                    let previous = SelectObject(memory, HGDIOBJ(bitmap.0));
+                    Some(Self {
+                        memory,
+                        bitmap,
+                        previous,
+                        bits: bits.cast::<u32>(),
+                        width,
+                        height,
+                    })
+                }
+                Ok(bitmap) => {
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                    let _ = DeleteDC(memory);
+                    None
+                }
+                Err(_) => {
+                    let _ = DeleteDC(memory);
+                    None
+                }
             }
-            _ => false,
+        }
+    }
+
+    /// Whether a `w` by `h` shadow fits, without the surface being far larger than it needs.
+    fn holds(&self, w: i32, h: i32) -> bool {
+        fits(self.width, w) && fits(self.height, h)
+    }
+
+    /// The surface's pixels, premultiplied BGRA, `width` to a row.
+    fn pixels(&mut self) -> &mut [u32] {
+        // SAFETY: `bits` is the DIB section's own memory, `width * height` pixels of it, alive
+        // until `Drop`; GDI never draws into it, and `&mut self` keeps this the only view.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize) }
+    }
+
+    /// Shows the top-left `w` by `h` of the surface as the layered window, at `(x, y)`.
+    fn present(&self, hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let _ = DeleteDC(memory);
-        ReleaseDC(None, screen);
-        ok
+        // SAFETY: Our own layered window, fed from our own memory DC; the screen DC is released
+        // before returning.
+        unsafe {
+            let screen = GetDC(None);
+            let ok = UpdateLayeredWindow(
+                hwnd,
+                Some(screen),
+                Some(&POINT { x, y }),
+                Some(&SIZE { cx: w, cy: h }),
+                Some(self.memory),
+                Some(&POINT { x: 0, y: 0 }),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok();
+            ReleaseDC(None, screen);
+            ok
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // SAFETY: Puts back what the DC held, then releases the bitmap and the DC we made.
+        unsafe {
+            SelectObject(self.memory, self.previous);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.memory);
+        }
     }
 }
 
@@ -366,6 +557,92 @@ mod tests {
 
     fn alpha_at(pixels: &[u32], w: i32, x: i32, y: i32) -> f32 {
         (pixels[(y * w + x) as usize] >> 24) as f32 / 255.0
+    }
+
+    /// The shadow with every pixel shaded on its own: what `render_into` must match.
+    fn render_every_pixel(look: Look, margin: i32, w: i32, h: i32) -> Vec<u32> {
+        let shade = Shade::of(look, margin);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        for py in 0..h {
+            for px in 0..w {
+                pixels[(py * w + px) as usize] = shade.at(px as f32 + 0.5, py as f32 + 0.5);
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn the_shadow_is_the_same_to_the_bit_as_shading_every_pixel() {
+        // Ordinary windows at each scale, then the shapes where the shortcut has least to
+        // stand on: corners that meet, a radius smaller than the shadows' drop, none at all,
+        // and odd sizes.
+        let shapes: [(i32, i32, f32, f32); 9] = [
+            (400, 300, 26.0, 1.0),
+            (611, 437, 39.0, 1.5),
+            (800, 600, 52.0, 2.0),
+            (333, 271, 32.5, 1.25),
+            (60, 40, 26.0, 1.0),
+            (52, 300, 26.0, 1.0),
+            (300, 200, 4.0, 1.0),
+            (300, 200, 0.25, 1.0),
+            (1, 1, 26.0, 1.0),
+        ];
+        for (width, height, radius, dpi) in shapes {
+            for (active, dark) in [(true, true), (true, false), (false, true), (false, false)] {
+                let look = Look {
+                    width,
+                    height,
+                    radius,
+                    dpi,
+                    active,
+                    dark,
+                };
+                let margin = (MARGIN * dpi).round() as i32;
+                let (w, h) = (width + margin * 2, height + margin * 2);
+                assert!(
+                    render(look, margin, w, h) == render_every_pixel(look, margin, w, h),
+                    "{width}x{height} r{radius} at {dpi}x, active {active}, dark {dark}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wider_surface_gets_the_same_shadow_and_nothing_left_over_from_before() {
+        let look = Look {
+            width: 300,
+            height: 200,
+            radius: 26.0,
+            dpi: 1.0,
+            active: true,
+            dark: false,
+        };
+        let margin = 60;
+        let (w, h) = (300 + margin * 2, 200 + margin * 2);
+        let stride = roomy(w) as usize;
+        let mut surface = vec![0xDEAD_BEEFu32; stride * roomy(h) as usize];
+        render_into(&mut surface, stride, look, margin, w, h);
+        let whole = render_every_pixel(look, margin, w, h);
+        for y in 0..h as usize {
+            assert!(
+                surface[y * stride..y * stride + w as usize]
+                    == whole[y * w as usize..(y + 1) * w as usize],
+                "row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_surface_has_room_to_grow_and_lets_go_when_far_too_large() {
+        assert_eq!(roomy(1), 128);
+        assert_eq!(roomy(128), 128);
+        assert_eq!(roomy(129), 256);
+        // Growing a few pixels at a time stays within one size for a while.
+        assert_eq!(roomy(700), roomy(760));
+        assert!(fits(roomy(700), 760));
+        assert!(fits(roomy(700), 500), "a little smaller keeps it");
+        assert!(!fits(roomy(700), 769), "too small");
+        assert!(!fits(roomy(1400), 300), "far too large");
     }
 
     #[test]

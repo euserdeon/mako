@@ -20,10 +20,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::capture::{
-    GpuTexture, monitor_bounds_for_hwnd, screen_crop_to_gpu, work_area_for_hwnd,
+    GpuTexture, capture_screen_crop_gpu, monitor_bounds_for_hwnd, screen_crop_to_gpu,
+    work_area_for_hwnd,
 };
 use super::renderer::{
-    ActiveAnimation, AnimKind, Hold, HoldWatch, LaunchCover, OverlayRenderer, activate_start_rect,
+    ActiveAnimation, AnimKind, GlassPatch, Hold, HoldWatch, LaunchCover, OverlayRenderer,
+    activate_start_rect,
 };
 use crate::probe_dwm_visual::capture_log;
 
@@ -104,25 +106,51 @@ pub(super) fn is_mako_class(class: &str) -> bool {
     class.starts_with("Mako") && class.ends_with("Window")
 }
 
+/// How long `cover` waits for the GPU desktop snapshot before falling back to GDI `BitBlt`.
+const GPU_COVER_WAIT: Duration = Duration::from_millis(24);
+
 /// Puts a copy of the work area on the overlay, held until the window shows. Returns whether
 /// it is on screen.
 pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRenderer) -> bool {
     let hwnd = HWND(raw as *mut c_void);
     let monitor = monitor_bounds_for_hwnd(hwnd);
     let work = work_area_for_hwnd(hwnd);
-    // A screen copy would have the overlay in: it must be off screen for the copy.
-    if !renderer.ready_for_screen_copy() {
+    if renderer.has_active() {
         capture_log(&format!("launch: hwnd={raw:#x} not covered: another animation is on screen"));
         return false;
     }
-    let Some(screen) = screen_crop_to_gpu(renderer.dcomp().device(), work) else {
-        capture_log(&format!("launch: hwnd={raw:#x} not covered: no screen copy"));
-        return false;
+    // Prefer a pure-GPU desktop snapshot from DWM's live capture (zero GDI `BitBlt` stall,
+    // zero CPU pixel loop, and already excludes the Dock, menu bar, and overlay).
+    let (screen, glass_patch) = if let Some(gpu_screen) = capture_screen_crop_gpu(
+        renderer.dcomp().device(),
+        renderer.dcomp().immediate_context(),
+        renderer.glass_captures(),
+        work,
+        GPU_COVER_WAIT,
+    ) {
+        let patch = GlassPatch {
+            tex: gpu_screen.clone(),
+            rect: work,
+        };
+        (gpu_screen, Some(patch))
+    } else {
+        // Fallback: a GDI screen copy would have the overlay in, so take it off screen first.
+        if !renderer.ready_for_screen_copy() {
+            capture_log(&format!(
+                "launch: hwnd={raw:#x} not covered: another animation is on screen"
+            ));
+            return false;
+        }
+        let Some(screen) = screen_crop_to_gpu(renderer.dcomp().device(), work) else {
+            capture_log(&format!("launch: hwnd={raw:#x} not covered: no screen copy"));
+            return false;
+        };
+        // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
+        // would see the window at its final size, shown under the cover: what the glass saw there
+        // before fills that part, as when a window comes forward.
+        let glass_patch = super::activation_glass_patch(renderer, work);
+        (screen, glass_patch)
     };
-    // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
-    // would see the window at its final size, shown under the cover: what the glass saw there
-    // before fills that part, as when a window comes forward.
-    let glass_patch = super::activation_glass_patch(renderer, work);
     let now = Instant::now();
     let presented = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,

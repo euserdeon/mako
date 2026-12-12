@@ -27,11 +27,13 @@ pub mod widgets;
 
 pub use canvas::{Canvas, ClipRect};
 pub use color::{
-    adaptive_veil, blend_premul_over, blend_straight, color_argb, lerp_premul, straight_to_premul,
-    with_alpha,
+    adaptive_veil, blend_premul_over, blend_straight, color_argb, lerp_premul, mix_argb,
+    straight_to_premul, with_alpha,
 };
 pub use geom::{RectF, inflate, inset_rect, pill_overlap, snap_rect};
-pub use glass_surface::{LensSource, box_blur, glass_capsule, glass_panel, liquid_lens};
+pub use glass_surface::{
+    Frost, GlassKeep, LensSource, box_blur, glass_capsule, glass_panel, glass_rim, liquid_lens,
+};
 pub use icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 pub use motion::{DampedSpring, SmoothScroller, SpringSpec, spring_step, spring_substep};
 pub use sdf::GlyphCache;

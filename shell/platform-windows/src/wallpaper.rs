@@ -832,6 +832,18 @@ impl Win32WallpaperBackdrop {
     }
 }
 
+impl Win32WallpaperBackdrop {
+    /// The wallpaper at (`x`, `y`) of the screen, or the nearest there is of it.
+    pub(crate) fn pixel(&self, x: i32, y: i32) -> Option<u32> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let x = (x - self.origin_x).clamp(0, self.width as i32 - 1) as usize;
+        let y = (y - self.origin_y).clamp(0, self.height as i32 - 1) as usize;
+        self.pixels_xrgb.get(y * self.width + x).copied()
+    }
+}
+
 impl BackdropProvider for Win32WallpaperBackdrop {
     fn refresh(&mut self, monitor: MonitorMetrics) -> Result<(), PortError> {
         let w = monitor.screen_rect.width.max(1) as usize;

@@ -8,13 +8,11 @@ use mako_chrome::TrafficLightRasterCache;
 use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
 use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
 use mako_ui::geom::{RectF, inflate, inset_rect, pill_overlap};
-use mako_ui::glass_surface::glass_panel;
+use mako_ui::glass_surface::{Frost, GlassKeep, glass_rim};
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::ThemeTokens as Palette;
-use mako_ui::widgets::button::{ButtonLook, draw_glass_button_shell};
 use mako_ui::widgets::chrome::{Lights, NavButton, NavState, draw_nav_pill, draw_traffic_lights};
-use mako_ui::widgets::segmented::{Segment, draw_segmented};
 use mako_ui::widgets::sidebar::{
     SidebarMotion, draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile,
 };
@@ -31,12 +29,22 @@ use shell_core::calendar::{
 use shell_core::{Appearance, Language, ScreenRect, UiStrings};
 use shell_ports::SystemFonts;
 
+use crate::app_kit::glass_button::{
+    ButtonLook, ButtonMotion, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
+};
+use crate::app_kit::glass_segmented::{GlassSegment, PillMotion, draw_glass_segmented};
+
 use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmRow};
 use super::editor::{Editor, EditorField};
 use super::glyphs::{self, Glyph};
-use super::layout::{EditorHit, EditorLayout, Hit, Layout};
+use super::layout::{EditorHit, EditorLayout, Hit, Layout, MiniMonth, has_add};
+use super::stopwatch::StopwatchHit;
 use super::timeline::Timeline;
+use super::timers::{ComposerField, TimerComposer, TimerHit};
+use super::world::{CityPicker, WorldHit, WorldNow};
 use super::year::YearLayout;
+
+mod clocks;
 
 /// A switch of the window, which the switch's springs move one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +163,15 @@ pub(super) struct Slide<'a> {
     pub arriving_dx: f32,
 }
 
+/// The small month that is leaving while another slides in.
+#[derive(Clone, Copy)]
+pub(super) struct MiniSlide<'a> {
+    pub mini: &'a MiniMonth,
+    pub marks: &'a [(Date, u32)],
+    pub leaving_dx: f32,
+    pub arriving_dx: f32,
+}
+
 /// Everything one frame is drawn from.
 pub(super) struct View<'a> {
     pub state: &'a ViewState,
@@ -171,6 +188,36 @@ pub(super) struct View<'a> {
     /// What the shell rang: one-time alarms that rang are off.
     pub runtime: &'a Runtime,
     pub alarm_editor: Option<&'a AlarmEditor>,
+    /// The springs of the buttons that are moving.
+    pub buttons: &'a ButtonPhysics<Hit>,
+    /// The view switcher's selection pill, where it is gliding; `None` puts it on the view.
+    pub pill: Option<PillMotion>,
+    /// The month's selected-day tile, where it is gliding; `None` draws it on the day.
+    pub selection: Option<RectF>,
+    /// The small month's selected-day circle, likewise.
+    pub mini_selection: Option<RectF>,
+    /// The small month that was turned away from, sliding out.
+    pub mini_slide: Option<MiniSlide<'a>>,
+    /// The timer, the stopwatch and the world clock.
+    pub clocks: ClockView<'a>,
+    /// Whether the pane lies under the veil of a card opened like a sheet (`card_veil`).
+    pub veil: bool,
+}
+
+/// What lies over the pane under the alarm editor and the city picker, as under a sheet: what
+/// is behind recedes a little.
+pub(super) const fn card_veil(dark: bool) -> u32 {
+    if dark { 0x38_000000 } else { 0x14_000000 }
+}
+
+/// What the Timer, Stopwatch and World Clock sections are drawn from.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClockView<'a> {
+    /// Now, to the millisecond (since the Unix epoch).
+    pub now_ms: u64,
+    pub composer: Option<&'a TimerComposer>,
+    pub world: Option<WorldNow>,
+    pub picker: Option<&'a CityPicker>,
 }
 
 impl View<'_> {
@@ -185,6 +232,44 @@ impl View<'_> {
     fn focused(&self, hit: Hit) -> bool {
         self.state.focused && self.state.keyboard_focus == Some(hit)
     }
+
+    /// Where `hit`'s button springs are (a chooser's two halves are one button).
+    fn motion(&self, hit: Hit) -> ButtonMotion {
+        self.buttons.motion(button_key(hit))
+    }
+}
+
+/// The button a hit belongs to: a chooser's "previous" half is the chooser.
+pub(super) fn button_key(hit: Hit) -> Hit {
+    match hit {
+        Hit::Editor(EditorHit::Previous(field)) => Hit::Editor(EditorHit::Field(field)),
+        Hit::Alarm(AlarmHit::Previous(field)) => Hit::Alarm(AlarmHit::Field(field)),
+        other => other,
+    }
+}
+
+/// Whether `hit` is drawn as a button whose light and swell follow springs.
+pub(super) fn animates(hit: Hit) -> bool {
+    match button_key(hit) {
+        Hit::Add | Hit::Today | Hit::View(_) | Hit::MiniPrev | Hit::MiniNext => true,
+        Hit::Editor(EditorHit::Field(field)) => {
+            !matches!(field, EditorField::Title | EditorField::AllDay)
+        }
+        Hit::Alarm(AlarmHit::Field(field)) => field != AlarmField::Snooze,
+        Hit::Alarm(AlarmHit::Row(_)) | Hit::CalendarToggle(_) | Hit::Agenda { .. } => true,
+        Hit::Timer(TimerHit::Composer(field)) => {
+            matches!(field, ComposerField::Start | ComposerField::Preset(_))
+        }
+        Hit::Timer(TimerHit::Primary(_) | TimerHit::Secondary(_)) => true,
+        Hit::Stopwatch(StopwatchHit::Left | StopwatchHit::Right) => true,
+        Hit::World(WorldHit::Row(_) | WorldHit::Remove(_)) => true,
+        _ => false,
+    }
+}
+
+/// The focus ring's corner around a button drawn at `drawn` (it may have swollen past `rect`).
+fn swollen_radius(rect: RectF, drawn: RectF, radius: f32) -> f32 {
+    (radius + (drawn.height - rect.height) * 0.5).min(drawn.width.min(drawn.height) * 0.5)
 }
 
 /// Today's marker, as on every calendar: red, whatever the accent colour.
@@ -211,6 +296,14 @@ fn chip_ink(color: u32, dark: bool) -> u32 {
         blend_straight(color, 0xFF_000000, 0.45)
     }
 }
+
+/// The keyboard focus ring: one band of `color` just clear of `rect`, concentric with its
+/// rounded outline (a circle around a round button), so it reads on a filled control too.
+/// How far the focus ring stands off its control, and how wide it is, in DIPs.
+#[cfg(test)]
+const FOCUS_RING_GAP: f32 = 1.0;
+#[cfg(test)]
+const FOCUS_RING_WIDTH: f32 = 2.0;
 
 fn focus_ring(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, color: u32, s: f32) {
     canvas.focus_ring(rect, radius, color, s);
@@ -254,6 +347,9 @@ pub(super) struct Scene {
     icons: ToolbarIconAtlas,
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(Glyph, u32), Vec<u8>>,
+    /// The open card's pane of glass (an editor's, or the city picker's), kept while the
+    /// card's buttons move on it.
+    card_glass: GlassKeep,
 }
 
 impl Scene {
@@ -263,7 +359,35 @@ impl Scene {
             icons: ToolbarIconAtlas::new(),
             traffic_cache: TrafficLightRasterCache::new(),
             glyphs: HashMap::new(),
+            card_glass: GlassKeep::default(),
         }
+    }
+
+    /// Lets the open card's kept pane of glass go: what lies under it is changing.
+    pub fn forget_card_glass(&mut self) {
+        self.card_glass.forget();
+    }
+
+    /// Keeps `page`, `w` by `h`, blurred all over for the card's glass to be drawn from while
+    /// it is carried over it; a page already held is kept.
+    pub fn hold_card_page(
+        &mut self,
+        page: &[u32],
+        (w, h): (usize, usize),
+        layout: &Layout,
+        view: &View<'_>,
+    ) {
+        if !self.card_glass.holds_page() {
+            let glass = view.state.appearance.glass;
+            let all = RectF::new(0.0, 0.0, w as f32, h as f32);
+            let frost = Frost::under(page, w, h, all, layout.scale, glass);
+            self.card_glass.hold_page(frost);
+        }
+    }
+
+    /// The card's glass is drawn from what is under it again.
+    pub fn let_card_page_go(&mut self) {
+        self.card_glass.let_page_go();
     }
 
     /// The text engine, for finding the character under the pointer in a field.
@@ -357,6 +481,64 @@ impl Scene {
         if !pane.clip.is_empty() {
             self.draw_pane(&mut pane, layout, view, &palette);
         }
+        self.draw_open_card(&mut canvas, layout, view, &palette);
+    }
+
+    /// The card open over the window, whichever it is: over the sidebar as over the pane.
+    fn draw_open_card(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        palette: &Palette,
+    ) {
+        let s = layout.scale;
+        match layout.section {
+            Section::Calendar => {
+                if let (Some(editor), Some(card)) = (view.editor, layout.editor.as_ref()) {
+                    self.draw_editor(canvas, card, editor, view, palette, s);
+                }
+            }
+            Section::Alarms => {
+                let card = layout.alarms.as_ref().and_then(|list| list.editor.as_ref());
+                if let (Some(editor), Some(card)) = (view.alarm_editor, card) {
+                    self.draw_alarm_editor(canvas, card, editor, view, palette, s);
+                }
+            }
+            Section::WorldClock => {
+                let card = layout
+                    .world
+                    .as_ref()
+                    .and_then(|world| world.picker.as_ref());
+                if let (Some(picker), Some(card)) = (view.clocks.picker, card) {
+                    self.draw_city_picker(canvas, card, picker, view, palette, s);
+                }
+            }
+            Section::Timer | Section::Stopwatch => {}
+        }
+    }
+
+    /// The open card alone over `frame`, inside `damage`: its glass is drawn from what `frame`
+    /// holds under it, so a card being carried shows what it is over.
+    pub fn draw_card_over(
+        &mut self,
+        frame: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View<'_>,
+        damage: ScreenRect,
+    ) {
+        let palette = Self::palette(view.state);
+        let damage = RectF::new(
+            damage.x as f32,
+            damage.y as f32,
+            damage.width as f32,
+            damage.height as f32,
+        );
+        let mut canvas = frame.with_clip(RenderClip::from_rect_f(damage));
+        if canvas.clip.is_empty() {
+            return;
+        }
+        self.draw_open_card(&mut canvas, layout, view, &palette);
     }
 
     fn draw_sidebar(
@@ -459,25 +641,28 @@ impl Scene {
         s: f32,
     ) {
         let mini = &layout.mini;
-        let dark = view.state.dark();
-        let (month, year) = month_title(mini.month, view.ui);
-        self.text.draw_text_in_rect(
-            canvas,
-            &format!("{month} {year}"),
-            mini.title,
-            FontFace::Semibold,
-            (12.5 * s).round(),
-            palette.primary,
-        );
+        // Turned, the old month slides out as the new one slides in, its name too.
+        match view.mini_slide {
+            Some(slide) => {
+                let mut title = canvas.with_clip(RenderClip::from_rect_f(mini.title));
+                self.draw_mini_title(&mut title, slide.mini, slide.leaving_dx, view, palette, s);
+                self.draw_mini_title(&mut title, mini, slide.arriving_dx, view, palette, s);
+            }
+            None => self.draw_mini_title(canvas, mini, 0.0, view, palette, s),
+        }
         for (hit, rect, icon) in [
             (Hit::MiniPrev, mini.prev, ToolbarIconKind::Back),
             (Hit::MiniNext, mini.next, ToolbarIconKind::Forward),
         ] {
-            if view.hovered(hit) {
+            // A well that fades in under the pointer and swells when pressed.
+            let motion = view.motion(hit);
+            let lit = motion.hover.clamp(0.0, 1.0) * 0.08 + motion.press.max(0.0) * 0.08;
+            if lit > 0.002 {
+                let well = inflate(rect, 1.5 * s * (motion.press + motion.pop));
                 canvas.fill_rounded_rect(
-                    rect,
-                    (6.0 * s).round(),
-                    with_alpha(palette.primary, if view.pressed(hit) { 0.16 } else { 0.08 }),
+                    well,
+                    (6.0 * s).round() + 1.5 * s * motion.press.max(0.0),
+                    with_alpha(palette.primary, lit),
                 );
             }
             blit_toolbar_icon(
@@ -501,7 +686,72 @@ impl Scene {
                 with_alpha(palette.secondary, 0.75),
             );
         }
-        for &(date, rect) in &mini.days {
+        match view.mini_slide {
+            Some(slide) => {
+                let (top, bottom) = (mini.days[0].1, mini.days[41].1);
+                let grid = inflate(
+                    RectF::new(
+                        top.x,
+                        top.y,
+                        bottom.right() - top.x,
+                        bottom.bottom() - top.y,
+                    ),
+                    3.0 * s,
+                );
+                let mut days = canvas.with_clip(RenderClip::from_rect_f(grid));
+                let leaving = (slide.mini, slide.marks, slide.leaving_dx, false);
+                self.draw_mini_days(&mut days, leaving, view, palette, s);
+                let arriving = (mini, view.marks, slide.arriving_dx, false);
+                self.draw_mini_days(&mut days, arriving, view, palette, s);
+            }
+            None => {
+                // The selected day's circle glides from day to day.
+                if let Some(circle) = view.mini_selection {
+                    canvas.fill_rounded_rect(
+                        circle,
+                        circle.width.min(circle.height) * 0.5,
+                        with_alpha(palette.primary, 0.16),
+                    );
+                }
+                self.draw_mini_days(canvas, (mini, view.marks, 0.0, true), view, palette, s);
+            }
+        }
+    }
+
+    /// A small month's name, `dx` pixels from where it is laid out.
+    fn draw_mini_title(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        mini: &MiniMonth,
+        dx: f32,
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let (month, year) = month_title(mini.month, view.ui);
+        self.text.draw_text_in_rect(
+            canvas,
+            &format!("{month} {year}"),
+            shifted(mini.title, dx),
+            FontFace::Semibold,
+            (12.5 * s).round(),
+            palette.primary,
+        );
+    }
+
+    /// A small month's days with their marks, `dx` pixels from where they are laid out; `live`
+    /// is the month the pointer acts on (the one at rest).
+    fn draw_mini_days(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        (mini, marks, dx, live): (&MiniMonth, &[(Date, u32)], f32, bool),
+        view: &View<'_>,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let dark = view.state.dark();
+        for &(date, cell) in &mini.days {
+            let rect = shifted(cell, dx);
             let in_month = date.month == mini.month.month && date.year == mini.month.year;
             let today = date == view.state.today;
             let selected = date == view.state.selected;
@@ -513,8 +763,10 @@ impl Scene {
                 }
                 canvas.fill_circle(cx, cy, radius, today_red(dark));
             } else if selected {
-                canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.16));
-            } else if view.hovered(Hit::MiniDay(date)) {
+                if !(live && view.mini_selection.is_some()) {
+                    canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.16));
+                }
+            } else if live && view.hovered(Hit::MiniDay(date)) {
                 canvas.fill_circle(cx, cy, radius, with_alpha(palette.primary, 0.07));
             }
             let color = if today {
@@ -537,7 +789,7 @@ impl Scene {
                 (11.5 * s).round(),
                 color,
             );
-            if let Some(&(_, mark)) = view.marks.iter().find(|(day, _)| *day == date) {
+            if let Some(&(_, mark)) = marks.iter().find(|(day, _)| *day == date) {
                 let dot = if today {
                     0xFF_FFFFFF
                 } else if in_month {
@@ -575,12 +827,10 @@ impl Scene {
             };
             let hit = Hit::CalendarToggle(row.id);
             let radius = (6.0 * s).round();
-            if view.hovered(hit) {
-                canvas.fill_rounded_rect(
-                    row.rect,
-                    radius,
-                    with_alpha(palette.primary, if view.pressed(hit) { 0.12 } else { 0.06 }),
-                );
+            let motion = view.motion(hit);
+            let lit = 0.06 * motion.hover.clamp(0.0, 1.0) + 0.06 * motion.press.max(0.0);
+            if lit > 0.002 {
+                canvas.fill_rounded_rect(row.rect, radius, with_alpha(palette.primary, lit));
             }
             if view.focused(hit) {
                 focus_ring(
@@ -592,25 +842,25 @@ impl Scene {
                 );
             }
             let corner = (4.0 * s).round();
+            // The box sinks a little when pressed and bounces when ticked or cleared.
+            let check = inflate(
+                row.check,
+                s * (2.0 * motion.pop - 0.8 * motion.press.max(0.0)),
+            );
             if calendar.visible {
-                canvas.fill_rounded_rect(row.check, corner, calendar.color);
+                canvas.fill_rounded_rect(check, corner, calendar.color);
                 self.blit_glyph(
                     canvas,
                     Glyph::Check,
                     (row.check.width - 2.0 * s).round() as u32,
-                    row.check.center_x(),
-                    row.check.center_y(),
+                    check.center_x(),
+                    check.center_y(),
                     0xFF_FFFFFF,
                 );
             } else {
+                canvas.stroke_rounded_rect_specular(check, corner, calendar.color, calendar.color);
                 canvas.stroke_rounded_rect_specular(
-                    row.check,
-                    corner,
-                    calendar.color,
-                    calendar.color,
-                );
-                canvas.stroke_rounded_rect_specular(
-                    inset_rect(row.check, 1.0),
+                    inset_rect(check, 1.0),
                     (corner - 1.0).max(1.0),
                     calendar.color,
                     calendar.color,
@@ -641,9 +891,12 @@ impl Scene {
         let s = layout.scale;
         canvas.fill_rect(layout.pane, palette.background);
         self.draw_toolbar(canvas, layout, view, palette, s);
-        if layout.section == Section::Alarms {
-            self.draw_alarms(canvas, layout, view, palette, s);
-            return;
+        match layout.section {
+            Section::Alarms => return self.draw_alarms(canvas, layout, view, palette, s),
+            Section::Timer => return self.draw_timers(canvas, layout, view, palette, s),
+            Section::Stopwatch => return self.draw_stopwatch(canvas, layout, view, palette, s),
+            Section::WorldClock => return self.draw_world(canvas, layout, view, palette, s),
+            Section::Calendar => {}
         }
         match layout.view {
             CalendarView::Month => self.draw_month(canvas, layout, view, palette, s),
@@ -658,35 +911,48 @@ impl Scene {
         if let Some(drag) = view.state.drag {
             self.draw_drag(canvas, layout, view, drag, s);
         }
-        if let (Some(editor), Some(card)) = (view.editor, layout.editor.as_ref()) {
-            self.draw_editor(canvas, card, editor, view, palette, s);
-        }
     }
 
-    /// A Liquid Glass capsule button, lit under the pointer.
+    /// A Liquid Glass button: it lifts under the pointer, swells like a drop when pressed and
+    /// bounces when it turns on or off. Returns where it was drawn, to centre its label on.
     #[allow(clippy::too_many_arguments)]
     fn glass_button(
         &mut self,
         canvas: &mut Canvas<'_>,
         rect: RectF,
+        radius: f32,
         hit: Hit,
+        tone: ButtonTone,
+        focused: bool,
+        dimmed: bool,
         view: &View<'_>,
         palette: &Palette,
         s: f32,
-    ) {
-        draw_glass_button_shell(
+    ) -> RectF {
+        let drawn = draw_glass_button(
             canvas,
             rect,
+            radius,
             ButtonLook {
-                hovered: view.hovered(hit),
-                pressed: view.pressed(hit),
-                focused: view.focused(hit),
-                disabled: false,
+                tone,
+                motion: view.motion(hit),
+                dimmed,
             },
             view.state.appearance.glass,
             palette,
+            view.state.dark(),
             s,
         );
+        if focused {
+            focus_ring(
+                canvas,
+                drawn,
+                swollen_radius(rect, drawn, radius),
+                with_alpha(palette.blue, 0.75),
+                s,
+            );
+        }
+        drawn
     }
 
     fn draw_toolbar(
@@ -697,21 +963,34 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
-        self.glass_button(canvas, layout.add, Hit::Add, view, palette, s);
-        blit_toolbar_icon(
-            canvas,
-            &mut self.icons,
-            ToolbarIconKind::PlusSmall,
-            (13.0 * s).round() as u32,
-            layout.add.center_x(),
-            layout.add.center_y(),
-            with_alpha(palette.primary, 0.82),
-        );
-        // The Alarms section has no views and no periods: "+" and its name.
-        if layout.section == Section::Alarms {
+        if has_add(layout.section) {
+            let add = self.glass_button(
+                canvas,
+                layout.add,
+                layout.add.height * 0.5,
+                Hit::Add,
+                ButtonTone::Plain,
+                view.focused(Hit::Add),
+                false,
+                view,
+                palette,
+                s,
+            );
+            blit_toolbar_icon(
+                canvas,
+                &mut self.icons,
+                ToolbarIconKind::PlusSmall,
+                (13.0 * s).round() as u32,
+                add.center_x(),
+                add.center_y(),
+                with_alpha(palette.primary, 0.82),
+            );
+        }
+        // The other sections have no views and no periods: "+" and their name.
+        if layout.section != Section::Calendar {
             self.text.draw_text_in_rect(
                 canvas,
-                view.strings.sections[Section::Alarms.index()],
+                view.strings.sections[layout.section.index()],
                 layout.title,
                 FontFace::Semibold,
                 (26.0 * s).round(),
@@ -720,33 +999,68 @@ impl Scene {
             return;
         }
 
-        let segments: Vec<Segment<'_>> = layout
-            .view_segments
-            .iter()
-            .enumerate()
-            .map(|(index, &(kind, rect))| Segment {
+        // The view switcher: a capsule of glass whose pill glides, liquid, to the view chosen.
+        let segments: [GlassSegment<'_>; 4] = std::array::from_fn(|index| {
+            let (kind, rect) = layout.view_segments[index];
+            let motion = view.motion(Hit::View(kind));
+            GlassSegment {
                 rect,
                 label: view.strings.views[index],
-                selected: kind == view.state.view,
-                hovered: view.hovered(Hit::View(kind)),
-                focused: view.focused(Hit::View(kind)),
-                dimmed: false,
+                hover: (motion.hover + motion.press.max(0.0) * 0.6)
+                    * f32::from(kind != view.state.view),
+            }
+        });
+        let pill = view.pill.or_else(|| {
+            let (_, rect) = *layout
+                .view_segments
+                .iter()
+                .find(|(kind, _)| *kind == view.state.view)?;
+            Some(PillMotion {
+                center: rect.center_x(),
+                width: rect.width,
+                morph: 0.0,
+                stretch: 0.0,
             })
-            .collect();
-        draw_segmented(
+        });
+        draw_glass_segmented(
             canvas,
             &mut self.text,
             layout.view_track,
             &segments,
+            pill,
+            view.state.appearance.glass,
+            palette,
+            view.state.dark(),
+            s,
+        );
+        for &(kind, rect) in &layout.view_segments {
+            if view.focused(Hit::View(kind)) {
+                focus_ring(
+                    canvas,
+                    rect,
+                    rect.height * 0.5,
+                    with_alpha(palette.blue, 0.75),
+                    s,
+                );
+            }
+        }
+
+        let today = self.glass_button(
+            canvas,
+            layout.today,
+            layout.today.height * 0.5,
+            Hit::Today,
+            ButtonTone::Plain,
+            view.focused(Hit::Today),
+            false,
+            view,
             palette,
             s,
         );
-
-        self.glass_button(canvas, layout.today, Hit::Today, view, palette, s);
         self.text.draw_text_centered(
             canvas,
             view.strings.today,
-            layout.today,
+            today,
             FontFace::Regular,
             (12.5 * s).round(),
             with_alpha(palette.primary, 0.9),
@@ -875,6 +1189,15 @@ impl Scene {
                     );
                 }
                 None => {
+                    // The selected day's tile glides from day to day under the page.
+                    if let Some(tile) = view.selection {
+                        let dark = view.state.dark();
+                        inner.fill_rounded_rect(
+                            tile,
+                            (8.0 * s).round().min(tile.width.min(tile.height) * 0.5),
+                            with_alpha(palette.blue, if dark { 0.26 } else { 0.13 }),
+                        );
+                    }
                     self.draw_month_page(&mut inner, layout, view.page, view, palette, 0.0, true)
                 }
             }
@@ -921,11 +1244,14 @@ impl Scene {
             let tile_radius = (8.0 * s).round();
             let dropping = live && state.drag.is_some_and(|drag| drag.target == Some(date));
             if date == state.selected {
-                canvas.fill_rounded_rect(
-                    tile,
-                    tile_radius,
-                    with_alpha(palette.blue, if dark { 0.26 } else { 0.13 }),
-                );
+                // Gliding, the tile is drawn under the page instead.
+                if !(live && view.selection.is_some()) {
+                    canvas.fill_rounded_rect(
+                        tile,
+                        tile_radius,
+                        with_alpha(palette.blue, if dark { 0.26 } else { 0.13 }),
+                    );
+                }
             } else if live && view.hovered(Hit::Day(date)) && state.drag.is_none() {
                 canvas.fill_rounded_rect(tile, tile_radius, with_alpha(palette.primary, 0.04));
             }
@@ -2127,14 +2453,12 @@ impl Scene {
             let editing = view.editor.is_some_and(|editor| {
                 editor.id == Some(occurrence.event) && editor.opened == occurrence.start
             });
+            let motion = view.motion(hit);
+            let lit = 0.055 * motion.hover.clamp(0.0, 1.0) + 0.045 * motion.press.max(0.0);
             if editing {
                 list.fill_rounded_rect(row.rect, corner, with_alpha(color, 0.2));
-            } else if view.hovered(hit) {
-                list.fill_rounded_rect(
-                    row.rect,
-                    corner,
-                    with_alpha(palette.primary, if view.pressed(hit) { 0.1 } else { 0.055 }),
-                );
+            } else if lit > 0.002 {
+                list.fill_rounded_rect(row.rect, corner, with_alpha(palette.primary, lit));
             }
             if view.focused(hit) {
                 focus_ring(
@@ -2250,27 +2574,13 @@ impl Scene {
         let dark = state.dark();
         let strings = view.strings;
         let radius = (16.0 * s).round();
-        // A wide, faint shadow under a tight one: the card floats over the month.
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            44.0 * s,
-            14.0 * s,
-            if dark { 0x50_000000 } else { 0x26_000000 },
-        );
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            7.0 * s,
-            1.5 * s,
-            if dark { 0x40_000000 } else { 0x1C_000000 },
-        );
+        card_shadow(canvas, card.card, radius, s, dark, false, 1.0);
         // A thick pane of glass: the month shows through as blurred colour, never as text.
         let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
-        glass_panel(canvas, card.card, radius, s, state.appearance.glass, tint);
-        canvas.stroke_rounded_rect_specular(
+        self.card_glass
+            .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
+        glass_rim(
+            canvas,
             card.card,
             radius,
             palette.panel_rim,
@@ -2282,10 +2592,18 @@ impl Scene {
         let line = with_alpha(palette.primary, if dark { 0.14 } else { 0.1 });
         canvas.fill_rect(card.rule, line);
         canvas.fill_rect(card.button_rule, line);
-        let well = with_alpha(palette.primary, if dark { 0.1 } else { 0.06 });
-        let well_hover = with_alpha(palette.primary, if dark { 0.15 } else { 0.1 });
+        // A text well lightens under the pointer, by its spring.
+        let well = |lit: f32| {
+            with_alpha(
+                palette.primary,
+                if dark {
+                    0.1 + 0.05 * lit
+                } else {
+                    0.06 + 0.04 * lit
+                },
+            )
+        };
         let ring = with_alpha(palette.blue, 0.8);
-        let red = today_red(dark);
 
         for &(field, rect) in &card.labels {
             let label = match field {
@@ -2378,11 +2696,12 @@ impl Scene {
                 | EditorField::EndTime
                 | EditorField::Location
                 | EditorField::Notes => {
-                    canvas.fill_rounded_rect(
-                        rect,
-                        box_radius,
-                        if hovered || focused { well_hover } else { well },
-                    );
+                    let lit = if focused {
+                        1.0
+                    } else {
+                        view.motion(Hit::Editor(EditorHit::Field(field))).hover
+                    };
+                    canvas.fill_rounded_rect(rect, box_radius, well(lit));
                     if focused {
                         focus_ring(canvas, rect, box_radius, ring, s);
                     }
@@ -2398,14 +2717,18 @@ impl Scene {
                     }
                 }
                 EditorField::Repeat | EditorField::Alert | EditorField::Calendar => {
-                    canvas.fill_rounded_rect(
+                    self.glass_button(
+                        canvas,
                         rect,
                         box_radius,
-                        if hovered { well_hover } else { well },
+                        Hit::Editor(EditorHit::Field(field)),
+                        ButtonTone::Plain,
+                        focused,
+                        !active,
+                        view,
+                        palette,
+                        s,
                     );
-                    if focused {
-                        focus_ring(canvas, rect, box_radius, ring, s);
-                    }
                     let previous = EditorLayout::previous_zone(rect);
                     let next = EditorLayout::next_zone(rect);
                     let on_previous =
@@ -2454,46 +2777,42 @@ impl Scene {
                 | EditorField::Save
                 | EditorField::DeleteThis
                 | EditorField::DeleteAll => {
-                    let capsule = (rect.height * 0.5).round();
-                    let (label, fill, ink, face) = match field {
-                        EditorField::Save => (
-                            strings.save,
-                            if hovered {
-                                palette.blue_hover
-                            } else {
-                                palette.blue
-                            },
-                            0xFF_FFFFFF,
-                            FontFace::Semibold,
-                        ),
-                        EditorField::Cancel => (
-                            strings.cancel,
-                            if hovered { well_hover } else { well },
-                            palette.primary,
-                            FontFace::Regular,
-                        ),
+                    let (label, tone, face) = match field {
+                        EditorField::Save => {
+                            (strings.save, ButtonTone::Prominent, FontFace::Semibold)
+                        }
+                        EditorField::Cancel => {
+                            (strings.cancel, ButtonTone::Plain, FontFace::Regular)
+                        }
                         other => (
                             match other {
                                 EditorField::DeleteThis => strings.delete_this,
                                 EditorField::DeleteAll => strings.delete_all,
                                 _ => strings.delete,
                             },
-                            with_alpha(red, if hovered { 0.22 } else { 0.13 }),
-                            red,
+                            ButtonTone::Destructive,
                             FontFace::Regular,
                         ),
                     };
-                    canvas.fill_rounded_rect(rect, capsule, fill);
-                    if focused {
-                        focus_ring(canvas, rect, capsule, ring, s);
-                    }
+                    let drawn = self.glass_button(
+                        canvas,
+                        rect,
+                        rect.height * 0.5,
+                        Hit::Editor(EditorHit::Field(field)),
+                        tone,
+                        focused,
+                        false,
+                        view,
+                        palette,
+                        s,
+                    );
                     self.text.draw_text_centered(
                         canvas,
                         label,
-                        rect,
+                        drawn,
                         face,
                         (12.5 * s).round(),
-                        ink,
+                        button_ink(tone, palette, dark, false),
                     );
                 }
             }
@@ -2559,10 +2878,8 @@ impl Scene {
                 }
             }
         }
-        if let (Some(editor), Some(card)) = (view.alarm_editor, list.editor.as_ref()) {
-            // Like a sheet: what is behind recedes a little.
-            canvas.fill_rect(layout.pane, if dark { 0x38_000000 } else { 0x14_000000 });
-            self.draw_alarm_editor(canvas, card, editor, view, palette, s);
+        if view.veil {
+            canvas.fill_rect(layout.pane, card_veil(dark));
         }
     }
 
@@ -2583,17 +2900,21 @@ impl Scene {
         let hit = Hit::Alarm(AlarmHit::Row(row.id));
         let switch_hit = Hit::Alarm(AlarmHit::Switch(row.id));
         let radius = (14.0 * s).round();
-        canvas.draw_rounded_shadow(row.rect, radius, 6.0 * s, 1.0 * s, palette.panel_shadow);
+        // Under the pointer the card rises a little (its shadow grows); pressed, it settles.
+        let motion = view.motion(hit);
+        let lift = (motion.hover - motion.press.max(0.0) * 0.7).clamp(0.0, 1.0);
+        drop_shadow(
+            canvas,
+            row.rect,
+            radius,
+            (6.0 + 6.0 * lift) * s,
+            (1.0 + 2.0 * lift) * s,
+            with_alpha(palette.panel_shadow, 0.85 + 0.15 * lift),
+        );
         canvas.fill_rounded_rect(row.rect, radius, palette.card);
-        if view.hovered(hit) {
-            canvas.fill_rounded_rect(
-                row.rect,
-                radius,
-                with_alpha(
-                    palette.primary,
-                    if view.pressed(hit) { 0.07 } else { 0.035 },
-                ),
-            );
+        let lit = 0.035 * motion.hover.clamp(0.0, 1.0) + 0.035 * motion.press.max(0.0);
+        if lit > 0.001 {
+            canvas.fill_rounded_rect(row.rect, radius, with_alpha(palette.primary, lit));
         }
         canvas.stroke_rounded_rect_specular(
             row.rect,
@@ -2727,25 +3048,12 @@ impl Scene {
         let dark = state.dark();
         let strings = view.strings;
         let radius = (18.0 * s).round();
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            48.0 * s,
-            16.0 * s,
-            if dark { 0x58_000000 } else { 0x2A_000000 },
-        );
-        drop_shadow(
-            canvas,
-            card.card,
-            radius,
-            7.0 * s,
-            1.5 * s,
-            if dark { 0x40_000000 } else { 0x1C_000000 },
-        );
+        card_shadow(canvas, card.card, radius, s, dark, true, 1.0);
         let tint = if dark { 0xD6_2A2A2E } else { 0xDE_F6F6F8 };
-        glass_panel(canvas, card.card, radius, s, state.appearance.glass, tint);
-        canvas.stroke_rounded_rect_specular(
+        self.card_glass
+            .panel(canvas, card.card, radius, s, state.appearance.glass, tint);
+        glass_rim(
+            canvas,
             card.card,
             radius,
             palette.panel_rim,
@@ -2768,10 +3076,17 @@ impl Scene {
         );
         let line = with_alpha(palette.primary, if dark { 0.14 } else { 0.1 });
         canvas.fill_rect(card.rule, line);
-        let well = with_alpha(palette.primary, if dark { 0.1 } else { 0.06 });
-        let well_hover = with_alpha(palette.primary, if dark { 0.15 } else { 0.1 });
+        let well = |lit: f32| {
+            with_alpha(
+                palette.primary,
+                if dark {
+                    0.1 + 0.05 * lit
+                } else {
+                    0.06 + 0.04 * lit
+                },
+            )
+        };
         let ring = with_alpha(palette.blue, 0.8);
-        let red = today_red(dark);
         for &(field, rect) in &card.labels {
             let label = match field {
                 AlarmField::Label => strings.label,
@@ -2799,11 +3114,12 @@ impl Scene {
                 AlarmField::Time | AlarmField::Label => {
                     let box_radius =
                         (if field == AlarmField::Time { 12.0 } else { 7.0 } * s).round();
-                    canvas.fill_rounded_rect(
-                        rect,
-                        box_radius,
-                        if hovered || focused { well_hover } else { well },
-                    );
+                    let lit = if focused {
+                        1.0
+                    } else {
+                        view.motion(Hit::Alarm(AlarmHit::Field(field))).hover
+                    };
+                    canvas.fill_rounded_rect(rect, box_radius, well(lit));
                     if focused {
                         focus_ring(canvas, rect, box_radius, ring, s);
                     }
@@ -2825,22 +3141,30 @@ impl Scene {
                     }
                 }
                 AlarmField::Day(day) => {
+                    // A drop of glass: accent-filled while the day is on; it bounces when
+                    // turned on or off.
                     let on = editor.days.contains(day);
-                    let r = rect.width * 0.5;
-                    let fill = match (on, hovered) {
-                        (true, true) => palette.blue_hover,
-                        (true, false) => palette.blue,
-                        (false, true) => well_hover,
-                        (false, false) => well,
+                    let tone = if on {
+                        ButtonTone::Prominent
+                    } else {
+                        ButtonTone::Plain
                     };
-                    canvas.fill_circle(rect.center_x(), rect.center_y(), r, fill);
-                    if focused {
-                        focus_ring(canvas, rect, r, ring, s);
-                    }
+                    let drawn = self.glass_button(
+                        canvas,
+                        rect,
+                        rect.width * 0.5,
+                        Hit::Alarm(AlarmHit::Field(field)),
+                        tone,
+                        focused,
+                        false,
+                        view,
+                        palette,
+                        s,
+                    );
                     self.text.draw_text_centered(
                         canvas,
                         view.ui.weekdays_short[usize::from(day.index())],
-                        rect,
+                        drawn,
                         if on {
                             FontFace::Semibold
                         } else {
@@ -2852,14 +3176,18 @@ impl Scene {
                 }
                 AlarmField::Sound => {
                     let box_radius = (7.0 * s).round();
-                    canvas.fill_rounded_rect(
+                    self.glass_button(
+                        canvas,
                         rect,
                         box_radius,
-                        if hovered { well_hover } else { well },
+                        Hit::Alarm(AlarmHit::Field(field)),
+                        ButtonTone::Plain,
+                        focused,
+                        false,
+                        view,
+                        palette,
+                        s,
                     );
-                    if focused {
-                        focus_ring(canvas, rect, box_radius, ring, s);
-                    }
                     let previous = AlarmEditorLayout::previous_zone(rect);
                     let next = AlarmEditorLayout::next_zone(rect);
                     let on_previous = state.hovered == Some(Hit::Alarm(AlarmHit::Previous(field)));
@@ -2918,42 +3246,34 @@ impl Scene {
                     );
                 }
                 AlarmField::Delete | AlarmField::Cancel | AlarmField::Save => {
-                    let capsule = (rect.height * 0.5).round();
-                    let (label, fill, ink, face) = match field {
-                        AlarmField::Save => (
-                            strings.save,
-                            if hovered {
-                                palette.blue_hover
-                            } else {
-                                palette.blue
-                            },
-                            0xFF_FFFFFF,
-                            FontFace::Semibold,
-                        ),
-                        AlarmField::Cancel => (
-                            strings.cancel,
-                            if hovered { well_hover } else { well },
-                            palette.primary,
-                            FontFace::Regular,
-                        ),
-                        _ => (
-                            strings.delete,
-                            with_alpha(red, if hovered { 0.22 } else { 0.13 }),
-                            red,
-                            FontFace::Regular,
-                        ),
+                    let (label, tone, face) = match field {
+                        AlarmField::Save => {
+                            (strings.save, ButtonTone::Prominent, FontFace::Semibold)
+                        }
+                        AlarmField::Cancel => {
+                            (strings.cancel, ButtonTone::Plain, FontFace::Regular)
+                        }
+                        _ => (strings.delete, ButtonTone::Destructive, FontFace::Regular),
                     };
-                    canvas.fill_rounded_rect(rect, capsule, fill);
-                    if focused {
-                        focus_ring(canvas, rect, capsule, ring, s);
-                    }
+                    let drawn = self.glass_button(
+                        canvas,
+                        rect,
+                        rect.height * 0.5,
+                        Hit::Alarm(AlarmHit::Field(field)),
+                        tone,
+                        focused,
+                        false,
+                        view,
+                        palette,
+                        s,
+                    );
                     self.text.draw_text_centered(
                         canvas,
                         label,
-                        rect,
+                        drawn,
                         face,
                         (12.5 * s).round(),
-                        ink,
+                        button_ink(tone, palette, dark, false),
                     );
                 }
             }
@@ -3015,6 +3335,42 @@ fn chooser_value(editor: &Editor, field: EditorField, view: &View<'_>) -> (Strin
     }
 }
 
+/// The shadows under an editor's card, `alpha` of them: a wide, faint one under a tight one,
+/// so the card floats over the page. The alarm editor's, a sheet over the pane, is deeper.
+pub(super) fn card_shadow(
+    canvas: &mut Canvas<'_>,
+    card: RectF,
+    radius: f32,
+    s: f32,
+    dark: bool,
+    alarm: bool,
+    alpha: f32,
+) {
+    let (spread, drop, wide) = match (alarm, dark) {
+        (true, true) => (48.0, 16.0, 0x58_000000),
+        (true, false) => (48.0, 16.0, 0x2A_000000),
+        (false, true) => (44.0, 14.0, 0x50_000000),
+        (false, false) => (44.0, 14.0, 0x26_000000),
+    };
+    let tight = if dark { 0x40_000000 } else { 0x1C_000000 };
+    drop_shadow(
+        canvas,
+        card,
+        radius,
+        spread * s,
+        drop * s,
+        with_alpha(wide, alpha),
+    );
+    drop_shadow(
+        canvas,
+        card,
+        radius,
+        7.0 * s,
+        1.5 * s,
+        with_alpha(tight, alpha),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3074,6 +3430,8 @@ mod tests {
                     alarms: &[],
                     alarms_scroll: 0.0,
                     alarm_editor: None,
+                    card_at: None,
+                    clocks: super::super::layout::ClockContent::default(),
                 },
             );
             let state = ViewState {
@@ -3103,6 +3461,13 @@ mod tests {
                 slide: None,
                 runtime: &Runtime::default(),
                 alarm_editor: None,
+                veil: false,
+                buttons: &ButtonPhysics::default(),
+                pill: None,
+                selection: None,
+                mini_selection: None,
+                mini_slide: None,
+                clocks: ClockView::default(),
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(
@@ -3141,6 +3506,38 @@ mod tests {
                 // The editor's card covers the month with glass that is all but opaque.
                 assert_eq!(alpha(card.card.center_x(), card.card.center_y()), 0xFF);
             }
+        }
+    }
+
+    #[test]
+    fn the_focus_ring_is_round_around_a_round_button_and_clear_of_it() {
+        for s in [1.0f32, 1.5, 2.0] {
+            let side = (40.0 * s) as usize + 20;
+            let mut frame = vec![0u32; side * side];
+            let mut canvas = Canvas::new(&mut frame, side, side);
+            let d = (34.0 * s).round();
+            let c = side as f32 * 0.5;
+            let button = RectF::new(c - d * 0.5, c - d * 0.5, d, d);
+            focus_ring(&mut canvas, button, d * 0.5, 0xFF_0A84FF, s);
+            let alpha = |x: f32, y: f32| frame[y as usize * side + x as usize] >> 24;
+            let r = d * 0.5;
+            let middle = r + (FOCUS_RING_GAP + FOCUS_RING_WIDTH * 0.5) * s;
+            // Across and on the diagonal, the band is as far from the centre: a circle.
+            let diagonal = middle / std::f32::consts::SQRT_2;
+            for (x, y) in [
+                (c + middle, c),
+                (c - middle, c),
+                (c, c + middle),
+                (c + diagonal, c + diagonal),
+                (c - diagonal, c - diagonal),
+            ] {
+                assert!(alpha(x, y) > 0xC0, "scale {s}: ring at ({x}, {y})");
+            }
+            // Inside the button nothing is drawn (the button shows), nor far outside.
+            assert_eq!(alpha(c, c), 0, "scale {s}");
+            assert_eq!(alpha(c + r * 0.6, c + r * 0.6), 0, "scale {s}");
+            let past = middle + FOCUS_RING_WIDTH * s + 2.0;
+            assert_eq!(alpha(c + past, c), 0, "scale {s}");
         }
     }
 
@@ -3195,6 +3592,8 @@ mod tests {
                     alarms: &[],
                     alarms_scroll: 0.0,
                     alarm_editor: None,
+                    card_at: None,
+                    clocks: super::super::layout::ClockContent::default(),
                 },
             );
             let mut state = ViewState::new(
@@ -3227,6 +3626,13 @@ mod tests {
                 slide: None,
                 runtime: &Runtime::default(),
                 alarm_editor: None,
+                veil: false,
+                buttons: &ButtonPhysics::default(),
+                pill: None,
+                selection: None,
+                mini_selection: None,
+                mini_slide: None,
+                clocks: ClockView::default(),
             };
             let mut frame = vec![0u32; (w * h) as usize];
             scene.draw(

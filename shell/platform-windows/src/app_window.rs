@@ -327,8 +327,6 @@ pub struct MakoAppWindow {
     golden_gate_frame: bool,
     dib: Option<DibSurface>,
     host_backdrop: Option<HostBackdrop>,
-    backdrop_mask: Vec<u32>,
-    backdrop_mask_ready: bool,
     dcomp_ctx: Option<Arc<DCompContext>>,
     vsync_pacer: DwmVsyncPacer,
     anim_active: bool,
@@ -452,15 +450,13 @@ impl MakoAppWindow {
         if config.golden_gate_frame && host_backdrop.is_some() {
             apply_golden_gate_frame(hwnd, mako_ui::CornerRadius::WINDOW, config.dark_mode);
         }
-        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC);
+        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_WINDOW_VSYNC, 0, None);
         let mut win = Self {
             hwnd,
             min_size: (min_w, min_h),
             golden_gate_frame: config.golden_gate_frame,
             dib: None,
             host_backdrop,
-            backdrop_mask: Vec::new(),
-            backdrop_mask_ready: false,
             dcomp_ctx,
             vsync_pacer,
             anim_active: false,
@@ -694,13 +690,7 @@ impl MakoAppWindow {
         if let Some(ref mut hb) = self.host_backdrop {
             let rect = ScreenRect::new(0, 0, width as i32, height as i32);
             return hb
-                .present_overlay_solid_mask(
-                    rect,
-                    pixels,
-                    &mut self.backdrop_mask,
-                    &mut self.backdrop_mask_ready,
-                    dirty_rects,
-                )
+                .present_overlay_solid_mask(rect, pixels, dirty_rects)
                 .map_err(|e| PortError::OsError {
                     op: "HostBackdrop::present",
                     message: e.to_string(),

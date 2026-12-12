@@ -141,6 +141,14 @@ impl TopBarAppBarGuard {
         self.apply();
     }
 
+    /// Registers and reserves again, for an Explorer that started again and knows no appbar.
+    /// One that still knew this one (`TaskbarCreated` also comes with a change of scale) lets
+    /// it go first, as it takes no appbar twice.
+    pub fn renew(&mut self) {
+        self.release();
+        self.apply();
+    }
+
     pub fn release(&mut self) {
         if self.registered {
             let mut abd = self.base_data();

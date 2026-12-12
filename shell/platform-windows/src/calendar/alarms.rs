@@ -14,7 +14,7 @@ use mako_ui::widgets::switch;
 use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
 
 use super::editor::{DeleteScope, EditorOutcome};
-use super::layout::pixels;
+use super::layout::{FloatingCard, pixels, shift_all};
 use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{WinModifiers, vk};
 
@@ -409,6 +409,23 @@ pub(super) struct AlarmEditorLayout {
     pub fields: Vec<(AlarmField, RectF)>,
     /// The line over the buttons.
     pub rule: RectF,
+}
+
+impl FloatingCard for AlarmEditorLayout {
+    fn card(&self) -> RectF {
+        self.card
+    }
+
+    fn shift(&mut self, dx: f32, dy: f32) {
+        shift_all(
+            [&mut self.card, &mut self.heading, &mut self.rule]
+                .into_iter()
+                .chain(self.labels.iter_mut().map(|(_, rect)| rect))
+                .chain(self.fields.iter_mut().map(|(_, rect)| rect)),
+            dx,
+            dy,
+        );
+    }
 }
 
 impl AlarmEditorLayout {

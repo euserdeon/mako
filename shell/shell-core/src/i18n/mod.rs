@@ -1,0 +1,714 @@
+//! Everything Mako says, in every language it speaks.
+//!
+//! Each language is one file beside this one ([`en_us`], [`pt_br`]) holding the same catalogs;
+//! a text missing from one of them does not compile. To add a language: copy `en_us.rs`,
+//! translate it, add its [`Language`] (and [`LanguagePreference`]), and follow the compiler to
+//! the few places that form dates and numbers by language.
+//!
+//! No text a user reads is written anywhere else: code takes it from [`ui_strings`],
+//! [`calendar_strings`], [`settings_strings`] or [`finder_strings`]. Texts with something to
+//! fill in hold `{0}`, `{1}`… in the order the language wants them; [`fill`] puts it there.
+//!
+//! [`calendar_strings`]: crate::calendar::strings::calendar_strings
+
+use std::cell::Cell;
+use std::fmt::Display;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+pub mod en_us;
+pub mod pt_br;
+
+/// A language Mako speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    PtBr,
+    #[default]
+    EnUs,
+}
+
+impl Language {
+    pub const ALL: [Self; 2] = [Self::EnUs, Self::PtBr];
+
+    /// Resolves a Windows/BCP-47 locale tag (e.g. `"pt-BR"`, `"pt"`, `"en-US"`) to a supported `Language`.
+    pub fn from_locale_tag(tag: &str) -> Self {
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower.starts_with("pt") {
+            Self::PtBr
+        } else {
+            Self::EnUs
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::PtBr => "pt-BR",
+            Self::EnUs => "en-US",
+        }
+    }
+
+    /// The language's name in itself, as a list of languages shows it.
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::PtBr => "Portugu\u{ea}s",
+            Self::EnUs => "English",
+        }
+    }
+}
+
+/// User preference for UI language persisted in `dock.json`: English unless another is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguagePreference {
+    /// The language Windows is in.
+    Auto,
+    PtBr,
+    #[default]
+    EnUs,
+}
+
+impl LanguagePreference {
+    pub const fn resolve(self, system_lang: Language) -> Language {
+        match self {
+            Self::Auto => system_lang,
+            Self::PtBr => Language::PtBr,
+            Self::EnUs => Language::EnUs,
+        }
+    }
+}
+
+impl From<Language> for LanguagePreference {
+    fn from(lang: Language) -> Self {
+        match lang {
+            Language::PtBr => Self::PtBr,
+            Language::EnUs => Self::EnUs,
+        }
+    }
+}
+
+/// The language this process speaks, for the apps whose texts are made far from any setting
+/// (Finder's file kinds, its workers' errors). An app sets it as it starts and when the
+/// preference changes.
+static ACTIVE: AtomicU8 = AtomicU8::new(Language::EnUs as u8);
+
+thread_local! {
+    static SCOPED: Cell<Option<Language>> = const { Cell::new(None) };
+}
+
+/// Makes `lang` the language of this process. Returns whether it changed.
+pub fn set_active_language(lang: Language) -> bool {
+    ACTIVE.swap(lang as u8, Ordering::Relaxed) != lang as u8
+}
+
+/// The language this process speaks.
+pub fn active_language() -> Language {
+    SCOPED.get().unwrap_or_else(|| {
+        let active = ACTIVE.load(Ordering::Relaxed);
+        Language::ALL
+            .into_iter()
+            .find(|lang| *lang as u8 == active)
+            .unwrap_or_default()
+    })
+}
+
+/// Runs `act` with this thread speaking `lang`, whatever the process speaks.
+pub fn with_language<T>(lang: Language, act: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Language>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPED.set(self.0);
+        }
+    }
+    let _restore = Restore(SCOPED.replace(Some(lang)));
+    act()
+}
+
+/// `text` with `{0}`, `{1}`… replaced by `args`.
+pub fn fill(text: &str, args: &[&dyn Display]) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let inside = &rest[open + 1..];
+        let arg = inside.find('}').and_then(|close| {
+            let arg = args.get(inside[..close].parse::<usize>().ok()?)?;
+            Some((arg, close))
+        });
+        rest = match arg {
+            Some((arg, close)) => {
+                out.push_str(&arg.to_string());
+                &inside[close + 1..]
+            }
+            None => {
+                out.push('{');
+                inside
+            }
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Declares a catalog of texts and, for the tests, the list of them all.
+macro_rules! catalog {
+    ($(#[$doc:meta])* pub struct $name:ident { $($field:ident,)* }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy)]
+        pub struct $name {
+            $(pub $field: &'static str,)*
+        }
+
+        impl $name {
+            /// Every text, with its name.
+            pub fn entries(&self) -> Vec<(&'static str, &'static str)> {
+                vec![$((stringify!($field), self.$field),)*]
+            }
+        }
+    };
+}
+
+catalog! {
+    /// What Settings says.
+    pub struct SettingsStrings {
+        appearance,
+        desktop_dock,
+        menu_bar,
+        wifi,
+        bluetooth,
+        network,
+        vpn,
+        battery,
+        general,
+        accessibility,
+        displays,
+        spotlight,
+        wallpaper,
+        notifications,
+        sound,
+        search,
+        unavailable,
+        // General pane.
+        language_region,
+        language,
+        language_hint,
+        language_system,
+        // Sliders: their names, the ends of their tracks and their values.
+        size,
+        magnification,
+        reveal_delay,
+        tint,
+        blur,
+        saturation,
+        refraction,
+        bevel,
+        dispersion,
+        rim,
+        shadow,
+        low_tint,
+        high_tint,
+        low_blur,
+        high_blur,
+        low_saturation,
+        high_saturation,
+        low_refraction,
+        high_refraction,
+        low_bevel,
+        high_bevel,
+        low_dispersion,
+        high_dispersion,
+        low_rim,
+        high_rim,
+        low_shadow,
+        high_shadow,
+        small,
+        large,
+        off,
+        instant,
+        // Appearance pane.
+        liquid_glass,
+        theme,
+        color,
+        tint_color,
+        glass_options,
+        presets,
+        material,
+        material_live,
+        material_preview,
+        hero_caption,
+        reset,
+        light,
+        dark,
+        auto,
+        match_system,
+        light_glass,
+        dark_glass,
+        dynamic_light,
+        dynamic_dark,
+        multicolor,
+        blue,
+        purple,
+        pink,
+        red,
+        orange,
+        yellow,
+        green,
+        graphite,
+        preset_tahoe,
+        preset_crystal,
+        preset_frosted,
+        preset_wet_ice,
+        // Desktop & Dock pane.
+        dock,
+        position,
+        left,
+        bottom,
+        right,
+        minimize_using,
+        genie_effect,
+        scale_effect,
+        double_click_title,
+        zoom,
+        minimize,
+        minimize_into_icon,
+        hide_dock,
+        never,
+        always,
+        when_covered,
+        show_dock_on,
+        show_apps_from,
+        main_display,
+        all_displays,
+        this_display,
+        animate_opening,
+        show_indicators,
+        show_recents,
+        windows,
+        window_animations,
+        window_animations_hint,
+        top_scale,
+        top_scale_hint,
+        // Menu Bar pane.
+        show_menu_bar,
+        show_menu_bar_hint,
+        hide_menu_bar,
+        in_full_screen,
+        show_menu_bar_on,
+        menu_bar_controls,
+        show_battery,
+        automatic,
+        show_battery_percentage,
+        clock,
+        clock_12,
+        clock_24,
+        open_spotlight,
+        open_spotlight_hint,
+    }
+}
+
+catalog! {
+    /// What Finder says.
+    pub struct FinderStrings {
+        // Kinds of file.
+        folder,
+        volume,
+        pdf_document,
+        alias,
+        application,
+        image,
+        image_of,
+        icon_image,
+        audio,
+        audio_of,
+        video,
+        video_of,
+        movie_of,
+        source_code,
+        source_of,
+        script_of,
+        stylesheet,
+        archive,
+        archive_of,
+        compressed_archive,
+        disk_image,
+        document,
+        document_of,
+        spreadsheet,
+        presentation,
+        plain_text,
+        log_file,
+        file_of,
+        removable_volume,
+        network_volume,
+        local_volume,
+        // Places and the sidebar.
+        recents,
+        applications,
+        this_pc,
+        search_title,
+        drive_title,
+        favorites,
+        locations,
+        tags,
+        desktop,
+        documents,
+        downloads,
+        pictures,
+        music,
+        videos,
+        home,
+        removable_disk,
+        network_drive,
+        optical_drive,
+        local_disk,
+        red,
+        orange,
+        yellow,
+        green,
+        blue,
+        purple,
+        gray,
+        // Dates and the status bar.
+        today_at,
+        yesterday_at,
+        date_at,
+        one_item,
+        items,
+        selected,
+        available,
+        // The window.
+        search,
+        name,
+        size,
+        kind,
+        date_modified,
+        modified,
+        created,
+        modified_on,
+        no_matches,
+        empty_folder,
+        loading,
+        loading_place,
+        opening_place,
+        connecting_to,
+        keep_browsing,
+        cancel,
+        connection_canceled,
+        location_unavailable,
+        unable_to_connect,
+        try_again,
+        open_app,
+        loading_preview,
+        preview_truncated,
+        drag_more,
+        drag_copy,
+        window_title,
+        untitled_folder,
+        // What went wrong.
+        unreachable,
+        access_denied,
+        not_found,
+        could_not_open,
+        create_folder_failed,
+        rename_failed,
+        copy_failed,
+        move_failed,
+        trash_failed,
+        delete_failed,
+        // Menus.
+        new_tab,
+        new_folder,
+        folders_on_top,
+        show_hidden,
+        open_in_terminal,
+        reveal_in_explorer,
+        open,
+        quick_look,
+        cut,
+        copy,
+        paste,
+        rename,
+        get_info,
+        move_to_trash,
+        delete_permanently,
+    }
+}
+
+/// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
+#[derive(Debug, Clone, Copy)]
+pub struct UiStrings {
+    pub lang: Language,
+    // Top-level horizontal menus
+    pub menu_file: &'static str,
+    pub menu_edit: &'static str,
+    pub menu_view: &'static str,
+    pub menu_go: &'static str,
+    pub menu_window: &'static str,
+    pub menu_help: &'static str,
+
+    // Mako Shark menu
+    pub about_mako: &'static str,
+    pub mako_preferences: &'static str,
+    pub appearance: &'static str,
+    pub theme_light: &'static str,
+    pub theme_dark: &'static str,
+    pub theme_dynamic_light: &'static str,
+    pub theme_dynamic_dark: &'static str,
+    pub force_quit: &'static str,
+    pub sleep: &'static str,
+    pub restart: &'static str,
+    pub shutdown: &'static str,
+    pub lock_screen: &'static str,
+    pub quit_mako_restore: &'static str,
+    pub key_space: &'static str,
+
+    // App lifecycle menu
+    pub about_prefix: &'static str,
+    pub hide_prefix: &'static str,
+    pub hide_others: &'static str,
+    pub show_all: &'static str,
+    pub quit_prefix: &'static str,
+
+    // File menu
+    pub new_finder_window: &'static str,
+    pub new_window: &'static str,
+    pub new_folder: &'static str,
+    pub open: &'static str,
+    pub save: &'static str,
+    pub print: &'static str,
+    pub get_info: &'static str,
+    pub close_window: &'static str,
+
+    // Edit menu
+    pub undo: &'static str,
+    pub redo: &'static str,
+    pub cut: &'static str,
+    pub copy: &'static str,
+    pub paste: &'static str,
+    pub select_all: &'static str,
+    pub find: &'static str,
+
+    // View menu
+    pub as_icons: &'static str,
+    pub as_list: &'static str,
+    pub as_columns: &'static str,
+    pub show_hidden_files: &'static str,
+    pub refresh: &'static str,
+    pub zoom_in: &'static str,
+    pub zoom_out: &'static str,
+    pub actual_size: &'static str,
+    pub toggle_fullscreen: &'static str,
+
+    // Go menu
+    pub go_recents: &'static str,
+    pub go_home: &'static str,
+    pub go_desktop: &'static str,
+    pub go_documents: &'static str,
+    pub go_downloads: &'static str,
+    pub go_pictures: &'static str,
+    pub go_music: &'static str,
+    pub go_this_pc: &'static str,
+    pub go_terminal: &'static str,
+
+    // Window menu
+    pub minimize: &'static str,
+    pub maximize_restore: &'static str,
+    pub tile_left: &'static str,
+    pub tile_right: &'static str,
+    pub center_window: &'static str,
+    pub bring_all_to_front: &'static str,
+
+    // Help menu
+    pub app_help: &'static str,
+    pub mako_shortcuts: &'static str,
+    pub mako_search: &'static str,
+
+    // Battery panel
+    pub battery_title: &'static str,
+    pub power_source_battery: &'static str,
+    pub power_source_ac: &'static str,
+    pub charging: &'static str,
+    pub fully_charged: &'static str,
+    pub calculating_time: &'static str,
+    pub remaining_suffix: &'static str,
+    pub power_mode_label: &'static str,
+    pub power_saver: &'static str,
+    pub power_balanced: &'static str,
+    pub power_performance: &'static str,
+
+    // Network panel
+    pub wifi_title: &'static str,
+    pub ethernet_title: &'static str,
+    pub connected_label: &'static str,
+    pub ethernet_connected: &'static str,
+    pub disconnected: &'static str,
+    pub connected: &'static str,
+    pub available_networks: &'static str,
+    pub no_networks_found: &'static str,
+    pub network_settings: &'static str,
+    pub wifi_off: &'static str,
+
+    // Spotlight Search
+    pub search_placeholder: &'static str,
+    pub search_calculator: &'static str,
+    pub search_apps: &'static str,
+    pub search_folders: &'static str,
+    pub search_recent: &'static str,
+    pub search_copy_hint: &'static str,
+    pub search_no_results: &'static str,
+
+    // Control Center
+    pub control_center_title: &'static str,
+    pub bluetooth: &'static str,
+    pub focus_dnd: &'static str,
+    pub dnd_on: &'static str,
+    pub dnd_off: &'static str,
+    pub on_label: &'static str,
+    pub off_label: &'static str,
+    pub display_brightness: &'static str,
+    pub brightness_unavailable: &'static str,
+    pub sound_volume: &'static str,
+    pub muted_label: &'static str,
+    pub output_device: &'static str,
+    pub sound_settings: &'static str,
+    pub now_playing: &'static str,
+    pub nothing_playing: &'static str,
+
+    // Calendar & Notifications panel
+    pub today: &'static str,
+    pub notifications_agenda: &'static str,
+    pub open_notifications: &'static str,
+    pub open_calendar_settings: &'static str,
+
+    // Dialogs (About, Preferences, Force Quit, Power Confirm, Shortcuts)
+    pub version_label: &'static str,
+    pub system_label: &'static str,
+    pub processor_label: &'static str,
+    pub memory_label: &'static str,
+    pub display_label: &'static str,
+    pub close_btn: &'static str,
+    pub cancel_btn: &'static str,
+    pub confirm_btn: &'static str,
+    pub force_quit_title: &'static str,
+    pub force_quit_subtitle: &'static str,
+    pub force_quit_btn: &'static str,
+    pub no_open_apps: &'static str,
+    pub confirm_sleep_title: &'static str,
+    pub confirm_sleep_body: &'static str,
+    pub confirm_restart_title: &'static str,
+    pub confirm_restart_body: &'static str,
+    pub confirm_shutdown_title: &'static str,
+    pub confirm_shutdown_body: &'static str,
+    pub shortcuts_title: &'static str,
+    pub dock_menu_settings: &'static str,
+    pub dock_menu_replace_taskbar: &'static str,
+    pub dock_menu_autostart: &'static str,
+    pub dock_menu_pin: &'static str,
+    pub dock_menu_unpin: &'static str,
+    pub dock_menu_close: &'static str,
+    pub dock_menu_quit: &'static str,
+
+    // Calendar names
+    pub weekdays_short: [&'static str; 7],
+    pub weekdays_letter: [&'static str; 7],
+    pub weekdays_full: [&'static str; 7],
+    pub months_short: [&'static str; 12],
+    pub months_full: [&'static str; 12],
+}
+
+#[inline]
+pub const fn ui_strings(lang: Language) -> &'static UiStrings {
+    match lang {
+        Language::PtBr => &pt_br::SHELL,
+        Language::EnUs => &en_us::SHELL,
+    }
+}
+
+pub const fn settings_strings(lang: Language) -> &'static SettingsStrings {
+    match lang {
+        Language::PtBr => &pt_br::SETTINGS,
+        Language::EnUs => &en_us::SETTINGS,
+    }
+}
+
+/// Finder's texts in the language this process speaks.
+pub fn finder_strings() -> &'static FinderStrings {
+    match active_language() {
+        Language::PtBr => &pt_br::FINDER,
+        Language::EnUs => &en_us::FINDER,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_locale_tags_and_preferences() {
+        assert_eq!(Language::from_locale_tag("pt-BR"), Language::PtBr);
+        assert_eq!(Language::from_locale_tag("pt_PT"), Language::PtBr);
+        assert_eq!(Language::from_locale_tag("en-US"), Language::EnUs);
+        assert_eq!(
+            LanguagePreference::Auto.resolve(Language::PtBr),
+            Language::PtBr
+        );
+        assert_eq!(
+            LanguagePreference::default().resolve(Language::PtBr),
+            Language::EnUs,
+            "English unless another is chosen, whatever Windows is in"
+        );
+        for lang in Language::ALL {
+            assert_eq!(LanguagePreference::from(lang).resolve(Language::PtBr), lang);
+            assert_eq!(ui_strings(lang).lang, lang);
+        }
+        assert_eq!(ui_strings(Language::PtBr).menu_file, "Arquivo");
+        assert_eq!(ui_strings(Language::EnUs).menu_file, "File");
+    }
+
+    #[test]
+    fn a_language_is_spoken_by_the_thread_it_is_scoped_to() {
+        let folder = || finder_strings().folder;
+        assert_eq!(folder(), "Folder");
+        with_language(Language::PtBr, || {
+            assert_eq!(folder(), "Pasta");
+            assert_eq!(std::thread::spawn(folder).join().unwrap(), "Folder");
+        });
+        assert_eq!(folder(), "Folder");
+    }
+
+    #[test]
+    fn texts_are_filled_in_the_order_each_language_wants() {
+        assert_eq!(fill("{0} of {1}", &[&1, &"2"]), "1 of 2");
+        assert_eq!(fill("{1} de {0}", &[&"maio", &5]), "5 de maio");
+        // What is filled in is not read again, and a brace that asks for nothing stays.
+        assert_eq!(fill("{0} {9} {x", &[&"{1}", &2]), "{1} {9} {x");
+    }
+
+    /// The `{0}`, `{1}`… a text asks for, in no order.
+    fn asks_for(text: &str) -> Vec<&str> {
+        let mut asks: Vec<&str> = text
+            .split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once('}').map(|(arg, _)| arg))
+            .collect();
+        asks.sort_unstable();
+        asks
+    }
+
+    #[test]
+    fn every_language_says_everything_and_asks_for_the_same() {
+        let texts = |lang| {
+            let mut all = settings_strings(lang).entries();
+            all.extend(with_language(lang, || finder_strings().entries()));
+            all
+        };
+        let english = texts(Language::EnUs);
+        for lang in Language::ALL {
+            for ((name, text), (_, original)) in texts(lang).iter().zip(&english) {
+                assert!(!text.trim().is_empty(), "{lang:?} says nothing for {name}");
+                assert_eq!(asks_for(text), asks_for(original), "{lang:?}: {name}");
+            }
+        }
+    }
+}

@@ -17,6 +17,8 @@ mod comp_backdrop;
 #[cfg(windows)]
 pub mod dcomp;
 #[cfg(windows)]
+mod display_clock;
+#[cfg(windows)]
 mod dock_capture;
 #[cfg(windows)]
 pub mod dock_edge;
@@ -77,6 +79,8 @@ pub mod system_status;
 #[cfg(windows)]
 pub mod taskbar;
 #[cfg(all(test, windows))]
+mod finder_snapshot;
+#[cfg(all(test, windows))]
 mod test_png;
 #[cfg(windows)]
 pub mod tracker;
@@ -88,6 +92,8 @@ pub mod wallpaper;
 pub mod win_anim;
 #[cfg(windows)]
 pub mod window;
+#[cfg(windows)]
+mod window_moves;
 #[cfg(windows)]
 mod window_query;
 #[cfg(windows)]
@@ -114,7 +120,7 @@ pub use comp_backdrop::HostBackdrop;
 #[cfg(windows)]
 pub use dcomp::DCompContext;
 #[cfg(windows)]
-pub use dock_capture::CaptureSource;
+pub use dock_capture::{CaptureSource, GlassCaptures};
 #[cfg(windows)]
 pub use dock_glass::{GpuDockIcon, GpuDockOverlay};
 #[cfg(windows)]
@@ -122,8 +128,8 @@ pub use dock_launch_log::DockLaunchTrace;
 #[cfg(windows)]
 pub use dpi::{
     DisplayInfo, MonitorEntry, all_monitors_metrics, display_metrics, display_rect_of_window,
-    displays, enable_per_monitor_v2, primary_monitor_metrics, system_prefers_24h_clock,
-    system_ui_language, trim_process_working_set,
+    displays, displays_changed, enable_per_monitor_v2, pointer_monitor, primary_monitor_metrics,
+    system_prefers_24h_clock, system_ui_language, trim_process_working_set,
 };
 #[cfg(windows)]
 pub use finder_fonts::Win32FontSource;
@@ -155,8 +161,8 @@ pub use icons::Win32IconProvider;
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
 pub use menu_bar_controller::{
-    BarItemJob, TopBarEffect, TopBarModalJob, TopBarSessionContext, run_spotlight_dialog,
-    run_top_bar_item_session,
+    BarItemJob, TopBarEffect, TopBarModalJob, TopBarRefreshScope, TopBarSessionContext,
+    refresh_scope_for_item, run_spotlight_dialog, run_top_bar_item_session,
 };
 #[cfg(windows)]
 pub use menu_bar_window::{BarScrubTarget, MonitorMenuBar, TopMenuBarHost};
@@ -184,13 +190,13 @@ pub use taskbar::{
 #[cfg(windows)]
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
-    spawn_notify_calendar, spawn_notify_settings, spawn_open_calendar, spawn_open_or_launch_finder,
+    spawn_notify_calendar, spawn_notify_finder_language, spawn_notify_settings, spawn_open_calendar, spawn_open_or_launch_finder,
     spawn_open_settings,
 };
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;
 #[cfg(windows)]
-pub use win_anim::{DockIconTargets, WindowAnimator};
+pub use win_anim::{DockIconTargets, DockPlace, WindowAnimator};
 #[cfg(windows)]
 pub use window::{
     ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,
