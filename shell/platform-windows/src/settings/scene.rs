@@ -1,28 +1,32 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use mako_chrome::TrafficLightRasterCache;
 use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
 use mako_ui::color::{blend_straight, color_argb, straight_to_premul, with_alpha};
-use mako_ui::geom::{RectF, pill_overlap};
+use mako_ui::geom::{RectF, inflate, pill_overlap};
 use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
 use mako_ui::text::{FontFace, TextEngine};
 use mako_ui::tokens::ThemeTokens as Palette;
-use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
+use mako_ui::widgets::button::{ButtonLook as PushButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{draw_nav_pill, draw_traffic_lights};
 pub(super) use mako_ui::widgets::chrome::{Lights, NavState};
-use mako_ui::widgets::segmented::{Segment, draw_segmented, draw_segmented_sized};
+use mako_ui::widgets::segmented::{Segment, draw_segmented_sized};
 pub(super) use mako_ui::widgets::sidebar::SidebarMotion;
 use mako_ui::widgets::sidebar::{draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile};
 use mako_ui::widgets::slider::{SliderLook, draw_slider_track_and_knob};
 use mako_ui::widgets::swatch::{draw_swatch, draw_thumbnail_ring};
 use mako_ui::widgets::switch::{SwitchLook, draw_switch};
+use shell_core::i18n::{Language, SettingsStrings, settings_strings};
 use shell_core::{Appearance, GlassMode, IconBitmap, InterfaceTheme, ScreenRect};
 use shell_ports::SystemFonts;
 
+use crate::app_kit::popup::{self, ButtonLook, PopupList};
+
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
-    ColorKind, ColorRow, Control, Layout, MinimizeEffect, Page, SegmentedRow,
-    SidebarRow, SliderId, SliderRow, TileChoice, ToggleRow,
+    ColorKind, ColorRow, Control, Layout, Page, Popup, PopupRow, SidebarRow,
+    SliderId, SliderRow, TileChoice, ToggleRow,
 };
 
 #[derive(Default)]
@@ -35,6 +39,8 @@ pub(super) struct View {
     pub hovered: Option<Control>,
     pub pressed: Option<Control>,
     pub keyboard_focus: Option<Control>,
+    /// The list a pop-up button opened, until it has faded out.
+    pub list: Option<PopupList<Popup>>,
     /// Page history on the toolbar pill.
     pub nav: NavState,
     /// The slider whose knob is (or is settling back from being) liquid.
@@ -53,12 +59,94 @@ pub(super) type SwitchMotion = mako_ui::widgets::switch::SwitchMotion<Control>;
 /// Spring-driven state of a dragged slider knob.
 pub(super) type SliderMotion = mako_ui::widgets::slider::SliderMotion<SliderId>;
 
+/// A picture of the Appearance pane that looks the same from frame to frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Picture {
+    /// The miniature desktop of a choice, without its ring and label.
+    Tile(Control),
+    /// The photo under the glass sample.
+    Photo,
+}
+
+/// The pictures as they were drawn, copied back instead of drawn again. Each is opaque: it
+/// covers its rectangle up to the corners, where the card shows.
+#[derive(Default)]
+struct Pictures {
+    /// The card's colour and the scale they were drawn for.
+    look: (u32, f32),
+    kept: Vec<(Picture, ScreenRect, Vec<u32>)>,
+}
+
+impl Pictures {
+    /// Forgets them all if they were drawn for another card or scale.
+    fn look(&mut self, card: u32, scale: f32) {
+        if self.look != (card, scale) {
+            self.look = (card, scale);
+            self.kept.clear();
+        }
+    }
+
+    /// Where `rect` is, if on whole pixels, as the layout has it.
+    fn place(rect: RectF) -> Option<ScreenRect> {
+        let whole = [rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .all(|side| side.fract() == 0.0);
+        whole.then_some(ScreenRect::new(
+            rect.x as i32,
+            rect.y as i32,
+            rect.width as i32,
+            rect.height as i32,
+        ))
+    }
+
+    /// Copies `picture` to `rect`, or returns `false` for it to be drawn.
+    fn put(&self, canvas: &mut Canvas<'_>, picture: Picture, rect: RectF) -> bool {
+        let Some(at) = Self::place(rect) else {
+            return false;
+        };
+        let Some((_, _, pixels)) = self.kept.iter().find(|(id, size, _)| {
+            *id == picture && (size.width, size.height) == (at.width, at.height)
+        }) else {
+            return false;
+        };
+        let part = canvas.clip.intersect(RenderClip::from_rect_f(rect));
+        if part.is_empty() {
+            return true;
+        }
+        let width = (part.x1 - part.x0) as usize;
+        for y in part.y0..part.y1 {
+            let from = ((y - at.y) * at.width + part.x0 - at.x) as usize;
+            let to = y as usize * canvas.width + part.x0 as usize;
+            canvas.pixels[to..to + width].copy_from_slice(&pixels[from..from + width]);
+        }
+        true
+    }
+
+    /// Keeps `picture`, just drawn at `rect`, if all of it was.
+    fn keep(&mut self, canvas: &Canvas<'_>, picture: Picture, rect: RectF) {
+        let region = RenderClip::from_rect_f(rect);
+        let Some(at) = Self::place(rect).filter(|_| canvas.clip.intersect(region) == region) else {
+            return;
+        };
+        let mut pixels = Vec::with_capacity((at.width * at.height) as usize);
+        for y in at.y..at.bottom() {
+            let from = y as usize * canvas.width + at.x as usize;
+            pixels.extend_from_slice(&canvas.pixels[from..from + at.width as usize]);
+        }
+        self.kept.retain(|(id, ..)| *id != picture);
+        self.kept.push((picture, at, pixels));
+    }
+}
+
 pub(super) struct Scene {
     text: TextEngine,
     icons: ToolbarIconAtlas,
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(SidebarGlyph, u32), Vec<u8>>,
     lake: IconBitmap,
+    pictures: Pictures,
+    /// What Settings says, as the layout being drawn has it.
+    strings: &'static SettingsStrings,
 }
 
 impl Scene {
@@ -69,7 +157,47 @@ impl Scene {
             traffic_cache: TrafficLightRasterCache::new(),
             glyphs: HashMap::new(),
             lake: lake_preview(),
+            pictures: Pictures::default(),
+            strings: settings_strings(Language::default()),
         }
+    }
+
+    /// Draws every picture anew the next time.
+    #[cfg(test)]
+    pub fn forget_pictures(&mut self) {
+        self.pictures.kept.clear();
+    }
+
+    /// Draws each pop-up button of `layout` in around the choice it shows.
+    pub fn fit_popups(&mut self, layout: &mut Layout, appearance: &Appearance) {
+        let s = layout.scale;
+        layout.fit_popups(appearance, |label| {
+            popup::button_width(popup::label_width(&mut self.text, label, s), s)
+        });
+    }
+
+    /// The list of `row`'s choices, opening over its button.
+    pub fn open_list(
+        &mut self,
+        layout: &Layout,
+        row: &PopupRow,
+        appearance: &Appearance,
+        now: Instant,
+    ) -> PopupList<Popup> {
+        let labels: Vec<_> = row.choices.iter().map(|&(_, label)| label).collect();
+        let widest = labels.iter().fold(0.0, |widest: f32, label| {
+            widest.max(popup::label_width(&mut self.text, label, layout.scale))
+        });
+        PopupList::open(
+            row.id,
+            row.button,
+            labels,
+            row.chosen(appearance),
+            widest,
+            layout.pane,
+            layout.scale,
+            now,
+        )
     }
 
     pub fn draw(
@@ -80,8 +208,10 @@ impl Scene {
         backdrop: bool,
         damage: ScreenRect,
     ) {
+        self.strings = layout.strings;
         let dark = view.appearance.interface.dark(view.os_dark);
         let palette = Palette::from_appearance(&view.appearance, view.os_dark);
+        self.pictures.look(palette.card, layout.scale);
         let damage = RectF::new(
             damage.x as f32,
             damage.y as f32,
@@ -179,7 +309,7 @@ impl Scene {
         if !layout.compact {
             self.text.draw_text_in_rect(
                 canvas,
-                "Search",
+                self.strings.search,
                 RectF::new(
                     search.x + (29.0 * s).round(),
                     search.y,
@@ -327,10 +457,18 @@ impl Scene {
             self.draw_header(canvas, layout, view, palette, s);
             return;
         }
+        // What is drawn may reach past its own rectangle: rings, shadows and lenses do.
+        let reach = (12.0 * s).ceil() as i32;
+        let near = RenderClip {
+            x0: content.clip.x0 - reach,
+            y0: content.clip.y0 - reach,
+            x1: content.clip.x1 + reach,
+            y1: content.clip.y1 + reach,
+        };
 
         for (_, rect) in &layout.cards {
             if RenderClip::from_rect_f(*rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -352,12 +490,12 @@ impl Scene {
 
         for (title, rect) in &layout.sections {
             if RenderClip::from_rect_f(*rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
             }
-            let standalone = matches!(*title, "Appearance" | "Liquid Glass");
+            let standalone = [self.strings.appearance, self.strings.liquid_glass].contains(title);
             self.text.draw_text_in_rect(
                 &mut content,
                 title,
@@ -370,11 +508,11 @@ impl Scene {
                 ((if standalone { 14.0 } else { 13.0 }) * s).round(),
                 palette.primary,
             );
-            if *title == "Material" && rect.width >= 280.0 * s {
+            if *title == self.strings.material && rect.width >= 280.0 * s {
                 let note = if view.dock_has_optics {
-                    "Applied live to the Dock and menus"
+                    self.strings.material_live
                 } else {
-                    "Tint preview only"
+                    self.strings.material_preview
                 };
                 self.text.draw_text_right(
                     &mut content,
@@ -389,7 +527,7 @@ impl Scene {
 
         for choice in &layout.interface {
             if RenderClip::from_rect_f(choice_hit(choice))
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -398,26 +536,26 @@ impl Scene {
         }
         if layout.page == Page::Appearance
             && !RenderClip::from_rect_f(layout.hero)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
         {
             self.draw_hero(&mut content, layout.hero, view, palette, s);
         }
         for choice in &layout.modes {
             if RenderClip::from_rect_f(choice_hit(choice))
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
             }
-            self.draw_mode_tile(&mut content, choice, view, palette, s, dark);
+            self.draw_mode_tile(&mut content, choice, view, palette, s);
         }
         if layout.page == Page::Appearance {
             self.draw_presets(&mut content, layout, view, palette, s);
         }
         for (index, row) in layout.colors.iter().enumerate() {
             if RenderClip::from_rect_f(row.row)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -432,7 +570,7 @@ impl Scene {
         }
         for row in &layout.sliders {
             if RenderClip::from_rect_f(row.rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
@@ -441,21 +579,21 @@ impl Scene {
         }
         for row in &layout.toggles {
             if RenderClip::from_rect_f(row.rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
             }
             self.draw_toggle_row(&mut content, layout, row, view, palette, s);
         }
-        for row in &layout.segmented {
+        for row in &layout.popups {
             if RenderClip::from_rect_f(row.rect)
-                .intersect(content.clip)
+                .intersect(near)
                 .is_empty()
             {
                 continue;
             }
-            self.draw_segmented_row(&mut content, row, view, palette, s);
+            self.draw_popup_row(&mut content, row, view, palette, s);
         }
 
         if layout.max_scroll > 0.0 {
@@ -473,6 +611,11 @@ impl Scene {
             content.fill_rounded_rect(bar, (2.0 * s).round(), with_alpha(palette.secondary, 0.48));
         }
         self.draw_header(canvas, layout, view, palette, s);
+        // Over everything: a list near the top reaches up past the header.
+        if let Some(list) = &view.list {
+            let glass = view.appearance.glass;
+            popup::draw_list(canvas, &mut self.text, list, glass, palette, dark);
+        }
     }
 
     fn draw_header(
@@ -510,7 +653,7 @@ impl Scene {
         );
         self.text.draw_text_in_rect(
             canvas,
-            layout.page.title(),
+            layout.page.title(self.strings),
             layout.title,
             FontFace::Semibold,
             (17.0 * s).round(),
@@ -533,13 +676,17 @@ impl Scene {
         let hovered = view.hovered == Some(choice.control);
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
         let radius = (9.0 * s).round();
-        draw_desktop_thumbnail(canvas, choice.tile, theme, s);
-        canvas.round_corners(
-            choice.tile,
-            radius,
-            straight_to_premul(palette.card),
-        );
-        canvas.stroke_rounded_rect_specular(choice.tile, radius, 0x22_FFFFFF, 0x22_000000);
+        let picture = Picture::Tile(choice.control);
+        if !self.pictures.put(canvas, picture, choice.tile) {
+            draw_desktop_thumbnail(canvas, choice.tile, theme, s);
+            canvas.round_corners(
+                choice.tile,
+                radius,
+                straight_to_premul(palette.card),
+            );
+            canvas.stroke_rounded_rect_specular(choice.tile, radius, 0x22_FFFFFF, 0x22_000000);
+            self.pictures.keep(canvas, picture, choice.tile);
+        }
         // The ring goes on after the corner mask, which would otherwise paint over the ring
         // where it crosses the tile's square bounding-box corners.
         draw_thumbnail_ring(
@@ -553,7 +700,7 @@ impl Scene {
         );
         self.text.draw_text_centered(
             canvas,
-            theme.label(),
+            theme.label(self.strings),
             choice.label,
             if selected {
                 FontFace::Semibold
@@ -578,8 +725,11 @@ impl Scene {
         s: f32,
     ) {
         let radius = (12.0 * s).round();
-        canvas.fill_rounded_rect(rect, radius, 0xFF_38464B);
-        canvas.blit_bitmap(&self.lake, rect, 1.0);
+        if !self.pictures.put(canvas, Picture::Photo, rect) {
+            canvas.fill_rounded_rect(rect, radius, 0xFF_38464B);
+            canvas.blit_bitmap(&self.lake, rect, 1.0);
+            self.pictures.keep(canvas, Picture::Photo, rect);
+        }
 
         let profile = view.appearance.glass;
         let mode = view.appearance.glass_mode(view.os_dark);
@@ -639,7 +789,7 @@ impl Scene {
             );
             self.text.draw_text_in_rect(
                 canvas,
-                "Search",
+                self.strings.search,
                 RectF::new(
                     address.x + 22.0 * s,
                     top,
@@ -661,7 +811,7 @@ impl Scene {
             canvas.fill_rounded_rect(caption, 7.0 * s, surface);
             self.text.draw_text_in_rect(
                 canvas,
-                "Emerald Bay, Lake Tahoe",
+                self.strings.hero_caption,
                 RectF::new(
                     caption.x + 7.0 * s,
                     caption.y,
@@ -684,7 +834,6 @@ impl Scene {
         view: &View,
         palette: &Palette,
         s: f32,
-        dark: bool,
     ) {
         let Control::Mode(mode) = choice.control else {
             return;
@@ -694,7 +843,47 @@ impl Scene {
         let focused = view.focused && view.keyboard_focus == Some(choice.control);
         let tile = choice.tile;
         let radius = (11.0 * s).round();
+        let picture = Picture::Tile(choice.control);
+        if !self.pictures.put(canvas, picture, tile) {
+            self.draw_mode_picture(canvas, mode, tile, radius, palette, s);
+            self.pictures.keep(canvas, picture, tile);
+        }
+        draw_thumbnail_ring(
+            canvas,
+            tile,
+            radius,
+            selected,
+            hovered || focused,
+            palette,
+            s,
+        );
+        self.text.draw_text_centered(
+            canvas,
+            mode.label(self.strings),
+            choice.label,
+            if selected {
+                FontFace::Semibold
+            } else {
+                FontFace::Regular
+            },
+            (10.5 * s).round(),
+            if selected {
+                palette.primary
+            } else {
+                palette.secondary
+            },
+        );
+    }
 
+    fn draw_mode_picture(
+        &self,
+        canvas: &mut Canvas<'_>,
+        mode: GlassMode,
+        tile: RectF,
+        radius: f32,
+        palette: &Palette,
+        s: f32,
+    ) {
         // A miniature desktop: the wallpaper with a menu bar and a Dock in this glass style.
         canvas.fill_rounded_rect(tile, radius, 0xFF_38464B);
         canvas.blit_bitmap(&self.lake, tile, 1.0);
@@ -761,35 +950,9 @@ impl Scene {
             GlassMode::DynamicLight => paint(canvas, false, true),
             GlassMode::DynamicDark => paint(canvas, true, true),
         }
-        let _ = dark;
         // Mask last, so the photo, menu bar and Dock all share the thumbnail's corners.
         canvas.round_corners(tile, radius, straight_to_premul(palette.card));
         canvas.stroke_rounded_rect_specular(tile, radius, 0x22_FFFFFF, 0x22_000000);
-        draw_thumbnail_ring(
-            canvas,
-            tile,
-            radius,
-            selected,
-            hovered || focused,
-            palette,
-            s,
-        );
-        self.text.draw_text_centered(
-            canvas,
-            mode.label(),
-            choice.label,
-            if selected {
-                FontFace::Semibold
-            } else {
-                FontFace::Regular
-            },
-            (10.5 * s).round(),
-            if selected {
-                palette.primary
-            } else {
-                palette.secondary
-            },
-        );
     }
 
     fn draw_presets(
@@ -800,14 +963,15 @@ impl Scene {
         palette: &Palette,
         s: f32,
     ) {
-        if canvas.is_visible(layout.preset_track) {
+        let pad = 12.0 * s;
+        if canvas.is_visible(inflate(layout.preset_track, pad)) {
             let segments: Vec<Segment<'_>> = layout
                 .presets
                 .iter()
                 .filter_map(|&(control, rect)| match control {
                     Control::Preset(preset) => Some(Segment {
                         rect,
-                        label: preset.label(),
+                        label: preset.label(self.strings),
                         selected: preset.apply(view.appearance.glass) == view.appearance.glass,
                         hovered: view.hovered == Some(control),
                         focused: view.focused && view.keyboard_focus == Some(control),
@@ -827,7 +991,7 @@ impl Scene {
             );
         }
         for &(control, rect) in &layout.presets {
-            if control == Control::Reset && canvas.is_visible(rect) {
+            if control == Control::Reset && canvas.is_visible(inflate(rect, pad)) {
                 let hovered = view.hovered == Some(control);
                 let pressed = view.pressed == Some(control) && hovered;
                 let focused = view.focused && view.keyboard_focus == Some(control);
@@ -835,9 +999,9 @@ impl Scene {
                     canvas,
                     &mut self.text,
                     rect,
-                    "Reset",
+                    self.strings.reset,
                     ButtonVariant::Secondary,
-                    ButtonLook {
+                    PushButtonLook {
                         hovered,
                         pressed,
                         focused,
@@ -851,11 +1015,11 @@ impl Scene {
         }
     }
 
-    /// A label and a segmented control (the preset control's look) in one row.
-    fn draw_segmented_row(
+    /// A label and the pop-up button with its choice in one row.
+    fn draw_popup_row(
         &mut self,
         canvas: &mut Canvas<'_>,
-        row: &SegmentedRow,
+        row: &PopupRow,
         view: &View,
         palette: &Palette,
         s: f32,
@@ -866,81 +1030,38 @@ impl Scene {
                 palette.separator,
             );
         }
-        let anims = view.appearance.animations;
-        // Genie / Scale only matters while window animations are on.
-        let dimmed = !row.enabled
-            || row
-                .segments
-                .iter()
-                .any(|(control, _, _)| matches!(control, Control::Minimize(_)))
-                && !anims.enabled
-            // Which apps each Dock shows only matters with a Dock on every display.
-            || row
-                .segments
-                .iter()
-                .any(|(control, _, _)| matches!(control, Control::DockApps(_)))
-                && view.appearance.dock.displays == shell_core::DockDisplays::Main
-            // The bar's own options only matter while it shows (its language also names the
-            // Dock's menus, so that row stays lit).
-            || row.segments.iter().any(|(control, _, _)| {
-                matches!(
-                    control,
-                    Control::MenuBarHide(_)
-                        | Control::MenuBarDisplays(_)
-                        | Control::MenuBarBattery(_)
-                        | Control::MenuBarTray(_)
-                        | Control::MenuBarClock(_)
-                )
-            }) && !view.appearance.menu_bar.enabled;
-        let fade = |color: u32| {
-            if dimmed {
-                with_alpha(color, 0.45)
-            } else {
-                color
-            }
-        };
+        let dimmed = row.dimmed(&view.appearance);
         self.text.draw_text_in_rect(
             canvas,
             row.label,
             RectF::new(
                 row.rect.x,
                 row.rect.y,
-                (row.track.x - row.rect.x - 8.0 * s).max(1.0),
+                (row.button.x - row.rect.x - 8.0 * s).max(1.0),
                 row.rect.height,
             ),
             FontFace::Regular,
             (13.0 * s).round(),
-            fade(palette.primary),
+            with_alpha(palette.primary, if dimmed { 0.45 } else { 1.0 }),
         );
-        let bar = view.appearance.menu_bar;
-        let selected = |control: Control| match control {
-            Control::Minimize(MinimizeEffect::Genie) => anims.genie_minimize,
-            Control::Minimize(MinimizeEffect::Scale) => !anims.genie_minimize,
-            Control::Unavailable(option) => option.is_on(),
-            Control::DockHide(mode) => view.appearance.dock.hide_mode == mode,
-            Control::DockDisplays(displays) => view.appearance.dock.displays == displays,
-            Control::DockApps(scope) => view.appearance.dock.apps_scope == scope,
-            Control::MenuBarHide(full_screen) => bar.auto_hide_fullscreen == full_screen,
-            Control::MenuBarDisplays(all) => bar.multi_monitor == all,
-            Control::MenuBarBattery(mode) => bar.show_battery == mode,
-            Control::MenuBarTray(mode) => bar.show_tray == mode,
-            Control::MenuBarClock(format) => bar.clock_24h == format,
-            Control::MenuBarLanguage(language) => bar.language == language,
-            _ => false,
-        };
-        let segments: Vec<Segment<'_>> = row
-            .segments
-            .iter()
-            .map(|&(control, label, rect)| Segment {
-                rect,
-                label,
-                selected: selected(control),
-                hovered: row.enabled && view.hovered == Some(control),
-                focused: row.enabled && view.focused && view.keyboard_focus == Some(control),
+        let button = Some(Control::Popup(row.id));
+        let choice = row.chosen(&view.appearance);
+        let list = view.list.as_ref().filter(|list| list.id == row.id);
+        popup::draw_button(
+            canvas,
+            &mut self.text,
+            row.button,
+            choice.map_or("", |index| row.choices[index].1),
+            ButtonLook {
+                hovered: row.enabled && view.hovered == button,
+                open: list.is_some_and(|list| list.is_open()),
+                focused: view.focused && view.keyboard_focus == button,
                 dimmed,
-            })
-            .collect();
-        draw_segmented(canvas, &mut self.text, row.track, &segments, palette, s);
+                covered: list.map_or(0.0, |list| list.shown()),
+            },
+            palette,
+            s,
+        );
     }
 
     fn draw_color_row(
@@ -974,7 +1095,7 @@ impl Scene {
         );
         self.text.draw_text_right(
             canvas,
-            current.label(),
+            current.label(self.strings),
             RectF::new(
                 row.row.right() - (74.0 * s).round(),
                 row.row.y,
@@ -1122,7 +1243,7 @@ impl Scene {
         );
         self.text.draw_text_in_rect(
             canvas,
-            row.id.label(),
+            row.id.label(self.strings),
             label,
             FontFace::Regular,
             (13.0 * s).round(),
@@ -1141,7 +1262,7 @@ impl Scene {
             track.width,
             rail_h,
         );
-        let (low, high) = row.id.captions();
+        let (low, high) = row.id.captions(self.strings);
         let caption = RectF::new(rail.x, rail.bottom() + 9.0 * s, rail.width, 15.0 * s);
         let caption_color = fade(with_alpha(palette.secondary, 0.9));
         self.text.draw_text_in_rect(
@@ -1175,7 +1296,7 @@ impl Scene {
             palette,
             s,
         );
-        let text = row.id.value_text(&view.appearance, view.os_dark);
+        let text = row.id.value_text(&view.appearance, view.os_dark, self.strings);
         self.text.draw_text_right(
             canvas,
             &text,
@@ -1383,8 +1504,119 @@ fn choice_hit(choice: &TileChoice) -> RectF {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shell_core::i18n::en_us::SETTINGS;
+
+    const ENGLISH: &SettingsStrings = &SETTINGS;
     use mako_chrome::ChromeAnimSnapshot;
     use mako_ui::color::adaptive_veil;
+
+    #[test]
+    fn every_label_fits_in_every_language() {
+        use crate::finder_fonts::Win32FontSource;
+        use shell_ports::FontSourcePort;
+
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        scene.text.watch_cut();
+        let mut cut = Vec::new();
+        let now = Instant::now();
+        // Tall enough for a whole pane at once.
+        let (width, height) = (782u32, 1400u32);
+        let mut frame = vec![0u32; (width * height) as usize];
+        for lang in Language::ALL {
+            for page in [
+                Page::General,
+                Page::Appearance,
+                Page::DesktopDock,
+                Page::MenuBar,
+            ] {
+                let mut layout =
+                    Layout::new(width, height, 1.0, 0.0, page, settings_strings(lang));
+                assert_eq!(layout.max_scroll, 0.0, "all of {page:?} is drawn");
+                // Every choice is tried on its button, and every list open.
+                for choice in 0..3 {
+                    let mut view = View::default();
+                    let appearance = &mut view.appearance;
+                    for row in &layout.popups {
+                        match row.choices[choice.min(row.choices.len() - 1)].0 {
+                            Control::Language(v) => appearance.menu_bar.language = v,
+                            Control::DockHide(v) => appearance.dock.hide_mode = v,
+                            Control::DockDisplays(v) => appearance.dock.displays = v,
+                            Control::DockApps(v) => appearance.dock.apps_scope = v,
+                            Control::MenuBarHide(v) => appearance.menu_bar.auto_hide_fullscreen = v,
+                            Control::MenuBarDisplays(v) => appearance.menu_bar.multi_monitor = v,
+                            Control::MenuBarBattery(v) => appearance.menu_bar.show_battery = v,
+                            Control::MenuBarClock(v) => appearance.menu_bar.clock_24h = v,
+                            _ => {}
+                        }
+                    }
+                    scene.fit_popups(&mut layout, &view.appearance);
+                    for open in 0..layout.popups.len().max(1) {
+                        view.list = layout.popups.get(open).map(|row| {
+                            let mut list = scene.open_list(&layout, row, &view.appearance, now);
+                            list.step(now + std::time::Duration::from_secs(1));
+                            list
+                        });
+                        scene.draw(
+                            &mut Canvas::new(&mut frame, width as usize, height as usize),
+                            &layout,
+                            &view,
+                            true,
+                            ScreenRect::new(0, 0, width as i32, height as i32),
+                        );
+                        cut.extend(scene.text.take_cut().into_iter().map(|text| (lang, page, text)));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "too long for their place: {cut:?}");
+    }
+
+    /// How long each part of Settings takes to draw, at 100% and 200%, and maximized:
+    /// `cargo test --release -p platform-windows settings_draw_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures drawing time"]
+    fn settings_draw_cost() {
+        use crate::finder_fonts::Win32FontSource;
+        use shell_ports::FontSourcePort;
+
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        for (w, h, scale) in [(782, 720, 1.0f32), (1564, 1440, 2.0), (1920, 1052, 1.0)] {
+            let mut frame = vec![0u32; (w * h) as usize];
+            for page in [Page::Appearance, Page::DesktopDock, Page::MenuBar] {
+                let layout = Layout::new(w, h, scale, 0.0, page, ENGLISH);
+                let view = View::default();
+                let (pane_x, w, h) = (layout.pane.x as i32, w as i32, h as i32);
+                let header = layout.viewport.y as i32;
+                let row = layout.sliders.first().map(|row| row.rect);
+                let row = row.or(layout.toggles.first().map(|row| row.rect)).unwrap();
+                let row = ScreenRect::new(pane_x, row.y as i32, w - pane_x, row.height as i32);
+                for (name, rect) in [
+                    ("one row", row),
+                    ("whole", ScreenRect::new(0, 0, w, h)),
+                    ("sidebar", ScreenRect::new(0, 0, pane_x, h)),
+                    ("pane", ScreenRect::new(pane_x, 0, w - pane_x, h)),
+                    ("header", ScreenRect::new(pane_x, 0, w - pane_x, header)),
+                    ("below header", ScreenRect::new(pane_x, header + 8, w - pane_x, h - header - 8)),
+                ] {
+                    let mut times: Vec<f32> = (0..24)
+                        .map(|_| {
+                            let start = Instant::now();
+                            scene.draw(
+                                &mut Canvas::new(&mut frame, w as usize, h as usize),
+                                &layout,
+                                &view,
+                                true,
+                                rect,
+                            );
+                            start.elapsed().as_secs_f32() * 1000.0
+                        })
+                        .collect();
+                    times.sort_by(f32::total_cmp);
+                    eprintln!("{w}x{h} at {scale}x {page:?} {name}: {:.2} ms", times[times.len() / 2]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn sidebar_veil_thickens_only_where_the_wallpaper_fights_the_theme() {
@@ -1423,7 +1655,7 @@ mod tests {
     fn sidebar_search_stays_legible_over_black_and_white_in_both_layouts() {
         let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
         for width in [500, 780] {
-            let layout = Layout::new(width, 720, 1.0, 0.0, Page::Appearance);
+            let layout = Layout::new(width, 720, 1.0, 0.0, Page::Appearance, ENGLISH);
             let search = layout.search;
             for dark in [false, true] {
                 let palette = Palette::new(dark);
@@ -1480,7 +1712,7 @@ mod tests {
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             for interface in [InterfaceTheme::Light, InterfaceTheme::Dark] {
                 let (w, h) = ((780.0 * dpi) as u32, (720.0 * dpi) as u32);
-                let layout = Layout::new(w, h, dpi, 0.0, Page::Appearance);
+                let layout = Layout::new(w, h, dpi, 0.0, Page::Appearance, ENGLISH);
                 let mut view = View {
                     focused: true,
                     dock_has_optics: true,

@@ -1,6 +1,7 @@
 //! Where the shell's bars sit on a monitor, given what Windows reserves there, and which
 //! displays have a Dock.
 
+use crate::i18n::SettingsStrings;
 use serde::{Deserialize, Serialize};
 
 use crate::window::{MonitorMetrics, ScreenRect};
@@ -19,10 +20,10 @@ pub enum DockDisplays {
 impl DockDisplays {
     pub const ALL: [Self; 2] = [Self::Main, Self::All];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::Main => "Main Display",
-            Self::All => "All Displays",
+            Self::Main => t.main_display,
+            Self::All => t.all_displays,
         }
     }
 }
@@ -41,10 +42,10 @@ pub enum DockAppsScope {
 impl DockAppsScope {
     pub const ALL: [Self; 2] = [Self::AllDisplays, Self::ThisDisplay];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::AllDisplays => "All Displays",
-            Self::ThisDisplay => "This Display",
+            Self::AllDisplays => t.all_displays,
+            Self::ThisDisplay => t.this_display,
         }
     }
 }

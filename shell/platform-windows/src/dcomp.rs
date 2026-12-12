@@ -209,6 +209,10 @@ pub struct DCompWindowSurface {
 }
 
 impl DCompWindowSurface {
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub(crate) fn backbuffer(&self) -> windows::core::Result<ID3D11Texture2D> {
         // SAFETY: The caller holds this reference only until resizing or dropping the chain.
         unsafe { self.swap_chain.GetBuffer(0) }

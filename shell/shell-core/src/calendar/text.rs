@@ -246,8 +246,8 @@ pub fn occurrence_span(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calendar::strings::{CALENDAR_EN_US, CALENDAR_PT_BR};
-    use crate::i18n::{STRINGS_EN_US, STRINGS_PT_BR};
+    use crate::i18n::en_us::{CALENDAR as CALENDAR_EN_US, SHELL as STRINGS_EN_US};
+    use crate::i18n::pt_br::{CALENDAR as CALENDAR_PT_BR, SHELL as STRINGS_PT_BR};
 
     #[test]
     fn each_view_titles_the_period_it_shows() {

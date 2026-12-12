@@ -35,6 +35,7 @@ use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplay
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
@@ -44,21 +45,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::window_moves::WindowMoves;
 use crate::DockLaunchTrace;
-use crate::dock_capture::{CaptureSource, intersection};
+use crate::display_clock::DisplayClock;
+use crate::dock_capture::{CaptureSource, GlassCaptures};
 use crate::dwm_capture::{DispatcherGuard, RoGuard, WakeEvent};
 use crate::glass_menu::HighResTimer;
 use crate::probe_dwm_visual::capture_log;
 use crate::taskbar::update_recovery_min_animate;
 use crate::tracker::{RESTORE_SIGNAL_PENDING, Win32WindowTracker};
+use crate::window::DockWakeHandle;
 
 use capture::{
-    BackdropCapturer, CachedSnapshot, GpuTexture, LiveWindowCapture, PendingWgcSession,
-    SnapshotCache, copy_window_frame_to_gpu, create_winrt_d3d_device, extended_frame_bounds,
-    glass_crop_to_gpu, is_fullscreen_or_game, is_window_cloaked, monitor_bounds_for_hwnd,
-    monitor_bounds_for_rect, raw_window_rect, screen_crop_to_gpu,
+    BackdropCapturer, CachedSnapshot, CoverageProbe, GpuTexture, LiveWindowCapture,
+    PendingWgcSession, SnapshotCache, capture_screen_crop_gpu, copy_window_frame_to_gpu,
+    create_winrt_d3d_device, extended_frame_bounds, glass_crop_to_gpu, is_fullscreen_or_game,
+    is_window_cloaked, monitor_bounds_for_hwnd, monitor_bounds_for_rect, raw_window_rect,
+    rects_on_screen, screen_crop_to_gpu,
 };
-use hooks::{AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events};
+use hooks::{
+    AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events, foreground_maximize_change,
+    push_hook_event,
+};
 use renderer::{
     ActivationToken, ActiveAnimation, AnimKind, GlassPatch, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
     MAX_OVERLAY_WIDTH, OverlayRenderer, activate_start_rect, union_screen_rects,
@@ -80,20 +88,39 @@ const CAPTION_CLOSE_HOLD: Duration = Duration::from_millis(350);
 const CAPTION_GUESS_HOLD: Duration = Duration::from_millis(150);
 /// Longest a shortcut waits for the foreground window's capture (there was no press to start
 /// it early).
-const KEY_CAPTURE_WAIT: Duration = Duration::from_millis(90);
+const KEY_CAPTURE_WAIT: Duration = Duration::from_millis(45);
 
 #[derive(Default)]
 struct IconTargetMap {
     by_window: HashMap<WindowId, ScreenRect>,
     by_app: HashMap<String, ScreenRect>,
     pill_center: ScreenRect,
-    /// The Dock's glass on screen: a screen copy on the overlay is left out there.
-    glass: ScreenRect,
-    /// The capture behind the Dock's glass, which leaves the overlay out during a Genie.
-    glass_capture: Option<CaptureSource>,
+    /// Every Dock on screen: the overlay goes behind them, and a screen copy on it is left out
+    /// under their glass.
+    on_screen: Vec<DockPlace>,
+    /// The captures behind the shell's glass, which leave the overlay out during a Genie.
+    glass_captures: GlassCaptures,
     /// The Docks on the other displays (with a Dock on every display): a window on one of
     /// them goes into that Dock's icon.
     others: Vec<OtherDockTargets>,
+    /// The icons that windows are going into or coming out of now.
+    busy: Vec<ScreenRect>,
+    /// The Docks to wake when `busy` changes.
+    docks: Vec<DockWakeHandle>,
+}
+
+/// A Dock on screen, the main one or another display's.
+#[derive(Clone)]
+pub struct DockPlace {
+    /// The window that Dock is drawn on.
+    pub hwnd: isize,
+    /// The display it is on.
+    pub display: ScreenRect,
+    /// Where it draws now: its glass, and its icons where they rise above it (magnified,
+    /// bouncing). It moves with hover, magnification and the slide.
+    pub glass: ScreenRect,
+    /// What its glass is drawn from.
+    pub capture: Option<CaptureSource>,
 }
 
 /// Where the icons of a Dock on another display are.
@@ -141,38 +168,51 @@ impl DockIconTargets {
         by_window: HashMap<WindowId, ScreenRect>,
         by_app: HashMap<String, ScreenRect>,
         pill_center: ScreenRect,
-        glass: ScreenRect,
     ) {
         if let Ok(mut map) = self.0.write() {
             map.by_window = by_window;
             map.by_app = by_app;
             map.pill_center = pill_center;
-            map.glass = glass;
         }
     }
 
-    /// The Dock's glass moved or changed size (hover, magnification, animation).
-    pub fn set_glass(&self, glass: ScreenRect) {
+    /// Where a Dock is now, for the window animations on its display.
+    pub fn place_dock(&self, place: DockPlace) {
         if let Ok(mut map) = self.0.write() {
-            map.glass = glass;
+            match map.on_screen.iter_mut().find(|dock| dock.hwnd == place.hwnd) {
+                Some(dock) => *dock = place,
+                None => map.on_screen.push(place),
+            }
         }
     }
 
-    /// Where the Dock's glass is on screen (empty before the Dock has laid out).
-    pub(crate) fn glass(&self) -> ScreenRect {
-        self.0.read().map(|map| map.glass).unwrap_or_default()
-    }
-
-    /// The capture the Dock's glass is drawn from. A Genie leaves the overlay out of it, so the
-    /// Dock does not show the window being sucked into it in its own glass.
-    pub fn set_glass_capture(&self, source: Option<CaptureSource>) {
+    /// The Dock drawn on `hwnd` went away.
+    pub fn forget_dock(&self, hwnd: isize) {
         if let Ok(mut map) = self.0.write() {
-            map.glass_capture = source;
+            map.on_screen.retain(|dock| dock.hwnd != hwnd);
         }
     }
 
-    pub(crate) fn glass_capture(&self) -> Option<CaptureSource> {
-        self.0.read().ok().and_then(|map| map.glass_capture.clone())
+    pub(crate) fn docks(&self) -> Vec<DockPlace> {
+        self.0
+            .read()
+            .map(|map| map.on_screen.clone())
+            .unwrap_or_default()
+    }
+
+    /// The captures the shell's glass is drawn from. A Genie leaves the overlay out of them, so
+    /// a Dock does not show the window being sucked into it in its own glass.
+    pub fn set_glass_captures(&self, captures: GlassCaptures) {
+        if let Ok(mut map) = self.0.write() {
+            map.glass_captures = captures;
+        }
+    }
+
+    pub(crate) fn glass_captures(&self) -> Vec<CaptureSource> {
+        self.0
+            .read()
+            .map(|map| map.glass_captures.all())
+            .unwrap_or_default()
     }
 
     /// Where the icons of the Dock on another display (`display`) are now.
@@ -201,6 +241,44 @@ impl DockIconTargets {
     pub fn remove_other(&self, display: ScreenRect) {
         if let Ok(mut map) = self.0.write() {
             map.others.retain(|dock| dock.display != display);
+        }
+    }
+
+    /// Wakes `dock` whenever a window starts going into a Dock or coming out of one, and when
+    /// it is done (`receiving`).
+    pub fn watch(&self, dock: DockWakeHandle) {
+        if let Ok(mut map) = self.0.write()
+            && !map.docks.contains(&dock)
+        {
+            map.docks.push(dock);
+        }
+    }
+
+    pub fn unwatch(&self, dock: DockWakeHandle) {
+        if let Ok(mut map) = self.0.write() {
+            map.docks.retain(|other| *other != dock);
+        }
+    }
+
+    /// Whether a window is going into the Dock on `display` or coming out of it.
+    pub fn receiving(&self, display: ScreenRect) -> bool {
+        self.0.read().is_ok_and(|map| {
+            map.busy
+                .iter()
+                .any(|icon| display.contains(icon.x + icon.width / 2, icon.y + icon.height / 2))
+        })
+    }
+
+    fn set_busy(&self, icons: Vec<ScreenRect>) {
+        let docks = match self.0.write() {
+            Ok(mut map) if map.busy != icons => {
+                map.busy = icons;
+                map.docks.clone()
+            }
+            _ => return,
+        };
+        for dock in docks {
+            dock.wake();
         }
     }
 
@@ -434,6 +512,8 @@ fn primary_vsync_period() -> Duration {
 
 enum WorkerCmd {
     UpdateSettings(WindowAnimationSettings),
+    /// The displays or their wallpapers may have changed.
+    RefreshWallpapers,
     DockMinimize {
         hwnd: isize,
         icon_rect: ScreenRect,
@@ -479,6 +559,8 @@ enum WorkerCmd {
         button: caption::CaptionButton,
         ack: caption::Ack,
     },
+    /// What another thread heard of a window, taken with the hook events of the same cycle.
+    Heard(HookEvent),
     Shutdown,
 }
 
@@ -519,7 +601,6 @@ impl Drop for WorkerHandle {
 
 /// Top-level facade owned by `DockApp` coordinating GPU Genie + Top-to-Bottom Scale animations.
 pub struct WindowAnimator {
-    dock_hwnd: isize,
     targets: DockIconTargets,
     settings: WindowAnimationSettings,
     sys_anim_guard: SystemAnimationGuard,
@@ -527,9 +608,8 @@ pub struct WindowAnimator {
 }
 
 impl WindowAnimator {
-    pub fn new(dock_hwnd: isize, targets: DockIconTargets) -> Self {
+    pub fn new(targets: DockIconTargets) -> Self {
         Self {
-            dock_hwnd,
             targets,
             settings: WindowAnimationSettings {
                 enabled: false,
@@ -554,13 +634,21 @@ impl WindowAnimator {
             if let Some(worker) = &self.worker {
                 worker.send(WorkerCmd::UpdateSettings(next));
             } else {
-                self.worker = spawn_worker(self.dock_hwnd, self.targets.clone(), next);
+                self.worker = spawn_worker(self.targets.clone(), next);
             }
         } else {
             if let Some(mut worker) = self.worker.take() {
                 worker.shutdown();
             }
             self.sys_anim_guard.restore();
+        }
+    }
+
+    /// The displays or their wallpapers may have changed: what animations show behind a window
+    /// must follow.
+    pub fn refresh_wallpapers(&self) {
+        if let Some(worker) = &self.worker {
+            worker.send(WorkerCmd::RefreshWallpapers);
         }
     }
 
@@ -689,7 +777,6 @@ impl Drop for WindowAnimator {
 }
 
 fn spawn_worker(
-    dock_hwnd: isize,
     targets: DockIconTargets,
     initial_settings: WindowAnimationSettings,
 ) -> Option<WorkerHandle> {
@@ -704,7 +791,7 @@ fn spawn_worker(
     let thread = thread::Builder::new()
         .name("mako-win-anim".into())
         .spawn(move || {
-            worker_main(dock_hwnd, targets, initial_settings, wake_t, queue_t, cached_t);
+            worker_main(targets, initial_settings, wake_t, queue_t, cached_t);
         })
         .ok()?;
 
@@ -782,7 +869,6 @@ struct InFlightCapture {
 }
 
 fn worker_main(
-    dock_hwnd: isize,
     targets: DockIconTargets,
     mut settings: WindowAnimationSettings,
     wake: Arc<WakeEvent>,
@@ -802,7 +888,7 @@ fn worker_main(
     // SAFETY: Raises only this dedicated worker thread's priority; 0% CPU when blocked in kernel wait.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 
-    let Some(mut renderer) = OverlayRenderer::new(dock_hwnd) else {
+    let Some(mut renderer) = OverlayRenderer::new() else {
         capture_log("genie: worker exit: overlay renderer unavailable");
         return;
     };
@@ -822,11 +908,22 @@ fn worker_main(
     );
     let mut hooks = AnimWinEventHooks::install();
     let _caption = caption::CaptionWatch::start(Arc::clone(&queue), Arc::clone(&wake));
+    let _moves = WindowMoves::watch({
+        let (queue, wake) = (Arc::clone(&queue), Arc::clone(&wake));
+        move |hwnd| {
+            if let Some(change) = foreground_maximize_change(hwnd) {
+                caption::push(&queue, &wake, WorkerCmd::Heard(change));
+            }
+        }
+    });
     capture_log("genie: worker ready");
     let mut registry = KnownWindowRegistry::new(std::process::id());
     let mut cache = SnapshotCache::default();
+    let mut coverage_probe = CoverageProbe::default();
     let pace_timer = HighResTimer::new();
     let frame_period = primary_vsync_period();
+    // The clock of the display the overlay is on, if that is not DWM's, and where it was then.
+    let mut own_clock: (ScreenRect, Option<DisplayClock>) = (ScreenRect::default(), None);
 
     let mut hook_events: Vec<HookEvent> = Vec::with_capacity(64);
     let mut batch_hides: Vec<isize> = Vec::with_capacity(8);
@@ -838,6 +935,8 @@ fn worker_main(
     let mut active_fg_hwnd: isize = 0;
     let mut pending_launch: Option<launch::PendingLaunch> = None;
     let mut next_frame_at: Option<Instant> = None;
+    // The Dock icons the last frame had windows going into, and those the Docks were told of.
+    let (mut dock_icons, mut called_icons) = (Vec::new(), Vec::new());
     let mut force_immediate_frame = false;
     let mut last_stale_evict = Instant::now();
     let mut running = true;
@@ -880,10 +979,21 @@ fn worker_main(
             }
         }
         for cmd in cmds {
+            if let Some(cap) = &live
+                && reads_snapshot_of(&cmd) == Some(cap.hwnd)
+            {
+                save_live_look(cap, &mut cache, &cached_hwnds, &renderer);
+            }
             match cmd {
                 WorkerCmd::Shutdown => {
                     running = false;
                     break;
+                }
+                WorkerCmd::Heard(event) => push_hook_event(event),
+                WorkerCmd::RefreshWallpapers => {
+                    if let Some(bc) = &mut backdrop_cap {
+                        bc.refresh_wallpapers();
+                    }
                 }
                 WorkerCmd::UpdateSettings(next) => {
                     settings = next;
@@ -953,7 +1063,12 @@ fn worker_main(
                             .refresh_if_eligible(HWND(raw as *mut c_void))
                             .is_some()
                     {
-                        schedule_cache_refresh(raw, &winrt_device, &wake, &mut registry, &mut in_flight);
+                        if live_look(live.as_ref()) != Some(raw) {
+                            schedule_cache_refresh(raw, &winrt_device, &wake, &mut registry, &mut in_flight);
+                        }
+                        if let Some(button) = button {
+                            prewarm_caption(raw, button, settings, &targets, &registry, &mut renderer);
+                        }
                     }
                 }
                 WorkerCmd::CaptionRelease {
@@ -973,7 +1088,7 @@ fn worker_main(
                         &mut cache,
                         &cached_hwnds,
                         &mut in_flight,
-                        live.as_mut().filter(|cap| cap.hwnd == raw),
+                        live.as_ref().filter(|cap| cap.hwnd == raw),
                         &mut renderer,
                     ) {
                         next_frame_at = Some(Instant::now() + frame_period);
@@ -998,7 +1113,7 @@ fn worker_main(
                         &mut cache,
                         &cached_hwnds,
                         &mut in_flight,
-                        live.as_mut().filter(|cap| cap.hwnd == raw),
+                        live.as_ref().filter(|cap| cap.hwnd == raw),
                         &mut renderer,
                     ) {
                         next_frame_at = Some(Instant::now() + frame_period);
@@ -1048,10 +1163,10 @@ fn worker_main(
             break;
         }
 
-        // The Dock's glass must never see a copy of itself on the overlay (`shell_glass`); it
+        // A Dock's glass must never see a copy of itself on the overlay (`shell_glass`); it
         // gets the overlay's frames from its capture, a Genie's excepted (`GlassFeed`).
-        renderer.set_shell_glass(targets.glass());
-        renderer.set_glass_capture(targets.glass_capture());
+        renderer.set_docks(targets.docks());
+        renderer.set_glass_captures(targets.glass_captures());
 
         // 4. Drain WinEvent hooks delivered during `pump_messages()`.
         //    Defer `HookEvent::Hide` to after the batch so same-batch `MinimizeStart`, `Cloaked`,
@@ -1087,6 +1202,7 @@ fn worker_main(
                     &mut in_flight,
                     &mut cache,
                     &cached_hwnds,
+                    &mut coverage_probe,
                     &mut renderer,
                 ) {
                     next_frame_at = Some(Instant::now() + frame_period);
@@ -1104,12 +1220,12 @@ fn worker_main(
                 }
             }
         }
-        // An app minimizing, hiding or closing its window on its own: save what the live capture
-        // last saw of it before anything reads the snapshot.
-        if let Some(cap) = live.as_mut()
-            && hook_events.iter().any(|ev| ends_window_frames(ev, cap.hwnd))
+        // An app minimizing, hiding, closing or maximizing its window on its own: save what the
+        // live capture last saw of it before anything reads the snapshot.
+        if let Some(cap) = &live
+            && hook_events.iter().any(|ev| needs_last_look(ev, cap.hwnd))
         {
-            copy_live_frame(cap, &winrt_device, &mut cache, &cached_hwnds, &renderer);
+            save_live_look(cap, &mut cache, &cached_hwnds, &renderer);
         }
         for ev in hook_events.drain(..) {
             handle_hook_event(
@@ -1120,6 +1236,7 @@ fn worker_main(
                 &wake,
                 &mut hooks,
                 &mut registry,
+                live_look(live.as_ref()),
                 &mut cache,
                 &cached_hwnds,
                 &mut backdrop_cap,
@@ -1200,13 +1317,15 @@ fn worker_main(
             && !renderer.has_active()
         {
             deferred_fg_capture = None;
-            schedule_cache_refresh(
-                raw,
-                &winrt_device,
-                &wake,
-                &mut registry,
-                &mut in_flight,
-            );
+            if live_look(live.as_ref()) != Some(raw) {
+                schedule_cache_refresh(
+                    raw,
+                    &winrt_device,
+                    &wake,
+                    &mut registry,
+                    &mut in_flight,
+                );
+            }
         }
 
         // 5b. Keep the live capture on the foreground window and its snapshot fresh (it follows
@@ -1249,8 +1368,18 @@ fn worker_main(
                 force_immediate_frame = false;
                 // Draw the frame as it should look when it reaches the screen (the coming
                 // vblank), then wake just after that vblank for the following one.
-                let shown_at = next_vblank(render_now, frame_period);
+                let bounds = renderer.surface_bounds();
+                if own_clock.0 != bounds {
+                    own_clock = (bounds, DisplayClock::of(bounds));
+                }
+                let own_refresh = own_clock.1.as_ref().and_then(|clock| {
+                    clock.arm();
+                    clock.next_after(render_now)
+                });
+                let shown_at =
+                    own_refresh.unwrap_or_else(|| next_vblank(render_now, frame_period));
                 let report = renderer.render_frame(shown_at);
+                dock_icons = report.dock_icons;
                 for raw in report.fired_restores {
                     recently_restored.insert(raw, render_now);
                 }
@@ -1275,6 +1404,9 @@ fn worker_main(
         } else {
             next_frame_at = None;
             force_immediate_frame = false;
+            // Asked for anew by the next animation: the display may change its rate by then.
+            own_clock = (ScreenRect::default(), None);
+            dock_icons.clear();
             renderer.maybe_release_idle_surface(now);
             if now.duration_since(last_stale_evict) >= Duration::from_secs(5) {
                 cache.evict_stale(now, active_fg_hwnd);
@@ -1290,6 +1422,12 @@ fn worker_main(
             }
         }
 
+        // 7b. A hidden Dock comes for a window on its way to it, and goes once it is in.
+        if dock_icons != called_icons {
+            called_icons.clone_from(&dock_icons);
+            targets.set_busy(dock_icons.clone());
+        }
+
         // 8. Exact kernel wait waking immediately on messages/WGC/commands OR exact `HighResTimer` tick.
         watchdog.idle();
         wait_next_cycle(
@@ -1303,6 +1441,7 @@ fn worker_main(
         );
     }
     drop(live);
+    targets.set_busy(Vec::new());
 
     // Drain any pending callbacks on shutdown so windows aren't left un-restored/un-minimized.
     for mut cap in in_flight.drain(..) {
@@ -1613,13 +1752,52 @@ fn handle_dock_minimize(
 /// A snapshot this recent still shows the window as it is when its minimize button is clicked.
 const CAPTION_SNAPSHOT_FRESH: Duration = Duration::from_millis(250);
 /// Longest the caption minimize waits for the window's capture to arrive.
-const CAPTION_CAPTURE_WAIT: Duration = Duration::from_millis(50);
+const CAPTION_CAPTURE_WAIT: Duration = Duration::from_millis(35);
+
+/// The minimize or close button of `raw` was pressed: gets the surface its animation will need
+/// ready now, so that none is made while the release is held back.
+fn prewarm_caption(
+    raw: isize,
+    button: caption::CaptionButton,
+    settings: WindowAnimationSettings,
+    targets: &DockIconTargets,
+    registry: &KnownWindowRegistry,
+    renderer: &mut OverlayRenderer,
+) {
+    let Some(src) = extended_frame_bounds(HWND(raw as *mut c_void)).filter(|r| !r.is_empty())
+    else {
+        return;
+    };
+    let bounds = match button {
+        caption::CaptionButton::Close if settings.top_scale_active() => {
+            Some(monitor_bounds_for_rect(src))
+        }
+        caption::CaptionButton::Minimize if settings.genie_active() => {
+            let app_id = registry.get(raw).map(|m| m.app_id.clone());
+            targets
+                .rect_for_window(WindowId(raw as u64), app_id.as_deref())
+                .map(|icon| compute_genie_surface_and_target(src, icon).0)
+        }
+        _ => None,
+    };
+    if let Some(bounds) = bounds {
+        renderer.prewarm_surface(bounds);
+    }
+}
+
+/// Waits for a capture's next frame, or anything else for the worker, until `deadline`.
+fn wait_for_frame(wake: &WakeEvent, deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    // SAFETY: A bounded wait on the worker's own event.
+    unsafe { WaitForSingleObject(wake.handle(), (left.as_millis() as u32).clamp(1, 8)) };
+}
 
 /// Completes the pending snapshot capture of `raw` right now, waiting up to `wait` for its
 /// frame (the capture's frame pool is free-threaded, so it arrives without the message loop).
 fn finish_cache_refresh_now(
     raw: isize,
     wait: Duration,
+    wake: &WakeEvent,
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
@@ -1645,8 +1823,10 @@ fn finish_cache_refresh_now(
         if Instant::now() >= deadline {
             break None;
         }
-        thread::sleep(Duration::from_millis(1));
+        wait_for_frame(wake, deadline);
     };
+    // What woke these waits may have been meant for the worker's loop: it looks again.
+    wake.signal();
     let Some(frame) = frame else {
         capture_log(&format!("genie: caption hwnd={raw:#x} capture not ready"));
         return;
@@ -1685,12 +1865,15 @@ const DRAWN_COVERAGE: f32 = 0.02;
 /// Like [`finish_cache_refresh_now`] for a window that just showed: its first capture can come
 /// before DWM has its content (fully transparent), so frames are taken until one has something
 /// drawn, or `wait` runs out. The drawn frame goes into the cache.
+#[allow(clippy::too_many_arguments)]
 fn capture_shown_window(
     raw: isize,
     wait: Duration,
+    wake: &WakeEvent,
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    coverage_probe: &mut CoverageProbe,
     renderer: &OverlayRenderer,
 ) -> ShownWindowFrame {
     let mut out = ShownWindowFrame {
@@ -1713,17 +1896,24 @@ fn capture_shown_window(
     if let Some(session) = in_flight[idx].win_session.as_ref() {
         while Instant::now() < deadline {
             let Some(frame) = session.try_take_frame() else {
-                thread::sleep(Duration::from_millis(1));
+                wait_for_frame(wake, deadline);
                 continue;
             };
-            let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) else {
-                continue;
-            };
-            out.coverage = capture::frame_coverage(&device, &context, &tex).unwrap_or(1.0);
+            // Probe the WGC surface directly using the cached 16x16 staging texture so empty
+            // frames never allocate a full mipmapped copy or run `GenerateMips`.
+            out.coverage = coverage_probe
+                .wgc_frame_coverage(&device, &context, &frame, win_rc, ext_rc)
+                .unwrap_or(1.0);
             if out.coverage < DRAWN_COVERAGE {
                 out.empty_frames += 1;
+                let _ = frame.Close();
                 continue;
             }
+            let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) else {
+                let _ = frame.Close();
+                continue;
+            };
+            let _ = frame.Close();
             let now = Instant::now();
             cache.insert(
                 raw,
@@ -1739,6 +1929,8 @@ fn capture_shown_window(
             out.texture = Some(tex);
             break;
         }
+        // As in `finish_cache_refresh_now`.
+        wake.signal();
     }
     in_flight.swap_remove(idx);
     out
@@ -1761,7 +1953,7 @@ fn caption_hold(
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
     in_flight: &mut Vec<InFlightCapture>,
-    live: Option<&mut LiveWindowCapture>,
+    live: Option<&LiveWindowCapture>,
     renderer: &mut OverlayRenderer,
 ) -> bool {
     use caption::CaptionButton;
@@ -1771,21 +1963,19 @@ fn caption_hold(
         return false;
     }
     // A live capture already holds the window's newest frame (it gets one on every change).
-    let live_ready = live.as_ref().is_some_and(|cap| cap.copied_at.is_some());
-    let fresh = live_ready
+    let fresh = live_look(live).is_some()
         || cache
             .peek(raw)
             .is_some_and(|s| s.captured_at.elapsed() <= CAPTION_SNAPSHOT_FRESH);
     if !fresh {
         schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
     }
-    finish_cache_refresh_now(raw, capture_wait, in_flight, cache, cached_hwnds, renderer);
+    finish_cache_refresh_now(raw, capture_wait, wake, in_flight, cache, cached_hwnds, renderer);
     if let Some(cap) = live {
-        let hwnd = HWND(raw as *mut c_void);
-        if let (Some(win_rc), Some(ext_rc)) = (raw_window_rect(hwnd), extended_frame_bounds(hwnd)) {
-            cap.last_rects = Some((win_rc, ext_rc));
+        if let Some((win_rc, ext_rc)) = rects_on_screen(HWND(raw as *mut c_void)) {
+            cap.moved(win_rc, ext_rc);
         }
-        copy_live_frame(cap, winrt_device, cache, cached_hwnds, renderer);
+        save_live_look(cap, cache, cached_hwnds, renderer);
     }
     let (watch, hold_for) = match button {
         Some(CaptionButton::Minimize) => (HoldWatch::Minimize, CAPTION_MINIMIZE_HOLD),
@@ -1994,6 +2184,7 @@ fn handle_hook_event(
     wake: &Arc<WakeEvent>,
     hooks: &mut AnimWinEventHooks,
     registry: &mut KnownWindowRegistry,
+    live_look: Option<isize>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
     backdrop_cap: &mut Option<BackdropCapturer>,
@@ -2016,7 +2207,7 @@ fn handle_hook_event(
                 renderer.prewarm_surface(monitor_bounds_for_hwnd(hwnd));
                 *deferred_fg_capture = Some((raw, Instant::now() + FOREGROUND_SETTLE_DELAY));
             } else {
-                hooks.clear_foreground_hook();
+                hooks.clear_foreground();
             }
         }
         HookEvent::CaptureStart(raw) => {
@@ -2033,9 +2224,10 @@ fn handle_hook_event(
                 return;
             }
             renderer.prewarm_surface(monitor);
-            let needs_win = cache
-                .peek(raw)
-                .is_none_or(|s| s.captured_at.elapsed() > Duration::from_millis(350));
+            let needs_win = live_look != Some(raw)
+                && cache
+                    .peek(raw)
+                    .is_none_or(|s| s.captured_at.elapsed() > Duration::from_millis(350));
             if needs_win {
                 schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
             }
@@ -2061,7 +2253,7 @@ fn handle_hook_event(
         }
         HookEvent::MoveSizeEnd(raw) => {
             let hwnd = HWND(raw as *mut c_void);
-            if registry.refresh_if_eligible(hwnd).is_some() {
+            if registry.refresh_if_eligible(hwnd).is_some() && live_look != Some(raw) {
                 schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
             }
         }
@@ -2406,18 +2598,37 @@ fn schedule_live_secondary_capture(
     }
 }
 
-/// Whether `ev` is the window `raw` leaving the screen (minimized, hidden or destroyed): its
-/// live capture gets no more frames after it.
-fn ends_window_frames(ev: &HookEvent, raw: isize) -> bool {
+/// Whether `ev` needs the window `raw` as it was just before: it left the screen (minimized,
+/// hidden or destroyed) and its live capture gets no more frames, or it is of another size now.
+fn needs_last_look(ev: &HookEvent, raw: isize) -> bool {
     matches!(
         *ev,
-        HookEvent::MinimizeStart(h) | HookEvent::Hide(h) | HookEvent::Cloaked(h) | HookEvent::Destroy(h)
+        HookEvent::MinimizeStart(h)
+            | HookEvent::Hide(h)
+            | HookEvent::Cloaked(h)
+            | HookEvent::Destroy(h)
+            | HookEvent::MaximizeChanged { hwnd: h, .. }
             if h == raw
     )
 }
 
+/// The window the live capture holds a frame of: it needs no other capture.
+fn live_look(live: Option<&LiveWindowCapture>) -> Option<isize> {
+    live.filter(|cap| cap.has_look()).map(|cap| cap.hwnd)
+}
+
+/// The window whose snapshot `cmd` is about to read, if any.
+fn reads_snapshot_of(cmd: &WorkerCmd) -> Option<isize> {
+    match cmd {
+        WorkerCmd::DockMinimize { hwnd, .. } | WorkerCmd::DockPreCaptureClose { hwnd, .. } => {
+            Some(*hwnd)
+        }
+        _ => None,
+    }
+}
+
 /// Points the live capture at the foreground window (or stops it when there is none worth
-/// watching), and copies its newest frame into the snapshot cache when one is due.
+/// watching), and follows the window when it is moved or resized.
 #[allow(clippy::too_many_arguments)]
 fn tend_live_capture(
     live: &mut Option<LiveWindowCapture>,
@@ -2442,8 +2653,13 @@ fn tend_live_capture(
         && unsafe { IsWindow(Some(fg)) }.as_bool()
         && !unsafe { IsIconic(fg) }.as_bool()
         && !is_window_cloaked(fg);
-    if live.as_ref().is_some_and(|cap| !on_screen || cap.hwnd != active_fg_hwnd) {
-        *live = None;
+    if let Some(cap) = live.take_if(|cap| !on_screen || cap.hwnd != active_fg_hwnd)
+        // Not a window already closed: what it looked like was used, and nothing else will.
+        && registry.contains(cap.hwnd)
+        && cap.is_unsaved()
+        && wanted
+    {
+        save_live_look(&cap, cache, cached_hwnds, renderer);
     }
     if !on_screen {
         return;
@@ -2455,62 +2671,47 @@ fn tend_live_capture(
         if meta.is_minimized || is_fullscreen_or_game(fg, meta.extended_bounds, monitor_bounds_for_hwnd(fg)) {
             return;
         }
-        match LiveWindowCapture::start(winrt_device, fg, wake) {
+        match LiveWindowCapture::start(winrt_device, fg, wake, None) {
             Ok(cap) => *live = Some(cap),
             Err(_) => return,
         }
     }
-    let Some(cap) = live.as_mut() else {
+    let Some(cap) = live.as_ref() else {
         return;
     };
-    let Some(due) = cap.due() else {
-        return;
-    };
-    // The window changed: note where it is now, for a copy made once it has left the screen.
-    let (Some(win_rc), Some(ext_rc)) = (raw_window_rect(fg), extended_frame_bounds(fg)) else {
-        return;
-    };
-    cap.last_rects = Some((win_rc, ext_rc));
-    if Instant::now() < due || renderer.has_active_for(cap.hwnd) {
+    if let Some((win_rc, ext_rc)) = rects_on_screen(fg) {
+        cap.moved(win_rc, ext_rc);
+    }
+    if cap.due().is_none_or(|due| Instant::now() < due) {
         return;
     }
-    // A window that went fullscreen (a game, a video) is not worth copying many times a second.
-    if is_fullscreen_or_game(fg, ext_rc, monitor_bounds_for_hwnd(fg)) {
+    let resized = cap.look_again();
+    // A window that went fullscreen (a game, a video) is not worth capturing.
+    if extended_frame_bounds(fg)
+        .is_some_and(|ext_rc| is_fullscreen_or_game(fg, ext_rc, monitor_bounds_for_hwnd(fg)))
+    {
         *live = None;
         return;
     }
-    copy_live_frame(cap, winrt_device, cache, cached_hwnds, renderer);
+    if resized.is_some() {
+        // Its maximize may be told of only after this.
+        if cap.is_unsaved() {
+            save_live_look(cap, cache, cached_hwnds, renderer);
+        }
+        *live = LiveWindowCapture::start(winrt_device, fg, wake, resized).ok();
+    }
 }
 
-/// Copies the live capture's newest frame into the snapshot cache, if the window changed since
-/// the last copy and the frame shows it whole at its current size.
-fn copy_live_frame(
-    cap: &mut LiveWindowCapture,
-    winrt_device: &IDirect3DDevice,
+/// Copies what the live capture last saw of its window into the snapshot cache, unless that is
+/// there already.
+fn save_live_look(
+    cap: &LiveWindowCapture,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
     renderer: &OverlayRenderer,
 ) {
-    if cap.due().is_none() {
-        return;
-    }
-    let Some((win_rc, ext_rc)) = cap.last_rects else {
-        return;
-    };
-    let device = renderer.dcomp().device().clone();
-    let context = renderer.dcomp().immediate_context().clone();
-    if let Some(tex) = cap.copy_latest(winrt_device, &device, &context, win_rc, ext_rc) {
-        let now = Instant::now();
-        cache.insert(
-            cap.hwnd,
-            CachedSnapshot {
-                texture: tex,
-                extended_bounds: ext_rc,
-                is_minimized: false,
-                captured_at: now,
-                last_used_at: now,
-            },
-        );
+    let dcomp = renderer.dcomp();
+    if cap.save_look(dcomp.device(), dcomp.immediate_context(), cache) {
         sync_cached_hwnd_set(cached_hwnds, cache);
     }
 }
@@ -2897,7 +3098,7 @@ fn poll_in_flight_captures(
         schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
     }
     for (raw, ext_rc, monitor, btex, shown_at) in deferred_open {
-        if start_open_animation(raw, ext_rc, monitor, btex, shown_at, in_flight, cache, cached_hwnds, renderer) {
+        if start_open_animation(raw, ext_rc, monitor, btex, shown_at, wake, in_flight, cache, cached_hwnds, renderer) {
             *force_immediate_frame = true;
             schedule_live_secondary_capture(raw, ext_rc, winrt_device, wake, in_flight);
         } else {
@@ -2918,12 +3119,13 @@ fn start_open_animation(
     monitor: ScreenRect,
     backdrop: GpuTexture,
     shown_at: Instant,
+    wake: &WakeEvent,
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
     renderer: &mut OverlayRenderer,
 ) -> bool {
-    finish_cache_refresh_now(raw, OPEN_WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+    finish_cache_refresh_now(raw, OPEN_WINDOW_CAPTURE_WAIT, wake, in_flight, cache, cached_hwnds, renderer);
     let hwnd = HWND(raw as *mut c_void);
     // SAFETY: Read-only window state queries.
     let on_screen = unsafe { IsWindow(Some(hwnd)) }.as_bool()
@@ -3033,6 +3235,7 @@ fn show_launched_window(
     in_flight: &mut Vec<InFlightCapture>,
     cache: &mut SnapshotCache,
     cached_hwnds: &Arc<RwLock<HashSet<isize>>>,
+    coverage_probe: &mut CoverageProbe,
     renderer: &mut OverlayRenderer,
 ) -> bool {
     let hwnd = HWND(raw as *mut c_void);
@@ -3058,7 +3261,16 @@ fn show_launched_window(
         renderer.hide_if_idle();
         return false;
     };
-    let first = capture_shown_window(raw, launch::WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+    let first = capture_shown_window(
+        raw,
+        launch::WINDOW_CAPTURE_WAIT,
+        wake,
+        in_flight,
+        cache,
+        cached_hwnds,
+        coverage_probe,
+        renderer,
+    );
     let frame = first
         .texture
         .filter(|_| extended_frame_bounds(hwnd) == Some(window));
@@ -3115,17 +3327,16 @@ fn activate_window(
         return None;
     };
     // A window still coming forward is already in front: drop its animation before copying
-    // the screen, and take the overlay off it (a screen copy would have it in). Something else
-    // animating (a minimize) would be frozen into the copy.
+    // the screen. Something else animating (a minimize) would be frozen into the copy.
     renderer.cancel_activations();
-    if !renderer.ready_for_screen_copy() {
+    if renderer.has_active() {
         capture_log(&format!("genie: activate hwnd={raw:#x} plain: another animation is on screen"));
         on_activate();
         return None;
     }
     renderer.prewarm_surface(target.monitor);
     schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
-    finish_cache_refresh_now(raw, ACTIVATE_WINDOW_CAPTURE_WAIT, in_flight, cache, cached_hwnds, renderer);
+    finish_cache_refresh_now(raw, ACTIVATE_WINDOW_CAPTURE_WAIT, wake, in_flight, cache, cached_hwnds, renderer);
 
     // SAFETY: Read-only window state queries.
     let unchanged = unsafe {
@@ -3143,18 +3354,42 @@ fn activate_window(
         on_activate();
         return None;
     };
-    // The screen as it is where the window is, before it moves. What sits above the overlay
-    // (the Dock) is in it too, drawn again at the same place under itself; leaving it out would
-    // show the real window there before it has repainted (occluded apps drop their content).
-    let Some(screen_tex) = screen_crop_to_gpu(renderer.dcomp().device(), target.ext_rc) else {
-        capture_log(&format!("genie: activate hwnd={raw:#x} plain: no screen copy"));
-        on_activate();
-        return None;
+    // Prefer a pure-GPU snapshot from the live DWM capture (zero GDI `BitBlt`, zero `DwmFlush`,
+    // already excludes the Dock, menu bar, and overlay). Fall back to GDI when unavailable.
+    let (screen_tex, glass_patch) = if let Some(gpu_tex) = capture_screen_crop_gpu(
+        renderer.dcomp().device(),
+        renderer.dcomp().immediate_context(),
+        renderer.glass_captures(),
+        target.ext_rc,
+        ACTIVATE_GLASS_PATCH_WAIT,
+    ) {
+        let patch = GlassPatch {
+            tex: gpu_tex.clone(),
+            rect: target.ext_rc,
+        };
+        (gpu_tex, Some(patch))
+    } else {
+        if !renderer.ready_for_screen_copy() {
+            capture_log(&format!(
+                "genie: activate hwnd={raw:#x} plain: another animation is on screen"
+            ));
+            on_activate();
+            return None;
+        }
+        // The screen as it is where the window is, before it moves. What sits above the overlay
+        // (the Dock) is in it too, drawn again at the same place under itself; leaving it out would
+        // show the real window there before it has repainted (occluded apps drop their content).
+        let Some(screen_tex) = screen_crop_to_gpu(renderer.dcomp().device(), target.ext_rc) else {
+            capture_log(&format!("genie: activate hwnd={raw:#x} plain: no screen copy"));
+            on_activate();
+            return None;
+        };
+        // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
+        // would see the real window, already in front under the overlay, at its final size: no
+        // animation in the glass. What the glass saw there before fills that part instead.
+        let glass_patch = activation_glass_patch(renderer, target.ext_rc);
+        (screen_tex, glass_patch)
     };
-    // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
-    // would see the real window, already in front under the overlay, at its final size: no
-    // animation in the glass. What the glass saw there before fills that part instead.
-    let glass_patch = activation_glass_patch(renderer, target.ext_rc);
 
     let started_at = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,
@@ -3198,11 +3433,8 @@ const ACTIVATE_GLASS_PATCH_WAIT: Duration = Duration::from_millis(24);
 /// What the Dock's glass sees behind itself where a window coming forward (or an app opening)
 /// overlaps it (`GlassPatch`), or `None` when they do not meet or it does not arrive in time.
 fn activation_glass_patch(renderer: &OverlayRenderer, window: ScreenRect) -> Option<GlassPatch> {
-    let hole = renderer.shell_glass_hole()?;
-    if intersection(hole, window).is_empty() {
-        return None;
-    }
-    let source = renderer.glass_capture()?;
+    let (hole, source) = renderer.shell_glass_hole(window)?;
+    let source = source?;
     let dcomp = renderer.dcomp();
     let (tex, rect) = glass_crop_to_gpu(
         dcomp.device(),
@@ -3317,6 +3549,25 @@ mod tests {
     }
 
     #[test]
+    fn each_dock_has_one_place_until_it_goes() {
+        let targets = DockIconTargets::new();
+        let place = |hwnd, x| DockPlace {
+            hwnd,
+            display: ScreenRect::new(x, 0, 1920, 1080),
+            glass: ScreenRect::new(x + 400, 1000, 1100, 70),
+            capture: None,
+        };
+        targets.place_dock(place(1, 0));
+        targets.place_dock(place(2, -1920));
+        // The second one's display moved.
+        targets.place_dock(place(2, 1920));
+        let at: Vec<_> = targets.docks().iter().map(|dock| (dock.hwnd, dock.display.x)).collect();
+        assert_eq!(at, [(1, 0), (2, 1920)]);
+        targets.forget_dock(2);
+        assert_eq!(targets.docks().len(), 1);
+    }
+
+    #[test]
     fn the_docks_on_other_displays_come_and_go() {
         let targets = DockIconTargets::new();
         let second = ScreenRect::new(1920, 0, 2560, 1440);
@@ -3326,6 +3577,24 @@ mod tests {
         assert_eq!(targets.0.read().unwrap().others.len(), 1, "one entry per display");
         targets.remove_other(second);
         assert!(targets.0.read().unwrap().others.is_empty());
+    }
+
+    #[test]
+    fn only_the_dock_a_window_goes_into_is_called_and_only_until_it_is_in() {
+        let targets = DockIconTargets::new();
+        let first = ScreenRect::new(0, 0, 1920, 1080);
+        let second = ScreenRect::new(1920, 0, 2560, 1440);
+        let calls = |targets: &DockIconTargets| (targets.receiving(first), targets.receiving(second));
+        assert_eq!(calls(&targets), (false, false));
+        targets.set_busy(vec![ScreenRect::new(2000, 1380, 48, 48)]);
+        assert_eq!(calls(&targets), (false, true));
+        targets.set_busy(vec![
+            ScreenRect::new(2000, 1380, 48, 48),
+            ScreenRect::new(900, 1000, 48, 48),
+        ]);
+        assert_eq!(calls(&targets), (true, true));
+        targets.set_busy(Vec::new());
+        assert_eq!(calls(&targets), (false, false));
     }
 
     #[test]
@@ -3423,7 +3692,7 @@ mod smoke {
         let (raw, tid) = rx.recv().unwrap();
         thread::sleep(Duration::from_millis(400));
 
-        let mut animator = WindowAnimator::new(0, DockIconTargets::new());
+        let mut animator = WindowAnimator::new(DockIconTargets::new());
         animator.apply_settings(WindowAnimationSettings::default());
         thread::sleep(Duration::from_millis(600));
         eprintln!("genie enabled: {}", animator.genie_enabled());

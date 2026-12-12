@@ -196,6 +196,29 @@ pub(crate) struct MenuShader {
     pub(super) live: bool,
 }
 
+/// Clamps a local-pixel dirty rectangle into a non-empty `D3D11_BOX` within `surface`.
+fn dirty_rect_to_d3d_box(dirty: ScreenRect, surface: (u32, u32)) -> Option<D3D11_BOX> {
+    let (sw, sh) = (surface.0 as i32, surface.1 as i32);
+    if sw <= 0 || sh <= 0 || dirty.width <= 0 || dirty.height <= 0 {
+        return None;
+    }
+    let left = dirty.x.clamp(0, sw);
+    let top = dirty.y.clamp(0, sh);
+    let right = dirty.right().clamp(0, sw);
+    let bottom = dirty.bottom().clamp(0, sh);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(D3D11_BOX {
+        left: left as u32,
+        top: top as u32,
+        front: 0,
+        right: right as u32,
+        bottom: bottom as u32,
+        back: 1,
+    })
+}
+
 impl MenuShader {
     pub(crate) fn new(
         ctx: &DCompContext,
@@ -272,19 +295,55 @@ impl MenuShader {
         material: MenuMaterial,
         vsync: bool,
     ) -> Result<bool> {
+        self.present_region(pixels.map(|p| (p, None)), material, vsync)
+    }
+
+    /// Presents the glass surface, optionally uploading either the entire foreground buffer
+    /// (`dirty == None`) or only a clamped sub-rectangle (`dirty == Some(rect)`) via `D3D11_BOX`.
+    pub(crate) fn present_region(
+        &mut self,
+        pixels: Option<(&[u32], Option<ScreenRect>)>,
+        material: MenuMaterial,
+        vsync: bool,
+    ) -> Result<bool> {
         self.update_backdrop()?;
         self.material = material;
-        if let Some(pixels) = pixels {
-            // SAFETY: The renderer owns a full popup-sized premultiplied BGRA buffer.
-            unsafe {
-                self.context.UpdateSubresource(
-                    &self.overlay.texture,
-                    0,
-                    None,
-                    pixels.as_ptr().cast(),
-                    self.rect.width as u32 * 4,
-                    0,
-                );
+        if let Some((pixels, dirty)) = pixels {
+            let surface_w = self.rect.width.max(0) as u32;
+            let surface_h = self.rect.height.max(0) as u32;
+            let row_pitch = surface_w * 4;
+            match dirty {
+                Some(rect) => {
+                    if let Some(box_) = dirty_rect_to_d3d_box(rect, (surface_w, surface_h)) {
+                        let offset =
+                            (box_.top as usize) * (surface_w as usize) + box_.left as usize;
+                        // SAFETY: `dirty_rect_to_d3d_box` clamps `box_` within `surface_w x surface_h`,
+                        // and `pixels` holds the full popup surface (`surface_w * surface_h`).
+                        unsafe {
+                            self.context.UpdateSubresource(
+                                &self.overlay.texture,
+                                0,
+                                Some(&box_),
+                                pixels.as_ptr().add(offset).cast(),
+                                row_pitch,
+                                0,
+                            );
+                        }
+                    }
+                }
+                None => {
+                    // SAFETY: The renderer owns a full popup-sized premultiplied BGRA buffer.
+                    unsafe {
+                        self.context.UpdateSubresource(
+                            &self.overlay.texture,
+                            0,
+                            None,
+                            pixels.as_ptr().cast(),
+                            row_pitch,
+                            0,
+                        );
+                    }
+                }
             }
         }
         self.draw();
@@ -1402,5 +1461,18 @@ pub(crate) mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn dirty_rect_to_d3d_box_clamps_and_rejects_empty_regions() {
+        assert!(dirty_rect_to_d3d_box(ScreenRect::new(10, 10, 0, 20), (300, 400)).is_none());
+        assert!(dirty_rect_to_d3d_box(ScreenRect::new(350, 10, 20, 20), (300, 400)).is_none());
+        assert!(dirty_rect_to_d3d_box(ScreenRect::new(-50, -50, 20, 20), (300, 400)).is_none());
+
+        let b = dirty_rect_to_d3d_box(ScreenRect::new(-10, 25, 100, 500), (300, 400)).unwrap();
+        assert_eq!(
+            (b.left, b.top, b.right, b.bottom, b.front, b.back),
+            (0, 25, 90, 400, 0, 1)
+        );
     }
 }

@@ -7,8 +7,12 @@ mod editor;
 pub(crate) mod glyphs;
 mod layout;
 mod scene;
+mod stopwatch;
 mod timeline;
+mod timers;
+mod world;
 mod year;
+mod zones;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +23,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mako_chrome::{ChromeAction, ChromeAnimation};
 use mako_ui::Canvas;
+use mako_ui::geom::{inflate, inset_rect};
+use mako_ui::sdf::rounded_rect_sdf;
+use mako_ui::widgets::sidebar::SidebarMotion;
+use mako_ui::widgets::text_field::FieldEvent;
+use shell_core::calendar::cities::City;
 use shell_core::calendar::{
     CalendarData, CalendarStrings, CalendarView, DEFAULT_CALENDAR_COLORS, Date, DateTime, ItemId,
-    MINUTES_PER_DAY, MonthPage, Occurrence, Runtime, Section, TimeGrid, TimeOfDay, Weekday,
-    calendar_strings, day_agenda, marked_days, month_grid, store,
+    MINUTES_PER_DAY, MonthPage, Occurrence, Runtime, Section, TimeGrid, TimeOfDay, TimerState,
+    Weekday, WorldClock, calendar_strings, day_agenda, marked_days, month_grid, store,
 };
 use shell_core::{
     Appearance, DockConfig, Language, MonitorMetrics, ScreenRect, UiStrings, ui_strings,
@@ -38,8 +47,12 @@ use mako_ui::widgets::chrome::NavButton;
 use mako_ui::widgets::switch;
 
 use crate::app_kit::clipboard::SystemClipboard;
+use crate::app_kit::glass_button::ButtonPhysics;
+use crate::app_kit::glass_segmented::PillGlide;
+use crate::app_kit::glide::RectGlide;
 use crate::app_kit::wallpaper::WallpaperProbe;
 use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
+use crate::dpi::pointer_monitor_metrics;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::CalendarIpcServer;
 use crate::settings::default_dock_config_path;
@@ -48,15 +61,24 @@ use crate::settings_window::{
     WinCursor,
 };
 use crate::system_status::LocalClockNow;
-use crate::{
-    all_monitors_metrics, primary_monitor_metrics, system_prefers_24h_clock, system_ui_language,
-};
+use crate::{all_monitors_metrics, system_prefers_24h_clock, system_ui_language};
 
 use self::alarms::{AlarmEditor, AlarmField, AlarmHit};
 use self::editor::{DeleteScope, Editor, EditorField, EditorOutcome, default_start};
-use self::layout::{Content, EditorHit, EditorLayout, Hit, Layout, VIEWS, section_ready};
-use self::scene::{DragView, Scene, Slide, TimeDrag, Toggle, View, ViewState};
+use self::layout::{
+    ClockContent, Content, EditorHit, EditorLayout, Hit, Layout, MiniMonth, VIEWS, section_ready,
+};
+use self::scene::{
+    ClockView, DragView, MiniSlide, Scene, Slide, TimeDrag, Toggle, View, ViewState, animates,
+    button_key, card_shadow, card_veil,
+};
+use self::stopwatch::{LAP_H, StopwatchHit, has_current_lap};
 use self::timeline::{SNAP_MINUTES, STRIP_LANES, scroll_to_minute};
+use self::timers::{
+    ComposerField, ComposerLayout, PRESETS, RING, RING_WIDTH, TimerAction, TimerComposer, TimerHit,
+};
+use self::world::{CityPicker, PickerOutcome, WorldHit, WorldNow};
+use self::zones::ZoneOffset;
 
 /// The Liquid Glass switch's springs: "all day" in the event editor, each alarm's, and the
 /// alarm editor's snooze. One moves at a time.
@@ -75,12 +97,15 @@ const WHEEL_STEP: f32 = 48.0;
 const HOUR_STEP: f32 = timeline::HOUR_H;
 /// The hour the day and week views open on.
 const FIRST_HOUR: i64 = 7;
+const KEY_L: u16 = 0x4C;
 const KEY_N: u16 = 0x4E;
 const KEY_T: u16 = 0x54;
 const KEY_1: u16 = 0x31;
 /// Telling the Dock the data changed: how often and how long to wait while its pipe is busy.
 const DOCK_RETRIES: u32 = 25;
 const DOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
+/// The shortest wait for a running timer's next change, in milliseconds.
+const LIVE_STEP_MS: u64 = 16;
 
 /// `%APPDATA%\MakoShell\calendar.json`, the file the Calendar app writes.
 pub fn default_calendar_data_path() -> PathBuf {
@@ -182,13 +207,17 @@ struct WatchState {
     stopped: bool,
     /// Wake every minute: the "now" line is on show.
     minutes: bool,
+    /// Wake at this moment (milliseconds since the Unix epoch): a running timer's next second,
+    /// or its ring's next step. The thread clears it once it woke the window for it.
+    deadline_ms: Option<u64>,
 }
 
 type Watch = Arc<(Mutex<WatchState>, Condvar)>;
 
 /// Wakes the window when the date changes, so "today" moves at midnight with the window
-/// idle; and every minute while the hours of today are on show, for the "now" line. It looks
-/// again at least once an hour: the clock may be set, the PC may sleep.
+/// idle; every minute while the hours of today are on show, for the "now" line; and when a
+/// running timer on show next changes. It looks again at least once an hour: the clock may be
+/// set, the PC may sleep.
 struct DayWatch {
     shared: Watch,
     thread: Option<JoinHandle<()>>,
@@ -209,14 +238,24 @@ impl DayWatch {
                     let elapsed = u64::from(now.hour) * 3600
                         + u64::from(now.minute) * 60
                         + u64::from(now.second);
-                    let wait = if state.minutes {
+                    let mut wait = if state.minutes {
                         Duration::from_millis((60 - u64::from(now.second.min(59))) * 1000 + 50)
                     } else {
                         Duration::from_secs((86_400 - elapsed.min(86_399)).min(3600) + 1)
                     };
+                    if let Some(deadline) = state.deadline_ms {
+                        let left = deadline.saturating_sub(unix_ms_now()).max(5);
+                        wait = wait.min(Duration::from_millis(left));
+                    }
                     state = signal.wait_timeout(state, wait).unwrap().0;
                     let (today, time) = clock();
-                    if today != last.0 || (state.minutes && time != last.1) {
+                    let due = state
+                        .deadline_ms
+                        .is_some_and(|deadline| unix_ms_now() >= deadline);
+                    if due {
+                        state.deadline_ms = None;
+                    }
+                    if due || today != last.0 || (state.minutes && time != last.1) {
                         wake.wake();
                     }
                     last = (today, time);
@@ -300,13 +339,14 @@ pub fn run_calendar_app() -> Result<(), PortError> {
         .zip(DEFAULT_CALENDAR_COLORS)
         .collect();
     data.ensure_calendars(&defaults);
+    data.translate_default_calendars(lang);
     let new_file = data.calendars.len() != calendars;
 
     let work_areas: Vec<ScreenRect> = all_monitors_metrics()
         .iter()
         .map(|monitor| monitor.metrics.work_area)
         .collect();
-    let rect = opening_rect(data.settings.window, &work_areas, primary_monitor_metrics());
+    let rect = opening_rect(data.settings.window, &work_areas, pointer_monitor_metrics());
     let os_dark = windows_apps_use_dark_theme();
     let mut window = SettingsWindow::create_app(
         AppWindowSpec::CALENDAR,
@@ -333,10 +373,12 @@ pub fn run_calendar_app() -> Result<(), PortError> {
         .and_then(|path| store::peek::<Runtime>(path).ok())
         .unwrap_or_default();
     app.runtime_path = runtime_path;
+    app.settle_timers();
     if new_file {
         app.save();
     }
-    app.wallpaper.load(window.wake_handle());
+    app.wallpaper
+        .load(window.window_rect(), window.wake_handle());
     loop {
         let server = CalendarIpcServer::start(tx.clone(), window.wake_handle());
         let day_watch = DayWatch::start(window.wake_handle(), app.watch.clone());
@@ -371,17 +413,54 @@ enum Damage {
     Lights,
     /// The sidebar column (its pills glide).
     Sidebar,
+    /// What a running stopwatch or timer changes: its readout, its ring.
+    Live,
     Full,
 }
 
 impl Damage {
     fn mark(&mut self, next: Self) {
-        if *self == Self::Clean {
-            *self = next;
-        } else if *self != next {
-            *self = Self::Full;
-        }
+        *self = match (*self, next) {
+            (Self::Clean, next) => next,
+            (now, next) if now == next => now,
+            // What runs is inside the pane.
+            (Self::Live, Self::Pane) | (Self::Pane, Self::Live) => Self::Pane,
+            _ => Self::Full,
+        };
     }
+}
+
+/// The whole pixels that cover `rect`.
+fn outer(rect: RectF) -> ScreenRect {
+    let (x, y) = (rect.x.floor() as i32, rect.y.floor() as i32);
+    ScreenRect::new(
+        x,
+        y,
+        rect.right().ceil() as i32 - x,
+        rect.bottom().ceil() as i32 - y,
+    )
+}
+
+/// Up and down from card to card: the card after (or before) `at` among `rows`, staying
+/// among them; the first (or the last) when none has the keyboard.
+fn next_row(rows: &[ItemId], at: Option<ItemId>, down: bool) -> Option<ItemId> {
+    let last = rows.len().checked_sub(1)?;
+    let at = at.and_then(|id| rows.iter().position(|&row| row == id));
+    let next = match (at, down) {
+        (Some(i), true) => (i + 1).min(last),
+        (Some(i), false) => i.saturating_sub(1),
+        (None, true) => 0,
+        (None, false) => last,
+    };
+    Some(rows[next])
+}
+
+/// Moves `scroll` by `by` DIPs, between 0 and `max`; whether it moved.
+fn scroll_by(scroll: &mut f32, by: f32, max: f32) -> bool {
+    let next = (*scroll + by).clamp(0.0, max.max(0.0));
+    let moved = next != *scroll;
+    *scroll = next;
+    moved
 }
 
 /// What the pointer went down on, kept until it is let go.
@@ -401,8 +480,14 @@ enum Press {
     Text(EditorField),
     /// A text field of the alarm editor.
     AlarmText(AlarmField),
+    /// A text field of the card that starts a timer.
+    ComposerText(ComposerField),
+    /// The city picker's search field.
+    SearchText,
     /// The editor's switch: it can be dragged across.
     Switch,
+    /// The open card between its controls, pressed at `(x, y)`: a drag moves it.
+    Card { x: f32, y: f32 },
     /// A timed event among the hours: a click opens it, a drag moves it, or, by its lower
     /// edge, changes when it ends.
     Block {
@@ -540,29 +625,556 @@ impl ZoomState {
             .min(ry + rh)
             .min(now.bottom().ceil().max(0.0) as usize);
         let (sx_scale, sy_scale) = (rw as f32 / now.width, rh as f32 / now.height);
+        // The column each pixel takes its colour from, worked out once for every row.
+        let columns: Vec<usize> = (x0..x1)
+            .map(|x| (((x as f32 + 0.5 - now.x) * sx_scale) as usize).min(rw - 1))
+            .collect();
         for y in y0..y1 {
             let sy = (((y as f32 + 0.5 - now.y) * sy_scale) as usize).min(rh - 1);
             let src_row = &self.pixels[sy * rw..(sy + 1) * rw];
-            let row = &mut frame[y * stride..(y + 1) * stride];
-            for (x, dst) in row.iter_mut().enumerate().take(x1).skip(x0) {
-                let sx = (((x as f32 + 0.5 - now.x) * sx_scale) as usize).min(rw - 1);
+            let row = &mut frame[y * stride + x0..y * stride + x1.max(x0)];
+            for (dst, &sx) in row.iter_mut().zip(&columns) {
                 *dst = over(src_row[sx], *dst, alpha);
             }
         }
     }
 }
 
-/// `src` (premultiplied) at `alpha`/256 over `dst`.
-fn over(src: u32, dst: u32, alpha: u32) -> u32 {
-    let src_a = ((src >> 24) * alpha) >> 8;
-    let keep = 255 - src_a;
-    let mut out = 0;
-    for shift in [24u32, 16, 8, 0] {
-        let s = (((src >> shift) & 0xFF) * alpha) >> 8;
-        let d = ((dst >> shift) & 0xFF) * keep / 255;
-        out |= (s + d).min(255) << shift;
+/// What [`CalendarApp::draw_frame`] draws, and where.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// The page into the base, without the editors' cards (one is on its way over it).
+    Page,
+    /// The page into the base, as it is.
+    PageAndEditors,
+    /// The open card being carried, over the frame.
+    CarriedCard,
+}
+
+/// An editor's card of glass fading in as it grows a touch to its size, or fading out as it
+/// closes, on a spring that does not swing past. It is carried as pixels (the card drawn once),
+/// so the page under it is not drawn again while it moves.
+struct CardPop {
+    /// The card's pixels, premultiplied, clear outside its rounded corners; empty until the
+    /// card is first drawn.
+    pixels: Vec<u32>,
+    /// Where the card is at rest, in whole pixels.
+    region: Region,
+    radius: f32,
+    opening: bool,
+    /// Its size while it fades out (a card closed before it had grown keeps its size).
+    closing_size: f32,
+    /// The veil the alarm editor lays over the pane, faded with the card.
+    veil: Option<u32>,
+    /// Whose shadows it casts (the alarm editor's or the event editor's), and in which theme.
+    alarm: bool,
+    dark: bool,
+    scale: f32,
+    /// The card over its own shadows, premultiplied, with `margin` pixels of shadow around
+    /// it: laid in one pass each frame.
+    sprite: Vec<u32>,
+    margin: usize,
+    /// 0 = not there, 1 = open.
+    progress: f32,
+    velocity: f32,
+    last: Option<Instant>,
+}
+
+impl CardPop {
+    /// Both ways it eases without swinging past; closing, it goes quicker.
+    const OPEN_STIFFNESS: f32 = 400.0;
+    const CLOSE_STIFFNESS: f32 = 640.0;
+    /// How big it starts as it fades in.
+    const START_SIZE: f32 = 0.96;
+
+    fn new(card: RectF, radius: f32, opening: bool) -> Self {
+        let (x0, y0) = (card.x.floor().max(0.0), card.y.floor().max(0.0));
+        let (x1, y1) = (card.right().ceil().max(x0), card.bottom().ceil().max(y0));
+        Self {
+            pixels: Vec::new(),
+            region: (
+                x0 as usize,
+                y0 as usize,
+                (x1 - x0) as usize,
+                (y1 - y0) as usize,
+            ),
+            radius,
+            opening,
+            closing_size: 1.0,
+            veil: None,
+            alarm: false,
+            dark: false,
+            scale: 1.0,
+            sprite: Vec::new(),
+            margin: 0,
+            progress: if opening { 0.0 } else { 1.0 },
+            velocity: 0.0,
+            last: None,
+        }
+    }
+
+    fn card(&self) -> RectF {
+        let (x, y, w, h) = self.region;
+        RectF::new(x as f32, y as f32, w as f32, h as f32)
+    }
+
+    fn screen_region(&self) -> ScreenRect {
+        let (x, y, w, h) = self.region;
+        ScreenRect::new(x as i32, y as i32, w as i32, h as i32)
+    }
+
+    /// Copies the card out of `frame` (`stride` pixels a row), clearing its corners.
+    fn capture(&mut self, frame: &[u32], stride: usize) {
+        let (x0, y0, w, h) = self.region;
+        let card = self.card();
+        self.pixels.clear();
+        self.pixels.reserve(w * h);
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let px = frame.get(y * stride + x).copied().unwrap_or(0);
+                let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, card, self.radius);
+                self.pixels
+                    .push(scale_premul(px, (0.5 - d).clamp(0.0, 1.0)));
+            }
+        }
+        self.build_sprite();
+    }
+
+    /// Draws the card's shadows once, as they are at rest, and lays the card over them.
+    fn build_sprite(&mut self) {
+        let (_, _, w, h) = self.region;
+        let m = (CARD_REACH * self.scale).ceil() as usize;
+        let (sw, sh) = (w + 2 * m, h + 2 * m);
+        let mut sprite = vec![0u32; sw * sh];
+        {
+            let mut canvas = Canvas::new(&mut sprite, sw, sh);
+            let card = RectF::new(m as f32, m as f32, w as f32, h as f32);
+            let (s, dark, alarm) = (self.scale, self.dark, self.alarm);
+            card_shadow(&mut canvas, card, self.radius, s, dark, alarm, 1.0);
+        }
+        for (y, src) in self.pixels.chunks_exact(w.max(1)).enumerate().take(h) {
+            let row = &mut sprite[(y + m) * sw + m..(y + m) * sw + m + w];
+            for (dst, &px) in row.iter_mut().zip(src) {
+                *dst = over(px, *dst, 256);
+            }
+        }
+        (self.sprite, self.margin) = (sprite, m);
+    }
+
+    /// Advances to `now`; `false` once it is open, or gone.
+    fn step(&mut self, now: Instant) -> bool {
+        let dt = self.last.map_or(1.0 / 120.0, |last| {
+            now.duration_since(last).as_secs_f32().min(0.05)
+        });
+        self.last = Some(now);
+        let (target, stiffness) = if self.opening {
+            (1.0, Self::OPEN_STIFFNESS)
+        } else {
+            (0.0, Self::CLOSE_STIFFNESS)
+        };
+        let mut left = dt;
+        while left > 0.0 {
+            let h = left.min(1.0 / 240.0);
+            spring(
+                &mut self.progress,
+                &mut self.velocity,
+                target,
+                stiffness,
+                1.0,
+                h,
+            );
+            left -= h;
+        }
+        (target - self.progress).abs() > 0.002 || self.velocity.abs() > 0.02
+    }
+
+    /// Where the card is drawn now, and how opaque. Opening, it fades in as it grows a touch
+    /// to its size about its own centre; closing, it only fades.
+    fn placed(&self) -> (RectF, f32) {
+        let x = self.progress.clamp(0.0, 1.0);
+        let k = self.size();
+        let card = self.card();
+        let (w, h) = ((card.width * k).max(1.0), (card.height * k).max(1.0));
+        let rect = RectF::new(
+            card.x + (card.width - w) * 0.5,
+            card.y + (card.height - h) * 0.5,
+            w,
+            h,
+        );
+        (rect, x)
+    }
+
+    /// Its size now, against its size at rest.
+    fn size(&self) -> f32 {
+        if self.opening {
+            Self::START_SIZE + (1.0 - Self::START_SIZE) * self.progress.clamp(0.0, 1.0)
+        } else {
+            self.closing_size
+        }
+    }
+
+    /// What it covers now and at rest, with room for its shadow.
+    fn bounds(&self, s: f32) -> RectF {
+        inflate(union(self.card(), self.placed().0), CARD_REACH * s)
+    }
+
+    /// Lays the card over `frame`, `w` by `h`, inside `clip`: its veil first, then its
+    /// shadows and itself, in one pass, scaled as it is.
+    fn composite(&self, frame: &mut [u32], w: usize, h: usize, clip: ScreenRect, pane: RectF) {
+        let (rect, alpha) = self.placed();
+        if alpha <= 0.0 {
+            return;
+        }
+        let clip_rect = RectF::new(
+            clip.x as f32,
+            clip.y as f32,
+            clip.width as f32,
+            clip.height as f32,
+        );
+        if let Some(veil) = self.veil {
+            let shade = ((veil >> 24) as f32 * alpha).round() as u32;
+            fill_shade(frame, w, h, intersect(pane, clip_rect), shade);
+        }
+        let (_, _, rw, rh) = self.region;
+        let m = self.margin;
+        let (sw, sh) = (rw + 2 * m, rh + 2 * m);
+        if self.sprite.len() != sw * sh || rw == 0 || rh == 0 {
+            return;
+        }
+        // The shadows grow and shrink with the card.
+        let (kx, ky) = (rect.width / rw as f32, rect.height / rh as f32);
+        let sprite = RectF::new(
+            rect.x - m as f32 * kx,
+            rect.y - m as f32 * ky,
+            sw as f32 * kx,
+            sh as f32 * ky,
+        );
+        let x0 = clip_rect.x.max(sprite.x.floor()).max(0.0) as usize;
+        let y0 = clip_rect.y.max(sprite.y.floor()).max(0.0) as usize;
+        let x1 = (clip_rect.right().min(sprite.right().ceil()).max(0.0) as usize).min(w);
+        let y1 = (clip_rect.bottom().min(sprite.bottom().ceil()).max(0.0) as usize).min(h);
+        let strength = (alpha * 256.0).round() as u32;
+        // At its own size and on whole pixels (at rest, or carried), it is copied as it is.
+        let exact = kx == 1.0 && ky == 1.0 && sprite.x.fract() == 0.0 && sprite.y.fract() == 0.0;
+        // Where each column falls in the sprite, and how far between two of its pixels.
+        let columns: Vec<(i64, u32)> = if exact {
+            Vec::new()
+        } else {
+            (x0..x1)
+                .map(|x| {
+                    let fx = (x as f32 + 0.5 - sprite.x) / kx - 0.5;
+                    let left = fx.floor();
+                    (left as i64, ((fx - left) * 256.0) as u32)
+                })
+                .collect()
+        };
+        for y in y0..y1 {
+            let row = &mut frame[y * w..(y + 1) * w];
+            if exact {
+                let sy = y as i64 - sprite.y as i64;
+                if !(0..sh as i64).contains(&sy) {
+                    continue;
+                }
+                let src = &self.sprite[sy as usize * sw..(sy as usize + 1) * sw];
+                for (x, dst) in row.iter_mut().enumerate().take(x1).skip(x0) {
+                    let sx = x as i64 - sprite.x as i64;
+                    if let Some(&px) = usize::try_from(sx).ok().and_then(|sx| src.get(sx))
+                        && px >> 24 != 0
+                    {
+                        *dst = over(px, *dst, strength);
+                    }
+                }
+                continue;
+            }
+            // Between pixels: each takes the four around where it falls, mixed.
+            let fy = (y as f32 + 0.5 - sprite.y) / ky - 0.5;
+            let top = fy.floor();
+            let (sy, ty) = (top as i64, ((fy - top) * 256.0) as u32);
+            let line = |sy: i64| {
+                usize::try_from(sy)
+                    .ok()
+                    .filter(|&sy| sy < sh)
+                    .map(|sy| &self.sprite[sy * sw..(sy + 1) * sw])
+            };
+            let (upper, lower) = (line(sy), line(sy + 1));
+            if upper.is_none() && lower.is_none() {
+                continue;
+            }
+            let tap = |line: Option<&[u32]>, sx: i64| {
+                line.zip(usize::try_from(sx).ok())
+                    .and_then(|(line, sx)| line.get(sx).copied())
+                    .unwrap_or(0)
+            };
+            for (dst, &(sx, tx)) in row[x0..x1.max(x0)].iter_mut().zip(&columns) {
+                let top = mix_packed(tap(upper, sx), tap(upper, sx + 1), tx);
+                let bottom = mix_packed(tap(lower, sx), tap(lower, sx + 1), tx);
+                let px = mix_packed(top, bottom, ty);
+                if px >> 24 != 0 {
+                    *dst = over(px, *dst, strength);
+                }
+            }
+        }
+    }
+}
+
+/// What a fading part of the window was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FadeKind {
+    /// The pane, after another section was chosen.
+    Section,
+    /// The agenda, after another day was selected.
+    Agenda,
+}
+
+/// The small month that is leaving, and the spring that slides the new one in.
+struct MiniSlideState {
+    mini: MiniMonth,
+    marks: Vec<(Date, u32)>,
+    /// +1 when the new month is later (it comes in from the right), -1 when earlier.
+    direction: f32,
+    progress: f32,
+    velocity: f32,
+    last: Option<Instant>,
+}
+
+/// The small month's name and days, as laid out.
+fn mini_bounds(mini: &MiniMonth) -> RectF {
+    let last = mini.days[41].1;
+    RectF::new(
+        mini.days[0].1.x,
+        mini.title.y,
+        last.right() - mini.days[0].1.x,
+        last.bottom() - mini.title.y,
+    )
+}
+
+/// A part of the window as it was, fading out over what replaced it, on a spring.
+struct Fade {
+    kind: FadeKind,
+    pixels: Vec<u32>,
+    region: Region,
+    progress: f32,
+    velocity: f32,
+    last: Option<Instant>,
+}
+
+impl Fade {
+    const STIFFNESS: f32 = 420.0;
+
+    fn step(&mut self, now: Instant) -> bool {
+        ease_to_one(
+            &mut self.progress,
+            &mut self.velocity,
+            &mut self.last,
+            now,
+            Self::STIFFNESS,
+        )
+    }
+
+    fn rect(&self) -> RectF {
+        let (x, y, w, h) = self.region;
+        RectF::new(x as f32, y as f32, w as f32, h as f32)
+    }
+
+    /// Mixes the old pixels into `frame` (`stride` pixels a row) inside `clip`: a crossfade,
+    /// so translucent glass stays as translucent as it is.
+    fn composite(&self, frame: &mut [u32], stride: usize, clip: ScreenRect) {
+        let p = self.progress.clamp(0.0, 1.0);
+        let keep = (1.0 - p).powf(1.6);
+        let (rx, ry, rw, rh) = self.region;
+        if keep <= 0.004 || stride == 0 || self.pixels.len() != rw * rh {
+            return;
+        }
+        let mix = (keep * 256.0).round() as u32;
+        let rows = frame.len() / stride;
+        let x0 = (clip.x.max(0) as usize).max(rx);
+        let y0 = (clip.y.max(0) as usize).max(ry);
+        let x1 = ((clip.x + clip.width).max(0) as usize)
+            .min(rx + rw)
+            .min(stride);
+        let y1 = ((clip.y + clip.height).max(0) as usize)
+            .min(ry + rh)
+            .min(rows);
+        for y in y0..y1 {
+            let old = &self.pixels[(y - ry) * rw..(y - ry + 1) * rw];
+            for x in x0..x1 {
+                let dst = &mut frame[y * stride + x];
+                *dst = mix_packed(*dst, old[x - rx], mix);
+            }
+        }
+    }
+}
+
+/// What a frame draws afresh, and the part of the window it shows: that, and what moves over
+/// the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameDamage {
+    show: ScreenRect,
+    draw: Option<ScreenRect>,
+}
+
+/// `r` in whole pixels inside a window `w` by `h`; `None` when none of it is.
+fn screen_rect(r: RectF, w: i32, h: i32) -> Option<ScreenRect> {
+    let (x0, y0) = (
+        (r.x.floor() as i32).clamp(0, w),
+        (r.y.floor() as i32).clamp(0, h),
+    );
+    let (x1, y1) = (
+        (r.right().ceil() as i32).clamp(0, w),
+        (r.bottom().ceil() as i32).clamp(0, h),
+    );
+    (x1 > x0 && y1 > y0).then(|| ScreenRect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The pixels of `rect` in `pixels` (`w` a row), row after row.
+fn rows_of(pixels: &[u32], w: usize, rect: ScreenRect) -> Vec<u32> {
+    let (x0, x1) = (
+        rect.x.max(0) as usize,
+        ((rect.x + rect.width).max(0) as usize).min(w),
+    );
+    let rows = pixels.len() / w.max(1);
+    let (y0, y1) = (
+        rect.y.max(0) as usize,
+        ((rect.y + rect.height).max(0) as usize).min(rows),
+    );
+    let mut out = Vec::with_capacity(x1.saturating_sub(x0) * y1.saturating_sub(y0));
+    for y in y0..y1 {
+        out.extend_from_slice(&pixels[y * w + x0..y * w + x1.max(x0)]);
     }
     out
+}
+
+/// Puts back what `rows_of` took from `rect`.
+fn put_rows(pixels: &mut [u32], w: usize, rect: ScreenRect, kept: &[u32]) {
+    let (x0, x1) = (
+        rect.x.max(0) as usize,
+        ((rect.x + rect.width).max(0) as usize).min(w),
+    );
+    let width = x1.saturating_sub(x0);
+    if width == 0 {
+        return;
+    }
+    let y0 = rect.y.max(0) as usize;
+    for (i, row) in kept.chunks_exact(width).enumerate() {
+        let y = y0 + i;
+        pixels[y * w + x0..y * w + x1].copy_from_slice(row);
+    }
+}
+
+fn union_screen(a: ScreenRect, b: ScreenRect) -> ScreenRect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    ScreenRect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The small month's selected-day circle on its day's `cell`.
+fn mini_circle(cell: RectF, s: f32) -> RectF {
+    let (cx, cy) = (cell.center_x().round(), cell.center_y().round());
+    let r = (cell.width.min(cell.height) * 0.5 - s).floor().max(1.0);
+    RectF::new(cx - r, cy - r, r * 2.0, r * 2.0)
+}
+
+/// Every channel of a premultiplied pixel times `by`.
+fn scale_premul(px: u32, by: f32) -> u32 {
+    if by >= 1.0 {
+        return px;
+    }
+    [24u32, 16, 8, 0].iter().fold(0, |out, &shift| {
+        out | (((((px >> shift) & 0xFF) as f32 * by).round() as u32) << shift)
+    })
+}
+
+/// `from` and `to` (premultiplied) mixed by `t`/256, the four channels at once.
+fn mix_packed(from: u32, to: u32, t: u32) -> u32 {
+    let t = t.min(256);
+    let keep = 256 - t;
+    let rb = (((from & 0x00FF_00FF) * keep + (to & 0x00FF_00FF) * t) >> 8) & 0x00FF_00FF;
+    let ag = (((from >> 8) & 0x00FF_00FF) * keep + ((to >> 8) & 0x00FF_00FF) * t) & 0xFF00_FF00;
+    rb | ag
+}
+
+/// Two channels held 16 bits apart, each held to 255.
+fn saturate_lanes(v: u32) -> u32 {
+    (v | (((v & 0x0100_0100) >> 8) * 0xFF)) & 0x00FF_00FF
+}
+
+/// Darkens `rect` of `frame` (`w` by `h`), as black at `shade`/255 laid over it.
+fn fill_shade(frame: &mut [u32], w: usize, h: usize, rect: RectF, shade: u32) {
+    if shade == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let x0 = (rect.x.floor().max(0.0) as usize).min(w);
+    let x1 = (rect.right().ceil().max(0.0) as usize).clamp(x0, w);
+    let y0 = (rect.y.floor().max(0.0) as usize).min(h);
+    let y1 = (rect.bottom().ceil().max(0.0) as usize).clamp(y0, h);
+    let black = shade.min(255) << 24;
+    for y in y0..y1 {
+        for px in &mut frame[y * w + x0..y * w + x1] {
+            *px = over(black, *px, 256);
+        }
+    }
+}
+
+/// The part `a` and `b` share; empty (no width or height) when they do not meet.
+fn rect_f(rect: ScreenRect) -> RectF {
+    RectF::new(
+        rect.x as f32,
+        rect.y as f32,
+        rect.width as f32,
+        rect.height as f32,
+    )
+}
+
+/// How far around an open card its shadow reaches, in DIPs.
+const CARD_REACH: f32 = 52.0;
+
+fn intersect(a: RectF, b: RectF) -> RectF {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    RectF::new(
+        x,
+        y,
+        (a.right().min(b.right()) - x).max(0.0),
+        (a.bottom().min(b.bottom()) - y).max(0.0),
+    )
+}
+
+/// Whether `hit` is a button that bounces as it turns something on or off: a day of the alarm
+/// editor, a calendar's box, the stopwatch's Start and Stop, a timer's Start and Pause.
+fn bounces(hit: Hit) -> bool {
+    matches!(
+        hit,
+        Hit::Alarm(AlarmHit::Field(AlarmField::Day(_)))
+            | Hit::CalendarToggle(_)
+            | Hit::Stopwatch(StopwatchHit::Right)
+            | Hit::Timer(TimerHit::Primary(_))
+    )
+}
+
+/// The smallest rectangle holding both.
+fn union(a: RectF, b: RectF) -> RectF {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    RectF::new(
+        x,
+        y,
+        a.right().max(b.right()) - x,
+        a.bottom().max(b.bottom()) - y,
+    )
+}
+
+/// `src` (premultiplied) at `alpha`/256 over `dst`, the four channels at once.
+fn over(src: u32, dst: u32, alpha: u32) -> u32 {
+    let alpha = alpha.min(256);
+    let (mut s_rb, mut s_ag) = (src & 0x00FF_00FF, (src >> 8) & 0x00FF_00FF);
+    if alpha < 256 {
+        s_rb = ((s_rb * alpha) >> 8) & 0x00FF_00FF;
+        s_ag = ((s_ag * alpha) >> 8) & 0x00FF_00FF;
+    }
+    // What of `dst` shows through: all of it under a clear pixel.
+    let keep = 256 - (s_ag >> 16);
+    let d_rb = (((dst & 0x00FF_00FF) * keep) >> 8) & 0x00FF_00FF;
+    let d_ag = ((((dst >> 8) & 0x00FF_00FF) * keep) >> 8) & 0x00FF_00FF;
+    saturate_lanes(s_rb + d_rb) | (saturate_lanes(s_ag + d_ag) << 8)
 }
 
 struct OpenEditor {
@@ -629,6 +1241,32 @@ struct CalendarApp {
     closing: bool,
     switch: SwitchPhysics,
     sidebar: SidebarPhysics,
+    /// The springs of the buttons: their light under the pointer, their swell when pressed.
+    buttons: ButtonPhysics<Hit>,
+    /// The view switcher's selection pill.
+    pill: PillGlide<CalendarView>,
+    /// Part of the window to repaint besides `damage`: what moving buttons cover.
+    area: Option<RectF>,
+    /// An editor's card growing open or shrinking shut.
+    card_pop: Option<CardPop>,
+    /// The event editor's card carried under the pointer, by where it rested when picked up.
+    /// It is drawn afresh over the page at each step, so its glass shows what it is over.
+    card_drag: Option<RectF>,
+    /// Where the open card was carried to by hand, in DIPs from the window's corner: it stays
+    /// there while it is open.
+    card_at: Option<(f32, f32)>,
+    /// The page as drawn, under what moves over it (a card on its way, a fade, a zoom): those
+    /// are laid over a copy of it, so the page is not drawn again while they move.
+    base: Vec<u32>,
+    /// Part of the window where only what moves over the page changed.
+    overlay: Option<RectF>,
+    /// The selected day's tile on the month, and its circle on the small month.
+    selection: RectGlide<Date>,
+    mini_selection: RectGlide<Date>,
+    /// Parts of the window as they were, fading out over what replaced them.
+    fades: Vec<Fade>,
+    /// The small month turned away from, sliding out.
+    mini_slide: Option<MiniSlideState>,
     wallpaper: WallpaperProbe,
     clipboard: SystemClipboard,
     /// What the clock thread is asked for, and what it was last asked.
@@ -643,6 +1281,18 @@ struct CalendarApp {
     runtime_path: Option<PathBuf>,
     /// Whether choosing an alarm's sound plays it (never in tests).
     sounds: bool,
+    /// Milliseconds since the Unix epoch: the system's, or a chosen moment in a test.
+    now_ms: fn() -> u64,
+    /// A time zone's offset from UTC: Windows', or a fixed table in a test.
+    zones: ZoneOffset,
+    /// The card that starts a timer.
+    composer: TimerComposer,
+    /// How far the timers, the laps and the cities are scrolled, in DIPs.
+    timers_scroll: f32,
+    laps_scroll: f32,
+    world_scroll: f32,
+    /// The card that finds a city to add, while it is open.
+    picker: Option<CityPicker>,
 }
 
 fn in_sidebar(hit: Option<Hit>) -> bool {
@@ -699,9 +1349,12 @@ impl CalendarApp {
                 alarms: &[],
                 alarms_scroll: 0.0,
                 alarm_editor: None,
+                card_at: None,
+                clocks: ClockContent::default(),
             },
         );
         let period = period_start(state.view, today, state.week_start);
+        let composer = TimerComposer::for_data(&data);
         let mut app = Self {
             inbox: None,
             data_path,
@@ -740,6 +1393,18 @@ impl CalendarApp {
             closing: false,
             switch: SwitchPhysics::default(),
             sidebar: SidebarPhysics::default(),
+            buttons: ButtonPhysics::default(),
+            pill: PillGlide::default(),
+            area: None,
+            card_pop: None,
+            card_drag: None,
+            card_at: None,
+            base: Vec::new(),
+            overlay: None,
+            selection: RectGlide::default(),
+            mini_selection: RectGlide::default(),
+            fades: Vec::new(),
+            mini_slide: None,
             wallpaper: WallpaperProbe::default(),
             clipboard: SystemClipboard,
             watch: Arc::new((Mutex::new(WatchState::default()), Condvar::new())),
@@ -749,6 +1414,13 @@ impl CalendarApp {
             runtime: Runtime::default(),
             runtime_path: None,
             sounds: false,
+            now_ms: unix_ms_now,
+            zones: zones::zone_offset,
+            composer,
+            timers_scroll: 0.0,
+            laps_scroll: 0.0,
+            world_scroll: 0.0,
+            picker: None,
         };
         app.refresh();
         app
@@ -776,6 +1448,26 @@ impl CalendarApp {
             if self.section == Section::Alarms {
                 self.damage.mark(Damage::Pane);
             }
+            self.settle_timers();
+        }
+    }
+
+    /// Timers the shell rang go back to their whole duration, ready to start again.
+    fn settle_timers(&mut self) {
+        let mut settled = false;
+        for timer in &mut self.data.timers {
+            if let TimerState::Running { ends_at_ms } = timer.state
+                && self.runtime.timers_done.get(&timer.id) == Some(&ends_at_ms)
+            {
+                timer.reset();
+                settled = true;
+            }
+        }
+        if settled {
+            self.save();
+            if self.section == Section::Timer {
+                self.damage.mark(Damage::Pane);
+            }
         }
     }
 
@@ -788,7 +1480,7 @@ impl CalendarApp {
             .find(|stored| stored.id == timer)
         {
             stored.reset();
-            stored.start(unix_ms_now());
+            stored.start((self.now_ms)());
             self.save();
             self.damage.mark(Damage::Pane);
         }
@@ -808,8 +1500,51 @@ impl CalendarApp {
         self.state.keyboard_focus = None;
         self.press = None;
         self.alarm_editor = Some(editor);
+        self.card_at = None;
         self.update_layout();
         self.damage = Damage::Full;
+        if let Some(card) = self.open_card() {
+            self.begin_pop(card, true);
+        }
+    }
+
+    /// Starts the card that is there (`card`, laid out) fading in, or out. A card closing
+    /// before it was fully open keeps the pixels it was carried by, and its size, and fades
+    /// out from where it was.
+    fn begin_pop(&mut self, card: RectF, opening: bool) {
+        let dark = self.state.dark();
+        let s = self.layout.scale;
+        let alarm = self.section == Section::Alarms;
+        let radius = (if alarm { 18.0 } else { 16.0 } * s).round();
+        let mut pop = match self.card_pop.take() {
+            Some(mut pop) if !opening && !pop.pixels.is_empty() => {
+                pop.closing_size = pop.size();
+                pop.opening = false;
+                pop
+            }
+            _ => {
+                let mut pop = CardPop::new(card, radius, opening);
+                (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
+                if !opening {
+                    // The card as it is on screen now.
+                    let (w, h, _) = self.size;
+                    if self.frame.len() != (w * h) as usize {
+                        return;
+                    }
+                    pop.capture(&self.frame, w as usize);
+                }
+                pop
+            }
+        };
+        pop.veil = alarm.then_some(card_veil(dark));
+        (pop.alarm, pop.dark, pop.scale) = (alarm, dark, s);
+        let bounds = pop.bounds(s);
+        self.card_pop = Some(pop);
+        if alarm {
+            self.damage.mark(Damage::Pane);
+        } else {
+            self.damage_area(bounds);
+        }
     }
 
     fn new_alarm(&mut self) {
@@ -857,6 +1592,11 @@ impl CalendarApp {
     }
 
     fn close_alarm_editor(&mut self, how: Close) {
+        let Some(card) = self.open_card().filter(|_| self.alarm_editor.is_some()) else {
+            return;
+        };
+        self.drop_card();
+        self.begin_pop(card, false);
         let Some(editor) = self.alarm_editor.take() else {
             return;
         };
@@ -902,8 +1642,9 @@ impl CalendarApp {
         match outcome {
             EditorOutcome::Kept => {}
             EditorOutcome::Redraw => {
+                let card = self.open_card();
                 self.update_layout();
-                self.damage.mark(Damage::Pane);
+                self.repaint_card(card);
             }
             EditorOutcome::Save => self.close_alarm_editor(Close::Save),
             EditorOutcome::Cancel => self.close_alarm_editor(Close::Discard),
@@ -980,8 +1721,9 @@ impl CalendarApp {
             self.press = Some(Press::Control(Hit::Alarm(target)));
             false
         };
+        let card = self.open_card();
         self.update_layout();
-        self.damage.mark(Damage::Pane);
+        self.repaint_card(card);
         capture
     }
 
@@ -1040,6 +1782,17 @@ impl CalendarApp {
             alarms: &self.data.alarms,
             alarms_scroll: self.alarms_scroll,
             alarm_editor: self.alarm_editor.as_ref(),
+            clocks: ClockContent {
+                timers: &self.data.timers,
+                timers_scroll: self.timers_scroll,
+                laps: self.data.stopwatch.laps.len(),
+                lap_under_way: has_current_lap(&self.data.stopwatch),
+                laps_scroll: self.laps_scroll,
+                cities: &self.data.world_clocks,
+                world_scroll: self.world_scroll,
+                picker: self.picker.as_ref(),
+            },
+            card_at: self.card_at,
         };
         let mut layout = Layout::new(w, h, scale, self.section, &content(self.agenda_scroll));
         let scroll = self.agenda_scroll.clamp(0.0, layout.agenda_max_scroll);
@@ -1049,6 +1802,18 @@ impl CalendarApp {
         self.agenda_scroll = scroll;
         if let Some(timeline) = &layout.timeline {
             self.hours_scroll = self.hours_scroll.clamp(0.0, timeline.max_scroll);
+        }
+        if let Some(timers) = &layout.timers {
+            self.timers_scroll = self.timers_scroll.clamp(0.0, timers.max_scroll);
+        }
+        if let Some(stopwatch) = &layout.stopwatch {
+            self.laps_scroll = self.laps_scroll.clamp(0.0, stopwatch.max_scroll);
+        }
+        if let Some(world) = &layout.world {
+            self.world_scroll = self.world_scroll.clamp(0.0, world.max_scroll);
+            if let (Some(picker), Some(card)) = (self.picker.as_mut(), &world.picker) {
+                picker.scroll = picker.scroll.clamp(0.0, card.max_scroll);
+            }
         }
         self.layout = layout;
         self.rehover();
@@ -1097,16 +1862,81 @@ impl CalendarApp {
                 .alarms
                 .iter()
                 .any(|alarm| alarm.is_active(&self.runtime)),
+            // The cities' clocks, and the picker's.
+            Section::WorldClock => !self.data.world_clocks.is_empty() || self.picker.is_some(),
             _ => false,
         }
     }
 
-    /// Asks the clock thread for a wake each minute while the "now" line is on show.
+    /// When a running timer on show next changes, in milliseconds since the Unix epoch: its
+    /// next second, or the next pixel its ring loses.
+    fn next_live_change(&self, now_ms: u64) -> Option<u64> {
+        let list = self.layout.timers.as_ref()?;
+        let circumference = std::f32::consts::TAU * (RING - RING_WIDTH) * 0.5 * self.layout.scale;
+        self.data
+            .timers
+            .iter()
+            .filter(|timer| {
+                list.row(timer.id).is_some_and(|row| {
+                    row.rect.bottom() > list.area.y && row.rect.y < list.area.bottom()
+                })
+            })
+            .filter_map(|timer| {
+                let TimerState::Running { ends_at_ms } = timer.state else {
+                    return None;
+                };
+                let left = ends_at_ms.checked_sub(now_ms).filter(|&left| left > 0)?;
+                let second = ends_at_ms - (left.div_ceil(1000) - 1) * 1000;
+                let step =
+                    ((timer.duration_ms as f32 / circumference.max(1.0)) as u64).max(LIVE_STEP_MS);
+                let ring = ends_at_ms - (left - 1) / step * step;
+                Some(second.min(ring))
+            })
+            .min()
+    }
+
+    /// Whether the stopwatch runs on show: it redraws every frame.
+    fn stopwatch_live(&self) -> bool {
+        self.section == Section::Stopwatch && self.data.stopwatch.is_running()
+    }
+
+    /// What a running stopwatch or the running timers change on screen.
+    fn live_rect(&self) -> Option<RectF> {
+        match self.section {
+            Section::Stopwatch => self
+                .layout
+                .stopwatch
+                .as_ref()
+                .map(|watch| watch.live_rect()),
+            Section::Timer => self
+                .layout
+                .timers
+                .as_ref()?
+                .rows_rect(self.layout.scale, |id| {
+                    self.data
+                        .timer(id)
+                        .is_some_and(|timer| matches!(timer.state, TimerState::Running { .. }))
+                }),
+            _ => None,
+        }
+    }
+
+    /// Asks the clock thread for a wake each minute while the "now" line is on show, and at
+    /// a running timer's next change while the timers are; nothing while minimized.
     fn update_watch(&mut self, minimized: bool) {
-        let want = !self.closing && !minimized && self.shows_now();
-        if want != self.minute_ticks {
-            self.minute_ticks = want;
-            self.watch.0.lock().unwrap().minutes = want;
+        let awake = !self.closing && !minimized;
+        let minutes = awake && self.shows_now();
+        let deadline = if awake {
+            self.next_live_change((self.now_ms)())
+        } else {
+            None
+        };
+        self.minute_ticks = minutes;
+        let mut state = self.watch.0.lock().unwrap();
+        if state.minutes != minutes || state.deadline_ms != deadline {
+            state.minutes = minutes;
+            state.deadline_ms = deadline;
+            drop(state);
             self.watch.1.notify_all();
         }
     }
@@ -1121,15 +1951,8 @@ impl CalendarApp {
         let old = self.state.hovered;
         if old != hover {
             self.state.hovered = hover;
-            for hit in [old, hover] {
-                if hit.is_some() {
-                    self.damage.mark(if in_sidebar(hit) {
-                        Damage::Sidebar
-                    } else {
-                        Damage::Pane
-                    });
-                }
-            }
+            self.mark_hit(old);
+            self.mark_hit(hover);
         }
         self.state.nav.hovered = match hover {
             Some(Hit::Nav(button)) => Some(button),
@@ -1147,6 +1970,7 @@ impl CalendarApp {
     fn localize(&mut self, lang: Language, h24: bool) {
         if self.lang != lang || self.state.h24 != h24 {
             self.lang = lang;
+            self.data.translate_default_calendars(lang);
             self.strings = calendar_strings(lang);
             self.ui = ui_strings(lang);
             self.state.h24 = h24;
@@ -1196,6 +2020,15 @@ impl CalendarApp {
         if self.state.selected == day && self.period == start && self.mini == month {
             return;
         }
+        if self.state.selected != day && self.layout.has_agenda {
+            // The day's agenda crossfades into the new day's.
+            self.begin_fade(FadeKind::Agenda, self.layout.agenda);
+        }
+        // A day of another month turns the small month too.
+        let mini_leaving = (self.mini != month).then(|| {
+            let direction = (month.to_days() - self.mini.to_days()).signum() as f32;
+            ((self.layout.mini.clone(), self.marks.clone()), direction)
+        });
         self.state.selected = day;
         self.agenda_scroll = 0.0;
         self.mini = month;
@@ -1204,7 +2037,28 @@ impl CalendarApp {
             self.period = start;
         }
         self.refresh();
+        if let Some((leaving, direction)) = mini_leaving {
+            self.begin_mini_slide(leaving, direction);
+        }
         self.damage = Damage::Full;
+    }
+
+    /// Slides the small month that was on show (`leaving`) out, and the new one in from the
+    /// side it comes from (`direction` +1 for a later month).
+    fn begin_mini_slide(&mut self, leaving: (MiniMonth, Vec<(Date, u32)>), direction: f32) {
+        if self.section != Section::Calendar || direction == 0.0 {
+            return;
+        }
+        let (mini, marks) = leaving;
+        self.mini_slide = Some(MiniSlideState {
+            mini,
+            marks,
+            direction,
+            progress: 0.0,
+            velocity: 0.0,
+            last: None,
+        });
+        self.damage_area(inflate(mini_bounds(&self.layout.mini), 4.0));
     }
 
     /// Turns the page to the period that `day` is in, without changing the selected day.
@@ -1337,8 +2191,10 @@ impl CalendarApp {
     }
 
     fn turn_mini(&mut self, months: i64) {
+        let leaving = (self.layout.mini.clone(), self.marks.clone());
         self.mini = self.mini.add_months(months).first_of_month();
         self.refresh();
+        self.begin_mini_slide(leaving, months.signum() as f32);
         self.damage.mark(Damage::Sidebar);
     }
 
@@ -1356,8 +2212,16 @@ impl CalendarApp {
 
     fn show_section(&mut self, section: Section) {
         if section_ready(section) && self.section != section {
+            // What the pane showed fades out over the new section.
+            let pane = self.layout.pane;
             self.dismiss_editor();
             self.dismiss_alarm_editor();
+            self.drop_card();
+            self.card_pop = None;
+            self.mini_slide = None;
+            self.fades.clear();
+            self.begin_fade(FadeKind::Section, pane);
+            self.picker = None;
             self.state.keyboard_focus = None;
             self.section = section;
             self.update_layout();
@@ -1425,7 +2289,7 @@ impl CalendarApp {
     fn open_editor(&mut self, editor: Editor, anchor: Date) {
         self.switch = SwitchPhysics::default();
         self.state.switch_motion = None;
-        self.state.keyboard_focus = None;
+        let focused = self.state.keyboard_focus.take().is_some();
         self.state.drag = None;
         self.state.time_drag = None;
         self.press = None;
@@ -1442,8 +2306,14 @@ impl CalendarApp {
             self.reveal(place);
         }
         self.editor = Some(OpenEditor { editor, anchor });
+        self.card_at = None;
         self.update_layout();
-        self.damage = Damage::Full;
+        // The sidebar changes only when a focus ring left it.
+        self.damage
+            .mark(if focused { Damage::Full } else { Damage::Pane });
+        if let Some(card) = self.open_card() {
+            self.begin_pop(card, true);
+        }
     }
 
     /// Opens the editor on a new event on `day`.
@@ -1488,7 +2358,7 @@ impl CalendarApp {
                 .as_mut()
                 .map(|open| open.editor.activate(EditorField::Delete));
             if let Some(outcome) = outcome {
-                self.editor_outcome(outcome);
+                self.editor_outcome(outcome, true);
             }
             return;
         }
@@ -1500,6 +2370,13 @@ impl CalendarApp {
     }
 
     fn close_editor(&mut self, how: Close) {
+        if self.editor.is_none() {
+            return;
+        }
+        self.drop_card();
+        if let Some(card) = self.open_card() {
+            self.begin_pop(card, false);
+        }
         let Some(open) = self.editor.take() else {
             return;
         };
@@ -1541,12 +2418,59 @@ impl CalendarApp {
         });
     }
 
-    fn editor_outcome(&mut self, outcome: EditorOutcome) {
+    /// Carries the open card, whichever it is, `(dx, dy)` from where it rested, kept inside the
+    /// window.
+    /// The page is drawn once without it; the card is drawn afresh over a copy of the page at
+    /// each step, so its glass shows what it is over as it goes.
+    fn drag_card(&mut self, dx: f32, dy: f32) {
+        let s = self.layout.scale;
+        let Some(card) = self.open_card().filter(|_| self.card_pop.is_none()) else {
+            return;
+        };
+        let from = match self.card_drag {
+            Some(from) => from,
+            None => {
+                // The page where it rested is drawn again, without it.
+                self.damage_area(inflate(card, CARD_REACH * s));
+                self.card_drag = Some(card);
+                card
+            }
+        };
+        // The layout keeps it inside the window.
+        self.card_at = Some(((from.x + dx).round() / s, (from.y + dy).round() / s));
+        self.update_layout();
+        let after = self.open_card().unwrap_or(card);
+        if after == card {
+            return;
+        }
+        self.compose_area(inflate(union(card, after), CARD_REACH * s));
+    }
+
+    /// Sets the carried card down where it is: it stays there while it is open, drawn into the
+    /// page again.
+    fn drop_card(&mut self) {
+        if self.card_drag.take().is_none() {
+            return;
+        }
+        self.scene.let_card_page_go();
+        if let Some(card) = self.open_card() {
+            self.damage_area(inflate(card, CARD_REACH * self.layout.scale));
+        }
+    }
+
+    /// What the editor's `outcome` asks for; `behind` says whether what changed shows behind
+    /// the card too (a new whole-day event's days and colour, in the week's strip).
+    fn editor_outcome(&mut self, outcome: EditorOutcome, behind: bool) {
         match outcome {
             EditorOutcome::Kept => {}
-            EditorOutcome::Redraw => {
+            EditorOutcome::Redraw if behind => {
                 self.update_layout();
                 self.damage.mark(Damage::Pane);
+            }
+            EditorOutcome::Redraw => {
+                let card = self.open_card();
+                self.update_layout();
+                self.repaint_card(card);
             }
             EditorOutcome::Save => self.close_editor(Close::Save),
             EditorOutcome::Cancel => self.close_editor(Close::Discard),
@@ -1563,11 +2487,14 @@ impl CalendarApp {
             return;
         };
         let was = open.editor.all_day;
+        let shown = |editor: &Editor| (editor.all_day, editor.calendar, editor.start, editor.end);
+        let before = shown(&open.editor);
         let outcome = act(&mut open.editor, &mut self.clipboard);
         if open.editor.all_day != was {
             self.switch.begin(Toggle::AllDay, was);
         }
-        self.editor_outcome(outcome);
+        let behind = shown(&open.editor) != before;
+        self.editor_outcome(outcome, behind);
     }
 
     /// The character of a text field of the editor nearest to `x`.
@@ -1582,6 +2509,9 @@ impl CalendarApp {
 
     /// Does what a control does when it is clicked, or when Enter is pressed on it.
     fn activate(&mut self, hit: Hit) {
+        if bounces(hit) {
+            self.buttons.kick(hit);
+        }
         match hit {
             Hit::Section(section) => self.show_section(section),
             Hit::MiniPrev => self.turn_mini(-1),
@@ -1593,6 +2523,8 @@ impl CalendarApp {
             Hit::MiniDay(day) | Hit::Day(day) | Hit::More(day) => self.select(day),
             Hit::CalendarToggle(id) => self.toggle_calendar(id),
             Hit::Add if self.section == Section::Alarms => self.new_alarm(),
+            Hit::Add if self.section == Section::Timer => self.focus_composer(),
+            Hit::Add if self.section == Section::WorldClock => self.open_picker(),
             Hit::Add => self.new_event(self.state.selected),
             Hit::View(view) => self.show_view(view),
             Hit::Today => self.go_today(),
@@ -1639,6 +2571,332 @@ impl CalendarApp {
             Hit::Alarm(AlarmHit::Field(field)) => {
                 self.with_alarm_editor(|editor, _| editor.activate(field));
             }
+            Hit::Timer(hit) => self.timer_activate(hit),
+            Hit::Stopwatch(hit) => self.stopwatch_activate(hit),
+            Hit::World(hit) => self.world_activate(hit),
+        }
+    }
+
+    /// "+" and Ctrl+N in the Timer section: the duration field takes the keyboard, its text
+    /// selected.
+    fn focus_composer(&mut self) {
+        self.composer.duration.select_all();
+        self.state.keyboard_focus = Some(Hit::Timer(TimerHit::Composer(ComposerField::Duration)));
+        self.damage = Damage::Full;
+    }
+
+    /// Start on the composer, or Enter in it: a timer of the duration typed. Text that is no
+    /// duration shows red, and the field takes the keyboard.
+    fn start_composed(&mut self) {
+        match self.composer.duration_ms() {
+            Some(duration) => self.make_timer(duration),
+            None => {
+                self.composer.invalid = true;
+                self.composer.duration.select_all();
+                self.state.keyboard_focus =
+                    Some(Hit::Timer(TimerHit::Composer(ComposerField::Duration)));
+                self.damage = Damage::Full;
+            }
+        }
+    }
+
+    /// A timer of `duration_ms` running from now, at the top of the list.
+    fn make_timer(&mut self, duration_ms: u64) {
+        let now = (self.now_ms)();
+        self.composer.invalid = false;
+        self.composer.make(&mut self.data, duration_ms, now);
+        self.timers_scroll = 0.0;
+        self.save();
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    /// A timer's button, or a control of the composer.
+    fn timer_activate(&mut self, hit: TimerHit) {
+        let now = (self.now_ms)();
+        let id = match hit {
+            TimerHit::Composer(ComposerField::Duration | ComposerField::Label) => {
+                self.state.keyboard_focus = Some(Hit::Timer(hit));
+                self.damage = Damage::Full;
+                return;
+            }
+            TimerHit::Composer(ComposerField::Start) => return self.start_composed(),
+            TimerHit::Composer(ComposerField::Preset(index)) => {
+                if let Some(&minutes) = PRESETS.get(index) {
+                    self.make_timer(minutes * 60_000);
+                }
+                return;
+            }
+            TimerHit::Row(_) => return,
+            TimerHit::Primary(id) | TimerHit::Secondary(id) => id,
+        };
+        let Some(timer) = self.data.timer(id) else {
+            return;
+        };
+        let (primary, secondary) = timers::actions(timer, now);
+        let action = if matches!(hit, TimerHit::Primary(_)) {
+            primary
+        } else {
+            secondary
+        };
+        if action == TimerAction::Delete {
+            self.delete_timer(id);
+        } else if timers::act(&mut self.data, id, action, now) {
+            self.save();
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Takes a timer away; the keyboard goes on to the next one.
+    fn delete_timer(&mut self, id: ItemId) {
+        let rows: Vec<ItemId> = self.data.timers.iter().map(|timer| timer.id).collect();
+        if !timers::act(&mut self.data, id, TimerAction::Delete, (self.now_ms)()) {
+            return;
+        }
+        if let Some(Hit::Timer(
+            TimerHit::Primary(focused) | TimerHit::Secondary(focused) | TimerHit::Row(focused),
+        )) = self.state.keyboard_focus
+            && focused == id
+        {
+            let at = rows.iter().position(|&row| row == id).unwrap_or(0);
+            let left: Vec<ItemId> = self.data.timers.iter().map(|timer| timer.id).collect();
+            self.state.keyboard_focus = left
+                .get(at.min(left.len().saturating_sub(1)))
+                .map(|&next| Hit::Timer(TimerHit::Primary(next)));
+        }
+        self.save();
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    /// The stopwatch's buttons: Lap or Reset, and Start or Stop.
+    fn stopwatch_activate(&mut self, hit: StopwatchHit) {
+        let now = (self.now_ms)();
+        let watch = &mut self.data.stopwatch;
+        match hit {
+            StopwatchHit::Left if watch.is_running() => watch.lap(now),
+            StopwatchHit::Left => {
+                watch.reset();
+                self.laps_scroll = 0.0;
+            }
+            StopwatchHit::Right if watch.is_running() => watch.pause(now),
+            StopwatchHit::Right => watch.start(now),
+        }
+        // At zero the left button is gone: the keyboard moves to Start.
+        if !has_current_lap(&self.data.stopwatch)
+            && self.state.keyboard_focus == Some(Hit::Stopwatch(StopwatchHit::Left))
+        {
+            self.state.keyboard_focus = Some(Hit::Stopwatch(StopwatchHit::Right));
+        }
+        self.save();
+        self.update_layout();
+        self.damage.mark(Damage::Pane);
+    }
+
+    fn world_activate(&mut self, hit: WorldHit) {
+        match hit {
+            WorldHit::Remove(id) => self.remove_city(id),
+            WorldHit::Result(index) => {
+                let city = self
+                    .picker
+                    .as_ref()
+                    .and_then(|picker| picker.results.get(index).copied());
+                if let Some(city) = city {
+                    self.add_city(city, false);
+                }
+            }
+            WorldHit::Row(_) | WorldHit::Search | WorldHit::Card => {}
+        }
+    }
+
+    fn open_picker(&mut self) {
+        self.picker = Some(CityPicker::new(self.lang));
+        self.card_at = None;
+        self.state.keyboard_focus = None;
+        self.press = None;
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    fn close_picker(&mut self) {
+        self.drop_card();
+        if self.picker.take().is_some() {
+            self.press = None;
+            self.update_layout();
+            self.damage = Damage::Full;
+        }
+    }
+
+    /// Puts `city` on the world clock (a city already on it is only shown) and closes the
+    /// picker; with `keyboard`, the city's card takes the keyboard.
+    fn add_city(&mut self, city: &'static City, keyboard: bool) {
+        let known = self
+            .data
+            .world_clocks
+            .iter()
+            .find(|clock| clock.city == city.name_en)
+            .map(|clock| clock.id);
+        let id = known.unwrap_or_else(|| {
+            let id = self.data.new_id();
+            self.data.world_clocks.push(WorldClock {
+                id,
+                city: city.name_en.to_string(),
+                zone: city.zone.to_string(),
+            });
+            id
+        });
+        if known.is_none() {
+            self.save();
+        }
+        self.drop_card();
+        self.picker = None;
+        self.press = None;
+        self.update_layout();
+        if keyboard {
+            self.state.keyboard_focus = Some(Hit::World(WorldHit::Row(id)));
+        }
+        self.reveal_card(Hit::World(WorldHit::Row(id)));
+        self.damage = Damage::Full;
+    }
+
+    /// Takes a city off the world clock; the keyboard goes on to the next one.
+    fn remove_city(&mut self, id: ItemId) {
+        let Some(at) = self
+            .data
+            .world_clocks
+            .iter()
+            .position(|clock| clock.id == id)
+        else {
+            return;
+        };
+        self.data.world_clocks.remove(at);
+        if let Some(Hit::World(WorldHit::Row(focused) | WorldHit::Remove(focused))) =
+            self.state.keyboard_focus
+            && focused == id
+        {
+            let left = &self.data.world_clocks;
+            self.state.keyboard_focus = left
+                .get(at.min(left.len().saturating_sub(1)))
+                .map(|clock| Hit::World(WorldHit::Row(clock.id)));
+        }
+        self.save();
+        self.update_layout();
+        self.damage = Damage::Full;
+    }
+
+    /// Scrolls the timers or the cities just enough to show the card of `hit`.
+    fn reveal_card(&mut self, hit: Hit) {
+        let s = self.layout.scale;
+        match hit {
+            Hit::Timer(TimerHit::Primary(id) | TimerHit::Secondary(id) | TimerHit::Row(id)) => {
+                let Some(list) = self.layout.timers.as_ref() else {
+                    return;
+                };
+                let Some(row) = list.row(id) else {
+                    return;
+                };
+                let scroll = list.scroll_showing(row.rect, self.timers_scroll, s);
+                if scroll != self.timers_scroll {
+                    self.timers_scroll = scroll;
+                    self.update_layout();
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            Hit::World(WorldHit::Row(id) | WorldHit::Remove(id)) => {
+                let Some(list) = self.layout.world.as_ref() else {
+                    return;
+                };
+                let Some(row) = list.row(id) else {
+                    return;
+                };
+                let scroll = list.scroll_showing(row.rect, self.world_scroll, s);
+                if scroll != self.world_scroll {
+                    self.world_scroll = scroll;
+                    self.update_layout();
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The character of a text field of the composer nearest to `x`.
+    fn composer_index(&mut self, field: ComposerField, x: f32) -> Option<usize> {
+        let s = self.layout.scale;
+        let rect = ComposerLayout::text_rect(self.layout.timers.as_ref()?.composer.field(field), s);
+        let style = Scene::clock_field_style(
+            field == ComposerField::Duration,
+            &Scene::palette(&self.state),
+            s,
+        );
+        let text = self.composer.text_field(field)?;
+        Some(text.index_at(self.scene.text(), rect, x, &style))
+    }
+
+    /// The character of the city picker's search nearest to `x`.
+    fn search_index(&mut self, x: f32) -> Option<usize> {
+        let s = self.layout.scale;
+        let rect = self.layout.world.as_ref()?.picker.as_ref()?.search_text(s);
+        let style = Scene::clock_field_style(false, &Scene::palette(&self.state), s);
+        let text = &self.picker.as_ref()?.query;
+        Some(text.index_at(self.scene.text(), rect, x, &style))
+    }
+
+    /// A press on a text field of the composer: the caret goes there (a double click picks
+    /// the word), and a drag selects.
+    fn composer_pressed(&mut self, field: ComposerField, x: f32, mods: WinModifiers, double: bool) {
+        let index = self.composer_index(field, x);
+        self.state.keyboard_focus = Some(Hit::Timer(TimerHit::Composer(field)));
+        if let (Some(text), Some(index)) = (self.composer.text_field_mut(field), index) {
+            if double {
+                text.select_word(index);
+            } else {
+                text.move_to(index, mods.shift);
+            }
+        }
+        self.press = Some(Press::ComposerText(field));
+        self.damage = Damage::Full;
+    }
+
+    /// A press on the picker's search field.
+    fn search_pressed(&mut self, x: f32, mods: WinModifiers, double: bool) {
+        let index = self.search_index(x);
+        if let (Some(picker), Some(index)) = (self.picker.as_mut(), index) {
+            if double {
+                picker.query.select_word(index);
+            } else {
+                picker.query.move_to(index, mods.shift);
+            }
+        }
+        self.press = Some(Press::SearchText);
+        self.damage.mark(Damage::Pane);
+    }
+
+    /// What a key or a character did in the city picker.
+    fn picker_outcome(&mut self, outcome: PickerOutcome, keyboard: bool) {
+        match outcome {
+            PickerOutcome::Kept => {}
+            PickerOutcome::Redraw => {
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            PickerOutcome::Moved => {
+                // The highlighted city comes into sight.
+                let s = self.layout.scale;
+                let card = self
+                    .layout
+                    .world
+                    .as_ref()
+                    .and_then(|world| world.picker.as_ref());
+                if let (Some(picker), Some(card)) = (self.picker.as_mut(), card) {
+                    picker.scroll = card.scroll_showing(picker.highlighted, picker.scroll, s);
+                }
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            PickerOutcome::Close => self.close_picker(),
+            PickerOutcome::Add(city) => self.add_city(city, keyboard),
         }
     }
 
@@ -1723,18 +2981,57 @@ impl CalendarApp {
                     self.damage.mark(Damage::Pane);
                 }
             }
+            Some(Press::ComposerText(field)) => {
+                if let Some(index) = self.composer_index(field, x)
+                    && let Some(text) = self.composer.text_field_mut(field)
+                    && text.move_to(index, true)
+                {
+                    self.damage.mark(Damage::Pane);
+                }
+            }
+            Some(Press::SearchText) => {
+                if let Some(index) = self.search_index(x)
+                    && let Some(picker) = self.picker.as_mut()
+                    && picker.query.move_to(index, true)
+                {
+                    self.damage.mark(Damage::Pane);
+                }
+            }
             Some(Press::Switch) if self.switch.drag(x, switch::TRAVEL * s, s) => {
-                self.damage.mark(Damage::Pane);
+                self.mark_switch(self.switch.control);
+            }
+            Some(Press::Card {
+                x: from_x,
+                y: from_y,
+            }) => {
+                let far = (x - from_x).abs().max((y - from_y).abs()) > DRAG_SLOP * s;
+                if self.card_drag.is_some() || far {
+                    self.drag_card(x - from_x, y - from_y);
+                }
             }
             _ => {}
         }
-        if self.state.drag.is_none() && self.state.time_drag.is_none() {
+        // A card carried over the page hovers nothing under it.
+        if self.state.drag.is_none() && self.state.time_drag.is_none() && self.card_drag.is_none() {
             let hover = self.layout.hit(x, y);
             self.set_hovered(hover);
+            // In the picker, the city under the pointer is the one Enter adds.
+            if let (Some(Hit::World(WorldHit::Result(index))), Some(picker)) =
+                (hover, self.picker.as_mut())
+                && picker.highlighted != index
+            {
+                picker.highlighted = index;
+                self.damage.mark(Damage::Pane);
+            }
         }
+        let covered = self.on_card(x, y);
         let lights = &mut self.state.lights.state;
-        let changed =
-            lights.on_pointer_move(&self.layout.lights, x, y) | lights.on_alt_changed(mods.alt);
+        let pointed = if covered {
+            lights.on_pointer_leave()
+        } else {
+            lights.on_pointer_move(&self.layout.lights, x, y)
+        };
+        let changed = pointed | lights.on_alt_changed(mods.alt);
         self.lights_changed(changed);
     }
 
@@ -1758,14 +3055,30 @@ impl CalendarApp {
         let double = double && hit == self.last_press;
         self.last_press = hit;
         let timeline_view = self.layout.timeline.is_some();
-        let changed = self
-            .state
-            .lights
-            .state
-            .on_pointer_down(&self.layout.lights, x, y);
-        self.lights_changed(changed);
+        // A card carried over the window's buttons covers them.
+        if !self.on_card(x, y) {
+            let changed = self
+                .state
+                .lights
+                .state
+                .on_pointer_down(&self.layout.lights, x, y);
+            self.lights_changed(changed);
+        }
         if self.state.keyboard_focus.take().is_some() {
             self.damage = Damage::Full;
+        }
+        // Between its controls, the open card can be picked up and moved.
+        if matches!(
+            hit,
+            Some(
+                Hit::Editor(EditorHit::Card)
+                    | Hit::Alarm(AlarmHit::Card)
+                    | Hit::World(WorldHit::Card)
+            )
+        ) {
+            self.press = Some(Press::Card { x, y });
+            ask.capture = true;
+            return ask;
         }
         if self.editor.is_some() {
             match hit {
@@ -1781,23 +3094,35 @@ impl CalendarApp {
         }
         if self.alarm_editor.is_some() {
             match hit {
-                Some(Hit::Alarm(
-                    target @ (AlarmHit::Field(_) | AlarmHit::Previous(_) | AlarmHit::Card),
-                )) => ask.capture = self.alarm_editor_pressed(target, x, mods, double),
+                Some(Hit::Alarm(target @ (AlarmHit::Field(_) | AlarmHit::Previous(_)))) => {
+                    ask.capture = self.alarm_editor_pressed(target, x, mods, double)
+                }
                 // The second press of the double click that opened the editor.
                 _ if double => {}
                 _ => self.dismiss_alarm_editor(),
             }
             return ask;
         }
-        self.state.pressed = hit;
-        if hit.is_some() {
-            self.damage.mark(if in_sidebar(hit) {
-                Damage::Sidebar
-            } else {
-                Damage::Pane
-            });
+        if self.picker.is_some() {
+            match hit {
+                Some(Hit::World(WorldHit::Search)) => {
+                    self.search_pressed(x, mods, double);
+                    ask.capture = true;
+                }
+                Some(target @ Hit::World(WorldHit::Result(_))) => {
+                    self.state.pressed = Some(target);
+                    self.press = Some(Press::Control(target));
+                    self.damage.mark(Damage::Pane);
+                }
+                // The second press of the double click that opened the picker.
+                _ if double => {}
+                // A click outside only puts the picker away.
+                _ => self.close_picker(),
+            }
+            return ask;
         }
+        self.state.pressed = hit;
+        self.mark_hit(hit);
         match hit {
             // The sidebar and the days select on press, as on macOS.
             Some(Hit::Section(section)) => self.show_section(section),
@@ -1836,6 +3161,12 @@ impl CalendarApp {
                     x,
                     y,
                 });
+                ask.capture = true;
+            }
+            Some(Hit::Timer(TimerHit::Composer(
+                field @ (ComposerField::Duration | ComposerField::Label),
+            ))) => {
+                self.composer_pressed(field, x, mods, double);
                 ask.capture = true;
             }
             Some(hit) => {
@@ -1886,8 +3217,9 @@ impl CalendarApp {
             self.press = Some(Press::Control(Hit::Editor(target)));
             false
         };
+        let card = self.open_card();
         self.update_layout();
-        self.damage.mark(Damage::Pane);
+        self.repaint_card(card);
         capture
     }
 
@@ -1900,11 +3232,7 @@ impl CalendarApp {
             self.damage.mark(Damage::Pane);
         }
         if let Some(was) = self.state.pressed.take() {
-            self.damage.mark(if in_sidebar(Some(was)) {
-                Damage::Sidebar
-            } else {
-                Damage::Pane
-            });
+            self.mark_hit(Some(was));
         }
         let hit = self.layout.hit(x, y);
         match press {
@@ -1948,7 +3276,13 @@ impl CalendarApp {
                     None => self.open_event(event, start, day),
                 }
             }
-            Some(Press::Text(_) | Press::AlarmText(_)) => ask.release = true,
+            Some(
+                Press::Text(_) | Press::AlarmText(_) | Press::ComposerText(_) | Press::SearchText,
+            ) => ask.release = true,
+            Some(Press::Card { .. }) => {
+                ask.release = true;
+                self.drop_card();
+            }
             Some(Press::Switch) if self.switch.control == Some(Toggle::Snooze) => {
                 ask.release = true;
                 let decided = self.switch.release();
@@ -2001,6 +3335,7 @@ impl CalendarApp {
     /// The pointer was taken away mid-press (another window, Alt+Tab).
     fn press_cancelled(&mut self) {
         self.press = None;
+        self.drop_card();
         self.switch.cancel();
         self.state.nav.pressed = None;
         let dragged = self.state.drag.take().is_some() | self.state.time_drag.take().is_some();
@@ -2018,9 +3353,12 @@ impl CalendarApp {
         if self.state.drag.is_some() || self.state.time_drag.is_some() || delta == 0.0 {
             return;
         }
-        if self.section == Section::Alarms {
-            self.alarms_wheel(x, y, delta, sideways);
-            return;
+        match self.section {
+            Section::Alarms => return self.alarms_wheel(x, y, delta, sideways),
+            Section::Timer | Section::Stopwatch | Section::WorldClock => {
+                return self.clocks_wheel(x, y, delta, sideways);
+            }
+            Section::Calendar => {}
         }
         if self.editor.is_some() {
             // Over a date, a time or a chooser, the wheel steps it.
@@ -2107,6 +3445,105 @@ impl CalendarApp {
         }
     }
 
+    /// The wheel in the Timer, Stopwatch and World Clock sections: it scrolls the list under
+    /// the pointer; over the timer's duration a notch is a minute more or less.
+    fn clocks_wheel(&mut self, x: f32, y: f32, delta: f32, sideways: bool) {
+        if sideways {
+            return;
+        }
+        let by = -delta * WHEEL_STEP;
+        if let Some(picker) = self.picker.as_mut() {
+            let card = self
+                .layout
+                .world
+                .as_ref()
+                .and_then(|world| world.picker.as_ref())
+                .filter(|card| card.list.contains(x, y));
+            if let Some(card) = card
+                && scroll_by(&mut picker.scroll, by, card.max_scroll)
+            {
+                self.update_layout();
+                self.damage.mark(Damage::Pane);
+            }
+            return;
+        }
+        let duration = Some(Hit::Timer(TimerHit::Composer(ComposerField::Duration)));
+        if self.section == Section::Timer && self.layout.hit(x, y) == duration {
+            // A touchpad's small steps add up to a notch.
+            self.wheel += delta;
+            if self.wheel.abs() >= 1.0 {
+                self.composer.step(self.wheel > 0.0);
+                self.wheel = 0.0;
+                self.damage.mark(Damage::Pane);
+            }
+            return;
+        }
+        if self
+            .clock_list()
+            .is_some_and(|(area, _)| area.contains(x, y))
+        {
+            self.scroll_clock_list(by);
+        }
+    }
+
+    /// The list the Timer, Stopwatch or World Clock section scrolls: where it is (pixels) and
+    /// how far it can scroll (DIPs).
+    fn clock_list(&self) -> Option<(RectF, f32)> {
+        match self.section {
+            Section::Timer => self
+                .layout
+                .timers
+                .as_ref()
+                .map(|list| (list.area, list.max_scroll)),
+            Section::Stopwatch => self
+                .layout
+                .stopwatch
+                .as_ref()
+                .map(|watch| (watch.laps, watch.max_scroll)),
+            Section::WorldClock => self
+                .layout
+                .world
+                .as_ref()
+                .map(|list| (list.area, list.max_scroll)),
+            _ => None,
+        }
+    }
+
+    /// Scrolls the section's list by `by` DIPs.
+    fn scroll_clock_list(&mut self, by: f32) {
+        let Some((_, max)) = self.clock_list() else {
+            return;
+        };
+        let scroll = match self.section {
+            Section::Timer => &mut self.timers_scroll,
+            Section::Stopwatch => &mut self.laps_scroll,
+            Section::WorldClock => &mut self.world_scroll,
+            _ => return,
+        };
+        if scroll_by(scroll, by, max) {
+            self.update_layout();
+            self.damage.mark(Damage::Pane);
+        }
+    }
+
+    /// Page Up and Page Down scroll the section's list by what shows of it, Home and End to
+    /// its ends; up and down by a line where they do not move the keyboard.
+    fn page_clock_list(&mut self, key: u16) {
+        let Some((area, max)) = self.clock_list() else {
+            return;
+        };
+        let page = (area.height / self.layout.scale - LAP_H).max(LAP_H);
+        let by = match key {
+            vk::PAGE_UP => -page,
+            vk::PAGE_DOWN => page,
+            vk::HOME => -max,
+            vk::END => max,
+            vk::UP => -LAP_H,
+            _ => LAP_H,
+        };
+        self.scroll_clock_list(by);
+    }
+
     /// Tab's next (or previous) stop among the window's controls.
     fn focus_step(&mut self, back: bool) {
         let order = self.layout.focus_order();
@@ -2129,6 +3566,10 @@ impl CalendarApp {
         if let Hit::Alarm(AlarmHit::Row(id) | AlarmHit::Switch(id)) = order[next] {
             let row = self.layout.rect_of(Hit::Alarm(AlarmHit::Row(id)));
             self.reveal_alarm(row);
+        }
+        // So does a timer or a city.
+        if matches!(order[next], Hit::Timer(_) | Hit::World(_)) {
+            self.reveal_card(order[next]);
         }
         // An event scrolled out of the hours comes into them.
         if let Hit::Block { event, start, .. } = order[next] {
@@ -2160,6 +3601,7 @@ impl CalendarApp {
     }
 
     fn key(&mut self, key: u16, mods: WinModifiers) {
+        self.kick_from_keyboard(key);
         if self.editor.is_some() {
             // The editor takes every key while it is open.
             self.with_editor(|editor, clipboard| editor.key(key, mods, clipboard));
@@ -2169,9 +3611,22 @@ impl CalendarApp {
             self.with_alarm_editor(|editor, clipboard| editor.key(key, mods, clipboard));
             return;
         }
-        if self.section == Section::Alarms {
-            self.alarms_key(key, mods);
+        if self.picker.is_some() {
+            // The picker takes every key while it is open; Tab stays in its search.
+            if key != vk::TAB
+                && let Some(picker) = self.picker.as_mut()
+            {
+                let outcome = picker.key(key, mods, &mut self.clipboard);
+                self.picker_outcome(outcome, true);
+            }
             return;
+        }
+        match self.section {
+            Section::Alarms => return self.alarms_key(key, mods),
+            Section::Timer => return self.timers_key(key, mods),
+            Section::Stopwatch => return self.stopwatch_key(key, mods),
+            Section::WorldClock => return self.world_key(key, mods),
+            Section::Calendar => {}
         }
         let selected = self.state.selected;
         match key {
@@ -2234,6 +3689,178 @@ impl CalendarApp {
         }
     }
 
+    /// A button pressed from the keyboard (Space, or Enter on a focused control) bounces, as a
+    /// click would swell it.
+    fn kick_from_keyboard(&mut self, key: u16) {
+        if key != vk::SPACE && key != vk::ENTER {
+            return;
+        }
+        let hit = if let Some(open) = &self.editor {
+            let field = open.editor.focus;
+            (key == vk::SPACE && open.editor.text_field(field).is_none())
+                .then_some(Hit::Editor(EditorHit::Field(field)))
+        } else if let Some(editor) = &self.alarm_editor {
+            let field = editor.focus;
+            (key == vk::SPACE && editor.text_field(field).is_none())
+                .then_some(Hit::Alarm(AlarmHit::Field(field)))
+        } else {
+            // A button that bounces as it turns something on or off bounces once, as it acts.
+            self.state.keyboard_focus.filter(|&hit| !bounces(hit))
+        };
+        if let Some(hit) = hit.filter(|&hit| animates(hit)) {
+            self.buttons.kick(button_key(hit));
+        }
+    }
+
+    /// What to repaint while `hit`'s button moves: the button with room for its swell, its
+    /// shadow and the surroundings its glass bends in. On an editor's card that is only part of
+    /// the card, whose own pane of glass the scene keeps and copies back.
+    fn button_area(&self, hit: Hit) -> Option<RectF> {
+        let rect = match hit {
+            Hit::Editor(EditorHit::Field(field)) => self.layout.editor.as_ref()?.field(field)?,
+            Hit::Alarm(AlarmHit::Field(field)) => {
+                self.layout.alarms.as_ref()?.editor.as_ref()?.field(field)?
+            }
+            _ => self.layout.rect_of(hit)?,
+        };
+        Some(inflate(rect, 20.0 * self.layout.scale))
+    }
+
+    /// Whether anything moves under the cards (a glide, a fade, a slide, a zoom, a card growing
+    /// open): then the open card's pane of glass is drawn afresh, not copied back.
+    fn backdrop_moves(&self) -> bool {
+        self.card_pop.is_some()
+            || self.selection.is_moving()
+            || self.mini_selection.is_moving()
+            || !self.fades.is_empty()
+            || self.mini_slide.is_some()
+            || self.slide.is_some()
+            || self.zoom.is_some()
+    }
+
+    /// Starts `rect` of the window, as it is now, fading out over what replaces it (in place of
+    /// a fade of the same kind still running).
+    fn begin_fade(&mut self, kind: FadeKind, rect: RectF) {
+        self.fades.retain(|fade| fade.kind != kind);
+        let Some((pixels, region)) = self.snapshot_of(rect) else {
+            return;
+        };
+        self.fades.push(Fade {
+            kind,
+            pixels,
+            region,
+            progress: 0.0,
+            velocity: 0.0,
+            last: None,
+        });
+    }
+
+    /// The frame's pixels inside `rect`, when the frame has been drawn.
+    fn snapshot_of(&self, rect: RectF) -> Option<(Vec<u32>, Region)> {
+        let (w, h, _) = self.size;
+        let (w, h) = (w as usize, h as usize);
+        if self.frame.len() != w * h || w == 0 {
+            return None;
+        }
+        let x0 = (rect.x.floor().max(0.0) as usize).min(w);
+        let y0 = (rect.y.floor().max(0.0) as usize).min(h);
+        let x1 = (rect.right().ceil().max(0.0) as usize).min(w);
+        let y1 = (rect.bottom().ceil().max(0.0) as usize).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
+        for row in y0..y1 {
+            pixels.extend_from_slice(&self.frame[row * w + x0..row * w + x1]);
+        }
+        Some((pixels, (x0, y0, x1 - x0, y1 - y0)))
+    }
+
+    /// The selected day's tile and circle glide to the day selected; the fades run out.
+    fn step_marks(&mut self, now: Instant) {
+        let s = self.layout.scale;
+        let selected = self.state.selected;
+        let calendar = self.section == Section::Calendar;
+        let month = (calendar && self.state.view == CalendarView::Month && self.slide.is_none())
+            .then(|| self.layout.cell(selected))
+            .flatten()
+            .map(|cell| (selected, inset_rect(cell, (2.0 * s).round())));
+        let mini = (calendar && self.mini_slide.is_none())
+            .then(|| {
+                self.layout
+                    .mini
+                    .days
+                    .iter()
+                    .find(|(day, _)| *day == selected)
+            })
+            .flatten()
+            .map(|&(day, cell)| (day, mini_circle(cell, s)));
+        for (glide, mark) in [
+            (&mut self.selection, month),
+            (&mut self.mini_selection, mini),
+        ] {
+            let before = glide.drawn();
+            glide.aim(mark);
+            if glide.step(now) {
+                for rect in [before, glide.drawn()].into_iter().flatten() {
+                    let rect = inflate(rect, 2.0 * s);
+                    self.area = Some(self.area.map_or(rect, |area| union(area, rect)));
+                }
+            }
+        }
+        if !self.fades.is_empty() {
+            for fade in &mut self.fades {
+                // What it fades over is drawn already: only the fade is laid again.
+                let rect = fade.rect();
+                self.overlay = Some(self.overlay.map_or(rect, |area| union(area, rect)));
+                let _ = fade.step(now);
+            }
+            self.fades
+                .retain(|fade| (1.0 - fade.progress).abs() > 0.002 || fade.velocity.abs() > 0.02);
+        }
+    }
+
+    /// Adds `rect` to what is repainted next.
+    fn damage_area(&mut self, rect: RectF) {
+        self.area = Some(self.area.map_or(rect, |area| union(area, rect)));
+    }
+
+    /// Adds `rect` to what is shown again next, where only what moves over the page changed:
+    /// it is laid over the page as drawn.
+    fn compose_area(&mut self, rect: RectF) {
+        self.overlay = Some(self.overlay.map_or(rect, |area| union(area, rect)));
+    }
+
+    /// The strip of the sidebar its gliding pills cover, `before` and `after` a step; `None`
+    /// while the selection has no place yet.
+    fn pill_band(&self, before: SidebarMotion, after: SidebarMotion) -> Option<RectF> {
+        let model = self.layout.section_rows.first()?.rect;
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        for motion in [before, after] {
+            let selection = motion.selection_y?;
+            let hover = (motion.hover_alpha > 0.0).then_some(motion.hover_y);
+            for y in std::iter::once(selection).chain(hover) {
+                (top, bottom) = (top.min(y), bottom.max(y));
+            }
+        }
+        // A label turns white as a pill covers any of its row: the rows a pill touches are
+        // drawn whole.
+        let half = model.height * 1.5 + 2.0 * self.layout.scale;
+        Some(RectF::new(
+            0.0,
+            top - half,
+            self.layout.pane.x,
+            bottom - top + 2.0 * half,
+        ))
+    }
+
+    /// The window right of the sidebar, as `Damage::Pane` repaints it.
+    fn pane_rect(&self) -> RectF {
+        let (w, h, _) = self.size;
+        let x = self.layout.pane.x.floor().max(0.0);
+        RectF::new(x, 0.0, (w as f32 - x).max(0.0), h as f32)
+    }
+
     /// A key in the Alarms section, with no editor open.
     fn alarms_key(&mut self, key: u16, mods: WinModifiers) {
         let focus = self.state.keyboard_focus;
@@ -2285,9 +3912,162 @@ impl CalendarApp {
         }
     }
 
+    /// A key in the Timer section. In the duration or the name, the field takes it; Enter
+    /// starts the timer, and up and down step the duration by a minute.
+    fn timers_key(&mut self, key: u16, mods: WinModifiers) {
+        let focus = self.state.keyboard_focus;
+        if let Some(Hit::Timer(TimerHit::Composer(
+            field @ (ComposerField::Duration | ComposerField::Label),
+        ))) = focus
+        {
+            match key {
+                vk::TAB => self.focus_step(mods.shift),
+                vk::ESCAPE => {
+                    self.state.keyboard_focus = None;
+                    self.damage = Damage::Full;
+                }
+                vk::ENTER => self.start_composed(),
+                vk::UP | vk::DOWN if field == ComposerField::Duration => {
+                    self.composer.step(key == vk::UP);
+                    self.damage.mark(Damage::Pane);
+                }
+                _ => {
+                    if self.composer.key(field, key, mods, &mut self.clipboard)
+                        != FieldEvent::Ignored
+                    {
+                        self.damage.mark(Damage::Pane);
+                    }
+                }
+            }
+            return;
+        }
+        let focused_timer = match focus {
+            Some(Hit::Timer(TimerHit::Primary(id) | TimerHit::Row(id))) => Some((id, false)),
+            Some(Hit::Timer(TimerHit::Secondary(id))) => Some((id, true)),
+            _ => None,
+        };
+        match key {
+            vk::TAB => self.focus_step(mods.shift),
+            vk::ESCAPE if self.state.keyboard_focus.take().is_some() => {
+                self.damage = Damage::Full;
+            }
+            vk::ENTER | vk::SPACE => match focus {
+                Some(hit) => self.activate(hit),
+                None if key == vk::ENTER => self.focus_composer(),
+                None => {}
+            },
+            vk::DELETE | vk::BACKSPACE => {
+                if let Some((id, _)) = focused_timer {
+                    self.delete_timer(id);
+                }
+            }
+            // Up and down go from timer to timer, on the same button.
+            vk::UP | vk::DOWN => {
+                let rows: Vec<ItemId> = self.data.timers.iter().map(|timer| timer.id).collect();
+                let at = focused_timer.map(|(id, _)| id);
+                if let Some(next) = next_row(&rows, at, key == vk::DOWN) {
+                    let hit = Hit::Timer(if focused_timer.is_some_and(|(_, other)| other) {
+                        TimerHit::Secondary(next)
+                    } else {
+                        TimerHit::Primary(next)
+                    });
+                    self.state.keyboard_focus = Some(hit);
+                    self.reveal_card(hit);
+                    self.damage = Damage::Full;
+                }
+            }
+            vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => self.page_clock_list(key),
+            KEY_N if mods.ctrl => self.focus_composer(),
+            _ => {}
+        }
+    }
+
+    /// A key in the Stopwatch section: Space (or Enter) starts and stops it, L marks a lap,
+    /// Delete resets it once stopped; up and down scroll the laps.
+    fn stopwatch_key(&mut self, key: u16, mods: WinModifiers) {
+        let focus = self.state.keyboard_focus;
+        let running = self.data.stopwatch.is_running();
+        match key {
+            vk::TAB => self.focus_step(mods.shift),
+            vk::ESCAPE if self.state.keyboard_focus.take().is_some() => {
+                self.damage = Damage::Full;
+            }
+            vk::ENTER | vk::SPACE => {
+                self.activate(focus.unwrap_or(Hit::Stopwatch(StopwatchHit::Right)));
+            }
+            KEY_L if running && !mods.ctrl && !mods.alt => {
+                self.stopwatch_activate(StopwatchHit::Left);
+            }
+            vk::DELETE | vk::BACKSPACE if !running && has_current_lap(&self.data.stopwatch) => {
+                self.stopwatch_activate(StopwatchHit::Left);
+            }
+            vk::UP | vk::DOWN | vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => {
+                self.page_clock_list(key);
+            }
+            _ => {}
+        }
+    }
+
+    /// A key in the World Clock section: up and down go from city to city, Delete takes one
+    /// away, Enter or Ctrl+N finds one to add.
+    fn world_key(&mut self, key: u16, mods: WinModifiers) {
+        let focus = self.state.keyboard_focus;
+        let focused_city = match focus {
+            Some(Hit::World(WorldHit::Row(id) | WorldHit::Remove(id))) => Some(id),
+            _ => None,
+        };
+        match key {
+            vk::TAB => self.focus_step(mods.shift),
+            vk::ESCAPE if self.state.keyboard_focus.take().is_some() => {
+                self.damage = Damage::Full;
+            }
+            vk::ENTER | vk::SPACE => match focus {
+                Some(Hit::World(WorldHit::Row(_))) => {}
+                Some(hit) => self.activate(hit),
+                None if key == vk::ENTER => self.open_picker(),
+                None => {}
+            },
+            vk::DELETE | vk::BACKSPACE => {
+                if let Some(id) = focused_city {
+                    self.remove_city(id);
+                }
+            }
+            vk::UP | vk::DOWN => {
+                let rows: Vec<ItemId> = self
+                    .data
+                    .world_clocks
+                    .iter()
+                    .map(|clock| clock.id)
+                    .collect();
+                if let Some(next) = next_row(&rows, focused_city, key == vk::DOWN) {
+                    let hit = Hit::World(WorldHit::Row(next));
+                    self.state.keyboard_focus = Some(hit);
+                    self.reveal_card(hit);
+                    self.damage = Damage::Full;
+                }
+            }
+            vk::PAGE_UP | vk::PAGE_DOWN | vk::HOME | vk::END => self.page_clock_list(key),
+            KEY_N if mods.ctrl => self.open_picker(),
+            _ => {}
+        }
+    }
+
     fn typed(&mut self, ch: char) {
         if self.alarm_editor.is_some() {
             self.with_alarm_editor(|editor, _| editor.char(ch));
+            return;
+        }
+        if let Some(picker) = self.picker.as_mut() {
+            let outcome = picker.char(ch);
+            self.picker_outcome(outcome, true);
+            return;
+        }
+        if self.section == Section::Timer {
+            if let Some(Hit::Timer(TimerHit::Composer(field))) = self.state.keyboard_focus
+                && self.composer.char(field, ch) != FieldEvent::Ignored
+            {
+                self.damage.mark(Damage::Pane);
+            }
             return;
         }
         self.with_editor(|editor, _| editor.char(ch));
@@ -2295,8 +4075,12 @@ impl CalendarApp {
 
     fn resize(&mut self, size: (u32, u32, f32)) {
         self.size = size;
-        // The leaving page was laid out for the old size.
+        // The leaving page was laid out for the old size, as was a card on its way.
         self.slide = None;
+        self.card_pop = None;
+        self.card_drag = None;
+        self.scene.let_card_page_go();
+        self.mini_slide = None;
         self.refresh();
         self.sidebar.snap(&self.layout);
         self.state.sidebar = self.sidebar.motion();
@@ -2328,6 +4112,8 @@ impl CalendarApp {
             self.damage.mark(Damage::Lights);
         }
         self.lights_tick = self.lights_anim.is_animating().then_some(now);
+        // The switch lets go of its control as it comes to rest: its last frame repaints it too.
+        let moving = self.switch.control;
         let on = match self.switch.control {
             Some(Toggle::AllDay) => self.editor.as_ref().map(|open| open.editor.all_day),
             Some(Toggle::Snooze) => self.alarm_editor.as_ref().map(|editor| editor.snooze),
@@ -2338,11 +4124,16 @@ impl CalendarApp {
             None => None,
         };
         if self.switch.step(now, on) {
-            self.damage.mark(Damage::Pane);
+            self.mark_switch(moving);
         }
         self.state.switch_motion = self.switch.motion();
+        let before = self.sidebar.motion();
         if self.sidebar.step(now, &self.layout) {
-            self.damage.mark(Damage::Sidebar);
+            // Only the strip the pills glide over is drawn again, not the whole sidebar.
+            match self.pill_band(before, self.sidebar.motion()) {
+                Some(band) => self.damage_area(band),
+                None => self.damage.mark(Damage::Sidebar),
+            }
         }
         self.state.sidebar = self.sidebar.motion();
         if let Some(slide) = &mut self.slide {
@@ -2355,7 +4146,209 @@ impl CalendarApp {
             if !zoom.step(now) {
                 self.zoom = None;
             }
+            // The new page under it is drawn: only the old one moves.
+            self.compose_area(self.pane_rect());
+        }
+        self.step_buttons(now);
+        if let Some(slide) = &mut self.mini_slide {
+            let moving = ease_to_one(
+                &mut slide.progress,
+                &mut slide.velocity,
+                &mut slide.last,
+                now,
+                SlideState::STIFFNESS,
+            );
+            if !moving {
+                self.mini_slide = None;
+            }
+            self.damage_area(inflate(mini_bounds(&self.layout.mini), 4.0));
+        }
+        self.step_marks(now);
+        if let Some(pop) = &mut self.card_pop {
+            let s = self.layout.scale;
+            let before = pop.bounds(s);
+            let moving = pop.step(now);
+            let area = union(before, pop.bounds(s));
+            let (veiled, opening) = (pop.veil.is_some(), pop.opening);
+            // The page under it stays as drawn: only the card (and its veil) moves over it.
+            let reach = if veiled {
+                union(self.pane_rect(), area)
+            } else {
+                area
+            };
+            self.compose_area(reach);
+            if !moving {
+                self.card_pop = None;
+                // Open, the editor itself is drawn into the page.
+                if opening && veiled {
+                    self.damage.mark(Damage::Pane);
+                } else if opening {
+                    self.damage_area(area);
+                }
+            }
+        }
+    }
+
+    /// The buttons' springs and the view switcher's pill: they follow the pointer, and only
+    /// what moves is repainted.
+    /// Aims the buttons' springs at what is under the pointer and what is held.
+    fn sync_buttons(&mut self) {
+        let hovered = self
+            .state
+            .hovered
+            .filter(|&hit| animates(hit))
+            .map(button_key);
+        let pressed = self
+            .state
+            .pressed
+            .filter(|&hit| animates(hit))
+            .map(button_key)
+            .filter(|&hit| hovered == Some(hit));
+        self.buttons.set_hovered(hovered);
+        self.buttons.set_pressed(pressed);
+    }
+
+    /// Marks what changes when the pointer comes onto or leaves `hit`, or presses or lets go
+    /// of it. A button on springs repaints itself as they move, so it only sets them off.
+    fn mark_hit(&mut self, hit: Option<Hit>) {
+        let Some(hit) = hit else {
+            return;
+        };
+        if animates(hit) {
+            self.sync_buttons();
+            return;
+        }
+        // On the open editor's card, only the card changes (a field's well, the focus).
+        let on_card = match hit {
+            Hit::Editor(_) => self.editor.is_some(),
+            Hit::Alarm(AlarmHit::Field(_) | AlarmHit::Previous(_) | AlarmHit::Card) => {
+                self.alarm_editor.is_some()
+            }
+            _ => false,
+        };
+        if on_card {
+            self.repaint_card(self.open_card());
+            return;
+        }
+        self.damage.mark(if in_sidebar(Some(hit)) {
+            Damage::Sidebar
+        } else {
+            Damage::Pane
+        });
+    }
+
+    /// The card open over the window, whichever it is: the event editor's, the alarm editor's or
+    /// the city picker's.
+    fn open_card(&self) -> Option<RectF> {
+        self.layout.card()
+    }
+
+    /// Whether `(x, y)` is on the open card.
+    fn on_card(&self, x: f32, y: f32) -> bool {
+        self.open_card().is_some_and(|card| card.contains(x, y))
+    }
+
+    /// `draw`, a part of the window to be drawn afresh, with all of the open card when the card
+    /// reaches over the sidebar and `draw` touches it. The pane and the sidebar are repainted
+    /// apart, and half a card's glass cannot see what lies under the other half.
+    fn with_card_over_sidebar(&self, draw: ScreenRect) -> ScreenRect {
+        // On its way, or carried, it is not in the page.
+        let resting = self.card_pop.is_none() && self.card_drag.is_none();
+        let Some(card) = self.open_card().filter(|_| resting) else {
+            return draw;
+        };
+        let reach = inflate(card, CARD_REACH * self.layout.scale);
+        let touched = intersect(rect_f(draw), reach);
+        if reach.x >= self.layout.pane.x || touched.width <= 0.0 || touched.height <= 0.0 {
+            return draw;
+        }
+        let (w, h, _) = self.size;
+        screen_rect(reach, w as i32, h as i32).map_or(draw, |reach| union_screen(draw, reach))
+    }
+
+    /// Whether `draw` is only part of the open card, with nothing moving under it: the scene
+    /// copies the card's glass back there, whatever the card is over.
+    fn within_card(&self, draw: ScreenRect) -> bool {
+        let still = !self.backdrop_moves() && !self.sidebar.is_moving(&self.layout);
+        self.open_card().is_some_and(|card| {
+            let on_card = intersect(rect_f(draw), inset_rect(card, 1.0));
+            still && on_card == rect_f(draw)
+        })
+    }
+
+    /// Repaints what is on the open editor's card, which was `before` the change: its pane of
+    /// glass is copied back, not blurred again. A card that moved, grew or shrank repaints the
+    /// pane.
+    fn repaint_card(&mut self, before: Option<RectF>) {
+        match (before, self.open_card()) {
+            // Within its edge, so the scene sees part of the card and keeps its glass.
+            (Some(was), Some(card)) if was == card => self.damage_area(inset_rect(card, 1.0)),
+            (was, _) => {
+                self.damage.mark(Damage::Pane);
+                // What it no longer covers, over the sidebar too.
+                if let Some(was) = was {
+                    self.damage_area(inflate(was, CARD_REACH * self.layout.scale));
+                }
+            }
+        }
+    }
+
+    /// Marks the switch of `control`, which is moving: only around it.
+    fn mark_switch(&mut self, control: Option<Toggle>) {
+        let rect = match control {
+            Some(Toggle::AllDay) => self
+                .layout
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.field(EditorField::AllDay)),
+            Some(Toggle::Snooze) => self
+                .layout
+                .alarms
+                .as_ref()
+                .and_then(|alarms| alarms.editor.as_ref())
+                .and_then(|card| card.field(AlarmField::Snooze)),
+            Some(Toggle::Alarm(id)) => self.layout.rect_of(Hit::Alarm(AlarmHit::Switch(id))),
+            None => None,
+        };
+        match rect {
+            Some(rect) => self.damage_area(inflate(rect, 20.0 * self.layout.scale)),
+            None => self.damage.mark(Damage::Pane),
+        }
+    }
+
+    fn step_buttons(&mut self, now: Instant) {
+        self.sync_buttons();
+        // Each moving button repaints, the frame it comes to rest in too.
+        let (mut area, mut pane) = (None::<RectF>, false);
+        for hit in self.buttons.moving() {
+            match self.button_area(hit) {
+                Some(rect) => area = Some(area.map_or(rect, |area| union(area, rect))),
+                None => pane = true,
+            }
+        }
+        self.buttons.step(now);
+        if self.section == Section::Calendar {
+            let view = self.state.view;
+            if let Some(&(_, rect)) = self.layout.view_segments.iter().find(|(v, _)| *v == view) {
+                self.pill.aim(view, rect);
+            }
+            // Held, the pill turns liquid; a press on another view glides it there, liquid.
+            let held = self.state.pressed == Some(Hit::View(view))
+                && self.state.hovered == Some(Hit::View(view));
+            self.pill.set_held(held);
+        }
+        if self.pill.step(now) {
+            let track = inflate(self.layout.view_track, 16.0 * self.layout.scale);
+            area = Some(area.map_or(track, |area| union(area, track)));
+        }
+        if pane {
             self.damage.mark(Damage::Pane);
+        }
+        if let Some(area) = area {
+            self.damage_area(area);
+        }
+        if self.stopwatch_live() {
+            self.damage.mark(Damage::Live);
         }
     }
 
@@ -2363,20 +4356,30 @@ impl CalendarApp {
         !self.closing
             && !minimized
             && (self.switch.is_moving()
+                || self.buttons.is_moving()
+                || self.pill.is_moving()
+                || self.card_pop.is_some()
+                || self.selection.is_moving()
+                || self.mini_selection.is_moving()
+                || !self.fades.is_empty()
+                || self.mini_slide.is_some()
                 || self.sidebar.is_moving(&self.layout)
                 || self.lights_anim.is_animating()
                 || self.slide.is_some()
                 || self.zoom.is_some()
+                || self.stopwatch_live()
                 || self.needs_paint())
     }
 
     fn needs_paint(&self) -> bool {
-        self.present_failures < PRESENT_ATTEMPTS && self.damage != Damage::Clean
+        self.present_failures < PRESENT_ATTEMPTS
+            && (self.damage != Damage::Clean || self.area.is_some() || self.overlay.is_some())
     }
 
     /// Re-reads how bright the wallpaper is behind the sidebar.
     fn sample_wallpaper(&mut self, window: &SettingsWindow) {
         let frame = window.window_rect();
+        self.wallpaper.follow(frame, window.wake_handle());
         let column = ScreenRect::new(
             frame.x,
             frame.y,
@@ -2400,6 +4403,16 @@ impl CalendarApp {
     fn handle_inbox(&mut self, window: &SettingsWindow) {
         self.sample_wallpaper(window);
         self.refresh_today();
+        // The clock thread's wake for a running timer: its next second, or its ring's step.
+        if self.section == Section::Timer
+            && self
+                .data
+                .timers
+                .iter()
+                .any(|timer| matches!(timer.state, TimerState::Running { .. }))
+        {
+            self.damage.mark(Damage::Live);
+        }
         let messages: Vec<CalendarMessage> = self
             .inbox
             .as_ref()
@@ -2444,6 +4457,7 @@ impl CalendarApp {
     fn close(&mut self, window: &SettingsWindow) {
         self.dismiss_editor();
         self.dismiss_alarm_editor();
+        self.picker = None;
         // Remembered as it was when last a plain window, not maximized or minimized.
         if !window.is_minimized() && !window.is_maximized() {
             let rect = window.window_rect();
@@ -2459,10 +4473,34 @@ impl CalendarApp {
     }
 
     /// The part of the window to redraw, when there is one.
+    #[cfg(test)]
     fn take_damage(&mut self) -> Option<ScreenRect> {
+        self.take_frame().map(|frame| frame.show)
+    }
+
+    /// What the next frame draws afresh and what it shows, when it changes anything.
+    fn take_frame(&mut self) -> Option<FrameDamage> {
         let (w, h, _) = self.size;
         let (w, h) = (w as i32, h as i32);
         let pane_x = self.layout.pane.x as i32;
+        let area = self.area.take().and_then(|r| screen_rect(r, w, h));
+        let overlay = self.overlay.take().and_then(|r| screen_rect(r, w, h));
+        let draw = match (self.take_whole_damage(w, h, pane_x), area) {
+            (None, Some(area)) if self.within_card(area) => Some(area),
+            (Some(a), Some(b)) => Some(self.with_card_over_sidebar(union_screen(a, b))),
+            (damage, area) => damage
+                .or(area)
+                .map(|draw| self.with_card_over_sidebar(draw)),
+        };
+        let show = match (draw, overlay) {
+            (Some(a), Some(b)) => union_screen(a, b),
+            (draw, overlay) => draw.or(overlay)?,
+        };
+        Some(FrameDamage { show, draw })
+    }
+
+    /// The part of the window `damage` names, taking it.
+    fn take_whole_damage(&mut self, w: i32, h: i32, pane_x: i32) -> Option<ScreenRect> {
         Some(match std::mem::take(&mut self.damage) {
             Damage::Clean => return None,
             Damage::Pane => ScreenRect::new(pane_x, 0, w - pane_x, h),
@@ -2475,17 +4513,107 @@ impl CalendarApp {
                     r.bottom().ceil() as i32 - r.y.floor() as i32,
                 )
             }
+            Damage::Live => match self.live_rect() {
+                Some(live) => outer(live),
+                None => ScreenRect::new(pane_x, 0, w - pane_x, h),
+            },
             Damage::Sidebar => ScreenRect::new(0, 0, (self.layout.pane.x.ceil() as i32).min(w), h),
             Damage::Full => ScreenRect::new(0, 0, w, h),
         })
     }
 
-    /// Draws `rect` of the window into the frame.
+    /// Draws `rect` of the window into the frame, all of it afresh.
+    #[cfg(test)]
     fn render(&mut self, rect: ScreenRect, backdrop: bool) {
+        let frame = FrameDamage {
+            show: rect,
+            draw: Some(rect),
+        };
+        self.render_frame(frame, backdrop);
+    }
+
+    /// Draws what `damage` names afresh into the page, then lays what moves over the page on
+    /// a copy of it in the frame; returns the part of the window that changed.
+    fn render_frame(&mut self, damage: FrameDamage, backdrop: bool) -> ScreenRect {
         let (w, h, _) = self.size;
         let (w, h) = (w as usize, h as usize);
+        let whole = ScreenRect::new(0, 0, w as i32, h as i32);
         self.frame.resize(w * h, 0);
+        let mut draw = damage.draw;
+        if self.base.len() != w * h {
+            // A page never drawn is drawn whole.
+            self.base.resize(w * h, 0);
+            draw = Some(whole);
+        }
+        if self.backdrop_moves() {
+            self.scene.forget_card_glass();
+        }
+        // A card about to grow open is drawn once as it will be, to carry it while it moves;
+        // the page is drawn again without it, and it starts growing only now, from nothing,
+        // so the time this took is not a jump in its growth.
+        let unseen = self
+            .card_pop
+            .as_ref()
+            .filter(|pop| pop.opening && pop.pixels.is_empty())
+            .map(CardPop::screen_region);
+        if let Some(rect) = draw {
+            let pass = if self.card_pop.is_none() && self.card_drag.is_none() {
+                Pass::PageAndEditors
+            } else {
+                Pass::Page
+            };
+            self.draw_frame(rect, backdrop, pass);
+            // The page under a carried card changed: its glass is blurred from it afresh.
+            if self.card_drag.is_some() {
+                self.scene.forget_card_glass();
+            } else {
+                self.scene.let_card_page_go();
+            }
+        }
+        if let Some(region) = unseen {
+            // Drawn with the card on it to take the card, then put back as it was.
+            let kept = rows_of(&self.base, w, region);
+            self.draw_frame(region, backdrop, Pass::PageAndEditors);
+            if let Some(pop) = &mut self.card_pop {
+                pop.capture(&self.base, w);
+                (pop.progress, pop.velocity, pop.last) = (0.0, 0.0, None);
+            }
+            put_rows(&mut self.base, w, region, &kept);
+            draw = Some(draw.map_or(region, |draw| union_screen(draw, region)));
+        }
+        let show = draw.map_or(damage.show, |draw| union_screen(draw, damage.show));
+        let x0 = show.x.clamp(0, w as i32) as usize;
+        let y0 = show.y.clamp(0, h as i32) as usize;
+        let x1 = (show.x + show.width).clamp(x0 as i32, w as i32) as usize;
+        let y1 = (show.y + show.height).clamp(y0 as i32, h as i32) as usize;
+        for row in (y0..y1).map(|y| y * w) {
+            self.frame[row + x0..row + x1].copy_from_slice(&self.base[row + x0..row + x1]);
+        }
+        let show = ScreenRect::new(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
+        if let Some(zoom) = &self.zoom {
+            zoom.composite(&mut self.frame, w, show);
+        }
+        for fade in &self.fades {
+            fade.composite(&mut self.frame, w, show);
+        }
+        if let Some(card) = &self.card_pop {
+            card.composite(&mut self.frame, w, h, show, self.layout.pane);
+        }
+        if self.card_drag.is_some() {
+            // Its glass is drawn from the page as it is under it now.
+            self.draw_frame(show, backdrop, Pass::CarriedCard);
+        }
+        show
+    }
+
+    /// Draws `rect` of the window as `pass` says: the page into `base`, with or without the
+    /// editors' cards, or the carried card over the frame.
+    fn draw_frame(&mut self, rect: ScreenRect, backdrop: bool, pass: Pass) {
+        let editors = pass != Pass::Page;
+        let (w, h, _) = self.size;
+        let (w, h) = (w as usize, h as usize);
         let width = self.layout.grid.width;
+        let now_ms = (self.now_ms)();
         let slide = self.slide.as_ref().map(|slide| Slide {
             layout: &slide.layout,
             page: &slide.page,
@@ -2500,21 +4628,67 @@ impl CalendarApp {
             period: self.period,
             page: &self.page,
             marks: &self.marks,
-            editor: self.editor.as_ref().map(|open| &open.editor),
+            editor: self
+                .editor
+                .as_ref()
+                .filter(|_| editors)
+                .map(|open| &open.editor),
             slide,
             runtime: &self.runtime,
-            alarm_editor: self.alarm_editor.as_ref(),
+            alarm_editor: self.alarm_editor.as_ref().filter(|_| editors),
+            buttons: &self.buttons,
+            pill: self.pill.motion(),
+            // At rest the marks are drawn on their days, as ever.
+            selection: self
+                .selection
+                .is_moving()
+                .then(|| self.selection.drawn())
+                .flatten(),
+            mini_selection: self
+                .mini_selection
+                .is_moving()
+                .then(|| self.mini_selection.drawn())
+                .flatten(),
+            mini_slide: self.mini_slide.as_ref().map(|slide| {
+                let days = &self.layout.mini.days;
+                let width = days[6].1.right() - days[0].1.x;
+                MiniSlide {
+                    mini: &slide.mini,
+                    marks: &slide.marks,
+                    leaving_dx: (-slide.direction * slide.progress * width).round(),
+                    arriving_dx: (slide.direction * (1.0 - slide.progress) * width).round(),
+                }
+            }),
+            clocks: ClockView {
+                now_ms,
+                composer: Some(&self.composer),
+                world: Some(WorldNow {
+                    utc_ms: now_ms,
+                    zones: self.zones,
+                }),
+                picker: self.picker.as_ref().filter(|_| editors),
+            },
+            // A card on its way brings its own veil.
+            veil: (self.alarm_editor.is_some()
+                && (self.card_pop.is_none() || pass == Pass::PageAndEditors))
+                || self.picker.is_some(),
         };
+        if pass == Pass::CarriedCard {
+            // The page under it stays put while it is carried: blurred once, not at each step.
+            self.scene
+                .hold_card_page(&self.base, (w, h), &self.layout, &view);
+            let mut frame = Canvas::new(&mut self.frame, w, h);
+            self.scene
+                .draw_card_over(&mut frame, &self.layout, &view, rect);
+            return;
+        }
         self.scene.draw(
-            &mut Canvas::new(&mut self.frame, w, h),
+            &mut Canvas::new(&mut self.base, w, h),
             &self.layout,
             &view,
             backdrop,
             rect,
         );
-        if let Some(zoom) = &self.zoom {
-            zoom.composite(&mut self.frame, w, rect);
-        }
     }
 
     fn paint(&mut self, window: &mut SettingsWindow) {
@@ -2526,7 +4700,7 @@ impl CalendarApp {
             return;
         }
         self.step_motion(Instant::now());
-        let Some(rect) = self.take_damage() else {
+        let Some(damage) = self.take_frame() else {
             return;
         };
         let dark = self.state.dark();
@@ -2534,8 +4708,9 @@ impl CalendarApp {
             window.set_dark_mode(dark);
             self.host_dark = dark;
         }
-        self.render(rect, window.has_glass_backdrop());
+        let rect = self.render_frame(damage, window.has_glass_backdrop());
         let (w, h, _) = self.size;
+        window.set_glass_width(self.layout.pane.x);
         match window.present_rects(w, h, &self.frame, &[rect]) {
             Ok(()) => self.present_failures = 0,
             Err(err) => {
@@ -2576,6 +4751,9 @@ impl SettingsWindowHandler for CalendarApp {
     }
 
     fn window_button_at(&self, x: f32, y: f32) -> Option<crate::WindowButtonKind> {
+        if self.on_card(x, y) {
+            return None;
+        }
         let lights = &self.layout.lights;
         [
             (lights.close, crate::WindowButtonKind::Close),
@@ -2593,13 +4771,28 @@ impl SettingsWindowHandler for CalendarApp {
                 .is_some_and(|open| open.editor.text_field(field).is_some())
         };
         match (self.press, self.state.hovered) {
-            (Some(Press::Text(_) | Press::AlarmText(_)), _) => WinCursor::Text,
+            (
+                Some(
+                    Press::Text(_)
+                    | Press::AlarmText(_)
+                    | Press::ComposerText(_)
+                    | Press::SearchText,
+                ),
+                _,
+            ) => WinCursor::Text,
             (Some(Press::Block { resize: true, .. }), _) => WinCursor::ResizeNs,
             (Some(_), _) => WinCursor::Arrow,
             (_, Some(Hit::Editor(EditorHit::Field(field)))) if over_text(field) => WinCursor::Text,
             (_, Some(Hit::Alarm(AlarmHit::Field(AlarmField::Time | AlarmField::Label)))) => {
                 WinCursor::Text
             }
+            (
+                _,
+                Some(
+                    Hit::Timer(TimerHit::Composer(ComposerField::Duration | ComposerField::Label))
+                    | Hit::World(WorldHit::Search),
+                ),
+            ) => WinCursor::Text,
             (_, Some(Hit::BlockEnd { .. })) => WinCursor::ResizeNs,
             _ => WinCursor::Arrow,
         }
@@ -2622,11 +4815,15 @@ impl SettingsWindowHandler for CalendarApp {
                 let ask = self.pressed(x, y, mods, true);
                 self.apply_ask(window, ask);
             }
-            // The mouse's side buttons turn the page, as in a browser.
-            SettingsWindowEvent::MouseDown { button: 3, .. } if self.editor.is_none() => {
+            // The mouse's side buttons turn the calendar's page, as in a browser.
+            SettingsWindowEvent::MouseDown { button: 3, .. }
+                if self.editor.is_none() && self.section == Section::Calendar =>
+            {
                 self.turn(-1);
             }
-            SettingsWindowEvent::MouseDown { button: 4, .. } if self.editor.is_none() => {
+            SettingsWindowEvent::MouseDown { button: 4, .. }
+                if self.editor.is_none() && self.section == Section::Calendar =>
+            {
                 self.turn(1);
             }
             SettingsWindowEvent::MouseUp {
@@ -2658,7 +4855,10 @@ impl SettingsWindowHandler for CalendarApp {
                 self.damage = Damage::Full;
             }
             SettingsWindowEvent::MoveFinished => self.sample_wallpaper(window),
-            SettingsWindowEvent::WallpaperChanged => self.wallpaper.load(window.wake_handle()),
+            SettingsWindowEvent::WallpaperChanged => {
+                self.wallpaper
+                    .load(window.window_rect(), window.wake_handle());
+            }
             SettingsWindowEvent::FocusChanged(focused) => {
                 if focused {
                     self.refresh_today();
@@ -2695,7 +4895,11 @@ impl SettingsWindowHandler for CalendarApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell_core::calendar::{Alarm, Event, Repeat, RepeatUnit, WeekdaySet, occurrences};
+    use shell_core::calendar::cities::find_city;
+    use shell_core::calendar::{
+        Alarm, Event, Repeat, RepeatUnit, Stopwatch, StopwatchState, Timer, WeekdaySet, occurrences,
+    };
+    use std::cell::Cell;
 
     const TODAY: Date = Date::new(2026, 12, 7);
     const NO_MODS: WinModifiers = WinModifiers {
@@ -2712,6 +4916,23 @@ mod tests {
     /// Half past ten on the morning of `TODAY`.
     fn fixed_clock() -> (Date, TimeOfDay) {
         (TODAY, TimeOfDay::new(10, 30))
+    }
+
+    /// The window blurs what is behind the sidebar only (`set_glass_width`).
+    #[test]
+    fn nothing_but_the_sidebar_is_see_through() {
+        use CalendarView::{Day, Month, Week, Year};
+        for view in [Day, Week, Month, Year] {
+            let mut app = app_with(&[]);
+            app.show_view(view);
+            run_frames(&mut app, Instant::now());
+            let (w, h, _) = app.size;
+            app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+            let pane = app.layout.pane.x.ceil() as usize;
+            let opaque = |row: &[u32]| row[pane..].iter().all(|px| px >> 24 == 0xFF);
+            assert!(app.frame.chunks_exact(w as usize).all(opaque), "{view:?}");
+            assert!(app.frame[..pane].iter().any(|px| px >> 24 < 0xFF));
+        }
     }
 
     fn app_with(events: &[(&str, Date, u8)]) -> CalendarApp {
@@ -3144,16 +5365,24 @@ mod tests {
     fn hover_marks_only_the_side_it_is_on_and_leaves_nothing_to_draw_at_rest() {
         let mut app = app_with(&[]);
         app.take_damage();
+        // A calendar's row eases its light in on springs, repainting only around itself.
         let row = center(app.layout.calendar_rows[0].rect);
         app.pointer_moved(row.0, row.1, NO_MODS);
-        assert_eq!(app.damage, Damage::Sidebar);
-        app.take_damage();
+        assert_eq!(app.damage, Damage::Clean);
+        assert!(app.needs_frame(false));
+        app.step_motion(Instant::now());
+        let area = app.take_damage().unwrap();
+        assert!(
+            (area.x as f32) < app.layout.pane.x && area.width < app.size.0 as i32 / 3,
+            "only around the row, in the sidebar: {area:?}"
+        );
+        settle(&mut app);
         let cell = center(app.layout.cell(TODAY).unwrap());
         app.pointer_moved(cell.0, cell.1, NO_MODS);
         assert_eq!(
             app.damage,
-            Damage::Full,
-            "left the sidebar, entered the page"
+            Damage::Pane,
+            "left the sidebar (its row fades on springs), entered the page"
         );
         app.take_damage();
         app.pointer_moved(cell.0 + 1.0, cell.1, NO_MODS);
@@ -3594,16 +5823,1180 @@ mod tests {
         assert_eq!(app.data.alarms[1].time, TimeOfDay::new(7, 0));
     }
 
+    /// Runs every spring of `app` as frames would, from `now`, until it asks for no more frames;
+    /// returns the frames run and the widest repaint after the first.
+    fn run_frames(app: &mut CalendarApp, mut now: Instant) -> (u32, i32) {
+        let (mut frames, mut widest) = (0, 0);
+        while app.needs_frame(false) {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            if let Some(rect) = app.take_damage()
+                && frames > 0
+            {
+                widest = widest.max(rect.width);
+            }
+            frames += 1;
+            assert!(frames < 400, "the window never stopped asking for frames");
+        }
+        (frames, widest)
+    }
+
+    #[test]
+    fn glass_buttons_light_up_under_the_pointer_repaint_only_themselves_and_stop() {
+        let mut app = app_with(&[]);
+        let start = Instant::now();
+        app.step_motion(start);
+        let _ = app.take_damage();
+        assert!(!app.needs_frame(false), "a still window asks for nothing");
+        let today = center(app.layout.today);
+        app.pointer_moved(today.0, today.1, NO_MODS);
+        assert!(app.needs_frame(false));
+        let (frames, widest) = run_frames(&mut app, start);
+        assert!(frames > 3, "the light eases in over a few frames: {frames}");
+        assert!(
+            widest < app.size.0 as i32 / 4,
+            "only the button's neighbourhood repaints while it eases: {widest}px"
+        );
+        assert_eq!(app.buttons.motion(Hit::Today).hover, 1.0);
+        assert!(!app.buttons.is_moving());
+
+        // Held, it swells; let go, it springs back and the period goes to today.
+        app.pressed(today.0, today.1, NO_MODS, false);
+        let (_, _) = run_frames(&mut app, start + Duration::from_secs(5));
+        assert_eq!(app.buttons.motion(Hit::Today).press, 1.0);
+        app.released(today.0, today.1);
+        run_frames(&mut app, start + Duration::from_secs(10));
+        assert_eq!(app.buttons.motion(Hit::Today).press, 0.0);
+        // The pointer leaves the window: the light fades out and the window is still again.
+        app.pointer_left();
+        run_frames(&mut app, start + Duration::from_secs(15));
+        assert_eq!(app.buttons.motion(Hit::Today), Default::default());
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn the_view_switchers_pill_glides_to_the_view_chosen_and_stops() {
+        let mut app = app_with(&[]);
+        let start = Instant::now();
+        app.step_motion(start);
+        let month = app.layout.rect_of(Hit::View(CalendarView::Month)).unwrap();
+        assert_eq!(app.pill.motion().unwrap().center, month.center_x());
+        let week = app.layout.rect_of(Hit::View(CalendarView::Week)).unwrap();
+        let at = center(week);
+        app.pointer_moved(at.0, at.1, NO_MODS);
+        app.pressed(at.0, at.1, NO_MODS, false);
+        app.released(at.0, at.1);
+        assert_eq!(app.state.view, CalendarView::Week);
+        let mut now = start;
+        let mut liquid = 0.0f32;
+        loop {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            liquid = liquid.max(app.pill.motion().unwrap().morph);
+            if !app.pill.is_moving() {
+                break;
+            }
+            assert!(
+                now < start + Duration::from_secs(2),
+                "the pill never came to rest"
+            );
+        }
+        assert!(liquid > 0.5, "it is a lens on its way: {liquid}");
+        run_frames(&mut app, now);
+        let rest = app.pill.motion().unwrap();
+        let week = app.layout.rect_of(Hit::View(CalendarView::Week)).unwrap();
+        assert_eq!(rest.center, week.center_x());
+        assert_eq!(rest.morph, 0.0, "it condenses back into a solid pill");
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn a_day_of_the_alarm_editor_bounces_when_turned_on_and_from_the_keyboard() {
+        let mut app = app_with(&[]);
+        app.show_section(Section::Alarms);
+        app.new_alarm();
+        let start = Instant::now();
+        run_frames(&mut app, start);
+        let day = Hit::Alarm(AlarmHit::Field(AlarmField::Day(Weekday::Thursday)));
+        app.activate(day);
+        assert!(app.buttons.is_moving(), "turning it on kicks it");
+        let mut now = start;
+        let mut bounce = 0.0f32;
+        for _ in 0..12 {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            bounce = bounce.max(app.buttons.motion(day).pop);
+        }
+        assert!(bounce > 0.1, "it bounces: {bounce}");
+        run_frames(&mut app, now);
+        assert_eq!(app.buttons.motion(day).pop, 0.0);
+        // Space on the focused day turns it off, with the same bounce.
+        app.with_alarm_editor(|editor, _| {
+            editor.focus_on(AlarmField::Day(Weekday::Thursday));
+            EditorOutcome::Redraw
+        });
+        app.key(vk::SPACE, NO_MODS);
+        assert!(app.buttons.is_moving());
+        run_frames(&mut app, now + Duration::from_secs(5));
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn an_editors_card_fades_in_growing_a_touch_fades_out_and_stops() {
+        let mut app = app_with(&[]);
+        let (w, h, _) = app.size;
+        let whole = ScreenRect::new(0, 0, w as i32, h as i32);
+        app.render(whole, true);
+        let day = Date::new(2026, 12, 16);
+        app.new_event(day);
+        let pop = app.card_pop.as_ref().expect("the card fades in");
+        let (start_rect, start_alpha) = pop.placed();
+        let card = app.layout.editor.as_ref().unwrap().card;
+        // It starts a touch smaller, about its own centre, where it will be: not out of its day.
+        assert_eq!(start_alpha, 0.0);
+        assert!((start_rect.width / card.width - CardPop::START_SIZE).abs() < 0.01);
+        assert!((start_rect.center_x() - card.center_x()).abs() < 1.0);
+        assert!((start_rect.center_y() - card.center_y()).abs() < 1.0);
+        // The first frame draws the card once, then carries it.
+        let rect = app.take_damage().unwrap();
+        app.render(rect, true);
+        assert!(!app.card_pop.as_ref().unwrap().pixels.is_empty());
+        let start = Instant::now();
+        let mut now = start;
+        let (mut largest, mut alpha) = (0.0f32, 0.0f32);
+        while app.card_pop.is_some() {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            if let Some(rect) = app.take_damage() {
+                app.render(rect, true);
+            }
+            if let Some(pop) = &app.card_pop {
+                let (rect, now_alpha) = pop.placed();
+                assert!(now_alpha >= alpha, "it only fades in");
+                (largest, alpha) = (largest.max(rect.width), now_alpha);
+            }
+            assert!(
+                now < start + Duration::from_secs(2),
+                "the card never opened"
+            );
+        }
+        assert!(
+            largest <= card.width + 0.01,
+            "it does not swing past its size"
+        );
+        assert!(app.editor.is_some());
+        run_frames(&mut app, now);
+        // Escape closes it: it only fades out, where it is, and the window is still.
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.editor.is_none());
+        let pop = app.card_pop.as_ref().expect("the card fades out");
+        assert!(!pop.opening && !pop.pixels.is_empty());
+        let mut now = now + Duration::from_secs(5);
+        while let Some(pop) = &app.card_pop {
+            assert_eq!(pop.placed().0, card, "closing, it keeps its place and size");
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+        }
+        run_frames(&mut app, now);
+        assert!(!app.needs_frame(false));
+    }
+
+    /// Paints `app` frame by frame, as the window does, until it is still; returns what each
+    /// frame drew afresh into the page.
+    fn paint_frames(app: &mut CalendarApp, mut now: Instant) -> Vec<Option<ScreenRect>> {
+        let mut drawn = Vec::new();
+        while app.needs_frame(false) {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            if let Some(damage) = app.take_frame() {
+                drawn.push(damage.draw);
+                app.render_frame(damage, true);
+            }
+            assert!(
+                drawn.len() < 400,
+                "the window never stopped asking for frames"
+            );
+        }
+        drawn
+    }
+
+    /// The frame on show is the one a whole repaint draws: nothing left behind.
+    fn assert_matches_a_whole_repaint(app: &mut CalendarApp) {
+        let shown = app.frame.clone();
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        let stale: Vec<(usize, usize)> = shown
+            .iter()
+            .zip(&app.frame)
+            .enumerate()
+            .filter(|&(_, (a, b))| {
+                (0..4).any(|byte| ((a >> (byte * 8)) & 0xFF).abs_diff((b >> (byte * 8)) & 0xFF) > 3)
+            })
+            .map(|(i, _)| (i % w as usize, i / w as usize))
+            .collect();
+        let corners = stale.iter().fold(
+            (usize::MAX, usize::MAX, 0, 0),
+            |(x0, y0, x1, y1), &(x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+        );
+        assert!(
+            stale.is_empty(),
+            "{} pixels the frames left behind, in {corners:?}",
+            stale.len()
+        );
+    }
+
+    #[test]
+    fn a_card_grows_and_shrinks_over_the_page_drawn_once_and_lands_as_it_is_drawn() {
+        for alarm in [false, true] {
+            let mut app = app_with(&[]);
+            let day = Date::new(2026, 12, 16);
+            if alarm {
+                app.show_section(Section::Alarms);
+            } else {
+                app.select(day);
+            }
+            let start = Instant::now();
+            run_frames(&mut app, start);
+            let (w, h, _) = app.size;
+            app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+            let _ = app.take_frame();
+            if alarm {
+                app.new_alarm();
+            } else {
+                app.new_event(day);
+            }
+            // The first frame draws the page and takes the card: it has not grown yet, so the
+            // time that took is not a jump in its growth.
+            let now = start + Duration::from_secs(5);
+            app.step_motion(now);
+            let first = app.take_frame().unwrap();
+            assert!(first.draw.is_some());
+            app.render_frame(first, true);
+            assert_eq!(app.card_pop.as_ref().unwrap().progress, 0.0);
+            let drawn = paint_frames(&mut app, now);
+            let (last, moving) = drawn.split_last().unwrap();
+            assert!(
+                moving.iter().all(Option::is_none),
+                "alarm={alarm}: the page is drawn again while the card moves: {moving:?}"
+            );
+            assert!(last.is_some(), "landed, the editor is drawn into the page");
+            assert_matches_a_whole_repaint(&mut app);
+            // Shut, the page is drawn once without it and the card shrinks over it.
+            app.key(vk::ESCAPE, NO_MODS);
+            assert!(app.card_pop.is_some());
+            let drawn = paint_frames(&mut app, now + Duration::from_secs(5));
+            assert!(drawn[0].is_some());
+            assert!(
+                drawn[1..].iter().all(Option::is_none),
+                "alarm={alarm}: {drawn:?}"
+            );
+            assert_matches_a_whole_repaint(&mut app);
+        }
+    }
+
+    #[test]
+    fn a_section_fades_over_the_next_drawn_once_and_the_sidebar_redraws_only_its_pills() {
+        let mut app = app_with(&[]);
+        let start = Instant::now();
+        run_frames(&mut app, start);
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        let _ = app.take_frame();
+        app.show_section(Section::Alarms);
+        let drawn = paint_frames(&mut app, start + Duration::from_secs(5));
+        assert!(drawn[0].is_some());
+        let pane_x = app.layout.pane.x.ceil() as i32;
+        for rect in drawn[1..].iter().flatten() {
+            assert!(
+                rect.x + rect.width <= pane_x && rect.height < h as i32 / 3,
+                "only a strip of the sidebar is drawn while the pane fades: {rect:?}"
+            );
+        }
+        assert_matches_a_whole_repaint(&mut app);
+    }
+
+    type OpenCard = fn(&mut CalendarApp);
+
+    /// Opens the card of each section that has one, by the way the user does.
+    const CARDS: [(Section, OpenCard); 3] = [
+        (Section::Calendar, |app| {
+            app.new_event(Date::new(2026, 12, 16))
+        }),
+        (Section::Alarms, CalendarApp::new_alarm),
+        (Section::WorldClock, CalendarApp::open_picker),
+    ];
+
+    /// An app showing `section`, at rest and painted.
+    fn painted_app(section: Section, interface: shell_core::InterfaceTheme) -> CalendarApp {
+        let mut app = app_with(&[]);
+        // The cities show the time: a minute that turns mid-test is not a frame gone wrong.
+        app.now_ms = || 1_797_000_000_000;
+        app.set_appearance(Appearance {
+            interface,
+            ..Appearance::default()
+        });
+        app.show_section(section);
+        run_frames(&mut app, Instant::now());
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        app
+    }
+
+    /// A point of the open card between its controls, where it is picked up.
+    fn card_grip(app: &CalendarApp) -> (f32, f32) {
+        let card = app.open_card().unwrap();
+        let (x, y) = (card.x + 4.0, card.y + 20.0);
+        assert!(matches!(
+            app.layout.hit(x, y),
+            Some(
+                Hit::Editor(EditorHit::Card)
+                    | Hit::Alarm(AlarmHit::Card)
+                    | Hit::World(WorldHit::Card)
+            )
+        ));
+        (x, y)
+    }
+
+    #[test]
+    fn every_card_is_carried_over_the_window_with_live_glass_and_stays_where_it_is_put() {
+        for (section, open) in CARDS {
+            for interface in [
+                shell_core::InterfaceTheme::Light,
+                shell_core::InterfaceTheme::Dark,
+            ] {
+                carry_the_card(painted_app(section, interface), open);
+            }
+        }
+    }
+
+    fn carry_the_card(mut app: CalendarApp, open: OpenCard) {
+        let start = Instant::now();
+        let (_, h, _) = app.size;
+        open(&mut app);
+        paint_frames(&mut app, start + Duration::from_secs(5));
+        let card = app.open_card().unwrap();
+        let (x, y) = card_grip(&app);
+        assert!(
+            app.pressed(x, y, NO_MODS, false).capture,
+            "held while it is carried"
+        );
+        // A wobble of the hand is a click, not a drag.
+        app.pointer_moved(x + 1.0, y, NO_MODS);
+        assert!(app.card_drag.is_none());
+        // Picked up: where it rested is drawn once, without it.
+        app.pointer_moved(x - 30.0, y + 10.0, NO_MODS);
+        assert!(app.card_drag.is_some());
+        let first = app.take_frame().unwrap();
+        assert!(first.draw.is_some());
+        app.render_frame(first, true);
+        // Carried, it is drawn over the page as it was drawn: the page is not drawn again.
+        for step in 1..=10 {
+            app.pointer_moved(x - 30.0 - step as f32 * 5.0, y + 10.0, NO_MODS);
+            let frame = app.take_frame().unwrap();
+            assert_eq!(frame.draw, None);
+            app.render_frame(frame, true);
+        }
+        // Its glass shows what it is over now, as the page drawn with the card there does.
+        let carried = app.card_drag.take();
+        assert_matches_a_whole_repaint(&mut app);
+        app.card_drag = carried;
+        app.released(x - 80.0, y + 10.0);
+        assert!(app.card_drag.is_none());
+        let moved = app.open_card().unwrap();
+        assert_eq!((moved.x, moved.y), (card.x - 80.0, card.y + 10.0));
+        assert_eq!(
+            card_grip(&app),
+            (x - 80.0, y + 10.0),
+            "its controls go with it"
+        );
+        let frame = app.take_frame().unwrap();
+        app.render_frame(frame, true);
+        assert_matches_a_whole_repaint(&mut app);
+        // Flung far off, it stays inside the window.
+        let (x, y) = card_grip(&app);
+        app.pressed(x, y, NO_MODS, false);
+        app.pointer_moved(x - 5000.0, y + 5000.0, NO_MODS);
+        app.released(x - 5000.0, y + 5000.0);
+        let kept = app.open_card().unwrap();
+        assert!(kept.x >= 0.0 && kept.bottom() <= h as f32, "{kept:?}");
+        // Opened again, it is back where it opens.
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.open_card().is_none());
+        run_frames(&mut app, start + Duration::from_secs(20));
+        open(&mut app);
+        assert_eq!(app.open_card().unwrap(), card);
+    }
+
+    #[test]
+    fn a_card_put_over_the_sidebar_covers_it_and_whatever_repaints_under_it() {
+        for (section, open) in CARDS {
+            for interface in [
+                shell_core::InterfaceTheme::Light,
+                shell_core::InterfaceTheme::Dark,
+            ] {
+                let mut app = painted_app(section, interface);
+                let (w, _, _) = app.size;
+                let bare = app.frame.clone();
+                open(&mut app);
+                paint_frames(&mut app, Instant::now() + Duration::from_secs(5));
+                let (x, y) = card_grip(&app);
+                app.pressed(x, y, NO_MODS, false);
+                // Into the corner, over the window's buttons.
+                app.pointer_moved(x - 3000.0, y - 3000.0, NO_MODS);
+                paint_frames(&mut app, Instant::now() + Duration::from_secs(10));
+                app.released(x - 3000.0, y - 3000.0);
+                paint_frames(&mut app, Instant::now() + Duration::from_secs(15));
+                let card = app.open_card().unwrap();
+                let edge = app.layout.pane.x;
+                assert!(card.x < edge && card.right() > edge, "{card:?}");
+                // It is on the sidebar, not under it.
+                let covered = (card.y as usize + 20..card.bottom() as usize - 20)
+                    .flat_map(|y| {
+                        (card.x as usize + 20..edge as usize).map(move |x| y * w as usize + x)
+                    })
+                    .filter(|&at| app.frame[at] != bare[at])
+                    .count();
+                let area = (card.height as usize - 40) * (edge as usize - card.x as usize - 20);
+                assert!(covered * 10 > area * 9, "{covered} of {area}");
+                assert_matches_a_whole_repaint(&mut app);
+                // What lies under it repaints without painting over it, nor leaving a seam.
+                for part in [Damage::Sidebar, Damage::Pane, Damage::Lights, Damage::Full] {
+                    app.damage = part;
+                    let frame = app.take_frame().unwrap();
+                    app.render_frame(frame, true);
+                    assert_matches_a_whole_repaint(&mut app);
+                }
+                // The pointer finds the card there, not the window's buttons or the sidebar.
+                let close = app.layout.lights.close;
+                let (x, y) = (close.center_x(), close.center_y());
+                assert!(card.contains(x, y));
+                assert_eq!(app.window_button_at(x, y), None);
+                app.pressed(x, y, NO_MODS, false);
+                assert_eq!(app.released(x, y).chrome, None);
+                assert!(app.open_card().is_some() && app.section == section);
+                // Closing, it leaves the sidebar as it was.
+                app.key(vk::ESCAPE, NO_MODS);
+                if app.open_card().is_some() {
+                    app.key(vk::ESCAPE, NO_MODS);
+                }
+                paint_frames(&mut app, Instant::now() + Duration::from_secs(20));
+                assert!(app.open_card().is_none());
+                assert_matches_a_whole_repaint(&mut app);
+            }
+        }
+    }
+
+    #[test]
+    fn the_alarm_editor_fades_in_and_a_card_closing_mid_way_fades_out_from_where_it_was() {
+        let mut app = app_with(&[]);
+        app.show_section(Section::Alarms);
+        let (w, h, _) = app.size;
+        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+        app.new_alarm();
+        let pop = app.card_pop.as_ref().expect("the alarm editor fades in");
+        assert!(pop.veil.is_some(), "the veil behind it fades in with it");
+        let rect = app.take_damage().unwrap();
+        app.render(rect, true);
+        let start = Instant::now();
+        for frame in 1..=6 {
+            app.step_motion(start + Duration::from_millis(8 * frame));
+        }
+        let midway = app.card_pop.as_ref().unwrap().progress;
+        assert!(midway > 0.1 && midway < 0.95, "{midway}");
+        let placed = app.card_pop.as_ref().unwrap().placed();
+        app.key(vk::ESCAPE, NO_MODS);
+        let pop = app.card_pop.as_ref().unwrap();
+        assert!(!pop.opening);
+        assert_eq!(
+            pop.placed(),
+            placed,
+            "it fades out from where it was, with no jump"
+        );
+        run_frames(&mut app, start + Duration::from_secs(1));
+        assert!(app.card_pop.is_none() && app.alarm_editor.is_none());
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn the_selected_days_tile_and_circle_glide_to_the_next_day_and_stop() {
+        let mut app = app_with(&[]);
+        let start = Instant::now();
+        run_frames(&mut app, start);
+        let from = app.state.selected;
+        assert!(!app.selection.is_moving());
+        app.key(vk::RIGHT, NO_MODS);
+        let to = app.state.selected;
+        assert_eq!(to, from.add_days(1));
+        let mut now = start + Duration::from_secs(1);
+        app.step_motion(now);
+        assert!(app.selection.is_moving() && app.mini_selection.is_moving());
+        let cell = app.layout.cell(to).unwrap();
+        let tile = inset_rect(cell, (2.0 * app.layout.scale).round());
+        let mut widest = 0.0f32;
+        while app.selection.is_moving() {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            let _ = app.take_damage();
+            widest = widest.max(app.selection.drawn().unwrap().width);
+            assert!(
+                now < start + Duration::from_secs(3),
+                "the tile never landed"
+            );
+        }
+        assert!(widest > tile.width, "it stretches as it glides: {widest}");
+        assert_eq!(
+            app.selection.drawn(),
+            Some(tile),
+            "it lands exactly on the day"
+        );
+        let mini = app
+            .layout
+            .mini
+            .days
+            .iter()
+            .find(|(day, _)| *day == to)
+            .unwrap()
+            .1;
+        run_frames(&mut app, now);
+        assert_eq!(
+            app.mini_selection.drawn(),
+            Some(mini_circle(mini, app.layout.scale))
+        );
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn a_section_change_the_agenda_and_the_small_month_fade_and_then_rest() {
+        let mut app = app_with(&[("Café", Date::new(2026, 12, 7), 9)]);
+        let (w, h, _) = app.size;
+        let whole = ScreenRect::new(0, 0, w as i32, h as i32);
+        app.render(whole, true);
+        let start = Instant::now();
+        // Another day: its agenda crossfades in.
+        app.select(app.state.selected.add_days(1));
+        assert!(app.fades.iter().any(|fade| fade.kind == FadeKind::Agenda));
+        // The small month turned: the old one slides out to the left, the new one in.
+        app.turn_mini(1);
+        let slide = app.mini_slide.as_ref().expect("the small month slides");
+        assert_eq!(slide.direction, 1.0, "later months come from the right");
+        run_frames(&mut app, start);
+        assert!(app.fades.is_empty() && app.mini_slide.is_none());
+        // Another section: the pane fades over the new one.
+        app.render(whole, true);
+        app.show_section(Section::Alarms);
+        assert_eq!(app.fades.len(), 1);
+        assert_eq!(app.fades[0].kind, FadeKind::Section);
+        let mut now = start + Duration::from_secs(2);
+        for _ in 0..4 {
+            now += Duration::from_millis(8);
+            app.step_motion(now);
+            if let Some(rect) = app.take_damage() {
+                app.render(rect, true);
+            }
+        }
+        let midway = app.fades[0].progress;
+        assert!(midway > 0.05 && midway < 0.98, "{midway}");
+        run_frames(&mut app, now);
+        assert!(app.fades.is_empty());
+        assert!(!app.needs_frame(false));
+    }
+
+    /// Runs the buttons' springs (and the view switcher's pill) until they are still.
+    fn settle_buttons(app: &mut CalendarApp) {
+        let mut now = Instant::now();
+        app.step_buttons(now);
+        for _ in 0..400 {
+            if !app.buttons.is_moving() && !app.pill.is_moving() {
+                return;
+            }
+            now += Duration::from_millis(8);
+            app.step_buttons(now);
+        }
+        panic!("the buttons never came to rest");
+    }
+
+    /// Runs the buttons' springs for `frames` frames of 8 ms.
+    fn step_buttons_for(app: &mut CalendarApp, frames: u32) {
+        let mut now = Instant::now();
+        for _ in 0..frames {
+            now += Duration::from_millis(8);
+            app.step_buttons(now);
+        }
+    }
+
+    /// 10:30 on `TODAY` in Brasília (13:30 UTC), in milliseconds since the Unix epoch.
+    const NOW_MS: u64 = 1_796_650_200_000;
+
+    thread_local! {
+        /// The test's clock, to the millisecond: each test moves its own.
+        static TEST_MS: Cell<u64> = const { Cell::new(NOW_MS) };
+    }
+
+    fn test_ms() -> u64 {
+        TEST_MS.with(Cell::get)
+    }
+
+    fn set_now(ms: u64) {
+        TEST_MS.with(|now| now.set(ms));
+    }
+
+    fn advance(ms: u64) {
+        TEST_MS.with(|now| now.set(now.get() + ms));
+    }
+
+    /// Brasília locally (UTC−3), and the zones of a few cities, all off daylight saving.
+    fn test_zones(zone: Option<&str>, _: u64) -> Option<i32> {
+        match zone {
+            None | Some("E. South America Standard Time") => Some(-180),
+            Some("Tokyo Standard Time") => Some(540),
+            Some("GMT Standard Time") => Some(0),
+            Some("Pacific Standard Time") => Some(-480),
+            Some("India Standard Time") => Some(330),
+            _ => None,
+        }
+    }
+
+    /// Brasília locally; every other zone as Windows has it at that moment.
+    fn snapshot_zones(zone: Option<&str>, utc_ms: u64) -> Option<i32> {
+        match zone {
+            None => Some(-180),
+            zone => zones::zone_offset(zone, utc_ms),
+        }
+    }
+
+    /// An app on the test's millisecond clock and zones.
+    fn clock_app() -> CalendarApp {
+        set_now(NOW_MS);
+        let mut app = app_with(&[]);
+        app.now_ms = test_ms;
+        app.zones = test_zones;
+        app
+    }
+
+    fn timer_button(app: &CalendarApp, id: ItemId, primary: bool) -> (f32, f32) {
+        let row = app.layout.timers.as_ref().unwrap().row(id).unwrap();
+        center(if primary { row.primary } else { row.secondary })
+    }
+
+    fn deadline(app: &CalendarApp) -> Option<u64> {
+        app.watch.0.lock().unwrap().deadline_ms
+    }
+
+    #[test]
+    fn a_timer_starts_from_its_card_or_a_shortcut_and_its_buttons_follow_it() {
+        let mut app = clock_app();
+        app.show_section(Section::Timer);
+        let duration = Some(Hit::Timer(TimerHit::Composer(ComposerField::Duration)));
+
+        // "+" puts the keyboard in the duration with its text selected: typing replaces it.
+        let at = center(app.layout.add);
+        click(&mut app, at);
+        assert_eq!(app.state.keyboard_focus, duration);
+        type_text(&mut app, "1:30");
+        app.key(vk::TAB, NO_MODS);
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::Timer(TimerHit::Composer(ComposerField::Label)))
+        );
+        type_text(&mut app, "Chá");
+        app.key(vk::ENTER, NO_MODS);
+        let tea = app.data.timers[0].clone();
+        assert_eq!((tea.label.as_str(), tea.duration_ms), ("Chá", 90_000));
+        assert_eq!(
+            tea.state,
+            TimerState::Running {
+                ends_at_ms: NOW_MS + 90_000
+            }
+        );
+        assert_eq!(app.composer.label.text(), "", "the name is for one timer");
+
+        // A shortcut starts one at once, on top.
+        let five = app.layout.timers.as_ref().unwrap().composer.presets[1];
+        click(&mut app, center(five));
+        assert_eq!(app.data.timers.len(), 2);
+        assert_eq!(app.data.timers[0].duration_ms, 5 * 60_000);
+
+        // Text that is no duration turns red and keeps the keyboard; an edit clears it.
+        app.composer.duration.set_text("abc");
+        let start = app.layout.timers.as_ref().unwrap().composer.start;
+        click(&mut app, center(start));
+        assert!(app.composer.invalid);
+        assert_eq!(app.data.timers.len(), 2);
+        assert_eq!(app.state.keyboard_focus, duration);
+        type_text(&mut app, "2");
+        assert!(!app.composer.invalid);
+        app.key(vk::UP, NO_MODS);
+        assert_eq!(app.composer.duration.text(), "03:00");
+        app.key(vk::ESCAPE, NO_MODS);
+        assert_eq!(app.state.keyboard_focus, None);
+
+        // Pause keeps what is left; Resume runs it out from now; Cancel stops it whole.
+        advance(30_000);
+        let at = timer_button(&app, tea.id, true);
+        click(&mut app, at);
+        assert_eq!(
+            app.data.timer(tea.id).unwrap().state,
+            TimerState::Paused {
+                remaining_ms: 60_000
+            }
+        );
+        advance(10_000);
+        let at = timer_button(&app, tea.id, true);
+        click(&mut app, at);
+        assert_eq!(
+            app.data.timer(tea.id).unwrap().state,
+            TimerState::Running {
+                ends_at_ms: test_ms() + 60_000
+            }
+        );
+        let at = timer_button(&app, tea.id, false);
+        click(&mut app, at);
+        assert_eq!(app.data.timer(tea.id).unwrap().state, TimerState::Idle);
+        // Stopped, its other button deletes it; Delete does it from the keyboard.
+        let at = timer_button(&app, tea.id, false);
+        click(&mut app, at);
+        assert!(app.data.timer(tea.id).is_none());
+        app.key(vk::DOWN, NO_MODS);
+        let left = app.data.timers[0].id;
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::Timer(TimerHit::Primary(left)))
+        );
+        app.key(vk::DELETE, NO_MODS);
+        assert!(app.data.timers.is_empty());
+        assert_eq!(app.state.keyboard_focus, None);
+    }
+
+    #[test]
+    fn running_timers_wake_the_window_only_at_their_next_change_and_only_on_show() {
+        let mut app = clock_app();
+        app.show_section(Section::Timer);
+        settle(&mut app);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), None, "no timer, no wake");
+        assert!(!app.needs_frame(false));
+
+        let one = app.layout.timers.as_ref().unwrap().composer.presets[0];
+        click(&mut app, center(one));
+        let id = app.data.timers[0].id;
+        // The shortcut's glass settles; then only the timer wakes the window.
+        settle(&mut app);
+        app.take_damage();
+        app.update_watch(false);
+        // Its ring loses a pixel every few hundred milliseconds; its seconds, every second.
+        let next = deadline(&app).unwrap();
+        assert!(next > NOW_MS && next <= NOW_MS + 1000, "{}", next - NOW_MS);
+        assert!(
+            !app.needs_frame(false),
+            "a timer draws on a wake, not every frame"
+        );
+        // That wake redraws the running timer's card, not the pane.
+        app.damage = Damage::Live;
+        let live = app.take_damage().unwrap();
+        let card = app.layout.timers.as_ref().unwrap().row(id).unwrap().rect;
+        assert!(live.y <= card.y as i32 && live.y + live.height >= card.bottom() as i32);
+        assert!((live.height as f32) < card.height * 1.5, "{live:?}");
+
+        // Minimized, or in another section, nothing wakes it.
+        app.update_watch(true);
+        assert_eq!(deadline(&app), None);
+        app.show_section(Section::Alarms);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), None);
+        app.show_section(Section::Timer);
+        // Paused, it does not change.
+        let at = timer_button(&app, id, true);
+        click(&mut app, at);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), None);
+        // Run out, the last wake is its end; then nothing.
+        let at = timer_button(&app, id, true);
+        click(&mut app, at);
+        advance(59_900);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), Some(NOW_MS + 60_000));
+        advance(100);
+        app.update_watch(false);
+        assert_eq!(deadline(&app), None);
+        assert!(app.data.timers[0].is_finished(test_ms()));
+        // The shell rang it: it goes back to its whole minute.
+        app.runtime.timers_done.insert(id, NOW_MS + 60_000);
+        app.settle_timers();
+        assert_eq!(app.data.timers[0].state, TimerState::Idle);
+    }
+
+    #[test]
+    fn the_stopwatchs_glass_buttons_ease_and_start_bounces_once_however_it_is_pressed() {
+        let mut app = clock_app();
+        app.show_section(Section::Stopwatch);
+        settle(&mut app);
+        let right = Hit::Stopwatch(StopwatchHit::Right);
+        let mut now = Instant::now() + Duration::from_secs(10);
+        app.step_motion(now);
+        app.take_damage();
+        assert!(!app.needs_frame(false), "a still window asks for nothing");
+
+        // Under the pointer Start lights up, repainting only around itself, and comes to rest.
+        let at = center(app.layout.stopwatch.as_ref().unwrap().right);
+        app.pointer_moved(at.0, at.1, NO_MODS);
+        let (frames, widest) = run_frames(&mut app, now);
+        assert!(frames > 3, "the light eases in over a few frames: {frames}");
+        assert!(
+            widest < app.size.0 as i32 / 4,
+            "only the button's neighbourhood repaints while it eases: {widest}px"
+        );
+        assert_eq!(app.buttons.motion(right).hover, 1.0);
+        now += Duration::from_secs(10);
+
+        // Clicked, Space on it, Space with nothing focused: each time it bounces, once.
+        let mut peaks = Vec::new();
+        for way in 0..3 {
+            match way {
+                0 => click(&mut app, at),
+                1 => {
+                    app.state.keyboard_focus = Some(right);
+                    app.key(vk::SPACE, NO_MODS);
+                }
+                _ => {
+                    app.state.keyboard_focus = None;
+                    app.key(vk::SPACE, NO_MODS);
+                }
+            }
+            assert_eq!(app.data.stopwatch.is_running(), way != 1);
+            let mut peak = 0.0f32;
+            for _ in 0..90 {
+                now += Duration::from_millis(8);
+                app.step_motion(now);
+                peak = peak.max(app.buttons.motion(right).pop);
+            }
+            peaks.push(peak);
+        }
+        assert!(peaks[0] > 0.1, "it bounces: {peaks:?}");
+        for peak in &peaks[1..] {
+            assert!(
+                (peak - peaks[0]).abs() < 0.02,
+                "the same bounce every way, not two at once: {peaks:?}"
+            );
+        }
+
+        // Stopped, the window is still again.
+        app.key(vk::SPACE, NO_MODS);
+        assert!(!app.data.stopwatch.is_running());
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+    }
+
+    #[test]
+    fn the_stopwatch_marks_laps_and_draws_only_while_it_runs_on_show() {
+        let mut app = clock_app();
+        app.show_section(Section::Stopwatch);
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+        let watch = |app: &CalendarApp| app.layout.stopwatch.clone().unwrap();
+        assert!(!watch(&app).left_enabled, "nothing to lap or reset at zero");
+
+        app.key(vk::SPACE, NO_MODS);
+        assert!(app.data.stopwatch.is_running());
+        assert!(
+            app.needs_frame(false),
+            "running on show, it draws every frame"
+        );
+        assert!(!app.needs_frame(true), "minimized, it does not");
+        // Each frame redraws the readout and the lap under way only.
+        app.take_damage();
+        app.step_motion(Instant::now());
+        let live = app.take_damage().unwrap();
+        let layout = watch(&app);
+        assert_eq!(live, outer(layout.live_rect()));
+        assert!((live.height as f32) < layout.laps.bottom() - layout.readout.y);
+
+        advance(12_340);
+        app.key(KEY_L, NO_MODS);
+        advance(10_000);
+        let at = center(watch(&app).left);
+        click(&mut app, at);
+        assert_eq!(app.data.stopwatch.laps, vec![12_340, 22_340]);
+        assert_eq!(
+            watch(&app).rows.len(),
+            3,
+            "the lap under way and two marked"
+        );
+
+        // Stopped, it draws no more once its button's springs are still; Start again runs on
+        // from where it was.
+        let at = center(watch(&app).right);
+        click(&mut app, at);
+        settle(&mut app);
+        assert!(!app.needs_frame(false));
+        advance(5_000);
+        assert_eq!(app.data.stopwatch.elapsed_ms(test_ms()), 22_340);
+        let at = center(watch(&app).right);
+        click(&mut app, at);
+        // Off screen it keeps counting, without drawing.
+        app.show_section(Section::Timer);
+        settle(&mut app);
+        assert!(!app.needs_frame(false), "it keeps counting without drawing");
+        advance(1_000);
+        assert_eq!(app.data.stopwatch.elapsed_ms(test_ms()), 23_340);
+        app.show_section(Section::Stopwatch);
+        app.key(vk::SPACE, NO_MODS);
+        // Delete resets it once stopped.
+        app.key(vk::DELETE, NO_MODS);
+        assert_eq!(app.data.stopwatch, Stopwatch::default());
+        assert_eq!(app.state.keyboard_focus, None);
+    }
+
+    #[test]
+    fn cities_are_added_by_search_once_and_taken_away() {
+        let mut app = clock_app();
+        app.show_section(Section::WorldClock);
+        app.update_watch(false);
+        assert!(!app.minute_ticks, "no city, no clock to move");
+
+        // "+" opens the picker: typing finds, Enter adds the highlighted city.
+        let at = center(app.layout.add);
+        click(&mut app, at);
+        assert!(app.picker.is_some());
+        app.update_watch(false);
+        assert!(app.minute_ticks, "the picker shows the cities' time");
+        type_text(&mut app, "tóq");
+        app.key(vk::ENTER, NO_MODS);
+        assert!(app.picker.is_none());
+        assert_eq!(app.data.world_clocks.len(), 1);
+        let tokyo = app.data.world_clocks[0].clone();
+        assert_eq!(
+            (tokyo.city.as_str(), tokyo.zone.as_str()),
+            ("Tokyo", "Tokyo Standard Time")
+        );
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::World(WorldHit::Row(tokyo.id)))
+        );
+
+        // A click on a result adds it, and leaves no focus ring.
+        app.key(KEY_N, CTRL);
+        type_text(&mut app, "londres");
+        let card = app.layout.world.as_ref().unwrap().picker.clone().unwrap();
+        click(&mut app, center(card.row(0).unwrap()));
+        assert_eq!(app.data.world_clocks.len(), 2);
+        assert_eq!(app.data.world_clocks[1].city, "London");
+        assert_eq!(app.state.keyboard_focus, None);
+        // A city already on the clock is not added twice.
+        app.key(KEY_N, CTRL);
+        type_text(&mut app, "tokyo");
+        app.key(vk::ENTER, NO_MODS);
+        assert_eq!(app.data.world_clocks.len(), 2);
+        // A click outside the picker, or Esc, puts it away.
+        app.key(KEY_N, CTRL);
+        let outside = (app.layout.pane.x + 4.0, app.layout.pane.bottom() - 4.0);
+        click(&mut app, outside);
+        assert!(app.picker.is_none());
+        app.key(KEY_N, CTRL);
+        app.key(vk::ESCAPE, NO_MODS);
+        assert!(app.picker.is_none());
+
+        // Delete takes away the city with the keyboard, which moves on to the next.
+        app.key(vk::DOWN, NO_MODS);
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::World(WorldHit::Row(tokyo.id)))
+        );
+        app.key(vk::DELETE, NO_MODS);
+        let london = app.data.world_clocks[0].id;
+        assert_eq!(
+            app.state.keyboard_focus,
+            Some(Hit::World(WorldHit::Row(london)))
+        );
+        let remove = app
+            .layout
+            .world
+            .as_ref()
+            .unwrap()
+            .row(london)
+            .unwrap()
+            .remove;
+        click(&mut app, center(remove));
+        assert!(app.data.world_clocks.is_empty());
+        app.update_watch(false);
+        assert!(!app.minute_ticks);
+    }
+
+    #[test]
+    fn the_wheel_and_the_page_keys_scroll_a_clock_list_only_over_it() {
+        let mut app = clock_app();
+        for name in [
+            "São Paulo",
+            "Lisbon",
+            "New York",
+            "Los Angeles",
+            "Tokyo",
+            "Sydney",
+            "New Delhi",
+            "London",
+            "Paris",
+        ] {
+            let city = find_city(name).unwrap();
+            let id = app.data.new_id();
+            app.data.world_clocks.push(WorldClock {
+                id,
+                city: city.name_en.into(),
+                zone: city.zone.into(),
+            });
+        }
+        app.show_section(Section::WorldClock);
+        let max = app.layout.world.as_ref().unwrap().max_scroll;
+        assert!(max > WHEEL_STEP, "{max}");
+        // Over the sidebar the wheel does nothing; over the cities it scrolls them.
+        app.wheel(20.0, 300.0, -1.0, false);
+        assert_eq!(app.world_scroll, 0.0);
+        let area = app.layout.world.as_ref().unwrap().area;
+        app.wheel(area.center_x(), area.center_y(), -1.0, false);
+        assert_eq!(app.world_scroll, WHEEL_STEP);
+        app.key(vk::END, NO_MODS);
+        assert_eq!(app.world_scroll, max);
+        app.key(vk::PAGE_UP, NO_MODS);
+        assert!(app.world_scroll < max);
+        app.key(vk::HOME, NO_MODS);
+        assert_eq!(app.world_scroll, 0.0);
+    }
+
+    #[test]
+    fn live_damage_stays_live_with_the_pane_and_widens_with_anything_else() {
+        let mut damage = Damage::Clean;
+        damage.mark(Damage::Live);
+        damage.mark(Damage::Live);
+        assert_eq!(damage, Damage::Live);
+        damage.mark(Damage::Pane);
+        assert_eq!(damage, Damage::Pane);
+        damage.mark(Damage::Live);
+        assert_eq!(damage, Damage::Pane);
+        damage.mark(Damage::Sidebar);
+        assert_eq!(damage, Damage::Full);
+        let mut lights = Damage::Lights;
+        lights.mark(Damage::Live);
+        assert_eq!(lights, Damage::Full);
+    }
+
+    /// A glass button in an open editor eases, and is pressed, by repainting only around
+    /// the editor's card, and the frame those small repaints leave is the frame a whole
+    /// repaint draws: no lag from repainting the pane, and nothing left behind.
+    #[test]
+    fn an_editors_buttons_repaint_only_their_card_and_match_a_whole_frame() {
+        type Open = fn(&mut CalendarApp);
+        type Pick = fn(&CalendarApp) -> Option<shell_ui::RectF>;
+        let cases: [(Open, Pick, bool); 2] = [
+            (
+                |app| {
+                    app.show_section(Section::Alarms);
+                    app.new_alarm();
+                },
+                |app| {
+                    let editor = app.layout.alarms.as_ref()?.editor.as_ref()?;
+                    editor.field(AlarmField::Day(Weekday::Monday))
+                },
+                true,
+            ),
+            (
+                |app| app.new_event_at(Date::new(2026, 12, 16).at(14, 0)),
+                |app| app.layout.editor.as_ref()?.field(EditorField::Repeat),
+                false,
+            ),
+        ];
+        for (open, pick, click) in cases {
+            let mut app = app_with(&[]);
+            app.set_focused(true);
+            open(&mut app);
+            let start = Instant::now();
+            run_frames(&mut app, start);
+            let _ = app.take_damage();
+            let (w, h, _) = app.size;
+            let whole = ScreenRect::new(0, 0, w as i32, h as i32);
+            app.render(whole, true);
+            let card = app.open_card().expect("an editor is open");
+            let (x, y) = center(pick(&app).expect("the button is laid out"));
+            app.pointer_moved(x, y, NO_MODS);
+            if click {
+                app.pressed(x, y, NO_MODS, false);
+                app.released(x, y);
+            }
+            let reach = inflate(card, 24.0 * app.layout.scale);
+            let mut now = start + Duration::from_secs(5);
+            let mut frames = 0;
+            while app.needs_frame(false) {
+                now += Duration::from_millis(8);
+                app.step_motion(now);
+                if let Some(rect) = app.take_damage() {
+                    assert!(
+                        rect.x as f32 >= reach.x
+                            && rect.y as f32 >= reach.y
+                            && (rect.x + rect.width) as f32 <= reach.x + reach.width
+                            && (rect.y + rect.height) as f32 <= reach.y + reach.height,
+                        "{rect:?} reaches past the card {card:?}"
+                    );
+                    app.render(rect, true);
+                }
+                frames += 1;
+                assert!(frames < 400, "the buttons never came to rest");
+            }
+            assert!(frames > 1, "the button eased");
+            let partial = app.frame.clone();
+            app.render(whole, true);
+            let stale = partial
+                .iter()
+                .zip(&app.frame)
+                .filter(|&(a, b)| {
+                    (0..4).any(|byte| {
+                        let (a, b) = ((a >> (byte * 8)) & 0xFF, (b >> (byte * 8)) & 0xFF);
+                        a.abs_diff(b) > 3
+                    })
+                })
+                .count();
+            assert_eq!(stale, 0, "pixels the small repaints left behind");
+        }
+    }
+
     /// Renders the Calendar offscreen to PNGs for visual review (no window is created):
     /// `MAKO_CALENDAR_SNAPSHOT_DIR=<dir> cargo test -p platform-windows calendar_snapshot -- --ignored`
+    /// `MAKO_CALENDAR_SNAPSHOT_LANG=en-US` draws every one in that language.
     #[test]
     #[ignore = "writes PNG snapshots for manual review"]
     fn calendar_snapshot() {
         let Some(dir) = std::env::var_os("MAKO_CALENDAR_SNAPSHOT_DIR").map(PathBuf::from) else {
             return;
         };
+        let only_lang = std::env::var("MAKO_CALENDAR_SNAPSHOT_LANG")
+            .ok()
+            .map(|tag| Language::from_locale_tag(&tag));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, interface, scale, size, shot) in [
+            (
+                "light-card-over-sidebar",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "over-calendar",
+            ),
+            (
+                "dark-card-over-sidebar",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "over-calendar",
+            ),
+            (
+                "light-alarm-over-sidebar",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "over-alarms",
+            ),
+            (
+                "dark-picker-over-sidebar",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "over-world",
+            ),
             (
                 "light",
                 shell_core::InterfaceTheme::Light,
@@ -3765,6 +7158,146 @@ mod tests {
                 (880, 560),
                 "alarms-empty",
             ),
+            (
+                "light-glass-press",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "glass-press",
+            ),
+            (
+                "dark-glass-press-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                (1040, 700),
+                "glass-press",
+            ),
+            (
+                "light-pill-glide",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "pill-glide",
+            ),
+            (
+                "dark-pill-glide-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "pill-glide",
+            ),
+            (
+                "light-today-press",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "today-press",
+            ),
+            (
+                "light-select-glide",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "select-glide",
+            ),
+            (
+                "dark-mini-turn-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                (1040, 700),
+                "mini-turn",
+            ),
+            (
+                "light-editor-pop",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "editor-pop",
+            ),
+            (
+                "dark-alarm-pop-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "alarm-pop",
+            ),
+            (
+                "light-timer",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "timer",
+            ),
+            (
+                "dark-timer-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "timer",
+            ),
+            (
+                "dark-timer-empty",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (880, 560),
+                "timer-empty",
+            ),
+            (
+                "light-stopwatch-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                (1040, 700),
+                "stopwatch",
+            ),
+            (
+                "dark-stopwatch",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                (1040, 700),
+                "stopwatch",
+            ),
+            (
+                "light-stopwatch-zero",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (880, 560),
+                "stopwatch-zero",
+            ),
+            (
+                "light-world",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (1040, 700),
+                "world",
+            ),
+            (
+                "dark-world-1.5x",
+                shell_core::InterfaceTheme::Dark,
+                1.5,
+                (1040, 700),
+                "world",
+            ),
+            (
+                "dark-world-picker-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                (1040, 700),
+                "world-picker",
+            ),
+            (
+                "light-world-picker",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (880, 560),
+                "world-picker",
+            ),
+            (
+                "light-world-empty-en",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                (880, 560),
+                "world-empty",
+            ),
         ] {
             let (w, h) = (
                 (size.0 as f32 * scale).round() as u32,
@@ -3812,11 +7345,12 @@ mod tests {
             if shot == "month" && scale == 1.5 {
                 data.calendars[2].visible = false;
             }
-            let lang = if shot == "english" {
-                Language::EnUs
-            } else {
-                Language::PtBr
+            let lang = match &only_lang {
+                Some(lang) => *lang,
+                None if matches!(shot, "english" | "world-empty") => Language::EnUs,
+                None => Language::PtBr,
             };
+            data.translate_default_calendars(lang);
             let mut app = CalendarApp::new(
                 data,
                 None,
@@ -3837,7 +7371,108 @@ mod tests {
             );
             app.set_focused(true);
             app.sidebar.snap(&app.layout);
+            set_now(NOW_MS);
+            app.now_ms = test_ms;
+            app.zones = snapshot_zones;
+            let show = |app: &mut CalendarApp, section: Section| {
+                app.show_section(section);
+                app.sidebar.snap(&app.layout);
+                app.state.sidebar = app.sidebar.motion();
+            };
             match shot {
+                "timer" | "timer-empty" => {
+                    if shot == "timer" {
+                        for (label, minutes, state) in [
+                            (
+                                "Chá",
+                                5,
+                                TimerState::Running {
+                                    ends_at_ms: NOW_MS + 192_000,
+                                },
+                            ),
+                            (
+                                "Pão no forno",
+                                45,
+                                TimerState::Paused {
+                                    remaining_ms: 31 * 60_000 + 5_000,
+                                },
+                            ),
+                            (
+                                "",
+                                10,
+                                TimerState::Running {
+                                    ends_at_ms: NOW_MS - 5_000,
+                                },
+                            ),
+                            ("Ovos cozidos", 9, TimerState::Idle),
+                        ] {
+                            let id = app.data.new_id();
+                            app.data.timers.push(Timer {
+                                id,
+                                label: label.into(),
+                                duration_ms: minutes * 60_000,
+                                state,
+                                sound: 1,
+                            });
+                        }
+                    }
+                    show(&mut app, Section::Timer);
+                    if scale > 1.0 {
+                        app.focus_composer();
+                    } else {
+                        let preset = app.layout.timers.as_ref().unwrap().composer.presets[2];
+                        app.pointer_moved(preset.center_x(), preset.center_y(), NO_MODS);
+                    }
+                }
+                "stopwatch" | "stopwatch-zero" => {
+                    if shot == "stopwatch" {
+                        app.data.stopwatch = Stopwatch {
+                            state: StopwatchState::Running {
+                                started_ms: NOW_MS - 83_450,
+                                carried_ms: 0,
+                            },
+                            laps: vec![21_300, 40_120, 62_870],
+                        };
+                    }
+                    show(&mut app, Section::Stopwatch);
+                    if shot == "stopwatch" && scale == 1.0 {
+                        app.key(vk::TAB, NO_MODS);
+                    }
+                }
+                "world" | "world-picker" | "world-empty" => {
+                    if shot != "world-empty" {
+                        for name in [
+                            "São Paulo",
+                            "Lisbon",
+                            "New York",
+                            "Los Angeles",
+                            "Tokyo",
+                            "Sydney",
+                            "New Delhi",
+                        ] {
+                            let city = find_city(name).unwrap();
+                            let id = app.data.new_id();
+                            app.data
+                                .world_clocks
+                                .push(shell_core::calendar::WorldClock {
+                                    id,
+                                    city: city.name_en.into(),
+                                    zone: city.zone.into(),
+                                });
+                        }
+                    }
+                    show(&mut app, Section::WorldClock);
+                    if shot == "world-picker" {
+                        app.open_picker();
+                        type_text(&mut app, "sa");
+                        app.key(vk::DOWN, NO_MODS);
+                        app.key(vk::DOWN, NO_MODS);
+                    } else if let Some(row) = app.layout.world.as_ref().unwrap().rows.get(1) {
+                        // Larger, the pointer is on the city's glass "x", turned red.
+                        let at = center(if scale > 1.0 { row.remove } else { row.rect });
+                        app.pointer_moved(at.0, at.1, NO_MODS);
+                    }
+                }
                 "editor" | "confirm" => {
                     let day = Date::new(2026, 12, 16);
                     if shot == "confirm" {
@@ -3928,7 +7563,7 @@ mod tests {
                         zoom.progress = 0.3;
                     }
                 }
-                "alarms" | "alarms-editor" | "alarms-empty" => {
+                "alarms" | "alarms-editor" | "alarms-empty" | "glass-press" | "alarm-pop" => {
                     let mut ids = Vec::new();
                     if shot != "alarms-empty" {
                         let mon_wed_fri = WeekdaySet::EMPTY
@@ -3956,7 +7591,27 @@ mod tests {
                     app.show_section(Section::Alarms);
                     app.sidebar.snap(&app.layout);
                     app.state.sidebar = app.sidebar.motion();
-                    if shot == "alarms-editor" {
+                    if shot == "alarm-pop" {
+                        // Growing out of its alarm's card, a little past halfway.
+                        app.open_alarm(ids[1]);
+                        app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+                        if let Some(pop) = &mut app.card_pop {
+                            pop.progress = 0.45;
+                            pop.velocity = 4.0;
+                        }
+                    } else if shot == "glass-press" {
+                        // Save held down, and Tuesday bouncing as it was just turned on.
+                        app.open_alarm(ids[2]);
+                        let card = app.layout.alarms.as_ref().unwrap().editor.clone().unwrap();
+                        let day = Hit::Alarm(AlarmHit::Field(AlarmField::Day(Weekday::Tuesday)));
+                        app.activate(day);
+                        let save = center(card.field(AlarmField::Save).unwrap());
+                        app.pointer_moved(save.0, save.1, NO_MODS);
+                        app.pressed(save.0, save.1, NO_MODS, false);
+                        settle_buttons(&mut app);
+                        app.buttons.kick(day);
+                        step_buttons_for(&mut app, 5);
+                    } else if shot == "alarms-editor" {
                         app.open_alarm(ids[2]);
                         let card = app.layout.alarms.as_ref().unwrap().editor.clone().unwrap();
                         app.with_alarm_editor(|editor, _| {
@@ -3970,10 +7625,68 @@ mod tests {
                         app.pointer_moved(at.0, at.1, NO_MODS);
                     }
                 }
+                "pill-glide" => {
+                    // Pressed on "Week", the pill turns liquid; let go, it glides there.
+                    settle_buttons(&mut app);
+                    let week = center(app.layout.rect_of(Hit::View(CalendarView::Week)).unwrap());
+                    app.pointer_moved(week.0, week.1, NO_MODS);
+                    app.pressed(week.0, week.1, NO_MODS, false);
+                    step_buttons_for(&mut app, 4);
+                    app.released(week.0, week.1);
+                    app.zoom = None;
+                    step_buttons_for(&mut app, 9);
+                }
+                "select-glide" | "mini-turn" => {
+                    // A week later: the tile glides down and the agenda crossfades; or the small
+                    // month turns, its days drifting away as they fade.
+                    app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+                    app.step_motion(Instant::now());
+                    if shot == "select-glide" {
+                        app.key(vk::DOWN, NO_MODS);
+                    } else {
+                        app.turn_mini(1);
+                    }
+                    let start = Instant::now();
+                    for frame in 1..=5 {
+                        app.step_motion(start + Duration::from_millis(8 * frame));
+                    }
+                }
+                "editor-pop" => {
+                    app.new_event_at(Date::new(2026, 12, 16).at(14, 0));
+                    app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
+                    if let Some(pop) = &mut app.card_pop {
+                        pop.progress = 0.5;
+                        pop.velocity = 4.0;
+                    }
+                }
+                // A card carried over the sidebar.
+                "over-calendar" | "over-alarms" | "over-world" => {
+                    let at = ["over-calendar", "over-alarms", "over-world"]
+                        .iter()
+                        .position(|name| *name == shot)
+                        .unwrap();
+                    let (section, open) = CARDS[at];
+                    app.show_section(section);
+                    open(&mut app);
+                    app.card_at = Some((70.0, 120.0));
+                    app.update_layout();
+                }
+                "today-press" => {
+                    let today = center(app.layout.today);
+                    app.pointer_moved(today.0, today.1, NO_MODS);
+                    app.pressed(today.0, today.1, NO_MODS, false);
+                }
                 _ => {
                     let cell = center(app.layout.cell(Date::new(2026, 12, 11)).unwrap());
                     app.pointer_moved(cell.0, cell.1 + 20.0 * scale, NO_MODS);
                 }
+            }
+            if !matches!(shot, "glass-press" | "pill-glide") {
+                settle_buttons(&mut app);
+            }
+            if !matches!(shot, "editor-pop" | "alarm-pop") {
+                // The editors' cards as they are once open.
+                app.card_pop = None;
             }
             app.render(ScreenRect::new(0, 0, w as i32, h as i32), true);
             let dark = interface == shell_core::InterfaceTheme::Dark;

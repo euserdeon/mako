@@ -18,6 +18,7 @@ use mako_ui::widgets::button::{ButtonLook, ButtonVariant, draw_button};
 use mako_ui::widgets::chrome::{NavButton, NavState, draw_nav_pill};
 use mako_ui::widgets::segmented::{IconSegment, draw_icon_segmented};
 use mako_ui::widgets::sidebar::draw_sidebar_pills;
+use shell_core::i18n::{fill, finder_strings};
 use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::SystemFonts;
 use shell_ui::RectF;
@@ -577,7 +578,7 @@ impl FinderRenderer {
             if tab.search_query.is_empty() && !tab.search_active {
                 self.text.draw_text_in_rect(
                     canvas,
-                    "Search",
+                    finder_strings().search,
                     input_rect,
                     FontFace::Regular,
                     (12.5 * s).round(),
@@ -705,10 +706,10 @@ impl FinderRenderer {
         // 1. Sticky Table Header (`Name`, `Size`, `Kind`, `Date Modified`)
         let hdr_font = (11.5 * s).round();
         let headers = [
-            (SortColumn::Name, "Name", false),
-            (SortColumn::Size, "Size", true),
-            (SortColumn::Kind, "Kind", false),
-            (SortColumn::Modified, "Date Modified", false),
+            (SortColumn::Name, finder_strings().name, false),
+            (SortColumn::Size, finder_strings().size, true),
+            (SortColumn::Kind, finder_strings().kind, false),
+            (SortColumn::Modified, finder_strings().date_modified, false),
         ];
         for (idx, (col, label, right_align)) in headers.iter().enumerate() {
             let col_l = &layout.list_columns[idx];
@@ -778,9 +779,9 @@ impl FinderRenderer {
         }
         if tab.visible_len() == 0 {
             let msg = if matches!(tab.location, FinderLocation::Search { .. }) || !tab.search_query.is_empty() {
-                "No matching items"
+                finder_strings().no_matches
             } else {
-                "This folder is empty"
+                finder_strings().empty_folder
             };
             self.text.draw_text_centered(
                 &mut vp,
@@ -974,7 +975,7 @@ impl FinderRenderer {
             return;
         }
         if tab.visible_len() == 0 {
-            self.text.draw_text_centered(&mut vp, "This folder is empty", layout.content_viewport, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
+            self.text.draw_text_centered(&mut vp, finder_strings().empty_folder, layout.content_viewport, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
             return;
         }
 
@@ -1071,7 +1072,7 @@ impl FinderRenderer {
             }
 
             if col.is_loading && col.entries.is_empty() {
-                self.text.draw_text_centered(&mut col_canvas, "Loading...", col_l.rect, FontFace::Regular, font_px, theme.text_muted);
+                self.text.draw_text_centered(&mut col_canvas, finder_strings().loading, col_l.rect, FontFace::Regular, font_px, theme.text_muted);
             } else {
                 for row_l in &col_l.rows {
                     let Some(entry) = col.entries.get(row_l.visible_idx) else {
@@ -1194,10 +1195,10 @@ impl FinderRenderer {
             y += 12.0 * s;
 
             let rows = [
-                ("Kind", entry.kind_label.clone()),
-                ("Size", format_file_size(entry.size_bytes, entry.is_dir)),
-                ("Modified", format_macos_date(entry.modified_unix_secs, model.utc_offset_secs, ctx.now_local)),
-                ("Created", format_macos_date(entry.created_unix_secs, model.utc_offset_secs, ctx.now_local)),
+                (finder_strings().kind, entry.kind_label.clone()),
+                (finder_strings().size, format_file_size(entry.size_bytes, entry.is_dir)),
+                (finder_strings().modified, format_macos_date(entry.modified_unix_secs, model.utc_offset_secs, ctx.now_local)),
+                (finder_strings().created, format_macos_date(entry.created_unix_secs, model.utc_offset_secs, ctx.now_local)),
             ];
             for (k, v) in rows {
                 let row_r = RectF::new(insp.rect.x + pad, y, rw, 20.0 * s);
@@ -1227,7 +1228,7 @@ impl FinderRenderer {
                 format_status_bar(tab.visible_len(), tab.selection.len(), tab.free_bytes)
             }
         } else if tab.load_error.is_some() {
-            "Location unavailable - click Try Again to reconnect".to_string()
+            finder_strings().location_unavailable.to_string()
         } else if let Some(ref notice) = tab.status_notice {
             notice.clone()
         } else {
@@ -1284,7 +1285,7 @@ impl FinderRenderer {
 
             self.text.draw_text_centered(
                 canvas,
-                "Unable to Connect",
+                finder_strings().unable_to_connect,
                 RectF::new(card.x + pad_x, icon_cy + 18.0 * s, text_w, 22.0 * s),
                 FontFace::Semibold,
                 (14.0 * s).round(),
@@ -1307,7 +1308,7 @@ impl FinderRenderer {
                     canvas,
                     &mut self.text,
                     btn,
-                    "Try Again",
+                    finder_strings().try_again,
                     ButtonVariant::Primary,
                     ButtonLook {
                         hovered,
@@ -1339,7 +1340,7 @@ impl FinderRenderer {
             let title = tab
                 .loading_message
                 .as_deref()
-                .unwrap_or("Loading...");
+                .unwrap_or(finder_strings().loading);
             self.text.draw_text_centered(
                 canvas,
                 title,
@@ -1350,7 +1351,7 @@ impl FinderRenderer {
             );
             self.text.draw_text_centered(
                 canvas,
-                "You can keep browsing other folders while connecting",
+                finder_strings().keep_browsing,
                 RectF::new(card.x + pad_x, icon_cy + 40.0 * s, text_w, 20.0 * s),
                 FontFace::Regular,
                 (11.5 * s).round(),
@@ -1365,7 +1366,7 @@ impl FinderRenderer {
                     canvas,
                     &mut self.text,
                     btn,
-                    "Cancel",
+                    finder_strings().cancel,
                     ButtonVariant::Secondary,
                     ButtonLook {
                         hovered,
@@ -1431,13 +1432,13 @@ impl FinderRenderer {
             theme.toolbar_pill_active_bg
         };
         canvas.fill_rounded_rect(ql_layout.open_btn, ql_layout.open_btn.height * 0.5, open_bg);
-        self.text.draw_text_centered(canvas, "Open App", ql_layout.open_btn, FontFace::Semibold, (11.5 * s).round(), theme.text_primary);
+        self.text.draw_text_centered(canvas, finder_strings().open_app, ql_layout.open_btn, FontFace::Semibold, (11.5 * s).round(), theme.text_primary);
 
         // Preview Body
         let mut body = canvas.with_clip(ClipRect::from_rect_f(ql_layout.body_rect));
         match &ql.content {
             QuickLookContent::Loading => {
-                self.text.draw_text_centered(&mut body, "Loading preview...", ql_layout.body_rect, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
+                self.text.draw_text_centered(&mut body, finder_strings().loading_preview, ql_layout.body_rect, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
             }
             QuickLookContent::Image { bitmap, .. } => {
                 let scale = (ql_layout.body_rect.width / bitmap.width.max(1) as f32)
@@ -1466,7 +1467,7 @@ impl FinderRenderer {
                 }
                 if *truncated {
                     let note_r = RectF::new(ql_layout.body_rect.x, ql_layout.body_rect.bottom() - 20.0 * s, ql_layout.body_rect.width, 18.0 * s);
-                    self.text.draw_text_centered(&mut body, "Preview truncated (open file to view all)", note_r, FontFace::Regular, (11.0 * s).round(), theme.text_muted);
+                    self.text.draw_text_centered(&mut body, finder_strings().preview_truncated, note_r, FontFace::Regular, (11.0 * s).round(), theme.text_muted);
                 }
             }
             QuickLookContent::FolderSummary { item_count } => {
@@ -1478,7 +1479,11 @@ impl FinderRenderer {
                     sz as f32,
                 );
                 self.draw_entry_icon(&mut body, &ql.entry, icon_r, sz, ctx.os_icons, theme);
-                let summary = format!("{} - {item_count} items", ql.entry.kind_label);
+                let summary = format!(
+                    "{} - {}",
+                    ql.entry.kind_label,
+                    format_status_bar(*item_count, 0, None)
+                );
                 self.text.draw_text_centered(
                     &mut body,
                     &summary,
@@ -1487,9 +1492,9 @@ impl FinderRenderer {
                     (14.0 * s).round(),
                     theme.text_primary,
                 );
-                let mod_str = format!(
-                    "Modified {}",
-                    format_macos_date(ql.entry.modified_unix_secs, ctrl.model.utc_offset_secs, ctx.now_local)
+                let mod_str = fill(
+                    finder_strings().modified_on,
+                    &[&format_macos_date(ql.entry.modified_unix_secs, ctrl.model.utc_offset_secs, ctx.now_local)],
                 );
                 self.text.draw_text_centered(
                     &mut body,
@@ -1535,12 +1540,12 @@ impl FinderRenderer {
     ) {
         let count = drag.paths.len();
         let text = if count > 1 {
-            format!("{} (+{} more)", drag.label, count - 1)
+            fill(finder_strings().drag_more, &[&drag.label, &(count - 1)])
         } else {
             drag.label.clone()
         };
         let label = if drag.copy_mode {
-            format!("Copy: {text}")
+            fill(finder_strings().drag_copy, &[&text])
         } else {
             text
         };

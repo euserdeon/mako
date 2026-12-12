@@ -1,3 +1,4 @@
+use crate::i18n::SettingsStrings;
 use serde::{Deserialize, Serialize};
 
 use crate::theme::DockThemeMode;
@@ -22,11 +23,11 @@ impl InterfaceTheme {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-            Self::Auto => "Auto",
+            Self::Light => t.light,
+            Self::Dark => t.dark,
+            Self::Auto => t.auto,
         }
     }
 }
@@ -70,13 +71,13 @@ impl GlassMode {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::MatchSystem => "Match System",
-            Self::LightGlass => "Light Glass",
-            Self::DarkGlass => "Dark Glass",
-            Self::DynamicLight => "Dynamic Light",
-            Self::DynamicDark => "Dynamic Dark",
+            Self::MatchSystem => t.match_system,
+            Self::LightGlass => t.light_glass,
+            Self::DarkGlass => t.dark_glass,
+            Self::DynamicLight => t.dynamic_light,
+            Self::DynamicDark => t.dynamic_dark,
         }
     }
 }
@@ -123,17 +124,17 @@ impl AccentColor {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::Multicolor => "Multicolor",
-            Self::Blue => "Blue",
-            Self::Purple => "Purple",
-            Self::Pink => "Pink",
-            Self::Red => "Red",
-            Self::Orange => "Orange",
-            Self::Yellow => "Yellow",
-            Self::Green => "Green",
-            Self::Graphite => "Graphite",
+            Self::Multicolor => t.multicolor,
+            Self::Blue => t.blue,
+            Self::Purple => t.purple,
+            Self::Pink => t.pink,
+            Self::Red => t.red,
+            Self::Orange => t.orange,
+            Self::Yellow => t.yellow,
+            Self::Green => t.green,
+            Self::Graphite => t.graphite,
         }
     }
 
@@ -259,16 +260,16 @@ impl GlassParameter {
         Self::Shadow,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::Tint => "Tint Level",
-            Self::Blur => "Blur Intensity",
-            Self::Saturation => "Saturation",
-            Self::Refraction => "Refraction Strength",
-            Self::Bevel => "Bevel Width",
-            Self::Dispersion => "RGB Dispersion",
-            Self::Rim => "Rim / Specular",
-            Self::Shadow => "Shadow",
+            Self::Tint => t.tint,
+            Self::Blur => t.blur,
+            Self::Saturation => t.saturation,
+            Self::Refraction => t.refraction,
+            Self::Bevel => t.bevel,
+            Self::Dispersion => t.dispersion,
+            Self::Rim => t.rim,
+            Self::Shadow => t.shadow,
         }
     }
 
@@ -338,12 +339,12 @@ pub enum GlassPreset {
 impl GlassPreset {
     pub const ALL: [Self; 4] = [Self::Tahoe, Self::Crystal, Self::Frosted, Self::WetIce];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::Tahoe => "Tahoe Default",
-            Self::Crystal => "Crystal Clear",
-            Self::Frosted => "Frosted",
-            Self::WetIce => "Wet Ice",
+            Self::Tahoe => t.preset_tahoe,
+            Self::Crystal => t.preset_crystal,
+            Self::Frosted => t.preset_frosted,
+            Self::WetIce => t.preset_wet_ice,
         }
     }
 

@@ -203,6 +203,46 @@ pub enum TopBarEffect {
     QuitMako,
 }
 
+/// Which asynchronous background refreshes should be kicked off when a top-bar item is clicked.
+///
+/// Clicking unrelated menus (File, Edit, Clock, Battery, etc.) must NOT trigger WLAN scans,
+/// `powercfg.exe`, Bluetooth/DDC-CI probes, or Start Menu indexing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TopBarRefreshScope {
+    pub network_scan: bool,
+    pub control_center: bool,
+    pub spotlight: bool,
+}
+
+pub const fn refresh_scope_for_item(item: TopBarItemId) -> TopBarRefreshScope {
+    match item {
+        TopBarItemId::Right(TopBarSystemItem::Network) => TopBarRefreshScope {
+            network_scan: true,
+            control_center: false,
+            spotlight: false,
+        },
+        TopBarItemId::Right(TopBarSystemItem::ControlCenter) => TopBarRefreshScope {
+            network_scan: false,
+            control_center: true,
+            spotlight: false,
+        },
+        TopBarItemId::Right(TopBarSystemItem::Search) => TopBarRefreshScope {
+            network_scan: false,
+            control_center: false,
+            spotlight: true,
+        },
+        TopBarItemId::Left(_)
+        | TopBarItemId::TrayPin(_)
+        | TopBarItemId::Right(
+            TopBarSystemItem::Battery | TopBarSystemItem::Clock | TopBarSystemItem::Tray,
+        ) => TopBarRefreshScope {
+            network_scan: false,
+            control_center: false,
+            spotlight: false,
+        },
+    }
+}
+
 /// Snapshot of state passed into a modal top-bar popup/scrub session.
 pub struct TopBarSessionContext<'a> {
     pub monitor: MonitorEntry,
@@ -217,8 +257,8 @@ pub struct TopBarSessionContext<'a> {
     pub menu_bar_cfg: &'a MenuBarConfig,
     pub battery: BatteryStatus,
     pub network: &'a NetworkStatus,
-    pub control_center: &'a ControlCenterState,
-    pub spotlight_catalog: &'a [SpotlightItem],
+    pub control_center: Option<&'a ControlCenterState>,
+    pub spotlight_catalog: &'a Arc<[SpotlightItem]>,
     pub pinned_tray_keys: &'a [String],
     pub pinned_tray_items: &'a [TrayIconEntry],
     pub secondary_click: bool,
@@ -244,8 +284,8 @@ pub struct BarItemJob {
     pub menu_bar_cfg: MenuBarConfig,
     pub battery: BatteryStatus,
     pub network: NetworkStatus,
-    pub control_center: ControlCenterState,
-    pub spotlight_catalog: Vec<SpotlightItem>,
+    pub control_center: Option<ControlCenterState>,
+    pub spotlight_catalog: Arc<[SpotlightItem]>,
     pub pinned_tray_keys: Vec<String>,
     pub pinned_tray_items: Vec<TrayIconEntry>,
     pub tray_sync_slot: TraySyncSlot,
@@ -264,7 +304,7 @@ pub enum TopBarModalJob {
         /// Boxed, like `BarItem`'s payload, so the job stays small to move.
         theme: Box<DockTheme>,
         lang: Language,
-        spotlight_catalog: Vec<SpotlightItem>,
+        spotlight_catalog: Arc<[SpotlightItem]>,
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
     },
@@ -323,7 +363,7 @@ impl TopBarModalJob {
                     menu_bar_cfg: &menu_bar_cfg,
                     battery,
                     network: &network,
-                    control_center: &control_center,
+                    control_center: control_center.as_ref(),
                     spotlight_catalog: &spotlight_catalog,
                     pinned_tray_keys: &pinned_tray_keys,
                     pinned_tray_items: &pinned_tray_items,
@@ -631,7 +671,7 @@ pub fn run_top_bar_item_session(
                             mon_rect,
                             ctx.theme,
                             dpi,
-                            ctx.spotlight_catalog.to_vec(),
+                            Arc::clone(ctx.spotlight_catalog),
                             ctx.lang,
                             backdrop,
                         )
@@ -646,7 +686,7 @@ pub fn run_top_bar_item_session(
                         ctx.monitor.hmon_raw,
                         ctx.theme,
                         dpi,
-                        ctx.control_center.clone(),
+                        ctx.control_center.cloned().unwrap_or_default(),
                         ctx.lang,
                         backdrop,
                         &scrub_targets,
@@ -744,7 +784,7 @@ pub fn run_spotlight_dialog(
     monitor: MonitorEntry,
     theme: &DockTheme,
     lang: Language,
-    catalog: Vec<SpotlightItem>,
+    catalog: Arc<[SpotlightItem]>,
     backdrop: GlassBackdropContext<'_>,
 ) -> TopBarEffect {
     let shell_pid = std::process::id();
@@ -1351,7 +1391,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             ctx.monitor,
             ctx.theme,
             ctx.lang,
-            ctx.spotlight_catalog.to_vec(),
+            Arc::clone(ctx.spotlight_catalog),
             ctx.backdrop,
         ),
         CMD_HELP_APP => {
@@ -1360,7 +1400,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
         }
         CMD_HELP_SHORTCUTS => {
             let lines = vec![
-                (s.mako_search.to_string(), "Alt + Space".to_string()),
+                (s.mako_search.to_string(), format!("Alt + {}", s.key_space)),
                 (s.quit_mako_restore.to_string(), "Ctrl + Alt + Shift + F11".to_string()),
                 (s.close_window.to_string(), "Alt + F4 / Ctrl + W".to_string()),
                 (s.new_finder_window.to_string(), "Ctrl + N".to_string()),
@@ -1410,5 +1450,45 @@ mod tests {
         ] {
             assert_eq!(scrubs_to(TopBarItemId::Right(item)), scrubs, "{item:?}");
         }
+    }
+
+    #[test]
+    fn refresh_scope_only_triggers_for_matching_top_bar_item() {
+        let none = TopBarRefreshScope::default();
+        for kind in TopBarMenuKind::ALL {
+            assert_eq!(refresh_scope_for_item(TopBarItemId::Left(kind)), none);
+        }
+        assert_eq!(
+            refresh_scope_for_item(TopBarItemId::Right(TopBarSystemItem::Battery)),
+            none
+        );
+        assert_eq!(
+            refresh_scope_for_item(TopBarItemId::Right(TopBarSystemItem::Clock)),
+            none
+        );
+        assert_eq!(
+            refresh_scope_for_item(TopBarItemId::Right(TopBarSystemItem::Network)),
+            TopBarRefreshScope {
+                network_scan: true,
+                control_center: false,
+                spotlight: false,
+            }
+        );
+        assert_eq!(
+            refresh_scope_for_item(TopBarItemId::Right(TopBarSystemItem::ControlCenter)),
+            TopBarRefreshScope {
+                network_scan: false,
+                control_center: true,
+                spotlight: false,
+            }
+        );
+        assert_eq!(
+            refresh_scope_for_item(TopBarItemId::Right(TopBarSystemItem::Search)),
+            TopBarRefreshScope {
+                network_scan: false,
+                control_center: false,
+                spotlight: true,
+            }
+        );
     }
 }

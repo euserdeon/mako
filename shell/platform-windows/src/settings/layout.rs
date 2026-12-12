@@ -1,8 +1,9 @@
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
+use shell_core::i18n::SettingsStrings;
 use shell_core::{
     AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
-    DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme, LanguagePreference,
-    TrayDisplayMode,
+    DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme, Language,
+    LanguagePreference, TrayDisplayMode,
 };
 use shell_ui::RectF;
 
@@ -11,6 +12,7 @@ use super::glyphs::SidebarGlyph;
 /// The panes Settings can show.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum Page {
+    General,
     #[default]
     Appearance,
     DesktopDock,
@@ -18,18 +20,13 @@ pub(super) enum Page {
 }
 
 impl Page {
-    pub const fn title(self) -> &'static str {
+    pub const fn title(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::Appearance => "Appearance",
-            Self::DesktopDock => "Desktop & Dock",
-            Self::MenuBar => "Menu Bar",
+            Self::General => t.general,
+            Self::Appearance => t.appearance,
+            Self::DesktopDock => t.desktop_dock,
+            Self::MenuBar => t.menu_bar,
         }
-    }
-
-    fn from_title(title: &str) -> Option<Self> {
-        [Self::Appearance, Self::DesktopDock, Self::MenuBar]
-            .into_iter()
-            .find(|page| page.title() == title)
     }
 }
 
@@ -47,12 +44,12 @@ pub(super) enum SliderId {
 const REVEAL_DELAY_STEP_MS: f32 = 25.0;
 
 impl SliderId {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, t: &SettingsStrings) -> &'static str {
         match self {
-            Self::Glass(parameter) => parameter.label(),
-            Self::DockSize => "Size",
-            Self::DockMagnification => "Magnification",
-            Self::DockRevealDelay => "Delay before showing",
+            Self::Glass(parameter) => parameter.label(t),
+            Self::DockSize => t.size,
+            Self::DockMagnification => t.magnification,
+            Self::DockRevealDelay => t.reveal_delay,
         }
     }
 
@@ -114,24 +111,24 @@ impl SliderId {
     }
 
     /// What the two ends of the track mean, written under them as macOS does.
-    pub const fn captions(self) -> (&'static str, &'static str) {
+    pub const fn captions(self, t: &SettingsStrings) -> (&'static str, &'static str) {
         match self {
-            Self::Glass(GlassParameter::Tint) => ("Clear", "Tinted"),
-            Self::Glass(GlassParameter::Blur) => ("Sharp", "Frosted"),
-            Self::Glass(GlassParameter::Saturation) => ("Muted", "Vivid"),
-            Self::Glass(GlassParameter::Refraction) => ("Flat", "Strong"),
-            Self::Glass(GlassParameter::Bevel) => ("Thin", "Wide"),
-            Self::Glass(GlassParameter::Dispersion) => ("None", "Prismatic"),
-            Self::Glass(GlassParameter::Rim) => ("Soft", "Bright"),
-            Self::Glass(GlassParameter::Shadow) => ("None", "Deep"),
-            Self::DockSize => ("Small", "Large"),
-            Self::DockMagnification => ("Off", "Large"),
-            Self::DockRevealDelay => ("Instant", "1 s"),
+            Self::Glass(GlassParameter::Tint) => (t.low_tint, t.high_tint),
+            Self::Glass(GlassParameter::Blur) => (t.low_blur, t.high_blur),
+            Self::Glass(GlassParameter::Saturation) => (t.low_saturation, t.high_saturation),
+            Self::Glass(GlassParameter::Refraction) => (t.low_refraction, t.high_refraction),
+            Self::Glass(GlassParameter::Bevel) => (t.low_bevel, t.high_bevel),
+            Self::Glass(GlassParameter::Dispersion) => (t.low_dispersion, t.high_dispersion),
+            Self::Glass(GlassParameter::Rim) => (t.low_rim, t.high_rim),
+            Self::Glass(GlassParameter::Shadow) => (t.low_shadow, t.high_shadow),
+            Self::DockSize => (t.small, t.large),
+            Self::DockMagnification => (t.off, t.large),
+            Self::DockRevealDelay => (t.instant, "1 s"),
         }
     }
 
     /// The value shown at the end of the row.
-    pub fn value_text(self, appearance: &Appearance, os_dark: bool) -> String {
+    pub fn value_text(self, appearance: &Appearance, os_dark: bool, t: &SettingsStrings) -> String {
         match self {
             Self::Glass(parameter) => {
                 let value = parameter.value(appearance.glass, appearance.glass_mode(os_dark));
@@ -142,9 +139,9 @@ impl SliderId {
                 }
             }
             Self::DockSize => format!("{:.0} pt", appearance.dock.icon_size),
-            Self::DockMagnification if !appearance.dock.magnifies() => "Off".to_string(),
+            Self::DockMagnification if !appearance.dock.magnifies() => t.off.to_string(),
             Self::DockMagnification => format!("{:.2}\u{d7}", appearance.dock.magnification),
-            Self::DockRevealDelay if appearance.dock.reveal_delay_ms == 0 => "Instant".to_string(),
+            Self::DockRevealDelay if appearance.dock.reveal_delay_ms == 0 => t.instant.to_string(),
             Self::DockRevealDelay => format!("{} ms", appearance.dock.reveal_delay_ms),
         }
     }
@@ -176,10 +173,27 @@ impl Unavailable {
         matches!(self, Self::PositionBottom | Self::TitleBarZoom)
     }
 
-    /// Whether the option is drawn as a switch (the rest are segments).
+    /// Whether the option is drawn as a switch (the rest are choices in a list).
     pub const fn is_switch(self) -> bool {
         matches!(self, Self::MinimizeIntoIcon | Self::Recents)
     }
+}
+
+/// A row whose choices are in the list its pop-up button opens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Popup {
+    DockPosition,
+    Minimize,
+    TitleBarDoubleClick,
+    DockHide,
+    DockDisplays,
+    DockApps,
+    MenuBarHide,
+    MenuBarDisplays,
+    MenuBarBattery,
+    MenuBarTray,
+    MenuBarClock,
+    Language,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -193,6 +207,8 @@ pub(super) enum Control {
     Slider(SliderId),
     ToggleAnimations,
     ToggleTopScale,
+    /// The button that opens a row's list. The choices in it are controls of their own.
+    Popup(Popup),
     Minimize(MinimizeEffect),
     ToggleLaunchBounce,
     ToggleIndicators,
@@ -217,8 +233,8 @@ pub(super) enum Control {
     MenuBarTray(TrayDisplayMode),
     /// Menu Bar → `Clock`: Windows' own format (`None`), or 24-hour (`Some(true)`) / 12-hour.
     MenuBarClock(Option<bool>),
-    /// Menu Bar → `Language` of the menu bar and the Dock's menus.
-    MenuBarLanguage(LanguagePreference),
+    /// General → the language all of Mako speaks.
+    Language(LanguagePreference),
     /// Menu Bar → Spotlight on Alt+Space.
     SpotlightHotkey,
 }
@@ -248,8 +264,30 @@ impl Control {
             _ => return None,
         })
     }
+
+    /// Whether `appearance` has this choice of a list.
+    fn is_chosen(self, appearance: &Appearance) -> bool {
+        let bar = appearance.menu_bar;
+        match self {
+            Self::Minimize(effect) => {
+                appearance.animations.genie_minimize == (effect == MinimizeEffect::Genie)
+            }
+            Self::Unavailable(option) => option.is_on(),
+            Self::DockHide(mode) => appearance.dock.hide_mode == mode,
+            Self::DockDisplays(displays) => appearance.dock.displays == displays,
+            Self::DockApps(scope) => appearance.dock.apps_scope == scope,
+            Self::MenuBarHide(full_screen) => bar.auto_hide_fullscreen == full_screen,
+            Self::MenuBarDisplays(all) => bar.multi_monitor == all,
+            Self::MenuBarBattery(mode) => bar.show_battery == mode,
+            Self::MenuBarTray(mode) => bar.show_tray == mode,
+            Self::MenuBarClock(format) => bar.clock_24h == format,
+            Self::Language(language) => bar.language == language,
+            _ => false,
+        }
+    }
 }
 
+use crate::app_kit::popup;
 /// Size of the iOS 26 / Tahoe switch: a capsule track holding a capsule knob.
 pub(super) use mako_ui::widgets::switch;
 
@@ -262,6 +300,7 @@ pub(super) enum WindowButton {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardKind {
+    Language,
     Appearance,
     Theme,
     GlassOptions,
@@ -308,15 +347,46 @@ pub(super) struct ToggleRow {
     pub enabled: bool,
 }
 
-/// A row with a label and a segmented control on its right.
+/// A row with a label and, on its right, a pop-up button that opens the list of its choices.
 #[derive(Clone)]
-pub(super) struct SegmentedRow {
+pub(super) struct PopupRow {
+    pub id: Popup,
     pub label: &'static str,
     pub rect: RectF,
-    pub track: RectF,
-    pub segments: Vec<(Control, &'static str, RectF)>,
+    /// The widest the button may be.
+    column: RectF,
+    /// The button, around its choice once [`Layout::fit_popups`] knows how wide that is.
+    pub button: RectF,
+    pub choices: Vec<(Control, &'static str)>,
     pub divider: bool,
     pub enabled: bool,
+}
+
+impl PopupRow {
+    /// The choice `appearance` has, by its place in the list.
+    pub fn chosen(&self, appearance: &Appearance) -> Option<usize> {
+        self.choices
+            .iter()
+            .position(|(control, _)| control.is_chosen(appearance))
+    }
+
+    /// Whether the row recedes: it is not there yet, or what it sets does not apply right now.
+    pub fn dimmed(&self, appearance: &Appearance) -> bool {
+        !self.enabled
+            || match self.id {
+                // Genie / Scale only matters while window animations are on.
+                Popup::Minimize => !appearance.animations.enabled,
+                // Which apps each Dock shows only matters with a Dock on every display.
+                Popup::DockApps => appearance.dock.displays == DockDisplays::Main,
+                // The bar's own options only matter while it shows.
+                Popup::MenuBarHide
+                | Popup::MenuBarDisplays
+                | Popup::MenuBarBattery
+                | Popup::MenuBarTray
+                | Popup::MenuBarClock => !appearance.menu_bar.enabled,
+                _ => false,
+            }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -334,6 +404,8 @@ pub(super) struct ColorRow {
 }
 
 pub(super) struct Layout {
+    /// What it says, in the language Settings is in.
+    pub strings: &'static SettingsStrings,
     pub page: Page,
     pub scale: f32,
     pub compact: bool,
@@ -362,21 +434,43 @@ pub(super) struct Layout {
     pub colors: Vec<ColorRow>,
     pub sliders: Vec<SliderRow>,
     pub toggles: Vec<ToggleRow>,
-    pub segmented: Vec<SegmentedRow>,
+    pub popups: Vec<PopupRow>,
     pub controls: Vec<(Control, RectF)>,
     pub scroll: f32,
     pub max_scroll: f32,
 }
 
 struct SidebarEntry {
-    label: &'static str,
+    label: fn(&SettingsStrings) -> &'static str,
+    /// The pane it opens, when Settings has it.
+    page: Option<Page>,
     glyph: SidebarGlyph,
     color: u32,
 }
 
-const fn entry(label: &'static str, glyph: SidebarGlyph, color: u32) -> SidebarEntry {
+/// A pane of macOS that Settings does not have yet.
+const fn absent(
+    label: fn(&SettingsStrings) -> &'static str,
+    glyph: SidebarGlyph,
+    color: u32,
+) -> SidebarEntry {
     SidebarEntry {
         label,
+        page: None,
+        glyph,
+        color,
+    }
+}
+
+const fn opens(page: Page, glyph: SidebarGlyph, color: u32) -> SidebarEntry {
+    SidebarEntry {
+        label: match page {
+            Page::General => |t| t.general,
+            Page::Appearance => |t| t.appearance,
+            Page::DesktopDock => |t| t.desktop_dock,
+            Page::MenuBar => |t| t.menu_bar,
+        },
+        page: Some(page),
         glyph,
         color,
     }
@@ -384,30 +478,45 @@ const fn entry(label: &'static str, glyph: SidebarGlyph, color: u32) -> SidebarE
 
 const SIDEBAR_GROUPS: [&[SidebarEntry]; 3] = [
     &[
-        entry("Wi-Fi", SidebarGlyph::Wifi, 0xFF_0A84FF),
-        entry("Bluetooth", SidebarGlyph::Bluetooth, 0xFF_0A84FF),
-        entry("Network", SidebarGlyph::Network, 0xFF_2E8BFF),
-        entry("VPN", SidebarGlyph::Vpn, 0xFF_3478F6),
-        entry("Battery", SidebarGlyph::Battery, 0xFF_34C759),
+        absent(|t| t.wifi, SidebarGlyph::Wifi, 0xFF_0A84FF),
+        absent(|t| t.bluetooth, SidebarGlyph::Bluetooth, 0xFF_0A84FF),
+        absent(|t| t.network, SidebarGlyph::Network, 0xFF_2E8BFF),
+        absent(|t| t.vpn, SidebarGlyph::Vpn, 0xFF_3478F6),
+        absent(|t| t.battery, SidebarGlyph::Battery, 0xFF_34C759),
     ],
     &[
-        entry("General", SidebarGlyph::General, 0xFF_8E8E93),
-        entry("Accessibility", SidebarGlyph::Accessibility, 0xFF_0A84FF),
-        entry("Appearance", SidebarGlyph::Appearance, 0xFF_1C1C1E),
-        entry("Desktop & Dock", SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
-        entry("Displays", SidebarGlyph::Displays, 0xFF_0A84FF),
-        entry("Menu Bar", SidebarGlyph::MenuBar, 0xFF_8E8E93),
-        entry("Spotlight", SidebarGlyph::Spotlight, 0xFF_0A84FF),
-        entry("Wallpaper", SidebarGlyph::Wallpaper, 0xFF_30B0C7),
+        opens(Page::General, SidebarGlyph::General, 0xFF_8E8E93),
+        absent(
+            |t| t.accessibility,
+            SidebarGlyph::Accessibility,
+            0xFF_0A84FF,
+        ),
+        opens(Page::Appearance, SidebarGlyph::Appearance, 0xFF_1C1C1E),
+        opens(Page::DesktopDock, SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
+        absent(|t| t.displays, SidebarGlyph::Displays, 0xFF_0A84FF),
+        opens(Page::MenuBar, SidebarGlyph::MenuBar, 0xFF_8E8E93),
+        absent(|t| t.spotlight, SidebarGlyph::Spotlight, 0xFF_0A84FF),
+        absent(|t| t.wallpaper, SidebarGlyph::Wallpaper, 0xFF_30B0C7),
     ],
     &[
-        entry("Notifications", SidebarGlyph::Notifications, 0xFF_FF3B30),
-        entry("Sound", SidebarGlyph::Sound, 0xFF_FF3B30),
+        absent(
+            |t| t.notifications,
+            SidebarGlyph::Notifications,
+            0xFF_FF3B30,
+        ),
+        absent(|t| t.sound, SidebarGlyph::Sound, 0xFF_FF3B30),
     ],
 ];
 
 impl Layout {
-    pub fn new(width: u32, height: u32, scale: f32, scroll: f32, page: Page) -> Self {
+    pub fn new(
+        width: u32,
+        height: u32,
+        scale: f32,
+        scroll: f32,
+        page: Page,
+        t: &'static SettingsStrings,
+    ) -> Self {
         let w = width as f32 / scale;
         let h = height as f32 / scale;
         let compact = w < 560.0;
@@ -481,19 +590,13 @@ impl Layout {
             if group_index > 0 {
                 row_y += group_gap;
             }
-            for SidebarEntry {
-                label,
-                glyph,
-                color,
-            } in group.iter()
-            {
-                let row_page = Page::from_title(label);
+            for entry in group.iter() {
                 sidebar_rows.push(SidebarRow {
-                    label,
-                    glyph: *glyph,
-                    color: *color,
-                    page: row_page,
-                    active: row_page == Some(page),
+                    label: (entry.label)(t),
+                    glyph: entry.glyph,
+                    color: entry.color,
+                    page: entry.page,
+                    active: entry.page == Some(page),
                     rect: snap(RectF::new(
                         sidebar.x + 8.0 * scale,
                         row_y,
@@ -508,8 +611,10 @@ impl Layout {
         // Content column: a single airy macOS preferences pane.
         let pane_x = column_width;
         let pane = pixels(RectF::new(pane_x, 0.0, (w - pane_x).max(1.0), h), scale);
-        let content_x = pane_x + 16.0;
-        let card_w = (w - content_x - 20.0).max(1.0);
+        // In a wide window the cards keep a width that can be read across, in the middle.
+        let room = (w - pane_x - 36.0).max(1.0);
+        let card_w = room.min(CONTENT_MAX_WIDTH);
+        let content_x = pane_x + 16.0 + ((room - card_w) * 0.5).floor();
         // Toolbar row: the glass `< >` pill and the title share the traffic lights' centre
         // line, with the pill clear of the floating sidebar like a Tahoe toolbar item.
         let toolbar_center = (lights.close.center_y() / scale).round();
@@ -529,7 +634,7 @@ impl Layout {
             RectF::new(
                 pane_x + 92.0,
                 toolbar_center - 16.0,
-                (card_w - 76.0).max(1.0),
+                (room - 76.0).max(1.0),
                 32.0,
             ),
             scale,
@@ -554,7 +659,7 @@ impl Layout {
         let mut hero = RectF::new(0.0, 0.0, 0.0, 0.0);
         let mut preset_track = RectF::new(0.0, 0.0, 0.0, 0.0);
         let mut toggles: Vec<ToggleRow> = Vec::with_capacity(8);
-        let mut segmented: Vec<SegmentedRow> = Vec::with_capacity(3);
+        let mut popups: Vec<PopupRow> = Vec::with_capacity(6);
         let y = if page == Page::Appearance {
             let appearance_top = 68.0;
             let mut y = appearance_top + 12.0;
@@ -574,7 +679,7 @@ impl Layout {
             } else {
                 preview_x - inner_x - 10.0
             };
-            sections.push(("Appearance", RectF::new(inner_x, y, label_width, 20.0)));
+            sections.push((t.appearance, RectF::new(inner_x, y, label_width, 20.0)));
             let tile_y = y + if stacked { 24.0 } else { 0.0 };
             for (index, theme) in InterfaceTheme::ALL.into_iter().enumerate() {
                 let x = preview_x + index as f32 * (tile_w + tile_gap);
@@ -586,7 +691,7 @@ impl Layout {
             }
             y = tile_y + tile_h + 32.0;
             appearance_divider = RectF::new(inner_x, y - 7.0, inner_w, 1.0 / scale);
-            sections.push(("Liquid Glass", RectF::new(inner_x, y, label_width, 20.0)));
+            sections.push((t.liquid_glass, RectF::new(inner_x, y, label_width, 20.0)));
             let hero_y = y + if stacked { 24.0 } else { 0.0 };
             hero = RectF::new(
                 preview_x,
@@ -611,14 +716,14 @@ impl Layout {
                 ),
             ));
             y = appearance_bottom + 16.0;
-            sections.push(("Theme", RectF::new(content_x, y, card_w, 18.0)));
+            sections.push((t.theme, RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
             let theme_top = y;
             let theme_inner = inner_w;
             let mut theme_y = theme_top + 8.0;
             for (kind, label) in [
-                (ColorKind::Accent, "Color"),
-                (ColorKind::Tint, "Tint Color"),
+                (ColorKind::Accent, t.color),
+                (ColorKind::Tint, t.tint_color),
             ] {
                 let (row, bottom) = color_row(kind, label, inner_x, theme_y, theme_inner, 88.0);
                 colors.push(row);
@@ -631,7 +736,7 @@ impl Layout {
             ));
 
             y = theme_y + 16.0;
-            sections.push(("Glass Options", RectF::new(content_x, y, card_w, 18.0)));
+            sections.push((t.glass_options, RectF::new(content_x, y, card_w, 18.0)));
             let options_top = y + 24.0;
             y = options_top + 12.0;
             let (mode_choices, mode_bottom) = tile_grid(
@@ -647,7 +752,7 @@ impl Layout {
             );
             modes.extend(mode_choices);
             y = mode_bottom + 10.0;
-            sections.push(("Presets", RectF::new(inner_x, y, inner_w, 18.0)));
+            sections.push((t.presets, RectF::new(inner_x, y, inner_w, 18.0)));
             y += 20.0;
             // A Tahoe segmented control for the presets, with Reset as its own push button.
             let reset_w = 64.0;
@@ -682,7 +787,7 @@ impl Layout {
             ));
 
             y = options_bottom + 16.0;
-            sections.push(("Material", RectF::new(content_x, y, card_w, 18.0)));
+            sections.push((t.material, RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
             let material_top = y;
             for (index, parameter) in GlassParameter::ALL
@@ -706,7 +811,7 @@ impl Layout {
             y
         } else if page == Page::DesktopDock {
             let mut y = 68.0;
-            sections.push(("Dock", RectF::new(content_x, y, card_w, 18.0)));
+            sections.push((t.dock, RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
             let dock_top = y;
             y += 4.0;
@@ -721,39 +826,42 @@ impl Layout {
                 });
                 y += SLIDER_ROW_HEIGHT;
             }
-            for (label, enabled, choices) in [
+            for (id, label, enabled, choices) in [
                 (
-                    "Position on screen",
+                    Popup::DockPosition,
+                    t.position,
                     false,
                     &[
-                        (Control::Unavailable(Unavailable::PositionLeft), "Left"),
-                        (Control::Unavailable(Unavailable::PositionBottom), "Bottom"),
-                        (Control::Unavailable(Unavailable::PositionRight), "Right"),
+                        (Control::Unavailable(Unavailable::PositionLeft), t.left),
+                        (Control::Unavailable(Unavailable::PositionBottom), t.bottom),
+                        (Control::Unavailable(Unavailable::PositionRight), t.right),
                     ][..],
                 ),
                 (
-                    "Minimize windows using",
+                    Popup::Minimize,
+                    t.minimize_using,
                     true,
                     &[
-                        (Control::Minimize(MinimizeEffect::Genie), "Genie Effect"),
-                        (Control::Minimize(MinimizeEffect::Scale), "Scale Effect"),
+                        (Control::Minimize(MinimizeEffect::Genie), t.genie_effect),
+                        (Control::Minimize(MinimizeEffect::Scale), t.scale_effect),
                     ][..],
                 ),
                 (
-                    "Double-click a window\u{2019}s title bar to",
+                    Popup::TitleBarDoubleClick,
+                    t.double_click_title,
                     false,
                     &[
-                        (Control::Unavailable(Unavailable::TitleBarZoom), "Zoom"),
+                        (Control::Unavailable(Unavailable::TitleBarZoom), t.zoom),
                         (
                             Control::Unavailable(Unavailable::TitleBarMinimize),
-                            "Minimize",
+                            t.minimize,
                         ),
                     ][..],
                 ),
             ] {
                 let (row, bottom) =
-                    segmented_row(label, choices, inner_x, y, inner_w, enabled, true);
-                segmented.push(row);
+                    popup_row(id, label, choices, inner_x, y, inner_w, enabled, true);
+                popups.push(row);
                 y = bottom;
             }
             let mut add_toggle = |control, label, subtitle: &'static str, y: &mut f32| {
@@ -774,21 +882,22 @@ impl Layout {
             };
             add_toggle(
                 Control::Unavailable(Unavailable::MinimizeIntoIcon),
-                "Minimize windows into application icon",
-                UNAVAILABLE,
+                t.minimize_into_icon,
+                t.unavailable,
                 &mut y,
             );
             // macOS has a switch; Mako also hides the Dock only while a window covers it.
-            let (row, bottom) = segmented_row(
-                "Automatically hide the Dock",
-                &DockHideMode::ALL.map(|mode| (Control::DockHide(mode), mode.label())),
+            let (row, bottom) = popup_row(
+                Popup::DockHide,
+                t.hide_dock,
+                &DockHideMode::ALL.map(|mode| (Control::DockHide(mode), mode.label(t))),
                 inner_x,
                 y,
                 inner_w,
                 true,
                 true,
             );
-            segmented.push(row);
+            popups.push(row);
             y = bottom;
             // Not on macOS (its delay is a hidden `defaults` key): how long the pointer rests at
             // the edge before a hidden Dock comes back.
@@ -800,35 +909,29 @@ impl Layout {
             y += SLIDER_ROW_HEIGHT;
             // Not on macOS (its Dock follows the pointer between displays): a Dock on every
             // display, each with its own apps or all of them.
-            for (label, choices) in [
+            for (id, label, choices) in [
                 (
-                    "Show Dock on",
-                    &DockDisplays::ALL.map(|d| (Control::DockDisplays(d), d.label()))[..],
+                    Popup::DockDisplays,
+                    t.show_dock_on,
+                    &DockDisplays::ALL.map(|d| (Control::DockDisplays(d), d.label(t)))[..],
                 ),
                 (
-                    "Show apps from",
-                    &DockAppsScope::ALL.map(|s| (Control::DockApps(s), s.label()))[..],
+                    Popup::DockApps,
+                    t.show_apps_from,
+                    &DockAppsScope::ALL.map(|s| (Control::DockApps(s), s.label(t)))[..],
                 ),
             ] {
-                let (row, bottom) = segmented_row(label, choices, inner_x, y, inner_w, true, true);
-                segmented.push(row);
+                let (row, bottom) = popup_row(id, label, choices, inner_x, y, inner_w, true, true);
+                popups.push(row);
                 y = bottom;
             }
             for (control, label, subtitle) in [
-                (
-                    Control::ToggleLaunchBounce,
-                    "Animate opening applications",
-                    "",
-                ),
-                (
-                    Control::ToggleIndicators,
-                    "Show indicators for open applications",
-                    "",
-                ),
+                (Control::ToggleLaunchBounce, t.animate_opening, ""),
+                (Control::ToggleIndicators, t.show_indicators, ""),
                 (
                     Control::Unavailable(Unavailable::Recents),
-                    "Show suggested and recent apps in Dock",
-                    UNAVAILABLE,
+                    t.show_recents,
+                    t.unavailable,
                 ),
             ] {
                 add_toggle(control, label, subtitle, &mut y);
@@ -840,20 +943,16 @@ impl Layout {
             ));
 
             y += 16.0;
-            sections.push(("Windows", RectF::new(content_x, y, card_w, 18.0)));
+            sections.push((t.windows, RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
             let windows_top = y;
             for (index, (control, label, subtitle)) in [
                 (
                     Control::ToggleAnimations,
-                    "Window animations",
-                    "Hardware-accelerated GPU transitions while Mako Shell is open",
+                    t.window_animations,
+                    t.window_animations_hint,
                 ),
-                (
-                    Control::ToggleTopScale,
-                    "Top-to-bottom scale",
-                    "Top-anchored scale for opening, closing, and maximizing apps",
-                ),
+                (Control::ToggleTopScale, t.top_scale, t.top_scale_hint),
             ]
             .into_iter()
             .enumerate()
@@ -872,6 +971,37 @@ impl Layout {
             cards.push((
                 CardKind::Windows,
                 RectF::new(content_x, windows_top, card_w, y - windows_top),
+            ));
+            y
+        } else if page == Page::General {
+            let mut y = 68.0;
+            sections.push((t.language_region, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let top = y;
+            let mut choices = vec![(
+                Control::Language(LanguagePreference::Auto),
+                t.language_system,
+            )];
+            // Each by its own name, so it is found from a language one cannot read.
+            choices.extend(
+                Language::ALL.map(|lang| (Control::Language(lang.into()), lang.native_name())),
+            );
+            let (row, bottom) = popup_row(
+                Popup::Language,
+                t.language,
+                &choices,
+                inner_x,
+                y,
+                inner_w,
+                true,
+                false,
+            );
+            popups.push(row);
+            y = bottom;
+            y += 6.0;
+            cards.push((
+                CardKind::Language,
+                RectF::new(content_x, top, card_w, y - top),
             ));
             y
         } else {
@@ -893,34 +1023,36 @@ impl Layout {
                 *y += height;
             };
             let mut y = 68.0;
-            sections.push(("Menu Bar", RectF::new(content_x, y, card_w, 18.0)));
+            sections.push((t.menu_bar, RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
             let bar_top = y;
             toggle(
                 Control::MenuBarShow,
-                "Show menu bar",
-                "App menus, status and Control Center along the top of the screen",
+                t.show_menu_bar,
+                t.show_menu_bar_hint,
                 false,
                 &mut y,
             );
-            for (label, choices) in [
+            for (id, label, choices) in [
                 (
-                    "Automatically hide the menu bar",
+                    Popup::MenuBarHide,
+                    t.hide_menu_bar,
                     &[
-                        (Control::MenuBarHide(true), "In Full Screen"),
-                        (Control::MenuBarHide(false), "Never"),
+                        (Control::MenuBarHide(true), t.in_full_screen),
+                        (Control::MenuBarHide(false), t.never),
                     ][..],
                 ),
                 (
-                    "Show menu bar on",
+                    Popup::MenuBarDisplays,
+                    t.show_menu_bar_on,
                     &[
-                        (Control::MenuBarDisplays(false), "Main Display"),
-                        (Control::MenuBarDisplays(true), "All Displays"),
+                        (Control::MenuBarDisplays(false), t.main_display),
+                        (Control::MenuBarDisplays(true), t.all_displays),
                     ][..],
                 ),
             ] {
-                let (row, bottom) = segmented_row(label, choices, inner_x, y, inner_w, true, true);
-                segmented.push(row);
+                let (row, bottom) = popup_row(id, label, choices, inner_x, y, inner_w, true, true);
+                popups.push(row);
                 y = bottom;
             }
             y += 6.0;
@@ -930,21 +1062,22 @@ impl Layout {
             ));
 
             y += 16.0;
-            sections.push(("Menu Bar Controls", RectF::new(content_x, y, card_w, 18.0)));
+            sections.push((t.menu_bar_controls, RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
             let controls_top = y;
-            let (row, bottom) = segmented_row(
-                "Show battery",
+            let (row, bottom) = popup_row(
+                Popup::MenuBarBattery,
+                t.show_battery,
                 &[
                     (
                         Control::MenuBarBattery(BatteryDisplayMode::Auto),
-                        "Automatic",
+                        t.automatic,
                     ),
                     (
                         Control::MenuBarBattery(BatteryDisplayMode::Always),
-                        "Always",
+                        t.always,
                     ),
-                    (Control::MenuBarBattery(BatteryDisplayMode::Never), "Never"),
+                    (Control::MenuBarBattery(BatteryDisplayMode::Never), t.never),
                 ],
                 inner_x,
                 y,
@@ -952,21 +1085,22 @@ impl Layout {
                 true,
                 false,
             );
-            segmented.push(row);
+            popups.push(row);
             y = bottom;
             toggle(
                 Control::MenuBarBatteryPercentage,
-                "Show battery percentage",
+                t.show_battery_percentage,
                 "",
                 true,
                 &mut y,
             );
-            let (row, bottom) = segmented_row(
-                "System tray",
+            let (row, bottom) = popup_row(
+                Popup::MenuBarTray,
+                t.system_tray,
                 &[
-                    (Control::MenuBarTray(TrayDisplayMode::Auto), "Automatic"),
-                    (Control::MenuBarTray(TrayDisplayMode::Always), "Always"),
-                    (Control::MenuBarTray(TrayDisplayMode::Never), "Never"),
+                    (Control::MenuBarTray(TrayDisplayMode::Auto), t.automatic),
+                    (Control::MenuBarTray(TrayDisplayMode::Always), t.always),
+                    (Control::MenuBarTray(TrayDisplayMode::Never), t.never),
                 ],
                 inner_x,
                 y,
@@ -974,39 +1108,24 @@ impl Layout {
                 true,
                 true,
             );
-            segmented.push(row);
+            popups.push(row);
             y = bottom;
-            for (label, choices) in [
-                (
-                    "Clock",
-                    &[
-                        (Control::MenuBarClock(None), "Automatic"),
-                        (Control::MenuBarClock(Some(false)), "12-Hour"),
-                        (Control::MenuBarClock(Some(true)), "24-Hour"),
-                    ][..],
-                ),
-                (
-                    "Language",
-                    &[
-                        (
-                            Control::MenuBarLanguage(LanguagePreference::Auto),
-                            "Automatic",
-                        ),
-                        (
-                            Control::MenuBarLanguage(LanguagePreference::EnUs),
-                            "English",
-                        ),
-                        (
-                            Control::MenuBarLanguage(LanguagePreference::PtBr),
-                            "Portugu\u{ea}s",
-                        ),
-                    ][..],
-                ),
-            ] {
-                let (row, bottom) = segmented_row(label, choices, inner_x, y, inner_w, true, true);
-                segmented.push(row);
-                y = bottom;
-            }
+            let (row, bottom) = popup_row(
+                Popup::MenuBarClock,
+                t.clock,
+                &[
+                    (Control::MenuBarClock(None), t.automatic),
+                    (Control::MenuBarClock(Some(false)), t.clock_12),
+                    (Control::MenuBarClock(Some(true)), t.clock_24),
+                ],
+                inner_x,
+                y,
+                inner_w,
+                true,
+                true,
+            );
+            popups.push(row);
+            y = bottom;
             y += 6.0;
             cards.push((
                 CardKind::MenuBarControls,
@@ -1014,13 +1133,13 @@ impl Layout {
             ));
 
             y += 16.0;
-            sections.push(("Spotlight", RectF::new(content_x, y, card_w, 18.0)));
+            sections.push((t.spotlight, RectF::new(content_x, y, card_w, 18.0)));
             y += 24.0;
             let spotlight_top = y;
             toggle(
                 Control::SpotlightHotkey,
-                "Open Spotlight with Alt+Space",
-                "Search apps, files and folders from anywhere",
+                t.open_spotlight,
+                t.open_spotlight_hint,
                 false,
                 &mut y,
             );
@@ -1072,12 +1191,10 @@ impl Layout {
         for row in &mut toggles {
             row.rect = map(row.rect);
         }
-        for row in &mut segmented {
+        for row in &mut popups {
             row.rect = map(row.rect);
-            row.track = map(row.track);
-            for (_, _, rect) in &mut row.segments {
-                *rect = map(*rect);
-            }
+            row.column = map(row.column);
+            row.button = row.column;
         }
 
         let mut controls = Vec::with_capacity(42);
@@ -1102,16 +1219,16 @@ impl Layout {
                 .filter(|row| row.enabled)
                 .map(|row| (row.control, row.rect)),
         );
-        for row in segmented.iter().filter(|row| row.enabled) {
-            controls.extend(
-                row.segments
-                    .iter()
-                    .map(|&(control, _, rect)| (control, rect)),
-            );
-        }
+        controls.extend(
+            popups
+                .iter()
+                .filter(|row| row.enabled)
+                .map(|row| (Control::Popup(row.id), row.button)),
+        );
         controls.sort_unstable_by_key(|(_, rect)| (rect.y as i32, rect.x as i32));
 
         Self {
+            strings: t,
             page,
             scale,
             compact,
@@ -1139,11 +1256,32 @@ impl Layout {
             colors,
             sliders,
             toggles,
-            segmented,
+            popups,
             controls,
             scroll,
             max_scroll,
         }
+    }
+
+    /// Draws each pop-up button in around the choice `appearance` has, given how wide a button
+    /// is around a label.
+    pub fn fit_popups(&mut self, appearance: &Appearance, mut width: impl FnMut(&str) -> f32) {
+        for row in &mut self.popups {
+            let Some(index) = row.chosen(appearance) else {
+                continue;
+            };
+            let width = width(row.choices[index].1).min(row.column.width);
+            row.button.x = row.column.right() - width;
+            row.button.width = width;
+            let button = Control::Popup(row.id);
+            if let Some((_, rect)) = self.controls.iter_mut().find(|(id, _)| *id == button) {
+                *rect = row.button;
+            }
+        }
+    }
+
+    pub fn popup(&self, id: Popup) -> Option<&PopupRow> {
+        self.popups.iter().find(|row| row.id == id)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Control> {
@@ -1204,6 +1342,8 @@ impl Layout {
     }
 }
 
+/// The widest the cards get, however wide the window.
+const CONTENT_MAX_WIDTH: f32 = 720.0;
 /// A slider row: label, value and rail on one line, the end captions under the rail.
 const SLIDER_ROW_HEIGHT: f32 = 54.0;
 /// Where the rail runs, down from the top of its row.
@@ -1211,11 +1351,10 @@ const SLIDER_RAIL_Y: f32 = 21.0;
 const TOGGLE_ROW_HEIGHT: f32 = 42.0;
 const TOGGLE_ROW_HEIGHT_WITH_SUBTITLE: f32 = 54.0;
 
-/// Subtitle of the macOS options Mako does not have yet.
-const UNAVAILABLE: &str = "Not available in Mako yet";
-
-/// A label on the left and a segmented control on the right of one row.
-fn segmented_row(
+/// A label on the left and a pop-up button on the right of one row.
+#[allow(clippy::too_many_arguments)]
+fn popup_row(
+    id: Popup,
     label: &'static str,
     choices: &[(Control, &'static str)],
     x: f32,
@@ -1223,39 +1362,23 @@ fn segmented_row(
     width: f32,
     enabled: bool,
     divider: bool,
-) -> (SegmentedRow, f32) {
-    let height = 44.0;
-    let track_h = 28.0;
-    let track_w = (choices.len() as f32 * 104.0).min(width * 0.56);
-    let track = RectF::new(
-        x + width - track_w,
-        y + (height - track_h) * 0.5,
-        track_w,
-        track_h,
+) -> (PopupRow, f32) {
+    let height = TOGGLE_ROW_HEIGHT;
+    let column_w = width * 0.56;
+    let column = RectF::new(
+        // The chevrons line up with the switches: the capsule around them reaches past.
+        x + width + popup::CHEVRON_PAD - column_w,
+        y + (height - popup::BUTTON_HEIGHT) * 0.5,
+        column_w,
+        popup::BUTTON_HEIGHT,
     );
-    let segment_w = (track.width - 4.0) / choices.len() as f32;
-    let segments = choices
-        .iter()
-        .enumerate()
-        .map(|(index, &(control, text))| {
-            (
-                control,
-                text,
-                RectF::new(
-                    track.x + 2.0 + index as f32 * segment_w,
-                    track.y + 2.0,
-                    segment_w,
-                    // Fills the track, 2 pt in from each edge.
-                    track_h - 4.0,
-                ),
-            )
-        })
-        .collect();
-    let row = SegmentedRow {
+    let row = PopupRow {
+        id,
         label,
         rect: RectF::new(x, y, width, height),
-        track,
-        segments,
+        column,
+        button: column,
+        choices: choices.to_vec(),
         divider,
         enabled,
     };
@@ -1377,11 +1500,14 @@ fn snap(r: RectF) -> RectF {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shell_core::i18n::en_us::SETTINGS;
+
+    const ENGLISH: &SettingsStrings = &SETTINGS;
 
     #[test]
     fn sidebar_contents_are_inset_and_appearance_thumbnails_stay_in_one_right_aligned_row() {
         for (width, height, dpi) in [(780, 720, 1.0), (975, 900, 1.25), (680, 420, 1.0)] {
-            let layout = Layout::new(width, height, dpi, 0.0, Page::Appearance);
+            let layout = Layout::new(width, height, dpi, 0.0, Page::Appearance, ENGLISH);
             assert!(layout.sidebar.x >= 6.0 * dpi && layout.sidebar.y >= 6.0 * dpi);
             assert!(layout.sidebar.bottom() <= height as f32 - 6.0 * dpi);
             assert!(layout.pane.x > layout.sidebar.right());
@@ -1406,7 +1532,7 @@ mod tests {
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             let width = (780.0 * dpi) as u32;
             let height = (720.0 * dpi) as u32;
-            let layout = Layout::new(width, height, dpi, 0.0, Page::Appearance);
+            let layout = Layout::new(width, height, dpi, 0.0, Page::Appearance, ENGLISH);
             let light = layout.lights.close;
             assert!((light.center_y() - 30.0 * dpi).abs() <= 1.0);
             for &(control, rect) in &layout.controls {
@@ -1417,7 +1543,7 @@ mod tests {
                     assert_eq!(layout.hit(rect.center_x(), rect.center_y()), Some(control));
                 }
             }
-            let end = Layout::new(width, height, dpi, f32::MAX, Page::Appearance);
+            let end = Layout::new(width, height, dpi, f32::MAX, Page::Appearance, ENGLISH);
             let &(control, shadow) = end.controls.last().unwrap();
             assert_eq!(end.hit(shadow.center_x(), shadow.center_y()), Some(control));
             assert!(end.hit(shadow.center_x(), end.viewport.y - 1.0).is_none());
@@ -1445,7 +1571,7 @@ mod tests {
             assert_eq!(layout.sliders.len(), 8);
             assert_eq!(layout.colors.len(), 2);
             // The window animation switches live in Desktop & Dock now.
-            assert!(layout.toggles.is_empty() && layout.segmented.is_empty());
+            assert!(layout.toggles.is_empty() && layout.popups.is_empty());
             assert_eq!(layout.controls.len(), 39);
         }
     }
@@ -1454,7 +1580,7 @@ mod tests {
     fn desktop_and_dock_opens_from_the_sidebar_with_only_working_options_interactive() {
         for dpi in [1.0, 1.5, 2.0] {
             let (width, height) = ((780.0 * dpi) as u32, (720.0 * dpi) as u32);
-            let appearance = Layout::new(width, height, dpi, 0.0, Page::Appearance);
+            let appearance = Layout::new(width, height, dpi, 0.0, Page::Appearance, ENGLISH);
             let row = appearance
                 .sidebar_rows
                 .iter()
@@ -1471,7 +1597,7 @@ mod tests {
                 None
             );
 
-            let dock = Layout::new(width, height, dpi, 0.0, Page::DesktopDock);
+            let dock = Layout::new(width, height, dpi, 0.0, Page::DesktopDock, ENGLISH);
             let active: Vec<_> = dock
                 .sidebar_rows
                 .iter()
@@ -1493,29 +1619,52 @@ mod tests {
                 Control::Slider(SliderId::DockSize),
                 Control::Slider(SliderId::DockMagnification),
                 Control::Slider(SliderId::DockRevealDelay),
-                Control::Minimize(MinimizeEffect::Genie),
-                Control::Minimize(MinimizeEffect::Scale),
+                Control::Popup(Popup::Minimize),
+                Control::Popup(Popup::DockHide),
+                Control::Popup(Popup::DockDisplays),
+                Control::Popup(Popup::DockApps),
                 Control::ToggleLaunchBounce,
                 Control::ToggleIndicators,
                 Control::ToggleAnimations,
                 Control::ToggleTopScale,
-                Control::DockHide(DockHideMode::Never),
-                Control::DockHide(DockHideMode::Always),
-                Control::DockHide(DockHideMode::WhenCovered),
-                Control::DockDisplays(DockDisplays::Main),
-                Control::DockDisplays(DockDisplays::All),
-                Control::DockApps(DockAppsScope::AllDisplays),
-                Control::DockApps(DockAppsScope::ThisDisplay),
             ] {
                 assert!(controls.contains(&wanted), "{wanted:?} is interactive");
             }
             // What Mako cannot do yet is shown but never hit or focused.
-            assert!(
-                !controls
-                    .iter()
-                    .any(|control| matches!(control, Control::Unavailable(_)))
-            );
-            assert_eq!(dock.segmented.len(), 6);
+            assert!(!controls.iter().any(|control| {
+                matches!(
+                    control,
+                    Control::Unavailable(_)
+                        | Control::Popup(Popup::DockPosition | Popup::TitleBarDoubleClick)
+                )
+            }));
+            assert_eq!(dock.popups.len(), 6);
+            for (id, choices) in [
+                (
+                    Popup::Minimize,
+                    &[MinimizeEffect::Genie, MinimizeEffect::Scale].map(Control::Minimize)[..],
+                ),
+                (
+                    Popup::DockHide,
+                    &[
+                        DockHideMode::Never,
+                        DockHideMode::Always,
+                        DockHideMode::WhenCovered,
+                    ]
+                    .map(Control::DockHide)[..],
+                ),
+                (
+                    Popup::DockDisplays,
+                    &[DockDisplays::Main, DockDisplays::All].map(Control::DockDisplays)[..],
+                ),
+                (
+                    Popup::DockApps,
+                    &[DockAppsScope::AllDisplays, DockAppsScope::ThisDisplay]
+                        .map(Control::DockApps)[..],
+                ),
+            ] {
+                assert_eq!(listed(&dock, id), choices);
+            }
             assert_eq!(
                 dock.toggles.iter().filter(|row| !row.enabled).count(),
                 2,
@@ -1530,29 +1679,15 @@ mod tests {
                     .map(|row| row.rect.y)
                     .unwrap()
             };
-            let hide = dock
-                .segmented
-                .iter()
-                .find(|row| row.label == "Automatically hide the Dock")
-                .unwrap();
+            let hide = dock.popup(Popup::DockHide).unwrap();
+            assert_eq!(hide.label, "Automatically hide the Dock");
             assert!(row_y("Minimize windows into application icon") < hide.rect.y);
             assert!(hide.rect.bottom() <= row_y("Animate opening applications"));
-            assert!(
-                hide.segments
-                    .iter()
-                    .all(|(_, _, rect)| rect.width >= 80.0 * dpi)
-            );
             // The displays rows follow it, still inside the Dock card.
-            let segmented_y = |label: &str| {
-                dock.segmented
-                    .iter()
-                    .find(|row| row.label == label)
-                    .map(|row| row.rect.y)
-                    .unwrap()
-            };
-            assert!(hide.rect.y < segmented_y("Show Dock on"));
-            assert!(segmented_y("Show Dock on") < segmented_y("Show apps from"));
-            assert!(segmented_y("Show apps from") < row_y("Animate opening applications"));
+            let popup_y = |id: Popup| dock.popup(id).unwrap().rect.y;
+            assert!(hide.rect.y < popup_y(Popup::DockDisplays));
+            assert!(popup_y(Popup::DockDisplays) < popup_y(Popup::DockApps));
+            assert!(popup_y(Popup::DockApps) < row_y("Animate opening applications"));
             for &(control, rect) in &dock.controls {
                 assert_eq!(rect.x.fract(), 0.0);
                 assert!(rect.right() <= width as f32);
@@ -1560,12 +1695,10 @@ mod tests {
                     assert_eq!(dock.hit(rect.center_x(), rect.center_y()), Some(control));
                 }
             }
-            // Segments sit inside their track, on the right of the label.
-            for row in &dock.segmented {
-                assert!(row.track.x > row.rect.x + row.rect.width * 0.3);
-                for (_, _, rect) in &row.segments {
-                    assert!(rect.x >= row.track.x && rect.right() <= row.track.right() + 1.0);
-                }
+            // Buttons stay on the right of the label, in the middle of their row.
+            for row in &dock.popups {
+                assert!(row.button.x > row.rect.x + row.rect.width * 0.3);
+                assert!((row.button.center_y() - row.rect.center_y()).abs() <= 1.0);
             }
         }
     }
@@ -1574,7 +1707,7 @@ mod tests {
     fn menu_bar_opens_from_the_sidebar_with_every_bar_option() {
         for dpi in [1.0, 1.5, 2.0] {
             let (width, height) = ((780.0 * dpi) as u32, (720.0 * dpi) as u32);
-            let appearance = Layout::new(width, height, dpi, 0.0, Page::Appearance);
+            let appearance = Layout::new(width, height, dpi, 0.0, Page::Appearance, ENGLISH);
             let row = appearance
                 .sidebar_rows
                 .iter()
@@ -1585,7 +1718,7 @@ mod tests {
                 Some(Page::MenuBar)
             );
 
-            let bar = Layout::new(width, height, dpi, 0.0, Page::MenuBar);
+            let bar = Layout::new(width, height, dpi, 0.0, Page::MenuBar, ENGLISH);
             let active: Vec<_> = bar
                 .sidebar_rows
                 .iter()
@@ -1597,20 +1730,11 @@ mod tests {
             let controls: Vec<_> = bar.controls.iter().map(|&(control, _)| control).collect();
             for wanted in [
                 Control::MenuBarShow,
-                Control::MenuBarHide(true),
-                Control::MenuBarHide(false),
-                Control::MenuBarDisplays(false),
-                Control::MenuBarDisplays(true),
-                Control::MenuBarBattery(BatteryDisplayMode::Auto),
-                Control::MenuBarBattery(BatteryDisplayMode::Always),
-                Control::MenuBarBattery(BatteryDisplayMode::Never),
+                Control::Popup(Popup::MenuBarHide),
+                Control::Popup(Popup::MenuBarDisplays),
+                Control::Popup(Popup::MenuBarBattery),
                 Control::MenuBarBatteryPercentage,
-                Control::MenuBarClock(None),
-                Control::MenuBarClock(Some(false)),
-                Control::MenuBarClock(Some(true)),
-                Control::MenuBarLanguage(LanguagePreference::Auto),
-                Control::MenuBarLanguage(LanguagePreference::EnUs),
-                Control::MenuBarLanguage(LanguagePreference::PtBr),
+                Control::Popup(Popup::MenuBarClock),
                 Control::SpotlightHotkey,
             ] {
                 assert_eq!(
@@ -1627,9 +1751,34 @@ mod tests {
                     assert_eq!(bar.hit(rect.center_x(), rect.center_y()), Some(wanted));
                 }
             }
+            for (id, choices) in [
+                (
+                    Popup::MenuBarHide,
+                    &[true, false].map(Control::MenuBarHide)[..],
+                ),
+                (
+                    Popup::MenuBarDisplays,
+                    &[false, true].map(Control::MenuBarDisplays)[..],
+                ),
+                (
+                    Popup::MenuBarBattery,
+                    &[
+                        BatteryDisplayMode::Auto,
+                        BatteryDisplayMode::Always,
+                        BatteryDisplayMode::Never,
+                    ]
+                    .map(Control::MenuBarBattery)[..],
+                ),
+                (
+                    Popup::MenuBarClock,
+                    &[None, Some(false), Some(true)].map(Control::MenuBarClock)[..],
+                ),
+            ] {
+                assert_eq!(listed(&bar, id), choices);
+            }
             // Every row sits inside its card.
-            for row in &bar.segmented {
-                let (x, y) = (row.track.center_x(), row.track.center_y());
+            for row in &bar.popups {
+                let (x, y) = (row.button.center_x(), row.button.center_y());
                 assert!(
                     bar.cards.iter().any(|(_, card)| card.contains(x, y)),
                     "{} is inside a card",
@@ -1637,6 +1786,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn general_chooses_the_language_by_names_one_can_read_from_any_other() {
+        for lang in Language::ALL {
+            let t = shell_core::i18n::settings_strings(lang);
+            let start = Layout::new(780, 720, 1.0, 0.0, Page::default(), t);
+            let row = start
+                .sidebar_rows
+                .iter()
+                .find(|row| row.label == t.general)
+                .unwrap();
+            assert_eq!(
+                start.page_at(row.rect.center_x(), row.rect.center_y()),
+                Some(Page::General)
+            );
+
+            let general = Layout::new(780, 720, 1.0, 0.0, Page::General, t);
+            assert_eq!(
+                general.popup(Popup::Language).unwrap().choices,
+                [
+                    (
+                        Control::Language(LanguagePreference::Auto),
+                        t.language_system
+                    ),
+                    (Control::Language(LanguagePreference::EnUs), "English"),
+                    (
+                        Control::Language(LanguagePreference::PtBr),
+                        Language::PtBr.native_name()
+                    ),
+                ]
+            );
+            for (control, rect) in &general.controls {
+                assert_eq!(
+                    general.hit(rect.center_x(), rect.center_y()),
+                    Some(*control)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_pane_has_the_same_shape_in_every_language() {
+        for page in [
+            Page::General,
+            Page::Appearance,
+            Page::DesktopDock,
+            Page::MenuBar,
+        ] {
+            let [first, rest @ ..] = Language::ALL.map(|lang| {
+                let t = shell_core::i18n::settings_strings(lang);
+                Layout::new(780, 720, 1.0, 0.0, page, t)
+            });
+            for other in rest {
+                assert_eq!(first.controls, other.controls, "{page:?}");
+                assert_eq!(first.max_scroll, other.max_scroll, "{page:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_maximized_window_keeps_the_cards_readable_and_in_the_middle() {
+        for (scale, page) in [1.0f32, 1.25, 2.0]
+            .into_iter()
+            .flat_map(|s| [(s, Page::Appearance), (s, Page::MenuBar)])
+        {
+            let layout = Layout::new(
+                (1920.0 * scale) as u32,
+                (1052.0 * scale) as u32,
+                scale,
+                0.0,
+                page,
+                ENGLISH,
+            );
+            let pane = layout.pane;
+            for (_, card) in &layout.cards {
+                assert!(
+                    (card.width - CONTENT_MAX_WIDTH * scale).abs() <= 1.0,
+                    "{page:?}"
+                );
+                let (left, right) = (card.x - pane.x, pane.right() - card.right());
+                // The margins of a narrow window differ by 4, as the scroll bar is on the right.
+                assert!((left - right).abs() <= 6.0 * scale, "{left} and {right}");
+            }
+            for (control, rect) in &layout.controls {
+                let card = layout.cards[0].1;
+                assert!(
+                    rect.x >= card.x && rect.right() <= card.right(),
+                    "{control:?} is outside the cards"
+                );
+            }
+        }
+        // As wide as it opens, they still reach both margins.
+        let layout = Layout::new(782, 720, 1.0, 0.0, Page::Appearance, ENGLISH);
+        assert_eq!(layout.cards[0].1.x, layout.pane.x + 16.0);
+        assert_eq!(layout.cards[0].1.right(), layout.pane.right() - 20.0);
     }
 
     #[test]
@@ -1670,33 +1915,66 @@ mod tests {
             Control::MenuBarBatteryPercentage.toggle_state(&appearance),
             Some((false, true))
         );
-        // Segments are not switches.
+        // Choices are not switches.
         assert_eq!(Control::MenuBarClock(None).toggle_state(&appearance), None);
     }
 
+    /// The choices of a row's list.
+    fn listed(layout: &Layout, id: Popup) -> Vec<Control> {
+        let choices = &layout.popup(id).unwrap().choices;
+        choices.iter().map(|&(control, _)| control).collect()
+    }
+
     #[test]
-    fn segments_fill_their_track_with_even_insets() {
+    fn popup_buttons_shrink_around_their_choice_and_are_hit_only_there() {
+        let mut appearance = Appearance::default();
         for scale in [1.0, 1.5, 2.0] {
-            let layout = Layout::new(
-                (782.0 * scale) as u32,
-                (720.0 * scale) as u32,
-                scale,
-                0.0,
-                Page::DesktopDock,
-            );
-            assert!(!layout.segmented.is_empty());
-            for row in &layout.segmented {
-                for &(_, _, segment) in &row.segments {
-                    let top = segment.y - row.track.y;
-                    let bottom = row.track.bottom() - segment.bottom();
-                    assert!(
-                        (top - bottom).abs() <= 1.0 && top >= 0.0,
-                        "{}: segment sits {top} from the top, {bottom} from the bottom",
-                        row.label
-                    );
-                }
+            let (width, height) = ((782.0 * scale) as u32, (720.0 * scale) as u32);
+            let mut layout = Layout::new(width, height, scale, 0.0, Page::DesktopDock, ENGLISH);
+            let column = layout.popup(Popup::DockHide).unwrap().button;
+            for mode in DockHideMode::ALL {
+                appearance.dock.hide_mode = mode;
+                let fitted = |label: &str| label.len() as f32 * 7.0 * scale;
+                layout.fit_popups(&appearance, fitted);
+                let button = layout.popup(Popup::DockHide).unwrap().button;
+                assert_eq!(button.width, fitted(mode.label(ENGLISH)));
+                assert_eq!(button.right(), column.right(), "kept to the right");
+                assert_eq!(
+                    layout.hit(button.center_x(), button.center_y()),
+                    Some(Control::Popup(Popup::DockHide))
+                );
+                assert_eq!(layout.hit(button.x - 2.0, button.center_y()), None);
             }
+            // Never wider than its column, whatever it says.
+            layout.fit_popups(&appearance, |_| 9000.0);
+            assert_eq!(layout.popup(Popup::DockHide).unwrap().button, column);
         }
+    }
+
+    #[test]
+    fn every_list_has_its_choice_and_dims_when_it_does_not_apply() {
+        let mut appearance = Appearance::default();
+        appearance.dock.displays = DockDisplays::All;
+        let rows: Vec<PopupRow> = [Page::General, Page::DesktopDock, Page::MenuBar]
+            .into_iter()
+            .flat_map(|page| Layout::new(782, 720, 1.0, 0.0, page, ENGLISH).popups)
+            .collect();
+        for row in &rows {
+            assert!(row.chosen(&appearance).is_some(), "{:?}", row.id);
+            assert_eq!(row.dimmed(&appearance), !row.enabled, "{:?}", row.id);
+        }
+        appearance.animations.enabled = false;
+        appearance.dock.displays = DockDisplays::Main;
+        appearance.menu_bar.enabled = false;
+        let live: Vec<_> = rows
+            .iter()
+            .filter(|row| !row.dimmed(&appearance))
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(
+            live,
+            [Popup::Language, Popup::DockHide, Popup::DockDisplays]
+        );
     }
 
     #[test]
@@ -1710,18 +1988,21 @@ mod tests {
         assert_eq!(appearance.dock.icon_size, DockPreferences::MAX_ICON_SIZE);
         size.set_fraction(&mut appearance, 0.5);
         assert_eq!(appearance.dock.icon_size, 52.0);
-        assert_eq!(size.value_text(&appearance, false), "52 pt");
+        assert_eq!(size.value_text(&appearance, false, ENGLISH), "52 pt");
         assert!((size.fraction(&appearance, false) - 0.5).abs() < 1e-6);
 
         magnification.set_fraction(&mut appearance, 0.0);
         assert!(!appearance.dock.magnifies());
-        assert_eq!(magnification.value_text(&appearance, false), "Off");
+        assert_eq!(magnification.value_text(&appearance, false, ENGLISH), "Off");
         magnification.set_fraction(&mut appearance, 1.0);
         assert_eq!(
             appearance.dock.magnification,
             DockPreferences::MAX_MAGNIFICATION
         );
-        assert_eq!(magnification.value_text(&appearance, false), "2.25\u{d7}");
+        assert_eq!(
+            magnification.value_text(&appearance, false, ENGLISH),
+            "2.25\u{d7}"
+        );
         // The default Dock sits where the knobs start.
         let default = Appearance::default();
         assert!((magnification.fraction(&default, false) - 0.6).abs() < 1e-6);
@@ -1732,13 +2013,13 @@ mod tests {
             0.0,
             "a hidden Dock comes at once"
         );
-        assert_eq!(delay.value_text(&default, false), "Instant");
+        assert_eq!(delay.value_text(&default, false, ENGLISH), "Instant");
         delay.set_fraction(&mut appearance, 1.0);
         assert_eq!(
             appearance.dock.reveal_delay_ms,
             DockPreferences::MAX_REVEAL_DELAY_MS
         );
-        assert_eq!(delay.value_text(&appearance, false), "1000 ms");
+        assert_eq!(delay.value_text(&appearance, false, ENGLISH), "1000 ms");
         // Steps of 25 ms: one arrow key press is one step.
         delay.set_fraction(&mut appearance, 0.0);
         let next = delay.fraction(&appearance, false) + 0.025;
@@ -1746,7 +2027,7 @@ mod tests {
         assert_eq!(appearance.dock.reveal_delay_ms, 25);
         delay.set_fraction(&mut appearance, 0.161);
         assert_eq!(appearance.dock.reveal_delay_ms, 150);
-        assert_eq!(delay.value_text(&appearance, false), "150 ms");
+        assert_eq!(delay.value_text(&appearance, false, ENGLISH), "150 ms");
         delay.set_fraction(&mut appearance, -1.0);
         assert_eq!(appearance.dock.reveal_delay_ms, 0);
         // It only matters while the Dock hides.

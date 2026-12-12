@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows,
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetWindow, GetWindowLongPtrW,
@@ -70,7 +70,7 @@ thread_local! {
 static FG_HWND: AtomicIsize = AtomicIsize::new(0);
 static FG_WAS_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 
-fn push_hook_event(ev: HookEvent) {
+pub(crate) fn push_hook_event(ev: HookEvent) {
     HOOK_QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         if q.len() < 256 {
@@ -117,41 +117,24 @@ unsafe extern "system" fn sparse_win_event_proc(
     push_hook_event(ev);
 }
 
-/// Strictly scoped foreground-only `EVENT_OBJECT_LOCATIONCHANGE` callback (B3).
-/// Rejects non-foreground / cursor / child events in ~5 ns and only wakes on `WS_MAXIMIZE` edge.
-unsafe extern "system" fn fg_location_win_event_proc(
-    _hook: HWINEVENTHOOK,
-    event: u32,
-    hwnd: HWND,
-    id_object: i32,
-    id_child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    if event != EVENT_OBJECT_LOCATIONCHANGE || id_object != OBJID_WINDOW.0 || id_child != 0 {
-        return;
-    }
+/// Whether the window that just moved is the foreground one, newly maximized or restored: then
+/// which of the two. Called on the thread of `WindowMoves`.
+pub(crate) fn foreground_maximize_change(hwnd: HWND) -> Option<HookEvent> {
     let raw = hwnd.0 as isize;
-    if raw == 0 || raw != FG_HWND.load(Ordering::Relaxed) {
-        return;
+    if raw == 0 || raw != FG_HWND.load(Ordering::Acquire) {
+        return None;
     }
     // SAFETY: Read-only window style query on the live foreground HWND.
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    let now_max = (style & WS_MAXIMIZE.0) != 0;
-    let prev_max = FG_WAS_MAXIMIZED.swap(now_max, Ordering::AcqRel);
-    if now_max != prev_max {
-        push_hook_event(HookEvent::MaximizeChanged {
-            hwnd: raw,
-            maximized: now_max,
-        });
-    }
+    let maximized = (style & WS_MAXIMIZE.0) != 0;
+    (FG_WAS_MAXIMIZED.swap(maximized, Ordering::AcqRel) != maximized)
+        .then_some(HookEvent::MaximizeChanged { hwnd: raw, maximized })
 }
 
-/// Manages sparse global hooks + 1 scoped foreground-only `LOCATIONCHANGE` hook (B3 + NB3).
+/// Manages sparse global hooks, and which window is the foreground one for
+/// `foreground_maximize_change` (B3 + NB3).
 pub(crate) struct AnimWinEventHooks {
     sparse_hooks: Vec<HWINEVENTHOOK>,
-    fg_location_hook: Option<HWINEVENTHOOK>,
-    fg_scope: (u32, u32),
 }
 
 impl AnimWinEventHooks {
@@ -176,74 +159,38 @@ impl AnimWinEventHooks {
                 sparse_hooks.push(h);
             }
         }
-        Self {
-            sparse_hooks,
-            fg_location_hook: None,
-            fg_scope: (0, 0),
-        }
+        Self { sparse_hooks }
     }
 
-    /// Re-scopes the single `EVENT_OBJECT_LOCATIONCHANGE` hook exclusively to `(fg_pid, fg_tid)`
-    /// of the current eligible foreground window (0% idle CPU, zero `OBJID_CURSOR` noise).
+    /// Follows the maximized state of the current eligible foreground window.
     pub(crate) fn track_foreground(&mut self, hwnd: HWND) {
         if hwnd.is_invalid() {
-            self.clear_foreground_hook();
+            self.clear_foreground();
             return;
         }
         let mut pid = 0u32;
         // SAFETY: Read-only thread/process query on a live HWND.
         let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if pid == 0 || tid == 0 || pid == std::process::id() {
-            self.clear_foreground_hook();
+            self.clear_foreground();
             return;
         }
         // SAFETY: Read-only maximized style query.
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
         let is_max = (style & WS_MAXIMIZE.0) != 0;
-        FG_HWND.store(hwnd.0 as isize, Ordering::Release);
         FG_WAS_MAXIMIZED.store(is_max, Ordering::Release);
-
-        if self.fg_scope == (pid, tid) && self.fg_location_hook.is_some() {
-            return;
-        }
-        self.clear_fg_hook_handle();
-        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        // SAFETY: Scoped strictly to `(pid, tid)` of the single foreground window.
-        let h = unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                None,
-                Some(fg_location_win_event_proc),
-                pid,
-                tid,
-                flags,
-            )
-        };
-        if !h.is_invalid() {
-            self.fg_location_hook = Some(h);
-            self.fg_scope = (pid, tid);
-        }
+        FG_HWND.store(hwnd.0 as isize, Ordering::Release);
     }
 
-    pub(crate) fn clear_foreground_hook(&mut self) {
+    pub(crate) fn clear_foreground(&mut self) {
         FG_HWND.store(0, Ordering::Release);
         FG_WAS_MAXIMIZED.store(false, Ordering::Release);
-        self.clear_fg_hook_handle();
-    }
-
-    fn clear_fg_hook_handle(&mut self) {
-        if let Some(h) = self.fg_location_hook.take() {
-            // SAFETY: Unhooks the foreground location hook on the same thread that installed it.
-            let _ = unsafe { UnhookWinEvent(h) };
-        }
-        self.fg_scope = (0, 0);
     }
 }
 
 impl Drop for AnimWinEventHooks {
     fn drop(&mut self) {
-        self.clear_foreground_hook();
+        self.clear_foreground();
         for h in self.sparse_hooks.drain(..) {
             // SAFETY: Unhooks sparse WinEvent hooks on the owning thread.
             let _ = unsafe { UnhookWinEvent(h) };

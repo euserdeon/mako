@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -189,6 +189,11 @@ impl SharedCrop {
     /// The texture, on the device that made it.
     pub(crate) fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
+    }
+
+    /// Render target view when created with `bind_rt = true`.
+    pub(crate) fn rtv(&self) -> Option<&ID3D11RenderTargetView> {
+        self.rtv.as_ref()
     }
 
     /// The keyed mutex both devices take (key 0) around a write or a read (`CropLock`).
@@ -480,20 +485,23 @@ impl CropComparison {
         // This runs on the capture worker, never on the Dock UI thread, so it can afford to wait
         // for the GPU: right after a full-monitor copy the query routinely needs more than 1 ms,
         // and treating that as "changed" published identical frames (idle GPU wake-ups).
-        // 250 us high-resolution waits keep the latency tight without ever sleeping 15.6 ms.
+        // High-resolution waits, the first one of 250 us and each longer than the last, keep the
+        // latency tight without waking over and over for a GPU that is slow to answer.
         let deadline = Instant::now() + COMPARISON_BUDGET;
+        let mut pause = Duration::from_micros(250);
         while Instant::now() < deadline {
             match self
                 .timer
                 .as_ref()
-                .and_then(|timer| timer.arm(Duration::from_micros(250)))
+                .and_then(|timer| timer.arm(pause))
             {
                 // SAFETY: `h` is a valid high-resolution waitable timer handle.
                 Some(h) => unsafe {
                     let _ = WaitForSingleObject(h, 2);
                 },
-                None => thread::sleep(Duration::from_micros(250)),
+                None => thread::sleep(pause),
             }
+            pause = (pause * 2).min(Duration::from_millis(1));
             if let Some(res) = poll()? {
                 return Ok(res);
             }
@@ -514,8 +522,37 @@ pub(crate) struct CaptureRequest {
     pub(crate) capacity: (u32, u32),
 }
 
+/// How soon a client needs the desktop's changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CapturePace {
+    /// Each as it comes: its glass is on screen.
+    #[default]
+    Live,
+    /// A few times a second at most: nothing of it shows, but something is told from it.
+    Slow,
+    /// Not until it changes pace: it is off the screen.
+    Asleep,
+}
+
+impl CapturePace {
+    const SLOW: Duration = Duration::from_millis(250);
+
+    /// How long until a crop last looked at `since` ago, if ever, is to be looked at again;
+    /// `None` for not at all.
+    pub(crate) fn wait(self, since: Option<Duration>) -> Option<Duration> {
+        match self {
+            Self::Live => Some(Duration::ZERO),
+            Self::Slow => {
+                Some(since.map_or(Duration::ZERO, |since| Self::SLOW.saturating_sub(since)))
+            }
+            Self::Asleep => None,
+        }
+    }
+}
+
 struct CaptureClient {
     request: CaptureRequest,
+    pace: CapturePace,
     frame: Option<CaptureFrame>,
     unread: bool,
     suppress_notify: bool,
@@ -530,6 +567,7 @@ impl CaptureClient {
                 requested: ScreenRect::default(),
                 capacity: (0, 0),
             },
+            pace: CapturePace::Live,
             frame: None,
             unread: false,
             suppress_notify: false,
@@ -539,6 +577,15 @@ impl CaptureClient {
 
 pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
 
+/// One strip of the window-animation overlay packed into [`OverlayFeed::crop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OverlayFeedPart {
+    /// Where this strip sits on screen (physical px).
+    pub(crate) rect: ScreenRect,
+    /// Top-left texel of this strip inside [`OverlayFeed::crop`].
+    pub(crate) dst: (u32, u32),
+}
+
 /// A frame of the window-animation overlay handed to the capture (`CaptureSource::feed_overlay`).
 /// The overlay is left out of DWM's shared visual, which takes in a window shown or moved only
 /// when it is rebuilt, and each rebuild stalls the crops ~100 ms: more than half an activation,
@@ -547,11 +594,59 @@ pub(crate) const MAX_CAPTURE_CLIENTS: usize = 8;
 #[derive(Clone)]
 pub(crate) struct OverlayFeed {
     /// The overlay's frame, written on the overlay's device under the crop's keyed mutex.
+    /// Packed vertically with only the strips in `parts`.
     pub(crate) crop: Arc<SharedCrop>,
-    /// Where the crop's texel (0, 0) is on screen.
-    pub(crate) origin: (i32, i32),
-    /// The parts written for this frame (screen px): where the crops are on the overlay.
-    pub(crate) rects: Vec<ScreenRect>,
+    /// The parts written for this frame (screen px + packed destination offset in `crop`).
+    pub(crate) parts: Vec<OverlayFeedPart>,
+}
+
+pub(crate) type SnapshotResult = Option<(Arc<SharedCrop>, ScreenRect)>;
+
+/// One-shot synchronous reply channel for [`CaptureSource::snapshot_rect`].
+pub(crate) struct SnapshotReply {
+    done: Mutex<Option<SnapshotResult>>,
+    cv: Condvar,
+}
+
+impl SnapshotReply {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn complete(&self, value: SnapshotResult) {
+        if let Ok(mut guard) = self.done.lock()
+            && guard.is_none()
+        {
+            *guard = Some(value);
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> SnapshotResult {
+        let Ok(mut guard) = self.done.lock() else {
+            return None;
+        };
+        let deadline = Instant::now() + timeout;
+        while guard.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let Ok((next, _)) = self.cv.wait_timeout(guard, remaining) else {
+                return None;
+            };
+            guard = next;
+        }
+        guard.take().flatten()
+    }
+}
+
+pub(crate) struct SnapshotRequest {
+    pub(crate) rect: ScreenRect,
+    pub(crate) reply: Arc<SnapshotReply>,
 }
 
 pub(crate) struct State {
@@ -571,6 +666,8 @@ pub(crate) struct State {
     pub(crate) overlay_feed: Option<OverlayFeed>,
     /// Bumped by every frame handed over and by the feed's end.
     pub(crate) overlay_feed_serial: u64,
+    /// Optional one-shot GPU desktop snapshot request (`CaptureSource::snapshot_rect`).
+    pub(crate) pending_snapshot: Option<SnapshotRequest>,
 }
 
 impl State {
@@ -586,6 +683,7 @@ impl State {
             committed_transient_epoch: 0,
             overlay_feed: None,
             overlay_feed_serial: 0,
+            pending_snapshot: None,
         }
     }
 
@@ -596,6 +694,12 @@ impl State {
                 .map(|client| client.request)
                 .filter(|r| !r.requested.is_empty())
         })
+    }
+
+    pub(crate) fn paces(&self) -> [CapturePace; MAX_CAPTURE_CLIENTS] {
+        self.clients
+            .each_ref()
+            .map(|client| client.as_ref().map(|c| c.pace).unwrap_or_default())
     }
 
     pub(crate) fn client_hwnds(&self) -> [Option<isize>; MAX_CAPTURE_CLIENTS] {
@@ -631,6 +735,16 @@ struct CaptureWorker {
 pub struct CaptureSource(Arc<CaptureWorker>);
 
 impl CaptureSource {
+    /// A capture with no crop yet, which follows the display of the first one asked of it: for
+    /// glass on a display with no Dock to share one with. It ends with its last holder.
+    pub fn start(ctx: &DCompContext) -> Option<Self> {
+        // SAFETY: The crops go to surfaces of this same context.
+        let adapter = unsafe { ctx.dxgi_device().ok()?.GetAdapter() }.ok()?;
+        // Its first place is the Dock's, which is not there: it is given up at once.
+        let dock = DockCapture::start_preferred(HWND::default(), &[], adapter).ok()?;
+        Some(dock.source())
+    }
+
     pub(crate) fn uses_dwm_visual(&self) -> bool {
         self.0.backend == CaptureBackend::DwmVisual
     }
@@ -664,7 +778,8 @@ impl CaptureSource {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Where the crops are on screen now (the Dock's glass, the menu bar, open menus).
+    /// Where the crops are on screen now (the Dock's glass, the menu bar, open menus), but for
+    /// those asleep.
     pub(crate) fn client_regions(&self) -> Vec<ScreenRect> {
         self.0.shared.state.lock().map_or_else(
             |_| Vec::new(),
@@ -672,22 +787,18 @@ impl CaptureSource {
                 state
                     .requests()
                     .into_iter()
-                    .flatten()
-                    .map(|request| request.requested)
+                    .zip(state.paces())
+                    .filter(|(_, pace)| *pace != CapturePace::Asleep)
+                    .filter_map(|(request, _)| Some(request?.requested))
                     .collect()
             },
         )
     }
 
     /// Hands the window-animation overlay's newest frame to the capture, which draws it over the
-    /// desktop in every crop it reaches (`OverlayFeed`). `rects` are the parts written. Only the
-    /// shared-visual backend takes it: Desktop Duplication sees the overlay on screen.
-    pub(crate) fn feed_overlay(
-        &self,
-        crop: &Arc<SharedCrop>,
-        origin: (i32, i32),
-        rects: Vec<ScreenRect>,
-    ) {
+    /// desktop in every crop it reaches (`OverlayFeed`). `parts` are the strips packed in `crop`.
+    /// Only the shared-visual backend takes it: Desktop Duplication sees the overlay on screen.
+    pub(crate) fn feed_overlay(&self, crop: &Arc<SharedCrop>, parts: Vec<OverlayFeedPart>) {
         if self.0.backend != CaptureBackend::DwmVisual {
             return;
         }
@@ -695,13 +806,43 @@ impl CaptureSource {
         if let Ok(mut state) = shared.state.lock() {
             state.overlay_feed = Some(OverlayFeed {
                 crop: Arc::clone(crop),
-                origin,
-                rects,
+                parts,
             });
             state.overlay_feed_serial = state.overlay_feed_serial.wrapping_add(1);
             drop(state);
             shared.notify();
         }
+    }
+
+    /// Takes a one-shot GPU snapshot of `rect` from the capture's latest complete desktop frame
+    /// (DWM shared visual backend only: excludes the Dock, menu bar, and animation overlay).
+    /// Allocates a single transient `SharedCrop` without growing any `CropLane` or `CropComparison`.
+    pub(crate) fn snapshot_rect(
+        &self,
+        rect: ScreenRect,
+        wait: Duration,
+    ) -> Option<(Arc<SharedCrop>, ScreenRect)> {
+        if self.0.backend != CaptureBackend::DwmVisual || rect.is_empty() {
+            return None;
+        }
+        let reply = SnapshotReply::new();
+        let shared = &self.0.shared;
+        {
+            let Ok(mut state) = shared.state.lock() else {
+                return None;
+            };
+            if state.stop {
+                return None;
+            }
+            if let Some(prev) = state.pending_snapshot.replace(SnapshotRequest {
+                rect,
+                reply: Arc::clone(&reply),
+            }) {
+                prev.reply.complete(None);
+            }
+        }
+        shared.notify();
+        reply.wait(wait)
     }
 
     /// The overlay went: its frames leave the crops (`OverlayFeed`).
@@ -768,6 +909,34 @@ impl CaptureSource {
             slot,
             generation,
         })
+    }
+}
+
+/// The captures behind the shell's glass, one for each display that has any, the main Dock's
+/// first. The main Dock keeps the list; the window tracker has them all take in what opened or
+/// closed, and the window animations hand them the overlay's frames.
+#[derive(Clone, Default)]
+pub struct GlassCaptures(Arc<RwLock<Vec<CaptureSource>>>);
+
+impl GlassCaptures {
+    pub fn set(&self, captures: Vec<CaptureSource>) {
+        let old = match self.0.write() {
+            Ok(mut list) => std::mem::replace(&mut *list, captures),
+            Err(_) => return,
+        };
+        // Outside the lock: the last holder of a capture waits for it to end.
+        drop(old);
+    }
+
+    pub(crate) fn all(&self) -> Vec<CaptureSource> {
+        self.0.read().map(|list| list.clone()).unwrap_or_default()
+    }
+
+    /// A window opened, closed or came forward, on whichever display.
+    pub(crate) fn request_visual_refresh(&self) {
+        for capture in self.all() {
+            capture.request_visual_refresh();
+        }
     }
 }
 
@@ -910,6 +1079,22 @@ impl DockCapture {
         }
     }
 
+    /// How soon this crop needs what changes behind it. The shared-visual backend leaves the
+    /// desktop's frames alone, at no GPU cost, while no client needs them; the newest is at hand
+    /// for when one does.
+    pub(crate) fn set_pace(&self, pace: CapturePace) {
+        let shared = &self.source.0.shared;
+        if let Ok(mut state) = shared.state.lock()
+            && let Some(client) = &mut state.clients[self.slot]
+            && client.request.generation == self.generation
+            && client.pace != pace
+        {
+            client.pace = pace;
+            drop(state);
+            shared.notify();
+        }
+    }
+
     pub(crate) fn set_suppress_notify(&self, suppress: bool) {
         if let Ok(mut state) = self.source.0.shared.state.lock()
             && let Some(client) = &mut state.clients[self.slot]
@@ -958,6 +1143,9 @@ impl Drop for CaptureWorker {
     fn drop(&mut self) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.stop = true;
+            if let Some(pending) = state.pending_snapshot.take() {
+                pending.reply.complete(None);
+            }
             self.shared.notify();
         }
         if let Some(worker) = self.worker.take() {
@@ -1309,6 +1497,7 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
             return;
         }
         let requests = state.requests();
+        let paces = state.paces();
         drop(state);
         let Some(desktop) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) else {
             continue;
@@ -1320,6 +1509,12 @@ fn capture_loop(adapter: &IDXGIAdapter, shared: &Shared) {
                 continue;
             };
             let lane = &mut lanes[slot];
+            if paces[slot] == CapturePace::Asleep {
+                // It misses this one: awake again, it starts from a whole image.
+                lane.clear_copied();
+                reseeded[slot] = None;
+                continue;
+            }
             if !lane.needs_seed(region)
                 && !changed(
                     dup,
@@ -1365,8 +1560,11 @@ fn needs_reseed(
         return false;
     };
     let mut restart = false;
+    let paces = state.paces();
     for (slot, request) in state.requests().into_iter().enumerate() {
-        if let Some(region) = request.and_then(|r| CaptureRegion::new(r, output)) {
+        if paces[slot] != CapturePace::Asleep
+            && let Some(region) = request.and_then(|r| CaptureRegion::new(r, output))
+        {
             let key = Some((region.request.generation, region.screen));
             if reseeded[slot] != key && lanes[slot].needs_seed(region) {
                 reseeded[slot] = key;
@@ -1486,6 +1684,18 @@ fn move_touches_crop(region: D3D11_BOX, movement: &DXGI_OUTDUPL_MOVE_RECT) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crop_is_looked_at_as_soon_as_its_pace_says() {
+        let ms = Duration::from_millis;
+        for since in [None, Some(ms(1)), Some(ms(9000))] {
+            assert_eq!(CapturePace::Live.wait(since), Some(ms(0)));
+            assert_eq!(CapturePace::Asleep.wait(since), None);
+        }
+        assert_eq!(CapturePace::Slow.wait(None), Some(ms(0)));
+        assert_eq!(CapturePace::Slow.wait(Some(ms(100))), Some(ms(150)));
+        assert_eq!(CapturePace::Slow.wait(Some(ms(400))), Some(ms(0)));
+    }
 
     #[test]
     fn mouse_updates_without_dirty_regions_do_not_count_as_desktop_damage() {

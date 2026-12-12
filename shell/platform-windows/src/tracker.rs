@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use shell_core::{Appearance, WindowId, WindowInfo, normalize_app_id};
+use shell_core::{Appearance, Language, WindowId, WindowInfo, normalize_app_id};
 use shell_ipc::{
     CalendarMessage, DockMessage, IpcError, IpcThemeMode, SettingsMessage,
     default_calendar_pipe_name, default_pipe_name, default_settings_pipe_name,
@@ -38,14 +38,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     OBJID_WINDOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::DockLaunchTrace;
-use crate::dock_capture::CaptureSource;
+use crate::dock_capture::GlassCaptures;
 use crate::dwm_capture::WakeEvent;
 use crate::taskbar::TaskbarEnforceHandle;
 use crate::window::FocusReturn;
@@ -62,7 +62,9 @@ const FLAG_NAMECHANGE: u32 = 1 << 1;
 const FLAG_STOP: u32 = 1 << 2;
 /// The set of visible windows or their Z-order may have changed, so the shared DWM visual behind
 /// the Dock glass must be rebuilt. `EVENT_OBJECT_CREATE` alone never sets this: apps create many
-/// hidden top-level windows while starting, and a window only matters once it is shown.
+/// hidden top-level windows while starting, and a window only matters once it is shown. Nor does
+/// `EVENT_OBJECT_DESTROY`: a window that was on screen is hidden first, even when its process is
+/// killed, and one already gone cannot be told from a control inside an app.
 const FLAG_VISUAL: u32 = 1 << 3;
 /// Explorer showed one of its taskbars again (on any display): hide it again at once, before
 /// the pointer can use it. Its own flag because taskbars are tool windows, which the structural
@@ -333,6 +335,45 @@ pub fn spawn_open_calendar(message: CalendarMessage) {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 if send_calendar_message(&pipe, &message).is_ok() {
                     return;
+                }
+            }
+        });
+}
+
+/// The language Finder has not been told yet.
+static FINDER_LANGUAGE: Mutex<Option<Language>> = Mutex::new(None);
+
+/// Tells an open Finder window which language Mako speaks now. With no Finder running there is
+/// nobody to tell: it reads the language as it starts.
+pub fn spawn_notify_finder_language(language: Language) {
+    /// One teller at a time, so that Finder always ends on the last language.
+    static TELLING: Mutex<()> = Mutex::new(());
+    *FINDER_LANGUAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(language);
+    let _ = std::thread::Builder::new()
+        .name("mako-dock-finder".into())
+        .spawn(|| {
+            let _telling = TELLING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(language) = FINDER_LANGUAGE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            else {
+                return;
+            };
+            let message = DockMessage::LanguageChanged { language };
+            // The pipe is busy while Finder reads another message: try again shortly.
+            for _ in 0..8 {
+                match send_dock_message(&default_pipe_name(), &message) {
+                    Err(IpcError::Io { source, .. })
+                        if source.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                    _ => return,
                 }
             }
         });
@@ -783,7 +824,7 @@ pub struct AsyncWindowTracker {
 impl AsyncWindowTracker {
     pub fn start(
         dock_hwnd: HWND,
-        capture_source: Option<CaptureSource>,
+        captures: GlassCaptures,
         taskbar_enforce: TaskbarEnforceHandle,
         initial_windows: Vec<WindowInfo>,
     ) -> Result<Self, PortError> {
@@ -804,7 +845,7 @@ impl AsyncWindowTracker {
                 window_sync_loop(
                     &worker_shared,
                     dock_raw,
-                    capture_source,
+                    &captures,
                     taskbar_enforce,
                     initial_windows,
                 )
@@ -850,7 +891,7 @@ impl Drop for AsyncWindowTracker {
 fn window_sync_loop(
     shared: &AsyncTrackerShared,
     dock_raw: isize,
-    capture_source: Option<CaptureSource>,
+    captures: &GlassCaptures,
     taskbar_enforce: TaskbarEnforceHandle,
     initial_windows: Vec<WindowInfo>,
 ) {
@@ -905,10 +946,8 @@ fn window_sync_loop(
             }
         }
 
-        if (flags & FLAG_VISUAL) != 0
-            && let Some(ref src) = capture_source
-        {
-            src.request_visual_refresh();
+        if (flags & FLAG_VISUAL) != 0 {
+            captures.request_visual_refresh();
         }
         if (flags & (FLAG_STRUCTURAL | FLAG_TASKBAR)) != 0 {
             taskbar_enforce.enforce_hidden_if_unfocused();
@@ -1045,6 +1084,11 @@ unsafe extern "system" fn win_event_proc(
     if !is_system_ev && (id_object != OBJID_WINDOW.0 || id_child != 0) {
         return;
     }
+    // Controls and panes inside an app come and go all the time, and change neither what the Dock
+    // lists nor the windows behind the glass.
+    if !is_system_ev && is_child_window(hwnd) {
+        return;
+    }
     // Filter background `EVENT_OBJECT_NAMECHANGE` noise (browser tabs, terminals, media players)
     // to only wake on the active foreground window's title change.
     if event == EVENT_OBJECT_NAMECHANGE && unsafe { GetForegroundWindow() } != hwnd {
@@ -1076,6 +1120,13 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+/// A window inside another one. A window already gone is not told apart, so not one.
+fn is_child_window(hwnd: HWND) -> bool {
+    // SAFETY: Read-only style query; 0 for a window that no longer exists.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    (style & WS_CHILD.0) != 0
+}
+
 /// One of Explorer's taskbars, on the primary display or another one.
 fn is_taskbar(hwnd: HWND) -> bool {
     let mut buf = [0u16; 32];
@@ -1088,7 +1139,7 @@ fn is_taskbar(hwnd: HWND) -> bool {
 fn event_flags(event: u32) -> u32 {
     match event {
         EVENT_OBJECT_NAMECHANGE => FLAG_NAMECHANGE,
-        EVENT_OBJECT_CREATE => FLAG_STRUCTURAL,
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY => FLAG_STRUCTURAL,
         _ => FLAG_STRUCTURAL | FLAG_VISUAL,
     }
 }
@@ -1316,13 +1367,48 @@ mod tests {
     }
 
     #[test]
+    fn a_control_inside_an_app_is_not_one_of_its_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        // Neither is ever shown.
+        let make = |style: WINDOW_STYLE, parent: Option<HWND>| {
+            // SAFETY: A system class, and windows this test destroys itself.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    None,
+                    style,
+                    0,
+                    0,
+                    8,
+                    8,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap()
+        };
+        let window = make(WS_POPUP, None);
+        let control = make(WS_CHILD, Some(window));
+        assert!(!is_child_window(window));
+        assert!(is_child_window(control));
+        // SAFETY: Takes its child with it.
+        unsafe { DestroyWindow(window) }.unwrap();
+        assert!(!is_child_window(window), "gone: it may have been a window");
+    }
+
+    #[test]
     fn only_visibility_and_z_order_events_rebuild_the_dock_visual() {
-        assert_eq!(event_flags(EVENT_OBJECT_CREATE) & FLAG_VISUAL, 0);
+        assert_eq!(event_flags(EVENT_OBJECT_CREATE), FLAG_STRUCTURAL);
+        assert_eq!(event_flags(EVENT_OBJECT_DESTROY), FLAG_STRUCTURAL);
         assert_eq!(event_flags(EVENT_OBJECT_NAMECHANGE), FLAG_NAMECHANGE);
         for event in [
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_HIDE,
-            EVENT_OBJECT_DESTROY,
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_MINIMIZESTART,
             EVENT_SYSTEM_MINIMIZEEND,
@@ -1439,9 +1525,13 @@ mod tests {
     #[test]
     fn async_window_tracker_starts_and_stops_cleanly_at_idle() {
         let taskbar = crate::taskbar::TaskbarReplacementGuard::new();
-        let tracker =
-            AsyncWindowTracker::start(HWND::default(), None, taskbar.enforce_handle(), Vec::new())
-                .expect("AsyncWindowTracker::start");
+        let tracker = AsyncWindowTracker::start(
+            HWND::default(),
+            GlassCaptures::default(),
+            taskbar.enforce_handle(),
+            Vec::new(),
+        )
+        .expect("AsyncWindowTracker::start");
         assert!(tracker.take_latest().is_none());
         drop(tracker);
     }

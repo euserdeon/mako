@@ -3,20 +3,17 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use shell_core::{DockTheme, DockThemeMode, Language, ScreenRect, TopBarItemId, ui_strings};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, ClientToScreen,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, ExtCreateRegion,
-    GetDC, HBITMAP, HDC, HGDIOBJ, OffsetRgn, RDH_RECTANGLES, RGNDATA, RGNDATAHEADER, ReleaseDC,
-    ScreenToClient, SelectObject, SetWindowRgn, ValidateRect,
+    GetDC, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, OffsetRgn,
+    RDH_RECTANGLES, RGNDATA, RGNDATAHEADER, ReleaseDC, ScreenToClient, SelectObject, SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -45,6 +42,7 @@ use windows::core::w;
 
 use crate::appbar::{AppBarNotice, WM_APP_APPBAR_CALLBACK};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::display_clock::Refreshes;
 use crate::dock_capture::CaptureSource;
 use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
 use crate::glass_menu::{
@@ -59,7 +57,7 @@ use crate::menu_bar_controller::{
 };
 use crate::menu_bar_window::{
     MENUBAR_EV_APPBAR_POSCHANGED, MENUBAR_EV_CLICK, MENUBAR_EV_LEAVE, MENUBAR_EV_LIVE_FRAME,
-    MENUBAR_EV_MOVE, WM_APP_MENUBAR_EVENT,
+    MENUBAR_EV_MOVE, MENUBAR_EV_TICK, WM_APP_MENUBAR_EVENT,
 };
 use crate::system_status::WM_APP_STATUS_READY;
 use crate::tracker::{
@@ -76,7 +74,7 @@ const MENUBAR_STATUS_TIMER_ID: usize = 4;
 const VISIBILITY_TIMER_ID: usize = 5;
 
 /// Thread-safe handle allowing background IPC threads to wake the Dock UI loop.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DockWakeHandle(isize);
 
 impl DockWakeHandle {
@@ -152,6 +150,10 @@ pub enum DockWindowEvent {
         monitor_idx: usize,
         local_x: f32,
         local_y: f32,
+    },
+    /// The display of a menu bar that keeps its own pace refreshed while the bar moves.
+    MenuBarTick {
+        monitor_idx: usize,
     },
     MenuBarLiveFrame {
         monitor_idx: usize,
@@ -355,15 +357,17 @@ struct VsyncPacerState {
     pending: AtomicBool,
 }
 
-/// Hardware DWM VSync pacer (`DwmFlush`) delivering exact monitor refresh rate (60/120/144/240 Hz)
-/// for hover/magnification/scroll springs instead of Win32 `SetTimer` (which Windows clamps to 10 ms!).
+/// Posts a message at each refresh of a window's own display (`display_clock::Refreshes`:
+/// 60/120/144/240 Hz) for hover/magnification/scroll springs instead of Win32 `SetTimer` (which
+/// Windows clamps to 10 ms!).
 pub(crate) struct DwmVsyncPacer {
     shared: Arc<VsyncPacerState>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl DwmVsyncPacer {
-    pub(crate) fn new(hwnd: HWND, msg: u32) -> Self {
+    /// Posts `msg` with `wparam` to `hwnd`, at the pace of `display` (an `HMONITOR`), or of the
+    /// display `hwnd` is on.
+    pub(crate) fn new(hwnd: HWND, msg: u32, wparam: usize, display: Option<isize>) -> Self {
         let shared = Arc::new(VsyncPacerState {
             state: Mutex::new((false, false)),
             cv: Condvar::new(),
@@ -379,12 +383,15 @@ impl DwmVsyncPacer {
                 unsafe {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
+                let mut refreshes = Refreshes::default();
+                let mut following = false;
                 loop {
                     {
                         let Ok(mut guard) = bg.state.lock() else {
                             break;
                         };
                         while !guard.0 && !guard.1 {
+                            following = false;
                             guard = match bg.cv.wait(guard) {
                                 Ok(g) => g,
                                 Err(_) => return,
@@ -395,10 +402,15 @@ impl DwmVsyncPacer {
                         }
                     }
 
-                    // SAFETY: Blocks until the exact next DWM hardware VSync (120.00 Hz on 120 Hz display!).
-                    if unsafe { DwmFlush() }.is_err() {
-                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    if !std::mem::replace(&mut following, true) {
+                        // The display may have changed since the last animation.
+                        refreshes.follow(display.unwrap_or_else(|| {
+                            let hwnd = HWND(hwnd_raw as *mut c_void);
+                            // SAFETY: Plain lookup; the nearest display is always a valid one.
+                            unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize
+                        }));
                     }
+                    refreshes.wait();
 
                     let still_active = bg.state.lock().is_ok_and(|g| g.0 && !g.1);
                     if !still_active {
@@ -412,14 +424,18 @@ impl DwmVsyncPacer {
                     {
                         let h = HWND(hwnd_raw as *mut c_void);
                         // SAFETY: Posts coalesced VSync animation tick to our own window.
-                        if unsafe { PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0)) }.is_err() {
+                        if unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(0)) }.is_err()
+                        {
                             bg.pending.store(false, Ordering::Release);
                         }
                     }
                 }
             })
             .ok();
-        Self { shared, worker }
+        // Never joined: it ends at the refresh after `stop`, which a display being turned off
+        // may take its time to give.
+        drop(worker);
+        Self { shared }
     }
 
     pub(crate) fn set_active(&self, active: bool) {
@@ -445,9 +461,6 @@ impl Drop for DwmVsyncPacer {
             g.0 = false;
             g.1 = true;
             self.shared.cv.notify_one();
-        }
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
         }
     }
 }
@@ -875,7 +888,7 @@ impl LayeredDockWindow {
             let _ = SetTimer(Some(hwnd), HEARTBEAT_TIMER_ID, 100, None);
         }
 
-        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_ANIM_VSYNC);
+        let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_ANIM_VSYNC, 0, None);
 
         Ok(Self {
             hwnd,
@@ -926,6 +939,9 @@ impl LayeredDockWindow {
             return;
         }
         self.hidden = hidden;
+        if let Some(glass) = &self.gpu_glass {
+            glass.set_asleep(hidden);
+        }
         // SAFETY: Shows or hides this Dock's own windows without activating them.
         unsafe {
             if hidden {
@@ -934,7 +950,16 @@ impl LayeredDockWindow {
                 // The next hit region places (and shows) the input window again.
                 self.last_input_rect = ScreenRect::default();
             } else {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                // On top of a window animation already running: a window goes in behind it.
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             }
         }
     }
@@ -1051,10 +1076,12 @@ impl LayeredDockWindow {
         self.gpu_glass_error.as_deref()
     }
 
+    /// Draws the Dock; `slid` is how far (px) its pill is below where it rests.
     pub fn present_gpu_scene(
         &mut self,
         rect: ScreenRect,
         pill: [f32; 4],
+        slid: f32,
         radius: f32,
         theme: &DockTheme,
         overlay: &GpuDockOverlay<'_>,
@@ -1065,7 +1092,7 @@ impl LayeredDockWindow {
             .as_mut()
             .ok_or(PortError::Unsupported("D3D11 Dock glass"))?;
         let result = glass
-            .present_scene(rect, pill, radius, theme, overlay)
+            .present_scene(rect, pill, slid, radius, theme, overlay)
             .map_err(|error| PortError::OsError {
                 op: "D3D11 Dock scene",
                 message: error.to_string(),
@@ -1316,7 +1343,7 @@ impl LayeredDockWindow {
         Ok(())
     }
 
-    /// Wakes/parks the `DwmFlush()` hardware VSync pacer so springs run at exact monitor Hz (120/144 Hz)
+    /// Wakes/parks the display's VSync pacer so springs run at exact monitor Hz (120/144 Hz)
     /// while animating and sleep at 0.00% CPU when settled.
     pub fn set_animating(&mut self, animating: bool) {
         self.scene_animating = animating;
@@ -1780,8 +1807,11 @@ unsafe extern "system" fn dock_wnd_proc(
             let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             return LRESULT(0);
         }
-        if msg == WM_APP_APPBAR_CALLBACK || msg == taskbar_created_message() {
-            // SAFETY: Both carry plain values: re-post them as they came.
+        if msg == WM_APP_APPBAR_CALLBACK
+            || msg == taskbar_created_message()
+            || (msg == WM_APP_MENUBAR_EVENT && wparam.0 & 0xFFFF == MENUBAR_EV_TICK)
+        {
+            // SAFETY: They carry plain values: re-post them as they came.
             let _ = unsafe { PostMessageW(Some(hwnd), msg, wparam, lparam) };
             return LRESULT(0);
         }
@@ -2018,6 +2048,9 @@ unsafe extern "system" fn dock_wnd_proc(
                         local_y: ly,
                     },
                 ),
+                MENUBAR_EV_TICK => ctx
+                    .handler
+                    .on_event(ctx.window, DockWindowEvent::MenuBarTick { monitor_idx }),
                 MENUBAR_EV_LIVE_FRAME => ctx.handler.on_event(
                     ctx.window,
                     DockWindowEvent::MenuBarLiveFrame { monitor_idx },

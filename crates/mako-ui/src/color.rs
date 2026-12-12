@@ -46,6 +46,17 @@ pub fn blend_straight(from: u32, to: u32, t: f32) -> u32 {
     out
 }
 
+/// Mixes two straight-alpha colors across all four channels (including alpha).
+#[inline]
+pub fn mix_argb(from: u32, to: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    [24u32, 16, 8, 0].iter().fold(0, |out, &shift| {
+        let a = ((from >> shift) & 0xFF) as f32;
+        let b = ((to >> shift) & 0xFF) as f32;
+        out | (((a + (b - a) * t).round() as u32) << shift)
+    })
+}
+
 /// Linearly interpolates all four channels of two premultiplied `0xAARRGGBB` colors.
 #[inline]
 pub fn lerp_premul(from: u32, to: u32, t: f32) -> u32 {

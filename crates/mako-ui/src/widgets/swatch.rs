@@ -69,8 +69,20 @@ pub fn draw_thumbnail_ring(
         tile.height + (outer + 1.0) * 2.0,
     )));
     for y in area.y0.max(0)..area.y1 {
+        // The ring lies outside the tile: a row skips all of it but the corners.
+        let cy = y as f32 + 0.5;
+        let inside = if cy > tile.y + radius && cy < tile.bottom() - radius {
+            tile.x..tile.right()
+        } else if cy > tile.y && cy < tile.bottom() {
+            tile.x + radius..tile.right() - radius
+        } else {
+            0.0..0.0
+        };
         for x in area.x0.max(0)..area.x1 {
-            let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, tile, radius);
+            if inside.contains(&(x as f32 + 0.5)) {
+                continue;
+            }
+            let (d, _, _) = rounded_rect_sdf(x as f32 + 0.5, cy, tile, radius);
             let coverage = (d - inner + 0.5).min(outer - d + 0.5).clamp(0.0, 1.0);
             if coverage > 0.0 {
                 canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, coverage)));

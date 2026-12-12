@@ -4,8 +4,10 @@
 //! scale and need no symbol font (Segoe UI has none of these, and they came out as boxes).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
-use mako_ui::sdf::{GlyphCache, circle, polygon, ring, rounded_box, segment};
+use mako_ui::sdf::{circle, polygon, ring, rounded_box, segment};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PanelGlyph {
@@ -26,32 +28,63 @@ pub(crate) enum PanelGlyph {
     Ethernet,
 }
 
+/// The most glyph masks kept: a panel draws a dozen glyphs at a size or two each, and a few
+/// more sizes while one pops under the pointer.
+const MASKS_KEPT: usize = 96;
+/// The most Appearance glyph masks kept (preserves light/dark endpoints across theme toggles).
+const APPEARANCE_MASKS_KEPT: usize = 64;
+
+/// A glyph's mask, shared with whoever is drawing it.
+type Mask = Rc<[u8]>;
+/// The masks drawn so far, by glyph and size.
+type Masks = HashMap<(PanelGlyph, u32), Mask>;
+/// Appearance masks drawn so far, keyed by `(side, night.to_bits())`.
+type AppearanceMasks = HashMap<(u32, u32), Mask>;
+
 thread_local! {
-    static PANEL_GLYPH_CACHE: RefCell<GlyphCache<PanelGlyph>> =
-        RefCell::new(GlyphCache::new(128));
+    /// The masks already drawn on this thread. A panel in motion redraws itself whole every
+    /// frame, and working a glyph out again is a distance per pixel (the sun, eight rays of it).
+    static MASKS: RefCell<Masks> = RefCell::new(HashMap::new());
+    /// Appearance masks already drawn on this thread so both light (`0.0`) and dark (`1.0`)
+    /// endpoints stay cached across theme toggles instead of re-running 8x `sin_cos()` per pixel.
+    static APPEARANCE: RefCell<AppearanceMasks> = RefCell::new(HashMap::new());
 }
 
 /// A white alpha mask (`side * side`, `0..=255`) of `kind`, `side` physical pixels square.
-///
-/// Static glyph masks are cached per thread via `mako_ui::sdf::GlyphCache` so 120 Hz panel
-/// redraws avoid re-rasterizing SDF loops every frame.
-pub(crate) fn mask(kind: PanelGlyph, side: u32) -> Vec<u8> {
-    let side = side.clamp(6, 128);
-    PANEL_GLYPH_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .get_or_insert_with(kind, side, |g, sz| {
-                rasterize(sz, |x, y, stroke| distance(g, x, y, stroke))
-            })
-            .to_vec()
+pub(crate) fn mask(kind: PanelGlyph, side: u32) -> Mask {
+    MASKS.with(|masks| {
+        if let Some(mask) = masks.borrow().get(&(kind, side)) {
+            return mask.clone();
+        }
+        let mask: Mask = rasterize(side, |x, y, stroke| distance(kind, x, y, stroke)).into();
+        let mut masks = masks.borrow_mut();
+        if masks.len() >= MASKS_KEPT {
+            masks.clear();
+        }
+        masks.insert((kind, side), mask.clone());
+        mask
     })
 }
 
 /// Control Center's Appearance glyph as `mask` draws it, between its looks: `night` 0 is the
 /// sun (light) and 1 the crescent moon (dark). It is a spring in motion, so it may overshoot a
 /// little.
-pub(crate) fn appearance_mask(side: u32, night: f32) -> Vec<u8> {
-    rasterize(side, |x, y, stroke| appearance(x, y, stroke, night))
+pub(crate) fn appearance_mask(side: u32, night: f32) -> Mask {
+    let side = side.clamp(6, 128);
+    // Normalize `-0.0` to `+0.0` so the sun endpoint always hits the same cache entry.
+    let key = (side, if night == 0.0 { 0.0f32.to_bits() } else { night.to_bits() });
+    APPEARANCE.with(|cache| {
+        if let Some(mask) = cache.borrow().get(&key) {
+            return mask.clone();
+        }
+        let mask: Mask = rasterize(side, |x, y, stroke| appearance(x, y, stroke, night)).into();
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= APPEARANCE_MASKS_KEPT {
+            cache.clear();
+        }
+        cache.insert(key, mask.clone());
+        mask
+    })
 }
 
 /// A mask `side` pixels square of the shape `distance` (signed, from `x`, `y` in `-1..1` and
@@ -230,6 +263,39 @@ mod tests {
     ];
 
     #[test]
+    fn a_kept_mask_is_the_one_drawn_afresh() {
+        for glyph in ALL {
+            for side in [15, 21, 24, 32] {
+                let fresh = rasterize(side, |x, y, stroke| distance(glyph, x, y, stroke));
+                let first = mask(glyph, side);
+                let again = mask(glyph, side);
+                assert!(first[..] == fresh[..], "{glyph:?} at {side}");
+                assert!(
+                    Rc::ptr_eq(&first, &again),
+                    "{glyph:?} at {side} is drawn twice"
+                );
+            }
+        }
+        // More sizes than are kept: still each its own mask.
+        for side in 6..=128 {
+            let fresh = rasterize(side, |x, y, stroke| distance(PanelGlyph::Sun, x, y, stroke));
+            assert!(
+                mask(PanelGlyph::Sun, side)[..] == fresh[..],
+                "sun at {side}"
+            );
+        }
+        for night in [0.0, 1.0, 0.37, 1.04, 0.0] {
+            let fresh = rasterize(24, |x, y, stroke| appearance(x, y, stroke, night));
+            assert!(appearance_mask(24, night)[..] == fresh[..], "night {night}");
+            assert!(Rc::ptr_eq(
+                &appearance_mask(24, night),
+                &appearance_mask(24, night)
+            ));
+        }
+        assert!(appearance_mask(24, 0.0)[..] != appearance_mask(30, 0.0)[..]);
+    }
+
+    #[test]
     fn every_glyph_draws_a_visible_mark_inside_its_box() {
         for glyph in ALL {
             let m = mask(glyph, 24);
@@ -253,7 +319,7 @@ mod tests {
                 let fixed = mask(glyph, side);
                 let worst = morph
                     .iter()
-                    .zip(&fixed)
+                    .zip(fixed.iter())
                     .map(|(a, b)| a.abs_diff(*b))
                     .max()
                     .unwrap();
@@ -279,7 +345,7 @@ mod tests {
         let (sun, moon) = (appearance_mask(24, 0.0), appearance_mask(24, 1.0));
         let differ = sun
             .iter()
-            .zip(&moon)
+            .zip(moon.iter())
             .filter(|(p, q)| p.abs_diff(**q) > 128)
             .count();
         assert!(differ > 20, "the sun and the moon look alike ({differ} px)");
@@ -299,7 +365,7 @@ mod tests {
                 );
                 let moved = now
                     .iter()
-                    .zip(&last)
+                    .zip(last.iter())
                     .filter(|(p, q)| p.abs_diff(**q) > 128)
                     .count();
                 assert!(moved < 60, "{from:?} to {to:?} jumps {moved} px at {t}");
@@ -324,5 +390,16 @@ mod tests {
                 assert_eq!(f[y * 20 + x], b[y * 20 + (19 - x)]);
             }
         }
+    }
+
+    #[test]
+    fn appearance_mask_caches_both_endpoints_across_toggles() {
+        let sun_a = appearance_mask(24, 0.0);
+        let moon_a = appearance_mask(24, 1.0);
+        let sun_b = appearance_mask(24, -0.0);
+        assert!(Rc::ptr_eq(&sun_a, &sun_b), "light endpoint stays cached across toggles");
+        assert!(!Rc::ptr_eq(&sun_a, &moon_a));
+        let moon_b = appearance_mask(24, 1.0);
+        assert!(Rc::ptr_eq(&moon_a, &moon_b), "dark endpoint stays cached across toggles");
     }
 }

@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod menu_bar;
 pub mod policy;
 pub mod theme;
+pub mod tray_filter;
 pub mod window;
 
 pub mod appearance;
@@ -24,7 +25,9 @@ pub use display::{DockAppsScope, DockDisplays, dock_anchor};
 pub use dock::{DockCommand, DockConfig, DockItem, DockModel, PinnedApp};
 pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInput};
 pub use error::CoreError;
-pub use i18n::{Language, LanguagePreference, UiStrings, ui_strings};
+pub use i18n::{
+    Language, LanguagePreference, UiStrings, active_language, set_active_language, ui_strings,
+};
 pub use menu_bar::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus, CalendarCell,
     CalendarMonth, ControlCenterState, MAX_PINNED_TRAY_BAR_ICONS, MediaPlaybackState,
