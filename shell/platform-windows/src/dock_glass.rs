@@ -430,6 +430,8 @@ pub struct GpuDockIcon<'a> {
     pub bitmap: Option<&'a IconBitmap>,
     pub rect: [f32; 4],
     pub dot: Option<([f32; 2], f32, u32)>,
+    pub opacity: f32,
+    pub is_dragged: bool,
 }
 
 /// Complete foreground description (icons, running dots, separator) rendered on the GPU.
@@ -459,6 +461,8 @@ struct DrawnIcon {
     view: Option<ID3D11ShaderResourceView>,
     rect: [f32; 4],
     dot: Option<([f32; 2], f32, u32)>,
+    opacity: f32,
+    is_dragged: bool,
 }
 
 struct GpuForeground {
@@ -646,6 +650,8 @@ impl GpuForeground {
                 view,
                 rect: item.rect,
                 dot: item.dot,
+                opacity: item.opacity.clamp(0.0, 1.0),
+                is_dragged: item.is_dragged,
             });
         }
 
@@ -696,8 +702,8 @@ impl GpuForeground {
             draw_quad(&q, None);
         }
 
-        // 2. All icon silhouette elevation shadows under all icons (even when magnified neighbors overlap).
-        for icon in &self.drawn_icons {
+        // 2. Non-dragged icon silhouette elevation shadows under all icons.
+        for icon in self.drawn_icons.iter().filter(|i| !i.is_dragged) {
             let Some(srv) = icon.view.as_ref() else {
                 continue;
             };
@@ -707,28 +713,28 @@ impl GpuForeground {
             let q = QuadConstants {
                 canvas_and_mode: [inv_w, inv_h, 1.0, 3.0],
                 rect: [x - 1.0, y + 2.1, sw, sh],
-                color: [1.1 / sw, 1.1 / sh, 0.24, 0.0],
+                color: [1.1 / sw, 1.1 / sh, 0.24 * icon.opacity, 0.0],
                 extra: [0.0; 4],
             };
             draw_quad(&q, Some(srv));
         }
 
-        // 3. All icons with hardware trilinear mipmapping + 1px transparent border AA.
-        for icon in &self.drawn_icons {
+        // 3. Non-dragged icons with hardware trilinear mipmapping + 1px transparent border AA.
+        for icon in self.drawn_icons.iter().filter(|i| !i.is_dragged) {
             let Some(srv) = icon.view.as_ref() else {
                 continue;
             };
             let q = QuadConstants {
                 canvas_and_mode: [inv_w, inv_h, 0.0, 1.0],
                 rect: icon.rect,
-                color: [0.0; 4],
+                color: [0.0, 0.0, 0.0, icon.opacity],
                 extra: [0.0; 4],
             };
             draw_quad(&q, Some(srv));
         }
 
-        // 4. Running indicator dots.
-        for icon in &self.drawn_icons {
+        // 4. Running indicator dots (suppressed on actively dragged icons).
+        for icon in self.drawn_icons.iter().filter(|i| !i.is_dragged) {
             let Some(([dx, dy], radius, argb)) = icon.dot else {
                 continue;
             };
@@ -741,6 +747,30 @@ impl GpuForeground {
                 extra: [0.5, 0.75, 0x54 as f32 / 255.0, radius],
             };
             draw_quad(&q, None);
+        }
+
+        // 5. Dragged icon floats above every neighbor and dot with a deeper elevation shadow.
+        for icon in self.drawn_icons.iter().filter(|i| i.is_dragged) {
+            let Some(srv) = icon.view.as_ref() else {
+                continue;
+            };
+            let [x, y, w, h] = icon.rect;
+            let sw = (w + 3.0).max(1.0);
+            let sh = (h + 3.0).max(1.0);
+            let shadow = QuadConstants {
+                canvas_and_mode: [inv_w, inv_h, 1.0, 4.0],
+                rect: [x - 1.5, y + 5.5, sw, sh],
+                color: [1.4 / sw, 1.4 / sh, 0.30 * icon.opacity, 0.0],
+                extra: [0.0; 4],
+            };
+            draw_quad(&shadow, Some(srv));
+            let fg = QuadConstants {
+                canvas_and_mode: [inv_w, inv_h, 0.0, 1.0],
+                rect: icon.rect,
+                color: [0.0, 0.0, 0.0, icon.opacity],
+                extra: [0.0; 4],
+            };
+            draw_quad(&fg, Some(srv));
         }
 
         // SAFETY: Restore unblended default state and unbind SRV slot 1.
@@ -1255,6 +1285,8 @@ mod tests {
                         bitmap: Some(bmp),
                         rect: [x, y, s, s],
                         dot: (i % 2 == 0).then_some(([x + s * 0.5, 190.0], 2.2, 0xFF_FFFFFF)),
+                        opacity: 1.0,
+                        is_dragged: false,
                     }
                 })
                 .collect();
