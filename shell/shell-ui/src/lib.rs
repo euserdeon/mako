@@ -6,8 +6,8 @@ pub mod glass_menu;
 pub mod menu_bar_layout;
 
 pub use dock_layout::{
-    DOCK_SHADOW_PAD_BOTTOM, DOCK_SHADOW_PAD_X, DockRenderScene, DockUiState, HitResult,
-    HoverBlobLayout, IconSlotLayout, RectF, TooltipLayout,
+    DOCK_SHADOW_PAD_BOTTOM, DOCK_SHADOW_PAD_X, DRAG_THRESHOLD_PX, DockDragOutcome, DockRenderScene,
+    DockUiState, HitResult, HoverBlobLayout, IconSlotLayout, RectF, TooltipLayout,
 };
 pub use glass_menu::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon, compute_menu_origin};
 pub use menu_bar_layout::{
