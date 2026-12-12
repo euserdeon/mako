@@ -29,7 +29,9 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmUnregisterThumbnail,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -53,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
 
-use crate::dock_capture::{CaptureSource, CropLock};
+use crate::dock_capture::{CaptureSource, CropLock, SharedCrop};
 use crate::dwm_capture::{
     WakeEvent, WallpaperCompositor, WallpaperGpuTexture, WallpaperLoader,
     create_immutable_bgra_srv,
@@ -668,68 +670,118 @@ pub(crate) fn compute_window_crop_box(
     })
 }
 
-/// Copies the visible extended-frame sub-rectangle of a WGC frame into an owned GPU texture.
-/// Side of the square read back from the middle of a window frame by [`frame_coverage`].
-const COVERAGE_PATCH: u32 = 48;
+/// Side of the square read back from the middle of a window frame by [`CoverageProbe`].
+const COVERAGE_PATCH: u32 = 16;
 
-/// How much of the middle of a captured window frame has anything drawn (alpha above zero),
-/// from 0 to 1. A window's first capture right after it shows can come before DWM has its
-/// content: then it is fully transparent. Reads back a small patch (blocks on the GPU copy).
-pub(crate) fn frame_coverage(
-    device: &ID3D11Device,
-    context: &ID3D11DeviceContext,
-    tex: &GpuTexture,
-) -> Option<f32> {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: Read-only D3D11 texture descriptor query.
-    unsafe { tex._texture.GetDesc(&mut desc) };
-    let w = COVERAGE_PATCH.min(desc.Width);
-    let h = COVERAGE_PATCH.min(desc.Height);
-    if w == 0 || h == 0 {
-        return None;
+/// Reuses a single 16×16 staging texture to check whether a newly shown window has drawn pixels
+/// before allocating a full mipmapped GPU copy.
+#[derive(Default)]
+pub(crate) struct CoverageProbe {
+    staging: Option<(DXGI_FORMAT, ID3D11Texture2D)>,
+}
+
+impl CoverageProbe {
+    /// How much of the middle of a captured WGC frame has anything drawn (alpha above zero),
+    /// from 0 to 1. Checks the raw WGC surface directly so empty frames skip allocating a full
+    /// mipmapped texture and `GenerateMips`.
+    pub(crate) fn wgc_frame_coverage(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        frame: &Direct3D11CaptureFrame,
+        win_rc: ScreenRect,
+        ext_rc: ScreenRect,
+    ) -> Option<f32> {
+        let surface = frame.Surface().ok()?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
+        // SAFETY: Extracts the underlying `ID3D11Texture2D` from the live WGC frame surface.
+        let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Read-only D3D11 texture descriptor query.
+        unsafe { src_tex.GetDesc(&mut desc) };
+        let content = frame.ContentSize().ok()?;
+        let crop = compute_window_crop_box(
+            desc.Width,
+            desc.Height,
+            content.Width.max(0) as u32,
+            content.Height.max(0) as u32,
+            win_rc,
+            ext_rc,
+        )?;
+        self.texture_coverage(device, context, &src_tex, desc.Format, crop)
     }
-    let (left, top) = ((desc.Width - w) / 2, (desc.Height - h) / 2);
-    let staging_desc = D3D11_TEXTURE2D_DESC {
-        Width: w,
-        Height: h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: desc.Format,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_STAGING,
-        BindFlags: 0,
-        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-        MiscFlags: 0,
-    };
-    let patch = D3D11_BOX {
-        left,
-        top,
-        front: 0,
-        right: left + w,
-        bottom: top + h,
-        back: 1,
-    };
-    // SAFETY: Copies mip 0's middle into a CPU-readable texture, maps it, reads it, unmaps it.
-    unsafe {
-        let mut staging = None;
-        device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).ok()?;
-        let staging = staging?;
-        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &tex._texture, 0, Some(&patch));
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
-        let mut drawn = 0usize;
-        for row in 0..h as usize {
-            let line = std::slice::from_raw_parts(
-                mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize),
-                w as usize * 4,
-            );
-            drawn += line.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
+
+    /// Reads back a centered `16×16` patch inside `crop` using the cached staging texture.
+    pub(crate) fn texture_coverage(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+        format: DXGI_FORMAT,
+        crop: D3D11_BOX,
+    ) -> Option<f32> {
+        let crop_w = crop.right.saturating_sub(crop.left);
+        let crop_h = crop.bottom.saturating_sub(crop.top);
+        let w = COVERAGE_PATCH.min(crop_w);
+        let h = COVERAGE_PATCH.min(crop_h);
+        if w == 0 || h == 0 {
+            return None;
         }
-        context.Unmap(&staging, 0);
-        Some(drawn as f32 / (w * h) as f32)
+        let needs_staging = self.staging.as_ref().is_none_or(|(fmt, _)| *fmt != format);
+        if needs_staging {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: COVERAGE_PATCH,
+                Height: COVERAGE_PATCH,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut created = None;
+            // SAFETY: Allocates one reusable 16x16 CPU-readable staging texture on `device`.
+            unsafe {
+                device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut created))
+                    .ok()?;
+            }
+            self.staging = Some((format, created?));
+        }
+        let (_, staging) = self.staging.as_ref()?;
+        let left = crop.left + (crop_w - w) / 2;
+        let top = crop.top + (crop_h - h) / 2;
+        let patch = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right: left + w,
+            bottom: top + h,
+            back: 1,
+        };
+        // SAFETY: Copies at most 16x16 texels into the cached 16x16 staging texture, maps, reads, unmaps.
+        unsafe {
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, tex, 0, Some(&patch));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+            let mut drawn = 0usize;
+            for row in 0..h as usize {
+                let line = std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize),
+                    w as usize * 4,
+                );
+                drawn += line.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
+            }
+            context.Unmap(staging, 0);
+            Some(drawn as f32 / (w * h) as f32)
+        }
     }
 }
 
@@ -797,6 +849,88 @@ pub(crate) fn copy_window_frame_to_gpu(
             bytes: ((out_w as usize) * (out_h as usize) * 16) / 3,
         })
     }
+}
+
+/// Copies `rect` from the running DWM shared-visual capture (`CaptureSource`) purely on the GPU:
+/// zero GDI `BitBlt`, zero `GetDIBits`, zero CPU pixel loop, and already excludes the Dock, menu
+/// bar, and animation overlay. Returns `None` when no DWM capture covers `rect`.
+pub(crate) fn capture_screen_crop_gpu(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    sources: &[CaptureSource],
+    rect: ScreenRect,
+    wait: Duration,
+) -> Option<GpuTexture> {
+    if rect.is_empty() {
+        return None;
+    }
+    for source in sources.iter().filter(|s| s.uses_dwm_visual()) {
+        let Some((crop, captured)) = source.snapshot_rect(rect, wait) else {
+            continue;
+        };
+        if captured != rect {
+            continue;
+        }
+        if let Some(tex) = copy_shared_crop_to_gpu(device, context, &crop, wait) {
+            return Some(tex);
+        }
+    }
+    None
+}
+
+fn copy_shared_crop_to_gpu(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    crop: &SharedCrop,
+    wait: Duration,
+) -> Option<GpuTexture> {
+    let (w, h) = crop.size;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let shared = crop.open(device).ok()?;
+    let mutex = shared.cast().ok()?;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    let mut srv = None;
+    // SAFETY: Creates a plain GPU texture on `device` and its SRV.
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+    }
+    let tex = tex?;
+    // SAFETY: `tex` has shader-resource binding.
+    unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }.ok()?;
+    let deadline = Instant::now() + wait;
+    let lock = loop {
+        if let Ok(Some(lock)) = CropLock::acquire(&mutex) {
+            break lock;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+    };
+    // SAFETY: Same-size, same-format VRAM copy while the shared crop's keyed mutex is held.
+    unsafe { context.CopyResource(&tex, &shared) };
+    drop(lock);
+    Some(GpuTexture {
+        _texture: tex,
+        srv: srv?,
+        bytes: (w as usize) * (h as usize) * 4,
+    })
 }
 
 /// Copies what the screen shows in `rect` right now (as DWM composed it; windows excluded from
@@ -1525,6 +1659,69 @@ mod tests {
         assert_eq!(box_rc.top, 0);
         assert_eq!(box_rc.right, 1200);
         assert_eq!(box_rc.bottom, 800);
+    }
+
+    #[test]
+    fn coverage_probe_reuses_single_16x16_staging_texture_and_distinguishes_empty_vs_drawn() {
+        let Some((device, context)) = crate::dcomp::DCompContext::create_hardware(None) else {
+            return;
+        };
+        let make_tex = |pixel: u32| -> ID3D11Texture2D {
+            let pixels = vec![pixel; 64 * 64];
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 64,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: 64 * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            // SAFETY: Valid immutable 64x64 BGRA texture created on test device.
+            unsafe {
+                device
+                    .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                    .expect("test tex");
+            }
+            tex.unwrap()
+        };
+
+        let empty = make_tex(0x0000_0000);
+        let drawn = make_tex(0xFF22_4466);
+        let crop = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: 64,
+            bottom: 64,
+            back: 1,
+        };
+        let mut probe = CoverageProbe::default();
+        assert_eq!(
+            probe.texture_coverage(&device, &context, &empty, DXGI_FORMAT_B8G8R8A8_UNORM, crop),
+            Some(0.0)
+        );
+        let first_ptr = probe.staging.as_ref().unwrap().1.as_raw();
+        assert_eq!(
+            probe.texture_coverage(&device, &context, &drawn, DXGI_FORMAT_B8G8R8A8_UNORM, crop),
+            Some(1.0)
+        );
+        let second_ptr = probe.staging.as_ref().unwrap().1.as_raw();
+        assert_eq!(
+            first_ptr, second_ptr,
+            "CoverageProbe must reuse the same 16x16 staging texture across calls"
+        );
     }
 
     fn size(w: i32, h: i32) -> SizeInt32 {
