@@ -453,7 +453,6 @@ dependencies = [
  "mako-ui",
  "shell-core",
  "shell-ports",
- "shell-render",
  "shell-ui",
  "tidal-glass",
 ]

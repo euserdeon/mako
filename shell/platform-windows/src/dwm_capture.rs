@@ -2156,49 +2156,97 @@ mod tests {
             let _ = InvalidateRect(Some(bg.0), None, true);
             let _ = UpdateWindow(bg.0);
         }
-        let mut updated_rgb = None;
+        let mut updated_dock_rgb = None;
+        let mut updated_menu_rgb = None;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && updated_rgb.is_none() {
+        while Instant::now() < deadline
+            && (updated_dock_rgb.is_none() || updated_menu_rgb.is_none())
+        {
             pump(25);
-            dock_cap.with_frame(true, |frame| {
-                if let Some(f) = frame {
-                    let rgb = read_center_rgb(
+            if updated_dock_rgb.is_none() {
+                dock_cap.with_frame(true, |frame| {
+                    if let Some(f) = frame {
+                        let rgb = read_center_rgb(
+                            &reader_dev,
+                            &reader_ctx,
+                            &f.crop,
+                            f.region.width as u32,
+                            f.region.height as u32,
+                        );
+                        if rgb == (0, 220, 80) {
+                            updated_dock_rgb = Some(rgb);
+                        }
+                    }
+                });
+            }
+            if updated_menu_rgb.is_none() {
+                menu_cap.with_frame(true, |frame| {
+                    if let Some(f) = frame {
+                        let rgb = read_center_rgb(
+                            &reader_dev,
+                            &reader_ctx,
+                            &f.crop,
+                            f.region.width as u32,
+                            f.region.height as u32,
+                        );
+                        if rgb == (0, 220, 80) {
+                            updated_menu_rgb = Some(rgb);
+                        }
+                    }
+                });
+            }
+        }
+        assert_eq!(
+            updated_dock_rgb,
+            Some((0, 220, 80)),
+            "Live backdrop change must propagate to Dock GPU crop without feedback loop"
+        );
+        assert_eq!(
+            updated_menu_rgb,
+            Some((0, 220, 80)),
+            "Live backdrop change must propagate to Menu GPU crop without feedback loop"
+        );
+
+        // (c) Static scene idle check: wait past the initial host hide (`HOST_SHOWN_FOR`) and
+        // drain any queued update, then confirm 0 new frames over 750ms.
+        pump(250);
+        let _ = dock_cap.with_frame(true, |_| {});
+        let _ = menu_cap.with_frame(true, |_| {});
+        let mut idle_wakes = Vec::new();
+        let idle_end = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < idle_end {
+            pump(50);
+            if let Some(rgb) = dock_cap.with_frame(true, |frame| {
+                frame.map(|f| {
+                    read_center_rgb(
                         &reader_dev,
                         &reader_ctx,
                         &f.crop,
                         f.region.width as u32,
                         f.region.height as u32,
-                    );
-                    if rgb == (0, 220, 80) {
-                        updated_rgb = Some(rgb);
-                    }
-                }
-            });
-        }
-        assert_eq!(
-            updated_rgb,
-            Some((0, 220, 80)),
-            "Live backdrop change must propagate to GPU crop without feedback loop"
-        );
-
-        // (c) Static scene idle check: drain any queued update, then confirm 0 new frames over 750ms.
-        pump(150);
-        let _ = dock_cap.with_frame(true, |_| {});
-        let _ = menu_cap.with_frame(true, |_| {});
-        let mut idle_wakes = 0u32;
-        let idle_end = Instant::now() + Duration::from_millis(750);
-        while Instant::now() < idle_end {
-            pump(50);
-            if dock_cap.with_frame(true, |_| ()).is_some() {
-                idle_wakes += 1;
+                    )
+                })
+            }) {
+                idle_wakes.push(("dock", rgb));
             }
-            if menu_cap.with_frame(true, |_| ()).is_some() {
-                idle_wakes += 1;
+            if let Some(rgb) = menu_cap.with_frame(true, |frame| {
+                frame.map(|f| {
+                    read_center_rgb(
+                        &reader_dev,
+                        &reader_ctx,
+                        &f.crop,
+                        f.region.width as u32,
+                        f.region.height as u32,
+                    )
+                })
+            }) {
+                idle_wakes.push(("menu", rgb));
             }
         }
-        assert_eq!(
-            idle_wakes, 0,
-            "Static scene must deliver 0 GPU frames in idle (got {idle_wakes})"
+        assert!(
+            idle_wakes.is_empty(),
+            "Static scene must deliver 0 GPU frames in idle (got {}: {idle_wakes:?})",
+            idle_wakes.len()
         );
 
         // (c2) Asleep, a crop gets nothing however the desktop changes; awake again, it has the

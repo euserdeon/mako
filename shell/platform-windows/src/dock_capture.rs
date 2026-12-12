@@ -483,8 +483,9 @@ impl CropComparison {
             thread::yield_now();
         }
         // This runs on the capture worker, never on the Dock UI thread, so it can afford to wait
-        // for the GPU: right after a full-monitor copy the query routinely needs more than 1 ms,
-        // and treating that as "changed" published identical frames (idle GPU wake-ups).
+        // for the GPU: right after a full-monitor copy (or under heavy GPU / software WARP load)
+        // the query can take more than 16 ms, and treating that as "changed" publishes identical
+        // frames (idle GPU wake-ups). Fast GPUs still return immediately on the first ready poll.
         // High-resolution waits, the first one of 250 us and each longer than the last, keep the
         // latency tight without waking over and over for a GPU that is slow to answer.
         let deadline = Instant::now() + COMPARISON_BUDGET;
@@ -506,13 +507,18 @@ impl CropComparison {
                 return Ok(res);
             }
         }
+        // Check once more after the deadline in case this thread was preempted while the query
+        // completed on the GPU.
+        if let Some(res) = poll()? {
+            return Ok(res);
+        }
         // Keep desktop changes visible if the driver never completes the query.
         Ok(true)
     }
 }
 
 /// Longest the capture worker waits for the crop comparison query before assuming a change.
-const COMPARISON_BUDGET: Duration = Duration::from_millis(16);
+const COMPARISON_BUDGET: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 pub(crate) struct CaptureRequest {

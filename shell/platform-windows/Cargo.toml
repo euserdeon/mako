@@ -16,7 +16,6 @@ tidal-glass.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 finder-core.workspace = true
-finder-render.workspace = true
 finder-ui.workspace = true
 windows-core = "0.101"
 windows-numerics = "0.101"
@@ -86,3 +85,6 @@ windows = { version = "0.101", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+finder-render.workspace = true
