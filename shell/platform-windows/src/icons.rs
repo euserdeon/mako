@@ -299,6 +299,18 @@ impl Win32IconProvider {
     }
 }
 
+/// Extracts a crisp premultiplied BGRA bitmap sized for System Tray & Menu Bar icons
+/// (`desired_size` physical px, typically 32–48 px). Safe to call on a COM-initialized worker thread.
+pub(crate) fn extract_tray_icon_bitmap(
+    app_id: &str,
+    exec_path: &str,
+    desired_size: u32,
+) -> IconBitmap {
+    let target = desired_size.clamp(16, 64);
+    let raw = extract_best_icon_standalone(app_id, exec_path, None, target.max(48));
+    downscale_area_premul(raw, target)
+}
+
 fn extract_best_icon_standalone(
     app_id: &str,
     exec_path: &str,

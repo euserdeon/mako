@@ -3,7 +3,7 @@ use shell_core::i18n::SettingsStrings;
 use shell_core::{
     AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
     DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme, Language,
-    LanguagePreference,
+    LanguagePreference, TrayDisplayMode,
 };
 use shell_ui::RectF;
 
@@ -191,6 +191,7 @@ pub(super) enum Popup {
     MenuBarHide,
     MenuBarDisplays,
     MenuBarBattery,
+    MenuBarTray,
     MenuBarClock,
     Language,
 }
@@ -228,6 +229,8 @@ pub(super) enum Control {
     MenuBarBattery(BatteryDisplayMode),
     /// Menu Bar → `Show battery percentage`.
     MenuBarBatteryPercentage,
+    /// Menu Bar → `System tray`.
+    MenuBarTray(TrayDisplayMode),
     /// Menu Bar → `Clock`: Windows' own format (`None`), or 24-hour (`Some(true)`) / 12-hour.
     MenuBarClock(Option<bool>),
     /// General → the language all of Mako speaks.
@@ -276,6 +279,7 @@ impl Control {
             Self::MenuBarHide(full_screen) => bar.auto_hide_fullscreen == full_screen,
             Self::MenuBarDisplays(all) => bar.multi_monitor == all,
             Self::MenuBarBattery(mode) => bar.show_battery == mode,
+            Self::MenuBarTray(mode) => bar.show_tray == mode,
             Self::MenuBarClock(format) => bar.clock_24h == format,
             Self::Language(language) => bar.language == language,
             _ => false,
@@ -378,6 +382,7 @@ impl PopupRow {
                 Popup::MenuBarHide
                 | Popup::MenuBarDisplays
                 | Popup::MenuBarBattery
+                | Popup::MenuBarTray
                 | Popup::MenuBarClock => !appearance.menu_bar.enabled,
                 _ => false,
             }
@@ -1089,6 +1094,22 @@ impl Layout {
                 true,
                 &mut y,
             );
+            let (row, bottom) = popup_row(
+                Popup::MenuBarTray,
+                t.system_tray,
+                &[
+                    (Control::MenuBarTray(TrayDisplayMode::Auto), t.automatic),
+                    (Control::MenuBarTray(TrayDisplayMode::Always), t.always),
+                    (Control::MenuBarTray(TrayDisplayMode::Never), t.never),
+                ],
+                inner_x,
+                y,
+                inner_w,
+                true,
+                true,
+            );
+            popups.push(row);
+            y = bottom;
             let (row, bottom) = popup_row(
                 Popup::MenuBarClock,
                 t.clock,

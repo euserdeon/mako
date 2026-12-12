@@ -299,6 +299,7 @@ catalog! {
         show_battery,
         automatic,
         show_battery_percentage,
+        system_tray,
         clock,
         clock_12,
         clock_24,
@@ -608,6 +609,20 @@ pub struct UiStrings {
     pub dock_menu_unpin: &'static str,
     pub dock_menu_close: &'static str,
     pub dock_menu_quit: &'static str,
+
+    // System Tray popover & pinned bar menu
+    pub tray_title: &'static str,
+    pub tray_empty: &'static str,
+    pub tray_empty_hint: &'static str,
+    pub tray_open_windows: &'static str,
+    pub tray_pin_bar: &'static str,
+    pub tray_unpin_bar: &'static str,
+    pub tray_open_app: &'static str,
+    pub tray_native_menu: &'static str,
+    pub tray_open_panel: &'static str,
+    pub tray_pinned_section: &'static str,
+    pub tray_hidden_section: &'static str,
+    pub tray_hint: &'static str,
 
     // Calendar names
     pub weekdays_short: [&'static str; 7],

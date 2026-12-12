@@ -732,6 +732,7 @@ impl SettingsApp {
                 appearance.menu_bar.show_battery_percentage =
                     !appearance.menu_bar.show_battery_percentage;
             }
+            Control::MenuBarTray(mode) => appearance.menu_bar.show_tray = mode,
             Control::MenuBarClock(format) => appearance.menu_bar.clock_24h = format,
             Control::Language(language) => appearance.menu_bar.language = language,
             Control::SpotlightHotkey => {
@@ -1640,6 +1641,14 @@ mod tests {
                 Page::MenuBar,
             ),
             (
+                "menubar-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::MenuBar,
+            ),
+            (
                 "menubar-light-2x",
                 shell_core::InterfaceTheme::Light,
                 2.0,
@@ -2201,6 +2210,32 @@ mod tests {
         assert!(damage.needs_frame(30.0, 30.0));
         let _ = std::mem::take(&mut damage);
         assert!(!damage.needs_frame(30.0, 30.0));
+    }
+
+    #[test]
+    fn menu_bar_page_includes_system_tray_in_hit_list_and_tab_order() {
+        let layout = Layout::new(782, 720, 1.0, 0.0, Page::MenuBar, ENGLISH);
+        assert!(
+            layout
+                .controls
+                .iter()
+                .any(|(c, _)| *c == Control::Popup(Popup::MenuBarTray)),
+            "missing MenuBarTray popup from Menu Bar controls"
+        );
+        let row = layout
+            .popup(Popup::MenuBarTray)
+            .expect("missing MenuBarTray popup row");
+        for mode in [
+            shell_core::TrayDisplayMode::Auto,
+            shell_core::TrayDisplayMode::Always,
+            shell_core::TrayDisplayMode::Never,
+        ] {
+            let ctrl = Control::MenuBarTray(mode);
+            assert!(
+                row.choices.iter().any(|(c, _)| *c == ctrl),
+                "missing {ctrl:?} from MenuBarTray choices"
+            );
+        }
     }
 
     #[test]

@@ -161,6 +161,19 @@ pub const SHELL: UiStrings = UiStrings {
     dock_menu_close: "Fechar Janela",
     dock_menu_quit: "Encerrar Mako",
 
+    tray_title: "Bandeja do Sistema",
+    tray_empty: "Nenhum ícone ativo na bandeja",
+    tray_empty_hint: "Apps em segundo plano aparecem aqui.",
+    tray_open_windows: "Abrir Bandeja do Windows…",
+    tray_pin_bar: "Fixar na Barra de Menus",
+    tray_unpin_bar: "Remover da Barra de Menus",
+    tray_open_app: "Abrir",
+    tray_native_menu: "Menu Nativo",
+    tray_open_panel: "Abrir Bandeja do Sistema",
+    tray_pinned_section: "Fixados na Barra",
+    tray_hidden_section: "Bandeja",
+    tray_hint: "Clique para abrir · Botão direito para menu",
+
     weekdays_short: ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"],
     weekdays_letter: ["D", "S", "T", "Q", "Q", "S", "S"],
     weekdays_full: [
@@ -412,6 +425,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     show_battery: "Mostrar bateria",
     automatic: "Automático",
     show_battery_percentage: "Mostrar porcentagem da bateria",
+    system_tray: "Bandeja do sistema",
     clock: "Relógio",
     clock_12: "12 Horas",
     clock_24: "24 Horas",

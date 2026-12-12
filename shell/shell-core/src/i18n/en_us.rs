@@ -161,6 +161,19 @@ pub const SHELL: UiStrings = UiStrings {
     dock_menu_close: "Close Window",
     dock_menu_quit: "Quit Mako",
 
+    tray_title: "System Tray",
+    tray_empty: "No active tray icons",
+    tray_empty_hint: "Background apps appear here while running.",
+    tray_open_windows: "Open Windows Tray…",
+    tray_pin_bar: "Pin to Menu Bar",
+    tray_unpin_bar: "Remove from Menu Bar",
+    tray_open_app: "Open",
+    tray_native_menu: "Native Menu",
+    tray_open_panel: "Open System Tray",
+    tray_pinned_section: "Pinned to Bar",
+    tray_hidden_section: "Tray",
+    tray_hint: "Click to open · Right-click for menu",
+
     weekdays_short: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
     weekdays_letter: ["S", "M", "T", "W", "T", "F", "S"],
     weekdays_full: [
@@ -412,6 +425,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     show_battery: "Show battery",
     automatic: "Automatic",
     show_battery_percentage: "Show battery percentage",
+    system_tray: "System tray",
     clock: "Clock",
     clock_12: "12-Hour",
     clock_24: "24-Hour",

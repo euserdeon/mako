@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use shell_core::{
     ActiveAppInfo, BatteryStatus, DockTheme, Language, MenuBarConfig, NetworkStatus, ScreenRect,
-    TopBarItemId, TopBarMenuKind, TopBarSystemItem, format_menu_bar_clock,
+    TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry, format_menu_bar_clock,
 };
 use shell_ui::{MENU_BAR_HEIGHT_DIP, MenuBarLayout, MenuBarUiState, RectF};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -48,7 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
     UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, Result, s, w};
@@ -61,8 +62,9 @@ use crate::dock_glass::{Program, RenderCrop, Texture, compile_source};
 use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
-    blend_over, draw_battery_icon, draw_control_center_icon, draw_mako_shark_icon,
-    draw_network_icon, draw_search_icon, plot_ink_pixel, premul_argb, sd_rounded_box,
+    blend_over, blit_tray_pin_icon, draw_battery_icon, draw_control_center_icon,
+    draw_mako_shark_icon, draw_network_icon, draw_search_icon, draw_tray_icon, plot_ink_pixel,
+    premul_argb, sd_rounded_box,
 };
 use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
@@ -87,6 +89,7 @@ pub const MENUBAR_EV_CLICK: usize = 3;
 pub const MENUBAR_EV_LIVE_FRAME: usize = 4;
 pub const MENUBAR_EV_APPBAR_POSCHANGED: usize = 5;
 pub const MENUBAR_EV_TICK: usize = 6;
+pub const MENUBAR_EV_RIGHT_CLICK: usize = 7;
 
 /// A single screen-space interactive target on the top menu bar used for seamless menu scrubbing.
 #[derive(Debug, Clone, Copy)]
@@ -809,6 +812,17 @@ unsafe extern "system" fn menubar_wnd_proc(
             };
             return LRESULT(0);
         }
+        WM_RBUTTONDOWN => {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(target),
+                    WM_APP_MENUBAR_EVENT,
+                    WPARAM(idx_bits | MENUBAR_EV_RIGHT_CLICK),
+                    lparam,
+                )
+            };
+            return LRESULT(0);
+        }
         WM_APP_LIVE_FRAME | WM_TIMER => {
             if msg == WM_TIMER {
                 // SAFETY: Each timer is for one look; `on_live_frame` sets the next.
@@ -993,7 +1007,13 @@ impl MonitorMenuBar {
     }
 
     /// A refresh of the bar's own display (`clock`): moves it on, until it is at rest.
-    pub fn tick(&mut self, theme: &DockTheme, battery: BatteryStatus, network: &NetworkStatus) {
+    pub fn tick(
+        &mut self,
+        theme: &DockTheme,
+        battery: BatteryStatus,
+        network: &NetworkStatus,
+        pinned_tray: &[TrayIconEntry],
+    ) {
         let Some(clock) = &self.clock else {
             return;
         };
@@ -1005,7 +1025,7 @@ impl MonitorMenuBar {
         self.last_step = Some(now);
         let moving = self.ui.is_animating() && {
             let moving = self.ui.step(dt.clamp(0.001, 0.05));
-            self.present(theme, battery, network);
+            self.present(theme, battery, network, pinned_tray);
             moving
         };
         if !moving {
@@ -1092,12 +1112,15 @@ impl MonitorMenuBar {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn rebuild_layout(
         &mut self,
         lang: Language,
         active_app: &ActiveAppInfo,
         battery: BatteryStatus,
         cfg: &MenuBarConfig,
+        replace_taskbar: bool,
+        pinned_tray_count: usize,
         clock_text: &str,
     ) {
         let show_bat = battery.should_show(cfg.show_battery);
@@ -1106,6 +1129,7 @@ impl MonitorMenuBar {
         } else {
             None
         };
+        let show_tray = cfg.show_tray.is_visible(replace_taskbar);
         let fonts = &self.fonts;
         self.layout = MenuBarLayout::compute(
             self.rect.width as f32,
@@ -1114,13 +1138,20 @@ impl MonitorMenuBar {
             &active_app.display_name,
             show_bat,
             pct_str.as_deref(),
+            show_tray,
+            pinned_tray_count,
             clock_text,
             |text, bold| fonts.measure_width(text, bold),
         );
         self.fg_dirty = true;
     }
 
-    fn rasterize_foreground(&mut self, battery: BatteryStatus, network: &NetworkStatus) {
+    fn rasterize_foreground(
+        &mut self,
+        battery: BatteryStatus,
+        network: &NetworkStatus,
+        pinned_tray: &[TrayIconEntry],
+    ) {
         let bw = self.rect.width as usize;
         let bh = self.rect.height as usize;
         if self.fg_buf.len() != bw * bh {
@@ -1179,6 +1210,36 @@ impl MonitorMenuBar {
                         cy_i,
                         ink_rgb,
                         alpha,
+                        shadow_alpha,
+                    );
+                }
+                TopBarItemId::Right(TopBarSystemItem::Tray) => {
+                    draw_tray_icon(
+                        &mut self.fg_buf,
+                        bw,
+                        bh,
+                        slot.rect.center_x(),
+                        cy,
+                        s,
+                        ink_rgb,
+                        0.96,
+                        shadow_alpha,
+                    );
+                }
+                TopBarItemId::TrayPin(idx) => {
+                    let icon = pinned_tray
+                        .get(usize::from(idx))
+                        .and_then(|entry| entry.icon.as_ref());
+                    blit_tray_pin_icon(
+                        &mut self.fg_buf,
+                        bw,
+                        bh,
+                        slot.rect.center_x(),
+                        cy,
+                        slot.icon_width,
+                        icon,
+                        ink_rgb,
+                        0.98,
                         shadow_alpha,
                     );
                 }
@@ -1285,6 +1346,7 @@ impl MonitorMenuBar {
         theme: &DockTheme,
         battery: BatteryStatus,
         network: &NetworkStatus,
+        pinned_tray: &[TrayIconEntry],
     ) {
         self.sync_capture_pace();
         let hide = self.ui.hide_fraction.value.clamp(0.0, 1.0);
@@ -1310,7 +1372,7 @@ impl MonitorMenuBar {
                 != self.last_cpu_ink_quant;
         let need_upload = self.fg_dirty || cpu_ink_changed;
         if need_upload {
-            self.rasterize_foreground(battery, network);
+            self.rasterize_foreground(battery, network, pinned_tray);
         }
 
         let (pill_arr, pill_alpha) = if let Some((pr, pa)) = self.ui.pill_visual(&self.layout) {
@@ -1567,6 +1629,7 @@ fn capture_pace(ui: &MenuBarUiState) -> CapturePace {
 pub struct TopMenuBarHost {
     pub bars: Vec<MonitorMenuBar>,
     pub clock_text: String,
+    pub pinned_tray: Vec<TrayIconEntry>,
     last_minute: (u8, u8),
 }
 
@@ -1575,6 +1638,7 @@ impl TopMenuBarHost {
         Self {
             bars: Vec::new(),
             clock_text: String::new(),
+            pinned_tray: Vec::new(),
             last_minute: (255, 255),
         }
     }
@@ -1656,9 +1720,19 @@ impl TopMenuBarHost {
         active_app: &ActiveAppInfo,
         battery: BatteryStatus,
         cfg: &MenuBarConfig,
+        replace_taskbar: bool,
     ) {
+        let pin_count = self.pinned_tray.len();
         for bar in &mut self.bars {
-            bar.rebuild_layout(lang, active_app, battery, cfg, &self.clock_text);
+            bar.rebuild_layout(
+                lang,
+                active_app,
+                battery,
+                cfg,
+                replace_taskbar,
+                pin_count,
+                &self.clock_text,
+            );
         }
     }
 
@@ -1684,7 +1758,7 @@ impl TopMenuBarHost {
                     continue;
                 }
                 let still = bar.ui.step(dt);
-                bar.present(theme, battery, network);
+                bar.present(theme, battery, network, &self.pinned_tray);
                 moving |= still;
             }
         }
@@ -1698,7 +1772,7 @@ impl TopMenuBarHost {
         network: &NetworkStatus,
     ) {
         for bar in &mut self.bars {
-            bar.present(theme, battery, network);
+            bar.present(theme, battery, network, &self.pinned_tray);
         }
     }
 
