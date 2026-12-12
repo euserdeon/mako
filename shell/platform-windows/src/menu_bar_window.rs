@@ -865,6 +865,7 @@ pub struct MonitorMenuBar {
     fg_dirty: bool,
     last_cpu_ink_quant: u8,
     last_offset_y: i32,
+    fullscreen_active: bool,
     peek_dwell_start: Option<Instant>,
     peeking_fullscreen: bool,
 }
@@ -985,6 +986,7 @@ impl MonitorMenuBar {
             fg_dirty: true,
             last_cpu_ink_quant: 255,
             last_offset_y: 0,
+            fullscreen_active: false,
             peek_dwell_start: None,
             peeking_fullscreen: false,
         })
@@ -1451,28 +1453,47 @@ impl MonitorMenuBar {
         auto_hide_fullscreen: bool,
         has_open_menu: bool,
     ) {
+        self.fullscreen_active = ctx.fullscreen_active;
         self.ui.set_window_touching_top(ctx.top_window_touching);
-        let want_hide = auto_hide_fullscreen && ctx.fullscreen_active && !has_open_menu;
-        if want_hide {
+        let cursor = if auto_hide_fullscreen && ctx.fullscreen_active && !has_open_menu {
             let mut pt = POINT::default();
-            let cursor_ok = unsafe { GetCursorPos(&mut pt) }.is_ok();
-            let in_monitor_x = pt.x >= self.rect.x && pt.x < self.rect.right();
-            if cursor_ok && in_monitor_x && pt.y <= self.rect.y + 2 {
-                let start = *self.peek_dwell_start.get_or_insert_with(Instant::now);
-                if start.elapsed() >= Duration::from_millis(220) {
-                    self.peeking_fullscreen = true;
-                }
-            } else if cursor_ok
-                && in_monitor_x
-                && pt.y <= self.rect.bottom() + 14
-                && self.peeking_fullscreen
-            {
-                // Keep peeking while cursor remains inside the bar!
-            } else {
-                self.peek_dwell_start = None;
-                self.peeking_fullscreen = false;
-            }
-            self.ui.set_hidden_for_fullscreen(!self.peeking_fullscreen);
+            unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+        } else {
+            None
+        };
+        self.apply_fullscreen_peek(cursor, Instant::now(), auto_hide_fullscreen, has_open_menu);
+    }
+
+    /// Lightweight cursor-only fullscreen top-peek check (zero `EnumWindows` / DWM ALPC).
+    /// Returns `true` when this bar is animating and needs VSync ticks.
+    pub fn poll_fullscreen_peek(
+        &mut self,
+        cursor: Option<(i32, i32)>,
+        now: Instant,
+        auto_hide_fullscreen: bool,
+        has_open_menu: bool,
+    ) -> bool {
+        self.apply_fullscreen_peek(cursor, now, auto_hide_fullscreen, has_open_menu);
+        self.ui.is_animating()
+    }
+
+    fn apply_fullscreen_peek(
+        &mut self,
+        cursor: Option<(i32, i32)>,
+        now: Instant,
+        auto_hide_fullscreen: bool,
+        has_open_menu: bool,
+    ) {
+        let want_hide = auto_hide_fullscreen && self.fullscreen_active && !has_open_menu;
+        if want_hide {
+            let hidden = step_fullscreen_peek(
+                self.rect,
+                cursor,
+                now,
+                &mut self.peek_dwell_start,
+                &mut self.peeking_fullscreen,
+            );
+            self.ui.set_hidden_for_fullscreen(hidden);
         } else {
             self.peek_dwell_start = None;
             self.peeking_fullscreen = false;
@@ -1480,6 +1501,35 @@ impl MonitorMenuBar {
         }
         self.sync_capture_pace();
     }
+}
+
+/// Pure fullscreen top-edge peek state transition for a single monitor's bar.
+/// Returns `true` while the bar should remain hidden (`!peeking`).
+fn step_fullscreen_peek(
+    rect: ScreenRect,
+    cursor: Option<(i32, i32)>,
+    now: Instant,
+    dwell_start: &mut Option<Instant>,
+    peeking: &mut bool,
+) -> bool {
+    if let Some((px, py)) = cursor {
+        let in_monitor_x = px >= rect.x && px < rect.right();
+        if in_monitor_x && py <= rect.y + 2 {
+            let start = *dwell_start.get_or_insert(now);
+            if now.saturating_duration_since(start) >= Duration::from_millis(220) {
+                *peeking = true;
+            }
+        } else if in_monitor_x && py <= rect.bottom() + 14 && *peeking {
+            // Keep peeking while cursor remains inside the bar!
+        } else {
+            *dwell_start = None;
+            *peeking = false;
+        }
+    } else {
+        *dwell_start = None;
+        *peeking = false;
+    }
+    !*peeking
 }
 
 impl Drop for MonitorMenuBar {
@@ -1655,7 +1705,26 @@ impl TopMenuBarHost {
     pub fn any_fullscreen_active(&self) -> bool {
         self.bars
             .iter()
-            .any(|b| b.ui.hide_fraction.target > 0.5 || b.peeking_fullscreen)
+            .any(|b| b.fullscreen_active || b.ui.hide_fraction.target > 0.5 || b.peeking_fullscreen)
+    }
+
+    /// Lightweight cursor-only check for fullscreen top-edge peek across all bars.
+    /// Avoids calling `EnumWindows` / `DwmGetWindowAttribute` on the 10 Hz heartbeat timer.
+    pub fn poll_fullscreen_peek(
+        &mut self,
+        auto_hide_fullscreen: bool,
+        has_open_menu: bool,
+    ) -> bool {
+        let mut pt = POINT::default();
+        let cursor = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y));
+        let now = Instant::now();
+        let mut needs_anim = false;
+        for bar in &mut self.bars {
+            if bar.poll_fullscreen_peek(cursor, now, auto_hide_fullscreen, has_open_menu) {
+                needs_anim = true;
+            }
+        }
+        needs_anim
     }
 }
 
@@ -1698,5 +1767,57 @@ mod tests {
             compiled.is_ok(),
             "menu_bar_glass.hlsl failed to compile: {compiled:?}"
         );
+    }
+
+    #[test]
+    fn fullscreen_peek_dwells_keeps_open_and_hides_again() {
+        let bar = ScreenRect::new(0, 0, 1920, 28);
+        let t0 = Instant::now();
+        let mut dwell = None;
+        let mut peeking = false;
+
+        // Cursor away from top edge: stays hidden, no dwell armed.
+        assert!(step_fullscreen_peek(bar, Some((500, 300)), t0, &mut dwell, &mut peeking));
+        assert!(dwell.is_none());
+        assert!(!peeking);
+
+        // Cursor hits top edge: starts dwell, still hidden until 220 ms pass.
+        assert!(step_fullscreen_peek(bar, Some((500, 1)), t0, &mut dwell, &mut peeking));
+        assert_eq!(dwell, Some(t0));
+        assert!(!peeking);
+
+        let t_early = t0 + Duration::from_millis(150);
+        assert!(step_fullscreen_peek(bar, Some((500, 2)), t_early, &mut dwell, &mut peeking));
+        assert!(!peeking);
+
+        // Past 220 ms dwell: bar peeks open (`hidden == false`).
+        let t_open = t0 + Duration::from_millis(230);
+        assert!(!step_fullscreen_peek(bar, Some((500, 0)), t_open, &mut dwell, &mut peeking));
+        assert!(peeking);
+
+        // Moving down inside the bar keeps it peeking open.
+        assert!(!step_fullscreen_peek(
+            bar,
+            Some((500, 40)),
+            t_open + Duration::from_millis(50),
+            &mut dwell,
+            &mut peeking
+        ));
+        assert!(peeking);
+
+        // Moving below bar + 14 px hysteresis (or to another monitor) hides again.
+        assert!(step_fullscreen_peek(
+            bar,
+            Some((500, 60)),
+            t_open + Duration::from_millis(100),
+            &mut dwell,
+            &mut peeking
+        ));
+        assert!(!peeking);
+        assert!(dwell.is_none());
+
+        // Missing cursor hides cleanly.
+        assert!(step_fullscreen_peek(bar, None, t_open, &mut dwell, &mut peeking));
+        assert!(!peeking);
     }
 }

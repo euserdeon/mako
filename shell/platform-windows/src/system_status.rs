@@ -25,10 +25,13 @@ use shell_core::{
     normalize_app_id, should_show_in_dock, ui_strings,
 };
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
+    GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionMediaProperties,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
 };
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::Display::{
@@ -62,7 +65,7 @@ use windows::Win32::NetworkManagement::WiFi::{
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-    STGM_READ,
+    CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -149,6 +152,15 @@ impl LocalClockNow {
     pub fn ms_until_next_minute(&self) -> u32 {
         let elapsed_ms = u32::from(self.second) * 1000 + u32::from(self.millisecond);
         60_000u32.saturating_sub(elapsed_ms).saturating_add(35).clamp(250, 60_500)
+    }
+
+    /// Exact milliseconds until the next whole-second rollover (+20 ms margin so the timer never
+    /// fires early and misses the second flip).
+    pub fn ms_until_next_second(&self) -> u32 {
+        1_000u32
+            .saturating_sub(u32::from(self.millisecond))
+            .saturating_add(20)
+            .clamp(20, 1_050)
     }
 }
 
@@ -1045,9 +1057,7 @@ pub enum MediaCommand {
 
 /// The cover art is decoded this large (pixels, square): sharp in Control Center at 200%.
 const MEDIA_ART_PX: u32 = 160;
-/// How often an open Control Center re-reads what is playing.
-const MEDIA_POLL: Duration = Duration::from_millis(600);
-/// After a play/pause or skip, the player is read again this soon, once it has acted.
+/// After a play/pause or skip, re-read once this soon in case a legacy player omits SMTC events.
 const MEDIA_SETTLE: Duration = Duration::from_millis(280);
 
 /// The last track's cover, so it is decoded once per track rather than on every read.
@@ -1182,9 +1192,9 @@ fn square_cover(art: &IconBitmap, side: u32) -> IconBitmap {
     IconBitmap::new(side as u32, side as u32, px)
 }
 
-/// Keeps what is playing current while Control Center is open: a background thread reads
-/// the player every `MEDIA_POLL` (and soon after a command) and hands over each change.
-/// Dropping it stops the thread.
+/// Keeps what is playing current while Control Center is open using WinRT SMTC events
+/// (`CurrentSessionChanged`, `SessionsChanged`, `MediaPropertiesChanged`, `PlaybackInfoChanged`)
+/// with 0 idle polling. Dropping it unregisters all handlers and stops the thread.
 pub struct MediaWatcher {
     shared: Arc<(Mutex<MediaWatch>, Condvar)>,
 }
@@ -1192,7 +1202,9 @@ pub struct MediaWatcher {
 #[derive(Default)]
 struct MediaWatch {
     latest: Option<MediaPlaybackState>,
-    kicked: bool,
+    dirty: bool,
+    sessions_dirty: bool,
+    settle_at: Option<Instant>,
     stopped: bool,
     /// Called on the watcher's thread whenever `latest` is set (`MediaWatcher::on_change`).
     notify: Option<Box<dyn Fn() + Send>>,
@@ -1201,7 +1213,14 @@ struct MediaWatch {
 impl MediaWatcher {
     /// Starts watching; `shown` is what the panel shows now, so only changes are handed over.
     pub fn start(shown: MediaPlaybackState) -> Self {
-        let shared = Arc::new((Mutex::new(MediaWatch::default()), Condvar::new()));
+        let shared = Arc::new((
+            Mutex::new(MediaWatch {
+                dirty: true,
+                sessions_dirty: true,
+                ..MediaWatch::default()
+            }),
+            Condvar::new(),
+        ));
         let worker = Arc::clone(&shared);
         let _ = std::thread::Builder::new()
             .name("mako-media-watch".to_string())
@@ -1219,16 +1238,27 @@ impl MediaWatcher {
     }
 
     /// Calls `notify` (on the watcher's thread) whenever a new state is ready to `take`, so the
-    /// one watching need not poll for it.
+    /// one watching need not poll for it. If an initial change already arrived, fires at once.
     pub fn on_change(&self, notify: impl Fn() + Send + 'static) {
         let (lock, _) = &*self.shared;
-        lock.lock().unwrap_or_else(PoisonError::into_inner).notify = Some(Box::new(notify));
+        let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if watch.stopped {
+            return;
+        }
+        let has_pending = watch.latest.is_some();
+        watch.notify = Some(Box::new(notify));
+        if has_pending && let Some(cb) = &watch.notify {
+            cb();
+        }
     }
 
-    /// Reads the player again shortly, after a command has had time to act.
+    /// Schedules a single post-command settle check in case a fallback media-key player does not
+    /// emit SMTC events immediately.
     pub fn kick(&self) {
         let (lock, cv) = &*self.shared;
-        lock.lock().unwrap_or_else(PoisonError::into_inner).kicked = true;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .settle_at = Some(Instant::now() + MEDIA_SETTLE);
         cv.notify_one();
     }
 }
@@ -1245,53 +1275,204 @@ impl Drop for MediaWatcher {
     }
 }
 
-fn media_watch_loop(shared: &(Mutex<MediaWatch>, Condvar), mut shown: MediaPlaybackState) {
-    // SAFETY: COM for this worker thread (WinRT and WIC); it ends with the thread.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let (lock, cv) = shared;
-    let mut mgr = media_manager();
-    // Read at once: the panel opened with the status worker's last snapshot.
-    let mut wait = Duration::ZERO;
-    loop {
+struct SmtcManagerSub {
+    mgr: GlobalSystemMediaTransportControlsSessionManager,
+    current_token: Option<i64>,
+    sessions_token: Option<i64>,
+}
+
+impl SmtcManagerSub {
+    fn subscribe(
+        mgr: GlobalSystemMediaTransportControlsSessionManager,
+        shared: &Arc<(Mutex<MediaWatch>, Condvar)>,
+    ) -> Self {
+        let s1 = Arc::clone(shared);
+        let current_token = mgr
+            .CurrentSessionChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                CurrentSessionChangedEventArgs,
+            >::new(move |_, _| {
+                let (lock, cv) = &*s1;
+                let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                watch.dirty = true;
+                watch.sessions_dirty = true;
+                cv.notify_one();
+                Ok(())
+            }))
+            .ok();
+        let s2 = Arc::clone(shared);
+        let sessions_token = mgr
+            .SessionsChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                SessionsChangedEventArgs,
+            >::new(move |_, _| {
+                let (lock, cv) = &*s2;
+                let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                watch.dirty = true;
+                watch.sessions_dirty = true;
+                cv.notify_one();
+                Ok(())
+            }))
+            .ok();
+        Self {
+            mgr,
+            current_token,
+            sessions_token,
+        }
+    }
+}
+
+impl Drop for SmtcManagerSub {
+    fn drop(&mut self) {
+        if let Some(tok) = self.current_token.take() {
+            let _ = self.mgr.RemoveCurrentSessionChanged(tok);
+        }
+        if let Some(tok) = self.sessions_token.take() {
+            let _ = self.mgr.RemoveSessionsChanged(tok);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SmtcSessionSubs {
+    entries: Vec<(
+        GlobalSystemMediaTransportControlsSession,
+        Option<i64>,
+        Option<i64>,
+    )>,
+}
+
+impl SmtcSessionSubs {
+    fn clear(&mut self) {
+        for (session, props_tok, info_tok) in self.entries.drain(..) {
+            if let Some(tok) = props_tok {
+                let _ = session.RemoveMediaPropertiesChanged(tok);
+            }
+            if let Some(tok) = info_tok {
+                let _ = session.RemovePlaybackInfoChanged(tok);
+            }
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        mgr: &GlobalSystemMediaTransportControlsSessionManager,
+        shared: &Arc<(Mutex<MediaWatch>, Condvar)>,
+    ) {
+        self.clear();
+        let mut sessions: Vec<GlobalSystemMediaTransportControlsSession> = mgr
+            .GetSessions()
+            .ok()
+            .map(|list| list.into_iter().collect())
+            .unwrap_or_default();
+        if sessions.is_empty()
+            && let Ok(current) = mgr.GetCurrentSession()
         {
+            sessions.push(current);
+        }
+        for session in sessions {
+            let s1 = Arc::clone(shared);
+            let props_tok = session
+                .MediaPropertiesChanged(&TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSession,
+                    MediaPropertiesChangedEventArgs,
+                >::new(move |_, _| {
+                    let (lock, cv) = &*s1;
+                    lock.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
+                    cv.notify_one();
+                    Ok(())
+                }))
+                .ok();
+            let s2 = Arc::clone(shared);
+            let info_tok = session
+                .PlaybackInfoChanged(&TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSession,
+                    PlaybackInfoChangedEventArgs,
+                >::new(move |_, _| {
+                    let (lock, cv) = &*s2;
+                    lock.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
+                    cv.notify_one();
+                    Ok(())
+                }))
+                .ok();
+            self.entries.push((session, props_tok, info_tok));
+        }
+    }
+}
+
+impl Drop for SmtcSessionSubs {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn media_watch_loop(shared: &Arc<(Mutex<MediaWatch>, Condvar)>, mut shown: MediaPlaybackState) {
+    // SAFETY: COM MTA for this worker thread (WinRT and WIC); uninitialized on exit below.
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let (lock, cv) = &**shared;
+    let mgr_sub = media_manager().map(|mgr| SmtcManagerSub::subscribe(mgr, shared));
+    let mut session_subs = SmtcSessionSubs::default();
+
+    loop {
+        let resubscribe = {
             let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let deadline = Instant::now() + wait;
             loop {
                 if watch.stopped {
+                    drop(watch);
+                    drop(session_subs);
+                    drop(mgr_sub);
+                    if com_hr.is_ok() {
+                        // SAFETY: Matches successful `CoInitializeEx` on this same thread.
+                        unsafe { CoUninitialize() };
+                    }
                     return;
                 }
-                if watch.kicked {
-                    watch.kicked = false;
-                    drop(watch);
-                    std::thread::sleep(MEDIA_SETTLE);
+                if watch.dirty {
+                    watch.dirty = false;
+                    watch.settle_at = None;
+                    break std::mem::take(&mut watch.sessions_dirty);
+                }
+                if let Some(deadline) = watch.settle_at {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        watch.settle_at = None;
+                        break std::mem::take(&mut watch.sessions_dirty);
+                    }
+                    watch = cv
+                        .wait_timeout(watch, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                } else {
+                    // Park at 0.00% CPU until an SMTC event, `kick()`, or `Drop`.
+                    watch = cv.wait(watch).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        };
+
+        if let Some(sub) = &mgr_sub {
+            if resubscribe {
+                session_subs.refresh(&sub.mgr, shared);
+            }
+            let now = query_media_with(&sub.mgr);
+            if now != shown {
+                shown = now.clone();
+                let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if watch.stopped {
                     break;
                 }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
+                watch.latest = Some(now);
+                if let Some(notify) = &watch.notify {
+                    notify();
                 }
-                watch = cv
-                    .wait_timeout(watch, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
             }
         }
-        wait = MEDIA_POLL;
-        if mgr.is_none() {
-            mgr = media_manager();
-        }
-        let now = mgr.as_ref().map(query_media_with).unwrap_or_default();
-        if now != shown {
-            shown = now.clone();
-            let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if watch.stopped {
-                return;
-            }
-            watch.latest = Some(now);
-            if let Some(notify) = &watch.notify {
-                notify();
-            }
-        }
+    }
+
+    drop(session_subs);
+    drop(mgr_sub);
+    if com_hr.is_ok() {
+        // SAFETY: Matches successful `CoInitializeEx` on this same thread.
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -1415,10 +1596,7 @@ pub fn probe_monitors_window_context(
             return BOOL(1);
         }
 
-        // A window is left out for any one of these reasons, whichever is found first, so the
-        // cheap ones go first: this runs for every window on the desktop, ten times a second
-        // under a fullscreen app, and asking DWM whether a window is cloaked is a call across
-        // processes.
+        // Fast geometry rejection BEFORE class-name queries and expensive DWM ALPC calls.
         let mut rc = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
             return BOOL(1);
@@ -1437,15 +1615,30 @@ pub fn probe_monitors_window_context(
         else {
             return BOOL(1);
         };
+        let mon = ctx.monitors[idx];
+        let sr = mon.metrics.screen_rect;
+        let bar_h = (ctx.bar_height_dip * mon.metrics.dpi_scale).round() as i32;
+        let is_fg = hwnd == ctx.fg;
 
-        // Ignore Windows desktop shells & taskbars.
+        // Top-touching check: maximized window or window whose top touches near/under the top bar.
+        let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+        let top_touches = rc.top <= sr.y + bar_h + 10 && rc.bottom > sr.y + bar_h + 40;
+        let candidate_top_touch = (zoomed || top_touches) && w >= sr.width / 4;
+
+        // Non-foreground windows can only set `top_window_touching`; skip class + DWM ALPC when
+        // this window cannot change that bit.
+        if !is_fg && (ctx.out[idx].top_window_touching || !candidate_top_touch) {
+            return BOOL(1);
+        }
+
+        // Ignore Windows desktop shells & taskbars (zero-allocation UTF-16 comparison).
         let mut cls_buf = [0u16; 64];
         let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) }.max(0) as usize;
         if is_desktop_shell_class(&cls_buf[..cls_len.min(cls_buf.len())]) {
             return BOOL(1);
         }
 
-        // Ignore cloaked UWP/virtual-desktop windows.
+        // Ignore cloaked UWP/virtual-desktop windows (deferred until last to minimize DWM ALPC).
         let mut cloaked = 0u32;
         if unsafe {
             DwmGetWindowAttribute(
@@ -1460,30 +1653,23 @@ pub fn probe_monitors_window_context(
         {
             return BOOL(1);
         }
-        let mon = ctx.monitors[idx];
-        let sr = mon.metrics.screen_rect;
-        let bar_h = (ctx.bar_height_dip * mon.metrics.dpi_scale).round() as i32;
-        let is_fg = hwnd == ctx.fg;
+
         if is_fg {
             ctx.out[idx].has_focused_window = true;
+            // Fullscreen check: foreground window fills the entire monitor and isn't a standard framed window.
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+            let has_frame = (style & WS_THICKFRAME.0) != 0;
+            let covers_screen = rc.left <= sr.x + 2
+                && rc.top <= sr.y + 2
+                && rc.right >= sr.right() - 2
+                && rc.bottom >= sr.bottom() - 2;
+            if covers_screen && (!has_caption || !has_frame) {
+                ctx.out[idx].fullscreen_active = true;
+            }
         }
 
-        // Fullscreen check: foreground window fills the entire monitor and isn't a standard framed window.
-        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-        let has_frame = (style & WS_THICKFRAME.0) != 0;
-        let covers_screen = rc.left <= sr.x + 2
-            && rc.top <= sr.y + 2
-            && rc.right >= sr.right() - 2
-            && rc.bottom >= sr.bottom() - 2;
-        if is_fg && covers_screen && (!has_caption || !has_frame) {
-            ctx.out[idx].fullscreen_active = true;
-        }
-
-        // Top-touching check: maximized window or window whose top touches near/under the top bar.
-        let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
-        let top_touches = rc.top <= sr.y + bar_h + 10 && rc.bottom > sr.y + bar_h + 40;
-        if (zoomed || top_touches) && w >= sr.width / 4 {
+        if candidate_top_touch {
             ctx.out[idx].top_window_touching = true;
         }
 
@@ -2264,12 +2450,23 @@ fn collect_shortcuts(
 pub const WM_APP_STATUS_READY: u32 = 0x8000 + 42;
 
 /// Cached system status snapshot read instantaneously by the UI thread with zero blocking I/O.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SystemStatusSnapshot {
     pub battery: BatteryStatus,
     pub network: NetworkStatus,
     pub control_center: ControlCenterState,
-    pub spotlight_catalog: Vec<SpotlightItem>,
+    pub spotlight_catalog: Arc<[SpotlightItem]>,
+}
+
+impl Default for SystemStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            battery: BatteryStatus::default(),
+            network: NetworkStatus::default(),
+            control_center: ControlCenterState::default(),
+            spotlight_catalog: Arc::from([]),
+        }
+    }
 }
 
 struct WorkerJobs {
@@ -2357,13 +2554,18 @@ impl SystemStatusWorker {
 
                     let mut bar_changed = false;
                     if do_basic || do_net_scan {
-                        let bat = query_battery_status();
+                        let bat = do_basic.then(query_battery_status);
                         let net = query_network_status(do_net_scan);
                         if let Ok(mut snap) = bg.snapshot.lock() {
-                            if snap.battery != bat || snap.network.kind != net.kind {
+                            if let Some(bat) = bat {
+                                if snap.battery != bat {
+                                    bar_changed = true;
+                                }
+                                snap.battery = bat;
+                            }
+                            if snap.network.kind != net.kind {
                                 bar_changed = true;
                             }
-                            snap.battery = bat;
                             snap.network = net;
                         }
                     }
@@ -2376,7 +2578,8 @@ impl SystemStatusWorker {
                     }
 
                     if let Some((pinned, lang)) = do_spot {
-                        let catalog = build_spotlight_catalog(&pinned, lang);
+                        let catalog: Arc<[SpotlightItem]> =
+                            Arc::from(build_spotlight_catalog(&pinned, lang));
                         if let Ok(mut snap) = bg.snapshot.lock() {
                             snap.spotlight_catalog = catalog;
                         }
@@ -2412,12 +2615,21 @@ impl SystemStatusWorker {
             .unwrap_or_default()
     }
 
-    /// Spotlight's catalogue alone, as `snapshot` has it.
-    pub fn spotlight_catalog(&self) -> Vec<SpotlightItem> {
+    /// O(1) ref-counted handle to Spotlight's cached catalogue alone.
+    pub fn spotlight_catalog(&self) -> Arc<[SpotlightItem]> {
         self.shared
             .snapshot
             .lock()
-            .map(|g| g.spotlight_catalog.clone())
+            .map(|g| Arc::clone(&g.spotlight_catalog))
+            .unwrap_or_else(|_| Arc::from([]))
+    }
+
+    /// Clones only the cached Control Center state (only needed when opening Control Center).
+    pub fn control_center(&self) -> ControlCenterState {
+        self.shared
+            .snapshot
+            .lock()
+            .map(|g| g.control_center.clone())
             .unwrap_or_default()
     }
 
@@ -2458,5 +2670,28 @@ impl Drop for SystemStatusWorker {
         }
         // Detach without blocking exit if an OS call is mid-flight.
         let _ = self.handle.take();
+    }
+}
+
+#[cfg(test)]
+mod context_probe_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_shell_classes_match_utf16_without_allocating() {
+        for name in DESKTOP_SHELL_CLASSES {
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            assert!(
+                is_desktop_shell_class(&wide),
+                "expected {name} to be ignored"
+            );
+        }
+        for app in ["Chrome_WidgetWin_1", "Notepad", "Progman2", "progman", ""] {
+            let wide: Vec<u16> = app.encode_utf16().collect();
+            assert!(
+                !is_desktop_shell_class(&wide),
+                "expected {app:?} not to be ignored"
+            );
+        }
     }
 }

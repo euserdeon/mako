@@ -50,9 +50,9 @@ use windows::core::w;
 use crate::dock_capture::CaptureSource;
 use crate::glass_menu::gpu::{GlassTile, MAX_GLASS_TILES, MenuMaterial, MenuShader, TileFlow};
 use crate::glass_menu::{
-    CLOSE_FADE_DURATION, GlassBackdropContext, LiquidMorphFrame, OPEN_FADE_DURATION,
+    CLOSE_FADE_DURATION, GlassBackdropContext, HighResTimer, LiquidMorphFrame, OPEN_FADE_DURATION,
     WM_APP_DISMISS_POPUP, close_fade_alpha, compute_fade_morph_frame, open_fade_alpha,
-    park_foreground_for_next_popup,
+    park_foreground_for_next_popup, primary_refresh_period,
 };
 use crate::display_clock::DisplayClock;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
@@ -1464,6 +1464,9 @@ fn run_frames(
     // display that refreshes at a pace of its own, `clock` is waited for instead.
     let waitable = waitable.map(|chain| clock.map_or(chain, DisplayClock::handle));
     let mut frame_slot = waitable.is_none();
+    let hr_timer = waitable.is_none().then(HighResTimer::new).flatten();
+    let frame_period = primary_refresh_period();
+    let mut next_frame_at = started;
     'frames: loop {
         // The window procedure only borrows the runtime within `DispatchMessageW`. A queue that
         // never empties (the pointer moving over the Dock) gives way to the frame in time.
@@ -1513,6 +1516,32 @@ fn run_frames(
                 frame_slot = wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT;
                 continue;
             }
+        } else if waitable.is_none() {
+            // CPU fallback pacing via `HighResTimer` + `MsgWaitForMultipleObjectsEx` so input
+            // messages wake immediately instead of blocking behind `std::thread::sleep`.
+            let now = Instant::now();
+            if now < next_frame_at {
+                let remaining = next_frame_at - now;
+                if let Some(handle) = hr_timer.as_ref().and_then(|timer| timer.arm(remaining)) {
+                    // SAFETY: `handle` is owned by `hr_timer` for the duration of `run_frames`.
+                    let _ = unsafe {
+                        MsgWaitForMultipleObjectsEx(
+                            Some(&[handle]),
+                            100,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        )
+                    };
+                } else {
+                    let wait_ms = (remaining.as_millis() as u32).clamp(1, 50);
+                    // SAFETY: Message-aware wait with no kernel handles; wakes immediately on input.
+                    let _ = unsafe {
+                        MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                    };
+                }
+                continue;
+            }
+            next_frame_at = now + frame_period;
         }
         frame_slot = waitable.is_none();
         let now = Instant::now();
@@ -1551,9 +1580,6 @@ fn run_frames(
                 worst_gap.as_secs_f32() * 1000.0
             ));
             break;
-        }
-        if waitable.is_none() {
-            std::thread::sleep(Duration::from_millis(8));
         }
     }
     // SAFETY: As above; the loop's borrow has ended.
@@ -4595,14 +4621,14 @@ pub fn show_clock_calendar_panel(
 struct SpotlightPanel {
     lang: Language,
     query: String,
-    catalog: Vec<SpotlightItem>,
+    catalog: Arc<[SpotlightItem]>,
     results: Vec<SpotlightItem>,
     selected: usize,
     row_rects: Vec<UiRect>,
 }
 
 impl SpotlightPanel {
-    fn new(catalog: Vec<SpotlightItem>, lang: Language) -> Self {
+    fn new(catalog: Arc<[SpotlightItem]>, lang: Language) -> Self {
         let mut s = Self {
             lang,
             query: String::new(),
@@ -4858,7 +4884,7 @@ pub fn show_spotlight_search(
     monitor_rect: ScreenRect,
     theme: &DockTheme,
     dpi_scale: f32,
-    catalog: Vec<SpotlightItem>,
+    catalog: Arc<[SpotlightItem]>,
     lang: Language,
     backdrop: GlassBackdropContext<'_>,
 ) -> PanelOutcome {
@@ -6201,6 +6227,17 @@ mod tests {
         );
         assert_eq!(scrub_target_at(&targets, Some(battery), (110, 10)), None);
         assert_eq!(scrub_target_at(&targets, Some(battery), (150, 40)), None);
+    }
+
+    #[test]
+    fn scrub_capable_panels_request_no_idle_timer() {
+        let battery = BatteryPanel::new(BatteryStatus::default(), Language::default());
+        assert!(battery.supports_scrub());
+        assert_eq!(battery.wants_timer_ms(), None);
+
+        let network = NetworkPanel::new(NetworkStatus::default(), Language::default());
+        assert!(network.supports_scrub());
+        assert_eq!(network.wants_timer_ms(), None);
     }
 
     #[test]

@@ -39,7 +39,8 @@ mod windows_app {
         display_metrics, display_rect_of_window, displays, displays_changed, enable_per_monitor_v2,
         end_process_after, is_active_window, is_autostart_enabled, open_shell_target,
         pointer_monitor, primary_monitor_metrics, probe_monitors_window_context,
-        query_battery_status_fast, resolve_active_app, restore_leftover_taskbar_state,
+        query_battery_status_fast, refresh_scope_for_item, resolve_active_app,
+        restore_leftover_taskbar_state,
         run_probe_dwm_visual, set_autostart_enabled, shell_diag, shutdown_recovery_watchdog,
         spawn_launch_app, spawn_notify_calendar, spawn_notify_finder_language,
         spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_settings,
@@ -2220,8 +2221,13 @@ mod windows_app {
                     {
                         self.top_bar.destroy_all();
                         window.request_quit();
-                    } else if self.top_bar.any_fullscreen_active() {
-                        self.update_top_bar_window_context(window);
+                    } else if self.top_bar.any_fullscreen_active()
+                        && self.top_bar.poll_fullscreen_peek(
+                            self.menu_bar_cfg.auto_hide_fullscreen,
+                            self.pending_modal.is_some(),
+                        )
+                    {
+                        self.wake_animation(window);
                     }
                 }
                 // The right-click dropped the hover for its menu, which opens once the top-bar
@@ -2728,8 +2734,10 @@ mod windows_app {
                 }
                 DockWindowEvent::SystemStatusReady => {
                     if !self.top_bar.is_empty()
-                        && let Some((battery, network)) =
-                            self.status_worker.as_ref().map(|w| w.battery_and_network())
+                        && let Some((battery, network)) = self
+                            .status_worker
+                            .as_ref()
+                            .map(SystemStatusWorker::battery_and_network)
                     {
                         let changed = battery != self.battery || network.kind != self.network.kind;
                         self.battery = battery;
@@ -2936,12 +2944,14 @@ mod windows_app {
                 DockWindowEvent::AppBar(AppBarNotice::FullScreen(_)) => {
                     self.look_for_cover();
                     self.update_visibility(window);
+                    self.update_top_bar_window_context(window);
                 }
                 DockWindowEvent::WindowsMoved => {
                     // The app that came forward may have landed above the Dock itself.
                     self.keep_on_top(window);
                     self.look_for_cover();
                     self.update_visibility(window);
+                    self.update_top_bar_window_context(window);
                     // A window moved to another display: it leaves this Dock for that one.
                     if filters_by_display(
                         self.appearance.dock.displays,
@@ -3052,10 +3062,20 @@ mod windows_app {
                         .bars
                         .get(monitor_idx)
                         .map(|b| (b.monitor, b.scrub_targets()))?;
-                    // Kick async background refreshes so subsequent panel opens are always fresh.
-                    let snap = worker.snapshot();
-                    worker.request_network_scan();
-                    worker.request_control_center_refresh(monitor.hmon_raw, lang);
+                    // Kick only the targeted background refresh relevant to the clicked item.
+                    let scope = refresh_scope_for_item(item_id);
+                    if scope.network_scan {
+                        worker.request_network_scan();
+                    }
+                    if scope.control_center {
+                        worker.request_control_center_refresh(monitor.hmon_raw, lang);
+                    }
+                    if scope.spotlight {
+                        worker.request_spotlight_refresh(self.model.pinned().to_vec(), lang);
+                    }
+                    let (battery, network) = worker.battery_and_network();
+                    let control_center = scope.control_center.then(|| worker.control_center());
+                    let spotlight_catalog = worker.spotlight_catalog();
                     Some(TopBarModalJob::BarItem(Box::new(BarItemJob {
                         monitor_idx,
                         initial_item: item_id,
@@ -3070,10 +3090,10 @@ mod windows_app {
                         shell_pid: self.shell_pid,
                         pinned_apps: self.model.pinned().to_vec(),
                         menu_bar_cfg: self.menu_bar_cfg,
-                        battery: snap.battery,
-                        network: snap.network,
-                        control_center: snap.control_center,
-                        spotlight_catalog: snap.spotlight_catalog,
+                        battery,
+                        network,
+                        control_center,
+                        spotlight_catalog,
                         scrub_targets,
                         dcomp_ctx,
                         capture_source: self.capture_for(&monitor, window),
