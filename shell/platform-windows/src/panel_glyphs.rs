@@ -29,21 +29,23 @@ pub(crate) enum PanelGlyph {
 /// The most glyph masks kept: a panel draws a dozen glyphs at a size or two each, and a few
 /// more sizes while one pops under the pointer.
 const MASKS_KEPT: usize = 96;
+/// The most Appearance glyph masks kept (preserves light/dark endpoints across theme toggles).
+const APPEARANCE_MASKS_KEPT: usize = 64;
 
 /// A glyph's mask, shared with whoever is drawing it.
 type Mask = Rc<[u8]>;
 /// The masks drawn so far, by glyph and size.
 type Masks = HashMap<(PanelGlyph, u32), Mask>;
-/// An Appearance glyph: its size, its `night` to the bit, and its mask.
-type Appearance = (u32, u32, Mask);
+/// Appearance masks drawn so far, keyed by `(side, night.to_bits())`.
+type AppearanceMasks = HashMap<(u32, u32), Mask>;
 
 thread_local! {
     /// The masks already drawn on this thread. A panel in motion redraws itself whole every
     /// frame, and working a glyph out again is a distance per pixel (the sun, eight rays of it).
     static MASKS: RefCell<Masks> = RefCell::new(HashMap::new());
-    /// The last Appearance glyph drawn. At rest it is asked for again and again; in motion
-    /// every frame is a new one.
-    static APPEARANCE: RefCell<Option<Appearance>> = const { RefCell::new(None) };
+    /// Appearance masks already drawn on this thread so both light (`0.0`) and dark (`1.0`)
+    /// endpoints stay cached across theme toggles instead of re-running 8x `sin_cos()` per pixel.
+    static APPEARANCE: RefCell<AppearanceMasks> = RefCell::new(HashMap::new());
 }
 
 /// A white alpha mask (`side * side`, `0..=255`) of `kind`, `side` physical pixels square.
@@ -66,17 +68,20 @@ pub(crate) fn mask(kind: PanelGlyph, side: u32) -> Mask {
 /// sun (light) and 1 the crescent moon (dark). It is a spring in motion, so it may overshoot a
 /// little.
 pub(crate) fn appearance_mask(side: u32, night: f32) -> Mask {
-    APPEARANCE.with(|last| {
-        let mut last = last.borrow_mut();
-        match last.as_ref() {
-            Some((s, n, mask)) if *s == side && *n == night.to_bits() => mask.clone(),
-            _ => {
-                let mask: Mask =
-                    rasterize(side, |x, y, stroke| appearance(x, y, stroke, night)).into();
-                *last = Some((side, night.to_bits(), mask.clone()));
-                mask
-            }
+    let side = side.clamp(6, 128);
+    // Normalize `-0.0` to `+0.0` so the sun endpoint always hits the same cache entry.
+    let key = (side, if night == 0.0 { 0.0f32.to_bits() } else { night.to_bits() });
+    APPEARANCE.with(|cache| {
+        if let Some(mask) = cache.borrow().get(&key) {
+            return mask.clone();
         }
+        let mask: Mask = rasterize(side, |x, y, stroke| appearance(x, y, stroke, night)).into();
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= APPEARANCE_MASKS_KEPT {
+            cache.clear();
+        }
+        cache.insert(key, mask.clone());
+        mask
     })
 }
 
@@ -427,5 +432,16 @@ mod tests {
                 assert_eq!(f[y * 20 + x], b[y * 20 + (19 - x)]);
             }
         }
+    }
+
+    #[test]
+    fn appearance_mask_caches_both_endpoints_across_toggles() {
+        let sun_a = appearance_mask(24, 0.0);
+        let moon_a = appearance_mask(24, 1.0);
+        let sun_b = appearance_mask(24, -0.0);
+        assert!(Rc::ptr_eq(&sun_a, &sun_b), "light endpoint stays cached across toggles");
+        assert!(!Rc::ptr_eq(&sun_a, &moon_a));
+        let moon_b = appearance_mask(24, 1.0);
+        assert!(Rc::ptr_eq(&moon_a, &moon_b), "dark endpoint stays cached across toggles");
     }
 }
