@@ -4,9 +4,8 @@
 
 use std::time::Instant;
 
+use mako_ui::motion::spring_step as spring;
 use shell_ui::RectF;
-
-use super::spring;
 
 /// The spring behind one gliding highlight. `K` names what it marks (a day).
 pub(crate) struct RectGlide<K> {

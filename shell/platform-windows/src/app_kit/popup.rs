@@ -7,16 +7,16 @@
 
 use std::time::{Duration, Instant};
 
-use finder_render::primitives::{Canvas, ClipRect as RenderClip};
-use finder_render::text::{FontFace, TextEngine};
+use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
+use mako_ui::color::{lerp_premul, with_alpha};
+use mako_ui::geom::inflate;
+use mako_ui::glass_surface::{glass_panel, glass_rim};
+use mako_ui::sdf::segment;
+use mako_ui::text::{FontFace, TextEngine};
+use mako_ui::tokens::ThemeTokens as Palette;
 use shell_core::GlassProfile;
 use shell_ui::RectF;
 
-use super::glass::{glass_panel, glass_rim};
-use super::inflate;
-use super::paint::{drop_shadow, fill_sdf, lerp_premul, with_alpha};
-use super::palette::Palette;
-use super::sdf::segment;
 use crate::glass_menu::{
     MENU_ITEM_HEIGHT_DIPS, close_fade_alpha, concentric_menu_radii, open_fade_alpha,
 };
@@ -357,8 +357,7 @@ pub(crate) fn draw_button(
     );
     let (cx, cy) = (chip.center_x(), chip.center_y());
     let (half_w, rise, gap) = (2.7 * s, 2.6 * s, 1.9 * s);
-    fill_sdf(
-        canvas,
+    canvas.fill_sdf(
         chip,
         with_alpha(palette.primary, 0.85 * fade),
         |x, y| {
@@ -418,8 +417,8 @@ fn draw_open_list<Id: Copy>(
     } else {
         (0x2E_000000, 0x1C_000000)
     };
-    drop_shadow(canvas, rect, radius, SHADOW * s, 8.0 * s, wide);
-    drop_shadow(canvas, rect, radius, 5.0 * s, 1.0 * s, tight);
+    canvas.drop_shadow(rect, radius, SHADOW * s, 8.0 * s, wide);
+    canvas.drop_shadow(rect, radius, 5.0 * s, 1.0 * s, tight);
     // Blurred well past the window's other glass: it lies right over lines of text, which must
     // read as colour only.
     let glass = GlassProfile {
@@ -467,7 +466,7 @@ fn draw_open_list<Id: Copy>(
 /// A check mark centred on (`cx`, `cy`).
 fn draw_check(canvas: &mut Canvas<'_>, cx: f32, cy: f32, s: f32, ink: u32) {
     let bounds = RectF::new(cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 14.0 * s);
-    fill_sdf(canvas, bounds, ink, |x, y| {
+    canvas.fill_sdf(bounds, ink, |x, y| {
         let (x, y) = ((x - cx) / s, (y - cy) / s);
         let short = segment(x, y, -3.9, 0.5, -1.2, 3.5);
         let long = segment(x, y, -1.2, 3.5, 4.1, -3.7);

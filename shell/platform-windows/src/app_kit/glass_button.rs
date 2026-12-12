@@ -3,14 +3,13 @@
 
 use std::time::Instant;
 
-use finder_render::primitives::Canvas;
+use mako_ui::canvas::Canvas;
+use mako_ui::color::{mix_argb as mix, with_alpha};
+use mako_ui::glass_surface::{glass_panel, glass_rim};
+use mako_ui::motion::spring_step as spring;
+use mako_ui::tokens::ThemeTokens as Palette;
 use shell_core::GlassProfile;
 use shell_ui::RectF;
-
-use super::glass::{glass_panel, glass_rim};
-use super::paint::{drop_shadow, mix_argb as mix, with_alpha};
-use super::palette::Palette;
-use super::spring;
 
 /// What a button is for, which sets the colour its glass is tinted with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,8 +129,7 @@ pub(crate) fn draw_glass_button(
 
     // It floats a little higher under the pointer and settles into the page when held.
     let lift = (hover - held * 0.6).max(0.0);
-    drop_shadow(
-        canvas,
+    canvas.drop_shadow(
         drawn,
         radius,
         (4.0 + 3.0 * lift) * s,
@@ -414,7 +412,7 @@ impl<K: Copy + PartialEq> ButtonPhysics<K> {
 mod tests {
     use std::time::Duration;
 
-    use finder_render::primitives::Canvas;
+    use mako_ui::canvas::Canvas;
     use shell_core::GlassProfile;
 
     use super::*;
@@ -499,7 +497,7 @@ mod tests {
     #[test]
     fn a_pressed_button_is_drawn_bigger_and_covers_its_rect() {
         let (w, h) = (120usize, 60usize);
-        let palette = Palette::new(&finder_core::FinderTheme::light(), false);
+        let palette = Palette::light();
         let rect = RectF::new(20.0, 16.0, 80.0, 28.0);
         let mut drawn_rects = Vec::new();
         for (tone, press) in [
@@ -546,7 +544,7 @@ mod tests {
     #[test]
     fn a_tinted_button_takes_its_colour_and_none_of_it_is_clear_glass() {
         let (w, h) = (120usize, 60usize);
-        let palette = Palette::new(&finder_core::FinderTheme::light(), false);
+        let palette = Palette::light();
         let rect = RectF::new(20.0, 16.0, 80.0, 28.0);
         let green = 0xFF_34C759u32;
         let draw = |tone| {
@@ -586,7 +584,7 @@ mod tests {
     #[test]
     fn a_lifted_buttons_shadow_starts_right_under_it_with_no_pale_gap() {
         let (w, h) = (120usize, 70usize);
-        let palette = Palette::new(&finder_core::FinderTheme::light(), false);
+        let palette = Palette::light();
         let rect = RectF::new(20.0, 16.0, 80.0, 28.0);
         let page = 0xFF_F2F2F2u32;
         let mut pixels = vec![page; w * h];

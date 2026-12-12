@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use finder_render::{Canvas, ClipRect, FontFace, TextEngine};
+use mako_ui::{Canvas, ClipRect, FontFace, TextEngine};
 use shell_ports::FontSourcePort;
 use shell_ui::RectF;
 

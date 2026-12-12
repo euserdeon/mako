@@ -16,9 +16,9 @@ use super::timeline::Timeline;
 use super::timers::{TimerHit, TimersLayout};
 use super::world::{CityPicker, WorldHit, WorldLayout};
 use super::year::YearLayout;
-use crate::app_kit::chrome::NavButton;
-use crate::app_kit::sidebar::SidebarRows;
-use crate::app_kit::switch;
+use mako_ui::widgets::chrome::NavButton;
+use mako_ui::widgets::sidebar::SidebarRows;
+use mako_ui::widgets::switch;
 
 /// Sections that are built: the others show in the sidebar, dimmed, until they are.
 pub(super) const fn section_ready(section: Section) -> bool {

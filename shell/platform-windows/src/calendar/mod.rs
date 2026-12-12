@@ -21,8 +21,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use finder_render::primitives::Canvas;
 use mako_chrome::{ChromeAction, ChromeAnimation};
+use mako_ui::Canvas;
+use mako_ui::geom::{inflate, inset_rect};
+use mako_ui::sdf::rounded_rect_sdf;
+use mako_ui::widgets::sidebar::SidebarMotion;
+use mako_ui::widgets::text_field::FieldEvent;
 use shell_core::calendar::cities::City;
 use shell_core::calendar::{
     CalendarData, CalendarStrings, CalendarView, DEFAULT_CALENDAR_COLORS, Date, DateTime, ItemId,
@@ -38,17 +42,15 @@ use shell_ipc::{
 use shell_ports::{FontSourcePort, PortError, SystemFonts};
 use shell_ui::RectF;
 
-use crate::app_kit::chrome::NavButton;
+use mako_ui::motion::spring_step as spring;
+use mako_ui::widgets::chrome::NavButton;
+use mako_ui::widgets::switch;
+
 use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::glass_button::ButtonPhysics;
 use crate::app_kit::glass_segmented::PillGlide;
 use crate::app_kit::glide::RectGlide;
-use crate::app_kit::paint::{inset_rect, rounded_rect_sdf};
-use crate::app_kit::sidebar::SidebarMotion;
-use crate::app_kit::switch;
-use crate::app_kit::text_field::FieldEvent;
 use crate::app_kit::wallpaper::WallpaperProbe;
-use crate::app_kit::{inflate, spring};
 use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
 use crate::dpi::pointer_monitor_metrics;
 use crate::finder_fonts::Win32FontSource;
@@ -82,7 +84,7 @@ use self::zones::ZoneOffset;
 /// alarm editor's snooze. One moves at a time.
 type SwitchPhysics = switch::SwitchPhysics<Toggle>;
 /// The sidebar's gliding pills, over the rows that open a section.
-type SidebarPhysics = crate::app_kit::sidebar::SidebarPhysics<Section>;
+type SidebarPhysics = mako_ui::widgets::sidebar::SidebarPhysics<Section>;
 
 const PRESENT_ATTEMPTS: u8 = 3;
 /// The window's size when it has none remembered, in DIPs.

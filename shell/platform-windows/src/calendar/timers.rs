@@ -7,7 +7,10 @@ use shell_core::calendar::{CalendarData, ItemId, Timer, TimerState};
 use shell_ui::RectF;
 
 use super::layout::pixels;
-use crate::app_kit::text_field::{Clipboard, FieldEvent, TextField};
+use mako_ui::geom::inflate;
+use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
+
+use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::WinModifiers;
 
 /// The shortcuts, in minutes.
@@ -157,7 +160,7 @@ impl TimerComposer {
         let Some(text) = self.text_field_mut(field) else {
             return FieldEvent::Ignored;
         };
-        let event = text.key(key, mods, clipboard);
+        let event = text.key(to_ui_key(key), to_ui_modifiers(mods), clipboard);
         if event == FieldEvent::Edited && field == ComposerField::Duration {
             self.invalid = false;
         }
@@ -427,7 +430,7 @@ impl TimersLayout {
         // Their focus rings stand a little out of them.
         let ring = 4.0 * scale;
         for row in self.rows.iter().filter(|row| ids(row.id)) {
-            let rect = crate::app_kit::inflate(row.rect, ring);
+            let rect = inflate(row.rect, ring);
             let (x0, y0) = (rect.x, rect.y.max(self.area.y - ring));
             let (x1, y1) = (rect.right(), rect.bottom().min(self.area.bottom() + ring));
             if x1 <= x0 || y1 <= y0 {

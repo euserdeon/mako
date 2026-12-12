@@ -216,19 +216,22 @@ impl ChromeLayout {
         }
     }
 
-    /// Hit-tests the 8 outer window resize borders (disabled when maximized or non-resizable).
-    pub fn hit_test_resize_edge(&self, x: f32, y: f32) -> Option<ResizeEdge> {
-        if self.maximized || !self.capabilities.resizable {
+    /// Stateless 8-edge resize hit-test for a window of `window_width x window_height`.
+    pub fn hit_test_resize_edge_bounds(
+        window_width: f32,
+        window_height: f32,
+        resize_border_px: f32,
+        x: f32,
+        y: f32,
+    ) -> Option<ResizeEdge> {
+        if x < 0.0 || y < 0.0 || x >= window_width || y >= window_height {
             return None;
         }
-        if x < 0.0 || y < 0.0 || x >= self.window_width || y >= self.window_height {
-            return None;
-        }
-        let b = self.resize_border_px;
+        let b = resize_border_px;
         let on_l = x < b;
-        let on_r = x >= self.window_width - b;
+        let on_r = x >= window_width - b;
         let on_t = y < b;
-        let on_b = y >= self.window_height - b;
+        let on_b = y >= window_height - b;
 
         match (on_t, on_b, on_l, on_r) {
             (true, _, true, _) => Some(ResizeEdge::TopLeft),
@@ -241,6 +244,20 @@ impl ChromeLayout {
             (_, true, _, _) => Some(ResizeEdge::Bottom),
             _ => None,
         }
+    }
+
+    /// Hit-tests the 8 outer window resize borders (disabled when maximized or non-resizable).
+    pub fn hit_test_resize_edge(&self, x: f32, y: f32) -> Option<ResizeEdge> {
+        if self.maximized || !self.capabilities.resizable {
+            return None;
+        }
+        Self::hit_test_resize_edge_bounds(
+            self.window_width,
+            self.window_height,
+            self.resize_border_px,
+            x,
+            y,
+        )
     }
 
     /// Full chrome hit-test in priority order:

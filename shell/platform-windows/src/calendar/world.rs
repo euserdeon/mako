@@ -8,7 +8,10 @@ use shell_ui::RectF;
 
 use super::layout::{FloatingCard, pixels, shift_all};
 use super::zones::ZoneOffset;
-use crate::app_kit::text_field::{Clipboard, FieldEvent, TextField};
+use mako_ui::geom::inflate;
+use mako_ui::widgets::text_field::{Clipboard, FieldEvent, TextField};
+
+use crate::app_kit::input::{to_ui_key, to_ui_modifiers};
 use crate::app_window::{WinModifiers, vk};
 
 /// What a point of the World Clock section is.
@@ -139,7 +142,7 @@ impl CityPicker {
             vk::DOWN => moved(self.move_highlight(1)),
             vk::PAGE_UP => moved(self.move_highlight(-8)),
             vk::PAGE_DOWN => moved(self.move_highlight(8)),
-            _ => match self.query.key(key, mods, clipboard) {
+            _ => match self.query.key(to_ui_key(key), to_ui_modifiers(mods), clipboard) {
                 FieldEvent::Edited => {
                     self.search();
                     PickerOutcome::Redraw
@@ -345,7 +348,7 @@ impl WorldLayout {
             return None;
         }
         let row = self.rows.iter().find(|row| row.rect.contains(x, y))?;
-        Some(if crate::app_kit::inflate(row.remove, 4.0).contains(x, y) {
+        Some(if inflate(row.remove, 4.0).contains(x, y) {
             WorldHit::Remove(row.id)
         } else {
             WorldHit::Row(row.id)

@@ -1,7 +1,7 @@
 //! Procedural monochrome glyphs for the Calendar app: its sidebar tiles and the tick of a
 //! calendar's checkbox.
 
-use crate::app_kit::sdf::{circle, glyph_mask, ring, rounded_box_outline, segment};
+use mako_ui::sdf::{circle, glyph_mask, ring, rounded_box_outline, segment};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Glyph {

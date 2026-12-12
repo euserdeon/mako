@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 finder-core.workspace = true
 mako-chrome.workspace = true
+mako-ui.workspace = true
 shell-core.workspace = true
 shell-ui.workspace = true
 tidal-glass.workspace = true

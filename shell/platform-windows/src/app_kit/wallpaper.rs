@@ -6,7 +6,7 @@ use std::thread;
 use shell_core::ScreenRect;
 use shell_ports::BackdropProvider;
 
-use crate::dpi::monitor_metrics_at;
+use crate::dpi::{monitor_metrics_at, primary_monitor_metrics};
 use crate::settings_window::SettingsWakeHandle;
 use crate::wallpaper::Win32WallpaperBackdrop;
 
@@ -14,7 +14,7 @@ use crate::wallpaper::Win32WallpaperBackdrop;
 /// sidebar material can follow how bright the wallpaper is behind it (the host backdrop itself
 /// is opaque to us).
 #[derive(Clone, Default)]
-pub(crate) struct WallpaperProbe(Arc<Mutex<Probe>>);
+pub struct WallpaperProbe(Arc<Mutex<Probe>>);
 
 #[derive(Default)]
 struct Probe {
@@ -28,7 +28,19 @@ struct Probe {
 impl WallpaperProbe {
     /// Loads the wallpaper behind `window`; `wake` tells when it is there.
     pub(crate) fn load(&self, window: ScreenRect, wake: SettingsWakeHandle) {
-        let monitor = monitor_metrics_at(window);
+        self.load_for_monitor(monitor_metrics_at(window), move || wake.wake());
+    }
+
+    /// Loads the desktop wallpaper off the UI thread and invokes `on_ready` once sampled.
+    pub fn load_with_wake(&self, on_ready: impl FnOnce() + Send + 'static) {
+        self.load_for_monitor(primary_monitor_metrics(), on_ready);
+    }
+
+    fn load_for_monitor(
+        &self,
+        monitor: shell_core::MonitorMetrics,
+        on_ready: impl FnOnce() + Send + 'static,
+    ) {
         let asked = {
             let Ok(mut probe) = self.0.lock() else {
                 return;
@@ -52,7 +64,7 @@ impl WallpaperProbe {
                 {
                     probe.backdrop = Some(backdrop);
                     drop(probe);
-                    wake.wake();
+                    on_ready();
                 }
             });
     }
@@ -70,7 +82,7 @@ impl WallpaperProbe {
     }
 
     /// Mean relative luminance (0..=1) of the wallpaper under `rect` (physical screen pixels).
-    pub(crate) fn luminance(&self, rect: ScreenRect) -> Option<f32> {
+    pub fn luminance(&self, rect: ScreenRect) -> Option<f32> {
         let probe = self.0.lock().ok()?;
         let backdrop = probe.backdrop.as_ref()?;
         luminance_of(rect, |x, y| backdrop.pixel(x, y))

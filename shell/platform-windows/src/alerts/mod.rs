@@ -22,8 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use finder_render::primitives::Canvas;
-use finder_render::text::TextEngine;
+use mako_ui::{Canvas, TextEngine};
 use shell_core::calendar::alerts::{MAX_AUTO_SNOOZES, MAX_BANNERS, RING_FOR_MS, due_instant};
 use shell_core::calendar::schedule::{self, advance, mark_handled, prune};
 use shell_core::calendar::{

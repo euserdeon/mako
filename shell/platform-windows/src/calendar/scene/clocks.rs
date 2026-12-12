@@ -4,9 +4,14 @@
 
 use std::f32::consts::TAU;
 
-use finder_render::icons::ToolbarIconKind;
-use finder_render::primitives::{Canvas, ClipRect as RenderClip};
-use finder_render::text::FontFace;
+use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
+use mako_ui::color::{blend_straight, with_alpha};
+use mako_ui::geom::inflate;
+use mako_ui::icons::{ToolbarIconKind, blit_toolbar_icon};
+use mako_ui::sdf::segment;
+use mako_ui::text::FontFace;
+use mako_ui::tokens::ThemeTokens as Palette;
+use mako_ui::widgets::text_field::FieldStyle;
 use shell_core::calendar::cities::find_city;
 use shell_core::calendar::clocks::{
     format_countdown, format_duration, format_offset, format_stopwatch,
@@ -23,13 +28,7 @@ use super::super::timers::{
 };
 use super::super::world::{CityPicker, CityRow, PickerLayout, WorldHit, WorldNow};
 use super::{Scene, View, card_veil, drop_shadow, focus_ring, section_tile, today_red, visible};
-use crate::app_kit::chrome::blit_toolbar_icon;
 use crate::app_kit::glass_button::{ButtonMotion, ButtonTone};
-use crate::app_kit::inflate;
-use crate::app_kit::paint::{blend_straight, fill_sdf, with_alpha};
-use crate::app_kit::palette::Palette;
-use crate::app_kit::sdf::segment;
-use crate::app_kit::text_field::FieldStyle;
 
 /// What a button's colour says.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,7 +107,7 @@ fn draw_arc(
     let reach = radius + half + 1.0;
     let bounds = RectF::new(cx - reach, cy - reach, reach * 2.0, reach * 2.0);
     if sweep >= 1.0 {
-        fill_sdf(canvas, bounds, argb, |x, y| {
+        canvas.fill_sdf(bounds, argb, |x, y| {
             ((x - cx).hypot(y - cy) - radius).abs() - half
         });
         return;
@@ -116,7 +115,7 @@ fn draw_arc(
     let end = sweep * TAU;
     let (ex, ey) = (cx + radius * end.sin(), cy - radius * end.cos());
     let (sx, sy) = (cx, cy - radius);
-    fill_sdf(canvas, bounds, argb, |x, y| {
+    canvas.fill_sdf(bounds, argb, |x, y| {
         let (dx, dy) = (x - cx, y - cy);
         // From twelve o'clock, clockwise (y grows downwards).
         let angle = dx.atan2(-dy).rem_euclid(TAU);
@@ -145,7 +144,7 @@ fn draw_hand(
         (cx - ex).abs() + pad * 2.0,
         (cy - ey).abs() + pad * 2.0,
     );
-    fill_sdf(canvas, bounds, argb, |x, y| {
+    canvas.fill_sdf(bounds, argb, |x, y| {
         segment(x, y, cx, cy, ex, ey) - width * 0.5
     });
 }

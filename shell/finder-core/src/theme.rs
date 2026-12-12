@@ -1,7 +1,10 @@
 //! Dark (macOS Tahoe reference) and Light visual design tokens for Mako Finder.
 
 use mako_chrome::TrafficLightPalette;
+use mako_ui::color::with_alpha;
+use mako_ui::tokens::ThemeTokens;
 use serde::{Deserialize, Serialize};
+use shell_core::Appearance;
 
 /// Visual theme mode for Mako Finder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -103,139 +106,115 @@ impl FinderTheme {
         }
     }
 
-    /// Reference-matched macOS Tahoe Dark palette.
-    pub fn dark() -> Self {
+    /// Derives the complete Finder palette from Mako's unified Golden Gate `ThemeTokens`
+    /// (neutral macOS 27 grays + user `AccentColor`), keeping Finder visually locked to Settings
+    /// and Calendar.
+    pub fn from_tokens(tokens: &ThemeTokens) -> Self {
+        let mode = if tokens.dark {
+            FinderThemeMode::Dark
+        } else {
+            FinderThemeMode::Light
+        };
+        let accent = tokens.blue;
         Self {
-            mode: FinderThemeMode::Dark,
-
-            window_bg: 0xFF_1C1B22,
-            content_bg: 0xFF_1C1B22,
-            row_alt_bg: 0xFF_24232B,
-            row_hover_bg: 0x10_FFFFFF,
-            row_selected_focused_bg: 0xFF_0A64DC,
-            row_selected_unfocused_bg: 0xFF_383742,
+            mode,
+            window_bg: tokens.background,
+            content_bg: tokens.background,
+            row_alt_bg: tokens.row_alt,
+            row_hover_bg: tokens.row_hover,
+            row_selected_focused_bg: tokens.blue_row,
+            row_selected_unfocused_bg: tokens.row_selected_unfocused,
             row_selected_text: 0xFF_FFFFFF,
-            drop_target_ring: 0xFF_3898FF,
-            drop_target_fill: 0x26_0A84FF,
-            marquee_fill: 0x28_0A84FF,
-            marquee_border: 0x99_3898FF,
+            drop_target_ring: accent,
+            drop_target_fill: with_alpha(accent, if tokens.dark { 0.16 } else { 0.12 }),
+            marquee_fill: with_alpha(accent, if tokens.dark { 0.16 } else { 0.13 }),
+            marquee_border: with_alpha(accent, 0.65),
 
-            sidebar_bg: 0xF0_26262B,
-            sidebar_border_top: 0x26_FFFFFF,
-            sidebar_border_bottom: 0x12_FFFFFF,
-            sidebar_shadow: 0x54_000000,
-            sidebar_item_active_bg: 0x22_FFFFFF,
-            sidebar_item_hover_bg: 0x10_FFFFFF,
-            sidebar_section_text: 0xFF_7A7A84,
-            sidebar_item_text: 0xFF_E6E6EC,
-            sidebar_icon_tint: 0xFF_B4B4BE,
+            sidebar_bg: tokens.sidebar,
+            sidebar_border_top: tokens.panel_rim,
+            sidebar_border_bottom: tokens.panel_rim_low,
+            sidebar_shadow: tokens.panel_shadow,
+            sidebar_item_active_bg: tokens.blue_row,
+            sidebar_item_hover_bg: tokens.row_hover,
+            sidebar_section_text: tokens.muted,
+            sidebar_item_text: tokens.primary,
+            sidebar_icon_tint: tokens.secondary,
 
-            toolbar_pill_bg: 0xEB_2B2A32,
-            toolbar_pill_hover_bg: 0xF2_373640,
-            toolbar_pill_active_bg: 0xFF_42414E,
-            toolbar_pill_border_top: 0x28_FFFFFF,
-            toolbar_pill_border_bottom: 0x10_FFFFFF,
-            toolbar_icon_color: 0xFF_E4E4EC,
-            toolbar_icon_disabled: 0xFF_60606A,
-            tab_bar_bg: 0xFF_18171E,
-            tab_active_bg: 0xFF_292832,
+            toolbar_pill_bg: tokens.control,
+            toolbar_pill_hover_bg: tokens.control_hover,
+            toolbar_pill_active_bg: tokens.segment,
+            toolbar_pill_border_top: tokens.panel_rim,
+            toolbar_pill_border_bottom: tokens.panel_rim_low,
+            toolbar_icon_color: tokens.primary,
+            toolbar_icon_disabled: tokens.muted,
+            tab_bar_bg: if tokens.dark { 0xFF_161618 } else { 0xFF_ECECEF },
+            tab_active_bg: tokens.card,
             tab_inactive_bg: 0x00_000000,
 
-            text_primary: 0xFF_EFEFF5,
-            text_secondary: 0xFF_9B9BA6,
-            text_muted: 0xFF_747480,
-            header_text: 0xFF_9E9EA8,
-            divider_hairline: 0x16_FFFFFF,
-            scrollbar_thumb: 0x58_FFFFFF,
-            scrollbar_thumb_hover: 0x8C_FFFFFF,
+            text_primary: tokens.primary,
+            text_secondary: tokens.secondary,
+            text_muted: tokens.muted,
+            header_text: tokens.secondary,
+            divider_hairline: with_alpha(tokens.separator, if tokens.dark { 0.72 } else { 0.85 }),
+            scrollbar_thumb: with_alpha(tokens.secondary, 0.45),
+            scrollbar_thumb_hover: with_alpha(tokens.secondary, 0.72),
 
-            input_bg: 0xFF_16151C,
-            input_border_focus: 0xCC_0A84FF,
-            input_selection_bg: 0x66_0A84FF,
+            input_bg: tokens.search,
+            input_border_focus: with_alpha(accent, 0.85),
+            input_selection_bg: with_alpha(accent, 0.36),
 
-            quicklook_scrim: 0x80_09090D,
-            quicklook_bg: 0xF5_222129,
-            quicklook_header_bg: 0xFA_2A2932,
-            quicklook_border: 0x30_FFFFFF,
+            quicklook_scrim: tokens.scrim,
+            quicklook_bg: with_alpha(tokens.background, 0.96),
+            quicklook_header_bg: tokens.card,
+            quicklook_border: tokens.card_rim,
 
-            traffic_lights: TrafficLightPalette::dark(),
+            traffic_lights: tokens.traffic_lights(),
 
-            folder_top: 0xFF_66CCFF,
-            folder_bottom: 0xFF_2B92F6,
-            folder_tab: 0xFF_4EB2F4,
-            folder_highlight: 0x55_FFFFFF,
-            folder_glyph_tint: 0x90_14579E,
+            folder_top: if tokens.dark { 0xFF_66CCFF } else { 0xFF_6DCFFF },
+            folder_bottom: if tokens.dark { 0xFF_2B92F6 } else { 0xFF_2A92F6 },
+            folder_tab: if tokens.dark { 0xFF_4EB2F4 } else { 0xFF_50B4F5 },
+            folder_highlight: if tokens.dark { 0x55_FFFFFF } else { 0x66_FFFFFF },
+            folder_glyph_tint: if tokens.dark { 0x90_14579E } else { 0x92_14579E },
         }
     }
 
-    /// Clean macOS Tahoe Light palette.
+    /// Derives the Finder palette directly from Mako's live `Appearance` and OS dark mode.
+    pub fn from_appearance(appearance: &Appearance, os_dark: bool) -> Self {
+        Self::from_tokens(&ThemeTokens::from_appearance(appearance, os_dark))
+    }
+
+    /// Reference-matched macOS 27 Golden Gate Dark palette.
+    pub fn dark() -> Self {
+        Self::from_tokens(&ThemeTokens::dark())
+    }
+
+    /// Clean macOS 27 Golden Gate Light palette.
     pub fn light() -> Self {
-        Self {
-            mode: FinderThemeMode::Light,
-
-            window_bg: 0xFF_FFFFFF,
-            content_bg: 0xFF_FFFFFF,
-            row_alt_bg: 0xFF_F4F5F8,
-            row_hover_bg: 0x0C_000000,
-            row_selected_focused_bg: 0xFF_0068E8,
-            row_selected_unfocused_bg: 0xFF_DCDDE2,
-            row_selected_text: 0xFF_FFFFFF,
-            drop_target_ring: 0xFF_007AFF,
-            drop_target_fill: 0x1F_007AFF,
-            marquee_fill: 0x22_007AFF,
-            marquee_border: 0x99_007AFF,
-
-            sidebar_bg: 0xF2_EEF0F5,
-            sidebar_border_top: 0xCC_FFFFFF,
-            sidebar_border_bottom: 0x22_000000,
-            sidebar_shadow: 0x22_000000,
-            sidebar_item_active_bg: 0x18_000000,
-            sidebar_item_hover_bg: 0x0B_000000,
-            sidebar_section_text: 0xFF_7A7D87,
-            sidebar_item_text: 0xFF_1D1D22,
-            sidebar_icon_tint: 0xFF_525660,
-
-            toolbar_pill_bg: 0xF2_F1F2F6,
-            toolbar_pill_hover_bg: 0xFF_E6E8EE,
-            toolbar_pill_active_bg: 0xFF_DCDFE8,
-            toolbar_pill_border_top: 0xDD_FFFFFF,
-            toolbar_pill_border_bottom: 0x20_000000,
-            toolbar_icon_color: 0xFF_2B2D34,
-            toolbar_icon_disabled: 0xFF_A8ACB6,
-            tab_bar_bg: 0xFF_ECEEF3,
-            tab_active_bg: 0xFF_FFFFFF,
-            tab_inactive_bg: 0x00_000000,
-
-            text_primary: 0xFF_1D1D22,
-            text_secondary: 0xFF_60636D,
-            text_muted: 0xFF_868994,
-            header_text: 0xFF_626570,
-            divider_hairline: 0x1A_000000,
-            scrollbar_thumb: 0x45_000000,
-            scrollbar_thumb_hover: 0x72_000000,
-
-            input_bg: 0xFF_FFFFFF,
-            input_border_focus: 0xCC_007AFF,
-            input_selection_bg: 0x44_007AFF,
-
-            quicklook_scrim: 0x52_101218,
-            quicklook_bg: 0xFA_F8F9FC,
-            quicklook_header_bg: 0xFF_EEF0F5,
-            quicklook_border: 0x28_000000,
-
-            traffic_lights: TrafficLightPalette::light(),
-
-            folder_top: 0xFF_6DCFFF,
-            folder_bottom: 0xFF_2A92F6,
-            folder_tab: 0xFF_50B4F5,
-            folder_highlight: 0x66_FFFFFF,
-            folder_glyph_tint: 0x92_14579E,
-        }
+        Self::from_tokens(&ThemeTokens::light())
     }
 }
 
 impl Default for FinderTheme {
     fn default() -> Self {
         Self::dark()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shell_core::AccentColor;
+
+    #[test]
+    fn finder_theme_follows_mako_ui_tokens_and_accent() {
+        let app = Appearance {
+            accent: AccentColor::Purple,
+            ..Appearance::default()
+        };
+        let theme = FinderTheme::from_appearance(&app, true);
+        let tokens = ThemeTokens::from_appearance(&app, true);
+        assert_eq!(theme.window_bg, tokens.background);
+        assert_eq!(theme.row_selected_focused_bg, tokens.blue_row);
+        assert_eq!(theme.drop_target_ring, tokens.blue);
     }
 }

@@ -4,15 +4,14 @@
 
 use std::time::Instant;
 
-use finder_render::primitives::{Canvas, ClipRect as RenderClip};
-use finder_render::text::{FontFace, TextEngine};
+use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
+use mako_ui::color::with_alpha;
+use mako_ui::glass_surface::{LensSource, glass_capsule, glass_rim, liquid_lens};
+use mako_ui::motion::spring_step as spring;
+use mako_ui::text::{FontFace, TextEngine};
+use mako_ui::tokens::ThemeTokens as Palette;
 use shell_core::GlassProfile;
 use shell_ui::RectF;
-
-use super::glass::{LensSource, glass_capsule, glass_rim, liquid_lens};
-use super::paint::with_alpha;
-use super::palette::Palette;
-use super::spring;
 
 /// One segment as it is drawn this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]

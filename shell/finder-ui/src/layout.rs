@@ -45,6 +45,7 @@ pub struct ToolbarLayout {
     pub back_btn: RectF,
     pub forward_btn: RectF,
     pub title_rect: RectF,
+    pub view_track: RectF,
     pub view_icons_btn: RectF,
     pub view_list_btn: RectF,
     pub view_columns_btn: RectF,
@@ -182,22 +183,21 @@ impl FinderLayout {
         let w = width.max(480.0);
         let h = height.max(320.0);
 
-        // 1. Floating inset Liquid Glass sidebar (macOS Tahoe geometry)
-        let inset = (9.0 * s).round();
+        // 1. Full-bleed macOS 27 Golden Gate translucent sidebar column (matches Settings & Calendar)
         let sidebar_w = (model.config.sidebar_width * s)
             .clamp(164.0 * s, (w * 0.38).max(168.0 * s))
             .round();
-        let sidebar_rect = RectF::new(inset, inset, sidebar_w, (h - inset * 2.0).max(120.0));
-        let sidebar_corner_radius = (14.0 * s).round();
+        let sidebar_rect = RectF::new(0.0, 0.0, sidebar_w, h);
+        let sidebar_corner_radius = 0.0;
         let sidebar_resize_handle = RectF::new(
-            sidebar_rect.right() - 2.0 * s,
-            sidebar_rect.y,
+            sidebar_rect.right() - 4.0 * s,
+            0.0,
             8.0 * s,
-            sidebar_rect.height,
+            h,
         );
 
-        // Traffic lights & standardized chrome nestled in the top-left of the floating sidebar.
-        let main_x_preview = sidebar_rect.right() + (8.0 * s).round();
+        // Traffic lights & standardized chrome nestled in the top-left of the sidebar column.
+        let main_x_preview = sidebar_rect.right();
         let main_w_preview = (w - main_x_preview).max(200.0);
         let toolbar_h_preview = (52.0 * s).round();
         let chrome = ChromeLayout::compute(
@@ -271,20 +271,20 @@ impl FinderLayout {
         }
         let sidebar_content_height = (cursor_y + sidebar_scroll - sidebar_scroll_viewport.y).max(0.0);
 
-        // 2. Main right-side area & Top Liquid Glass Toolbar
-        let main_x = sidebar_rect.right() + (8.0 * s).round();
+        // 2. Main right-side area & Top Golden Gate Toolbar
+        let main_x = sidebar_rect.right();
         let main_w = (w - main_x).max(200.0);
         let toolbar_h = (52.0 * s).round();
         let toolbar_rect = RectF::new(main_x, 0.0, main_w, toolbar_h);
 
         let pill_h = (30.0 * s).round();
         let pill_y = ((toolbar_h - pill_h) * 0.5).round();
-        let nav_w = (62.0 * s).round();
-        let nav_pill = RectF::new(main_x + 10.0 * s, pill_y, nav_w, pill_h);
+        let nav_w = (68.0 * s).round();
+        let nav_pill = RectF::new(main_x + 12.0 * s, pill_y, nav_w, pill_h);
         let back_btn = RectF::new(nav_pill.x, nav_pill.y, nav_w * 0.5, pill_h);
         let forward_btn = RectF::new(nav_pill.x + nav_w * 0.5, nav_pill.y, nav_w * 0.5, pill_h);
 
-        // Right-aligned Liquid Glass controls (right-to-left placement)
+        // Right-aligned Golden Gate controls (right-to-left placement)
         let right_margin = (14.0 * s).round();
         let btn_gap = (8.0 * s).round();
         let active_tab = model.active_tab();
@@ -314,28 +314,24 @@ impl FinderLayout {
         let action_more_btn =
             RectF::new(action_pill.x + action_btn_w * 2.0, pill_y, action_btn_w, pill_h);
 
-        let view_btn_w = (32.0 * s).round();
-        let view_columns_btn = RectF::new(
-            action_pill.x - btn_gap - view_btn_w,
+        // Golden Gate segmented View Switcher track (Icons | List | Columns)
+        let seg_pad = (2.0 * s).round();
+        let view_seg_w = (32.0 * s).round();
+        let view_track_w = view_seg_w * 3.0 + seg_pad * 2.0;
+        let view_track = RectF::new(
+            action_pill.x - btn_gap - view_track_w,
             pill_y,
-            view_btn_w,
+            view_track_w,
             pill_h,
         );
-        let view_list_btn = RectF::new(
-            view_columns_btn.x - (6.0 * s).round() - view_btn_w,
-            pill_y,
-            view_btn_w,
-            pill_h,
-        );
-        let view_icons_btn = RectF::new(
-            view_list_btn.x - (6.0 * s).round() - view_btn_w,
-            pill_y,
-            view_btn_w,
-            pill_h,
-        );
+        let seg_h = (pill_h - seg_pad * 2.0).max(12.0);
+        let view_icons_btn = RectF::new(view_track.x + seg_pad, pill_y + seg_pad, view_seg_w, seg_h);
+        let view_list_btn = RectF::new(view_icons_btn.right(), pill_y + seg_pad, view_seg_w, seg_h);
+        let view_columns_btn =
+            RectF::new(view_list_btn.right(), pill_y + seg_pad, view_seg_w, seg_h);
 
         let title_x = nav_pill.right() + (14.0 * s).round();
-        let title_w = (view_icons_btn.x - title_x - 10.0 * s).max(40.0);
+        let title_w = (view_track.x - title_x - 10.0 * s).max(40.0);
         let title_rect = RectF::new(title_x, pill_y, title_w, pill_h);
 
         let toolbar = ToolbarLayout {
@@ -344,6 +340,7 @@ impl FinderLayout {
             back_btn,
             forward_btn,
             title_rect,
+            view_track,
             view_icons_btn,
             view_list_btn,
             view_columns_btn,

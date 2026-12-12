@@ -4,13 +4,20 @@
 
 use std::collections::HashMap;
 
-use finder_core::FinderTheme;
-use finder_render::{
-    icons::{MacIconAtlas, ToolbarIconKind},
-    primitives::{Canvas, ClipRect as RenderClip},
-    text::{FontFace, TextEngine},
-};
 use mako_chrome::TrafficLightRasterCache;
+use mako_ui::canvas::{Canvas, ClipRect as RenderClip};
+use mako_ui::color::{blend_straight, straight_to_premul, with_alpha};
+use mako_ui::geom::{RectF, inflate, inset_rect, pill_overlap};
+use mako_ui::glass_surface::{Frost, GlassKeep, glass_rim};
+use mako_ui::icons::{ToolbarIconAtlas, ToolbarIconKind, blit_toolbar_icon};
+use mako_ui::text::{FontFace, TextEngine};
+use mako_ui::tokens::ThemeTokens as Palette;
+use mako_ui::widgets::chrome::{Lights, NavButton, NavState, draw_nav_pill, draw_traffic_lights};
+use mako_ui::widgets::sidebar::{
+    SidebarMotion, draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile,
+};
+use mako_ui::widgets::switch::{SwitchLook, SwitchMotion, draw_switch};
+use mako_ui::widgets::text_field::FieldStyle;
 use shell_core::calendar::alerts::{alarm_sound_name, rings_in};
 use shell_core::calendar::text::{
     alarm_days, day_and_month, format_time, month_title, occurrence_span, period_title,
@@ -19,29 +26,13 @@ use shell_core::calendar::{
     ALERT_CHOICES, CalendarData, CalendarStrings, CalendarView, Date, DateTime, ItemId, MonthChip,
     MonthPage, RepeatUnit, Runtime, Section, TimeOfDay, TimedBlock, Weekday,
 };
-use shell_core::{AccentColor, Appearance, Language, ScreenRect, UiStrings};
+use shell_core::{Appearance, Language, ScreenRect, UiStrings};
 use shell_ports::SystemFonts;
-use shell_ui::RectF;
 
-use crate::app_kit::chrome::{
-    Lights, NavButton, NavState, blit_toolbar_icon, draw_nav_pill, draw_traffic_lights,
-};
-use crate::app_kit::glass::{Frost, GlassKeep, glass_rim};
 use crate::app_kit::glass_button::{
     ButtonLook, ButtonMotion, ButtonPhysics, ButtonTone, button_ink, draw_glass_button,
 };
 use crate::app_kit::glass_segmented::{GlassSegment, PillMotion, draw_glass_segmented};
-use crate::app_kit::inflate;
-use crate::app_kit::paint::{
-    blend_straight, drop_shadow, inset_rect, pill_overlap, round_corners, straight_to_premul,
-    with_alpha,
-};
-use crate::app_kit::palette::Palette;
-use crate::app_kit::sidebar::{
-    SidebarMotion, draw_sidebar_material, draw_sidebar_pills, draw_sidebar_tile,
-};
-use crate::app_kit::switch::{SwitchLook, SwitchMotion, draw_switch};
-use crate::app_kit::text_field::FieldStyle;
 
 use super::alarms::{AlarmEditor, AlarmEditorLayout, AlarmField, AlarmHit, AlarmRow};
 use super::editor::{Editor, EditorField};
@@ -308,31 +299,26 @@ fn chip_ink(color: u32, dark: bool) -> u32 {
 
 /// The keyboard focus ring: one band of `color` just clear of `rect`, concentric with its
 /// rounded outline (a circle around a round button), so it reads on a filled control too.
+/// How far the focus ring stands off its control, and how wide it is, in DIPs.
+#[cfg(test)]
+const FOCUS_RING_GAP: f32 = 1.0;
+#[cfg(test)]
+const FOCUS_RING_WIDTH: f32 = 2.0;
+
 fn focus_ring(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, color: u32, s: f32) {
-    let (gap, outer) = (FOCUS_RING_GAP * s, (FOCUS_RING_GAP + FOCUS_RING_WIDTH) * s);
-    let radius = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
-    let area = canvas
-        .clip
-        .intersect(RenderClip::from_rect_f(inflate(rect, outer + 1.0)));
-    for y in area.y0.max(0)..area.y1 {
-        for x in area.x0.max(0)..area.x1 {
-            let (d, _, _) = crate::app_kit::paint::rounded_rect_sdf(
-                x as f32 + 0.5,
-                y as f32 + 0.5,
-                rect,
-                radius,
-            );
-            let coverage = (d - gap + 0.5).min(outer - d + 0.5).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                canvas.blend_pixel(x, y, straight_to_premul(with_alpha(color, coverage)));
-            }
-        }
-    }
+    canvas.focus_ring(rect, radius, color, s);
 }
 
-/// How far the focus ring stands off its control, and how wide it is, in DIPs.
-const FOCUS_RING_GAP: f32 = 1.0;
-const FOCUS_RING_WIDTH: f32 = 2.0;
+fn drop_shadow(
+    canvas: &mut Canvas<'_>,
+    pane: RectF,
+    radius: f32,
+    spread: f32,
+    drop: f32,
+    argb: u32,
+) {
+    canvas.drop_shadow(pane, radius, spread, drop, argb);
+}
 
 /// An hour's label beside the hours: "09:00", or "9 AM" on a 12-hour clock.
 fn hour_label(hour: u8, h24: bool) -> String {
@@ -358,7 +344,7 @@ fn visible(canvas: &Canvas<'_>, rect: RectF) -> bool {
 
 pub(super) struct Scene {
     text: TextEngine,
-    icons: MacIconAtlas,
+    icons: ToolbarIconAtlas,
     traffic_cache: TrafficLightRasterCache,
     glyphs: HashMap<(Glyph, u32), Vec<u8>>,
     /// The open card's pane of glass (an editor's, or the city picker's), kept while the
@@ -370,7 +356,7 @@ impl Scene {
     pub fn new(fonts: &SystemFonts) -> Self {
         Self {
             text: TextEngine::from_system_fonts(fonts),
-            icons: MacIconAtlas::new(),
+            icons: ToolbarIconAtlas::new(),
             traffic_cache: TrafficLightRasterCache::new(),
             glyphs: HashMap::new(),
             card_glass: GlassKeep::default(),
@@ -469,18 +455,7 @@ impl Scene {
     }
 
     pub fn palette(state: &ViewState) -> Palette {
-        let dark = state.dark();
-        let finder = if dark {
-            FinderTheme::dark()
-        } else {
-            FinderTheme::light()
-        };
-        let palette = Palette::new(&finder, dark);
-        match state.appearance.accent {
-            // Multicolor keeps the system blue, as an app without a tint of its own does.
-            AccentColor::Multicolor => palette,
-            accent => palette.with_accent(accent.rgb(), dark),
-        }
+        Palette::from_appearance(&state.appearance, state.os_dark)
     }
 
     pub fn draw(
@@ -491,12 +466,6 @@ impl Scene {
         backdrop: bool,
         damage: ScreenRect,
     ) {
-        let dark = view.state.dark();
-        let finder = if dark {
-            FinderTheme::dark()
-        } else {
-            FinderTheme::light()
-        };
         let palette = Self::palette(view.state);
         let damage = RectF::new(
             damage.x as f32,
@@ -505,9 +474,8 @@ impl Scene {
             damage.height as f32,
         );
         let mut canvas = frame.with_clip(RenderClip::from_rect_f(damage));
-        self.icons.ensure_scale(layout.scale);
         if damage.x < layout.pane.x {
-            self.draw_sidebar(&mut canvas, layout, view, &finder, &palette, backdrop);
+            self.draw_sidebar(&mut canvas, layout, view, &palette, backdrop);
         }
         let mut pane = canvas.with_clip(RenderClip::from_rect_f(layout.pane));
         if !pane.clip.is_empty() {
@@ -570,7 +538,6 @@ impl Scene {
         if canvas.clip.is_empty() {
             return;
         }
-        self.icons.ensure_scale(layout.scale);
         self.draw_open_card(&mut canvas, layout, view, &palette);
     }
 
@@ -579,12 +546,10 @@ impl Scene {
         canvas: &mut Canvas<'_>,
         layout: &Layout,
         view: &View<'_>,
-        finder: &FinderTheme,
         palette: &Palette,
         backdrop: bool,
     ) {
         let s = layout.scale;
-        let dark = view.state.dark();
         let mut column = canvas.with_clip(RenderClip::from_rect_f(layout.column));
         let canvas = &mut column;
         draw_sidebar_material(
@@ -592,14 +557,13 @@ impl Scene {
             layout.column,
             palette,
             backdrop.then_some(view.state.backdrop_luma),
-            dark,
             s,
         );
         draw_traffic_lights(
             canvas,
             &layout.lights,
             &view.state.lights,
-            finder,
+            palette,
             &mut self.traffic_cache,
         );
 
@@ -1238,8 +1202,7 @@ impl Scene {
                 }
             }
         }
-        round_corners(
-            canvas,
+        canvas.round_corners(
             weeks,
             radius,
             straight_to_premul(palette.background),
@@ -1645,7 +1608,7 @@ impl Scene {
                 palette.separator,
             );
         }
-        round_corners(canvas, card, radius, straight_to_premul(palette.background));
+        canvas.round_corners(card, radius, straight_to_premul(palette.background));
         canvas.stroke_rounded_rect_specular(card, radius, palette.card_rim, palette.card_rim_low);
     }
 
@@ -2253,7 +2216,7 @@ impl Scene {
                 None => self.draw_year_page(&mut inner, year, view, palette, 0.0, true),
             }
         }
-        round_corners(canvas, card, radius, straight_to_premul(palette.background));
+        canvas.round_corners(card, radius, straight_to_premul(palette.background));
         canvas.stroke_rounded_rect_specular(card, radius, palette.card_rim, palette.card_rim_low);
     }
 
@@ -2723,7 +2686,6 @@ impl Scene {
                             dimmed: !active,
                         },
                         state.appearance.glass,
-                        dark,
                         palette,
                         s,
                     );
@@ -2934,7 +2896,6 @@ impl Scene {
             return;
         };
         let state = view.state;
-        let dark = state.dark();
         let active = alarm.is_active(view.runtime);
         let hit = Hit::Alarm(AlarmHit::Row(row.id));
         let switch_hit = Hit::Alarm(AlarmHit::Switch(row.id));
@@ -3068,7 +3029,6 @@ impl Scene {
                 dimmed: false,
             },
             state.appearance.glass,
-            dark,
             palette,
             s,
         );
@@ -3281,7 +3241,6 @@ impl Scene {
                             dimmed: false,
                         },
                         state.appearance.glass,
-                        dark,
                         palette,
                         s,
                     );

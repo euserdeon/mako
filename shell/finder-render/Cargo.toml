@@ -6,10 +6,10 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-fontdue.workspace = true
 finder-core.workspace = true
 finder-ui.workspace = true
 mako-chrome.workspace = true
+mako-ui.workspace = true
 shell-core.workspace = true
 shell-ports.workspace = true
 shell-render.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "mako-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Unified platform-agnostic macOS 27 Golden Gate UI design system, 2D Canvas, typography, design tokens, SDF icons, and Liquid Glass widgets for Mako."
+
+[dependencies]
+fontdue.workspace = true
+mako-chrome.workspace = true
+shell-core.workspace = true
+shell-ports.workspace = true
+shell-ui.workspace = true
+tidal-glass.workspace = true
