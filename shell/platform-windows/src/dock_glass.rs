@@ -430,6 +430,7 @@ pub struct GpuDockIcon<'a> {
     pub bitmap: Option<&'a IconBitmap>,
     pub rect: [f32; 4],
     pub dot: Option<([f32; 2], f32, u32)>,
+    pub badge: Option<([f32; 2], f32, u32)>,
     pub opacity: f32,
     pub is_dragged: bool,
 }
@@ -461,6 +462,7 @@ struct DrawnIcon {
     view: Option<ID3D11ShaderResourceView>,
     rect: [f32; 4],
     dot: Option<([f32; 2], f32, u32)>,
+    badge: Option<([f32; 2], f32, u32)>,
     opacity: f32,
     is_dragged: bool,
 }
@@ -651,6 +653,7 @@ impl GpuForeground {
                 view,
                 rect: item.rect,
                 dot: item.dot,
+                badge: item.badge,
                 opacity: item.opacity.clamp(0.0, 1.0),
                 is_dragged: item.is_dragged,
             });
@@ -734,20 +737,39 @@ impl GpuForeground {
             draw_quad(&q, Some(srv));
         }
 
-        // 4. Running indicator dots (suppressed on actively dragged icons).
+        // 4. Running indicator dots & attention badges (suppressed on actively dragged icons).
         for icon in self.drawn_icons.iter().filter(|i| !i.is_dragged) {
-            let Some(([dx, dy], radius, argb)) = icon.dot else {
-                continue;
-            };
-            let pad = 2.5;
-            let box_r = radius + 0.75 + pad;
-            let q = QuadConstants {
-                canvas_and_mode: [inv_w, inv_h, 2.0, 0.0],
-                rect: [dx - box_r, dy - box_r, box_r * 2.0, box_r * 2.0],
-                color: argb_to_rgba_f32(argb),
-                extra: [0.5, 0.75, 0x54 as f32 / 255.0, radius],
-            };
-            draw_quad(&q, None);
+            if let Some(([dx, dy], radius, argb)) = icon.dot {
+                let pad = 2.5;
+                let box_r = radius + 0.75 + pad;
+                let q = QuadConstants {
+                    canvas_and_mode: [inv_w, inv_h, 2.0, 0.0],
+                    rect: [dx - box_r, dy - box_r, box_r * 2.0, box_r * 2.0],
+                    color: argb_to_rgba_f32(argb),
+                    extra: [0.5, 0.75, 0x54 as f32 / 255.0, radius],
+                };
+                draw_quad(&q, None);
+            }
+            if let Some(([bx, by], radius, argb)) = icon.badge {
+                let pad = 3.0;
+                let rim_r = radius + 0.9;
+                let box_r = rim_r + 1.0 + pad;
+                // Crisp subtle white rim with soft drop shadow, then vibrant coral-red core.
+                let rim = QuadConstants {
+                    canvas_and_mode: [inv_w, inv_h, 2.0, 0.0],
+                    rect: [bx - box_r, by - box_r, box_r * 2.0, box_r * 2.0],
+                    color: argb_to_rgba_f32(0xEC_FFFFFF),
+                    extra: [1.0, 1.1, 0x60 as f32 / 255.0, rim_r],
+                };
+                draw_quad(&rim, None);
+                let core = QuadConstants {
+                    canvas_and_mode: [inv_w, inv_h, 2.0, 0.0],
+                    rect: [bx - box_r, by - box_r, box_r * 2.0, box_r * 2.0],
+                    color: argb_to_rgba_f32(argb),
+                    extra: [0.0, 0.0, 0.0, radius],
+                };
+                draw_quad(&core, None);
+            }
         }
 
         // 5. Dragged icon floats above every neighbor and dot with a deeper elevation shadow.
@@ -1286,6 +1308,7 @@ mod tests {
                         bitmap: Some(bmp),
                         rect: [x, y, s, s],
                         dot: (i % 2 == 0).then_some(([x + s * 0.5, 190.0], 2.2, 0xFF_FFFFFF)),
+                        badge: None,
                         opacity: 1.0,
                         is_dragged: false,
                     }

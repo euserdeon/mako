@@ -1,5 +1,5 @@
 use crate::i18n::{Language, LanguagePreference, ui_strings};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -430,6 +430,8 @@ pub struct DockItem {
     pub windows: Vec<WindowId>,
     pub active_window: Option<WindowId>,
     pub is_focused: bool,
+    /// `true` while a background window belonging to this app requested user attention (`FLASHW`).
+    pub needs_attention: bool,
 }
 
 impl DockItem {
@@ -484,6 +486,8 @@ pub struct DockModel {
     items: Vec<DockItem>,
     /// Preserves discovery order for unpinned running apps across syncs.
     unpinned_order: Vec<String>,
+    /// Windows that have requested user attention (`HSHELL_FLASH`) and haven't been focused yet.
+    attention_windows: HashSet<WindowId>,
     stacks: Vec<PinnedStack>,
     show_trash: bool,
     trash_label: String,
@@ -515,6 +519,7 @@ impl DockModel {
             pinned: config.pinned.clone(),
             items: Vec::new(),
             unpinned_order: Vec::new(),
+            attention_windows: HashSet::new(),
             stacks: sanitize_stacks(config.stacks.clone()),
             show_trash: config.show_trash,
             trash_label: ui_strings(Language::default()).dock_trash.to_string(),
@@ -746,9 +751,43 @@ impl DockModel {
         !self.utilities.is_empty() && !self.items.is_empty()
     }
 
+    /// Marks `window_id` as demanding user attention (`HSHELL_FLASH` / `FLASHW`).
+    ///
+    /// Returns `Some(item_index)` when a background Dock item owns `window_id` and is not
+    /// currently focused (so the Dock can show its badge and play a brief attention bounce).
+    pub fn mark_window_attention(&mut self, window_id: WindowId) -> Option<usize> {
+        let idx = self
+            .items
+            .iter()
+            .position(|item| item.windows.contains(&window_id))?;
+        if self.items[idx].is_focused {
+            return None;
+        }
+        self.attention_windows.insert(window_id);
+        self.items[idx].needs_attention = true;
+        Some(idx)
+    }
+
+    /// Clears any pending attention badge for `app_id`. Returns `true` if state changed.
+    pub fn clear_app_attention(&mut self, app_id: &str) -> bool {
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.app_id.eq_ignore_ascii_case(app_id))
+        else {
+            return false;
+        };
+        let mut changed = item.needs_attention;
+        item.needs_attention = false;
+        for w in &item.windows {
+            changed |= self.attention_windows.remove(w);
+        }
+        changed
+    }
+
     /// Reconciles live top-level windows against pinned entries.
     ///
-    /// Returns `true` if the visible dock item list or running/focus state changed.
+    /// Returns `true` if the visible dock item list or running/focus/attention state changed.
     pub fn sync_windows(&mut self, windows: &[WindowInfo], shell_pid: u32) -> bool {
         let prev = self.items.clone();
         self.rebuild_items(windows, shell_pid);
@@ -757,10 +796,12 @@ impl DockModel {
 
     fn rebuild_items(&mut self, windows: &[WindowInfo], shell_pid: u32) {
         let mut grouped: HashMap<String, Vec<&WindowInfo>> = HashMap::new();
+        let mut live_ids: HashSet<WindowId> = HashSet::new();
         for win in windows {
             if !should_show_in_dock(win, shell_pid) {
                 continue;
             }
+            live_ids.insert(win.id);
             let key = if !win.app_id.trim().is_empty() {
                 win.app_id.to_ascii_lowercase()
             } else {
@@ -768,6 +809,8 @@ impl DockModel {
             };
             grouped.entry(key).or_default().push(win);
         }
+        // Drop attention for windows that closed or just gained focus.
+        self.attention_windows.retain(|id| live_ids.contains(id));
 
         let mut next_items = Vec::with_capacity(self.pinned.len() + grouped.len());
 
@@ -781,7 +824,14 @@ impl DockModel {
                 .or_else(|| wins.first())
                 .map(|w| w.id);
             let is_focused = wins.iter().any(|w| w.is_focused);
-            let window_ids = wins.iter().map(|w| w.id).collect();
+            let window_ids: Vec<WindowId> = wins.iter().map(|w| w.id).collect();
+            if is_focused {
+                for w in &window_ids {
+                    self.attention_windows.remove(w);
+                }
+            }
+            let needs_attention =
+                !is_focused && window_ids.iter().any(|w| self.attention_windows.contains(w));
             let exec = if !pin.exec.is_empty() {
                 pin.exec.clone()
             } else {
@@ -797,6 +847,7 @@ impl DockModel {
                 windows: window_ids,
                 active_window,
                 is_focused,
+                needs_attention,
             });
         }
 
@@ -819,7 +870,14 @@ impl DockModel {
                     .map(|w| w.id)
                     .or(Some(first.id));
                 let is_focused = wins.iter().any(|w| w.is_focused);
-                let window_ids = wins.iter().map(|w| w.id).collect();
+                let window_ids: Vec<WindowId> = wins.iter().map(|w| w.id).collect();
+                if is_focused {
+                    for w in &window_ids {
+                        self.attention_windows.remove(w);
+                    }
+                }
+                let needs_attention = !is_focused
+                    && window_ids.iter().any(|w| self.attention_windows.contains(w));
 
                 next_items.push(DockItem {
                     app_id: key.clone(),
@@ -830,6 +888,7 @@ impl DockModel {
                     windows: window_ids,
                     active_window,
                     is_focused,
+                    needs_attention,
                 });
             }
         }
@@ -1653,5 +1712,55 @@ mod tests {
         let legacy = DockConfig::from_json_str(r#"{"version":7,"pinned":[]}"#).unwrap();
         assert!(legacy.appearance().dock.show_system_hud);
         assert!(legacy.appearance().dock.show_window_switcher);
+    }
+
+    #[test]
+    fn attention_badge_marks_background_app_and_clears_on_focus_or_close() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let make = |id: u64, app_id: &str, exe: &str, title: &str, pid: u32, focused: bool| {
+            WindowInfo {
+                id: WindowId(id),
+                app_id: app_id.into(),
+                exe_path: exe.into(),
+                title: title.into(),
+                class_name: "Chrome_WidgetWin_1".into(),
+                pid,
+                is_visible: true,
+                is_minimized: false,
+                is_focused: focused,
+                is_tool_window: false,
+                is_app_window: false,
+                is_cloaked: false,
+                is_no_activate: false,
+                is_bare_popup: false,
+                has_owner: false,
+            }
+        };
+        let w1 = make(101, "discord", r"C:\Apps\Discord.exe", "Discord", 500, false);
+        let w2 = make(102, "code", r"C:\Apps\Code.exe", "VS Code", 501, true);
+        model.sync_windows(&[w1.clone(), w2.clone()], 1);
+
+        // Focused app ignores flash; background app gets marked.
+        assert_eq!(model.mark_window_attention(WindowId(102)), None);
+        let idx = model.mark_window_attention(WindowId(101)).unwrap();
+        assert!(model.items()[idx].needs_attention);
+
+        // Re-syncing while still unfocused preserves the badge.
+        assert!(!model.sync_windows(&[w1.clone(), w2.clone()], 1));
+        assert!(model.items()[idx].needs_attention);
+
+        // Focusing Discord clears the badge automatically.
+        let mut w1_focused = w1.clone();
+        w1_focused.is_focused = true;
+        let mut w2_bg = w2.clone();
+        w2_bg.is_focused = false;
+        assert!(model.sync_windows(&[w1_focused, w2_bg], 1));
+        assert!(!model.items()[idx].needs_attention);
+
+        // Flashing again and closing the window also clears the badge.
+        model.sync_windows(&[w1, w2.clone()], 1);
+        assert!(model.mark_window_attention(WindowId(101)).is_some());
+        assert!(model.sync_windows(&[w2], 1));
+        assert!(model.items().iter().all(|it| !it.needs_attention));
     }
 }

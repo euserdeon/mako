@@ -69,6 +69,7 @@ pub struct IconSlotLayout {
     pub scale: f32,
     pub is_running: bool,
     pub is_focused: bool,
+    pub needs_attention: bool,
     pub dot_center: (f32, f32),
     /// `Some(app_id)` for an app that just closed and is shrinking out of the row; its
     /// `item_index` is `usize::MAX` and it never takes clicks.
@@ -109,6 +110,17 @@ impl IconSlotLayout {
 
     pub fn is_utility(&self) -> bool {
         self.utility_index.is_some()
+    }
+
+    /// Top-right attention badge `(center, radius)` in Dock canvas pixels when `needs_attention`.
+    pub fn attention_badge(&self) -> Option<([f32; 2], f32)> {
+        if !self.needs_attention || self.is_dragged || self.is_utility() || self.is_leaving() {
+            return None;
+        }
+        let r = (self.rect.width * 0.135).clamp(4.5, 9.5);
+        let cx = self.rect.right() - r * 0.65;
+        let cy = self.rect.y + r * 0.65;
+        Some(([cx, cy], r))
     }
 }
 
@@ -173,8 +185,10 @@ struct ItemSpringState {
     pressed: bool,
     /// How far the press has shrunk the icon, 0 (rest) to 1 (fully pressed).
     press: f32,
-    /// Seconds into the launch bounce, while the app is starting.
+    /// Seconds into the current bounce (launch or attention hop).
     bounce: Option<f32>,
+    /// `None` = launch bounce (runs until app window opens); `Some(n)` = finite attention hops.
+    bounce_hops_left: Option<u8>,
 }
 
 impl ItemSpringState {
@@ -192,6 +206,7 @@ impl ItemSpringState {
             pressed: false,
             press: 0.0,
             bounce: None,
+            bounce_hops_left: None,
         }
     }
 
@@ -239,12 +254,27 @@ impl ItemSpringState {
         if let Some(t) = self.bounce {
             let next = t + dt;
             let landed = (next / BOUNCE_PERIOD).floor() > (t / BOUNCE_PERIOD).floor();
-            // Once the app is up (or the launch has taken too long) the icon stops the next
-            // time it lands, never in mid-air.
-            if landed && (self.running || next >= BOUNCE_LIMIT) {
-                self.bounce = None;
+            if let Some(hops) = self.bounce_hops_left {
+                if landed {
+                    let remaining = hops.saturating_sub(1);
+                    if remaining == 0 {
+                        self.bounce = None;
+                        self.bounce_hops_left = None;
+                    } else {
+                        self.bounce_hops_left = Some(remaining);
+                        self.bounce = Some(next);
+                    }
+                } else {
+                    self.bounce = Some(next);
+                }
             } else {
-                self.bounce = Some(next);
+                // Once the app is up (or the launch has taken too long) the icon stops the next
+                // time it lands, never in mid-air.
+                if landed && (self.running || next >= BOUNCE_LIMIT) {
+                    self.bounce = None;
+                } else {
+                    self.bounce = Some(next);
+                }
             }
         }
     }
@@ -624,6 +654,18 @@ impl DockUiState {
         {
             st.running = false;
             st.bounce = Some(0.0);
+            st.bounce_hops_left = None;
+        }
+    }
+
+    /// Starts a brief 2-hop attention bounce on item `index` (`HSHELL_FLASH`), settling cleanly
+    /// back to 0% idle on landing so the static badge remains with zero GPU cost.
+    pub fn start_attention_bounce(&mut self, index: usize) {
+        if let Some(st) = self.springs.get_mut(index)
+            && st.bounce.is_none()
+        {
+            st.bounce = Some(0.0);
+            st.bounce_hops_left = Some(2);
         }
     }
 
@@ -1897,6 +1939,7 @@ impl DockUiState {
                     scale: drag.scale.value,
                     is_running: items[i].is_running(),
                     is_focused: items[i].is_focused,
+                    needs_attention: false,
                     dot_center: (rect.center_x(), dot_y),
                     leaving: None,
                     press_inset: 0.0,
@@ -1942,6 +1985,7 @@ impl DockUiState {
                     scale: s,
                     is_running: items[i].is_running(),
                     is_focused: items[i].is_focused,
+                    needs_attention: items[i].needs_attention,
                     dot_center: (rect.center_x(), dot_y),
                     leaving: None,
                     press_inset: (icon - pressed) * 0.5,
@@ -1956,6 +2000,7 @@ impl DockUiState {
                     scale: s,
                     is_running: false,
                     is_focused: false,
+                    needs_attention: false,
                     dot_center: (rect.center_x(), dot_y),
                     leaving: Some(self.leaving[g].state.app_id.clone()),
                     press_inset: 0.0,
@@ -2005,6 +2050,7 @@ impl DockUiState {
                     scale: sdrag.scale.value,
                     is_running: false,
                     is_focused: false,
+                    needs_attention: false,
                     dot_center: (rect.center_x(), dot_y),
                     leaving: None,
                     press_inset: 0.0,
@@ -2033,6 +2079,7 @@ impl DockUiState {
                 scale: st.scale.value,
                 is_running: false,
                 is_focused: false,
+                needs_attention: false,
                 dot_center: (rect.center_x(), dot_y),
                 leaving: None,
                 press_inset: (icon - pressed) * 0.5,
@@ -3225,6 +3272,45 @@ mod tests {
 mod motion_dump {
     use super::*;
     use shell_core::{DockConfig, DockModel};
+
+    #[test]
+    fn attention_bounce_completes_two_hops_and_settles_to_zero_idle() {
+        let model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size(
+            model.items().len(),
+            model.has_separator(),
+            &theme,
+            1920,
+        );
+        let mut ui = DockUiState::new();
+        for _ in 0..120 {
+            ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+        }
+        assert!(!ui.is_animating());
+
+        let rest_y = ui
+            .build_scene(model.items(), model.pinned_count(), model.has_separator(), &theme, size)
+            .icons[0]
+            .rect
+            .y;
+        ui.start_attention_bounce(0);
+        assert!(ui.is_animating());
+        let mut min_y = rest_y;
+        let mut frames = 0;
+        while ui.is_animating() && frames < 240 {
+            ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, size);
+            let y = ui
+                .build_scene(model.items(), model.pinned_count(), model.has_separator(), &theme, size)
+                .icons[0]
+                .rect
+                .y;
+            min_y = min_y.min(y);
+            frames += 1;
+        }
+        assert!(min_y < rest_y - 4.0, "attention bounce must lift the icon");
+        assert!(!ui.is_animating(), "attention bounce must settle back to 0% idle");
+    }
 
     /// `cargo test -p shell-ui motion_dump -- --ignored --nocapture` prints a launching
     /// icon's rect every 1/60 s, for eyeballing the bounce as a filmstrip.

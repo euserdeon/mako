@@ -373,6 +373,11 @@ fn draw_foreground_overlay<'a>(
             };
             draw_aa_circle(dst, w, h, dx, dy, theme.dot_radius, dot_argb);
         }
+        if let Some(([bx, by], r)) = slot.attention_badge() {
+            draw_aa_circle(dst, w, h, bx, by + 1.0, r + 1.3, 0x60_000000);
+            draw_aa_circle(dst, w, h, bx, by, r + 0.85, 0xEC_FFFFFF);
+            draw_aa_circle(dst, w, h, bx, by, r, 0xFF_FF3B30);
+        }
     }
     // Dragged icon floats above every neighbor and running indicator with a deeper lift shadow.
     for (slot, icon) in scene.icons.iter().zip(icons) {
@@ -416,7 +421,8 @@ fn compute_overlay_key(scene: &DockRenderScene, theme: &DockTheme, icons: &[&Ico
         mix(&mut h, slot.opacity.to_bits() as u64);
         mix(
             &mut h,
-            ((slot.is_dragged as u64) << 2)
+            ((slot.needs_attention as u64) << 3)
+                | ((slot.is_dragged as u64) << 2)
                 | ((slot.is_running as u64) << 1)
                 | (slot.is_focused as u64),
         );
