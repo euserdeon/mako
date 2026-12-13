@@ -28,23 +28,25 @@ mod windows_app {
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
     use platform_windows::{
-        AlertLook, AlertService, AppBarNotice, AsyncTrashMonitor, AsyncTrayRefresher,
-        AsyncWindowTracker, BarItemJob, CaptureSource, ContextMenuAction, ContextMenuState,
-        DisplayInfo, DockIconTargets, DockIpcServer, DockLaunchTrace, DockPlace, DockWakeHandle,
-        DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures, GpuDockIcon,
-        GpuDockOverlay, LayeredDockWindow, MonitorEntry, SingleInstanceGuard, SpotlightHotkeyGuard,
-        SystemStatusWorker, TaskbarReplacementGuard, TopBarEffect, TopBarModalJob, TopMenuBarHost,
-        TraySyncSlot, Win32AppBarHost, Win32IconProvider, Win32MenuStylerGuard,
-        Win32WindowTracker, WinEventHookGuard, WindowAnimator, WindowShadowGuard,
-        WindowTopSettleAnimator, all_monitors_metrics, display_metrics, display_rect_of_window,
-        displays, displays_changed, enable_per_monitor_v2, end_process_after, is_active_window,
+        AlertLook, AlertService, AppBarNotice, AsyncStackPreviewBuilder, AsyncTrashMonitor,
+        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, ContextMenuAction,
+        ContextMenuState, DisplayInfo, DockIconTargets, DockIpcServer, DockLaunchTrace, DockPlace,
+        DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
+        GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MonitorEntry, PanelOutcome,
+        SingleInstanceGuard, SpotlightHotkeyGuard, SystemStatusWorker, TaskbarReplacementGuard,
+        TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
+        Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
+        WindowAnimator, WindowShadowGuard, WindowTopSettleAnimator, all_monitors_metrics,
+        default_downloads_folder, display_metrics, display_rect_of_window, displays,
+        displays_changed, enable_per_monitor_v2, end_process_after, is_active_window,
         is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
         resolve_active_app, restore_leftover_taskbar_state, run_probe_dwm_visual,
-        set_autostart_enabled, shell_diag, shutdown_recovery_watchdog, spawn_empty_recycle_bin,
-        spawn_launch_app, spawn_move_paths_to_trash, spawn_notify_calendar,
-        spawn_notify_finder_language, spawn_notify_settings, spawn_open_or_launch_finder,
-        spawn_open_recycle_bin, spawn_open_settings, system_prefers_24h_clock, system_ui_language,
+        set_autostart_enabled, shell_diag, shutdown_recovery_watchdog,
+        spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
+        spawn_move_paths_to_trash, spawn_notify_calendar, spawn_notify_finder_language,
+        spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_recycle_bin,
+        spawn_open_settings, spawn_pick_stack_folder, system_prefers_24h_clock, system_ui_language,
         wait_answering_messages, windows_apps_use_dark_theme,
     };
     use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
@@ -53,7 +55,7 @@ mod windows_app {
         ActiveAppInfo, Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
         DockHideMode, DockModel, DockSlide, DockTheme, DockThemeMode, DockUtilityKind,
         DockVisibility, GlassMode, IconBitmap, Language, MAX_PINNED_TRAY_BAR_ICONS, MenuBarConfig,
-        MonitorMetrics, NetworkStatus, PinnedApp, PowerMode, ScreenRect, TopBarItemId,
+        MonitorMetrics, NetworkStatus, PinnedApp, PinnedStack, PowerMode, ScreenRect, TopBarItemId,
         TopBarSystemItem, TrayIconEntry, VisibilityInput, WindowId, WindowInfo, dock_anchor,
         select_pinned_tray_items, ui_strings,
     };
@@ -380,7 +382,10 @@ mod windows_app {
         utility_icon_hashes: Vec<u64>,
         /// Icons of apps that just closed, kept (by app id) while they shrink out of the row.
         leaving_icons: HashMap<String, (u64, IconBitmap, u64)>,
+        stack_previews: AsyncStackPreviewBuilder,
+        picked_stack_folder: Arc<Mutex<Option<PathBuf>>>,
         menu_app_id: Option<String>,
+        menu_stack_id: Option<String>,
         is_hovering: bool,
         is_animating: bool,
         /// Something woke the Dock itself (not only the menu bar or a window settle): the next
@@ -418,6 +423,8 @@ mod windows_app {
         external_drag_over: bool,
         /// App id of the icon pressed on `LeftPress`, kept stable if windows change before drag.
         pressed_app_id: Option<String>,
+        /// Stack id pressed on `LeftPress`, kept stable if utilities change before drag.
+        pressed_stack_id: Option<String>,
         /// The Dock's glass at rest (not magnified, not slid away), on screen: what a window
         /// must lie over to cover it.
         rest_glass: ScreenRect,
@@ -441,6 +448,8 @@ mod windows_app {
         },
         /// The apps kept in the Dock changed, on whichever display.
         Pinned(Vec<PinnedApp>),
+        /// The pinned folder Stacks changed, on whichever display.
+        Stacks(Vec<PinnedStack>),
         /// The system Recycle Bin state changed on the main monitor.
         TrashState { is_full: bool, item_count: u64 },
         ReplaceTaskbar(bool),
@@ -474,6 +483,7 @@ mod windows_app {
         },
         Close(WindowId),
         Pinned(Vec<PinnedApp>),
+        Stacks(Vec<PinnedStack>),
         EmptyTrash,
         TrashFiles(Vec<PathBuf>),
         Appearance(Appearance),
@@ -683,6 +693,8 @@ mod windows_app {
             };
             let mut icons = Win32IconProvider::new();
             icons.attach_async_loader(window.hwnd());
+            let stack_previews = AsyncStackPreviewBuilder::start(window.hwnd());
+            stack_previews.request_for_stacks(model.stacks());
             Self {
                 shell_pid,
                 config_path,
@@ -725,7 +737,10 @@ mod windows_app {
                 utility_icon_keys: Vec::with_capacity(4),
                 utility_icon_hashes: Vec::with_capacity(4),
                 leaving_icons: HashMap::new(),
+                stack_previews,
+                picked_stack_folder: Arc::new(Mutex::new(None)),
                 menu_app_id: None,
+                menu_stack_id: None,
                 is_hovering: false,
                 is_animating: false,
                 dock_frame_owed: false,
@@ -747,6 +762,7 @@ mod windows_app {
                 pressed: false,
                 external_drag_over: false,
                 pressed_app_id: None,
+                pressed_stack_id: None,
                 rest_glass: ScreenRect::default(),
                 appbar,
                 last_tick: Instant::now(),
@@ -906,6 +922,68 @@ mod windows_app {
                 self.show_row_change(window);
             }
             changed
+        }
+
+        /// The pinned folder Stacks changed in this Dock: saved, and synced to every Dock.
+        fn stacks_changed(&mut self, window: &mut LayeredDockWindow) {
+            let stacks = self.model.stacks().to_vec();
+            self.ui.set_utilities(self.model.utilities());
+            self.ensure_all_icons(true);
+            self.stack_previews.request_for_stacks(&stacks);
+            self.refresh_geometry_and_buffers();
+            self.ui.update_targets(
+                self.model.items(),
+                self.model.pinned_count(),
+                self.model.has_separator(),
+                &self.theme,
+                (
+                    self.window_rect.width as u32,
+                    self.window_rect.height as u32,
+                ),
+            );
+            match &self.role {
+                DockRole::Main(main) => {
+                    self.save_config();
+                    for other in &main.others {
+                        other.tell(DockNote::Stacks(stacks.clone()));
+                    }
+                }
+                DockRole::Other(link) => link.ask(DockRequest::Stacks(stacks)),
+            }
+            if !window.is_hidden() {
+                if self.ui.is_animating() {
+                    self.wake_animation(window);
+                }
+                self.render_and_present(window);
+            }
+        }
+
+        /// Takes updated Stacks broadcast from another monitor's Dock.
+        fn take_stacks(&mut self, stacks: Vec<PinnedStack>, window: &mut LayeredDockWindow) -> bool {
+            if !self.model.set_stacks(stacks) {
+                return false;
+            }
+            self.ui.set_utilities(self.model.utilities());
+            self.ensure_all_icons(true);
+            self.stack_previews.request_for_stacks(self.model.stacks());
+            self.refresh_geometry_and_buffers();
+            self.ui.update_targets(
+                self.model.items(),
+                self.model.pinned_count(),
+                self.model.has_separator(),
+                &self.theme,
+                (
+                    self.window_rect.width as u32,
+                    self.window_rect.height as u32,
+                ),
+            );
+            if !window.is_hidden() {
+                if self.ui.is_animating() {
+                    self.wake_animation(window);
+                }
+                self.render_and_present(window);
+            }
+            true
         }
 
         /// Starts a Dock on each display that should have one and stops the others (main Dock
@@ -1089,6 +1167,10 @@ mod windows_app {
                         // that changed them).
                         self.pins_changed();
                     }
+                    DockRequest::Stacks(stacks) => {
+                        self.take_stacks(stacks, window);
+                        self.stacks_changed(window);
+                    }
                     DockRequest::EmptyTrash => self.empty_trash(window),
                     DockRequest::TrashFiles(paths) => self.trash_files(paths, window),
                     DockRequest::Appearance(appearance) => {
@@ -1124,6 +1206,9 @@ mod windows_app {
                     }
                     DockNote::Pinned(pinned) => {
                         self.take_pinned(pinned, window);
+                    }
+                    DockNote::Stacks(stacks) => {
+                        self.take_stacks(stacks, window);
                     }
                     DockNote::TrashState {
                         is_full,
@@ -1302,9 +1387,14 @@ mod windows_app {
                 self.icon_keys.push(key);
             }
             for util in self.model.utilities() {
-                let key = match util.kind {
+                let key = match &util.kind {
+                    DockUtilityKind::Stack(stack) => self.icons.ensure_stack_icon(
+                        &stack.id,
+                        stack.display_as,
+                        desired_icon_px,
+                    ),
                     DockUtilityKind::Trash { is_full, .. } => {
-                        self.icons.ensure_trash_icon(is_full, desired_icon_px)
+                        self.icons.ensure_trash_icon(*is_full, desired_icon_px)
                     }
                 };
                 self.utility_icon_hashes.push(hash_icon_key(&key));
@@ -1370,6 +1460,23 @@ mod windows_app {
                 Some(DockUtilityKind::Trash { .. })
             )
             .then_some(u)
+        }
+
+        fn utility_stack_at(&self, local_x: f32, local_y: f32) -> Option<(usize, &PinnedStack)> {
+            let HitResult::Utility(u) = self.hit_at(local_x, local_y) else {
+                return None;
+            };
+            match self.model.utilities().get(u).map(|it| &it.kind) {
+                Some(DockUtilityKind::Stack(stack)) => Some((u, stack)),
+                _ => None,
+            }
+        }
+
+        fn utility_drop_target_at(&self, local_x: f32, local_y: f32) -> Option<usize> {
+            let HitResult::Utility(u) = self.hit_at(local_x, local_y) else {
+                return None;
+            };
+            self.model.utilities().get(u).map(|_| u)
         }
 
         /// Changes the row (`change` says whether it did) and lays the Dock out for it, keeping
@@ -2396,11 +2503,31 @@ mod windows_app {
         }
 
         fn can_drag_target(&self, local_x: f32, local_y: f32) -> bool {
-            matches!(self.hit_at(local_x, local_y), HitResult::Item(_))
+            match self.hit_at(local_x, local_y) {
+                HitResult::Item(_) => true,
+                HitResult::Utility(u) => matches!(
+                    self.model.utilities().get(u).map(|it| &it.kind),
+                    Some(DockUtilityKind::Stack(_))
+                ),
+                _ => false,
+            }
         }
 
-        fn accepts_external_drop(&self, local_x: f32, local_y: f32, has_files: bool) -> bool {
-            has_files && self.utility_trash_index_at(local_x, local_y).is_some()
+        fn accepts_external_drop(
+            &self,
+            local_x: f32,
+            local_y: f32,
+            has_files: bool,
+            has_dirs: bool,
+        ) -> bool {
+            if !has_files {
+                return false;
+            }
+            match self.hit_at(local_x, local_y) {
+                HitResult::Utility(u) => self.model.utilities().get(u).is_some(),
+                HitResult::PillBackground => has_dirs,
+                _ => false,
+            }
         }
 
         fn click_target(&self, local_x: f32, local_y: f32) -> Option<u64> {
@@ -2620,24 +2747,33 @@ mod windows_app {
                         HitResult::Item(idx) => {
                             self.pressed_app_id =
                                 self.model.items().get(idx).map(|it| it.app_id.clone());
+                            self.pressed_stack_id = None;
                             self.ui.set_pressed(Some(idx));
                             self.wake_animation(window);
                             self.render_and_present(window);
                         }
                         HitResult::Utility(u) => {
                             self.pressed_app_id = None;
+                            self.pressed_stack_id = match self.model.utilities().get(u) {
+                                Some(it) if matches!(it.kind, DockUtilityKind::Stack(_)) => {
+                                    Some(it.id.clone())
+                                }
+                                _ => None,
+                            };
                             self.ui.set_pressed_utility(Some(u));
                             self.wake_animation(window);
                             self.render_and_present(window);
                         }
                         _ => {
                             self.pressed_app_id = None;
+                            self.pressed_stack_id = None;
                         }
                     }
                 }
                 DockWindowEvent::LeftRelease => {
                     self.pressed = false;
                     self.pressed_app_id = None;
+                    self.pressed_stack_id = None;
                     self.update_visibility(window);
                     self.ui.set_pressed(None);
                     self.wake_animation(window);
@@ -2661,8 +2797,8 @@ mod windows_app {
                             _ => None,
                         });
                     self.ui.set_hover(None);
-                    if let Some(idx) = idx
-                        && self.ui.begin_drag(
+                    if let Some(idx) = idx {
+                        if self.ui.begin_drag(
                             idx,
                             (x, y),
                             self.model.items(),
@@ -2670,10 +2806,30 @@ mod windows_app {
                             self.model.has_separator(),
                             &self.theme,
                             canvas,
-                        )
-                    {
-                        self.wake_animation(window);
-                        self.render_and_present(window);
+                        ) {
+                            self.wake_animation(window);
+                            self.render_and_present(window);
+                        }
+                    } else {
+                        let stack_u = self
+                            .pressed_stack_id
+                            .as_deref()
+                            .and_then(|id| self.model.utility_index_of(id))
+                            .or_else(|| self.utility_stack_at(origin_x, origin_y).map(|(u, _)| u));
+                        if let Some(u) = stack_u
+                            && self.ui.begin_utility_drag(
+                                u,
+                                (x, y),
+                                self.model.items(),
+                                self.model.pinned_count(),
+                                self.model.has_separator(),
+                                &self.theme,
+                                canvas,
+                            )
+                        {
+                            self.wake_animation(window);
+                            self.render_and_present(window);
+                        }
                     }
                 }
                 DockWindowEvent::DragMove(lx, ly) => {
@@ -2720,6 +2876,7 @@ mod windows_app {
                         &self.theme,
                         canvas,
                     );
+                    let mut stacks_dirty = false;
                     let pins_changed = match outcome {
                         DockDragOutcome::Cancelled => false,
                         DockDragOutcome::MovePinned { app_id, to } => self.update_model(|m| {
@@ -2740,9 +2897,30 @@ mod windows_app {
                         DockDragOutcome::Unpin { app_id } => self.update_model(|m| {
                             m.index_of(&app_id).is_some_and(|idx| m.unpin_item(idx))
                         }),
+                        DockDragOutcome::MoveStack { stack_id, to } => {
+                            if let Some(from) = self
+                                .model
+                                .stacks()
+                                .iter()
+                                .position(|s| s.id.eq_ignore_ascii_case(&stack_id))
+                                && self.model.move_stack(from, to)
+                            {
+                                stacks_dirty = true;
+                            }
+                            false
+                        }
+                        DockDragOutcome::UnpinStack { stack_id } => {
+                            if self.model.unpin_stack(&stack_id) {
+                                stacks_dirty = true;
+                            }
+                            false
+                        }
                     };
                     if pins_changed {
                         self.pins_changed();
+                    }
+                    if stacks_dirty {
+                        self.stacks_changed(window);
                     }
                     self.wake_animation(window);
                     self.render_and_present(window);
@@ -2788,6 +2966,7 @@ mod windows_app {
                     local_x,
                     local_y,
                     has_files,
+                    has_dirs: _,
                 } => {
                     let entered = !self.external_drag_over;
                     self.external_drag_over = true;
@@ -2795,7 +2974,7 @@ mod windows_app {
                         self.update_visibility(window);
                     }
                     let target_util = if has_files {
-                        self.utility_trash_index_at(local_x, local_y)
+                        self.utility_drop_target_at(local_x, local_y)
                     } else {
                         None
                     };
@@ -2838,12 +3017,30 @@ mod windows_app {
                     local_x,
                     local_y,
                     paths,
+                    copy,
                 } => {
                     self.external_drag_over = false;
                     self.ui.set_drop_hover_utility(None);
                     self.update_visibility(window);
                     if self.utility_trash_index_at(local_x, local_y).is_some() {
                         self.trash_files(paths, window);
+                    } else if let Some((_, stack)) = self.utility_stack_at(local_x, local_y) {
+                        let dest = PathBuf::from(&stack.path);
+                        spawn_drop_paths_into_folder(paths, dest, copy, window.hwnd());
+                    } else if matches!(self.hit_at(local_x, local_y), HitResult::PillBackground) {
+                        let mut added = false;
+                        for path in paths {
+                            if path.is_dir()
+                                && let Some(stack) =
+                                    PinnedStack::from_folder_path(&path.to_string_lossy())
+                                && self.model.pin_stack(stack)
+                            {
+                                added = true;
+                            }
+                        }
+                        if added {
+                            self.stacks_changed(window);
+                        }
                     }
                     let canvas = (
                         self.window_rect.width as u32,
@@ -2858,6 +3055,65 @@ mod windows_app {
                     );
                     if self.ui.is_animating() {
                         self.wake_animation(window);
+                    }
+                }
+                DockWindowEvent::StackIconReady => {
+                    let ready = self.stack_previews.drain_ready();
+                    if !ready.is_empty() {
+                        for (stack_id, bmp) in ready {
+                            self.icons.set_custom_icon(stack_id, bmp);
+                        }
+                        self.ensure_all_icons(true);
+                        if !window.is_hidden() {
+                            self.render_and_present(window);
+                        }
+                    }
+                }
+                DockWindowEvent::StackFolderPicked => {
+                    let picked = self
+                        .picked_stack_folder
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take());
+                    if let Some(path) = picked
+                        && path.is_dir()
+                        && let Some(stack) = PinnedStack::from_folder_path(&path.to_string_lossy())
+                        && self.model.pin_stack(stack)
+                    {
+                        self.stacks_changed(window);
+                    }
+                }
+                DockWindowEvent::StackChanged => {
+                    self.stack_previews
+                        .request_for_stacks(self.model.stacks());
+                }
+                DockWindowEvent::StackPanelFinished {
+                    stack_id,
+                    outcome,
+                    view_mode_changed,
+                } => {
+                    if let Some(mode) = view_mode_changed
+                        && self
+                            .model
+                            .update_stack_options(&stack_id, None, None, Some(mode))
+                    {
+                        self.stacks_changed(window);
+                    }
+                    match outcome {
+                        PanelOutcome::OpenFinderFolder(path) => {
+                            self.open_finder_at(PathBuf::from(path));
+                        }
+                        PanelOutcome::LaunchApp(path) => {
+                            open_shell_target(&path);
+                        }
+                        PanelOutcome::RemoveStack(id) => {
+                            if self.model.unpin_stack(&id) {
+                                self.stacks_changed(window);
+                            }
+                        }
+                        PanelOutcome::Closed
+                        | PanelOutcome::ScrubTo(_)
+                        | PanelOutcome::NavigateHorizontal(_) => {}
                     }
                 }
                 DockWindowEvent::LeftClick(lx, ly) => {
@@ -2993,14 +3249,56 @@ mod windows_app {
                             focus_return.restore();
                         }
                     } else if let HitResult::Utility(u) = hit {
-                        if let Some(util) = self.model.utilities().get(u) {
-                            match util.kind {
-                                DockUtilityKind::Trash { .. } => {
-                                    spawn_open_recycle_bin();
-                                }
+                        let util_kind = self.model.utilities().get(u).map(|it| it.kind.clone());
+                        match util_kind {
+                            Some(DockUtilityKind::Trash { .. }) => {
+                                spawn_open_recycle_bin();
                             }
-                        } else {
-                            window.focus_return().restore();
+                            Some(DockUtilityKind::Stack(stack)) => {
+                                let anchor_x = self
+                                    .scene
+                                    .icons
+                                    .iter()
+                                    .find(|s| s.utility_index == Some(u))
+                                    .map_or(self.window_rect.x + lx.round() as i32, |slot| {
+                                        self.window_rect.x + slot.rect.center_x().round() as i32
+                                    });
+                                let anchor_top_y =
+                                    self.window_rect.y + self.scene.pill_rect.y.floor() as i32;
+                                // Relax magnified Dock hover immediately per tidal-glass-liquid-ui
+                                // so the Stack popover unfurls cleanly above the resting Dock pill.
+                                self.is_hovering = false;
+                                self.ui.set_hover(None);
+                                self.ui.dismiss_tooltip_immediately();
+                                if self.scene.tooltip.is_some() {
+                                    self.render_and_present(window);
+                                }
+                                self.ui.update_targets(
+                                    self.model.items(),
+                                    self.model.pinned_count(),
+                                    self.model.has_separator(),
+                                    &self.theme,
+                                    (
+                                        self.window_rect.width as u32,
+                                        self.window_rect.height as u32,
+                                    ),
+                                );
+                                if self.ui.is_animating() {
+                                    self.wake_animation(window);
+                                }
+                                window.queue_stack_popup(
+                                    anchor_x,
+                                    anchor_top_y,
+                                    self.monitor.screen_rect,
+                                    &self.theme,
+                                    self.monitor.dpi_scale,
+                                    stack,
+                                    self.resolved_lang(),
+                                );
+                            }
+                            None => {
+                                window.focus_return().restore();
+                            }
                         }
                     } else {
                         trace.record(format_args!("no command: click did not hit an app icon"));
@@ -3024,11 +3322,14 @@ mod windows_app {
                     let item_state = hit_idx
                         .and_then(|i| self.model.items().get(i))
                         .map(|it| (it.pinned, it.is_running()));
-                    let trash_state = hit_util
+                    let (trash_state, stack_state) = match hit_util
                         .and_then(|u| self.model.utilities().get(u))
-                        .map(|u| match u.kind {
-                            DockUtilityKind::Trash { is_full, .. } => is_full,
-                        });
+                        .map(|u| &u.kind)
+                    {
+                        Some(DockUtilityKind::Trash { is_full, .. }) => (Some(*is_full), None),
+                        Some(DockUtilityKind::Stack(stack)) => (None, Some(stack.clone())),
+                        None => (None, None),
+                    };
 
                     // Anchor strictly at a FIXED constant height above the Dock pill's resting top
                     // (never jumping higher when an icon is zoomed!), and smoothly relax Dock hover
@@ -3074,9 +3375,11 @@ mod windows_app {
                         self.wake_animation(window);
                     }
 
+                    let menu_stack_id = stack_state.as_ref().map(|s| s.id.clone());
                     let menu_state = ContextMenuState {
                         item_state,
                         trash_state,
+                        stack_state,
                         replace_taskbar: self.replace_taskbar,
                         autostart_enabled: is_autostart_enabled(),
                         lang: self.resolved_lang(),
@@ -3093,12 +3396,14 @@ mod windows_app {
                         self.menu_app_id = hit_idx
                             .and_then(|i| self.model.items().get(i))
                             .map(|item| item.app_id.clone());
+                        self.menu_stack_id = menu_stack_id;
                     }
                 }
                 DockWindowEvent::ContextMenuSelected(action) => {
                     let hit_idx = self.menu_app_id.take().and_then(|id| {
                         self.model.items().iter().position(|item| item.app_id == id)
                     });
+                    let hit_stack_id = self.menu_stack_id.take();
                     match action {
                         ContextMenuAction::PinItem => {
                             if let Some(idx) = hit_idx
@@ -3134,6 +3439,52 @@ mod windows_app {
                         }
                         ContextMenuAction::EmptyTrash => {
                             self.empty_trash(window);
+                        }
+                        ContextMenuAction::StackSort(sort_by) => {
+                            if let Some(id) = hit_stack_id
+                                && self.model.update_stack_options(&id, Some(sort_by), None, None)
+                            {
+                                self.stacks_changed(window);
+                            }
+                        }
+                        ContextMenuAction::StackDisplay(display_as) => {
+                            if let Some(id) = hit_stack_id
+                                && self
+                                    .model
+                                    .update_stack_options(&id, None, Some(display_as), None)
+                            {
+                                self.stacks_changed(window);
+                            }
+                        }
+                        ContextMenuAction::StackView(view_mode) => {
+                            if let Some(id) = hit_stack_id
+                                && self
+                                    .model
+                                    .update_stack_options(&id, None, None, Some(view_mode))
+                            {
+                                self.stacks_changed(window);
+                            }
+                        }
+                        ContextMenuAction::StackOpenInFinder => {
+                            if let Some(id) = hit_stack_id
+                                && let Some(path) =
+                                    self.model.stack_by_id(&id).map(|s| PathBuf::from(&s.path))
+                            {
+                                self.open_finder_at(path);
+                            }
+                        }
+                        ContextMenuAction::StackRemove => {
+                            if let Some(id) = hit_stack_id
+                                && self.model.unpin_stack(&id)
+                            {
+                                self.stacks_changed(window);
+                            }
+                        }
+                        ContextMenuAction::AddFolderToDock => {
+                            spawn_pick_stack_folder(
+                                window.hwnd(),
+                                Arc::clone(&self.picked_stack_folder),
+                            );
                         }
                         ContextMenuAction::ToggleReplaceTaskbar => {
                             self.toggle_replace_taskbar(window);
@@ -3704,8 +4055,17 @@ mod windows_app {
         };
 
         let config_path = cli.config_path.unwrap_or_else(default_config_path);
-        let config = DockConfig::load_or_create(&config_path)
+        let config_existed = config_path.exists();
+        let mut config = DockConfig::load_or_create(&config_path)
             .with_context(|| format!("failed to load dock config at {}", config_path.display()))?;
+        if !config_existed
+            && config.stacks.is_empty()
+            && let Some(downloads) = default_downloads_folder()
+            && let Some(stack) = PinnedStack::from_folder_path(&downloads.to_string_lossy())
+        {
+            config.stacks.push(stack);
+            let _ = config.save(&config_path);
+        }
 
         let os_dark = windows_apps_use_dark_theme();
         let mut appearance = config.appearance();
