@@ -30,7 +30,7 @@ pub use calendar::{
     DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES, MenuBarLiveKind, MenuBarLivePill,
     compute_menu_bar_live_pill,
 };
-pub use display::{DockAppsScope, DockDisplays, dock_anchor};
+pub use display::{DockAppsScope, DockDisplays, DockPosition, dock_anchor, dock_anchor_for};
 pub use dock::{
     DockCommand, DockConfig, DockItem, DockModel, DockUtilityItem, DockUtilityKind,
     MAX_DOCK_MENU_WINDOWS, MAX_RECENT_DOCK_APPS, PinnedApp, TRASH_UTILITY_ID,

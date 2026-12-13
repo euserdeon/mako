@@ -1,6 +1,6 @@
 use std::f32::consts::FRAC_PI_2;
 
-use shell_core::{DockItem, DockTheme, DockUtilityItem, DockUtilityKind};
+use shell_core::{DockItem, DockPosition, DockTheme, DockUtilityItem, DockUtilityKind};
 use tidal_glass::math::{Spring1D, SpringParams};
 
 /// Floating-point rectangle in Dock canvas-local coordinates.
@@ -149,15 +149,52 @@ pub struct HoverBlobLayout {
 pub struct DockRenderScene {
     pub canvas_width: u32,
     pub canvas_height: u32,
+    pub position: DockPosition,
     pub pill_rect: RectF,
     pub pill_corner_radius: f32,
     pub hover_blob: Option<HoverBlobLayout>,
-    /// Vertical separator lines `(x, y_top, y_bottom)`: between pinned/unpinned apps, and/or
-    /// between the app row and the right-hand utility section.
-    pub separators: Vec<(f32, f32, f32)>,
+    /// Separator line bounds (`[x, y, w, h]`): vertical (`w = 3`) on Bottom Dock, horizontal
+    /// (`h = 3`) on Left/Right Docks.
+    pub separators: Vec<RectF>,
     pub icons: Vec<IconSlotLayout>,
     pub tooltip: Option<TooltipLayout>,
     pub hovered_index: Option<usize>,
+}
+
+#[inline]
+fn horiz_canvas(position: DockPosition, canvas_size: (u32, u32)) -> (u32, u32) {
+    if position.is_vertical() {
+        (canvas_size.1, canvas_size.0)
+    } else {
+        canvas_size
+    }
+}
+
+#[inline]
+fn to_horiz_point(position: DockPosition, canvas_size: (u32, u32), pt: (f32, f32)) -> (f32, f32) {
+    match position {
+        DockPosition::Bottom => pt,
+        DockPosition::Left => (pt.1, canvas_size.0 as f32 - pt.0),
+        DockPosition::Right => (pt.1, pt.0),
+    }
+}
+
+#[inline]
+fn from_horiz_point(position: DockPosition, canvas_size: (u32, u32), pt: (f32, f32)) -> (f32, f32) {
+    match position {
+        DockPosition::Bottom => pt,
+        DockPosition::Left => (canvas_size.0 as f32 - pt.1, pt.0),
+        DockPosition::Right => (pt.1, pt.0),
+    }
+}
+
+#[inline]
+fn from_horiz_rect(position: DockPosition, canvas_size: (u32, u32), r: RectF) -> RectF {
+    match position {
+        DockPosition::Bottom => r,
+        DockPosition::Left => RectF::new(canvas_size.0 as f32 - r.bottom(), r.x, r.height, r.width),
+        DockPosition::Right => RectF::new(r.y, r.x, r.height, r.width),
+    }
 }
 
 /// Bottom transparent padding reserved below the glass pill for its soft drop shadow.
@@ -470,6 +507,7 @@ const TOOLTIP_SPRING: SpringParams = SpringParams {
 /// Stateful Dock UI animator and layout solver with zero steady-state idle CPU cost.
 #[derive(Debug, Clone)]
 pub struct DockUiState {
+    position: DockPosition,
     springs: Vec<ItemSpringState>,
     utilities: Vec<UtilitySpringState>,
     leaving: Vec<LeavingItem>,
@@ -503,6 +541,7 @@ impl Default for DockUiState {
 impl DockUiState {
     pub fn new() -> Self {
         Self {
+            position: DockPosition::Bottom,
             springs: Vec::new(),
             utilities: Vec::new(),
             leaving: Vec::new(),
@@ -522,6 +561,46 @@ impl DockUiState {
             pending_util_glide: Vec::new(),
             pending_sep_x: None,
             suppress_leaving_app: None,
+        }
+    }
+
+    pub const fn position(&self) -> DockPosition {
+        self.position
+    }
+
+    /// Switches which screen edge the Dock sits on (`Left`, `Bottom`, `Right`).
+    pub fn set_position(&mut self, position: DockPosition) {
+        if self.position != position {
+            self.position = position;
+            self.hover_pos = None;
+            self.hovered_index = None;
+            self.drag = None;
+            self.stack_drag = None;
+            self.initialized_width = false;
+        }
+    }
+
+    /// Calculates the physical canvas dimensions needed for the Dock at `position`, where
+    /// `max_extent` is the maximum screen width (Bottom) or maximum screen height (Left/Right).
+    pub fn required_canvas_size_for_position(
+        item_count: usize,
+        utility_count: usize,
+        separator_count: usize,
+        theme: &DockTheme,
+        max_extent: u32,
+        position: DockPosition,
+    ) -> (u32, u32) {
+        let (length, thickness) = Self::required_canvas_size_with_utilities(
+            item_count,
+            utility_count,
+            separator_count,
+            theme,
+            max_extent,
+        );
+        if position.is_vertical() {
+            (thickness, length)
+        } else {
+            (length, thickness)
         }
     }
 
@@ -726,8 +805,10 @@ impl DockUiState {
         let Some(item) = items.get(index) else {
             return false;
         };
+        let pointer = to_horiz_point(self.position, canvas_size, pointer);
         self.reconcile(items);
-        let current = self.build_scene(items, pinned_count, has_separator, theme, canvas_size);
+        let current =
+            self.build_scene_horizontal(items, pinned_count, has_separator, theme, canvas_size);
         let slot = current
             .icons
             .iter()
@@ -787,8 +868,10 @@ impl DockUiState {
             return false;
         }
         let stack_id = util.id.clone();
+        let pointer = to_horiz_point(self.position, canvas_size, pointer);
         self.reconcile(items);
-        let current = self.build_scene(items, pinned_count, has_separator, theme, canvas_size);
+        let current =
+            self.build_scene_horizontal(items, pinned_count, has_separator, theme, canvas_size);
         let slot = current
             .icons
             .iter()
@@ -835,6 +918,7 @@ impl DockUiState {
         theme: &DockTheme,
         canvas_size: (u32, u32),
     ) {
+        let pointer = to_horiz_point(self.position, canvas_size, pointer);
         if let Some(drag) = &mut self.drag {
             drag.pointer = pointer;
             self.update_targets(items, pinned_count, has_separator, theme, canvas_size);
@@ -978,7 +1062,8 @@ impl DockUiState {
         theme: &DockTheme,
         canvas_size: (u32, u32),
     ) {
-        let current = self.build_scene(items, pinned_count, has_separator, theme, canvas_size);
+        let current =
+            self.build_scene_horizontal(items, pinned_count, has_separator, theme, canvas_size);
         self.pending_glide.clear();
         self.pending_util_glide.clear();
         let base = theme.base_icon_size.max(1.0);
@@ -1005,7 +1090,7 @@ impl DockUiState {
             }
         }
         self.pending_sep_x = if has_separator {
-            current.separators.first().map(|(sx, _, _)| *sx)
+            current.separators.first().map(|r| r.center_x())
         } else {
             None
         };
@@ -1076,6 +1161,8 @@ impl DockUiState {
         theme: &DockTheme,
         canvas_size: (u32, u32),
     ) {
+        let raw_canvas_size = canvas_size;
+        let canvas_size = horiz_canvas(self.position, raw_canvas_size);
         let (canvas_width, canvas_height) = canvas_size;
         self.reconcile(items);
 
@@ -1238,7 +1325,10 @@ impl DockUiState {
         self.sep_offset_x.set_target(0.0);
 
         // Check whether hover lies within the active interactive band around the dock.
-        let active_hover_x = self.hover_pos.and_then(|(hx, hy)| {
+        let active_hover_x = self
+            .hover_pos
+            .map(|p| to_horiz_point(self.position, raw_canvas_size, p))
+            .and_then(|(hx, hy)| {
             let max_pill_half = (self.pill_width.value.max(rest_pill_w) * 0.5) + 18.0;
             let cx = canvas_width as f32 * 0.5;
             let top_band = pill_top - (theme.max_magnification - 1.0) * theme.base_icon_size - 16.0;
@@ -1785,8 +1875,63 @@ impl DockUiState {
         scene
     }
 
+    fn build_scene_horizontal(
+        &self,
+        items: &[DockItem],
+        pinned_count: usize,
+        has_separator: bool,
+        theme: &DockTheme,
+        canvas_size: (u32, u32),
+    ) -> DockRenderScene {
+        let mut scene = DockRenderScene::default();
+        self.update_scene_horizontal(
+            &mut scene,
+            items,
+            pinned_count,
+            has_separator,
+            theme,
+            horiz_canvas(self.position, canvas_size),
+        );
+        scene
+    }
+
     /// Updates an existing scene while retaining its icon layout storage.
     pub fn update_scene(
+        &self,
+        scene: &mut DockRenderScene,
+        items: &[DockItem],
+        pinned_count: usize,
+        has_separator: bool,
+        theme: &DockTheme,
+        canvas_size: (u32, u32),
+    ) {
+        let h_canvas = horiz_canvas(self.position, canvas_size);
+        self.update_scene_horizontal(scene, items, pinned_count, has_separator, theme, h_canvas);
+        if self.position.is_vertical() {
+            let pos = self.position;
+            scene.canvas_width = canvas_size.0;
+            scene.canvas_height = canvas_size.1;
+            scene.position = pos;
+            scene.pill_rect = from_horiz_rect(pos, canvas_size, scene.pill_rect);
+            if let Some(blob) = &mut scene.hover_blob {
+                let (cx, cy) = from_horiz_point(pos, canvas_size, (blob.center_x, blob.center_y));
+                blob.center_x = cx;
+                blob.center_y = cy;
+                std::mem::swap(&mut blob.half_w, &mut blob.half_h);
+            }
+            for sep in &mut scene.separators {
+                *sep = from_horiz_rect(pos, canvas_size, *sep);
+            }
+            for slot in &mut scene.icons {
+                slot.rect = from_horiz_rect(pos, canvas_size, slot.rect);
+                slot.dot_center = from_horiz_point(pos, canvas_size, slot.dot_center);
+            }
+        } else {
+            scene.position = DockPosition::Bottom;
+        }
+    }
+
+    fn update_scene_horizontal(
         &self,
         scene: &mut DockRenderScene,
         items: &[DockItem],
@@ -1913,7 +2058,11 @@ impl DockUiState {
             if Some(k) == first_unpinned && sep_w > 0.0 {
                 if sep_w >= 0.5 {
                     let sx = cur_x + sep_w * 0.5 + self.sep_offset_x.value;
-                    scene.separators.push((sx, pill_top + 11.0, pill_bottom - 11.0));
+                    let y0 = pill_top + 11.0;
+                    let y1 = pill_bottom - 11.0;
+                    scene
+                        .separators
+                        .push(RectF::new(sx - 1.5, y0, 3.0, (y1 - y0).max(1.0)));
                 }
                 cur_x += sep_w;
             }
@@ -2020,7 +2169,11 @@ impl DockUiState {
         if util_sep_w > 0.0 {
             if util_sep_w >= 0.5 {
                 let sx = cur_x + util_sep_w * 0.5;
-                scene.separators.push((sx, pill_top + 11.0, pill_bottom - 11.0));
+                let y0 = pill_top + 11.0;
+                let y1 = pill_bottom - 11.0;
+                scene
+                    .separators
+                    .push(RectF::new(sx - 1.5, y0, 3.0, (y1 - y0).max(1.0)));
             }
             cur_x += util_sep_w;
         }
@@ -2110,39 +2263,95 @@ impl DockUiState {
     /// the pointer thrown against the edge stays on the Dock, still magnifying, and a click
     /// there opens the icon above it.
     pub fn hit_test(scene: &DockRenderScene, x: f32, y: f32) -> HitResult {
-        let edge = (scene.canvas_height as f32).max(scene.pill_rect.bottom());
-        for slot in scene.icons.iter().filter(|slot| !slot.is_leaving()) {
-            let m = 3.0 + slot.press_inset;
-            let hit_rect = RectF::new(
-                slot.rect.x - m,
-                slot.rect.y - m,
-                slot.rect.width + 2.0 * m,
-                (edge - slot.rect.y).max(slot.rect.height) + m,
-            );
-            if hit_rect.contains(x, y) {
-                return match slot.utility_index {
-                    Some(u) => HitResult::Utility(u),
-                    None => HitResult::Item(slot.item_index),
-                };
+        match scene.position {
+            DockPosition::Bottom => {
+                let edge = (scene.canvas_height as f32).max(scene.pill_rect.bottom());
+                for slot in scene.icons.iter().filter(|slot| !slot.is_leaving()) {
+                    let m = 3.0 + slot.press_inset;
+                    let hit_rect = RectF::new(
+                        slot.rect.x - m,
+                        slot.rect.y - m,
+                        slot.rect.width + 2.0 * m,
+                        (edge - slot.rect.y).max(slot.rect.height) + m,
+                    );
+                    if hit_rect.contains(x, y) {
+                        return match slot.utility_index {
+                            Some(u) => HitResult::Utility(u),
+                            None => HitResult::Item(slot.item_index),
+                        };
+                    }
+                }
+                let pill = scene.pill_rect;
+                if RectF::new(pill.x, pill.y, pill.width, (edge - pill.y).max(pill.height))
+                    .contains(x, y)
+                {
+                    return HitResult::PillBackground;
+                }
             }
-        }
-        let pill = scene.pill_rect;
-        if RectF::new(pill.x, pill.y, pill.width, (edge - pill.y).max(pill.height)).contains(x, y) {
-            return HitResult::PillBackground;
+            DockPosition::Left => {
+                for slot in scene.icons.iter().filter(|slot| !slot.is_leaving()) {
+                    let m = 3.0 + slot.press_inset;
+                    let hit_rect = RectF::new(
+                        0.0,
+                        slot.rect.y - m,
+                        slot.rect.right() + m,
+                        slot.rect.height + 2.0 * m,
+                    );
+                    if hit_rect.contains(x, y) {
+                        return match slot.utility_index {
+                            Some(u) => HitResult::Utility(u),
+                            None => HitResult::Item(slot.item_index),
+                        };
+                    }
+                }
+                let pill = scene.pill_rect;
+                if RectF::new(0.0, pill.y, pill.right(), pill.height).contains(x, y) {
+                    return HitResult::PillBackground;
+                }
+            }
+            DockPosition::Right => {
+                let edge = (scene.canvas_width as f32).max(scene.pill_rect.right());
+                for slot in scene.icons.iter().filter(|slot| !slot.is_leaving()) {
+                    let m = 3.0 + slot.press_inset;
+                    let hit_rect = RectF::new(
+                        slot.rect.x - m,
+                        slot.rect.y - m,
+                        (edge - slot.rect.x).max(slot.rect.width) + m,
+                        slot.rect.height + 2.0 * m,
+                    );
+                    if hit_rect.contains(x, y) {
+                        return match slot.utility_index {
+                            Some(u) => HitResult::Utility(u),
+                            None => HitResult::Item(slot.item_index),
+                        };
+                    }
+                }
+                let pill = scene.pill_rect;
+                if RectF::new(pill.x, pill.y, (edge - pill.x).max(pill.width), pill.height)
+                    .contains(x, y)
+                {
+                    return HitResult::PillBackground;
+                }
+            }
         }
         HitResult::None
     }
 
-    /// Hit-tests a Dock still sliding in, drawn `below` canvas pixels under where it comes to
+    /// Hit-tests a Dock still sliding in, drawn `offset` canvas pixels off where it comes to
     /// rest. What is drawn under the point counts, and so does what will rest there: a click
     /// aimed at an icon's place acts at once, before the slide ends. An icon wins over the
     /// glass between icons.
-    pub fn hit_test_arriving(scene: &DockRenderScene, x: f32, y: f32, below: f32) -> HitResult {
+    pub fn hit_test_arriving(scene: &DockRenderScene, x: f32, y: f32, offset: f32) -> HitResult {
         let drawn = Self::hit_test(scene, x, y);
-        if below <= 0.0 || matches!(drawn, HitResult::Item(_) | HitResult::Utility(_)) {
+        if offset <= 0.0 || matches!(drawn, HitResult::Item(_) | HitResult::Utility(_)) {
             return drawn;
         }
-        match (drawn, Self::hit_test(scene, x, y + below)) {
+        let (rx, ry) = match scene.position {
+            DockPosition::Bottom => (x, y + offset),
+            DockPosition::Left => (x - offset, y),
+            DockPosition::Right => (x + offset, y),
+        };
+        match (drawn, Self::hit_test(scene, rx, ry)) {
             (_, HitResult::Item(idx)) => HitResult::Item(idx),
             (_, HitResult::Utility(idx)) => HitResult::Utility(idx),
             (HitResult::None, resting) => resting,
@@ -2228,25 +2437,40 @@ impl DockUiState {
 }
 
 impl DockRenderScene {
-    /// Moves everything drawn down by `dy` canvas pixels: the Dock sliding off its edge when it
-    /// hides. The tooltip goes (nothing is hovered on a Dock that leaves).
-    pub fn shift_down(&mut self, dy: f32) {
-        if dy == 0.0 {
-            return;
+    /// Moves everything drawn off the Dock's screen edge by `px` canvas pixels when it hides.
+    /// Returns the `(dx, dy)` pixel shift applied.
+    pub fn shift_off_edge(&mut self, px: f32) -> (f32, f32) {
+        if px == 0.0 {
+            return (0.0, 0.0);
         }
+        let (dx, dy) = match self.position {
+            DockPosition::Bottom => (0.0, px),
+            DockPosition::Left => (-px, 0.0),
+            DockPosition::Right => (px, 0.0),
+        };
+        self.pill_rect.x += dx;
         self.pill_rect.y += dy;
         if let Some(blob) = &mut self.hover_blob {
+            blob.center_x += dx;
             blob.center_y += dy;
         }
-        for (_, y0, y1) in &mut self.separators {
-            *y0 += dy;
-            *y1 += dy;
+        for sep in &mut self.separators {
+            sep.x += dx;
+            sep.y += dy;
         }
         for slot in &mut self.icons {
+            slot.rect.x += dx;
             slot.rect.y += dy;
+            slot.dot_center.0 += dx;
             slot.dot_center.1 += dy;
         }
         self.tooltip = None;
+        (dx, dy)
+    }
+
+    /// Moves everything drawn down by `dy` canvas pixels (convenience alias for Bottom Dock).
+    pub fn shift_down(&mut self, dy: f32) {
+        let _ = self.shift_off_edge(dy);
     }
 
     /// Everything the Dock draws, in canvas pixels: its glass, every icon (a magnified or a
@@ -2270,14 +2494,34 @@ impl DockRenderScene {
             .unwrap_or_default()
     }
 
-    /// How far `shift_down` must move the Dock for all of it to be out of its canvas.
+    /// How far `shift_off_edge` must move the Dock for all of it to be out of its canvas.
     pub fn slide_travel(&self) -> f32 {
-        let top = self
-            .icons
-            .iter()
-            .map(|slot| slot.rect.y)
-            .fold(self.pill_rect.y, f32::min);
-        (self.canvas_height as f32 - top).max(0.0)
+        match self.position {
+            DockPosition::Bottom => {
+                let top = self
+                    .icons
+                    .iter()
+                    .map(|slot| slot.rect.y)
+                    .fold(self.pill_rect.y, f32::min);
+                (self.canvas_height as f32 - top).max(0.0)
+            }
+            DockPosition::Left => {
+                let right = self
+                    .icons
+                    .iter()
+                    .map(|slot| slot.rect.right())
+                    .fold(self.pill_rect.right(), f32::max);
+                right.max(0.0)
+            }
+            DockPosition::Right => {
+                let left = self
+                    .icons
+                    .iter()
+                    .map(|slot| slot.rect.x)
+                    .fold(self.pill_rect.x, f32::min);
+                (self.canvas_width as f32 - left).max(0.0)
+            }
+        }
     }
 }
 
@@ -2310,8 +2554,8 @@ mod tests {
             assert!(moved(a.rect.y, b.rect.y) && moved(a.dot_center.1, b.dot_center.1));
             assert_eq!((a.rect.x, a.rect.width), (b.rect.x, b.rect.width));
         }
-        for (&(x0, a0, a1), &(x1, b0, b1)) in rest.separators.iter().zip(&gone.separators) {
-            assert!(x0 == x1 && moved(a0, b0) && moved(a1, b1));
+        for (a, b) in rest.separators.iter().zip(&gone.separators) {
+            assert!(a.x == b.x && moved(a.y, b.y) && (a.height - b.height).abs() < 1e-3);
         }
         let mut still = rest.clone();
         still.shift_down(0.0);
@@ -3030,7 +3274,7 @@ mod tests {
         settle(&mut ui, &model, &theme, size, 180);
         let with_running = scene(&ui, &model, &theme, size);
         assert_eq!(with_running.separators.len(), 2);
-        assert!(with_running.separators[0].0 < with_running.separators[1].0);
+        assert!(with_running.separators[0].x < with_running.separators[1].x);
 
         // External file drag over Trash swells it and settles back to 0% idle on leave.
         ui.set_drop_hover_utility(Some(0));
@@ -3310,6 +3554,72 @@ mod motion_dump {
         }
         assert!(min_y < rest_y - 4.0, "attention bounce must lift the icon");
         assert!(!ui.is_animating(), "attention bounce must settle back to 0% idle");
+    }
+
+    #[test]
+    fn left_and_right_dock_positions_layout_vertically_hit_edge_and_slide_off_edge() {
+        let model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let theme = DockTheme::light();
+        for pos in [DockPosition::Left, DockPosition::Right] {
+            let mut ui = DockUiState::new();
+            ui.set_position(pos);
+            let canvas = DockUiState::required_canvas_size_for_position(
+                model.items().len(),
+                model.utilities().len(),
+                1,
+                &theme,
+                1080,
+                pos,
+            );
+            assert!(canvas.1 > canvas.0, "{pos:?} canvas must be taller than wide");
+            for _ in 0..90 {
+                ui.step(
+                    1.0 / 60.0,
+                    model.items(),
+                    model.pinned_count(),
+                    model.has_separator(),
+                    &theme,
+                    canvas,
+                );
+            }
+            let rest = ui.build_scene(
+                model.items(),
+                model.pinned_count(),
+                model.has_separator(),
+                &theme,
+                canvas,
+            );
+            assert_eq!(rest.position, pos);
+            assert!(rest.pill_rect.height > rest.pill_rect.width);
+            assert!(rest.icons.len() >= 2);
+            assert!(
+                rest.icons[1].rect.y > rest.icons[0].rect.y,
+                "{pos:?} icons stack top-to-bottom"
+            );
+
+            // Throwing pointer flush against the outer screen edge hits the icon beside it.
+            let edge_x = if pos == DockPosition::Left {
+                0.0
+            } else {
+                canvas.0 as f32 - 0.5
+            };
+            assert_eq!(
+                DockUiState::hit_test(&rest, edge_x, rest.icons[0].rect.center_y()),
+                HitResult::Item(0)
+            );
+
+            // Sliding off-edge pushes the pill completely past the left or right edge.
+            let travel = rest.slide_travel();
+            assert!(travel > rest.pill_rect.width);
+            let mut gone = rest.clone();
+            let (dx, dy) = gone.shift_off_edge(travel);
+            assert_eq!(dy, 0.0);
+            if pos == DockPosition::Left {
+                assert!(dx < 0.0 && gone.pill_rect.right() <= 0.5);
+            } else {
+                assert!(dx > 0.0 && gone.pill_rect.x >= canvas.0 as f32 - 0.5);
+            }
+        }
     }
 
     /// `cargo test -p shell-ui motion_dump -- --ignored --nocapture` prints a launching
