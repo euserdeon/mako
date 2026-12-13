@@ -829,7 +829,12 @@ mod windows_app {
         fn refresh_windows(&mut self) -> bool {
             let windows = self.my_windows();
             let shell_pid = self.shell_pid;
-            self.update_model(|model| model.sync_windows(&windows, shell_pid))
+            let recents_before = self.model.recent_apps().to_vec();
+            let changed = self.update_model(|model| model.sync_windows(&windows, shell_pid));
+            if self.is_main() && self.model.recent_apps() != recents_before.as_slice() {
+                self.settings_save_after = Some(Instant::now() + Duration::from_millis(450));
+            }
+            changed
         }
 
         /// Shows a new row: animates it and draws it.
@@ -2399,6 +2404,14 @@ mod windows_app {
             if previous_dock.displays != dock.displays {
                 self.reconcile_other_docks(window);
             }
+            if previous_dock.show_recents != dock.show_recents {
+                let windows = self.my_windows();
+                let shell_pid = self.shell_pid;
+                if self.update_model(|m| m.set_show_recents(dock.show_recents, &windows, shell_pid))
+                {
+                    self.show_row_change(window);
+                }
+            }
             if (previous_dock.displays, previous_dock.apps_scope)
                 != (dock.displays, dock.apps_scope)
                 && self.refresh_windows()
@@ -3461,6 +3474,9 @@ mod windows_app {
                     let item_state = hit_idx
                         .and_then(|i| self.model.items().get(i))
                         .map(|it| (it.pinned, it.is_running()));
+                    let item_is_recent = hit_idx
+                        .and_then(|i| self.model.items().get(i))
+                        .is_some_and(|it| it.is_recent);
                     let item_windows: Vec<ContextMenuWindowEntry> = hit_idx
                         .and_then(|i| self.model.items().get(i))
                         .map(|it| {
@@ -3538,6 +3554,7 @@ mod windows_app {
                     let menu_stack_id = stack_state.as_ref().map(|s| s.id.clone());
                     let menu_state = ContextMenuState {
                         item_state,
+                        item_is_recent,
                         item_windows,
                         trash_state,
                         stack_state,
@@ -3637,6 +3654,35 @@ mod windows_app {
                                 for win_id in windows {
                                     self.close_window(win_id);
                                 }
+                            }
+                        }
+                        ContextMenuAction::OpenItem => {
+                            if let Some(idx) = hit_idx
+                                && let Some(item) = self.model.items().get(idx).cloned()
+                                && !item.exec.trim().is_empty()
+                            {
+                                if self.appearance.dock.animate_launch {
+                                    self.ui.start_launch_bounce(idx);
+                                    self.wake_animation(window);
+                                }
+                                spawn_launch_app(
+                                    item.exec,
+                                    item.args,
+                                    DockLaunchTrace::begin(),
+                                    window.focus_return(),
+                                );
+                            }
+                        }
+                        ContextMenuAction::RemoveRecent => {
+                            if let Some(idx) = hit_idx
+                                && let Some(app_id) =
+                                    self.model.items().get(idx).map(|i| i.app_id.clone())
+                                && self.update_model(|m| m.remove_recent(&app_id))
+                            {
+                                if self.is_main() {
+                                    self.save_config();
+                                }
+                                self.show_row_change(window);
                             }
                         }
                         ContextMenuAction::PinItem => {

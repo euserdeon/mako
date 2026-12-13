@@ -33,7 +33,8 @@ pub use calendar::{
 pub use display::{DockAppsScope, DockDisplays, dock_anchor};
 pub use dock::{
     DockCommand, DockConfig, DockItem, DockModel, DockUtilityItem, DockUtilityKind,
-    MAX_DOCK_MENU_WINDOWS, PinnedApp, TRASH_UTILITY_ID, format_dock_window_label,
+    MAX_DOCK_MENU_WINDOWS, MAX_RECENT_DOCK_APPS, PinnedApp, TRASH_UTILITY_ID,
+    format_dock_window_label,
 };
 pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInput};
 pub use error::CoreError;

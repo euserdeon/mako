@@ -146,7 +146,6 @@ pub(super) enum Unavailable {
     TitleBarZoom,
     TitleBarMinimize,
     MinimizeIntoIcon,
-    Recents,
 }
 
 impl Unavailable {
@@ -157,7 +156,7 @@ impl Unavailable {
 
     /// Whether the option is drawn as a switch (the rest are choices in a list).
     pub const fn is_switch(self) -> bool {
-        matches!(self, Self::MinimizeIntoIcon | Self::Recents)
+        matches!(self, Self::MinimizeIntoIcon)
     }
 }
 
@@ -203,6 +202,8 @@ pub(super) enum Control {
     Minimize(MinimizeEffect),
     ToggleLaunchBounce,
     ToggleIndicators,
+    /// Desktop & Dock → `Show suggested and recent apps in Dock`.
+    ToggleRecents,
     Unavailable(Unavailable),
     /// `Automatically hide the Dock` (macOS: "Automatically hide and show the Dock").
     DockHide(DockHideMode),
@@ -263,6 +264,7 @@ impl Control {
             Self::ToggleWindowTiling => (dock.show_window_tiling, false),
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
+            Self::ToggleRecents => (dock.show_recents, false),
             Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
             _ => return None,
         })
@@ -934,11 +936,7 @@ impl Layout {
             for (control, label, subtitle) in [
                 (Control::ToggleLaunchBounce, t.animate_opening, ""),
                 (Control::ToggleIndicators, t.show_indicators, ""),
-                (
-                    Control::Unavailable(Unavailable::Recents),
-                    t.show_recents,
-                    t.unavailable,
-                ),
+                (Control::ToggleRecents, t.show_recents, ""),
             ] {
                 add_toggle(control, label, subtitle, &mut y);
             }
@@ -1704,6 +1702,7 @@ mod tests {
                 Control::Popup(Popup::DockApps),
                 Control::ToggleLaunchBounce,
                 Control::ToggleIndicators,
+                Control::ToggleRecents,
                 Control::ToggleAnimations,
                 Control::ToggleTopScale,
                 Control::ToggleSystemHud,
@@ -1750,8 +1749,8 @@ mod tests {
             }
             assert_eq!(
                 dock.toggles.iter().filter(|row| !row.enabled).count(),
-                2,
-                "minimize into icon and recents"
+                1,
+                "only minimize into icon remains unavailable"
             );
             // Auto-hide sits where macOS has it: after minimizing into the icon, before the
             // launch animation.

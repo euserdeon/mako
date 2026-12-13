@@ -200,6 +200,7 @@ pub const SHELL: UiStrings = UiStrings {
     dock_menu_autostart: "Start at Login",
     dock_menu_pin: "Pin to Dock",
     dock_menu_unpin: "Remove from Dock",
+    dock_menu_remove_recent: "Remove from Recents",
     dock_menu_show: "Show",
     dock_menu_show_all_windows: "Show All Windows",
     dock_menu_minimize_all: "Minimize All Windows",

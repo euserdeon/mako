@@ -666,6 +666,7 @@ pub struct UiStrings {
     pub dock_menu_autostart: &'static str,
     pub dock_menu_pin: &'static str,
     pub dock_menu_unpin: &'static str,
+    pub dock_menu_remove_recent: &'static str,
     pub dock_menu_show: &'static str,
     pub dock_menu_show_all_windows: &'static str,
     pub dock_menu_minimize_all: &'static str,
