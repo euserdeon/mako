@@ -21,6 +21,7 @@ pub mod window;
 
 pub mod appearance;
 pub mod calendar;
+pub mod clipboard;
 pub mod converter;
 
 pub use appearance::{
@@ -30,6 +31,9 @@ pub use appearance::{
 pub use calendar::{
     DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES, MenuBarLiveKind, MenuBarLivePill,
     compute_menu_bar_live_pill,
+};
+pub use clipboard::{
+    ClipboardEntry, ClipboardHistory, MAX_CLIPBOARD_ENTRY_BYTES, MAX_CLIPBOARD_HISTORY,
 };
 pub use converter::{ConversionResult, evaluate_conversion};
 pub use display::{DockAppsScope, DockDisplays, DockPosition, dock_anchor, dock_anchor_for};

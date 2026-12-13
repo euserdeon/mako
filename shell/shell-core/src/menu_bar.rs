@@ -97,6 +97,9 @@ pub struct MenuBarConfig {
     /// Enable quick actions, timers, alarms, and Calendar search inside Spotlight.
     #[serde(default = "default_true")]
     pub spotlight_quick_actions: bool,
+    /// Record copied text snippets in memory so Spotlight can search clipboard history.
+    #[serde(default = "default_true")]
+    pub spotlight_clipboard_history: bool,
 }
 
 const fn default_true() -> bool {
@@ -118,6 +121,7 @@ impl Default for MenuBarConfig {
             show_live_timer: true,
             show_next_event: MenuBarEventMode::Upcoming,
             spotlight_quick_actions: true,
+            spotlight_clipboard_history: true,
         }
     }
 }
@@ -632,6 +636,7 @@ pub enum SpotlightItemKind {
     Calculator,
     Converter,
     OpenWindow,
+    Clipboard,
     Timer,
     Alarm,
     CalendarEvent,
@@ -1141,11 +1146,13 @@ mod tests {
         assert!(legacy.show_live_timer);
         assert_eq!(legacy.show_next_event, MenuBarEventMode::Upcoming);
         assert!(legacy.spotlight_quick_actions);
+        assert!(legacy.spotlight_clipboard_history);
 
         let custom = MenuBarConfig {
             show_live_timer: false,
             show_next_event: MenuBarEventMode::Soon,
             spotlight_quick_actions: false,
+            spotlight_clipboard_history: false,
             ..MenuBarConfig::default()
         };
         let encoded = serde_json::to_string(&custom).unwrap();

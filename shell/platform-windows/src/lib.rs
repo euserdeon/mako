@@ -13,6 +13,8 @@ pub mod appbar;
 #[cfg(windows)]
 mod calendar;
 #[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
 mod comp_backdrop;
 #[cfg(windows)]
 pub mod dcomp;
@@ -129,6 +131,8 @@ pub use app_window::{
 };
 #[cfg(windows)]
 pub use appbar::{AppBarEdge, AppBarNotice, Win32AppBarHost};
+#[cfg(windows)]
+pub use clipboard::ClipboardHistoryService;
 #[cfg(windows)]
 pub use calendar::{default_calendar_data_path, run_calendar_app};
 #[cfg(windows)]

@@ -208,6 +208,7 @@ pub enum TopBarEffect {
     OpenFinderAt(PathBuf),
     LaunchTarget(String),
     EmptyTrash,
+    ClearClipboardHistory,
     QuitMako,
 }
 
@@ -897,6 +898,7 @@ fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEf
             TopBarEffect::None
         }
         SpotlightAction::EmptyTrash => TopBarEffect::EmptyTrash,
+        SpotlightAction::ClearClipboardHistory => TopBarEffect::ClearClipboardHistory,
         SpotlightAction::LockScreen => {
             lock_workstation();
             TopBarEffect::None
