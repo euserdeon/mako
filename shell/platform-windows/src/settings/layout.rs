@@ -3,7 +3,7 @@ use shell_core::i18n::SettingsStrings;
 use shell_core::{
     AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
     DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme, Language,
-    LanguagePreference, TrayDisplayMode,
+    LanguagePreference, MenuBarEventMode, TrayDisplayMode,
 };
 use shell_ui::RectF;
 
@@ -175,6 +175,7 @@ pub(super) enum Popup {
     MenuBarBattery,
     MenuBarTray,
     MenuBarClock,
+    MenuBarNextEvent,
     Language,
 }
 
@@ -219,10 +220,16 @@ pub(super) enum Control {
     MenuBarTray(TrayDisplayMode),
     /// Menu Bar → `Clock`: Windows' own format (`None`), or 24-hour (`Some(true)`) / 12-hour.
     MenuBarClock(Option<bool>),
+    /// Menu Bar → `Show active timer` live countdown pill.
+    MenuBarLiveTimer,
+    /// Menu Bar → `Show next event` lookahead mode.
+    MenuBarNextEvent(MenuBarEventMode),
     /// General → the language all of Mako speaks.
     Language(LanguagePreference),
     /// Menu Bar → Spotlight on Alt+Space.
     SpotlightHotkey,
+    /// Menu Bar → Spotlight quick actions, timers, alarms and Calendar search.
+    SpotlightQuickActions,
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
@@ -242,7 +249,9 @@ impl Control {
                 bar.show_battery_percentage,
                 !bar.enabled || bar.show_battery == BatteryDisplayMode::Never,
             ),
+            Self::MenuBarLiveTimer => (bar.show_live_timer, !bar.enabled),
             Self::SpotlightHotkey => (bar.search_hotkey_enabled, false),
+            Self::SpotlightQuickActions => (bar.spotlight_quick_actions, false),
             Self::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
             Self::ToggleSystemHud => (dock.show_system_hud, false),
             Self::ToggleWindowSwitcher => (dock.show_window_switcher, false),
@@ -269,6 +278,7 @@ impl Control {
             Self::MenuBarBattery(mode) => bar.show_battery == mode,
             Self::MenuBarTray(mode) => bar.show_tray == mode,
             Self::MenuBarClock(format) => bar.clock_24h == format,
+            Self::MenuBarNextEvent(mode) => bar.show_next_event == mode,
             Self::Language(language) => bar.language == language,
             _ => false,
         }
@@ -372,7 +382,8 @@ impl PopupRow {
                 | Popup::MenuBarDisplays
                 | Popup::MenuBarBattery
                 | Popup::MenuBarTray
-                | Popup::MenuBarClock => !appearance.menu_bar.enabled,
+                | Popup::MenuBarClock
+                | Popup::MenuBarNextEvent => !appearance.menu_bar.enabled,
                 _ => false,
             }
     }
@@ -1146,6 +1157,35 @@ impl Layout {
             );
             popups.push(row);
             y = bottom;
+            toggle(
+                Control::MenuBarLiveTimer,
+                t.show_live_timer,
+                t.show_live_timer_hint,
+                true,
+                &mut y,
+            );
+            let (row, bottom) = popup_row(
+                Popup::MenuBarNextEvent,
+                t.show_next_event,
+                &[
+                    (
+                        Control::MenuBarNextEvent(MenuBarEventMode::Upcoming),
+                        t.event_within_2h,
+                    ),
+                    (
+                        Control::MenuBarNextEvent(MenuBarEventMode::Soon),
+                        t.event_within_15m,
+                    ),
+                    (Control::MenuBarNextEvent(MenuBarEventMode::Never), t.never),
+                ],
+                inner_x,
+                y,
+                inner_w,
+                true,
+                true,
+            );
+            popups.push(row);
+            y = bottom;
             y += 6.0;
             cards.push((
                 CardKind::MenuBarControls,
@@ -1161,6 +1201,13 @@ impl Layout {
                 t.open_spotlight,
                 t.open_spotlight_hint,
                 false,
+                &mut y,
+            );
+            toggle(
+                Control::SpotlightQuickActions,
+                t.spotlight_quick_actions,
+                t.spotlight_quick_actions_hint,
+                true,
                 &mut y,
             );
             y += 6.0;
@@ -1918,6 +1965,14 @@ mod tests {
             Some((true, false))
         );
         assert_eq!(
+            Control::SpotlightQuickActions.toggle_state(&appearance),
+            Some((true, false))
+        );
+        assert_eq!(
+            Control::MenuBarLiveTimer.toggle_state(&appearance),
+            Some((true, false))
+        );
+        assert_eq!(
             Control::MenuBarBatteryPercentage.toggle_state(&appearance),
             Some((false, false))
         );
@@ -1937,8 +1992,21 @@ mod tests {
             Control::MenuBarBatteryPercentage.toggle_state(&appearance),
             Some((false, true))
         );
+        assert_eq!(
+            Control::MenuBarLiveTimer.toggle_state(&appearance),
+            Some((true, true))
+        );
+        // Spotlight quick actions remain usable via Alt+Space even with the menu bar hidden.
+        assert_eq!(
+            Control::SpotlightQuickActions.toggle_state(&appearance),
+            Some((true, false))
+        );
         // Choices are not switches.
         assert_eq!(Control::MenuBarClock(None).toggle_state(&appearance), None);
+        assert_eq!(
+            Control::MenuBarNextEvent(MenuBarEventMode::Upcoming).toggle_state(&appearance),
+            None
+        );
     }
 
     #[test]

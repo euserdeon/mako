@@ -750,10 +750,18 @@ impl SettingsApp {
             }
             Control::MenuBarTray(mode) => appearance.menu_bar.show_tray = mode,
             Control::MenuBarClock(format) => appearance.menu_bar.clock_24h = format,
+            Control::MenuBarLiveTimer => {
+                appearance.menu_bar.show_live_timer = !appearance.menu_bar.show_live_timer;
+            }
+            Control::MenuBarNextEvent(mode) => appearance.menu_bar.show_next_event = mode,
             Control::Language(language) => appearance.menu_bar.language = language,
             Control::SpotlightHotkey => {
                 appearance.menu_bar.search_hotkey_enabled =
                     !appearance.menu_bar.search_hotkey_enabled;
+            }
+            Control::SpotlightQuickActions => {
+                appearance.menu_bar.spotlight_quick_actions =
+                    !appearance.menu_bar.spotlight_quick_actions;
             }
         });
     }
@@ -1689,6 +1697,22 @@ mod tests {
                 Page::MenuBar,
             ),
             (
+                "menubar-live-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                900.0,
+                false,
+                Page::MenuBar,
+            ),
+            (
+                "menubar-live-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                900.0,
+                false,
+                Page::MenuBar,
+            ),
+            (
                 "dark-scrolled",
                 shell_core::InterfaceTheme::Dark,
                 1.0,
@@ -1745,12 +1769,16 @@ mod tests {
             // switch and live history on the toolbar pill.
             let dock_motion = sliding && page == Page::DesktopDock;
             let dock_overlays = name.starts_with("dock-overlays-");
+            let menubar_live = name.starts_with("menubar-live-");
             if dock_motion {
                 appearance.dock.animate_launch = false;
                 appearance.dock.hide_mode = shell_core::DockHideMode::WhenCovered;
             }
             if dock_overlays {
                 appearance.dock.show_system_hud = false;
+            }
+            if menubar_live {
+                appearance.menu_bar.show_next_event = shell_core::MenuBarEventMode::Soon;
             }
             scene.fit_popups(&mut layout, &appearance);
             let list = name.contains("-list").then(|| {
@@ -1771,6 +1799,8 @@ mod tests {
                 // The button under the pointer, and the one with the keyboard.
                 keyboard_focus: if dock_overlays {
                     Some(Control::ToggleWindowSwitcher)
+                } else if menubar_live {
+                    Some(Control::SpotlightQuickActions)
                 } else {
                     name.ends_with("list-light")
                         .then_some(Control::Popup(Popup::DockDisplays))
@@ -1796,6 +1826,13 @@ mod tests {
                         morph: 1.0,
                         stretch: 0.12,
                     })
+                } else if menubar_live {
+                    Some(SwitchMotion {
+                        control: Control::SpotlightQuickActions,
+                        position: 0.55,
+                        morph: 1.0,
+                        stretch: 0.12,
+                    })
                 } else {
                     None
                 },
@@ -1803,6 +1840,8 @@ mod tests {
                     Some(Control::ToggleLaunchBounce)
                 } else if dock_overlays {
                     Some(Control::ToggleSystemHud)
+                } else if menubar_live {
+                    Some(Control::MenuBarLiveTimer)
                 } else {
                     None
                 },
@@ -2371,5 +2410,48 @@ mod tests {
         app.go(NavButton::Forward);
         assert_eq!(app.page, Page::MenuBar);
         assert!(!app.view.nav.can_forward);
+    }
+
+    #[test]
+    fn toggling_live_timer_and_spotlight_actions_animates_and_settles_to_idle() {
+        let mut app = offscreen_app(Page::MenuBar);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial");
+        assert!(app.view.appearance.menu_bar.show_live_timer);
+        assert_eq!(
+            app.view.appearance.menu_bar.show_next_event,
+            shell_core::MenuBarEventMode::Upcoming
+        );
+        assert!(app.view.appearance.menu_bar.spotlight_quick_actions);
+
+        // Scroll to the lower half of the Menu Bar pane so the live controls are in view.
+        app.scroll_goal = app.layout.max_scroll;
+        app.update_layout(app.scroll_goal);
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "scrolled");
+
+        app.activate(Control::MenuBarLiveTimer);
+        assert!(!app.view.appearance.menu_bar.show_live_timer);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle live timer");
+        assert!(share < 0.25, "toggling live timer drew {share} of the window");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        app.activate(Control::MenuBarNextEvent(shell_core::MenuBarEventMode::Soon));
+        assert_eq!(
+            app.view.appearance.menu_bar.show_next_event,
+            shell_core::MenuBarEventMode::Soon
+        );
+
+        app.activate(Control::SpotlightQuickActions);
+        assert!(!app.view.appearance.menu_bar.spotlight_quick_actions);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle spotlight quick actions");
+        assert!(
+            share < 0.25,
+            "toggling spotlight quick actions drew {share} of the window"
+        );
+        assert!(!app.needs_frame(false), "settled to 0% idle");
     }
 }

@@ -46,10 +46,10 @@ pub use i18n::{
 pub use menu_bar::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus, CalendarCell,
     CalendarMonth, ControlCenterState, MAX_PINNED_TRAY_BAR_ICONS, MediaPlaybackState,
-    MenuBarConfig, NetworkKind, NetworkStatus, PowerMode, SpotlightItem, SpotlightItemKind,
-    TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayDisplayMode, TrayIconEntry, WifiNetwork,
-    evaluate_calculator_expr, format_calendar_heading, format_menu_bar_clock,
-    format_remaining_time, fuzzy_score, is_builtin_windows_tray_exe,
+    MenuBarConfig, MenuBarEventMode, NetworkKind, NetworkStatus, PowerMode, SpotlightItem,
+    SpotlightItemKind, TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayDisplayMode,
+    TrayIconEntry, WifiNetwork, evaluate_calculator_expr, format_calendar_heading,
+    format_menu_bar_clock, format_remaining_time, fuzzy_score, is_builtin_windows_tray_exe,
     is_builtin_windows_tray_item, normalize_tray_pin_key, sanitize_tray_tooltip,
     select_pinned_tray_items,
 };
