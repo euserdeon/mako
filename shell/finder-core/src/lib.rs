@@ -12,6 +12,7 @@ pub mod sort;
 pub mod state;
 pub mod tags;
 pub mod theme;
+pub mod undo;
 
 pub use config::FinderConfig;
 pub use format::{
@@ -30,3 +31,7 @@ pub use state::{
 };
 pub use tags::{TagColor, TagStore};
 pub use theme::{FinderTheme, FinderThemeMode};
+pub use undo::{
+    BatchRenameField, BatchRenameMode, BatchRenamePlan, BatchRenamePosition, BatchRenameState,
+    MAX_UNDO_HISTORY, UndoAction, UndoStack, compute_duplicate_name, split_stem_ext,
+};

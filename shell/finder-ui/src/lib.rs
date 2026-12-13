@@ -11,12 +11,12 @@ pub use controller::{
     ContextMenuKind, DirtyRegion, FinderController, FinderEffect, KeyCode, Modifiers, MouseButton,
     UiInput,
 };
-pub use hit_test::{FinderHitTarget, TrafficLightKind, hit_test};
+pub use hit_test::{FinderHitTarget, InspectorActionKind, TrafficLightKind, hit_test};
 pub use layout::{
-    ColumnHeaderLayout, FinderLayout, GoToFolderLayout, IconCellLayout, ListRowLayout,
-    MillerColumnLayout, MillerInspectorLayout, PathBarSegmentLayout, QuickLookLayout,
-    SidebarItemLayout, SidebarSectionLayout, TabItemLayout, ToolbarLayout, TrafficLightsLayout,
-    visible_index_range,
+    BatchRenameLayout, ColumnHeaderLayout, FinderLayout, GoToFolderLayout, IconCellLayout,
+    ListRowLayout, MillerColumnLayout, MillerInspectorLayout, PathBarSegmentLayout,
+    PreviewInspectorLayout, QuickLookLayout, SidebarItemLayout, SidebarSectionLayout,
+    TabItemLayout, ToolbarLayout, TrafficLightsLayout, visible_index_range,
 };
 pub use mako_chrome::{ChromeHitTarget, ChromeLayout, WindowChromeState};
 pub use scroll::SmoothScroller;

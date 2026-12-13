@@ -16,6 +16,7 @@ use crate::model::{
 use crate::sort::sort_entries;
 use crate::tags::{TagColor, TagStore};
 use crate::theme::{FinderTheme, FinderThemeMode};
+use crate::undo::{BatchRenameState, UndoStack};
 
 /// Multi-selection state supporting single-click, Ctrl-toggle, Shift-range, and Ctrl+A.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -267,6 +268,11 @@ pub enum QuickLookContent {
         bitmap: IconBitmap,
         natural_width: u32,
         natural_height: u32,
+    },
+    PdfPage {
+        bitmap: IconBitmap,
+        page_index: u32,
+        page_count: u32,
     },
     Text {
         lines: Vec<String>,
@@ -1052,7 +1058,9 @@ pub struct FinderModel {
     /// Per-drive live connection status keyed by normalized uppercase root (e.g. `"P:\\"`).
     pub drive_states: HashMap<String, DriveConnectionState>,
     pub tag_store: TagStore,
+    pub undo_stack: UndoStack,
     pub rename: Option<RenameState>,
+    pub batch_rename: Option<BatchRenameState>,
     pub quick_look: Option<QuickLookState>,
     pub go_to_folder: Option<GoToFolderState>,
     pub drag: Option<DragState>,
@@ -1084,7 +1092,9 @@ impl FinderModel {
             drives: Vec::new(),
             drive_states: HashMap::new(),
             tag_store,
+            undo_stack: UndoStack::new(),
             rename: None,
+            batch_rename: None,
             quick_look: None,
             go_to_folder: None,
             drag: None,
@@ -1207,6 +1217,25 @@ impl FinderModel {
                     });
                 }
                 _ => {}
+            }
+        }
+
+        // Custom user-pinned folders in Favorites (deduplicated case-insensitively).
+        for pin in &self.config.pinned_favorites {
+            let pin_key = normalize_fav_key(pin);
+            let already = favorites.iter().any(|it| {
+                it.location
+                    .as_dir_path()
+                    .is_some_and(|p| normalize_fav_key(p) == pin_key)
+            });
+            if !already {
+                let label = crate::model::directory_display_title(pin);
+                favorites.push(SidebarItem {
+                    id: format!("fav:pin:{pin_key}"),
+                    label,
+                    icon: SidebarIconKind::Documents,
+                    location: FinderLocation::Directory(pin.clone()),
+                });
             }
         }
 
@@ -1348,6 +1377,38 @@ impl FinderModel {
             .values()
             .any(|s| matches!(s, DriveConnectionState::Connecting))
     }
+
+    pub fn is_pinned_favorite(&self, path: &Path) -> bool {
+        let key = normalize_fav_key(path);
+        self.config
+            .pinned_favorites
+            .iter()
+            .any(|p| normalize_fav_key(p) == key)
+    }
+
+    pub fn pin_favorite(&mut self, path: PathBuf) -> bool {
+        if self.is_pinned_favorite(&path) {
+            return false;
+        }
+        self.config.pinned_favorites.push(path);
+        true
+    }
+
+    pub fn unpin_favorite(&mut self, path: &Path) -> bool {
+        let key = normalize_fav_key(path);
+        let before = self.config.pinned_favorites.len();
+        self.config
+            .pinned_favorites
+            .retain(|p| normalize_fav_key(p) != key);
+        self.config.pinned_favorites.len() != before
+    }
+}
+
+fn normalize_fav_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 #[cfg(test)]

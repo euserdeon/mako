@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use finder_core::{
-    DragState, DriveConnectionState, DropTarget, FileEntry, FinderLocation, FinderModel,
-    GoToFolderState, QuickLookContent, QuickLookState, RenameState, TagColor, ViewMode,
-    path_breadcrumbs,
+    BatchRenameField, BatchRenameState, DragState, DriveConnectionState, DropTarget, FileEntry,
+    FinderLocation, FinderModel, GoToFolderState, QuickLookContent, QuickLookState, RenameState,
+    TagColor, UndoAction, ViewMode, path_breadcrumbs,
 };
 use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
@@ -18,7 +18,7 @@ use mako_ui::widgets::sidebar::{SidebarMotion, SidebarPhysics, SidebarRows};
 use shell_core::i18n::{fill, finder_strings};
 use shell_ui::RectF;
 
-use crate::hit_test::{FinderHitTarget, hit_test};
+use crate::hit_test::{FinderHitTarget, InspectorActionKind, hit_test};
 use crate::layout::FinderLayout;
 use crate::scroll::SmoothScroller;
 
@@ -168,6 +168,9 @@ pub enum ContextMenuKind {
     PathBarSegment {
         dir: PathBuf,
     },
+    SidebarFavorite {
+        path: PathBuf,
+    },
 }
 
 /// Asynchronous OS/worker effects emitted by `FinderController`.
@@ -190,6 +193,14 @@ pub enum FinderEffect {
         from: PathBuf,
         new_name: String,
     },
+    BatchRename {
+        pairs: Vec<(PathBuf, String)>,
+    },
+    DuplicateItems {
+        sources: Vec<PathBuf>,
+    },
+    PerformUndo(UndoAction),
+    PerformRedo(UndoAction),
     CopyToClipboard(Vec<PathBuf>),
     CutToClipboard(Vec<PathBuf>),
     PasteFromClipboard {
@@ -211,6 +222,10 @@ pub enum FinderEffect {
         query: String,
     },
     LoadQuickLook(FileEntry),
+    LoadQuickLookPdfPage {
+        path: PathBuf,
+        page_index: u32,
+    },
     QueryPathCompletions {
         input: String,
     },
@@ -718,7 +733,10 @@ impl FinderController {
             FinderHitTarget::SidebarResizeHandle
             | FinderHitTarget::ListColumnDivider(_)
             | FinderHitTarget::MillerColumnDivider(_) => CursorShape::ResizeEw,
-            FinderHitTarget::ToolbarSearch | FinderHitTarget::GoToFolderInput => CursorShape::Text,
+            FinderHitTarget::ToolbarSearch
+            | FinderHitTarget::GoToFolderInput
+            | FinderHitTarget::BatchRenamePrimaryInput
+            | FinderHitTarget::BatchRenameSecondaryInput => CursorShape::Text,
             _ => CursorShape::Arrow,
         };
 
@@ -814,6 +832,38 @@ impl FinderController {
 
         // Left button
         match hit {
+            FinderHitTarget::BatchRenameScrim | FinderHitTarget::BatchRenameCancel => {
+                self.close_batch_rename();
+            }
+            FinderHitTarget::BatchRenameConfirm => {
+                self.commit_batch_rename(effects);
+            }
+            FinderHitTarget::BatchRenameMode(mode) => {
+                if let Some(br) = self.model.batch_rename.as_mut() {
+                    br.set_mode(mode);
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::BatchRenamePosition(pos) => {
+                if let Some(br) = self.model.batch_rename.as_mut() {
+                    br.position = pos;
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::BatchRenamePrimaryInput => {
+                if let Some(br) = self.model.batch_rename.as_mut() {
+                    br.set_active_field(BatchRenameField::Primary);
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::BatchRenameSecondaryInput => {
+                if let Some(br) = self.model.batch_rename.as_mut() {
+                    br.set_active_field(BatchRenameField::Secondary);
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::BatchRenameSheet => {}
             FinderHitTarget::GoToFolderScrim => {
                 self.close_go_to_folder();
             }
@@ -855,6 +905,38 @@ impl FinderController {
                     self.mark_dirty(DirtyRegion::FULL);
                 }
             }
+            FinderHitTarget::QuickLookCopyPath => {
+                if let Some(ref ql) = self.model.quick_look {
+                    let text = ql.entry.path.to_string_lossy().into_owned();
+                    let notice = finder_strings().path_copied.to_string();
+                    self.model.active_tab_mut().status_notice = Some(notice.clone());
+                    effects.push(FinderEffect::CopyTextToClipboard { text, notice });
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::QuickLookPrevPage => {
+                self.step_quick_look_pdf_page(-1, effects);
+            }
+            FinderHitTarget::QuickLookNextPage => {
+                self.step_quick_look_pdf_page(1, effects);
+            }
+            FinderHitTarget::InspectorTagDot(idx) => {
+                if let Some(&color) = TagColor::ALL.get(idx) {
+                    let paths = self.selected_paths_for_active_view();
+                    if !paths.is_empty() {
+                        for p in &paths {
+                            self.model.tag_store.toggle_tag(p, color);
+                        }
+                        self.model.refresh_entry_tags();
+                        self.mark_dirty(DirtyRegion::CONTENT);
+                        effects.push(FinderEffect::SaveTags);
+                    }
+                }
+            }
+            FinderHitTarget::InspectorAction(kind) => {
+                self.trigger_inspector_action(kind, effects);
+            }
+            FinderHitTarget::InspectorBackground => {}
             FinderHitTarget::TrafficLight(_)
                 if self.chrome.on_pointer_down(&self.layout.traffic_lights, x, y) =>
             {
@@ -1307,6 +1389,25 @@ impl FinderController {
                     }
                 }
             }
+            FinderHitTarget::SidebarItem {
+                section_idx,
+                item_idx,
+            } => {
+                if let Some(item) = self
+                    .model
+                    .sidebar_sections
+                    .get(section_idx)
+                    .and_then(|s| s.items.get(item_idx))
+                    && item.id.starts_with("fav:pin:")
+                    && let Some(dir) = item.location.as_dir_path().map(PathBuf::from)
+                {
+                    effects.push(FinderEffect::ShowContextMenu {
+                        kind: ContextMenuKind::SidebarFavorite { path: dir },
+                        window_x: x,
+                        window_y: y,
+                    });
+                }
+            }
             FinderHitTarget::PathBarSegment(seg_idx) => {
                 if let Some(seg) =
                     path_breadcrumbs(&self.model.active_tab().location, &self.model.drives)
@@ -1400,7 +1501,59 @@ impl FinderController {
     }
 
     fn handle_key_down(&mut self, key: KeyCode, mods: Modifiers, effects: &mut Vec<FinderEffect>) {
-        // 0. Go to Folder modal sheet captures keys first
+        // 0a. Batch Rename modal captures keys first
+        if self.model.batch_rename.is_some() {
+            match key {
+                KeyCode::Escape => {
+                    self.close_batch_rename();
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.commit_batch_rename(effects);
+                    return;
+                }
+                KeyCode::Tab => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.toggle_field();
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.backspace();
+                    }
+                }
+                KeyCode::Delete => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.delete_forward();
+                    }
+                }
+                KeyCode::Left => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.move_left();
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.move_right();
+                    }
+                }
+                KeyCode::Home => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.move_home();
+                    }
+                }
+                KeyCode::End => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.move_end();
+                    }
+                }
+                _ => {}
+            }
+            self.mark_dirty(DirtyRegion::FULL);
+            return;
+        }
+
+        // 0b. Go to Folder modal sheet captures keys next
         if self.model.go_to_folder.is_some() {
             let mut query_completions = false;
             match key {
@@ -1594,6 +1747,14 @@ impl FinderController {
                     }
                     return;
                 }
+                KeyCode::Left => {
+                    self.step_quick_look_pdf_page(-1, effects);
+                    return;
+                }
+                KeyCode::Right => {
+                    self.step_quick_look_pdf_page(1, effects);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1651,8 +1812,28 @@ impl FinderController {
                     self.toggle_path_bar(effects);
                     return;
                 }
+                KeyCode::Char('i') | KeyCode::Char('I') if mods.shift => {
+                    self.toggle_preview_pane(effects);
+                    return;
+                }
                 KeyCode::Char('c') | KeyCode::Char('C') if mods.alt => {
                     self.copy_selected_paths_as_text(effects);
+                    return;
+                }
+                KeyCode::Char('z') | KeyCode::Char('Z') if mods.shift => {
+                    self.request_redo(effects);
+                    return;
+                }
+                KeyCode::Char('z') | KeyCode::Char('Z') => {
+                    self.request_undo(effects);
+                    return;
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.request_redo(effects);
+                    return;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.duplicate_selected(effects);
                     return;
                 }
                 KeyCode::Char('f') | KeyCode::Char('F') => {
@@ -1773,7 +1954,13 @@ impl FinderController {
                 }
             }
             KeyCode::F2 => {
-                self.start_inline_rename();
+                if self.model.config.view_mode != ViewMode::Columns
+                    && self.model.active_tab().selection.len() >= 2
+                {
+                    self.start_batch_rename();
+                } else {
+                    self.start_inline_rename();
+                }
             }
             KeyCode::F5 => {
                 self.reload_active_tab(effects);
@@ -1873,6 +2060,11 @@ impl FinderController {
         if ch.is_control() {
             return;
         }
+        if let Some(ref mut br) = self.model.batch_rename {
+            br.insert_char(ch);
+            self.mark_dirty(DirtyRegion::FULL);
+            return;
+        }
         if let Some(ref mut gtf) = self.model.go_to_folder {
             gtf.insert_char(ch);
             effects.push(FinderEffect::QueryPathCompletions {
@@ -1953,6 +2145,70 @@ impl FinderController {
         self.recompute_layout();
         self.mark_dirty(DirtyRegion::FULL);
         effects.push(FinderEffect::SaveConfig);
+    }
+
+    pub fn toggle_preview_pane(&mut self, effects: &mut Vec<FinderEffect>) {
+        self.model.config.show_preview_pane = !self.model.config.show_preview_pane;
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
+        effects.push(FinderEffect::SaveConfig);
+    }
+
+    fn step_quick_look_pdf_page(&mut self, delta: i32, effects: &mut Vec<FinderEffect>) {
+        if let Some(ref ql) = self.model.quick_look
+            && let QuickLookContent::PdfPage {
+                page_index,
+                page_count,
+                ..
+            } = ql.content
+            && page_count > 1
+        {
+            let next = (page_index as i64 + delta as i64).clamp(0, (page_count - 1) as i64) as u32;
+            if next != page_index {
+                effects.push(FinderEffect::LoadQuickLookPdfPage {
+                    path: ql.entry.path.clone(),
+                    page_index: next,
+                });
+            }
+        }
+    }
+
+    fn trigger_inspector_action(&mut self, kind: InspectorActionKind, effects: &mut Vec<FinderEffect>) {
+        let selected_count = self.model.active_tab().selection.len();
+        if selected_count >= 2 && self.model.config.view_mode != ViewMode::Columns {
+            match kind {
+                InspectorActionKind::QuickLook => self.start_batch_rename(),
+                InspectorActionKind::Open => self.duplicate_selected(effects),
+                InspectorActionKind::CopyPath => self.copy_selected_paths_as_text(effects),
+                InspectorActionKind::Reveal => {
+                    let paths = self.selected_paths_for_active_view();
+                    if !paths.is_empty() {
+                        effects.push(FinderEffect::TrashItems(paths));
+                    }
+                }
+            }
+            return;
+        }
+        let Some(entry) = self
+            .model
+            .active_tab()
+            .active_entry_for_view(self.model.config.view_mode)
+            .cloned()
+        else {
+            return;
+        };
+        match kind {
+            InspectorActionKind::QuickLook => self.open_quick_look_for(entry, effects),
+            InspectorActionKind::Open => self.activate_entry(&entry, effects),
+            InspectorActionKind::CopyPath => self.copy_selected_paths_as_text(effects),
+            InspectorActionKind::Reveal => {
+                if entry.is_dir {
+                    effects.push(FinderEffect::OpenInTerminal(entry.path));
+                } else {
+                    effects.push(FinderEffect::RevealInExplorer(entry.path));
+                }
+            }
+        }
     }
 
     pub fn copy_selected_paths_as_text(&mut self, effects: &mut Vec<FinderEffect>) {
@@ -2117,6 +2373,76 @@ impl FinderController {
         {
             self.model.rename = Some(RenameState::for_entry(vis_idx, &entry));
             self.mark_dirty(DirtyRegion::CONTENT);
+        }
+    }
+
+    pub fn start_batch_rename(&mut self) {
+        let selected = self.model.active_tab().selected_entries();
+        if let Some(state) = BatchRenameState::from_entries(&selected) {
+            self.model.rename = None;
+            self.model.quick_look = None;
+            self.model.go_to_folder = None;
+            self.model.batch_rename = Some(state);
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    pub fn close_batch_rename(&mut self) {
+        if self.model.batch_rename.take().is_some() {
+            self.hovered = FinderHitTarget::None;
+            self.pressed = FinderHitTarget::None;
+            self.cursor_shape = CursorShape::Arrow;
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    pub fn commit_batch_rename(&mut self, effects: &mut Vec<FinderEffect>) {
+        let Some(ref br) = self.model.batch_rename else {
+            return;
+        };
+        let plan = br.plan();
+        if !plan.can_apply() {
+            return;
+        }
+        let pairs: Vec<(PathBuf, String)> = plan
+            .pairs
+            .into_iter()
+            .filter(|(p, new_name)| {
+                p.file_name().and_then(|n| n.to_str()) != Some(new_name.as_str())
+            })
+            .collect();
+        self.close_batch_rename();
+        if !pairs.is_empty() {
+            effects.push(FinderEffect::BatchRename { pairs });
+        }
+    }
+
+    pub fn duplicate_selected(&mut self, effects: &mut Vec<FinderEffect>) {
+        let paths = self.selected_paths_for_active_view();
+        if !paths.is_empty() {
+            effects.push(FinderEffect::DuplicateItems { sources: paths });
+        }
+    }
+
+    pub fn request_undo(&mut self, effects: &mut Vec<FinderEffect>) {
+        if let Some(action) = self.model.undo_stack.pop_undo() {
+            effects.push(FinderEffect::PerformUndo(action));
+        } else {
+            self.model.active_tab_mut().status_notice =
+                Some(finder_strings().nothing_to_undo.to_string());
+            self.mark_dirty(DirtyRegion::STATUS);
+        }
+    }
+
+    pub fn request_redo(&mut self, effects: &mut Vec<FinderEffect>) {
+        if let Some(action) = self.model.undo_stack.pop_redo() {
+            effects.push(FinderEffect::PerformRedo(action));
+        } else {
+            self.model.active_tab_mut().status_notice =
+                Some(finder_strings().nothing_to_redo.to_string());
+            self.mark_dirty(DirtyRegion::STATUS);
         }
     }
 
@@ -2402,14 +2728,25 @@ fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
         | FinderHitTarget::TabClose(_)
         | FinderHitTarget::NewTabButton => DirtyRegion::TOOLBAR,
         FinderHitTarget::QuickLookClose
+        | FinderHitTarget::QuickLookCopyPath
         | FinderHitTarget::QuickLookOpen
+        | FinderHitTarget::QuickLookPrevPage
+        | FinderHitTarget::QuickLookNextPage
         | FinderHitTarget::QuickLookBody
         | FinderHitTarget::QuickLookScrim
         | FinderHitTarget::GoToFolderInput
         | FinderHitTarget::GoToFolderGoButton
         | FinderHitTarget::GoToFolderSuggestion(_)
         | FinderHitTarget::GoToFolderSheet
-        | FinderHitTarget::GoToFolderScrim => DirtyRegion::FULL,
+        | FinderHitTarget::GoToFolderScrim
+        | FinderHitTarget::BatchRenameMode(_)
+        | FinderHitTarget::BatchRenamePosition(_)
+        | FinderHitTarget::BatchRenamePrimaryInput
+        | FinderHitTarget::BatchRenameSecondaryInput
+        | FinderHitTarget::BatchRenameCancel
+        | FinderHitTarget::BatchRenameConfirm
+        | FinderHitTarget::BatchRenameSheet
+        | FinderHitTarget::BatchRenameScrim => DirtyRegion::FULL,
         FinderHitTarget::PathBarSegment(_) | FinderHitTarget::PathBarBackground => {
             DirtyRegion::PATH_BAR
         }
@@ -3064,5 +3401,169 @@ mod tests {
             ctrl.model.active_tab().location,
             FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon"))
         );
+    }
+
+    #[test]
+    fn batch_rename_duplicate_and_undo_redo_shortcuts_work() {
+        let mut ctrl = sample_controller();
+        // Select both entries (Documents and readme.md)
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('a'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(ctrl.model.active_tab().selection.len(), 2);
+
+        // Ctrl+D emits DuplicateItems for both
+        let dup_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('d'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(dup_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::DuplicateItems { sources } if sources.len() == 2
+        )));
+
+        // F2 with 2+ selected opens Batch Rename modal (0% GPU at idle)
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::F2,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.batch_rename.is_some());
+        assert!(ctrl.layout.batch_rename.is_some());
+        assert!(!ctrl.is_animating());
+
+        // Click Format mode, type prefix "Doc", Tab to start number, Enter to apply
+        let fmt_btn = ctrl.layout.batch_rename.as_ref().unwrap().mode_format_btn;
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: fmt_btn.center_x(),
+            y: fmt_btn.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        for ch in ['I', 't', 'e', 'm'] {
+            let _ = ctrl.handle_input(UiInput::CharInput(ch));
+        }
+        let apply_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Enter,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.batch_rename.is_none());
+        assert!(apply_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::BatchRename { pairs }
+            if pairs.len() == 2 && pairs[0].1 == "Item 1" && pairs[1].1 == "Item 2.md"
+        )));
+
+        // Ctrl+Z with empty stack sets status notice; with action emits PerformUndo
+        let empty_undo = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('z'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(empty_undo.is_empty());
+        assert!(ctrl.model.active_tab().status_notice.is_some());
+
+        let act = UndoAction::CreateFolder {
+            path: PathBuf::from(r"C:\Users\Deon\Test"),
+        };
+        ctrl.model.undo_stack.push(act.clone());
+        let undo_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('z'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(undo_eff.contains(&FinderEffect::PerformUndo(act.clone())));
+
+        ctrl.model.undo_stack.push_redo(act.clone());
+        let redo_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('y'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(redo_eff.contains(&FinderEffect::PerformRedo(act)));
+    }
+
+    #[test]
+    fn preview_inspector_toggle_tags_quick_actions_and_pdf_quick_look_work() {
+        let mut ctrl = sample_controller();
+        assert!(ctrl.layout.preview_inspector.is_none());
+
+        // Ctrl+Shift+I toggles Preview Inspector on and persists config
+        let eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('i'),
+            mods: Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+        });
+        assert!(ctrl.model.config.show_preview_pane);
+        assert!(eff.contains(&FinderEffect::SaveConfig));
+        let insp = ctrl.layout.preview_inspector.expect("preview inspector visible");
+        assert!(insp.rect.x >= ctrl.layout.content_viewport.right() - 1.0);
+
+        // Select readme.md and click tag dot 0 (Red) inside Inspector
+        ctrl.model.active_tab_mut().selection.select_only(1);
+        let red_dot = insp.tag_dots[0];
+        let tag_eff = ctrl.handle_input(UiInput::PointerDown {
+            x: red_dot.center_x(),
+            y: red_dot.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(tag_eff.contains(&FinderEffect::SaveTags));
+        assert_eq!(
+            ctrl.model.tag_store.tags_for(std::path::Path::new(r"C:\Users\Deon\readme.md")),
+            vec![TagColor::Red]
+        );
+
+        // Click Quick Look action inside Inspector
+        let ql_eff = ctrl.handle_input(UiInput::PointerDown {
+            x: insp.action_quick_look.center_x(),
+            y: insp.action_quick_look.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.quick_look.is_some());
+        assert!(ql_eff.iter().any(|e| matches!(e, FinderEffect::LoadQuickLook(_))));
+
+        // Simulate multi-page PDF loaded in Quick Look and press Right arrow -> loads page 1
+        ctrl.model.quick_look.as_mut().unwrap().content = QuickLookContent::PdfPage {
+            bitmap: shell_core::IconBitmap {
+                width: 4,
+                height: 4,
+                bgra_premul: vec![0xFF; 64],
+            },
+            page_index: 0,
+            page_count: 5,
+        };
+        ctrl.recompute_layout();
+        let page_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Right,
+            mods: Modifiers::default(),
+        });
+        assert!(page_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::LoadQuickLookPdfPage { page_index: 1, .. }
+        )));
+
+        // Pinned sidebar favorites deduplicate and unpin cleanly
+        assert!(ctrl.model.pin_favorite(PathBuf::from(r"C:\Projects")));
+        assert!(!ctrl.model.pin_favorite(PathBuf::from(r"c:\projects\")));
+        assert!(ctrl.model.is_pinned_favorite(std::path::Path::new(r"C:\Projects")));
+        assert!(ctrl.model.unpin_favorite(std::path::Path::new(r"C:\Projects")));
+        assert!(!ctrl.model.is_pinned_favorite(std::path::Path::new(r"C:\Projects")));
     }
 }

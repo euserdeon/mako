@@ -1,9 +1,18 @@
 //! Precision hit-testing from window-local pointer coordinates to `FinderHitTarget`.
 
-use finder_core::SortColumn;
+use finder_core::{BatchRenameMode, BatchRenamePosition, SortColumn};
 pub use mako_chrome::TrafficLightKind;
 
 use crate::layout::FinderLayout;
+
+/// Quick action buttons inside the collapsible Preview / Inspector pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorActionKind {
+    QuickLook,
+    Open,
+    CopyPath,
+    Reveal,
+}
 
 /// Interactive element located beneath a pointer coordinate `(x, y)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,14 +47,28 @@ pub enum FinderHitTarget {
     ScrollbarTrack,
     ContentEmpty,
     QuickLookClose,
+    QuickLookCopyPath,
     QuickLookOpen,
+    QuickLookPrevPage,
+    QuickLookNextPage,
     QuickLookBody,
     QuickLookScrim,
+    InspectorTagDot(usize),
+    InspectorAction(InspectorActionKind),
+    InspectorBackground,
     GoToFolderInput,
     GoToFolderGoButton,
     GoToFolderSuggestion(usize),
     GoToFolderSheet,
     GoToFolderScrim,
+    BatchRenameMode(BatchRenameMode),
+    BatchRenamePosition(BatchRenamePosition),
+    BatchRenamePrimaryInput,
+    BatchRenameSecondaryInput,
+    BatchRenameCancel,
+    BatchRenameConfirm,
+    BatchRenameSheet,
+    BatchRenameScrim,
     PathBarSegment(usize),
     PathBarBackground,
     StatusActionButton,
@@ -53,7 +76,48 @@ pub enum FinderHitTarget {
 
 /// Hit-tests `(x, y)` against the computed `FinderLayout`.
 pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
-    // 0. Go to Folder modal intercepts all pointer events while open.
+    // 0a. Batch Rename modal intercepts all pointer events while open.
+    if let Some(ref br) = layout.batch_rename {
+        if br.confirm_btn.contains(x, y) {
+            return FinderHitTarget::BatchRenameConfirm;
+        }
+        if br.cancel_btn.contains(x, y) {
+            return FinderHitTarget::BatchRenameCancel;
+        }
+        if br.mode_replace_btn.contains(x, y) {
+            return FinderHitTarget::BatchRenameMode(BatchRenameMode::ReplaceText);
+        }
+        if br.mode_add_btn.contains(x, y) {
+            return FinderHitTarget::BatchRenameMode(BatchRenameMode::AddText);
+        }
+        if br.mode_format_btn.contains(x, y) {
+            return FinderHitTarget::BatchRenameMode(BatchRenameMode::Format);
+        }
+        if br.primary_input_rect.contains(x, y) {
+            return FinderHitTarget::BatchRenamePrimaryInput;
+        }
+        if let Some(sec) = br.secondary_input_rect
+            && sec.contains(x, y)
+        {
+            return FinderHitTarget::BatchRenameSecondaryInput;
+        }
+        if let Some(before) = br.pos_before_btn
+            && before.contains(x, y)
+        {
+            return FinderHitTarget::BatchRenamePosition(BatchRenamePosition::BeforeName);
+        }
+        if let Some(after) = br.pos_after_btn
+            && after.contains(x, y)
+        {
+            return FinderHitTarget::BatchRenamePosition(BatchRenamePosition::AfterName);
+        }
+        if br.sheet_rect.contains(x, y) {
+            return FinderHitTarget::BatchRenameSheet;
+        }
+        return FinderHitTarget::BatchRenameScrim;
+    }
+
+    // 0b. Go to Folder modal intercepts all pointer events while open.
     if let Some(ref gtf) = layout.go_to_folder {
         if gtf.go_btn.contains(x, y) {
             return FinderHitTarget::GoToFolderGoButton;
@@ -77,8 +141,21 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         if ql.close_btn.contains(x, y) {
             return FinderHitTarget::QuickLookClose;
         }
+        if ql.copy_path_btn.contains(x, y) {
+            return FinderHitTarget::QuickLookCopyPath;
+        }
         if ql.open_btn.contains(x, y) {
             return FinderHitTarget::QuickLookOpen;
+        }
+        if let Some(prev) = ql.prev_page_btn
+            && prev.contains(x, y)
+        {
+            return FinderHitTarget::QuickLookPrevPage;
+        }
+        if let Some(next) = ql.next_page_btn
+            && next.contains(x, y)
+        {
+            return FinderHitTarget::QuickLookNextPage;
         }
         if ql.sheet_rect.contains(x, y) {
             return FinderHitTarget::QuickLookBody;
@@ -215,6 +292,30 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
             }
         }
         return FinderHitTarget::PathBarBackground;
+    }
+
+    // 8c. Collapsible Right Preview / Inspector Pane
+    if let Some(insp) = layout.preview_inspector
+        && insp.rect.contains(x, y)
+    {
+        for (idx, dot) in insp.tag_dots.iter().enumerate() {
+            if dot.contains(x, y) {
+                return FinderHitTarget::InspectorTagDot(idx);
+            }
+        }
+        if insp.action_quick_look.contains(x, y) {
+            return FinderHitTarget::InspectorAction(InspectorActionKind::QuickLook);
+        }
+        if insp.action_open.contains(x, y) {
+            return FinderHitTarget::InspectorAction(InspectorActionKind::Open);
+        }
+        if insp.action_copy_path.contains(x, y) {
+            return FinderHitTarget::InspectorAction(InspectorActionKind::CopyPath);
+        }
+        if insp.action_reveal.contains(x, y) {
+            return FinderHitTarget::InspectorAction(InspectorActionKind::Reveal);
+        }
+        return FinderHitTarget::InspectorBackground;
     }
 
     // 9. Active Content Viewport

@@ -1,6 +1,6 @@
 //! Persistent Finder preferences stored in `%APPDATA%\MakoShell\finder.json`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use shell_core::{CoreError, ScreenRect};
@@ -27,6 +27,10 @@ pub struct FinderConfig {
     pub show_hidden: bool,
     #[serde(default = "default_show_path_bar")]
     pub show_path_bar: bool,
+    #[serde(default)]
+    pub show_preview_pane: bool,
+    #[serde(default)]
+    pub pinned_favorites: Vec<PathBuf>,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_column_widths")]
@@ -79,6 +83,8 @@ impl Default for FinderConfig {
             folders_first: default_folders_first(),
             show_hidden: false,
             show_path_bar: default_show_path_bar(),
+            show_preview_pane: false,
+            pinned_favorites: Vec::new(),
             sidebar_width: default_sidebar_width(),
             list_column_widths: default_column_widths(),
             miller_column_width: default_miller_width(),
@@ -144,8 +150,10 @@ mod tests {
         let parsed: FinderConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, cfg);
 
-        // Legacy finder.json without `show_path_bar` loads cleanly with path bar enabled.
+        // Legacy finder.json without new Pro fields loads cleanly with defaults.
         let legacy: FinderConfig = serde_json::from_str(r#"{"version":1}"#).expect("legacy json");
         assert!(legacy.show_path_bar);
+        assert!(!legacy.show_preview_pane);
+        assert!(legacy.pinned_favorites.is_empty());
     }
 }

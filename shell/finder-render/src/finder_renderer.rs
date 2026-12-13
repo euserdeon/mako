@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 
 use finder_core::{
-    DriveConnectionState, DropTarget, FileEntry, FinderLocation, LocalDateTime, QuickLookContent,
-    SidebarIconKind, SortColumn, SortOrder, ViewMode, format_bytes_short, format_file_size,
+    BatchRenameField, BatchRenameMode, BatchRenamePosition, DriveConnectionState, DropTarget,
+    FileEntry, FinderLocation, FinderThemeMode, LocalDateTime, QuickLookContent, SidebarIconKind,
+    SortColumn, SortOrder, TagColor, ViewMode, format_bytes_short, format_file_size,
     format_macos_date, format_status_bar,
 };
-use finder_ui::{DirtyRegion, FinderController, FinderHitTarget};
+use finder_ui::{DirtyRegion, FinderController, FinderHitTarget, InspectorActionKind};
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
 use mako_ui::color::{adaptive_veil, blend_straight, with_alpha};
 use mako_ui::geom::{inset_rect, pill_overlap};
@@ -26,6 +27,7 @@ use shell_ui::RectF;
 use crate::chrome::draw_sidebar;
 use crate::icons::{FileIconVariant, MacIconAtlas, ToolbarIconKind};
 use crate::primitives::{Canvas, ClipRect};
+use crate::syntax::{SyntaxPalette, supports_highlighting, tokenize_line};
 use crate::text::{FontFace, TextEngine};
 
 /// Read-only external data passed into `FinderRenderer::render` on each paint.
@@ -95,9 +97,10 @@ impl FinderRenderer {
         let s = layout.scale;
         self.icons.ensure_scale(s);
 
-        // Quick Look, Go to Folder, or active Drag overlays require a clean full pass for accurate compositing.
+        // Quick Look, Go to Folder, Batch Rename, or active Drag overlays require a clean full pass.
         let effective_dirty = if model.quick_look.is_some()
             || model.go_to_folder.is_some()
+            || model.batch_rename.is_some()
             || model.drag.as_ref().is_some_and(|d| d.active)
             || dirty == DirtyRegion::FULL
         {
@@ -132,6 +135,9 @@ impl FinderRenderer {
             }
             if model.go_to_folder.is_some() {
                 self.render_go_to_folder(&mut canvas, ctx);
+            }
+            if model.batch_rename.is_some() {
+                self.render_batch_rename(&mut canvas, ctx);
             }
             if let Some(ref drag) = model.drag
                 && drag.active
@@ -697,6 +703,10 @@ impl FinderRenderer {
             ViewMode::Columns => self.render_miller_view(canvas, ctx),
         }
 
+        if ctrl.layout.preview_inspector.is_some() {
+            self.render_preview_inspector(canvas, ctx);
+        }
+
         // Rubber-band marquee selection rectangle
         if let Some(marquee) = ctrl.marquee_rect {
             let mut sub = canvas.with_clip(ClipRect::from_rect_f(ctrl.layout.content_viewport));
@@ -1224,6 +1234,304 @@ impl FinderRenderer {
         }
     }
 
+    fn render_preview_inspector(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let ctrl = ctx.controller;
+        let Some(insp) = ctrl.layout.preview_inspector else {
+            return;
+        };
+        let model = &ctrl.model;
+        let theme = &model.theme;
+        let tokens = Self::tokens_for(model);
+        let s = ctrl.layout.scale;
+        let t = finder_strings();
+        let tab = model.active_tab();
+
+        // Subtle panel fill + left hairline divider
+        canvas.fill_rect(insp.rect, with_alpha(tokens.card, if tokens.dark { 0.45 } else { 0.55 }));
+        canvas.fill_rect(
+            RectF::new(insp.rect.x, insp.rect.y, 1.0, insp.rect.height),
+            theme.divider_hairline,
+        );
+
+        let mut ic = canvas.with_clip(ClipRect::from_rect_f(insp.rect));
+        let selected = tab.selected_entries();
+        if selected.is_empty() {
+            self.text.draw_text_centered(
+                &mut ic,
+                t.preview_no_selection,
+                insp.rect,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                theme.text_muted,
+            );
+            return;
+        }
+
+        let pad = (16.0 * s).round();
+        let rw = (insp.rect.width - pad * 2.0).max(40.0);
+
+        if selected.len() == 1 {
+            let entry = selected[0];
+            let preview_sz = (insp.preview_rect.width.round() as u32).clamp(48, 160);
+            self.draw_entry_icon(&mut ic, entry, insp.preview_rect, preview_sz, ctx.os_icons, theme);
+
+            let mut y = insp.preview_rect.bottom() + (12.0 * s).round();
+            self.text.draw_text_centered(
+                &mut ic,
+                &entry.name,
+                RectF::new(insp.rect.x + pad, y, rw, (20.0 * s).round()),
+                FontFace::Semibold,
+                (13.5 * s).round(),
+                theme.text_primary,
+            );
+            y += (20.0 * s).round();
+            let sub = format!(
+                "{} - {}",
+                entry.kind_label,
+                format_file_size(entry.size_bytes, entry.is_dir)
+            );
+            self.text.draw_text_centered(
+                &mut ic,
+                &sub,
+                RectF::new(insp.rect.x + pad, y, rw, (18.0 * s).round()),
+                FontFace::Regular,
+                (11.5 * s).round(),
+                theme.text_secondary,
+            );
+            y += (24.0 * s).round();
+            ic.fill_rect(RectF::new(insp.rect.x + pad, y, rw, 1.0), theme.divider_hairline);
+
+            // Interactive 7-color tag dots
+            self.draw_inspector_tags(&mut ic, ctrl, insp.tag_dots, &entry.tags, &tokens, s);
+
+            // Metadata key-value rows
+            let mut my = insp.tag_dots[0].bottom() + (14.0 * s).round();
+            let parent_name = entry
+                .path
+                .parent()
+                .map(finder_core::model::directory_display_title)
+                .unwrap_or_default();
+            let meta_rows = [
+                (t.kind, entry.kind_label.clone()),
+                (t.size, format_file_size(entry.size_bytes, entry.is_dir)),
+                (
+                    t.modified,
+                    format_macos_date(entry.modified_unix_secs, model.utc_offset_secs, ctx.now_local),
+                ),
+                (
+                    t.created,
+                    format_macos_date(entry.created_unix_secs, model.utc_offset_secs, ctx.now_local),
+                ),
+                (t.preview_where, parent_name),
+            ];
+            let max_meta_y = insp.action_quick_look.y - (10.0 * s).round();
+            for (k, v) in meta_rows {
+                if my + (18.0 * s) > max_meta_y {
+                    break;
+                }
+                let row_r = RectF::new(insp.rect.x + pad, my, rw, (18.0 * s).round());
+                self.text.draw_text_in_rect(
+                    &mut ic,
+                    k,
+                    row_r,
+                    FontFace::Regular,
+                    (11.0 * s).round(),
+                    theme.text_muted,
+                );
+                let val_r = RectF::new(
+                    insp.rect.x + pad + rw * 0.34,
+                    my,
+                    rw * 0.66,
+                    (18.0 * s).round(),
+                );
+                self.text.draw_text_right(
+                    &mut ic,
+                    &v,
+                    val_r,
+                    FontFace::Regular,
+                    (11.0 * s).round(),
+                    theme.text_secondary,
+                );
+                my += (20.0 * s).round();
+            }
+
+            // Quick Actions 2x2 grid
+            let fourth_label = if entry.is_dir {
+                t.inspector_terminal
+            } else {
+                t.inspector_reveal
+            };
+            self.draw_inspector_action_buttons(
+                &mut ic,
+                ctrl,
+                insp,
+                [
+                    (InspectorActionKind::QuickLook, t.inspector_quick_look),
+                    (InspectorActionKind::Open, t.inspector_open),
+                    (InspectorActionKind::CopyPath, t.inspector_copy_path),
+                    (InspectorActionKind::Reveal, fourth_label),
+                ],
+                &tokens,
+                s,
+            );
+        } else {
+            // Multi-selection Inspector summary
+            let first = selected[0];
+            let preview_sz = ((insp.preview_rect.width * 0.82).round() as u32).clamp(40, 128);
+            let back_r = RectF::new(
+                insp.preview_rect.x + (12.0 * s).round(),
+                insp.preview_rect.y + (4.0 * s).round(),
+                preview_sz as f32,
+                preview_sz as f32,
+            );
+            let front_r = RectF::new(
+                insp.preview_rect.x + (4.0 * s).round(),
+                insp.preview_rect.y + (12.0 * s).round(),
+                preview_sz as f32,
+                preview_sz as f32,
+            );
+            if let Some(second) = selected.get(1) {
+                self.draw_entry_icon(&mut ic, second, back_r, preview_sz, ctx.os_icons, theme);
+            }
+            self.draw_entry_icon(&mut ic, first, front_r, preview_sz, ctx.os_icons, theme);
+
+            let total_bytes: u64 = selected
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| e.size_bytes)
+                .sum();
+            let count_lbl = fill(t.preview_selected_count, &[&selected.len()]);
+            let mut y = insp.preview_rect.bottom() + (12.0 * s).round();
+            self.text.draw_text_centered(
+                &mut ic,
+                &count_lbl,
+                RectF::new(insp.rect.x + pad, y, rw, (20.0 * s).round()),
+                FontFace::Semibold,
+                (13.5 * s).round(),
+                theme.text_primary,
+            );
+            y += (20.0 * s).round();
+            let size_lbl = format_bytes_short(total_bytes);
+            self.text.draw_text_centered(
+                &mut ic,
+                &size_lbl,
+                RectF::new(insp.rect.x + pad, y, rw, (18.0 * s).round()),
+                FontFace::Regular,
+                (11.5 * s).round(),
+                theme.text_secondary,
+            );
+            y += (24.0 * s).round();
+            ic.fill_rect(RectF::new(insp.rect.x + pad, y, rw, 1.0), theme.divider_hairline);
+
+            let shared_tags: Vec<TagColor> = TagColor::ALL
+                .iter()
+                .copied()
+                .filter(|c| selected.iter().all(|e| e.tags.contains(c)))
+                .collect();
+            self.draw_inspector_tags(&mut ic, ctrl, insp.tag_dots, &shared_tags, &tokens, s);
+
+            let my = insp.tag_dots[0].bottom() + (14.0 * s).round();
+            let row_r = RectF::new(insp.rect.x + pad, my, rw, (18.0 * s).round());
+            self.text.draw_text_in_rect(
+                &mut ic,
+                t.preview_total_size,
+                row_r,
+                FontFace::Regular,
+                (11.0 * s).round(),
+                theme.text_muted,
+            );
+            self.text.draw_text_right(
+                &mut ic,
+                &size_lbl,
+                row_r,
+                FontFace::Regular,
+                (11.0 * s).round(),
+                theme.text_secondary,
+            );
+
+            self.draw_inspector_action_buttons(
+                &mut ic,
+                ctrl,
+                insp,
+                [
+                    (InspectorActionKind::QuickLook, t.rename_btn),
+                    (InspectorActionKind::Open, t.duplicate),
+                    (InspectorActionKind::CopyPath, t.inspector_copy_path),
+                    (InspectorActionKind::Reveal, t.move_to_trash),
+                ],
+                &tokens,
+                s,
+            );
+        }
+    }
+
+    fn draw_inspector_tags(
+        &self,
+        canvas: &mut Canvas<'_>,
+        ctrl: &FinderController,
+        dots: [RectF; 7],
+        active_tags: &[TagColor],
+        tokens: &ThemeTokens,
+        s: f32,
+    ) {
+        for (i, (&color, &rect)) in TagColor::ALL.iter().zip(&dots).enumerate() {
+            let active = active_tags.contains(&color);
+            let hovered = ctrl.hovered == FinderHitTarget::InspectorTagDot(i);
+            let cx = rect.center_x();
+            let cy = rect.center_y();
+            let r = (5.8 * s).round();
+            if active || hovered {
+                let ring_col = if active {
+                    tokens.primary
+                } else {
+                    with_alpha(tokens.primary, 0.45)
+                };
+                canvas.fill_circle(cx, cy, r + (2.4 * s).round(), with_alpha(ring_col, 0.28));
+            }
+            canvas.fill_circle(cx, cy, r, color.argb());
+            if active {
+                canvas.fill_circle(cx, cy, (2.2 * s).round(), 0xFF_FFFFFF);
+            }
+        }
+    }
+
+    fn draw_inspector_action_buttons(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        ctrl: &FinderController,
+        insp: finder_ui::PreviewInspectorLayout,
+        buttons: [(InspectorActionKind, &str); 4],
+        tokens: &ThemeTokens,
+        s: f32,
+    ) {
+        let rects = [
+            insp.action_quick_look,
+            insp.action_open,
+            insp.action_copy_path,
+            insp.action_reveal,
+        ];
+        for ((kind, label), rect) in buttons.into_iter().zip(rects) {
+            let hovered = ctrl.hovered == FinderHitTarget::InspectorAction(kind);
+            let pressed = ctrl.pressed == FinderHitTarget::InspectorAction(kind) && hovered;
+            draw_button(
+                canvas,
+                &mut self.text,
+                rect,
+                label,
+                ButtonVariant::Secondary,
+                ButtonLook {
+                    hovered,
+                    pressed,
+                    focused: false,
+                    disabled: false,
+                },
+                ctrl.model.appearance.glass,
+                tokens,
+                s,
+            );
+        }
+    }
+
     fn render_path_bar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
         let ctrl = ctx.controller;
         let layout = &ctrl.layout;
@@ -1513,6 +1821,272 @@ impl FinderRenderer {
         );
     }
 
+    fn render_batch_rename(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let ctrl = ctx.controller;
+        let Some(ref br_layout) = ctrl.layout.batch_rename else {
+            return;
+        };
+        let Some(ref br) = ctrl.model.batch_rename else {
+            return;
+        };
+        let theme = &ctrl.model.theme;
+        let tokens = Self::tokens_for(&ctrl.model);
+        let s = ctrl.layout.scale;
+        let t = finder_strings();
+        let plan = br.plan();
+
+        // Scrim & elevated Liquid Glass sheet
+        canvas.fill_rect(
+            RectF::new(0.0, 0.0, ctrl.layout.width, ctrl.layout.height),
+            theme.quicklook_scrim,
+        );
+        let radius = (14.0 * s).round();
+        canvas.draw_rounded_shadow(br_layout.sheet_rect, radius, 18.0 * s, 6.0 * s, 0x78_000000);
+        canvas.fill_rounded_rect(br_layout.sheet_rect, radius, theme.quicklook_bg);
+        canvas.stroke_rounded_rect_specular(
+            br_layout.sheet_rect,
+            radius,
+            theme.quicklook_border,
+            theme.sidebar_border_bottom,
+        );
+
+        // Title ("Rename N Items")
+        let title = fill(t.batch_rename_title, &[&br.entries.len()]);
+        self.text.draw_text_in_rect(
+            canvas,
+            &title,
+            br_layout.title_rect,
+            FontFace::Semibold,
+            (14.0 * s).round(),
+            theme.text_primary,
+        );
+
+        // Mode segmented control (Replace Text | Add Text | Format)
+        let track_r = (8.0 * s).round();
+        canvas.fill_rounded_rect(br_layout.mode_track, track_r, tokens.search);
+        canvas.stroke_rounded_rect_specular(
+            br_layout.mode_track,
+            track_r,
+            tokens.search_rim,
+            tokens.search_rim_low,
+        );
+        for (mode, rect, label) in [
+            (BatchRenameMode::ReplaceText, br_layout.mode_replace_btn, t.batch_mode_replace),
+            (BatchRenameMode::AddText, br_layout.mode_add_btn, t.batch_mode_add),
+            (BatchRenameMode::Format, br_layout.mode_format_btn, t.batch_mode_format),
+        ] {
+            let active = br.mode == mode;
+            let hovered = ctrl.hovered == FinderHitTarget::BatchRenameMode(mode);
+            let seg_r = (6.0 * s).round();
+            if active {
+                canvas.fill_rounded_rect(rect, seg_r, tokens.segment);
+                canvas.stroke_rounded_rect_specular(rect, seg_r, tokens.panel_rim, tokens.panel_rim_low);
+            } else if hovered {
+                canvas.fill_rounded_rect(rect, seg_r, tokens.control_hover);
+            }
+            self.text.draw_text_centered(
+                canvas,
+                label,
+                rect,
+                if active { FontFace::Semibold } else { FontFace::Regular },
+                (12.0 * s).round(),
+                if active { theme.text_primary } else { theme.text_secondary },
+            );
+        }
+
+        // Primary label & input
+        let primary_label = match br.mode {
+            BatchRenameMode::ReplaceText => t.batch_find,
+            BatchRenameMode::AddText => t.batch_add_text,
+            BatchRenameMode::Format => t.batch_custom_format,
+        };
+        self.text.draw_text_in_rect(
+            canvas,
+            primary_label,
+            br_layout.primary_label_rect,
+            FontFace::Regular,
+            (11.5 * s).round(),
+            theme.text_secondary,
+        );
+        self.draw_batch_text_input(
+            canvas,
+            br_layout.primary_input_rect,
+            &br.primary,
+            br.active_field == BatchRenameField::Primary,
+            br.cursor_char,
+            theme,
+            &tokens,
+            s,
+        );
+
+        // Secondary input (Replace / Format) OR Position segmented control (AddText)
+        if let (Some(lbl_r), Some(inp_r)) =
+            (br_layout.secondary_label_rect, br_layout.secondary_input_rect)
+        {
+            let sec_label = match br.mode {
+                BatchRenameMode::Format => t.batch_start_at,
+                _ => t.batch_replace_with,
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                sec_label,
+                lbl_r,
+                FontFace::Regular,
+                (11.5 * s).round(),
+                theme.text_secondary,
+            );
+            self.draw_batch_text_input(
+                canvas,
+                inp_r,
+                &br.secondary,
+                br.active_field == BatchRenameField::Secondary,
+                br.cursor_char,
+                theme,
+                &tokens,
+                s,
+            );
+        } else if let (Some(pt), Some(before_r), Some(after_r)) = (
+            br_layout.pos_track,
+            br_layout.pos_before_btn,
+            br_layout.pos_after_btn,
+        ) {
+            canvas.fill_rounded_rect(pt, track_r, tokens.search);
+            canvas.stroke_rounded_rect_specular(pt, track_r, tokens.search_rim, tokens.search_rim_low);
+            for (pos, rect, label) in [
+                (BatchRenamePosition::BeforeName, before_r, t.batch_before_name),
+                (BatchRenamePosition::AfterName, after_r, t.batch_after_name),
+            ] {
+                let active = br.position == pos;
+                let hovered = ctrl.hovered == FinderHitTarget::BatchRenamePosition(pos);
+                let seg_r = (6.0 * s).round();
+                if active {
+                    canvas.fill_rounded_rect(rect, seg_r, tokens.segment);
+                    canvas.stroke_rounded_rect_specular(rect, seg_r, tokens.panel_rim, tokens.panel_rim_low);
+                } else if hovered {
+                    canvas.fill_rounded_rect(rect, seg_r, tokens.control_hover);
+                }
+                self.text.draw_text_centered(
+                    canvas,
+                    label,
+                    rect,
+                    if active { FontFace::Semibold } else { FontFace::Regular },
+                    (12.0 * s).round(),
+                    if active { theme.text_primary } else { theme.text_secondary },
+                );
+            }
+        }
+
+        // Live Example Preview or validation warning
+        let (preview_text, preview_color) = if plan.has_conflict {
+            (t.batch_conflict.to_string(), tokens.destructive)
+        } else if plan.has_invalid_name {
+            (t.batch_invalid_name.to_string(), tokens.destructive)
+        } else if plan.changed_count == 0 {
+            (
+                fill(t.batch_example, &[&plan.example_preview]),
+                theme.text_muted,
+            )
+        } else {
+            (
+                fill(t.batch_example, &[&plan.example_preview]),
+                theme.text_secondary,
+            )
+        };
+        self.text.draw_text_in_rect(
+            canvas,
+            &preview_text,
+            br_layout.preview_rect,
+            FontFace::Regular,
+            (12.0 * s).round(),
+            preview_color,
+        );
+
+        // Cancel & Rename buttons
+        let cancel_hovered = ctrl.hovered == FinderHitTarget::BatchRenameCancel;
+        let cancel_pressed = ctrl.pressed == FinderHitTarget::BatchRenameCancel && cancel_hovered;
+        draw_button(
+            canvas,
+            &mut self.text,
+            br_layout.cancel_btn,
+            t.cancel,
+            ButtonVariant::Secondary,
+            ButtonLook {
+                hovered: cancel_hovered,
+                pressed: cancel_pressed,
+                focused: false,
+                disabled: false,
+            },
+            ctrl.model.appearance.glass,
+            &tokens,
+            s,
+        );
+
+        let can_apply = plan.can_apply();
+        let ok_hovered = can_apply && ctrl.hovered == FinderHitTarget::BatchRenameConfirm;
+        let ok_pressed = ok_hovered && ctrl.pressed == FinderHitTarget::BatchRenameConfirm;
+        draw_button(
+            canvas,
+            &mut self.text,
+            br_layout.confirm_btn,
+            t.rename_btn,
+            ButtonVariant::Primary,
+            ButtonLook {
+                hovered: ok_hovered,
+                pressed: ok_pressed,
+                focused: false,
+                disabled: !can_apply,
+            },
+            ctrl.model.appearance.glass,
+            &tokens,
+            s,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_batch_text_input(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        value: &str,
+        focused: bool,
+        cursor_char: usize,
+        theme: &finder_core::FinderTheme,
+        tokens: &ThemeTokens,
+        s: f32,
+    ) {
+        let r = (7.0 * s).round();
+        canvas.fill_rounded_rect(rect, r, tokens.search);
+        if focused {
+            canvas.focus_ring(rect, r, with_alpha(tokens.blue, 0.78), s);
+        }
+        canvas.stroke_rounded_rect_specular(rect, r, tokens.search_rim, tokens.search_rim_low);
+        let pad = (9.0 * s).round();
+        let inner = RectF::new(rect.x + pad, rect.y, (rect.width - pad * 2.0).max(20.0), rect.height);
+        if focused {
+            self.text.draw_editable_text(
+                canvas,
+                value,
+                inner,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                theme.text_primary,
+                None,
+                theme.input_selection_bg,
+                cursor_char,
+                theme.text_primary,
+            );
+        } else {
+            self.text.draw_text_in_rect(
+                canvas,
+                value,
+                inner,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                theme.text_primary,
+            );
+        }
+    }
+
     fn render_status_bar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
         let layout = &ctx.controller.layout;
         let model = &ctx.controller.model;
@@ -1724,10 +2298,32 @@ impl FinderRenderer {
         let title_rect = RectF::new(
             ql_layout.close_btn.right() + 12.0 * s,
             ql_layout.header_rect.y,
-            (ql_layout.open_btn.x - ql_layout.close_btn.right() - 24.0 * s).max(40.0),
+            (ql_layout.copy_path_btn.x - ql_layout.close_btn.right() - 20.0 * s).max(40.0),
             ql_layout.header_rect.height,
         );
         self.text.draw_text_centered(canvas, &ql.entry.name, title_rect, FontFace::Semibold, (13.5 * s).round(), theme.text_primary);
+
+        // "Copy Path" pill button
+        let copy_bg = if ctrl.hovered == FinderHitTarget::QuickLookCopyPath {
+            theme.toolbar_pill_hover_bg
+        } else {
+            theme.toolbar_pill_bg
+        };
+        canvas.fill_rounded_rect(ql_layout.copy_path_btn, ql_layout.copy_path_btn.height * 0.5, copy_bg);
+        canvas.stroke_rounded_rect_specular(
+            ql_layout.copy_path_btn,
+            ql_layout.copy_path_btn.height * 0.5,
+            theme.toolbar_pill_border_top,
+            theme.toolbar_pill_border_bottom,
+        );
+        self.text.draw_text_centered(
+            canvas,
+            finder_strings().inspector_copy_path,
+            ql_layout.copy_path_btn,
+            FontFace::Regular,
+            (11.0 * s).round(),
+            theme.text_primary,
+        );
 
         // "Open" pill button
         let open_bg = if ctrl.hovered == FinderHitTarget::QuickLookOpen {
@@ -1736,6 +2332,12 @@ impl FinderRenderer {
             theme.toolbar_pill_active_bg
         };
         canvas.fill_rounded_rect(ql_layout.open_btn, ql_layout.open_btn.height * 0.5, open_bg);
+        canvas.stroke_rounded_rect_specular(
+            ql_layout.open_btn,
+            ql_layout.open_btn.height * 0.5,
+            theme.toolbar_pill_border_top,
+            theme.toolbar_pill_border_bottom,
+        );
         self.text.draw_text_centered(canvas, finder_strings().open_app, ql_layout.open_btn, FontFace::Semibold, (11.5 * s).round(), theme.text_primary);
 
         // Preview Body
@@ -1744,7 +2346,7 @@ impl FinderRenderer {
             QuickLookContent::Loading => {
                 self.text.draw_text_centered(&mut body, finder_strings().loading_preview, ql_layout.body_rect, FontFace::Regular, (13.0 * s).round(), theme.text_muted);
             }
-            QuickLookContent::Image { bitmap, .. } => {
+            QuickLookContent::Image { bitmap, .. } | QuickLookContent::PdfPage { bitmap, .. } => {
                 let scale = (ql_layout.body_rect.width / bitmap.width.max(1) as f32)
                     .min(ql_layout.body_rect.height / bitmap.height.max(1) as f32)
                     .min(1.0);
@@ -1764,10 +2366,59 @@ impl FinderRenderer {
                 let first = (ql.scroll_y / line_h).floor().max(0.0) as usize;
                 let visible = (ql_layout.body_rect.height / line_h).ceil() as usize + 2;
                 let end = (first + visible).min(lines.len());
+                let dark = theme.mode == FinderThemeMode::Dark;
+                let palette = SyntaxPalette::for_theme(dark, theme.text_primary, theme.text_muted);
+                let highlight = supports_highlighting(&ql.entry.extension);
+                let gutter_w = (42.0 * s).round();
+                let code_x = ql_layout.body_rect.x + gutter_w + (8.0 * s).round();
+                let code_w = (ql_layout.body_rect.right() - code_x - 8.0 * s).max(20.0);
+
+                // Subtle vertical gutter hairline
+                body.fill_rect(
+                    RectF::new(
+                        ql_layout.body_rect.x + gutter_w,
+                        ql_layout.body_rect.y,
+                        1.0,
+                        ql_layout.body_rect.height,
+                    ),
+                    theme.divider_hairline,
+                );
+
                 for (i, line) in lines.iter().enumerate().take(end).skip(first) {
                     let y = ql_layout.body_rect.y + (i as f32) * line_h - ql.scroll_y;
-                    let lr = RectF::new(ql_layout.body_rect.x + 8.0 * s, y, ql_layout.body_rect.width - 16.0 * s, line_h);
-                    self.text.draw_text_in_rect(&mut body, line, lr, FontFace::Mono, font_px, theme.text_primary);
+                    let num_str = format!("{}", i + 1);
+                    let num_r = RectF::new(ql_layout.body_rect.x, y, gutter_w - 8.0 * s, line_h);
+                    self.text.draw_text_right(
+                        &mut body,
+                        &num_str,
+                        num_r,
+                        FontFace::Mono,
+                        (10.5 * s).round(),
+                        palette.line_number,
+                    );
+                    if highlight {
+                        let mut x = code_x;
+                        let max_x = code_x + code_w;
+                        for (tok, kind) in tokenize_line(line, &ql.entry.extension) {
+                            if x >= max_x {
+                                break;
+                            }
+                            let tw = self.text.measure_width(tok, FontFace::Mono, font_px);
+                            let lr = RectF::new(x, y, (max_x - x).max(1.0), line_h);
+                            self.text.draw_text_in_rect(
+                                &mut body,
+                                tok,
+                                lr,
+                                FontFace::Mono,
+                                font_px,
+                                palette.color(kind),
+                            );
+                            x += tw;
+                        }
+                    } else {
+                        let lr = RectF::new(code_x, y, code_w, line_h);
+                        self.text.draw_text_in_rect(&mut body, line, lr, FontFace::Mono, font_px, theme.text_primary);
+                    }
                 }
                 if *truncated {
                     let note_r = RectF::new(ql_layout.body_rect.x, ql_layout.body_rect.bottom() - 20.0 * s, ql_layout.body_rect.width, 18.0 * s);
@@ -1831,6 +2482,79 @@ impl FinderRenderer {
                     (14.0 * s).round(),
                     theme.text_primary,
                 );
+            }
+        }
+
+        // Optional Quick Look footer (Image dimensions or Multi-Page PDF navigation)
+        if let Some(footer) = ql_layout.footer_rect {
+            canvas.fill_rect(
+                RectF::new(footer.x, footer.y, footer.width, 1.0),
+                theme.divider_hairline,
+            );
+            match &ql.content {
+                QuickLookContent::Image {
+                    natural_width,
+                    natural_height,
+                    ..
+                } => {
+                    let info = format!(
+                        "{natural_width} × {natural_height}  •  {}",
+                        format_file_size(ql.entry.size_bytes, false)
+                    );
+                    self.text.draw_text_centered(
+                        canvas,
+                        &info,
+                        footer,
+                        FontFace::Regular,
+                        (11.5 * s).round(),
+                        theme.text_secondary,
+                    );
+                }
+                QuickLookContent::PdfPage {
+                    page_index,
+                    page_count,
+                    ..
+                } => {
+                    let page_num = page_index + 1;
+                    let page_label = fill(finder_strings().quicklook_page_of, &[&page_num, page_count]);
+                    self.text.draw_text_centered(
+                        canvas,
+                        &page_label,
+                        footer,
+                        FontFace::Semibold,
+                        (11.5 * s).round(),
+                        theme.text_secondary,
+                    );
+                    if let Some(prev_r) = ql_layout.prev_page_btn {
+                        let enabled = *page_index > 0;
+                        let hovered = enabled && ctrl.hovered == FinderHitTarget::QuickLookPrevPage;
+                        if hovered {
+                            canvas.fill_rounded_rect(prev_r, prev_r.height * 0.5, theme.toolbar_pill_hover_bg);
+                        }
+                        self.draw_toolbar_icon(
+                            canvas,
+                            ToolbarIconKind::Back,
+                            prev_r,
+                            (11.0 * s).round() as u32,
+                            if enabled { theme.text_primary } else { theme.toolbar_icon_disabled },
+                        );
+                    }
+                    if let Some(next_r) = ql_layout.next_page_btn {
+                        let enabled = page_index + 1 < *page_count;
+                        let hovered = enabled && ctrl.hovered == FinderHitTarget::QuickLookNextPage;
+                        if hovered {
+                            canvas.fill_rounded_rect(next_r, next_r.height * 0.5, theme.toolbar_pill_hover_bg);
+                        }
+                        self.draw_toolbar_icon(
+                            canvas,
+                            ToolbarIconKind::Forward,
+                            next_r,
+                            (11.0 * s).round() as u32,
+                            if enabled { theme.text_primary } else { theme.toolbar_icon_disabled },
+                        );
+                    }
+                }
+                _ => {}
             }
         }
     }
