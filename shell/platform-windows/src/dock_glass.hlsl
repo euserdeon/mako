@@ -59,8 +59,8 @@ QuadOut dock_quad_vertex(uint vertex : SV_VertexID) {
 float4 dock_quad_pixel(QuadOut i) : SV_Target {
     int mode = (int)(quad_canvas.z + 0.5);
     if (mode == 0) {
-        // Hardware trilinear mipmapped premultiplied BGRA icon with transparent border AA.
-        return foreground.Sample(icon_sampler, i.uv);
+        // Hardware trilinear mipmapped premultiplied BGRA icon with transparent border AA and opacity.
+        return foreground.Sample(icon_sampler, i.uv) * quad_color.a;
     }
     if (mode == 1) {
         // 5-tap blurred icon silhouette elevation shadow (premultiplied black).

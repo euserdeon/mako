@@ -347,15 +347,21 @@ fn draw_foreground_overlay<'a>(
         draw_separator(dst, w, h, sx, y0, y1, theme.separator_argb);
     }
 
-    // All shadows sit under all icons, including when magnified neighbors overlap.
+    // Non-dragged shadows sit under all non-dragged icons, including when magnified neighbors overlap.
     for (slot, icon) in scene.icons.iter().zip(icons.clone()) {
+        if slot.is_dragged {
+            continue;
+        }
         if let Some(icon) = icon.filter(|icon| icon.is_valid()) {
-            blit_icon_silhouette_shadow(dst, w, h, icon, slot.rect);
+            blit_icon_silhouette_shadow(dst, w, h, icon, slot.rect, 2.6, slot.opacity);
         }
     }
-    for (slot, icon) in scene.icons.iter().zip(icons) {
+    for (slot, icon) in scene.icons.iter().zip(icons.clone()) {
+        if slot.is_dragged {
+            continue;
+        }
         if let Some(icon) = icon.filter(|icon| icon.is_valid()) {
-            blit_icon_bilinear_premul(dst, w, h, icon, slot.rect);
+            blit_icon_bilinear_premul(dst, w, h, icon, slot.rect, slot.opacity);
         }
         if slot.is_running && theme.show_indicators {
             let (dx, dy) = slot.dot_center;
@@ -366,6 +372,16 @@ fn draw_foreground_overlay<'a>(
                 theme.dot_running_argb
             };
             draw_aa_circle(dst, w, h, dx, dy, theme.dot_radius, dot_argb);
+        }
+    }
+    // Dragged icon floats above every neighbor and running indicator with a deeper lift shadow.
+    for (slot, icon) in scene.icons.iter().zip(icons) {
+        if !slot.is_dragged {
+            continue;
+        }
+        if let Some(icon) = icon.filter(|icon| icon.is_valid()) {
+            blit_icon_silhouette_shadow(dst, w, h, icon, slot.rect, 5.5, slot.opacity * 1.25);
+            blit_icon_bilinear_premul(dst, w, h, icon, slot.rect, slot.opacity);
         }
     }
 
@@ -397,7 +413,13 @@ fn compute_overlay_key(scene: &DockRenderScene, theme: &DockTheme, icons: &[&Ico
         mix(&mut h, slot.rect.x.to_bits() as u64);
         mix(&mut h, slot.rect.y.to_bits() as u64);
         mix(&mut h, slot.rect.width.to_bits() as u64);
-        mix(&mut h, ((slot.is_running as u64) << 1) | (slot.is_focused as u64));
+        mix(&mut h, slot.opacity.to_bits() as u64);
+        mix(
+            &mut h,
+            ((slot.is_dragged as u64) << 2)
+                | ((slot.is_running as u64) << 1)
+                | (slot.is_focused as u64),
+        );
         mix(&mut h, icon.bgra_premul.as_ptr() as usize as u64);
         mix(&mut h, icon.width as u64);
     }
@@ -577,8 +599,13 @@ fn blit_icon_silhouette_shadow(
     h: usize,
     icon: &IconBitmap,
     rect: RectF,
+    offset_y: f32,
+    opacity: f32,
 ) {
-    let offset_y = 2.6_f32;
+    let opacity = opacity.clamp(0.0, 1.5);
+    if opacity <= 1e-3 {
+        return;
+    }
     let shadow_rect = RectF::new(
         rect.x - 1.0,
         rect.y + offset_y - 0.5,
@@ -625,7 +652,7 @@ fn blit_icon_silhouette_shadow(
             if a_sum == 0 {
                 continue;
             }
-            let sh_a = (a_sum as f32 / (6.0 * 255.0)) * 0.24;
+            let sh_a = (a_sum as f32 / (6.0 * 255.0)) * 0.24 * opacity;
             if sh_a > 1e-3 {
                 *dst_px = blend_premul_over(*dst_px, pack_premul_argb(ColorRgb::BLACK, sh_a));
             }
@@ -644,7 +671,12 @@ fn blit_icon_bilinear_premul(
     h: usize,
     icon: &IconBitmap,
     rect: RectF,
+    opacity: f32,
 ) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 1e-3 {
+        return;
+    }
     let x0 = rect.x.floor().max(0.0) as usize;
     let y0 = rect.y.floor().max(0.0) as usize;
     let x1 = rect.right().ceil().min(w as f32) as usize;
@@ -717,7 +749,7 @@ fn blit_icon_bilinear_premul(
                 if sum_w <= 1e-6 || sum_a <= 1e-3 {
                     continue;
                 }
-                let inv_w = edge_cov / sum_w;
+                let inv_w = (edge_cov * opacity) / sum_w;
                 let a = (sum_a * inv_w + 0.5) as i32 as u32;
                 if a == 0 {
                     continue;
@@ -769,10 +801,11 @@ fn blit_icon_bilinear_premul(
                 continue;
             }
 
-            let w00 = itx * ity * edge_cov;
-            let w10 = tx * ity * edge_cov;
-            let w01 = itx * ty * edge_cov;
-            let w11 = tx * ty * edge_cov;
+            let cov = edge_cov * opacity;
+            let w00 = itx * ity * cov;
+            let w10 = tx * ity * cov;
+            let w01 = itx * ty * cov;
+            let w11 = tx * ty * cov;
 
             let a = (((p00 >> 24) & 0xFF) as f32 * w00
                 + ((p10 >> 24) & 0xFF) as f32 * w10
@@ -942,5 +975,63 @@ mod tests {
         let cy = scene.pill_rect.center_y() as usize;
         let center_px = dst[cy * cw as usize + cx];
         assert_eq!(center_px >> 24, 255);
+    }
+
+    #[test]
+    fn dragged_icon_renders_faded_when_tearing_off_in_light_and_dark_themes() {
+        let cfg = DockConfig::default_windows_pins();
+        let model = DockModel::from_config(&cfg);
+        let icons_owned: Vec<IconBitmap> = model
+            .items()
+            .iter()
+            .map(|it| generate_fallback_icon(&it.display_name, 48))
+            .collect();
+
+        for theme in [DockTheme::light(), DockTheme::dark()] {
+            let mut ui = DockUiState::new();
+            let (cw, ch) = DockUiState::required_canvas_size(
+                model.items().len(),
+                model.has_separator(),
+                &theme,
+                1920,
+            );
+            for _ in 0..90 {
+                ui.step(1.0 / 60.0, model.items(), model.pinned_count(), false, &theme, (cw, ch));
+            }
+            let rest = ui.build_scene(model.items(), model.pinned_count(), false, &theme, (cw, ch));
+            let c = (rest.icons[0].rect.center_x(), rest.icons[0].rect.center_y());
+            assert!(ui.begin_drag(0, c, model.items(), model.pinned_count(), false, &theme, (cw, ch)));
+            ui.update_drag(
+                (c.0, rest.pill_rect.y - theme.base_icon_size * 1.6),
+                model.items(),
+                model.pinned_count(),
+                false,
+                &theme,
+                (cw, ch),
+            );
+            for _ in 0..120 {
+                ui.step(1.0 / 60.0, model.items(), model.pinned_count(), false, &theme, (cw, ch));
+            }
+            let scene = ui.build_scene(model.items(), model.pinned_count(), false, &theme, (cw, ch));
+            let dragged = scene.icons.last().expect("dragged icon last");
+            assert!(dragged.is_dragged && dragged.opacity < 0.6);
+
+            let mut mask = vec![0u32; (cw * ch) as usize];
+            let mut overlay = vec![0u32; (cw * ch) as usize];
+            TidalGlassDockRenderer::render_gpu_layers(
+                &scene,
+                &theme,
+                scene.icons.iter().map(|slot| icons_owned.get(slot.item_index)),
+                &mut mask,
+                &mut overlay,
+            );
+            let px = overlay[dragged.rect.center_y() as usize * cw as usize
+                + dragged.rect.center_x() as usize];
+            let alpha = (px >> 24) & 0xFF;
+            assert!(
+                alpha > 80 && alpha < 175,
+                "dragged icon center should render translucent during tear-off, got alpha={alpha}"
+            );
+        }
     }
 }

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use shell_core::{DockTheme, DockThemeMode, Language, ScreenRect, TopBarItemId, ui_strings};
 use shell_ports::PortError;
+use shell_ui::DRAG_THRESHOLD_PX;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -21,7 +22,8 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetActiveWindow, GetAsyncKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -31,12 +33,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETDESKPATTERN, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -98,6 +101,19 @@ pub enum DockWindowEvent {
     /// `LeftClick` it produces.
     LeftRelease,
     LeftClick(f32, f32),
+    /// The pressed icon crossed the drag threshold (`origin` is the press point, `(x, y)` is live).
+    DragStart {
+        origin_x: f32,
+        origin_y: f32,
+        x: f32,
+        y: f32,
+    },
+    /// Pointer moved to canvas-local `(x, y)` while dragging an icon.
+    DragMove(f32, f32),
+    /// Left button released after dragging an icon: commit the reorder/pin/unpin.
+    DragEnd,
+    /// Active drag was cancelled (Escape, right-click, or lost mouse capture).
+    DragCancel,
     RightClick {
         local_x: f32,
         local_y: f32,
@@ -700,13 +716,22 @@ fn dock_click_outcome(
     press_target: Option<u64>,
     release_target: Option<u64>,
     synthetic: bool,
+    was_dragging: bool,
 ) -> ClickOutcome {
+    if was_dragging {
+        return ClickOutcome::Ignore;
+    }
     match (press_target, release_target) {
         (Some(press), Some(release)) if press == release => ClickOutcome::Emit,
         // A posted click without a press (tests) still acts on the release target.
         (None, Some(_)) if synthetic => ClickOutcome::Emit,
         _ => ClickOutcome::Ignore,
     }
+}
+
+#[inline]
+fn drag_threshold_exceeded(origin: (f32, f32), current: (f32, f32)) -> bool {
+    (current.0 - origin.0).hypot(current.1 - origin.1) >= DRAG_THRESHOLD_PX
 }
 
 /// The visual window is disabled for input. A separate, invisible HWND accepts hits inside its region.
@@ -730,6 +755,9 @@ pub struct LayeredDockWindow {
     context_menu_open: bool,
     pending_top_bar_modal: bool,
     press_target: Option<u64>,
+    press_origin: Option<(f32, f32)>,
+    drag_active: bool,
+    suppress_rbutton_up: bool,
     mouse_down: bool,
     focus_return: FocusReturn,
     /// Slid away by auto-hide: off the screen, and presenting does not show it again.
@@ -910,6 +938,9 @@ impl LayeredDockWindow {
             context_menu_open: false,
             pending_top_bar_modal: false,
             press_target: None,
+            press_origin: None,
+            drag_active: false,
+            suppress_rbutton_up: false,
             mouse_down: false,
             focus_return: FocusReturn::default(),
             hidden: false,
@@ -1776,6 +1807,24 @@ pub(crate) fn is_relevant_setting_change(wparam: WPARAM, lparam: LPARAM) -> Sett
     classify_setting_change_parts(wparam.0, section_owned.as_deref())
 }
 
+/// Cancels an active icon drag, optionally releasing mouse capture, and returns focus.
+fn cancel_active_drag(ctx: &mut WndProcContext<'_>, release_capture: bool) {
+    ctx.window.drag_active = false;
+    ctx.window.press_origin = None;
+    ctx.window.press_target = None;
+    ctx.window.mouse_down = false;
+    ctx.window.tracking_mouse_leave = false;
+    if release_capture {
+        // SAFETY: Releases capture held by this UI-thread window during drag.
+        let _ = unsafe { ReleaseCapture() };
+    }
+    ctx.handler
+        .on_event(ctx.window, DockWindowEvent::DragCancel);
+    ctx.handler
+        .on_event(ctx.window, DockWindowEvent::LeftRelease);
+    ctx.window.focus_return.restore();
+}
+
 unsafe extern "system" fn dock_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1917,6 +1966,36 @@ unsafe extern "system" fn dock_wnd_proc(
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
+            if ctx.window.drag_active {
+                // SAFETY: Read-only key state query so Escape cancels even when the Dock did not
+                // activate (e.g. dragging the currently active app's icon).
+                let esc_down = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
+                if esc_down {
+                    cancel_active_drag(ctx, true);
+                } else {
+                    ctx.handler
+                        .on_event(ctx.window, DockWindowEvent::DragMove(lx, ly));
+                }
+                return LRESULT(0);
+            }
+            if let Some((ox, oy)) = ctx.window.press_origin
+                && ctx.window.press_target.is_some()
+            {
+                if drag_threshold_exceeded((ox, oy), (lx, ly)) {
+                    ctx.window.drag_active = true;
+                    ctx.window.release_glass_pointer();
+                    ctx.handler.on_event(
+                        ctx.window,
+                        DockWindowEvent::DragStart {
+                            origin_x: ox,
+                            origin_y: oy,
+                            x: lx,
+                            y: ly,
+                        },
+                    );
+                }
+                return LRESULT(0);
+            }
             ctx.window.move_glass_pointer(lx, ly, false);
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::MouseMove(lx, ly));
@@ -1924,6 +2003,9 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_MOUSELEAVE => {
             ctx.window.tracking_mouse_leave = false;
+            if ctx.window.drag_active {
+                return LRESULT(0);
+            }
             ctx.window.release_glass_pointer();
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::MouseLeave);
@@ -1931,17 +2013,22 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             ctx.window.mouse_down = true;
+            ctx.window.drag_active = false;
+            ctx.window.suppress_rbutton_up = false;
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
             // Classify the press now so a release over a different icon cannot fabricate a click.
             ctx.window.press_target = ctx.handler.click_target(lx, ly);
             if ctx.window.press_target.is_some() {
+                ctx.window.press_origin = Some((lx, ly));
                 // SAFETY: Captures the mouse on this UI-thread window while the button is down so
-                // a release outside the Dock still cancels the gesture. Capture never activates.
+                // drags and releases outside the Dock still complete or cancel cleanly.
                 let _ = unsafe { SetCapture(hwnd) };
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::LeftPress(lx, ly));
+            } else {
+                ctx.window.press_origin = None;
             }
             return LRESULT(0);
         }
@@ -1949,34 +2036,74 @@ unsafe extern "system" fn dock_wnd_proc(
             let cx = (lparam.0 & 0xFFFF) as i16 as i32;
             let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (lx, ly, _, _) = to_visual_and_screen_coords(hwnd, ctx.window.hwnd, cx, cy);
-            let release_target = ctx.handler.click_target(lx, ly);
+            let was_dragging = std::mem::take(&mut ctx.window.drag_active);
+            ctx.window.press_origin = None;
+            let release_target = if was_dragging {
+                None
+            } else {
+                ctx.handler.click_target(lx, ly)
+            };
             let synthetic = !std::mem::take(&mut ctx.window.mouse_down);
             let press_target = ctx.window.press_target.take();
-            if press_target.is_some() {
+            if press_target.is_some() || was_dragging {
                 // SAFETY: Releases the capture taken on WM_LBUTTONDOWN by this thread.
                 let _ = unsafe { ReleaseCapture() };
+                if was_dragging {
+                    ctx.window.tracking_mouse_leave = false;
+                    ctx.handler.on_event(ctx.window, DockWindowEvent::DragEnd);
+                }
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::LeftRelease);
             }
-            ctx.window.move_glass_pointer(lx, ly, true);
-            if dock_click_outcome(press_target, release_target, synthetic) == ClickOutcome::Emit {
+            if !was_dragging {
+                ctx.window.move_glass_pointer(lx, ly, true);
+            }
+            if dock_click_outcome(press_target, release_target, synthetic, was_dragging)
+                == ClickOutcome::Emit
+            {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::LeftClick(lx, ly));
-            } else if press_target.is_some() {
-                // Cancelled press (released off the icon): give the foreground straight back.
+            } else if press_target.is_some() || was_dragging {
+                // Drag or cancelled press: give the foreground straight back.
                 ctx.window.focus_return.restore();
             }
             return LRESULT(0);
         }
-        WM_CAPTURECHANGED => {
-            if ctx.window.press_target.take().is_some() {
+        WM_KEYDOWN => {
+            if wparam.0 == VK_ESCAPE.0 as usize && ctx.window.drag_active {
+                cancel_active_drag(ctx, true);
+                return LRESULT(0);
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if ctx.window.drag_active {
+                cancel_active_drag(ctx, false);
+            } else if ctx.window.press_target.take().is_some() {
+                ctx.window.press_origin = None;
+                ctx.window.mouse_down = false;
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::LeftRelease);
+                ctx.window.focus_return.restore();
             }
             return LRESULT(0);
         }
+        WM_RBUTTONDOWN => {
+            if ctx.window.drag_active {
+                ctx.window.suppress_rbutton_up = true;
+                cancel_active_drag(ctx, true);
+                return LRESULT(0);
+            }
+        }
         WM_RBUTTONUP => {
+            if std::mem::take(&mut ctx.window.suppress_rbutton_up) {
+                return LRESULT(0);
+            }
+            if ctx.window.drag_active {
+                cancel_active_drag(ctx, true);
+                return LRESULT(0);
+            }
             if ctx.window.press_target.take().is_some() {
+                ctx.window.press_origin = None;
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::LeftRelease);
             }
@@ -1998,6 +2125,14 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == HEARTBEAT_TIMER_ID {
+                if ctx.window.drag_active {
+                    // SAFETY: Read-only key state check so Escape cancels a motionless drag too.
+                    let esc_down =
+                        (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
+                    if esc_down {
+                        cancel_active_drag(ctx, true);
+                    }
+                }
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::HeartbeatTick);
             } else if wparam.0 == VISIBILITY_TIMER_ID {
@@ -2258,26 +2393,52 @@ mod tests {
     fn dock_click_gating_emits_only_for_press_and_release_on_an_icon() {
         // Pressed on an icon: release on the same icon emits; release elsewhere cancels.
         assert_eq!(
-            dock_click_outcome(Some(3), Some(3), false),
+            dock_click_outcome(Some(3), Some(3), false, false),
             ClickOutcome::Emit
         );
         assert_eq!(
-            dock_click_outcome(Some(3), Some(4), false),
+            dock_click_outcome(Some(3), Some(4), false, false),
             ClickOutcome::Ignore
         );
         assert_eq!(
-            dock_click_outcome(Some(3), None, false),
+            dock_click_outcome(Some(3), None, false, false),
+            ClickOutcome::Ignore
+        );
+        // Dragging an icon never emits a click even if released over the original target.
+        assert_eq!(
+            dock_click_outcome(Some(3), Some(3), false, true),
             ClickOutcome::Ignore
         );
         // Pressed on empty Dock space (or after a cancelled gesture) and released on an icon
         // must not launch anything.
         assert_eq!(
-            dock_click_outcome(None, Some(3), false),
+            dock_click_outcome(None, Some(3), false, false),
             ClickOutcome::Ignore
         );
         // Synthetic tests/posted releases still emit.
-        assert_eq!(dock_click_outcome(None, Some(3), true), ClickOutcome::Emit);
-        assert_eq!(dock_click_outcome(None, None, true), ClickOutcome::Ignore);
+        assert_eq!(
+            dock_click_outcome(None, Some(3), true, false),
+            ClickOutcome::Emit
+        );
+        assert_eq!(
+            dock_click_outcome(None, None, true, false),
+            ClickOutcome::Ignore
+        );
+    }
+
+    #[test]
+    fn drag_threshold_distinguishes_jitter_from_intentional_drag() {
+        let origin = (100.0, 50.0);
+        assert!(!drag_threshold_exceeded(origin, (100.0, 50.0)));
+        assert!(!drag_threshold_exceeded(origin, (103.0, 53.0)));
+        assert!(drag_threshold_exceeded(
+            origin,
+            (100.0 + DRAG_THRESHOLD_PX, 50.0)
+        ));
+        assert!(drag_threshold_exceeded(
+            origin,
+            (100.0, 50.0 - DRAG_THRESHOLD_PX - 1.0)
+        ));
     }
 
     #[test]

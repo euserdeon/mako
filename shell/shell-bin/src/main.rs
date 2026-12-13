@@ -63,7 +63,8 @@ mod windows_app {
     use shell_ports::{AppBarHost, AppLauncher, PortError, WindowTracker};
     use shell_render::TidalGlassDockRenderer;
     use shell_ui::{
-        DOCK_SHADOW_PAD_BOTTOM, DockRenderScene, DockUiState, HitResult, MENU_BAR_HEIGHT_DIP,
+        DOCK_SHADOW_PAD_BOTTOM, DockDragOutcome, DockRenderScene, DockUiState, HitResult,
+        MENU_BAR_HEIGHT_DIP,
     };
 
     /// Quitting the shell never takes longer: what is still running then ends with the process.
@@ -411,6 +412,8 @@ mod windows_app {
         slide_dy: f32,
         /// A button is held down on the Dock.
         pressed: bool,
+        /// App id of the icon pressed on `LeftPress`, kept stable if windows change before drag.
+        pressed_app_id: Option<String>,
         /// The Dock's glass at rest (not magnified, not slid away), on screen: what a window
         /// must lie over to cover it.
         rest_glass: ScreenRect,
@@ -723,6 +726,7 @@ mod windows_app {
                 reveal_trace: None,
                 slide_dy: 0.0,
                 pressed: false,
+                pressed_app_id: None,
                 rest_glass: ScreenRect::default(),
                 appbar,
                 last_tick: Instant::now(),
@@ -1844,24 +1848,29 @@ mod windows_app {
                                 (key, bitmap, generation)
                             }
                         };
-                        let dot = (slot.is_running && self.theme.show_indicators).then(|| {
-                            let argb = if slot.is_focused {
-                                self.theme.dot_active_argb
-                            } else {
-                                self.theme.dot_running_argb
-                            };
-                            (
-                                [slot.dot_center.0, slot.dot_center.1],
-                                self.theme.dot_radius,
-                                argb,
-                            )
-                        });
+                        let dot = (!slot.is_dragged
+                            && slot.is_running
+                            && self.theme.show_indicators)
+                            .then(|| {
+                                let argb = if slot.is_focused {
+                                    self.theme.dot_active_argb
+                                } else {
+                                    self.theme.dot_running_argb
+                                };
+                                (
+                                    [slot.dot_center.0, slot.dot_center.1],
+                                    self.theme.dot_radius,
+                                    argb,
+                                )
+                            });
                         GpuDockIcon {
                             key,
                             generation,
                             bitmap,
                             rect: [slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height],
                             dot,
+                            opacity: slot.opacity,
+                            is_dragged: slot.is_dragged,
                         }
                     })
                     .collect();
@@ -2462,16 +2471,144 @@ mod windows_app {
                     self.pressed = true;
                     // macOS: the held-down icon is drawn darker, at once, and nothing moves.
                     if let HitResult::Item(idx) = self.hit_at(lx, ly) {
+                        self.pressed_app_id =
+                            self.model.items().get(idx).map(|it| it.app_id.clone());
                         self.ui.set_pressed(Some(idx));
                         self.wake_animation(window);
                         self.render_and_present(window);
+                    } else {
+                        self.pressed_app_id = None;
                     }
                 }
                 DockWindowEvent::LeftRelease => {
                     self.pressed = false;
+                    self.pressed_app_id = None;
                     self.update_visibility(window);
                     self.ui.set_pressed(None);
                     self.wake_animation(window);
+                }
+                DockWindowEvent::DragStart {
+                    origin_x,
+                    origin_y,
+                    x,
+                    y,
+                } => {
+                    let canvas = (
+                        self.window_rect.width as u32,
+                        self.window_rect.height as u32,
+                    );
+                    let idx = self
+                        .pressed_app_id
+                        .as_deref()
+                        .and_then(|id| self.model.index_of(id))
+                        .or_else(|| match self.hit_at(origin_x, origin_y) {
+                            HitResult::Item(i) => Some(i),
+                            _ => None,
+                        });
+                    self.ui.set_hover(None);
+                    if let Some(idx) = idx
+                        && self.ui.begin_drag(
+                            idx,
+                            (x, y),
+                            self.model.items(),
+                            self.model.pinned_count(),
+                            self.model.has_separator(),
+                            &self.theme,
+                            canvas,
+                        )
+                    {
+                        self.wake_animation(window);
+                        self.render_and_present(window);
+                    }
+                }
+                DockWindowEvent::DragMove(lx, ly) => {
+                    if !self.ui.is_dragging() {
+                        return;
+                    }
+                    let canvas = (
+                        self.window_rect.width as u32,
+                        self.window_rect.height as u32,
+                    );
+                    self.ui.update_drag(
+                        (lx, ly),
+                        self.model.items(),
+                        self.model.pinned_count(),
+                        self.model.has_separator(),
+                        &self.theme,
+                        canvas,
+                    );
+                    let just_woke = !self.is_animating;
+                    self.wake_animation(window);
+                    if just_woke {
+                        self.ui.step(
+                            1.0 / 120.0,
+                            self.model.items(),
+                            self.model.pinned_count(),
+                            self.model.has_separator(),
+                            &self.theme,
+                            canvas,
+                        );
+                        self.render_and_present(window);
+                    }
+                }
+                DockWindowEvent::DragEnd => {
+                    let canvas = (
+                        self.window_rect.width as u32,
+                        self.window_rect.height as u32,
+                    );
+                    self.is_hovering = false;
+                    self.ui.set_hover(None);
+                    let outcome = self.ui.finish_drag(
+                        self.model.items(),
+                        self.model.pinned_count(),
+                        self.model.has_separator(),
+                        &self.theme,
+                        canvas,
+                    );
+                    let pins_changed = match outcome {
+                        DockDragOutcome::Cancelled => false,
+                        DockDragOutcome::MovePinned { app_id, to } => self.update_model(|m| {
+                            m.index_of(&app_id)
+                                .is_some_and(|from| m.move_pinned(from, to))
+                        }),
+                        DockDragOutcome::PinAt { app_id, to } => self.update_model(|m| {
+                            m.index_of(&app_id)
+                                .is_some_and(|from| m.pin_item_at(from, to))
+                        }),
+                        DockDragOutcome::MoveUnpinned { app_id, to } => {
+                            self.update_model(|m| {
+                                m.index_of(&app_id)
+                                    .is_some_and(|from| m.move_unpinned(from, to))
+                            });
+                            false
+                        }
+                        DockDragOutcome::Unpin { app_id } => self.update_model(|m| {
+                            m.index_of(&app_id).is_some_and(|idx| m.unpin_item(idx))
+                        }),
+                    };
+                    if pins_changed {
+                        self.pins_changed();
+                    }
+                    self.wake_animation(window);
+                    self.render_and_present(window);
+                }
+                DockWindowEvent::DragCancel => {
+                    let canvas = (
+                        self.window_rect.width as u32,
+                        self.window_rect.height as u32,
+                    );
+                    self.is_hovering = false;
+                    self.ui.set_hover(None);
+                    if self.ui.cancel_drag(
+                        self.model.items(),
+                        self.model.pinned_count(),
+                        self.model.has_separator(),
+                        &self.theme,
+                        canvas,
+                    ) {
+                        self.wake_animation(window);
+                        self.render_and_present(window);
+                    }
                 }
                 DockWindowEvent::LeftClick(lx, ly) => {
                     let trace = DockLaunchTrace::begin();

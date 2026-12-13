@@ -595,27 +595,85 @@ impl DockModel {
         self.items != prev
     }
 
-    /// Pins an unpinned running item so it persists in `dock.json`.
-    pub fn pin_item(&mut self, index: usize) -> bool {
+    /// Returns the live slot index for `app_id`, if present in the Dock.
+    pub fn index_of(&self, app_id: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|it| it.app_id.eq_ignore_ascii_case(app_id))
+    }
+
+    /// Reorders a pinned item from `from` to `to` within the pinned section.
+    ///
+    /// Returns `true` if the order changed.
+    pub fn move_pinned(&mut self, from: usize, to: usize) -> bool {
+        let pinned_n = self.pinned.len();
+        if from >= pinned_n || pinned_n < 2 {
+            return false;
+        }
+        let target = to.min(pinned_n - 1);
+        if from == target {
+            return false;
+        }
+        let pin = self.pinned.remove(from);
+        self.pinned.insert(target, pin);
+        if from < self.items.len() && target < self.items.len() {
+            let item = self.items.remove(from);
+            self.items.insert(target, item);
+        }
+        true
+    }
+
+    /// Pins an unpinned running item at `index` directly into `target_pinned_index` so it persists
+    /// in `dock.json` at that exact position.
+    pub fn pin_item_at(&mut self, index: usize, target_pinned_index: usize) -> bool {
         let Some(item) = self.items.get(index).cloned() else {
             return false;
         };
         if item.pinned {
             return false;
         }
-        self.pinned.push(PinnedApp {
-            id: item.app_id.clone(),
-            name: item.display_name.clone(),
-            exec: item.exec.clone(),
-            args: item.args.clone(),
-        });
-        self.unpinned_order.retain(|id| id != &item.app_id);
-        if let Some(slot) = self.items.get_mut(index) {
-            slot.pinned = true;
-        }
-        // Keep pinned items grouped before unpinned items immediately.
-        self.items.sort_by_key(|it| !it.pinned);
+        let insert_at = target_pinned_index.min(self.pinned.len());
+        self.pinned.insert(
+            insert_at,
+            PinnedApp {
+                id: item.app_id.clone(),
+                name: item.display_name.clone(),
+                exec: item.exec.clone(),
+                args: item.args.clone(),
+            },
+        );
+        self.unpinned_order
+            .retain(|id| !id.eq_ignore_ascii_case(&item.app_id));
+        let mut slot = self.items.remove(index);
+        slot.pinned = true;
+        self.items.insert(insert_at, slot);
         true
+    }
+
+    /// Reorders an unpinned running item within the unpinned section (`from` and `to` are indices
+    /// in `items()` at or after `pinned_count()`).
+    pub fn move_unpinned(&mut self, from: usize, to: usize) -> bool {
+        let pinned_n = self.pinned.len();
+        let total = self.items.len();
+        if from < pinned_n || from >= total || total.saturating_sub(pinned_n) < 2 {
+            return false;
+        }
+        let target = to.clamp(pinned_n, total - 1);
+        if from == target {
+            return false;
+        }
+        let item = self.items.remove(from);
+        self.items.insert(target, item);
+        self.unpinned_order = self.items[pinned_n..]
+            .iter()
+            .map(|it| it.app_id.clone())
+            .collect();
+        true
+    }
+
+    /// Pins an unpinned running item so it persists in `dock.json`.
+    pub fn pin_item(&mut self, index: usize) -> bool {
+        self.pin_item_at(index, self.pinned.len())
     }
 
     /// Unpins a pinned item. If it has no running windows, it is immediately removed from the dock.
@@ -1051,6 +1109,129 @@ mod tests {
             1
         );
         assert_eq!(cfg.pinned[0].id, "mako-finder");
+    }
+
+    #[test]
+    fn move_pinned_reorders_items_and_persists_through_dock_json() {
+        let cfg = DockConfig::default_windows_pins();
+        let mut model = DockModel::from_config(&cfg);
+        let initial_ids: Vec<String> = model.items().iter().map(|i| i.app_id.clone()).collect();
+        assert!(initial_ids.len() >= 4);
+
+        // No-op moves return false.
+        assert!(!model.move_pinned(1, 1));
+        assert!(!model.move_pinned(99, 0));
+
+        // Move first item forward to index 2.
+        assert!(model.move_pinned(0, 2));
+        assert_eq!(model.items()[0].app_id, initial_ids[1]);
+        assert_eq!(model.items()[1].app_id, initial_ids[2]);
+        assert_eq!(model.items()[2].app_id, initial_ids[0]);
+        assert_eq!(model.pinned()[2].id, initial_ids[0]);
+        assert_eq!(model.index_of(&initial_ids[0]), Some(2));
+
+        // Move item backward to index 0, clamping out-of-range targets on the high end too.
+        assert!(model.move_pinned(2, 0));
+        assert_eq!(model.items()[0].app_id, initial_ids[0]);
+        assert!(model.move_pinned(0, 999));
+        assert_eq!(
+            model.items().last().unwrap().app_id,
+            initial_ids[0],
+            "target past pinned len clamps to last pinned slot"
+        );
+
+        // Persisted order survives JSON round-trip.
+        let saved_cfg = model.to_config(DockThemeMode::Light, 48.0, 1.75, false, true);
+        let restored = DockConfig::from_json_str(&saved_cfg.to_json_pretty().unwrap()).unwrap();
+        let restored_ids: Vec<String> = restored.pinned.iter().map(|p| p.id.clone()).collect();
+        let expected_ids: Vec<String> = model.pinned().iter().map(|p| p.id.clone()).collect();
+        assert_eq!(restored_ids, expected_ids);
+    }
+
+    #[test]
+    fn pin_item_at_inserts_running_app_at_exact_pinned_slot() {
+        let cfg = DockConfig::default_windows_pins();
+        let mut model = DockModel::from_config(&cfg);
+        let initial_pinned = model.pinned_count();
+
+        let running = WindowInfo {
+            id: WindowId(77),
+            title: "Code".into(),
+            exe_path: r"C:\Apps\Code.exe".into(),
+            app_id: "code".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            pid: 77,
+            is_visible: true,
+            is_minimized: false,
+            is_focused: true,
+            is_tool_window: false,
+            is_app_window: true,
+            is_cloaked: false,
+            has_owner: false,
+            is_no_activate: false,
+            is_bare_popup: false,
+        };
+        model.sync_windows(std::slice::from_ref(&running), 1);
+        assert!(model.has_separator());
+        let unpinned_idx = model.index_of("code").expect("code is in dock");
+        assert_eq!(unpinned_idx, initial_pinned);
+
+        // Pin directly into slot 1.
+        assert!(model.pin_item_at(unpinned_idx, 1));
+        assert_eq!(model.pinned_count(), initial_pinned + 1);
+        assert!(!model.has_separator());
+        assert_eq!(model.items()[1].app_id, "code");
+        assert!(model.items()[1].pinned);
+        assert!(model.items()[1].is_running());
+        assert_eq!(model.pinned()[1].id, "code");
+
+        // Subsequent window sync preserves the new pinned slot.
+        model.sync_windows(&[running], 1);
+        assert_eq!(model.items()[1].app_id, "code");
+        assert!(!model.pin_item_at(1, 0), "already pinned returns false");
+    }
+
+    #[test]
+    fn move_unpinned_reorders_running_apps_and_survives_window_sync() {
+        let cfg = DockConfig::default_windows_pins();
+        let mut model = DockModel::from_config(&cfg);
+        let p = model.pinned_count();
+        let mk_win = |id: u64, app: &str| WindowInfo {
+            id: WindowId(id),
+            title: app.into(),
+            exe_path: format!(r"C:\Apps\{app}.exe"),
+            app_id: app.into(),
+            class_name: "App".into(),
+            pid: id as u32,
+            is_visible: true,
+            is_minimized: false,
+            is_focused: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_cloaked: false,
+            has_owner: false,
+            is_no_activate: false,
+            is_bare_popup: false,
+        };
+        let wins = vec![mk_win(1, "alpha"), mk_win(2, "beta"), mk_win(3, "gamma")];
+        model.sync_windows(&wins, 999);
+        assert_eq!(model.items()[p].app_id, "alpha");
+        assert_eq!(model.items()[p + 1].app_id, "beta");
+        assert_eq!(model.items()[p + 2].app_id, "gamma");
+
+        // Cannot move pinned via move_unpinned.
+        assert!(!model.move_unpinned(0, p));
+        // Move gamma to first unpinned slot.
+        assert!(model.move_unpinned(p + 2, p));
+        assert_eq!(model.items()[p].app_id, "gamma");
+        assert_eq!(model.items()[p + 1].app_id, "alpha");
+        assert_eq!(model.items()[p + 2].app_id, "beta");
+
+        // Subsequent sync preserves the user's unpinned order.
+        assert!(!model.sync_windows(&wins, 999));
+        assert_eq!(model.items()[p].app_id, "gamma");
+        assert_eq!(model.items()[p + 1].app_id, "alpha");
+        assert_eq!(model.items()[p + 2].app_id, "beta");
     }
 
     #[test]
