@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use crate::i18n::Language;
+use crate::i18n::{Language, fill, ui_strings};
 use crate::menu_bar::fuzzy_score;
 
 use super::date::{Date, DateTime, TimeOfDay};
@@ -26,6 +26,105 @@ pub const MAX_QUICK_EVENT_MINUTES: i64 = 24 * 60;
 pub const DEFAULT_EVENT_REMINDER_MINUTES: u32 = 10;
 /// Imminent-event lookahead where an upcoming timed meeting takes priority over a running one.
 const IMMINENT_EVENT_MINUTES: i64 = 15;
+/// Default lookahead window (minutes) for surfacing the next timed event on the Menu Bar.
+pub const DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES: i64 = 120;
+/// Maximum character length for an event title shown inside the compact Menu Bar live pill.
+const MAX_MENUBAR_EVENT_TITLE_CHARS: usize = 18;
+
+/// Category of dynamic live indicator rendered in the top Menu Bar's `Live` slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuBarLiveKind {
+    TimerRunning,
+    TimerPaused,
+    EventInProgress,
+    EventUpcoming,
+}
+
+/// Compact live status pill rendered in the top Menu Bar (`04:32` or `Daily · 12m`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuBarLivePill {
+    pub kind: MenuBarLiveKind,
+    pub label: String,
+    /// Optional accent colour (`0xRRGGBB`, e.g. the event's calendar colour).
+    pub accent_rgb: Option<u32>,
+}
+
+/// Formats a compact event lead-time badge (`now` / `agora`, `12m`, `1h 15m`, `2h`).
+pub fn format_compact_event_lead(minutes_until: i64, lang: Language) -> String {
+    let ui = ui_strings(lang);
+    if minutes_until <= 0 {
+        return ui.menubar_live_now.to_string();
+    }
+    let hours = minutes_until / 60;
+    let mins = minutes_until % 60;
+    if hours == 0 {
+        let m = mins.to_string();
+        fill(ui.menubar_live_in_minutes, &[&m])
+    } else if mins == 0 {
+        let h = hours.to_string();
+        fill(ui.menubar_live_in_hours, &[&h])
+    } else {
+        let h = hours.to_string();
+        let m = mins.to_string();
+        fill(ui.menubar_live_in_hours_mins, &[&h, &m])
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Computes the compact live pill to show in the top Menu Bar, or `None` when nothing active or
+/// imminent needs attention.
+///
+/// Running/paused timers take priority over upcoming events so a live countdown is never hidden.
+pub fn compute_menu_bar_live_pill(
+    data: &CalendarData,
+    runtime: &Runtime,
+    now: DateTime,
+    now_ms: u64,
+    lang: Language,
+    show_timer: bool,
+    event_lookahead_minutes: i64,
+) -> Option<MenuBarLivePill> {
+    if show_timer && let Some(timer) = primary_live_timer(data, runtime, now_ms) {
+        let kind = if timer.is_running() {
+            MenuBarLiveKind::TimerRunning
+        } else {
+            MenuBarLiveKind::TimerPaused
+        };
+        return Some(MenuBarLivePill {
+            kind,
+            label: timer.formatted_remaining(),
+            accent_rgb: None,
+        });
+    }
+
+    if event_lookahead_minutes > 0
+        && let Some(ev) = next_timed_event(data, now, event_lookahead_minutes)
+    {
+        let title = truncate_chars(&ev.title, MAX_MENUBAR_EVENT_TITLE_CHARS);
+        let lead = format_compact_event_lead(ev.minutes_until_start, lang);
+        let kind = if ev.is_in_progress() {
+            MenuBarLiveKind::EventInProgress
+        } else {
+            MenuBarLiveKind::EventUpcoming
+        };
+        return Some(MenuBarLivePill {
+            kind,
+            label: format!("{title} · {lead}"),
+            accent_rgb: Some(ev.color & 0x00FF_FFFF),
+        });
+    }
+
+    None
+}
 
 /// Snapshot of a running or paused timer for the Menu Bar pill and Spotlight.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,5 +770,77 @@ mod tests {
             alarm.next_ring(&Runtime::default(), now),
             Some(Date::new(2026, 12, 14).at(7, 30))
         );
+    }
+
+    #[test]
+    fn menu_bar_live_pill_prioritizes_timer_over_event_and_is_none_when_idle() {
+        let mut data = base_data();
+        let runtime = Runtime::default();
+        let now = Date::new(2026, 12, 13).at(10, 0);
+        let now_ms = 2_000_000;
+
+        // Nothing active or upcoming -> None (zero clutter).
+        assert_eq!(
+            compute_menu_bar_live_pill(&data, &runtime, now, now_ms, Language::EnUs, true, 120),
+            None
+        );
+
+        // Upcoming event within 120m surfaces with compact lead time.
+        data.create_quick_event("Design Review".into(), now.date.at(10, 25), 30, Language::EnUs);
+        let ev_pill =
+            compute_menu_bar_live_pill(&data, &runtime, now, now_ms, Language::EnUs, true, 120)
+                .unwrap();
+        assert_eq!(ev_pill.kind, MenuBarLiveKind::EventUpcoming);
+        assert_eq!(ev_pill.label, "Design Review · 25m");
+
+        // In-progress event shows localized "agora" in PT-BR.
+        let in_prog = compute_menu_bar_live_pill(
+            &data,
+            &runtime,
+            now.date.at(10, 30),
+            now_ms,
+            Language::PtBr,
+            true,
+            120,
+        )
+        .unwrap();
+        assert_eq!(in_prog.kind, MenuBarLiveKind::EventInProgress);
+        assert_eq!(in_prog.label, "Design Review · agora");
+
+        // Active timer takes priority over the event.
+        let id = data.start_quick_timer(272_000, "Coffee".into(), now_ms);
+        let timer_pill =
+            compute_menu_bar_live_pill(&data, &runtime, now, now_ms, Language::EnUs, true, 120)
+                .unwrap();
+        assert_eq!(timer_pill.kind, MenuBarLiveKind::TimerRunning);
+        assert_eq!(timer_pill.label, "04:32");
+
+        // Pausing flips kind to TimerPaused while keeping countdown visible.
+        assert!(data.pause_timer(id, now_ms + 2_000));
+        let paused_pill = compute_menu_bar_live_pill(
+            &data,
+            &runtime,
+            now,
+            now_ms + 5_000,
+            Language::EnUs,
+            true,
+            120,
+        )
+        .unwrap();
+        assert_eq!(paused_pill.kind, MenuBarLiveKind::TimerPaused);
+        assert_eq!(paused_pill.label, "04:30");
+
+        // Disabling timers falls back to the upcoming event.
+        let fallback = compute_menu_bar_live_pill(
+            &data,
+            &runtime,
+            now,
+            now_ms + 5_000,
+            Language::EnUs,
+            false,
+            120,
+        )
+        .unwrap();
+        assert_eq!(fallback.kind, MenuBarLiveKind::EventUpcoming);
     }
 }

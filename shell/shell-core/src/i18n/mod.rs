@@ -592,6 +592,21 @@ pub struct UiStrings {
     pub search_action_open_world_clock: &'static str,
     pub search_footer_hint: &'static str,
 
+    // Menu Bar Live Timer & Agenda Popover
+    pub menubar_live_title: &'static str,
+    pub menubar_live_quick_timers: &'static str,
+    pub menubar_live_active_timers: &'static str,
+    pub menubar_live_no_timers: &'static str,
+    pub menubar_live_up_next: &'static str,
+    pub menubar_live_no_events: &'static str,
+    pub menubar_live_open_calendar: &'static str,
+    pub menubar_live_open_timers: &'static str,
+    pub menubar_live_plus_one_min: &'static str,
+    pub menubar_live_now: &'static str,
+    pub menubar_live_in_minutes: &'static str,
+    pub menubar_live_in_hours_mins: &'static str,
+    pub menubar_live_in_hours: &'static str,
+
     // Control Center
     pub control_center_title: &'static str,
     pub bluetooth: &'static str,

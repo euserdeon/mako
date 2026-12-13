@@ -789,6 +789,138 @@ pub fn blit_tray_pin_icon(
     }
 }
 
+/// Minimalist monochrome stopwatch/timer dial for the Menu Bar live timer pill.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_live_timer_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    paused: bool,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let s = scale.clamp(0.75, 4.0);
+    let r = 5.0 * s;
+    let stroke = (1.35 * s).max(1.1);
+    let dial_cy = cy + 0.7 * s;
+    let crown_y = dial_cy - r - 1.7 * s;
+    let crown_hw = 2.0 * s;
+
+    let min_x = (cx - r - 3.0 * s).floor() as i32;
+    let max_x = (cx + r + 3.0 * s).ceil() as i32;
+    let min_y = (crown_y - 2.0 * s).floor() as i32;
+    let max_y = (dial_cy + r + 3.0 * s).ceil() as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let x = px as f32 + 0.5;
+            let y = py as f32 + 0.5;
+            let dx = x - cx;
+            let dy = y - dial_cy;
+
+            let ring_d = (dx.hypot(dy) - r).abs() - stroke * 0.5;
+            let crown_d = sd_segment(x, y, cx - crown_hw, crown_y, cx + crown_hw, crown_y)
+                - stroke * 0.48;
+            let inner_d = if paused {
+                let bar_off = 1.45 * s;
+                let bar_hh = 2.0 * s;
+                let b1 = sd_segment(
+                    x,
+                    y,
+                    cx - bar_off,
+                    dial_cy - bar_hh,
+                    cx - bar_off,
+                    dial_cy + bar_hh,
+                ) - stroke * 0.45;
+                let b2 = sd_segment(
+                    x,
+                    y,
+                    cx + bar_off,
+                    dial_cy - bar_hh,
+                    cx + bar_off,
+                    dial_cy + bar_hh,
+                ) - stroke * 0.45;
+                b1.min(b2)
+            } else {
+                // Crisp 12-to-2 countdown hand inside the dial.
+                let hand = sd_segment(x, y, cx, dial_cy, cx + 2.2 * s, dial_cy - 2.2 * s)
+                    - stroke * 0.45;
+                let center_dot = dx.hypot(dy) - stroke * 0.55;
+                hand.min(center_dot)
+            };
+
+            let d = ring_d.min(crown_d).min(inner_d);
+            let cov = cov_from_sd(d);
+            if cov > 0.002 {
+                if shadow_alpha > 0.005 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
+            }
+        }
+    }
+}
+
+/// Minimalist monochrome calendar card glyph for the Menu Bar upcoming event pill.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_live_event_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    in_progress: bool,
+    ink_rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    let s = scale.clamp(0.75, 4.0);
+    let hw = 5.4 * s;
+    let hh = 5.0 * s;
+    let rad = 2.0 * s;
+    let stroke = (1.3 * s).max(1.1);
+
+    let min_x = (cx - hw - 2.0 * s).floor() as i32;
+    let max_x = (cx + hw + 2.0 * s).ceil() as i32;
+    let min_y = (cy - hh - 2.0 * s).floor() as i32;
+    let max_y = (cy + hh + 2.0 * s).ceil() as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let x = px as f32 + 0.5;
+            let y = py as f32 + 0.5;
+            let dx = x - cx;
+            let dy = y - cy;
+
+            let box_sd = sd_rounded_box(dx, dy, hw, hh, rad);
+            let border = box_sd.abs() - stroke * 0.5;
+            // Top header bar across the miniature calendar card.
+            let header_bar = if box_sd <= 0.0 && dy <= -hh + 3.0 * s {
+                box_sd.max(dy - (-hh + 3.0 * s))
+            } else {
+                10.0
+            };
+            // Inner dot (larger when the event is happening right now).
+            let dot_r = if in_progress { 2.0 * s } else { 1.35 * s };
+            let dot = dx.hypot(dy - 1.4 * s) - dot_r;
+
+            let d = border.min(header_bar).min(dot);
+            let cov = cov_from_sd(d);
+            if cov > 0.002 {
+                if shadow_alpha > 0.005 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,6 +1001,14 @@ mod tests {
             buf.fill(0);
             blit_tray_pin_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, 16.0 * scale, None, (255, 255, 255), 1.0, 0.2);
             assert!(buf.iter().any(|&p| (p >> 24) > 128), "tray pin fallback empty at {scale}x");
+
+            buf.fill(0);
+            draw_live_timer_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, false, (255, 255, 255), 1.0, 0.2);
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "live timer icon empty at {scale}x");
+
+            buf.fill(0);
+            draw_live_event_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, true, (255, 255, 255), 1.0, 0.2);
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "live event icon empty at {scale}x");
         }
     }
 }

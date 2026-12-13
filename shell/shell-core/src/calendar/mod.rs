@@ -21,10 +21,11 @@ pub mod time_grid;
 pub use alerts::{Alert, AlertAction, AlertKind, AlertSound, AlertWords, alert_for};
 pub use date::{Date, DateTime, MINUTES_PER_DAY, TimeOfDay, Weekday, WeekdaySet, month_grid};
 pub use live::{
-    DEFAULT_EVENT_REMINDER_MINUTES, DEFAULT_QUICK_EVENT_MINUTES, LiveTimer,
-    MAX_QUICK_EVENT_MINUTES, MAX_TIMER_DURATION_MS, MIN_TIMER_DURATION_MS, UpcomingEvent,
-    active_timers, day_events, format_timer_countdown, next_timed_event, next_timer_tick_ms,
-    primary_live_timer, search_events, upcoming_events,
+    DEFAULT_EVENT_REMINDER_MINUTES, DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES,
+    DEFAULT_QUICK_EVENT_MINUTES, LiveTimer, MAX_QUICK_EVENT_MINUTES, MAX_TIMER_DURATION_MS,
+    MIN_TIMER_DURATION_MS, MenuBarLiveKind, MenuBarLivePill, UpcomingEvent, active_timers,
+    compute_menu_bar_live_pill, day_events, format_compact_event_lead, format_timer_countdown,
+    next_timed_event, next_timer_tick_ms, primary_live_timer, search_events, upcoming_events,
 };
 pub use model::{
     Alarm, CalendarData, CalendarInfo, CalendarSettings, CalendarView, Event, ItemId, Repeat,

@@ -16,8 +16,12 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use shell_core::calendar::{
+    CalendarData, DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES, Date, DateTime, MenuBarLiveKind,
+    MenuBarLivePill, Runtime, TimeOfDay, compute_menu_bar_live_pill, next_timer_tick_ms,
+};
 use shell_core::{
     ActiveAppInfo, BatteryStatus, DockTheme, Language, MenuBarConfig, NetworkStatus, ScreenRect,
     TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry, format_menu_bar_clock,
@@ -63,8 +67,8 @@ use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
     blend_over, blit_tray_pin_icon, draw_battery_icon, draw_control_center_icon,
-    draw_mako_shark_icon, draw_network_icon, draw_search_icon, draw_tray_icon, plot_ink_pixel,
-    premul_argb, sd_rounded_box,
+    draw_live_event_icon, draw_live_timer_icon, draw_mako_shark_icon, draw_network_icon,
+    draw_search_icon, draw_tray_icon, plot_ink_pixel, premul_argb, sd_rounded_box,
 };
 use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
@@ -882,6 +886,7 @@ pub struct MonitorMenuBar {
     fullscreen_active: bool,
     peek_dwell_start: Option<Instant>,
     peeking_fullscreen: bool,
+    live_kind: Option<MenuBarLiveKind>,
 }
 
 impl MonitorMenuBar {
@@ -1003,6 +1008,7 @@ impl MonitorMenuBar {
             fullscreen_active: false,
             peek_dwell_start: None,
             peeking_fullscreen: false,
+            live_kind: None,
         })
     }
 
@@ -1121,6 +1127,7 @@ impl MonitorMenuBar {
         cfg: &MenuBarConfig,
         replace_taskbar: bool,
         pinned_tray_count: usize,
+        live_pill: Option<&MenuBarLivePill>,
         clock_text: &str,
     ) {
         let show_bat = battery.should_show(cfg.show_battery);
@@ -1130,6 +1137,8 @@ impl MonitorMenuBar {
             None
         };
         let show_tray = cfg.show_tray.is_visible(replace_taskbar);
+        self.live_kind = live_pill.map(|p| p.kind);
+        let live_text = live_pill.map(|p| p.label.as_str());
         let fonts = &self.fonts;
         self.layout = MenuBarLayout::compute(
             self.rect.width as f32,
@@ -1140,6 +1149,7 @@ impl MonitorMenuBar {
             pct_str.as_deref(),
             show_tray,
             pinned_tray_count,
+            live_text,
             clock_text,
             |text, bold| fonts.measure_width(text, bold),
         );
@@ -1225,6 +1235,62 @@ impl MonitorMenuBar {
                         0.96,
                         shadow_alpha,
                     );
+                }
+                TopBarItemId::Right(TopBarSystemItem::Live) => {
+                    let pad_x = (8.5 * s).round();
+                    let icon_cx = slot.rect.x + pad_x + slot.icon_width * 0.5;
+                    let kind = self.live_kind.unwrap_or(MenuBarLiveKind::TimerRunning);
+                    match kind {
+                        MenuBarLiveKind::TimerRunning | MenuBarLiveKind::TimerPaused => {
+                            draw_live_timer_icon(
+                                &mut self.fg_buf,
+                                bw,
+                                bh,
+                                icon_cx,
+                                cy,
+                                s,
+                                kind == MenuBarLiveKind::TimerPaused,
+                                ink_rgb,
+                                if kind == MenuBarLiveKind::TimerPaused { 0.78 } else { 0.98 },
+                                shadow_alpha,
+                            );
+                        }
+                        MenuBarLiveKind::EventInProgress | MenuBarLiveKind::EventUpcoming => {
+                            draw_live_event_icon(
+                                &mut self.fg_buf,
+                                bw,
+                                bh,
+                                icon_cx,
+                                cy,
+                                s,
+                                kind == MenuBarLiveKind::EventInProgress,
+                                ink_rgb,
+                                0.98,
+                                shadow_alpha,
+                            );
+                        }
+                    }
+                    if !slot.label.is_empty() {
+                        let tx = (slot.rect.x + pad_x + slot.icon_width + (5.0 * s).round())
+                            .round() as i32;
+                        let alpha = if kind == MenuBarLiveKind::TimerPaused {
+                            0.82
+                        } else {
+                            0.98
+                        };
+                        self.fonts.draw_text(
+                            &mut self.fg_buf,
+                            bw,
+                            bh,
+                            &slot.label,
+                            false,
+                            tx,
+                            cy_i,
+                            ink_rgb,
+                            alpha,
+                            shadow_alpha,
+                        );
+                    }
                 }
                 TopBarItemId::TrayPin(idx) => {
                     let icon = pinned_tray
@@ -1629,18 +1695,33 @@ fn capture_pace(ui: &MenuBarUiState) -> CapturePace {
 pub struct TopMenuBarHost {
     pub bars: Vec<MonitorMenuBar>,
     pub clock_text: String,
+    pub live_pill: Option<MenuBarLivePill>,
     pub pinned_tray: Vec<TrayIconEntry>,
+    calendar: CalendarData,
+    runtime: Runtime,
     last_minute: (u8, u8),
 }
 
 impl TopMenuBarHost {
     pub fn new() -> Self {
+        let (calendar, runtime) = crate::ecosystem::load_calendar_snapshot();
         Self {
             bars: Vec::new(),
             clock_text: String::new(),
+            live_pill: None,
             pinned_tray: Vec::new(),
+            calendar,
+            runtime,
             last_minute: (255, 255),
         }
+    }
+
+    /// Reloads the cached Calendar + Runtime snapshot from disk (called on startup and when
+    /// `FinderMessage::CalendarChanged` arrives, never on clock ticks).
+    pub fn reload_calendar(&mut self) {
+        let (calendar, runtime) = crate::ecosystem::load_calendar_snapshot();
+        self.calendar = calendar;
+        self.runtime = runtime;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1694,7 +1775,20 @@ impl TopMenuBarHost {
 
     pub fn update_clock(&mut self, lang: Language, use_24h: bool) -> (bool, u32) {
         let now = LocalClockNow::now();
-        let next_ms = now.ms_until_next_minute();
+        let now_dt = DateTime {
+            date: Date::new(now.year, now.month, now.day),
+            time: TimeOfDay::new(now.hour, now.minute),
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+
+        let mut next_ms = now.ms_until_next_minute();
+        if let Some(timer_ms) = next_timer_tick_ms(&self.calendar, &self.runtime, now_ms) {
+            let wake_ms = (timer_ms.saturating_add(20)).min(u64::from(u32::MAX)) as u32;
+            next_ms = next_ms.min(wake_ms.max(40));
+        }
+
         let key = (now.hour, now.minute);
         let formatted = format_menu_bar_clock(
             now.month,
@@ -1705,13 +1799,25 @@ impl TopMenuBarHost {
             lang,
             use_24h,
         );
-        if key != self.last_minute || self.clock_text != formatted {
+        let next_live = compute_menu_bar_live_pill(
+            &self.calendar,
+            &self.runtime,
+            now_dt,
+            now_ms,
+            lang,
+            true,
+            DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES,
+        );
+        let clock_changed = key != self.last_minute || self.clock_text != formatted;
+        let live_changed = self.live_pill != next_live;
+        if clock_changed {
             self.last_minute = key;
             self.clock_text = formatted;
-            (true, next_ms)
-        } else {
-            (false, next_ms)
         }
+        if live_changed {
+            self.live_pill = next_live;
+        }
+        (clock_changed || live_changed, next_ms)
     }
 
     pub fn relayout_all(
@@ -1723,6 +1829,7 @@ impl TopMenuBarHost {
         replace_taskbar: bool,
     ) {
         let pin_count = self.pinned_tray.len();
+        let live_pill = self.live_pill.as_ref();
         for bar in &mut self.bars {
             bar.rebuild_layout(
                 lang,
@@ -1731,6 +1838,7 @@ impl TopMenuBarHost {
                 cfg,
                 replace_taskbar,
                 pin_count,
+                live_pill,
                 &self.clock_text,
             );
         }

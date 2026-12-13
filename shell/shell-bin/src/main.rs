@@ -3890,9 +3890,29 @@ mod windows_app {
                             _ => {}
                         }
                     }
-                    // The Calendar saved: its alarms are armed again from the file.
-                    if calendar && let Some(alerts) = &main.alerts {
-                        alerts.reload();
+                    // The Calendar saved: its alarms and the Menu Bar live pill reload from disk.
+                    if calendar {
+                        if let Some(alerts) = &main.alerts {
+                            alerts.reload();
+                        }
+                        self.top_bar.reload_calendar();
+                        if !self.top_bar.is_empty() {
+                            let (changed, next_ms) = self
+                                .top_bar
+                                .update_clock(self.resolved_lang(), self.resolved_24h());
+                            window.schedule_clock_timer(next_ms);
+                            if changed {
+                                self.top_bar.relayout_all(
+                                    self.resolved_lang(),
+                                    &self.active_app,
+                                    self.battery,
+                                    &self.menu_bar_cfg,
+                                    self.replace_taskbar,
+                                );
+                                self.top_bar
+                                    .present_all(&self.theme, self.battery, &self.network);
+                            }
+                        }
                     }
                     if let Some(mut appearance) = preview {
                         appearance.glass = appearance.glass.sanitize();

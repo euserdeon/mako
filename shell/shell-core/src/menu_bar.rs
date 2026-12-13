@@ -117,6 +117,8 @@ impl TopBarMenuKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TopBarSystemItem {
     Tray,
+    /// Dynamic live timer countdown or imminent calendar event pill.
+    Live,
     Battery,
     Network,
     Search,
@@ -125,8 +127,9 @@ pub enum TopBarSystemItem {
 }
 
 impl TopBarSystemItem {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Tray,
+        Self::Live,
         Self::Battery,
         Self::Network,
         Self::Search,
