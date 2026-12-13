@@ -732,6 +732,9 @@ impl SettingsApp {
             Control::ToggleSystemHud => {
                 appearance.dock.show_system_hud = !appearance.dock.show_system_hud;
             }
+            Control::ToggleMediaHud => {
+                appearance.dock.show_media_hud = !appearance.dock.show_media_hud;
+            }
             Control::ToggleWindowSwitcher => {
                 appearance.dock.show_window_switcher = !appearance.dock.show_window_switcher;
             }
@@ -2369,6 +2372,7 @@ mod tests {
         app.damage = Damage::FULL;
         run_and_check(&mut app, "initial");
         assert!(app.view.appearance.dock.show_system_hud);
+        assert!(app.view.appearance.dock.show_media_hud);
         assert!(app.view.appearance.dock.show_window_switcher);
         assert!(app.view.appearance.dock.show_window_tiling);
 
@@ -2377,6 +2381,13 @@ mod tests {
         assert!(app.needs_frame(false));
         let share = run_and_check(&mut app, "toggle system hud");
         assert!(share < 0.25, "toggling HUD drew {share} of the window");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        app.activate(Control::ToggleMediaHud);
+        assert!(!app.view.appearance.dock.show_media_hud);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle media hud");
+        assert!(share < 0.25, "toggling media HUD drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
 
         app.activate(Control::ToggleWindowSwitcher);

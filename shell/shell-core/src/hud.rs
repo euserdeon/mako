@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::menu_bar::MediaPlaybackState;
+use crate::window::IconBitmap;
+
 /// Which system metric the floating Liquid Glass HUD pill is currently displaying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,13 +16,25 @@ pub enum SystemHudKind {
     #[default]
     Volume,
     Brightness,
+    MediaTrack,
 }
 
 /// Incoming OS or user event delivered to the System HUD state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemHudEvent {
-    Volume { percent: u8, muted: bool },
-    Brightness { percent: u8 },
+    Volume {
+        percent: u8,
+        muted: bool,
+    },
+    Brightness {
+        percent: u8,
+    },
+    MediaTrack {
+        title: String,
+        artist: String,
+        playing: bool,
+        artwork: Option<IconBitmap>,
+    },
 }
 
 /// Lifecycle phase of the floating HUD pill.
@@ -34,6 +49,8 @@ pub enum HudPhase {
 
 /// Duration the HUD stays visible after the most recent volume/brightness change (seconds).
 pub const HUD_HOLD_SECONDS: f32 = 1.45;
+/// Duration the Media Track HUD stays visible after a song change (seconds).
+pub const MEDIA_HUD_HOLD_SECONDS: f32 = 2.25;
 /// Standard volume keyboard step (2%, matching Windows 11 native volume keys).
 pub const VOLUME_STEP_PERCENT: u8 = 2;
 /// Standard brightness keyboard step (5%).
@@ -135,6 +152,10 @@ pub struct SystemHudState {
     kind: SystemHudKind,
     percent: u8,
     muted: bool,
+    media_title: String,
+    media_artist: String,
+    media_playing: bool,
+    media_artwork: Option<IconBitmap>,
     morph: HudSpring,
     level: HudSpring,
     hold_remaining_s: f32,
@@ -153,6 +174,10 @@ impl SystemHudState {
             kind: SystemHudKind::Volume,
             percent: 0,
             muted: false,
+            media_title: String::new(),
+            media_artist: String::new(),
+            media_playing: false,
+            media_artwork: None,
             morph: HudSpring::settled(0.0),
             level: HudSpring::settled(0.0),
             hold_remaining_s: 0.0,
@@ -173,6 +198,22 @@ impl SystemHudState {
 
     pub const fn is_muted(&self) -> bool {
         self.muted
+    }
+
+    pub fn media_title(&self) -> &str {
+        &self.media_title
+    }
+
+    pub fn media_artist(&self) -> &str {
+        &self.media_artist
+    }
+
+    pub const fn media_playing(&self) -> bool {
+        self.media_playing
+    }
+
+    pub fn media_artwork(&self) -> Option<&IconBitmap> {
+        self.media_artwork.as_ref()
     }
 
     pub const fn is_visible(&self) -> bool {
@@ -196,14 +237,29 @@ impl SystemHudState {
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// Triggers or updates the HUD with a new volume/mute or brightness reading.
+    /// Triggers or updates the HUD with a new volume/mute, brightness, or media track event.
     pub fn trigger(&mut self, event: SystemHudEvent) {
-        let (next_kind, next_pct, next_muted) = match event {
+        let (next_kind, next_pct, next_muted, hold_s) = match event {
             SystemHudEvent::Volume { percent, muted } => {
-                (SystemHudKind::Volume, percent.min(100), muted)
+                (SystemHudKind::Volume, percent.min(100), muted, HUD_HOLD_SECONDS)
             }
-            SystemHudEvent::Brightness { percent } => {
-                (SystemHudKind::Brightness, percent.min(100), false)
+            SystemHudEvent::Brightness { percent } => (
+                SystemHudKind::Brightness,
+                percent.min(100),
+                false,
+                HUD_HOLD_SECONDS,
+            ),
+            SystemHudEvent::MediaTrack {
+                title,
+                artist,
+                playing,
+                artwork,
+            } => {
+                self.media_title = title;
+                self.media_artist = artist;
+                self.media_playing = playing;
+                self.media_artwork = artwork;
+                (SystemHudKind::MediaTrack, 0, false, MEDIA_HUD_HOLD_SECONDS)
             }
         };
         let target_level = if next_muted {
@@ -218,7 +274,7 @@ impl SystemHudState {
         self.kind = next_kind;
         self.percent = next_pct;
         self.muted = next_muted;
-        self.hold_remaining_s = HUD_HOLD_SECONDS;
+        self.hold_remaining_s = hold_s;
 
         if was_hidden {
             self.phase = HudPhase::Opening;
@@ -323,6 +379,58 @@ impl SystemHudState {
     }
 }
 
+/// Tracks Windows SMTC playback snapshots and emits a [`SystemHudEvent::MediaTrack`] strictly on
+/// genuine track transitions (never on startup baseline seeding, and never on pause/resume of the
+/// same song).
+#[derive(Debug, Default, Clone)]
+pub struct MediaTrackTracker {
+    /// `None` until the first SMTC snapshot seeds the startup baseline.
+    last_track: Option<(String, String)>,
+}
+
+impl MediaTrackTracker {
+    pub const fn new() -> Self {
+        Self { last_track: None }
+    }
+
+    /// Resets baseline tracking (e.g. when the Media Track HUD is disabled).
+    pub fn reset(&mut self) {
+        self.last_track = None;
+    }
+
+    /// Observes a fresh SMTC snapshot, returning a HUD event only when a new track starts.
+    pub fn observe(&mut self, playback: &MediaPlaybackState) -> Option<SystemHudEvent> {
+        let title = playback.title.trim();
+        let artist = playback.artist.trim();
+        let key = if playback.active && !title.is_empty() {
+            (title.to_string(), artist.to_string())
+        } else {
+            (String::new(), String::new())
+        };
+
+        // First observation seeds startup baseline without popping a spurious HUD.
+        let Some(prev) = &self.last_track else {
+            self.last_track = Some(key);
+            return None;
+        };
+
+        if *prev == key {
+            return None;
+        }
+        self.last_track = Some(key.clone());
+
+        if !playback.active || key.0.is_empty() {
+            return None;
+        }
+        Some(SystemHudEvent::MediaTrack {
+            title: key.0,
+            artist: key.1,
+            playing: playback.playing,
+            artwork: playback.thumbnail.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +532,65 @@ mod tests {
             hud.step(FRAME);
         }
         assert!(hud.display_level() < 0.01);
+    }
+
+    #[test]
+    fn media_track_tracker_suppresses_startup_baseline_and_announces_only_track_changes() {
+        let mut tracker = MediaTrackTracker::new();
+        let song_a = MediaPlaybackState {
+            active: true,
+            playing: true,
+            title: "Midnight City".to_string(),
+            artist: "M83".to_string(),
+            thumbnail: None,
+        };
+        // First observation seeds baseline silently (no HUD flash on Mako launch).
+        assert_eq!(tracker.observe(&song_a), None);
+
+        // Pausing or resuming the same track does not re-flash the track HUD.
+        let song_a_paused = MediaPlaybackState {
+            playing: false,
+            ..song_a.clone()
+        };
+        assert_eq!(tracker.observe(&song_a_paused), None);
+
+        // Switching to a new song announces it cleanly.
+        let song_b = MediaPlaybackState {
+            active: true,
+            playing: true,
+            title: "Resonance".to_string(),
+            artist: "HOME".to_string(),
+            thumbnail: None,
+        };
+        let ev = tracker
+            .observe(&song_b)
+            .expect("new track must produce a MediaTrack HUD event");
+        assert_eq!(
+            ev,
+            SystemHudEvent::MediaTrack {
+                title: "Resonance".to_string(),
+                artist: "HOME".to_string(),
+                playing: true,
+                artwork: None,
+            }
+        );
+
+        // MediaTrack HUD opens, holds for MEDIA_HUD_HOLD_SECONDS at 0% idle, and closes cleanly.
+        let mut hud = SystemHudState::new();
+        hud.trigger(ev);
+        assert_eq!(hud.kind(), SystemHudKind::MediaTrack);
+        assert_eq!(hud.media_title(), "Resonance");
+        assert_eq!(hud.media_artist(), "HOME");
+        assert!(hud.media_playing());
+        for _ in 0..180 {
+            hud.step(FRAME);
+            if !hud.is_animating() {
+                break;
+            }
+        }
+        assert_eq!(hud.phase(), HudPhase::Visible);
+        assert!(!hud.is_animating());
+        let hold_ms = hud.hold_timer_ms().expect("hold timer armed");
+        assert!(hold_ms >= 2000, "expected ~2.25s media hold, got {hold_ms}ms");
     }
 }

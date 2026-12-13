@@ -86,6 +86,9 @@ pub struct DockConfig {
     /// Whether Mako shows its floating Liquid Glass Volume/Mute/Brightness HUD.
     #[serde(default = "default_true")]
     pub show_system_hud: bool,
+    /// Whether Mako shows its floating Liquid Glass Media Track HUD on song changes.
+    #[serde(default = "default_true")]
+    pub show_media_hud: bool,
     /// Whether Mako replaces Windows `Alt+Tab` with its Liquid Glass Window Switcher.
     #[serde(default = "default_true")]
     pub show_window_switcher: bool,
@@ -186,6 +189,7 @@ impl DockConfig {
             show_trash: true,
             stacks: Vec::new(),
             show_system_hud: true,
+            show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
         }
@@ -294,6 +298,7 @@ impl DockConfig {
                 apps_scope: self.apps_scope,
                 reveal_delay_ms: self.reveal_delay_ms,
                 show_system_hud: self.show_system_hud,
+                show_media_hud: self.show_media_hud,
                 show_window_switcher: self.show_window_switcher,
                 show_window_tiling: self.show_window_tiling,
             }
@@ -317,6 +322,7 @@ impl DockConfig {
         self.apps_scope = dock.apps_scope;
         self.reveal_delay_ms = dock.reveal_delay_ms;
         self.show_system_hud = dock.show_system_hud;
+        self.show_media_hud = dock.show_media_hud;
         self.show_window_switcher = dock.show_window_switcher;
         self.show_window_tiling = dock.show_window_tiling;
         self.menu_bar = appearance.menu_bar;
@@ -1076,6 +1082,7 @@ impl DockModel {
             show_trash: self.show_trash,
             stacks: self.stacks.clone(),
             show_system_hud: true,
+            show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
         }
@@ -1100,6 +1107,7 @@ mod tests {
             apps_scope: DockAppsScope::ThisDisplay,
             reveal_delay_ms: 250,
             show_system_hud: false,
+            show_media_hud: false,
             show_window_switcher: false,
             show_window_tiling: false,
         };
@@ -1116,7 +1124,12 @@ mod tests {
                 .appearance()
                 .dock;
         assert_eq!((old.icon_size, old.magnification), (40.0, 2.0));
-        assert!(old.animate_launch && old.show_indicators && old.show_window_tiling);
+        assert!(
+            old.animate_launch
+                && old.show_indicators
+                && old.show_window_tiling
+                && old.show_media_hud
+        );
         assert_eq!(
             old.hide_mode,
             DockHideMode::Never,

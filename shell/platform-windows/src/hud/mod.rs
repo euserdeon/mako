@@ -21,7 +21,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use shell_core::{HudPhase, Language, SystemHudEvent, SystemHudState};
+use shell_core::{
+    HudPhase, Language, MediaPlaybackState, MediaTrackTracker, SystemHudEvent, SystemHudKind,
+    SystemHudState,
+};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
@@ -51,18 +54,20 @@ use crate::glass_menu::{HighResTimer, primary_refresh_period};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
+use crate::system_status::MediaWatcher;
 use crate::tracker::ComStaGuard;
 use crate::{primary_monitor_metrics, system_ui_language};
 
 use self::audio_watch::AudioWatcher;
 use self::key_hook::{HudKeyAction, VolumeKeyHook};
-use self::render::{HudLayout, hud_morph_frame, paint_hud_overlay};
+use self::render::{HudLayout, hud_morph_frame, paint_hud_overlay, paint_media_hud_overlay};
 
 const HOLD_TIMER_ID: usize = 1;
 const WM_HUD_COMMAND: u32 = WM_APP + 60;
 pub(crate) const WM_HUD_VOLUME_KEY: u32 = WM_APP + 61;
 pub(crate) const WM_HUD_AUDIO_CHANGED: u32 = WM_APP + 62;
 pub(crate) const WM_HUD_AUDIO_REBIND: u32 = WM_APP + 63;
+const WM_HUD_MEDIA_CHANGED: u32 = WM_APP + 64;
 
 const SPI_SETWORKAREA: usize = 0x2F;
 const HUD_PLAIN_BLUR: f32 = 8.0;
@@ -101,6 +106,7 @@ impl Drop for PowerBrightnessWatch {
 enum Command {
     Look(Box<AlertLook>),
     Enabled(bool),
+    MediaEnabled(bool),
     Event(SystemHudEvent),
     Quit,
 }
@@ -114,12 +120,17 @@ pub struct SystemHudService {
 
 impl SystemHudService {
     /// Starts the dedicated HUD thread sharing `capture` (the Dock's live desktop capture).
-    pub fn start(look: AlertLook, capture: Option<CaptureSource>, enabled: bool) -> Option<Self> {
+    pub fn start(
+        look: AlertLook,
+        capture: Option<CaptureSource>,
+        enabled: bool,
+        media_enabled: bool,
+    ) -> Option<Self> {
         let (commands, inbox) = mpsc::channel();
         let (ready_tx, ready) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("mako-system-hud".into())
-            .spawn(move || run_hud_thread(inbox, look, capture, enabled, ready_tx))
+            .spawn(move || run_hud_thread(inbox, look, capture, enabled, media_enabled, ready_tx))
             .ok()?;
         let window = ready.recv().ok().filter(|&raw| raw != 0)?;
         Some(Self {
@@ -148,9 +159,14 @@ impl SystemHudService {
         self.send(Command::Look(Box::new(look)));
     }
 
-    /// Enables or disables the HUD and its hardware volume key hook live.
+    /// Enables or disables the Volume/Brightness HUD and its hardware volume key hook live.
     pub fn set_enabled(&self, enabled: bool) {
         self.send(Command::Enabled(enabled));
+    }
+
+    /// Enables or disables the Now Playing track-change HUD and its SMTC watcher live.
+    pub fn set_media_enabled(&self, enabled: bool) {
+        self.send(Command::MediaEnabled(enabled));
     }
 
     /// Triggers the Liquid Glass Brightness HUD with `percent` (`0..=100`).
@@ -187,6 +203,7 @@ const WAKE_HOLD_EXPIRED: u32 = 1;
 const WAKE_DISPLAY: u32 = 2;
 const WAKE_REBIND_AUDIO: u32 = 4;
 const WAKE_LIVE_FRAME: u32 = 8;
+const WAKE_MEDIA_CHANGED: u32 = 16;
 
 thread_local! {
     static WAKE_FLAGS: Cell<u32> = const { Cell::new(0) };
@@ -220,6 +237,10 @@ unsafe extern "system" fn service_wnd_proc(
         }
         WM_HUD_AUDIO_REBIND => {
             set_wake(WAKE_REBIND_AUDIO);
+            return LRESULT(0);
+        }
+        WM_HUD_MEDIA_CHANGED => {
+            set_wake(WAKE_MEDIA_CHANGED);
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == HOLD_TIMER_ID => {
@@ -493,18 +514,31 @@ impl HudWindow {
         let morph = hud_morph_frame(&self.layout, state.morph_progress(), opacity);
         let dark = look.theme.mode.is_dark();
         let accent = xrgb_to_rgb(look.appearance.accent.rgb());
-        paint_hud_overlay(
-            &mut self.overlay,
-            &self.layout,
-            state.kind(),
-            state.percent(),
-            state.display_level(),
-            state.is_muted(),
-            dark,
-            accent,
-            lang,
-            opacity,
-        );
+        match state.kind() {
+            SystemHudKind::MediaTrack => paint_media_hud_overlay(
+                &mut self.overlay,
+                &self.layout,
+                state.media_title(),
+                state.media_artist(),
+                state.media_playing(),
+                state.media_artwork(),
+                dark,
+                accent,
+                opacity,
+            ),
+            SystemHudKind::Volume | SystemHudKind::Brightness => paint_hud_overlay(
+                &mut self.overlay,
+                &self.layout,
+                state.kind(),
+                state.percent(),
+                state.display_level(),
+                state.is_muted(),
+                dark,
+                accent,
+                lang,
+                opacity,
+            ),
+        }
 
         let palette = MenuPalette::for_dock_theme(&look.theme);
         match &mut self.glass {
@@ -582,16 +616,36 @@ fn xrgb_to_rgb(xrgb: u32) -> (u8, u8, u8) {
     )
 }
 
+fn start_media_watcher(service_hwnd: HWND) -> MediaWatcher {
+    let watcher = MediaWatcher::start(MediaPlaybackState::default());
+    let raw_hwnd = service_hwnd.0 as isize;
+    watcher.on_change(move || {
+        // SAFETY: `PostMessageW` is thread-safe and wakes the HUD service message loop.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(raw_hwnd as *mut c_void)),
+                WM_HUD_MEDIA_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    });
+    watcher
+}
+
 struct HudRuntime {
     service_hwnd: HWND,
     look: AlertLook,
     system_lang: Language,
     enabled: bool,
+    media_enabled: bool,
     capture: Option<CaptureSource>,
     dcomp: Option<DCompContext>,
     audio: Option<AudioWatcher>,
     key_hook: Option<VolumeKeyHook>,
     brightness_watch: Option<PowerBrightnessWatch>,
+    media_watch: Option<MediaWatcher>,
+    media_tracker: MediaTrackTracker,
     hud_window: Option<HudWindow>,
     state: SystemHudState,
     hold_timer_armed: bool,
@@ -608,6 +662,7 @@ impl HudRuntime {
         look: AlertLook,
         capture: Option<CaptureSource>,
         enabled: bool,
+        media_enabled: bool,
     ) -> Self {
         let dcomp = DCompContext::new();
         let audio = if enabled {
@@ -625,16 +680,24 @@ impl HudRuntime {
         } else {
             None
         };
+        let media_watch = if media_enabled {
+            Some(start_media_watcher(service_hwnd))
+        } else {
+            None
+        };
         Self {
             service_hwnd,
             look,
             system_lang: system_ui_language(),
             enabled,
+            media_enabled,
             capture,
             dcomp,
             audio,
             key_hook,
             brightness_watch,
+            media_watch,
+            media_tracker: MediaTrackTracker::new(),
             hud_window: None,
             state: SystemHudState::new(),
             hold_timer_armed: false,
@@ -686,25 +749,69 @@ impl HudRuntime {
             self.key_hook = None;
             self.brightness_watch = None;
             self.audio = None;
-            self.clear_hold_timer();
-            self.state.reset_hidden();
-            if let Some(win) = &mut self.hud_window {
-                win.hide();
+            if self.state.kind() != SystemHudKind::MediaTrack {
+                self.clear_hold_timer();
+                self.state.reset_hidden();
+                if let Some(win) = &mut self.hud_window {
+                    win.hide();
+                }
+            }
+        }
+    }
+
+    fn set_media_enabled(&mut self, enabled: bool) {
+        if self.media_enabled == enabled {
+            return;
+        }
+        self.media_enabled = enabled;
+        if enabled {
+            self.media_tracker.reset();
+            if self.media_watch.is_none() {
+                self.media_watch = Some(start_media_watcher(self.service_hwnd));
+            }
+        } else {
+            self.media_watch = None;
+            self.media_tracker.reset();
+            if self.state.kind() == SystemHudKind::MediaTrack {
+                self.clear_hold_timer();
+                self.state.reset_hidden();
+                if let Some(win) = &mut self.hud_window {
+                    win.hide();
+                }
             }
         }
     }
 
     fn trigger(&mut self, event: SystemHudEvent) {
-        if !self.enabled {
+        let is_media = matches!(event, SystemHudEvent::MediaTrack { .. });
+        if is_media {
+            if !self.media_enabled {
+                return;
+            }
+        } else if !self.enabled {
             return;
         }
         self.clear_hold_timer();
         self.state.trigger(event);
-        let now = Instant::now();
-        self.suppress_osd_until = Some(now + Duration::from_millis(280));
-        self.last_osd_suppress = Some(now);
-        native_osd::suppress_native_osd(primary_monitor_metrics());
+        if !is_media {
+            let now = Instant::now();
+            self.suppress_osd_until = Some(now + Duration::from_millis(280));
+            self.last_osd_suppress = Some(now);
+            native_osd::suppress_native_osd(primary_monitor_metrics());
+        }
         self.dirty = true;
+    }
+
+    fn handle_media_changed(&mut self) {
+        if !self.media_enabled {
+            return;
+        }
+        let Some(snapshot) = self.media_watch.as_ref().and_then(MediaWatcher::take) else {
+            return;
+        };
+        if let Some(event) = self.media_tracker.observe(&snapshot) {
+            self.trigger(event);
+        }
     }
 
     fn handle_key(&mut self, action: HudKeyAction) {
@@ -722,7 +829,7 @@ impl HudRuntime {
     }
 
     fn ensure_window(&mut self) -> Option<&mut HudWindow> {
-        let layout = HudLayout::for_monitor(primary_monitor_metrics());
+        let layout = HudLayout::for_monitor_kind(primary_monitor_metrics(), self.state.kind());
         let needs_new = self
             .hud_window
             .as_ref()
@@ -792,6 +899,7 @@ impl HudRuntime {
         self.key_hook = None;
         self.brightness_watch = None;
         self.audio = None;
+        self.media_watch = None;
         self.hud_window = None;
     }
 }
@@ -801,6 +909,7 @@ fn run_hud_thread(
     look: AlertLook,
     capture: Option<CaptureSource>,
     enabled: bool,
+    media_enabled: bool,
     ready: mpsc::SyncSender<isize>,
 ) {
     let _com = ComStaGuard::init();
@@ -810,7 +919,7 @@ fn run_hud_thread(
     };
     let _ = ready.send(service_hwnd.0 as isize);
 
-    let mut rt = HudRuntime::new(service_hwnd, look, capture, enabled);
+    let mut rt = HudRuntime::new(service_hwnd, look, capture, enabled, media_enabled);
     let frames = HighResTimer::new();
     let period = primary_refresh_period();
     let mut last = Instant::now();
@@ -855,6 +964,7 @@ fn run_hud_thread(
                     }
                 }
                 Command::Enabled(on) => rt.set_enabled(on),
+                Command::MediaEnabled(on) => rt.set_media_enabled(on),
                 Command::Event(ev) => rt.trigger(ev),
                 Command::Quit => {
                     rt.shut_down();
@@ -885,6 +995,9 @@ fn run_hud_thread(
             && let Some(audio) = &mut rt.audio
         {
             audio.rebind();
+        }
+        if woken & WAKE_MEDIA_CHANGED != 0 {
+            rt.handle_media_changed();
         }
         if woken & WAKE_HOLD_EXPIRED != 0 {
             rt.hold_timer_armed = false;

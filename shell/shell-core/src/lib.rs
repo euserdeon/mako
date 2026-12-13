@@ -38,8 +38,9 @@ pub use dock::{
 pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInput};
 pub use error::CoreError;
 pub use hud::{
-    BRIGHTNESS_STEP_PERCENT, HUD_HOLD_SECONDS, HudPhase, SystemHudEvent, SystemHudKind,
-    SystemHudState, VOLUME_STEP_PERCENT, step_brightness_percent, step_volume_percent,
+    BRIGHTNESS_STEP_PERCENT, HUD_HOLD_SECONDS, HudPhase, MEDIA_HUD_HOLD_SECONDS,
+    MediaTrackTracker, SystemHudEvent, SystemHudKind, SystemHudState, VOLUME_STEP_PERCENT,
+    step_brightness_percent, step_volume_percent,
 };
 pub use i18n::{
     Language, LanguagePreference, UiStrings, active_language, set_active_language, ui_strings,

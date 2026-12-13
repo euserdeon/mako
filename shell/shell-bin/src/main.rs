@@ -2350,6 +2350,11 @@ mod windows_app {
                 {
                     hud.set_enabled(appearance.dock.show_system_hud);
                 }
+                if previous_dock.show_media_hud != appearance.dock.show_media_hud
+                    && let Some(hud) = &main.hud
+                {
+                    hud.set_media_enabled(appearance.dock.show_media_hud);
+                }
                 if previous_dock.show_window_switcher != appearance.dock.show_window_switcher
                     && let Some(switcher) = &main.switcher
                 {
@@ -4361,6 +4366,7 @@ mod windows_app {
                 },
                 window.capture_source(),
                 appearance.dock.show_system_hud,
+                appearance.dock.show_media_hud,
             ),
             switcher: WindowSwitcherService::start(
                 AlertLook {
