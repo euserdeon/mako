@@ -32,6 +32,10 @@ use crate::tracker::{ComStaGuard, to_wide_null};
 
 /// Custom window message posted to the Dock HWND whenever `AsyncDockIconLoader` finishes extracting icons.
 pub const WM_APP_ICON_READY: u32 = 0x8000 + 12;
+/// Cache key for the procedural empty Trash icon in `Win32IconProvider`.
+pub const TRASH_EMPTY_ICON_KEY: &str = "mako-trash-empty";
+/// Cache key for the procedural full Trash icon in `Win32IconProvider`.
+pub const TRASH_FULL_ICON_KEY: &str = "mako-trash-full";
 
 struct OwnedIcon(HICON);
 impl Drop for OwnedIcon {
@@ -199,6 +203,23 @@ impl Win32IconProvider {
         if self.cache.len() + 4 < before {
             self.cache.shrink_to_fit();
         }
+    }
+
+    /// Synchronously ensures the procedural Retina Trash icon (empty or full) is cached with zero I/O.
+    pub fn ensure_trash_icon(&mut self, full: bool, desired_size: u32) -> String {
+        let key = if full {
+            TRASH_FULL_ICON_KEY
+        } else {
+            TRASH_EMPTY_ICON_KEY
+        }
+        .to_string();
+        if !self.cache.contains_key(&key) {
+            let raw = generate_mako_trash_icon(desired_size.max(128), full);
+            let mip = downscale_area_premul(raw, 84);
+            let generation = self.bump_gen();
+            self.cache.insert(key.clone(), (mip, generation));
+        }
+        key
     }
 
     /// Synchronously ensures the icon for `app_id` is cached (used during initial startup so Frame #0
@@ -844,6 +865,151 @@ fn generate_mako_finder_icon(size: u32) -> IconBitmap {
     IconBitmap::new(size, size, pixels)
 }
 
+/// Crisp high-DPI macOS-inspired frosted metallic/glass wastebasket icon (empty or full).
+pub(crate) fn generate_mako_trash_icon(size: u32, full: bool) -> IconBitmap {
+    let size = size.clamp(48, 256);
+    let s = size as f32;
+    let mut pixels = vec![0u32; (size * size) as usize];
+
+    let blend_over = |dst: &mut [f32; 4], r: f32, g: f32, b: f32, a: f32| {
+        let a = a.clamp(0.0, 1.0);
+        if a <= 1e-4 {
+            return;
+        }
+        let inv = 1.0 - a;
+        dst[0] = r * a + dst[0] * inv;
+        dst[1] = g * a + dst[1] * inv;
+        dst[2] = b * a + dst[2] * inv;
+        dst[3] = a + dst[3] * inv;
+    };
+
+    // Normalized coordinates in [-1, 1] x [-1, 1], with basket centered horizontally.
+    let top_y = -0.60_f32;
+    let bot_y = 0.78_f32;
+    let top_rx = 0.66_f32;
+    let bot_rx = 0.48_f32;
+    let rim_ry = 0.145_f32;
+    let bot_ry = 0.105_f32;
+    let px_scale = 2.0 / s;
+
+    for y in 0..size {
+        let ny = ((y as f32 + 0.5) / s) * 2.0 - 1.0;
+        for x in 0..size {
+            let nx = ((x as f32 + 0.5) / s) * 2.0 - 1.0;
+            let mut acc = [0.0_f32; 4]; // premultiplied (r, g, b, a)
+
+            // 1. Back rim + dark inner well ellipse at the mouth of the basket.
+            let well_d = (((nx / top_rx).powi(2) + ((ny - top_y) / rim_ry).powi(2)).sqrt() - 1.0)
+                * rim_ry;
+            let well_cov = (0.5 - well_d / px_scale).clamp(0.0, 1.0);
+            if well_cov > 1e-3 {
+                let depth = ((ny - (top_y - rim_ry)) / (2.0 * rim_ry)).clamp(0.0, 1.0);
+                let lum = 0.24 + 0.22 * (1.0 - depth) - 0.08 * (nx / top_rx).abs();
+                blend_over(&mut acc, lum * 0.96, lum * 0.98, lum * 1.02, well_cov * 0.96);
+            }
+
+            // 2. When full, draw layered crumpled paper tucked inside and peeking above the rim.
+            if full {
+                // 4 overlapping organic paper mounds (back-to-front).
+                let papers: [(f32, f32, f32, f32, f32); 4] = [
+                    (-0.24, -0.56, 0.27, 0.21, 0.90),
+                    (0.24, -0.58, 0.28, 0.22, 0.93),
+                    (0.02, -0.64, 0.30, 0.24, 0.98),
+                    (-0.08, -0.46, 0.34, 0.19, 0.95),
+                ];
+                for &(cx, cy, rx, ry, base_lum) in &papers {
+                    let dx = (nx - cx) / rx;
+                    let dy = (ny - cy) / ry;
+                    let angle = dy.atan2(dx);
+                    let crinkle = 1.0 + 0.09 * (angle * 3.0 + cx * 5.0).sin()
+                        + 0.05 * (angle * 5.0 - cy * 4.0).cos();
+                    let d = ((dx * dx + dy * dy).sqrt() - crinkle) * rx.min(ry);
+                    let cov = (0.5 - d / px_scale).clamp(0.0, 1.0);
+                    if cov > 1e-3 && ny <= top_y + 0.30 {
+                        // Subtle paper fold lighting (bright upper-left, soft cool crease lower-right).
+                        let fold = (0.5 + 0.5 * ((nx * 9.0 + ny * 7.0 + cx * 4.0).sin()))
+                            .clamp(0.0, 1.0);
+                        let shade = (base_lum - 0.12 * dy.clamp(-0.5, 1.0) - 0.08 * fold)
+                            .clamp(0.68, 0.99);
+                        let rim_dark = (1.0 - (-d / (px_scale * 2.5)).clamp(0.0, 1.0)) * 0.14;
+                        let r = (shade - rim_dark).clamp(0.0, 1.0);
+                        let g = (shade - rim_dark * 0.96).clamp(0.0, 1.0);
+                        let b = (shade + 0.015 - rim_dark * 0.85).clamp(0.0, 1.0);
+                        blend_over(&mut acc, r, g, b, cov);
+                    }
+                }
+            }
+
+            // 3. Tapered front frosted-glass / brushed-silver basket body.
+            let vt = ((ny - top_y) / (bot_y - top_y)).clamp(0.0, 1.0);
+            let half_w = top_rx + (bot_rx - top_rx) * vt;
+            // Front lip arc along top of body, rounded ellipse along bottom of body.
+            let front_top_y = top_y + rim_ry * (1.0 - (nx / top_rx).clamp(-1.0, 1.0).powi(2)).max(0.0).sqrt();
+            let front_bot_y = bot_y + bot_ry * (1.0 - (nx / bot_rx).clamp(-1.0, 1.0).powi(2)).max(0.0).sqrt();
+            let d_side = nx.abs() - half_w;
+            let d_top = front_top_y - ny;
+            let d_bot = ny - front_bot_y;
+            let body_d = d_side.max(d_top).max(d_bot);
+            let body_cov = (0.5 - body_d / px_scale).clamp(0.0, 1.0);
+
+            if body_cov > 1e-3 {
+                let u = (nx / half_w.max(0.01)).clamp(-1.0, 1.0);
+                // Cylindrical 3D metallic-glass lighting + subtle vertical frosted mesh ribs.
+                let cyl = (1.0 - u * u).max(0.0).sqrt();
+                let spec_band = (-((u + 0.34) / 0.24).powi(2)).exp() * 0.22;
+                let rib = ((u * 7.5 * std::f32::consts::PI).cos() * 0.5 + 0.5).powf(2.0);
+                let mut lum = 0.62 + 0.24 * cyl + spec_band - 0.14 * vt - 0.08 * rib;
+
+                // If full, subtle frosted translucency reveals soft bright paper silhouette inside.
+                if full && vt < 0.72 {
+                    let paper_glow = (1.0 - vt / 0.72) * (1.0 - u.abs() * 0.65).max(0.0) * 0.16;
+                    lum += paper_glow;
+                }
+                // Crisp bottom base cap & subtle outer edge definition (legible on white & dark glass).
+                if vt > 0.88 {
+                    let base_t = ((vt - 0.88) / 0.12).clamp(0.0, 1.0);
+                    lum = lum * (1.0 - 0.22 * base_t) + 0.45 * base_t;
+                }
+                let edge_dark = (1.0 - (-d_side / (px_scale * 2.2)).clamp(0.0, 1.0)) * 0.22;
+                let lum = (lum - edge_dark).clamp(0.18, 0.99);
+                let body_alpha = if full { 0.92 } else { 0.86 };
+                blend_over(
+                    &mut acc,
+                    lum * 0.97,
+                    lum * 0.99,
+                    (lum * 1.03).min(1.0),
+                    body_cov * body_alpha,
+                );
+            }
+
+            // 4. Sculpted metallic top rim ring (wraps cleanly around mouth, over paper in front).
+            let rim_thick = 0.042_f32;
+            let rim_d = well_d.abs() - rim_thick;
+            let rim_cov = (0.5 - rim_d / px_scale).clamp(0.0, 1.0);
+            if rim_cov > 1e-3 {
+                let is_front = ny >= top_y - 0.01;
+                if is_front || !full {
+                    let highlight = if is_front { 0.96 } else { 0.80 };
+                    let side_shade = (1.0 - 0.18 * (nx / top_rx).abs()).clamp(0.7, 1.0);
+                    let lum = (highlight * side_shade).clamp(0.0, 1.0);
+                    blend_over(&mut acc, lum * 0.97, lum * 0.99, (lum * 1.02).min(1.0), rim_cov);
+                }
+            }
+
+            if acc[3] > 1e-4 {
+                let a = (acc[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                let r = (acc[0].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                let g = (acc[1].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                let b = (acc[2].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                pixels[(y * size + x) as usize] =
+                    (a.min(255) << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
+            }
+        }
+    }
+
+    IconBitmap::new(size, size, pixels)
+}
+
 /// Crisp high-res Apple-free squircle fallback badge when an app exposes no Win32 icon.
 fn generate_monogram_icon(label: &str, size: u32) -> IconBitmap {
     let size = size.clamp(48, 256);
@@ -986,6 +1152,32 @@ mod tests {
         assert_eq!(beside(&dir, ""), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn procedural_trash_icons_render_distinct_empty_and_full_bitmaps() {
+        let mut provider = Win32IconProvider::new();
+        let empty_key = provider.ensure_trash_icon(false, 128);
+        let full_key = provider.ensure_trash_icon(true, 128);
+        assert_eq!(empty_key, TRASH_EMPTY_ICON_KEY);
+        assert_eq!(full_key, TRASH_FULL_ICON_KEY);
+
+        let empty = provider.get_cached(&empty_key).expect("empty trash icon");
+        let full = provider.get_cached(&full_key).expect("full trash icon");
+        assert!(empty.is_valid() && full.is_valid());
+        assert_eq!((empty.width, empty.height), (84, 84));
+        assert_eq!((full.width, full.height), (84, 84));
+        // Corners outside the basket remain transparent.
+        assert_eq!(empty.bgra_premul[0], 0);
+        assert_eq!(full.bgra_premul[0], 0);
+        // Full icon shows paper peeking above the rim, visibly distinct from empty.
+        let diff_px = empty
+            .bgra_premul
+            .iter()
+            .zip(&full.bgra_premul)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff_px > 250, "empty and full trash icons must differ clearly: {diff_px}");
     }
 
     #[test]

@@ -21,6 +21,8 @@ mod display_clock;
 #[cfg(windows)]
 mod dock_capture;
 #[cfg(windows)]
+mod dock_drop;
+#[cfg(windows)]
 pub mod dock_edge;
 #[cfg(windows)]
 mod dock_glass;
@@ -66,6 +68,8 @@ pub mod ole_drag;
 mod panel_glyphs;
 #[cfg(windows)]
 pub mod probe_dwm_visual;
+#[cfg(windows)]
+pub mod recycle_bin;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
@@ -158,7 +162,7 @@ pub use hotkey::{
     EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard, SPOTLIGHT_HOTKEY_ID, SpotlightHotkeyGuard,
 };
 #[cfg(windows)]
-pub use icons::Win32IconProvider;
+pub use icons::{TRASH_EMPTY_ICON_KEY, TRASH_FULL_ICON_KEY, Win32IconProvider};
 #[cfg(windows)]
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
@@ -177,6 +181,11 @@ pub use menu_styler::Win32MenuStylerGuard;
 pub use msg_wait::{end_process_after, join_answering_messages, wait_answering_messages};
 #[cfg(windows)]
 pub use probe_dwm_visual::run_probe_dwm_visual;
+#[cfg(windows)]
+pub use recycle_bin::{
+    AsyncTrashMonitor, TrashStatus, spawn_empty_recycle_bin, spawn_move_paths_to_trash,
+    spawn_open_recycle_bin,
+};
 #[cfg(windows)]
 pub use settings::{default_dock_config_path, run_settings_app};
 #[cfg(windows)]
