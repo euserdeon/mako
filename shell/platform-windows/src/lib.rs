@@ -33,6 +33,8 @@ pub mod dpi;
 #[cfg(windows)]
 mod dwm_capture;
 #[cfg(windows)]
+pub mod ecosystem;
+#[cfg(windows)]
 pub mod finder_fonts;
 #[cfg(windows)]
 pub mod finder_fs;
@@ -144,6 +146,11 @@ pub use dpi::{
     system_prefers_24h_clock, system_ui_language, trim_process_working_set,
 };
 #[cfg(windows)]
+pub use ecosystem::{
+    CalendarCommand, apply_calendar_command, apply_calendar_command_to_file,
+    load_calendar_snapshot, spawn_calendar_command,
+};
+#[cfg(windows)]
 pub use finder_fonts::Win32FontSource;
 #[cfg(windows)]
 pub use finder_fs::{
@@ -228,8 +235,8 @@ pub use taskbar::{
 #[cfg(windows)]
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
-    spawn_notify_calendar, spawn_notify_finder_language, spawn_notify_settings, spawn_open_calendar, spawn_open_or_launch_finder,
-    spawn_open_settings,
+    spawn_notify_calendar, spawn_notify_finder_language, spawn_notify_settings, spawn_open_calendar,
+    spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
 };
 #[cfg(windows)]
 pub use wallpaper::Win32WallpaperBackdrop;

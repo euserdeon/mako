@@ -5366,6 +5366,11 @@ impl SpotlightPanel {
             SpotlightItemKind::App | SpotlightItemKind::RecentFile => {
                 PanelAction::Close(PanelOutcome::LaunchApp(item.target.clone()))
             }
+            SpotlightItemKind::Timer
+            | SpotlightItemKind::Alarm
+            | SpotlightItemKind::CalendarEvent
+            | SpotlightItemKind::Action
+            | SpotlightItemKind::Setting => PanelAction::Close(PanelOutcome::Closed),
         }
     }
 }
@@ -5481,6 +5486,11 @@ impl GlassPanelController for SpotlightPanel {
 
             let badge = match item.kind {
                 SpotlightItemKind::Calculator => "=",
+                SpotlightItemKind::Timer => "◔",
+                SpotlightItemKind::Alarm => "◷",
+                SpotlightItemKind::CalendarEvent => "◫",
+                SpotlightItemKind::Action => "⚡",
+                SpotlightItemKind::Setting => "⚙",
                 SpotlightItemKind::App => "◈",
                 SpotlightItemKind::Folder => "▣",
                 SpotlightItemKind::RecentFile => "▤",

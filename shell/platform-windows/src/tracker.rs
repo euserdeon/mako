@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use shell_core::{Appearance, Language, WindowId, WindowInfo, normalize_app_id};
+use shell_core::{Appearance, Language, SettingsPage, WindowId, WindowInfo, normalize_app_id};
 use shell_ipc::{
     CalendarMessage, DockMessage, IpcError, IpcThemeMode, SettingsMessage,
     default_calendar_pipe_name, default_pipe_name, default_settings_pipe_name,
@@ -275,12 +275,22 @@ pub fn spawn_open_or_launch_finder(
 /// Opens Mako Settings from the Dock menu: brings the running instance forward over its pipe,
 /// or launches `mako-settings.exe` from the Dock's own folder. Runs on a detached worker.
 pub fn spawn_open_settings() {
+    spawn_open_settings_message(SettingsMessage::Focus);
+}
+
+/// Opens Mako Settings directly on `page` (deep-linking via IPC if already open, or launching
+/// `mako-settings.exe` and delivering `ShowPage` once its pipe comes up).
+pub fn spawn_open_settings_page(page: SettingsPage) {
+    spawn_open_settings_message(SettingsMessage::ShowPage { page });
+}
+
+fn spawn_open_settings_message(message: SettingsMessage) {
     grant_foreground_for_click();
     let _ = std::thread::Builder::new()
         .name("mako-dock-settings".into())
-        .spawn(|| {
-            if send_settings_message(&default_settings_pipe_name(), &SettingsMessage::Focus).is_ok()
-            {
+        .spawn(move || {
+            let pipe = default_settings_pipe_name();
+            if send_settings_message(&pipe, &message).is_ok() {
                 return;
             }
             let Some(exe) = std::env::current_exe()
@@ -292,6 +302,17 @@ pub fn spawn_open_settings() {
             };
             let _com = ComStaGuard::init();
             let _ = launch_through_shell(&exe.to_string_lossy(), &[], None);
+            if message == SettingsMessage::Focus {
+                return;
+            }
+            // A freshly launched Settings opens on Appearance: tell it which page to show once
+            // its named pipe is listening.
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(50));
+                if send_settings_message(&pipe, &message).is_ok() {
+                    return;
+                }
+            }
         });
 }
 

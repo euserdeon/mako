@@ -3,6 +3,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::DockThemeMode;
 
+/// Top-level pages shown in Mako Settings' sidebar.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsPage {
+    General,
+    #[default]
+    Appearance,
+    DesktopDock,
+    MenuBar,
+}
+
+impl SettingsPage {
+    pub const ALL: [Self; 4] = [
+        Self::General,
+        Self::Appearance,
+        Self::DesktopDock,
+        Self::MenuBar,
+    ];
+
+    pub const fn title(self, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::General => t.general,
+            Self::Appearance => t.appearance,
+            Self::DesktopDock => t.desktop_dock,
+            Self::MenuBar => t.menu_bar,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceTheme {

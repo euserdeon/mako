@@ -11,6 +11,7 @@ pub mod hud;
 pub mod i18n;
 pub mod menu_bar;
 pub mod policy;
+pub mod spotlight;
 pub mod stack;
 pub mod switcher;
 pub mod theme;
@@ -22,7 +23,7 @@ pub mod calendar;
 
 pub use appearance::{
     AccentColor, Appearance, DockPreferences, GlassMode, GlassParameter, GlassPreset, GlassProfile,
-    InterfaceTheme, WindowAnimationSettings,
+    InterfaceTheme, SettingsPage, WindowAnimationSettings,
 };
 pub use display::{DockAppsScope, DockDisplays, dock_anchor};
 pub use dock::{
@@ -49,6 +50,10 @@ pub use menu_bar::{
     select_pinned_tray_items,
 };
 pub use policy::should_show_in_dock;
+pub use spotlight::{
+    SpotlightAction, SpotlightCommand, parse_colon_duration_prefix, parse_duration_prefix,
+    parse_spotlight_command, parse_time_prefix,
+};
 pub use stack::{
     EffectiveStackView, PinnedStack, StackDisplayAs, StackEntry, StackHistoryEntry, StackNavState,
     StackSortBy, StackViewMode, folder_display_name, format_stack_file_size, normalize_folder_path,

@@ -9,26 +9,8 @@ use shell_ui::RectF;
 
 use super::glyphs::SidebarGlyph;
 
-/// The panes Settings can show.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(super) enum Page {
-    General,
-    #[default]
-    Appearance,
-    DesktopDock,
-    MenuBar,
-}
-
-impl Page {
-    pub const fn title(self, t: &SettingsStrings) -> &'static str {
-        match self {
-            Self::General => t.general,
-            Self::Appearance => t.appearance,
-            Self::DesktopDock => t.desktop_dock,
-            Self::MenuBar => t.menu_bar,
-        }
-    }
-}
+/// The panes Settings can show (shared with `shell-core` and `shell-ipc` for deep linking).
+pub(super) use shell_core::SettingsPage as Page;
 
 /// A slider: one of the Liquid Glass parameters, one of the Dock's sizes, or how long a hidden
 /// Dock waits at its edge.

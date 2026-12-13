@@ -561,19 +561,29 @@ impl SettingsApp {
         }
     }
 
+    /// Processes one IPC message; returns `true` when the window should be brought forward.
+    fn apply_ipc_message(&mut self, message: SettingsMessage) -> bool {
+        match message {
+            SettingsMessage::Focus => true,
+            SettingsMessage::ShowPage { page } => {
+                self.navigate(page);
+                true
+            }
+            SettingsMessage::AppearanceChanged { appearance } => {
+                self.set_appearance(appearance);
+                false
+            }
+        }
+    }
+
     fn handle_inbox(&mut self, window: &SettingsWindow) {
         self.sample_wallpaper(window);
         while let Ok(message) = self.inbox.try_recv() {
-            match message {
-                SettingsMessage::Focus => {
-                    window.focus_and_restore();
-                    self.set_focused(window.is_active());
-                    self.present_failures = 0;
-                    self.damage = Damage::FULL;
-                }
-                SettingsMessage::AppearanceChanged { appearance } => {
-                    self.set_appearance(appearance);
-                }
+            if self.apply_ipc_message(message) {
+                window.focus_and_restore();
+                self.set_focused(window.is_active());
+                self.present_failures = 0;
+                self.damage = Damage::FULL;
             }
         }
     }
@@ -2332,5 +2342,34 @@ mod tests {
         let share = run_and_check(&mut app, "toggle window switcher");
         assert!(share < 0.25, "toggling switcher drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
+    }
+
+    #[test]
+    fn show_page_ipc_navigates_with_history_and_clears_transient_state() {
+        let mut app = offscreen_app(Page::Appearance);
+        app.scroll_goal = 96.0;
+        app.set_hovered(Some(Control::Reset));
+        app.set_keyboard_focus(Some(Control::Reset));
+        assert!(!app.view.nav.can_back);
+
+        assert!(app.apply_ipc_message(SettingsMessage::ShowPage {
+            page: Page::MenuBar,
+        }));
+        assert_eq!(app.page, Page::MenuBar);
+        assert_eq!(app.scroll_goal, 0.0);
+        assert!(app.view.hovered.is_none());
+        assert!(app.view.keyboard_focus.is_none());
+        assert!(app.view.nav.can_back);
+        assert!(!app.view.nav.can_forward);
+
+        // Back returns to Appearance at its previous scroll offset; Forward returns to MenuBar.
+        app.go(NavButton::Back);
+        assert_eq!(app.page, Page::Appearance);
+        assert_eq!(app.scroll_goal, 96.0);
+        assert!(app.view.nav.can_forward);
+
+        app.go(NavButton::Forward);
+        assert_eq!(app.page, Page::MenuBar);
+        assert!(!app.view.nav.can_forward);
     }
 }
