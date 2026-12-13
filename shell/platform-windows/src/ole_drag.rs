@@ -1,9 +1,14 @@
-//! External OLE drag-out (`IDropSource` + `IDataObject` + `DoDragDrop`) for Mako Finder.
+//! External OLE drag-out (`IDropSource` + `IDataObject` + `SHDoDragDrop`) for Mako Finder.
 //!
-//! Exposes selected paths as `CF_HDROP`, `Preferred DropEffect`, and (for a single file)
-//! `CF_UNICODETEXT` so files can be dragged into Windows Explorer, browsers, and editors.
+//! Uses the Windows Shell's own `IShellItemArray::BindToHandler(BHID_DataObject)` so dragged
+//! files carry the exact same clipboard formats as Windows Explorer (`CF_HDROP`,
+//! `Shell IDList Array`, `FileNameW`, full `SetData` support, and **no** spurious
+//! `CF_UNICODETEXT` that confuses Electron/Discord drop zones). Falls back to an in-process
+//! `MakoDataObject` (with real `SetData` storage and no `CF_UNICODETEXT`) if the Shell cannot
+//! bind a path.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use shell_ports::PortError;
@@ -17,19 +22,24 @@ use windows::Win32::System::Com::{
     IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
-    IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize,
+    IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::DROPFILES;
-use windows::core::{BOOL, Error, HRESULT, Ref, Result as WinResult, implement, w};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, DROPFILES, ILFree, IShellItemArray, SHCreateShellItemArrayFromIDLists,
+    SHDoDragDrop, SHParseDisplayName,
+};
+use windows::core::{BOOL, Error, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
 
-const CF_UNICODETEXT_ID: u16 = 13;
 const CF_HDROP_ID: u16 = 15;
 
-/// RAII guard initializing OLE STA on the UI thread (required for `DoDragDrop`).
+/// RAII guard initializing OLE STA on the UI thread (required for `DoDragDrop` / `SHDoDragDrop`).
 pub struct OleInitGuard {
     active: bool,
 }
@@ -48,6 +58,83 @@ impl Drop for OleInitGuard {
             // SAFETY: Balances the successful `OleInitialize` call on this thread.
             unsafe { OleUninitialize() };
         }
+    }
+}
+
+/// RAII wrapper around a Shell `ITEMIDLIST` allocated by `SHParseDisplayName`.
+struct OwnedPidl(*mut ITEMIDLIST);
+
+impl Drop for OwnedPidl {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Pointer was allocated by `SHParseDisplayName` and is exclusively owned here.
+            unsafe { ILFree(Some(self.0)) };
+        }
+    }
+}
+
+/// Strips Win32 verbatim prefixes (`\\?\` / `\\?\UNC\`) so Shell APIs like `SHParseDisplayName`
+/// and third-party drop targets receive standard display paths.
+fn normalize_shell_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+/// Builds the Windows Shell's own `IDataObject` for `paths` via `IShellItemArray`, identical to
+/// dragging the same files from Windows Explorer.
+fn build_shell_data_object(paths: &[PathBuf]) -> WinResult<IDataObject> {
+    let mut owned_pidls = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut wide: Vec<u16> = normalize_shell_path(path).encode_utf16().collect();
+        wide.push(0);
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        // SAFETY: `wide` is null-terminated UTF-16; `pidl` is wrapped immediately in `OwnedPidl`.
+        unsafe {
+            SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None)?;
+        }
+        if pidl.is_null() {
+            return Err(Error::from(E_OUTOFMEMORY));
+        }
+        owned_pidls.push(OwnedPidl(pidl));
+    }
+
+    let raw_ptrs: Vec<*const ITEMIDLIST> = owned_pidls
+        .iter()
+        .map(|p| p.0 as *const ITEMIDLIST)
+        .collect();
+    // SAFETY: All pointers in `raw_ptrs` remain valid until `owned_pidls` drops at function end.
+    let array: IShellItemArray = unsafe { SHCreateShellItemArrayFromIDLists(&raw_ptrs)? };
+    // SAFETY: Standard Shell binding to obtain Explorer's native `IDataObject`.
+    let data_obj: IDataObject = unsafe { array.BindToHandler(None, &BHID_DataObject)? };
+    Ok(data_obj)
+}
+
+/// Attaches `Preferred DropEffect` to `data_obj` when the user explicitly requested a copy drag.
+fn set_preferred_drop_effect(data_obj: &IDataObject, effect: u32) {
+    // SAFETY: Registers or fetches the standard Windows Shell clipboard format ID.
+    let cf_preferred = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) } as u16;
+    if cf_preferred == 0 {
+        return;
+    }
+    let Ok(hglobal) = build_u32_hglobal(effect) else {
+        return;
+    };
+    let fmt = hglobal_format(cf_preferred);
+    let medium = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 { hGlobal: hglobal },
+        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+    };
+    // SAFETY: Passes ownership (`frelease = true`) of `hglobal` to `data_obj` on success; frees
+    // `hglobal` on error so memory is never leaked.
+    if unsafe { data_obj.SetData(&fmt, &medium, true) }.is_err() {
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
     }
 }
 
@@ -136,36 +223,56 @@ impl IEnumFORMATETC_Impl for MakoEnumFormatEtc_Impl {
     }
 }
 
+/// Owned entry stored by `IDataObject::SetData` (e.g. `DropDescription`, `DragImageBits`,
+/// `Performed DropEffect`, `InShellDragLoop` written by OLE drop targets and `IDropTargetHelper`).
+struct StoredFormat {
+    cf: u16,
+    bytes: Vec<u8>,
+}
+
 #[implement(IDataObject)]
 struct MakoDataObject {
-    paths: Vec<PathBuf>,
-    preferred_drop_effect: u32,
+    paths: Vec<String>,
+    copy_mode: bool,
     cf_preferred_drop_effect: u16,
-    format_ids: Vec<u16>,
+    cf_filename_w: u16,
+    extra: Mutex<Vec<StoredFormat>>,
 }
 
 impl MakoDataObject {
-    fn new(paths: Vec<PathBuf>, copy_mode: bool) -> Self {
-        // SAFETY: Registers or fetches the well-known Windows Shell clipboard format ID.
+    fn new(paths: &[PathBuf], copy_mode: bool) -> Self {
+        // SAFETY: Registers or fetches standard Windows Shell clipboard format IDs.
         let cf_preferred =
             unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) } as u16;
-        let preferred_drop_effect = if copy_mode {
-            DROPEFFECT_COPY.0
-        } else {
-            DROPEFFECT_MOVE.0
-        };
+        let cf_filename_w = unsafe { RegisterClipboardFormatW(w!("FileNameW")) } as u16;
 
-        let mut format_ids = vec![CF_HDROP_ID, cf_preferred];
-        if paths.len() == 1 {
-            format_ids.push(CF_UNICODETEXT_ID);
-        }
+        let normalized: Vec<String> = paths.iter().map(|p| normalize_shell_path(p)).collect();
 
         Self {
-            paths,
-            preferred_drop_effect,
+            paths: normalized,
+            copy_mode,
             cf_preferred_drop_effect: cf_preferred,
-            format_ids,
+            cf_filename_w,
+            extra: Mutex::new(Vec::new()),
         }
+    }
+
+    fn all_format_ids(&self) -> Vec<u16> {
+        let mut ids = vec![CF_HDROP_ID];
+        if self.copy_mode && self.cf_preferred_drop_effect != 0 {
+            ids.push(self.cf_preferred_drop_effect);
+        }
+        if self.paths.len() == 1 && self.cf_filename_w != 0 {
+            ids.push(self.cf_filename_w);
+        }
+        if let Ok(extra) = self.extra.lock() {
+            for item in extra.iter() {
+                if !ids.contains(&item.cf) {
+                    ids.push(item.cf);
+                }
+            }
+        }
+        ids
     }
 
     fn supports(&self, fmt: &FORMATETC) -> bool {
@@ -175,15 +282,26 @@ impl MakoDataObject {
         if fmt.dwAspect != DVASPECT_CONTENT.0 {
             return false;
         }
-        fmt.cfFormat == CF_HDROP_ID
-            || fmt.cfFormat == self.cf_preferred_drop_effect
-            || (self.paths.len() == 1 && fmt.cfFormat == CF_UNICODETEXT_ID)
+        if fmt.cfFormat == CF_HDROP_ID
+            || (self.copy_mode
+                && self.cf_preferred_drop_effect != 0
+                && fmt.cfFormat == self.cf_preferred_drop_effect)
+            || (self.paths.len() == 1
+                && self.cf_filename_w != 0
+                && fmt.cfFormat == self.cf_filename_w)
+        {
+            return true;
+        }
+        self.extra
+            .lock()
+            .ok()
+            .is_some_and(|extra| extra.iter().any(|item| item.cf == fmt.cfFormat))
     }
 
     fn build_hdrop_hglobal(&self) -> WinResult<HGLOBAL> {
         let mut wide_paths: Vec<u16> = Vec::new();
         for p in &self.paths {
-            wide_paths.extend(p.to_string_lossy().encode_utf16());
+            wide_paths.extend(p.encode_utf16());
             wide_paths.push(0);
         }
         wide_paths.push(0);
@@ -214,23 +332,9 @@ impl MakoDataObject {
         Ok(hglobal)
     }
 
-    fn build_drop_effect_hglobal(&self) -> WinResult<HGLOBAL> {
-        let hglobal = alloc_hglobal(std::mem::size_of::<u32>())?;
-        let ptr = unsafe { GlobalLock(hglobal) };
-        if ptr.is_null() {
-            let _ = unsafe { GlobalFree(Some(hglobal)) };
-            return Err(Error::from(E_OUTOFMEMORY));
-        }
-        unsafe {
-            ptr.cast::<u32>().write(self.preferred_drop_effect);
-            let _ = GlobalUnlock(hglobal);
-        }
-        Ok(hglobal)
-    }
-
-    fn build_unicode_text_hglobal(&self) -> WinResult<HGLOBAL> {
+    fn build_filename_w_hglobal(&self) -> WinResult<HGLOBAL> {
         let path = self.paths.first().ok_or_else(|| Error::from(DV_E_FORMATETC))?;
-        let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+        let mut wide: Vec<u16> = path.encode_utf16().collect();
         wide.push(0);
         let bytes = wide.len() * std::mem::size_of::<u16>();
         let hglobal = alloc_hglobal(bytes)?;
@@ -258,12 +362,28 @@ impl IDataObject_Impl for MakoDataObject_Impl {
             return Err(Error::from(DV_E_FORMATETC));
         }
 
-        let hglobal = if fmt.cfFormat == CF_HDROP_ID {
+        // Extra formats stored via `SetData` override defaults when present.
+        let stored = self.extra.lock().ok().and_then(|extra| {
+            extra
+                .iter()
+                .find(|item| item.cf == fmt.cfFormat)
+                .map(|item| item.bytes.clone())
+        });
+
+        let hglobal = if let Some(bytes) = stored {
+            build_bytes_hglobal(&bytes)?
+        } else if fmt.cfFormat == CF_HDROP_ID {
             self.build_hdrop_hglobal()?
-        } else if fmt.cfFormat == self.cf_preferred_drop_effect {
-            self.build_drop_effect_hglobal()?
-        } else if self.paths.len() == 1 && fmt.cfFormat == CF_UNICODETEXT_ID {
-            self.build_unicode_text_hglobal()?
+        } else if self.copy_mode
+            && self.cf_preferred_drop_effect != 0
+            && fmt.cfFormat == self.cf_preferred_drop_effect
+        {
+            build_u32_hglobal(DROPEFFECT_COPY.0)?
+        } else if self.paths.len() == 1
+            && self.cf_filename_w != 0
+            && fmt.cfFormat == self.cf_filename_w
+        {
+            self.build_filename_w_hglobal()?
         } else {
             return Err(Error::from(DV_E_FORMATETC));
         };
@@ -304,11 +424,48 @@ impl IDataObject_Impl for MakoDataObject_Impl {
 
     fn SetData(
         &self,
-        _pformatetc: *const FORMATETC,
-        _pmedium: *const STGMEDIUM,
-        _frelease: BOOL,
+        pformatetc: *const FORMATETC,
+        pmedium: *const STGMEDIUM,
+        frelease: BOOL,
     ) -> WinResult<()> {
-        Err(Error::from(E_NOTIMPL))
+        if pformatetc.is_null() || pmedium.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        // SAFETY: Caller passes valid COM `FORMATETC` and `STGMEDIUM` pointers.
+        let (fmt, medium) = unsafe { (&*pformatetc, &*pmedium) };
+        if (fmt.tymed & TYMED_HGLOBAL.0 as u32) == 0 || medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            return Err(Error::from(DV_E_FORMATETC));
+        }
+        let hglobal = unsafe { medium.u.hGlobal };
+        let size = unsafe { GlobalSize(hglobal) };
+        let mut bytes = vec![0u8; size];
+        if size > 0 {
+            let ptr = unsafe { GlobalLock(hglobal) };
+            if ptr.is_null() {
+                return Err(Error::from(E_OUTOFMEMORY));
+            }
+            // SAFETY: `GlobalSize` reported `size` valid bytes locked by `GlobalLock`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), bytes.as_mut_ptr(), size);
+                let _ = GlobalUnlock(hglobal);
+            }
+        }
+        if frelease.as_bool() {
+            // SAFETY: Caller granted ownership of `pmedium` to us when `frelease` is TRUE.
+            let mut owned = unsafe { std::ptr::read(pmedium) };
+            unsafe { ReleaseStgMedium(&mut owned) };
+        }
+        if let Ok(mut extra) = self.extra.lock() {
+            if let Some(existing) = extra.iter_mut().find(|item| item.cf == fmt.cfFormat) {
+                existing.bytes = bytes;
+            } else {
+                extra.push(StoredFormat {
+                    cf: fmt.cfFormat,
+                    bytes,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> WinResult<IEnumFORMATETC> {
@@ -316,7 +473,7 @@ impl IDataObject_Impl for MakoDataObject_Impl {
             return Err(Error::from(E_NOTIMPL));
         }
         let enumerator = MakoEnumFormatEtc {
-            format_ids: self.format_ids.clone(),
+            format_ids: self.all_format_ids(),
             index: AtomicUsize::new(0),
         };
         Ok(enumerator.into())
@@ -352,14 +509,39 @@ fn hglobal_format(cf: u16) -> FORMATETC {
 
 fn alloc_hglobal(size: usize) -> WinResult<HGLOBAL> {
     // SAFETY: Allocates moveable global memory handed off to the OLE drop target via `STGMEDIUM`.
-    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, size) }?;
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, size.max(1)) }?;
     if hglobal.0.is_null() {
         return Err(Error::from(E_OUTOFMEMORY));
     }
     Ok(hglobal)
 }
 
-/// Runs a blocking Win32 OLE `DoDragDrop` session for `paths`.
+fn build_u32_hglobal(value: u32) -> WinResult<HGLOBAL> {
+    build_bytes_hglobal(&value.to_ne_bytes())
+}
+
+fn build_bytes_hglobal(bytes: &[u8]) -> WinResult<HGLOBAL> {
+    let hglobal = alloc_hglobal(bytes.len())?;
+    if !bytes.is_empty() {
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            return Err(Error::from(E_OUTOFMEMORY));
+        }
+        // SAFETY: `hglobal` was allocated with at least `bytes.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hglobal);
+        }
+    }
+    Ok(hglobal)
+}
+
+/// Runs a blocking Win32 OLE drag-out session for `paths`.
+///
+/// Prefers the native Windows Shell `IDataObject` + `SHDoDragDrop` (matching Windows Explorer
+/// byte-for-byte for Electron/Discord, browsers, editors, and the Mako Dock), falling back to
+/// `MakoDataObject` + `DoDragDrop` if Shell binding fails.
 ///
 /// Returns the resulting `DROPEFFECT` bitmask (`0` if canceled).
 pub fn start_ole_file_drag(paths: &[PathBuf], copy_mode: bool) -> Result<u32, PortError> {
@@ -367,11 +549,33 @@ pub fn start_ole_file_drag(paths: &[PathBuf], copy_mode: bool) -> Result<u32, Po
         return Ok(DROPEFFECT_NONE.0);
     }
 
-    let data_obj: IDataObject = MakoDataObject::new(paths.to_vec(), copy_mode).into();
     let drop_src: IDropSource = MakoDropSource.into();
-    let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    let allowed = if copy_mode {
+        DROPEFFECT_COPY
+    } else {
+        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
+    };
     let mut performed = DROPEFFECT_NONE;
 
+    if let Ok(shell_data) = build_shell_data_object(paths) {
+        if copy_mode {
+            set_preferred_drop_effect(&shell_data, DROPEFFECT_COPY.0);
+        }
+        // SAFETY: Valid Shell `IDataObject` and `IDropSource` on an OLE-initialized STA thread.
+        let res = unsafe { SHDoDragDrop(None, &shell_data, Some(&drop_src), allowed) };
+        return match res {
+            Ok(effect) => Ok(effect.0),
+            Err(err) if err.code() == DRAGDROP_S_DROP || err.code() == DRAGDROP_S_CANCEL => {
+                Ok(DROPEFFECT_NONE.0)
+            }
+            Err(err) => Err(PortError::OsError {
+                op: "SHDoDragDrop",
+                message: format!("HRESULT 0x{:08X}", err.code().0 as u32),
+            }),
+        };
+    }
+
+    let data_obj: IDataObject = MakoDataObject::new(paths, copy_mode).into();
     // SAFETY: Valid COM `IDataObject` and `IDropSource` instances on an OLE-initialized STA thread.
     let hr = unsafe { DoDragDrop(&data_obj, &drop_src, allowed, &mut performed) };
     if hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL || hr == S_OK {
@@ -381,5 +585,76 @@ pub fn start_ole_file_drag(paths: &[PathBuf], copy_mode: bool) -> Result<u32, Po
             op: "DoDragDrop",
             message: format!("HRESULT 0x{:08X}", hr.0 as u32),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CF_UNICODETEXT_ID: u16 = 13;
+
+    #[test]
+    fn normalize_shell_path_strips_verbatim_prefixes() {
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\C:\Users\Alex\photo.png")),
+            r"C:\Users\Alex\photo.png"
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\UNC\nas\share\clip.mp4")),
+            r"\\nas\share\clip.mp4"
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"D:\Games\save.dat")),
+            r"D:\Games\save.dat"
+        );
+    }
+
+    #[test]
+    fn fallback_data_object_omits_unicode_text_and_supports_set_data() {
+        let obj: IDataObject =
+            MakoDataObject::new(&[PathBuf::from(r"C:\Users\Alex\image.png")], false).into();
+
+        // Must expose CF_HDROP and MUST NOT advertise CF_UNICODETEXT (which breaks Electron/Discord).
+        let hdrop_fmt = hglobal_format(CF_HDROP_ID);
+        let text_fmt = hglobal_format(CF_UNICODETEXT_ID);
+        assert_eq!(unsafe { obj.QueryGetData(&hdrop_fmt) }, S_OK);
+        assert_ne!(unsafe { obj.QueryGetData(&text_fmt) }, S_OK);
+
+        // Must accept `SetData` (e.g. `DropDescription` / `Performed DropEffect`) and return it back.
+        let custom_cf = unsafe { RegisterClipboardFormatW(w!("Performed DropEffect")) } as u16;
+        let custom_fmt = hglobal_format(custom_cf);
+        let hglobal = build_u32_hglobal(DROPEFFECT_COPY.0).unwrap();
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: hglobal },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        };
+        unsafe { obj.SetData(&custom_fmt, &medium, true) }.expect("SetData must succeed");
+        assert_eq!(unsafe { obj.QueryGetData(&custom_fmt) }, S_OK);
+        let mut got = unsafe { obj.GetData(&custom_fmt) }.expect("GetData returns stored format");
+        unsafe {
+            let ptr = GlobalLock(got.u.hGlobal);
+            assert!(!ptr.is_null());
+            assert_eq!(ptr.cast::<u32>().read(), DROPEFFECT_COPY.0);
+            let _ = GlobalUnlock(got.u.hGlobal);
+            ReleaseStgMedium(&mut got);
+        }
+    }
+
+    #[test]
+    fn shell_data_object_binds_real_file_with_hdrop_and_without_unicode_text() {
+        let _ole = OleInitGuard::init();
+        let path = std::env::temp_dir().join(format!("mako-ole-drag-{}.txt", std::process::id()));
+        std::fs::write(&path, b"mako").expect("create temp test file");
+
+        let data = build_shell_data_object(std::slice::from_ref(&path))
+            .expect("Windows Shell must build IDataObject for existing file");
+        let hdrop_fmt = hglobal_format(CF_HDROP_ID);
+        let text_fmt = hglobal_format(CF_UNICODETEXT_ID);
+        assert_eq!(unsafe { data.QueryGetData(&hdrop_fmt) }, S_OK);
+        assert_ne!(unsafe { data.QueryGetData(&text_fmt) }, S_OK);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
