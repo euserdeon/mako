@@ -41,11 +41,37 @@ pub enum FinderHitTarget {
     QuickLookOpen,
     QuickLookBody,
     QuickLookScrim,
+    GoToFolderInput,
+    GoToFolderGoButton,
+    GoToFolderSuggestion(usize),
+    GoToFolderSheet,
+    GoToFolderScrim,
+    PathBarSegment(usize),
+    PathBarBackground,
     StatusActionButton,
 }
 
 /// Hit-tests `(x, y)` against the computed `FinderLayout`.
 pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
+    // 0. Go to Folder modal intercepts all pointer events while open.
+    if let Some(ref gtf) = layout.go_to_folder {
+        if gtf.go_btn.contains(x, y) {
+            return FinderHitTarget::GoToFolderGoButton;
+        }
+        if gtf.input_rect.contains(x, y) {
+            return FinderHitTarget::GoToFolderInput;
+        }
+        for (idx, row) in gtf.suggestion_rows.iter().enumerate() {
+            if row.contains(x, y) {
+                return FinderHitTarget::GoToFolderSuggestion(idx);
+            }
+        }
+        if gtf.sheet_rect.contains(x, y) {
+            return FinderHitTarget::GoToFolderSheet;
+        }
+        return FinderHitTarget::GoToFolderScrim;
+    }
+
     // 1. Quick Look modal intercepts all pointer events while open.
     if let Some(ql) = layout.quick_look {
         if ql.close_btn.contains(x, y) {
@@ -177,6 +203,18 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         if hit_track.contains(x, y) {
             return FinderHitTarget::ScrollbarTrack;
         }
+    }
+
+    // 8b. Bottom Path Bar breadcrumbs
+    if let Some(pb_rect) = layout.path_bar_rect
+        && pb_rect.contains(x, y)
+    {
+        for seg in &layout.path_segments {
+            if seg.rect.contains(x, y) {
+                return FinderHitTarget::PathBarSegment(seg.seg_idx);
+            }
+        }
+        return FinderHitTarget::PathBarBackground;
     }
 
     // 9. Active Content Viewport

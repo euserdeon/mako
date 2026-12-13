@@ -286,6 +286,363 @@ pub struct QuickLookState {
     pub scroll_y: f32,
 }
 
+/// Clickable breadcrumb segment shown in the Finder Path Bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSegment {
+    pub label: String,
+    pub location: FinderLocation,
+    pub is_drive: bool,
+}
+
+/// Builds clickable breadcrumb segments for the active `FinderLocation`.
+pub fn path_breadcrumbs(location: &FinderLocation, drives: &[DriveVolume]) -> Vec<PathSegment> {
+    let t = finder_strings();
+    match location {
+        FinderLocation::Directory(path) => {
+            let mut segments = Vec::new();
+            let raw = path.to_string_lossy();
+            if raw.starts_with(r"\\") {
+                // UNC path: \\server\share\sub\dir
+                let trimmed = raw.trim_start_matches('\\');
+                let parts: Vec<&str> = trimmed.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+                if parts.len() >= 2 {
+                    let root = format!(r"\\{}\{}", parts[0], parts[1]);
+                    segments.push(PathSegment {
+                        label: root.clone(),
+                        location: FinderLocation::Directory(PathBuf::from(&root)),
+                        is_drive: true,
+                    });
+                    let mut cur = PathBuf::from(&root);
+                    for part in &parts[2..] {
+                        cur.push(part);
+                        segments.push(PathSegment {
+                            label: (*part).to_string(),
+                            location: FinderLocation::Directory(cur.clone()),
+                            is_drive: false,
+                        });
+                    }
+                    return segments;
+                }
+            }
+
+            // Drive-rooted Windows path: This PC > Local Disk (C:) > Users > ...
+            let bytes = raw.as_bytes();
+            if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+                segments.push(PathSegment {
+                    label: t.this_pc.to_string(),
+                    location: FinderLocation::ThisPc,
+                    is_drive: true,
+                });
+                let letter = (bytes[0] as char).to_ascii_uppercase();
+                let root_str = format!("{letter}:\\");
+                let root_path = PathBuf::from(&root_str);
+                let drive_label = drives
+                    .iter()
+                    .find(|d| {
+                        FinderModel::drive_root_key(&d.root_path).as_deref()
+                            == Some(root_str.as_str())
+                    })
+                    .map(|d| d.display_name.clone())
+                    .unwrap_or_else(|| crate::model::directory_display_title(&root_path));
+                segments.push(PathSegment {
+                    label: drive_label,
+                    location: FinderLocation::Directory(root_path.clone()),
+                    is_drive: true,
+                });
+                let rest = raw[2..].trim_start_matches(['\\', '/']);
+                let mut cur = root_path;
+                for part in rest.split(['\\', '/']).filter(|p| !p.is_empty()) {
+                    cur.push(part);
+                    segments.push(PathSegment {
+                        label: part.to_string(),
+                        location: FinderLocation::Directory(cur.clone()),
+                        is_drive: false,
+                    });
+                }
+                return segments;
+            }
+
+            // Generic fallback path (POSIX or relative)
+            let mut cur = PathBuf::new();
+            for comp in path.components() {
+                cur.push(comp.as_os_str());
+                let label = comp.as_os_str().to_string_lossy().to_string();
+                if !label.is_empty() {
+                    segments.push(PathSegment {
+                        label,
+                        location: FinderLocation::Directory(cur.clone()),
+                        is_drive: false,
+                    });
+                }
+            }
+            segments
+        }
+        FinderLocation::Search { root, query } => {
+            let mut segs = path_breadcrumbs(&FinderLocation::Directory(root.clone()), drives);
+            segs.push(PathSegment {
+                label: FinderLocation::Search {
+                    root: root.clone(),
+                    query: query.clone(),
+                }
+                .title(),
+                location: location.clone(),
+                is_drive: false,
+            });
+            segs
+        }
+        FinderLocation::ThisPc => vec![PathSegment {
+            label: t.this_pc.to_string(),
+            location: FinderLocation::ThisPc,
+            is_drive: true,
+        }],
+        FinderLocation::Recents
+        | FinderLocation::Applications
+        | FinderLocation::Tag(_) => vec![PathSegment {
+            label: location.title(),
+            location: location.clone(),
+            is_drive: false,
+        }],
+    }
+}
+
+/// Expands `~`, `~\...`, `%ENV_VAR%`, and `/` separators in a Go to Folder path string.
+pub fn expand_folder_input(
+    raw: &str,
+    home_dir: Option<&Path>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Expand %VAR% tokens (Windows environment variables like %APPDATA%, %USERPROFILE%).
+    let mut expanded = String::with_capacity(trimmed.len() + 16);
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('%') {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty()
+                && let Some(val) = env_lookup(var_name)
+            {
+                expanded.push_str(&val);
+                rest = &after[end + 1..];
+                continue;
+            }
+            expanded.push('%');
+            expanded.push_str(var_name);
+            expanded.push('%');
+            rest = &after[end + 1..];
+        } else {
+            expanded.push('%');
+            rest = after;
+        }
+    }
+    expanded.push_str(rest);
+
+    // 2. Expand leading `~` to user home directory.
+    if (expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\"))
+        && let Some(home) = home_dir
+    {
+        let tail = expanded[1..].trim_start_matches(['/', '\\']);
+        let mut out = home.to_path_buf();
+        if !tail.is_empty() {
+            for part in tail.split(['/', '\\']).filter(|p| !p.is_empty()) {
+                out.push(part);
+            }
+        }
+        return Some(out);
+    }
+
+    // 3. Normalize forward slashes to Windows backslashes while preserving UNC roots.
+    let normalized = expanded.replace('/', "\\");
+    if normalized.len() == 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+    {
+        return Some(PathBuf::from(format!("{normalized}\\")));
+    }
+    Some(PathBuf::from(normalized))
+}
+
+/// Floating macOS "Go to Folder" (`Ctrl+Shift+G` / `Ctrl+L`) modal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoToFolderState {
+    pub buffer: String,
+    pub cursor_char: usize,
+    pub selection_chars: Option<(usize, usize)>,
+    pub suggestions: Vec<PathBuf>,
+    pub selected_suggestion: Option<usize>,
+    pub error: Option<String>,
+}
+
+impl GoToFolderState {
+    pub fn new(initial_path: &str) -> Self {
+        let len = initial_path.chars().count();
+        Self {
+            buffer: initial_path.to_string(),
+            cursor_char: len,
+            selection_chars: (len > 0).then_some((0, len)),
+            suggestions: Vec::new(),
+            selected_suggestion: None,
+            error: None,
+        }
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if let Some((a, b)) = self.selection_chars.take() {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let mut chars: Vec<char> = self.buffer.chars().collect();
+            let hi = hi.min(chars.len());
+            let lo = lo.min(hi);
+            chars.drain(lo..hi);
+            self.buffer = chars.into_iter().collect();
+            self.cursor_char = lo;
+            return true;
+        }
+        false
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        self.delete_selection();
+        let mut chars: Vec<char> = self.buffer.chars().collect();
+        let pos = self.cursor_char.min(chars.len());
+        chars.insert(pos, ch);
+        self.buffer = chars.into_iter().collect();
+        self.cursor_char = pos + 1;
+        self.error = None;
+        self.selected_suggestion = None;
+    }
+
+    pub fn insert_str(&mut self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        let mut chars: Vec<char> = self.buffer.chars().collect();
+        let pos = self.cursor_char.min(chars.len());
+        let ins: Vec<char> = clean.chars().collect();
+        let ins_len = ins.len();
+        chars.splice(pos..pos, ins);
+        self.buffer = chars.into_iter().collect();
+        self.cursor_char = pos + ins_len;
+        self.error = None;
+        self.selected_suggestion = None;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            self.error = None;
+            self.selected_suggestion = None;
+            return;
+        }
+        if self.cursor_char > 0 {
+            let mut chars: Vec<char> = self.buffer.chars().collect();
+            let idx = (self.cursor_char - 1).min(chars.len().saturating_sub(1));
+            if idx < chars.len() {
+                chars.remove(idx);
+                self.buffer = chars.into_iter().collect();
+                self.cursor_char = idx;
+                self.error = None;
+                self.selected_suggestion = None;
+            }
+        }
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.delete_selection() {
+            self.error = None;
+            self.selected_suggestion = None;
+            return;
+        }
+        let mut chars: Vec<char> = self.buffer.chars().collect();
+        if self.cursor_char < chars.len() {
+            chars.remove(self.cursor_char);
+            self.buffer = chars.into_iter().collect();
+            self.error = None;
+            self.selected_suggestion = None;
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        self.selection_chars = None;
+        self.cursor_char = self.cursor_char.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        self.selection_chars = None;
+        let len = self.buffer.chars().count();
+        self.cursor_char = (self.cursor_char + 1).min(len);
+    }
+
+    pub fn move_home(&mut self) {
+        self.selection_chars = None;
+        self.cursor_char = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.selection_chars = None;
+        self.cursor_char = self.buffer.chars().count();
+    }
+
+    pub fn select_all(&mut self) {
+        let len = self.buffer.chars().count();
+        self.selection_chars = (len > 0).then_some((0, len));
+        self.cursor_char = len;
+    }
+
+    pub fn set_suggestions(&mut self, suggestions: Vec<PathBuf>) {
+        self.suggestions = suggestions;
+        if let Some(sel) = self.selected_suggestion
+            && sel >= self.suggestions.len()
+        {
+            self.selected_suggestion = None;
+        }
+    }
+
+    pub fn move_suggestion(&mut self, delta: isize) {
+        let len = self.suggestions.len();
+        if len == 0 {
+            self.selected_suggestion = None;
+            return;
+        }
+        let next = match self.selected_suggestion {
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+            Some(cur) => ((cur as isize + delta).rem_euclid(len as isize)) as usize,
+        };
+        self.selected_suggestion = Some(next);
+    }
+
+    /// Replaces the text buffer with the currently highlighted (or first) suggestion,
+    /// appending a trailing `\` so the user can keep drilling into subdirectories with Tab.
+    pub fn accept_suggestion(&mut self) -> bool {
+        let idx = self.selected_suggestion.unwrap_or(0);
+        let Some(path) = self.suggestions.get(idx) else {
+            return false;
+        };
+        let mut s = path.to_string_lossy().to_string();
+        if !s.ends_with('\\') && !s.ends_with('/') {
+            s.push('\\');
+        }
+        let len = s.chars().count();
+        self.buffer = s;
+        self.cursor_char = len;
+        self.selection_chars = None;
+        self.selected_suggestion = None;
+        self.error = None;
+        true
+    }
+}
+
 /// Target hovered during an internal Drag & Drop operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DropTarget {
@@ -307,6 +664,10 @@ pub enum DropTarget {
         col_idx: usize,
         dir: PathBuf,
     },
+    PathBarSegment {
+        seg_idx: usize,
+        dir: PathBuf,
+    },
 }
 
 impl DropTarget {
@@ -315,7 +676,8 @@ impl DropTarget {
             Self::SidebarItem { dir, .. }
             | Self::EntryFolder { dir, .. }
             | Self::MillerFolder { dir, .. }
-            | Self::MillerColumnBackground { dir, .. } => dir.as_path(),
+            | Self::MillerColumnBackground { dir, .. }
+            | Self::PathBarSegment { dir, .. } => dir.as_path(),
         }
     }
 }
@@ -349,6 +711,9 @@ pub struct FinderTab {
     pub location: FinderLocation,
     pub back_stack: Vec<FinderLocation>,
     pub forward_stack: Vec<FinderLocation>,
+    /// Saved vertical scroll offsets matching `back_stack` / `forward_stack` entries.
+    pub back_scrolls: Vec<f32>,
+    pub forward_scrolls: Vec<f32>,
     pub entries: Vec<FileEntry>,
     /// Indices into `entries` matching the active quick filter (empty filter = all indices).
     pub visible_indices: Vec<usize>,
@@ -374,6 +739,8 @@ impl FinderTab {
             location: location.clone(),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
+            back_scrolls: Vec::new(),
+            forward_scrolls: Vec::new(),
             entries: Vec::new(),
             visible_indices: Vec::new(),
             selection: SelectionState::default(),
@@ -407,16 +774,26 @@ impl FinderTab {
 
     /// Navigates to `next`, pushing the current location onto `back_stack` and clearing `forward_stack`.
     pub fn navigate_to(&mut self, next: FinderLocation) -> bool {
+        self.navigate_to_with_scroll(next, 0.0)
+    }
+
+    /// Navigates to `next`, saving `cur_scroll_y` alongside the current location in history.
+    pub fn navigate_to_with_scroll(&mut self, next: FinderLocation, cur_scroll_y: f32) -> bool {
         if self.location == next && self.load_error.is_none() {
             return false;
         }
         if self.location != next {
             let prev = std::mem::replace(&mut self.location, next.clone());
             self.back_stack.push(prev);
+            self.back_scrolls.push(cur_scroll_y.max(0.0));
             if self.back_stack.len() > 128 {
                 self.back_stack.remove(0);
+                if !self.back_scrolls.is_empty() {
+                    self.back_scrolls.remove(0);
+                }
             }
             self.forward_stack.clear();
+            self.forward_scrolls.clear();
         }
         self.entries.clear();
         self.visible_indices.clear();
@@ -431,9 +808,16 @@ impl FinderTab {
     }
 
     pub fn go_back(&mut self) -> Option<FinderLocation> {
+        self.go_back_with_scroll(0.0).map(|(loc, _)| loc)
+    }
+
+    /// Goes back in history, saving `cur_scroll_y` for Forward and returning `(prev_location, saved_scroll_y)`.
+    pub fn go_back_with_scroll(&mut self, cur_scroll_y: f32) -> Option<(FinderLocation, f32)> {
         let prev = self.back_stack.pop()?;
+        let saved_scroll = self.back_scrolls.pop().unwrap_or(0.0);
         let cur = std::mem::replace(&mut self.location, prev.clone());
         self.forward_stack.push(cur);
+        self.forward_scrolls.push(cur_scroll_y.max(0.0));
         self.entries.clear();
         self.visible_indices.clear();
         self.selection.clear();
@@ -443,13 +827,20 @@ impl FinderTab {
         self.status_notice = None;
         self.is_loading = true;
         self.reset_miller_for_location(&prev);
-        Some(prev)
+        Some((prev, saved_scroll))
     }
 
     pub fn go_forward(&mut self) -> Option<FinderLocation> {
+        self.go_forward_with_scroll(0.0).map(|(loc, _)| loc)
+    }
+
+    /// Goes forward in history, saving `cur_scroll_y` for Back and returning `(next_location, saved_scroll_y)`.
+    pub fn go_forward_with_scroll(&mut self, cur_scroll_y: f32) -> Option<(FinderLocation, f32)> {
         let next = self.forward_stack.pop()?;
+        let saved_scroll = self.forward_scrolls.pop().unwrap_or(0.0);
         let cur = std::mem::replace(&mut self.location, next.clone());
         self.back_stack.push(cur);
+        self.back_scrolls.push(cur_scroll_y.max(0.0));
         self.entries.clear();
         self.visible_indices.clear();
         self.selection.clear();
@@ -459,7 +850,7 @@ impl FinderTab {
         self.status_notice = None;
         self.is_loading = true;
         self.reset_miller_for_location(&next);
-        Some(next)
+        Some((next, saved_scroll))
     }
 
     pub fn reset_miller_for_location(&mut self, loc: &FinderLocation) {
@@ -663,6 +1054,7 @@ pub struct FinderModel {
     pub tag_store: TagStore,
     pub rename: Option<RenameState>,
     pub quick_look: Option<QuickLookState>,
+    pub go_to_folder: Option<GoToFolderState>,
     pub drag: Option<DragState>,
     pub window_focused: bool,
     pub utc_offset_secs: i32,
@@ -694,6 +1086,7 @@ impl FinderModel {
             tag_store,
             rename: None,
             quick_look: None,
+            go_to_folder: None,
             drag: None,
             window_focused: true,
             utc_offset_secs,
@@ -1102,5 +1495,106 @@ mod tests {
         assert_eq!(load2, Some(PathBuf::from(r"C:\Root\SubB")));
         assert_eq!(tab.miller_columns.len(), 2);
         assert_eq!(tab.miller_columns[1].path, PathBuf::from(r"C:\Root\SubB"));
+    }
+
+    #[test]
+    fn path_breadcrumbs_builds_windows_unc_and_virtual_chains() {
+        let drives = vec![DriveVolume {
+            root_path: PathBuf::from(r"C:\"),
+            label: "System".to_string(),
+            display_name: "System (C:)".to_string(),
+            total_bytes: 100,
+            free_bytes: 50,
+            is_removable: false,
+            is_network: false,
+        }];
+        let segs = path_breadcrumbs(
+            &FinderLocation::Directory(PathBuf::from(r"C:\Users\Daniel\Projects")),
+            &drives,
+        );
+        assert_eq!(segs.len(), 5);
+        assert_eq!(segs[0].location, FinderLocation::ThisPc);
+        assert_eq!(segs[1].label, "System (C:)");
+        assert_eq!(segs[1].location, FinderLocation::Directory(PathBuf::from(r"C:\")));
+        assert_eq!(segs[2].label, "Users");
+        assert_eq!(segs[3].label, "Daniel");
+        assert_eq!(segs[4].label, "Projects");
+        assert_eq!(
+            segs[4].location,
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Daniel\Projects"))
+        );
+
+        let unc = path_breadcrumbs(
+            &FinderLocation::Directory(PathBuf::from(r"\\nas\media\movies")),
+            &drives,
+        );
+        assert_eq!(unc.len(), 2);
+        assert_eq!(unc[0].label, r"\\nas\media");
+        assert_eq!(unc[1].label, "movies");
+    }
+
+    #[test]
+    fn expand_folder_input_handles_tilde_env_and_slashes() {
+        let home = PathBuf::from(r"C:\Users\Daniel");
+        let env = |k: &str| match k {
+            "APPDATA" => Some(r"C:\Users\Daniel\AppData\Roaming".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_folder_input("~", Some(&home), env),
+            Some(PathBuf::from(r"C:\Users\Daniel"))
+        );
+        assert_eq!(
+            expand_folder_input("~/Downloads/Work", Some(&home), env),
+            Some(PathBuf::from(r"C:\Users\Daniel\Downloads\Work"))
+        );
+        assert_eq!(
+            expand_folder_input(r"%APPDATA%\MakoShell", Some(&home), env),
+            Some(PathBuf::from(r"C:\Users\Daniel\AppData\Roaming\MakoShell"))
+        );
+        assert_eq!(
+            expand_folder_input("D:", Some(&home), env),
+            Some(PathBuf::from(r"D:\"))
+        );
+        assert_eq!(expand_folder_input("   ", Some(&home), env), None);
+    }
+
+    #[test]
+    fn go_to_folder_state_edits_and_completes_suggestions() {
+        let mut g = GoToFolderState::new(r"C:\Users");
+        assert_eq!(g.selection_chars, Some((0, 8)));
+        g.insert_char('D');
+        assert_eq!(g.buffer, "D");
+        g.insert_str(r":\Proj");
+        assert_eq!(g.buffer, r"D:\Proj");
+        g.set_suggestions(vec![
+            PathBuf::from(r"D:\Projects"),
+            PathBuf::from(r"D:\Projects2"),
+        ]);
+        g.move_suggestion(1);
+        assert_eq!(g.selected_suggestion, Some(0));
+        g.move_suggestion(1);
+        assert_eq!(g.selected_suggestion, Some(1));
+        assert!(g.accept_suggestion());
+        assert_eq!(g.buffer, r"D:\Projects2\");
+    }
+
+    #[test]
+    fn back_and_forward_history_restore_scroll_positions() {
+        let mut tab = FinderTab::new(1, FinderLocation::Directory(PathBuf::from(r"C:\A")));
+        assert!(tab.navigate_to_with_scroll(FinderLocation::Directory(PathBuf::from(r"C:\B")), 240.0));
+        assert!(tab.navigate_to_with_scroll(FinderLocation::Directory(PathBuf::from(r"C:\C")), 520.0));
+
+        let (loc_b, scroll_b) = tab.go_back_with_scroll(110.0).expect("back to B");
+        assert_eq!(loc_b, FinderLocation::Directory(PathBuf::from(r"C:\B")));
+        assert!((scroll_b - 520.0).abs() < 1e-3);
+
+        let (loc_a, scroll_a) = tab.go_back_with_scroll(480.0).expect("back to A");
+        assert_eq!(loc_a, FinderLocation::Directory(PathBuf::from(r"C:\A")));
+        assert!((scroll_a - 240.0).abs() < 1e-3);
+
+        let (fwd_b, fwd_scroll_b) = tab.go_forward_with_scroll(30.0).expect("forward to B");
+        assert_eq!(fwd_b, FinderLocation::Directory(PathBuf::from(r"C:\B")));
+        assert!((fwd_scroll_b - 480.0).abs() < 1e-3);
     }
 }

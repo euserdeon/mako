@@ -25,6 +25,8 @@ pub struct FinderConfig {
     pub folders_first: bool,
     #[serde(default)]
     pub show_hidden: bool,
+    #[serde(default = "default_show_path_bar")]
+    pub show_path_bar: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_column_widths")]
@@ -42,6 +44,10 @@ const fn default_version() -> u32 {
 }
 
 const fn default_folders_first() -> bool {
+    true
+}
+
+const fn default_show_path_bar() -> bool {
     true
 }
 
@@ -72,6 +78,7 @@ impl Default for FinderConfig {
             sort_order: SortOrder::Asc,
             folders_first: default_folders_first(),
             show_hidden: false,
+            show_path_bar: default_show_path_bar(),
             sidebar_width: default_sidebar_width(),
             list_column_widths: default_column_widths(),
             miller_column_width: default_miller_width(),
@@ -136,5 +143,9 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let parsed: FinderConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, cfg);
+
+        // Legacy finder.json without `show_path_bar` loads cleanly with path bar enabled.
+        let legacy: FinderConfig = serde_json::from_str(r#"{"version":1}"#).expect("legacy json");
+        assert!(legacy.show_path_bar);
     }
 }

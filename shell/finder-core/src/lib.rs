@@ -24,8 +24,9 @@ pub use model::{
 };
 pub use sort::{compare_natural, sort_entries};
 pub use state::{
-    DragState, DriveConnectionState, DropTarget, FinderModel, FinderTab, MillerColumn,
-    QuickLookContent, QuickLookState, RenameState, SelectionState,
+    DragState, DriveConnectionState, DropTarget, FinderModel, FinderTab, GoToFolderState,
+    MillerColumn, PathSegment, QuickLookContent, QuickLookState, RenameState, SelectionState,
+    expand_folder_input, path_breadcrumbs,
 };
 pub use tags::{TagColor, TagStore};
 pub use theme::{FinderTheme, FinderThemeMode};

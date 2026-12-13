@@ -110,10 +110,12 @@ impl From<AppWindowEvent> for FinderWindowEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinderMenuAction {
     Open,
+    OpenInNewTab,
     QuickLook,
     NewFolder,
     Cut,
     Copy,
+    CopyPath,
     Paste,
     Rename,
     Trash,
@@ -123,6 +125,8 @@ pub enum FinderMenuAction {
     Properties,
     ToggleHidden,
     ToggleFoldersFirst,
+    TogglePathBar,
+    GoToFolder,
     NewTab,
     ToggleTag(u8),
 }
@@ -134,9 +138,11 @@ pub struct FinderMenuSpec {
     pub is_single_item: bool,
     pub is_toolbar_tags_only: bool,
     pub is_toolbar_more_only: bool,
+    pub is_path_bar_menu: bool,
     pub can_paste: bool,
     pub can_create_folder: bool,
     pub show_hidden: bool,
+    pub show_path_bar: bool,
     pub folders_first: bool,
     pub glass_dark_mode: bool,
     /// The Dock's whole glass settings and whether Windows is dark, read as the menu opens, so
@@ -374,6 +380,10 @@ impl PendingFinderMenu {
         const ID_HIDDEN: u32 = 114;
         const ID_FOLDERS_FIRST: u32 = 115;
         const ID_NEW_TAB: u32 = 116;
+        const ID_PATH_BAR: u32 = 117;
+        const ID_GO_TO_FOLDER: u32 = 118;
+        const ID_OPEN_NEW_TAB: u32 = 119;
+        const ID_COPY_PATH: u32 = 120;
         const ID_TAG_BASE: u32 = 200;
 
         let t = finder_strings();
@@ -411,8 +421,51 @@ impl PendingFinderMenu {
         let mut entries = Vec::with_capacity(16);
         if spec.is_toolbar_tags_only {
             entries.extend(build_tag_items());
+        } else if spec.is_path_bar_menu {
+            entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, None, false, false));
+            entries.push(item(
+                ID_OPEN_NEW_TAB,
+                t.open_in_new_tab,
+                GlassMenuIcon::NewTab,
+                None,
+                false,
+                false,
+            ));
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(item(
+                ID_COPY_PATH,
+                t.copy_path,
+                GlassMenuIcon::Copy,
+                Some("Ctrl+Alt+C"),
+                false,
+                false,
+            ));
+            entries.push(item(
+                ID_TERMINAL,
+                t.open_in_terminal,
+                GlassMenuIcon::Terminal,
+                None,
+                false,
+                false,
+            ));
+            entries.push(item(
+                ID_EXPLORER,
+                t.reveal_in_explorer,
+                GlassMenuIcon::Reveal,
+                None,
+                false,
+                false,
+            ));
         } else if spec.is_toolbar_more_only {
             entries.push(item(ID_NEW_TAB, t.new_tab, GlassMenuIcon::NewTab, Some("Ctrl+T"), false, false));
+            entries.push(item(
+                ID_GO_TO_FOLDER,
+                t.go_to_folder,
+                GlassMenuIcon::Open,
+                Some("Ctrl+Shift+G"),
+                false,
+                false,
+            ));
             if spec.can_create_folder {
                 entries.push(item(
                     ID_NEW_FOLDER,
@@ -424,6 +477,14 @@ impl PendingFinderMenu {
                 ));
             }
             entries.push(GlassMenuEntry::Separator);
+            entries.push(item(
+                ID_PATH_BAR,
+                t.show_path_bar,
+                GlassMenuIcon::Folder,
+                Some("Ctrl+Shift+P"),
+                spec.show_path_bar,
+                false,
+            ));
             entries.push(item(
                 ID_FOLDERS_FIRST,
                 t.folders_on_top,
@@ -472,6 +533,14 @@ impl PendingFinderMenu {
             entries.push(GlassMenuEntry::Separator);
             entries.push(item(ID_CUT, t.cut, GlassMenuIcon::Cut, Some("Ctrl+X"), false, false));
             entries.push(item(ID_COPY, t.copy, GlassMenuIcon::Copy, Some("Ctrl+C"), false, false));
+            entries.push(item(
+                ID_COPY_PATH,
+                t.copy_path,
+                GlassMenuIcon::Copy,
+                Some("Ctrl+Alt+C"),
+                false,
+                false,
+            ));
             if spec.can_paste {
                 entries.push(item(ID_PASTE, t.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
             }
@@ -602,10 +671,12 @@ impl PendingFinderMenu {
         )?;
         match cmd {
             ID_OPEN => Some(FinderMenuAction::Open),
+            ID_OPEN_NEW_TAB => Some(FinderMenuAction::OpenInNewTab),
             ID_QUICKLOOK => Some(FinderMenuAction::QuickLook),
             ID_NEW_FOLDER => Some(FinderMenuAction::NewFolder),
             ID_CUT => Some(FinderMenuAction::Cut),
             ID_COPY => Some(FinderMenuAction::Copy),
+            ID_COPY_PATH => Some(FinderMenuAction::CopyPath),
             ID_PASTE => Some(FinderMenuAction::Paste),
             ID_RENAME => Some(FinderMenuAction::Rename),
             ID_TRASH => Some(FinderMenuAction::Trash),
@@ -615,6 +686,8 @@ impl PendingFinderMenu {
             ID_PROPS => Some(FinderMenuAction::Properties),
             ID_HIDDEN => Some(FinderMenuAction::ToggleHidden),
             ID_FOLDERS_FIRST => Some(FinderMenuAction::ToggleFoldersFirst),
+            ID_PATH_BAR => Some(FinderMenuAction::TogglePathBar),
+            ID_GO_TO_FOLDER => Some(FinderMenuAction::GoToFolder),
             ID_NEW_TAB => Some(FinderMenuAction::NewTab),
             id if (ID_TAG_BASE..ID_TAG_BASE + 7).contains(&id) => {
                 Some(FinderMenuAction::ToggleTag((id - ID_TAG_BASE) as u8))

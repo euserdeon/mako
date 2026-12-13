@@ -29,7 +29,7 @@ mod windows_finder {
     use anyhow::Context;
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
-        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore,
+        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore, expand_folder_input,
         unix_secs_to_local_datetime,
     };
     use finder_render::{
@@ -235,6 +235,11 @@ mod windows_finder {
         DeletePermanent {
             paths: Vec<PathBuf>,
         },
+        PathCompletions {
+            input: String,
+            home_dir: Option<PathBuf>,
+            generation: u64,
+        },
     }
 
     enum IconJob {
@@ -310,6 +315,10 @@ mod windows_finder {
         QuickLookReady {
             path: PathBuf,
             content: QuickLookContent,
+        },
+        PathCompletionsReady {
+            generation: u64,
+            suggestions: Vec<PathBuf>,
         },
         DirectoryChanged(PathBuf),
     }
@@ -408,6 +417,58 @@ mod windows_finder {
                 });
                 wake.wake();
             });
+    }
+
+    fn compute_path_completions(
+        fs: &Win32Filesystem,
+        input: &str,
+        home_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let Some(expanded) = expand_folder_input(input, home_dir, |k| std::env::var(k).ok())
+        else {
+            return Vec::new();
+        };
+        let raw = expanded.to_string_lossy();
+        let trailing_sep = raw.ends_with('\\') || raw.ends_with('/');
+        let (scan_dir, prefix) = if trailing_sep {
+            (expanded.clone(), String::new())
+        } else {
+            let parent = expanded.parent().map(Path::to_path_buf);
+            let stem = expanded
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match parent {
+                Some(p) if !p.as_os_str().is_empty() => (p, stem),
+                _ => return Vec::new(),
+            }
+        };
+        let Ok(entries) = fs.list_dir(&scan_dir, false) else {
+            return Vec::new();
+        };
+        let mut starts: Vec<PathBuf> = Vec::new();
+        let mut contains: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            if !entry.is_dir {
+                continue;
+            }
+            if prefix.is_empty() {
+                starts.push(entry.path);
+            } else {
+                let lower = entry.name.to_ascii_lowercase();
+                if lower.starts_with(&prefix) {
+                    starts.push(entry.path);
+                } else if lower.contains(&prefix) {
+                    contains.push(entry.path);
+                }
+            }
+        }
+        starts.sort();
+        contains.sort();
+        starts.extend(contains);
+        starts.truncate(6);
+        starts
     }
 
     const FS_WORKER_COUNT: usize = 3;
@@ -654,6 +715,19 @@ mod windows_finder {
                                 });
                                 wake.wake();
                             }
+                            FsJob::PathCompletions {
+                                input,
+                                home_dir,
+                                generation,
+                            } => {
+                                let suggestions =
+                                    compute_path_completions(&fs, &input, home_dir.as_deref());
+                                let _ = tx_worker.send(WorkerMsg::PathCompletionsReady {
+                                    generation,
+                                    suggestions,
+                                });
+                                wake.wake();
+                            }
                         }
                     }
                 });
@@ -829,6 +903,8 @@ mod windows_finder {
         search_gen: Arc<AtomicU64>,
         active_load_gen: Arc<AtomicU64>,
         active_thumb_gen: Arc<AtomicU64>,
+        path_comp_gen: u64,
+        home_dir: PathBuf,
         /// Monotonic per-tab navigation generation so abandoned/stale async loads are ignored.
         tab_load_gen: HashMap<u64, u64>,
         next_load_gen: u64,
@@ -1200,6 +1276,59 @@ mod windows_finder {
                             max_h,
                         });
                     }
+                    FinderEffect::QueryPathCompletions { input } => {
+                        self.path_comp_gen = self.path_comp_gen.wrapping_add(1).max(1);
+                        let _ = self.fs_tx.send(FsJob::PathCompletions {
+                            input,
+                            home_dir: Some(self.home_dir.clone()),
+                            generation: self.path_comp_gen,
+                        });
+                    }
+                    FinderEffect::SubmitGoToFolder { input } => {
+                        let resolved = expand_folder_input(&input, Some(&self.home_dir), |k| {
+                            std::env::var(k).ok()
+                        });
+                        if let Some(path) = resolved
+                            && path.is_dir()
+                        {
+                            self.controller.close_go_to_folder();
+                            let mut nav_eff = Vec::new();
+                            self.controller
+                                .navigate_to(FinderLocation::Directory(path), &mut nav_eff);
+                            self.dispatch_effects(window, nav_eff);
+                        } else if let Some(ref mut gtf) = self.controller.model.go_to_folder {
+                            let shown = input.trim();
+                            gtf.error = Some(fill(
+                                finder_strings().go_to_folder_not_found,
+                                &[&shown],
+                            ));
+                            self.controller.recompute_layout();
+                            self.controller.mark_dirty(DirtyRegion::FULL);
+                        }
+                    }
+                    FinderEffect::PasteIntoGoToFolder => {
+                        if let Ok(Some(text)) = self.fs.clipboard_get_text() {
+                            let first_line = text.lines().next().unwrap_or(&text).trim();
+                            if let Some(ref mut gtf) = self.controller.model.go_to_folder {
+                                gtf.insert_str(first_line);
+                                let next_input = gtf.buffer.clone();
+                                self.path_comp_gen = self.path_comp_gen.wrapping_add(1).max(1);
+                                let _ = self.fs_tx.send(FsJob::PathCompletions {
+                                    input: next_input,
+                                    home_dir: Some(self.home_dir.clone()),
+                                    generation: self.path_comp_gen,
+                                });
+                                self.controller.recompute_layout();
+                                self.controller.mark_dirty(DirtyRegion::FULL);
+                            }
+                        }
+                    }
+                    FinderEffect::CopyTextToClipboard { text, notice } => {
+                        if self.fs.clipboard_set_text(&text).is_ok() {
+                            self.controller.model.active_tab_mut().status_notice = Some(notice);
+                            self.controller.mark_dirty(DirtyRegion::STATUS);
+                        }
+                    }
                     FinderEffect::ShowContextMenu {
                         kind,
                         window_x,
@@ -1246,21 +1375,31 @@ mod windows_finder {
             let can_paste = self.controller.current_writable_dir().is_some()
                 && self.fs.clipboard_get_files().ok().flatten().is_some();
             let can_create = self.controller.current_writable_dir().is_some();
-            let (is_item_menu, is_single_item, is_toolbar_tags_only, is_toolbar_more_only, active_tags, target_paths) =
-                match &kind {
-                    ContextMenuKind::Item { paths, active_tags, .. } => {
-                        (true, paths.len() == 1, false, false, active_tags.clone(), paths.clone())
-                    }
-                    ContextMenuKind::Background { .. } => {
-                        (false, false, false, false, Vec::new(), Vec::new())
-                    }
-                    ContextMenuKind::ToolbarTags { paths, active_tags } => {
-                        (false, paths.len() == 1, true, false, active_tags.clone(), paths.clone())
-                    }
-                    ContextMenuKind::ToolbarMore => {
-                        (false, false, false, true, Vec::new(), Vec::new())
-                    }
-                };
+            let (
+                is_item_menu,
+                is_single_item,
+                is_toolbar_tags_only,
+                is_toolbar_more_only,
+                is_path_bar_menu,
+                active_tags,
+                target_paths,
+            ) = match &kind {
+                ContextMenuKind::Item { paths, active_tags, .. } => {
+                    (true, paths.len() == 1, false, false, false, active_tags.clone(), paths.clone())
+                }
+                ContextMenuKind::Background { .. } => {
+                    (false, false, false, false, false, Vec::new(), Vec::new())
+                }
+                ContextMenuKind::ToolbarTags { paths, active_tags } => {
+                    (false, paths.len() == 1, true, false, false, active_tags.clone(), paths.clone())
+                }
+                ContextMenuKind::ToolbarMore => {
+                    (false, false, false, true, false, Vec::new(), Vec::new())
+                }
+                ContextMenuKind::PathBarSegment { dir } => {
+                    (false, true, false, false, true, Vec::new(), vec![dir.clone()])
+                }
+            };
             let mut mask = 0u8;
             for (i, &c) in TagColor::ALL.iter().enumerate() {
                 if active_tags.contains(&c) {
@@ -1273,9 +1412,11 @@ mod windows_finder {
                 is_single_item,
                 is_toolbar_tags_only,
                 is_toolbar_more_only,
+                is_path_bar_menu,
                 can_paste,
                 can_create_folder: can_create,
                 show_hidden: self.controller.model.config.show_hidden,
+                show_path_bar: self.controller.model.config.show_path_bar,
                 folders_first: self.controller.model.config.folders_first,
                 glass_dark_mode: self.glass_dark_mode,
                 glass_appearance: if self.glass_follows_dock {
@@ -1296,7 +1437,12 @@ mod windows_finder {
             let mut effects = Vec::new();
             match action {
                 FinderMenuAction::Open => {
-                    if let Some(entry) = self
+                    if let Some(p) = target_paths.first()
+                        && p.is_dir()
+                    {
+                        self.controller
+                            .navigate_to(FinderLocation::Directory(p.clone()), &mut effects);
+                    } else if let Some(entry) = self
                         .controller
                         .model
                         .active_tab()
@@ -1310,6 +1456,42 @@ mod windows_finder {
                             effects.push(FinderEffect::OpenPath(entry.path));
                         }
                     }
+                }
+                FinderMenuAction::OpenInNewTab => {
+                    if let Some(p) = target_paths.first()
+                        && p.is_dir()
+                    {
+                        let loc = FinderLocation::Directory(p.clone());
+                        let idx = self.controller.model.open_new_tab(loc.clone());
+                        let tab_id = self.controller.model.tabs[idx].id;
+                        effects.push(FinderEffect::LoadLocation {
+                            tab_id,
+                            location: loc,
+                        });
+                        self.controller.recompute_layout();
+                        self.controller.mark_dirty(DirtyRegion::FULL);
+                    }
+                }
+                FinderMenuAction::CopyPath => {
+                    if !target_paths.is_empty() {
+                        let text = target_paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("\r\n");
+                        effects.push(FinderEffect::CopyTextToClipboard {
+                            text,
+                            notice: finder_strings().path_copied.to_string(),
+                        });
+                    } else {
+                        self.controller.copy_selected_paths_as_text(&mut effects);
+                    }
+                }
+                FinderMenuAction::TogglePathBar => {
+                    self.controller.toggle_path_bar(&mut effects);
+                }
+                FinderMenuAction::GoToFolder => {
+                    self.controller.open_go_to_folder(&mut effects);
                 }
                 FinderMenuAction::QuickLook => {
                     if let Some(entry) = self
@@ -1513,6 +1695,7 @@ mod windows_finder {
                             }
                         }
                         self.controller.recompute_layout();
+                        self.controller.apply_pending_scroll_restore();
                         self.controller.mark_dirty(DirtyRegion::FULL);
                         self.sync_watcher();
                         self.ensure_animation_timer(window);
@@ -1584,6 +1767,7 @@ mod windows_finder {
                             }
                         }
                         self.controller.recompute_layout();
+                        self.controller.apply_pending_scroll_restore();
                         self.controller.mark_dirty(DirtyRegion::FULL);
                         self.sync_watcher();
                         self.ensure_animation_timer(window);
@@ -1653,6 +1837,18 @@ mod windows_finder {
                             && ql.entry.path == path
                         {
                             ql.content = content;
+                            self.controller.mark_dirty(DirtyRegion::FULL);
+                        }
+                    }
+                    WorkerMsg::PathCompletionsReady {
+                        generation,
+                        suggestions,
+                    } => {
+                        if generation == self.path_comp_gen
+                            && let Some(ref mut gtf) = self.controller.model.go_to_folder
+                        {
+                            gtf.set_suggestions(suggestions);
+                            self.controller.recompute_layout();
                             self.controller.mark_dirty(DirtyRegion::FULL);
                         }
                     }
@@ -2034,6 +2230,10 @@ mod windows_finder {
             finder_vk::TAB => Some(KeyCode::Tab),
             finder_vk::F2 => Some(KeyCode::F2),
             finder_vk::F5 => Some(KeyCode::F5),
+            finder_vk::BROWSER_BACK => Some(KeyCode::BrowserBack),
+            finder_vk::BROWSER_FORWARD => Some(KeyCode::BrowserForward),
+            finder_vk::OEM_OPEN_BRACKET => Some(KeyCode::Char('[')),
+            finder_vk::OEM_CLOSE_BRACKET => Some(KeyCode::Char(']')),
             finder_vk::OEM_PLUS | finder_vk::ADD => Some(KeyCode::Char('+')),
             finder_vk::OEM_MINUS | finder_vk::SUBTRACT => Some(KeyCode::Char('-')),
             finder_vk::NUMPAD0 => Some(KeyCode::Char('0')),
@@ -2075,7 +2275,7 @@ mod windows_finder {
         let home_dir = fs
             .known_folder_path(KnownFolderKind::Home)
             .unwrap_or_else(|| PathBuf::from(r"C:\"));
-        let start_dir = cli.initial_path.unwrap_or(home_dir);
+        let start_dir = cli.initial_path.unwrap_or_else(|| home_dir.clone());
 
         let _instance_guard = match SingleInstanceGuard::acquire_named("Local\\MakoFinder_SingleInstance_v1") {
             Ok(guard) => guard,
@@ -2194,6 +2394,8 @@ mod windows_finder {
             search_gen,
             active_load_gen,
             active_thumb_gen,
+            path_comp_gen: 0,
+            home_dir,
             tab_load_gen,
             next_load_gen: 1,
             watcher: None,

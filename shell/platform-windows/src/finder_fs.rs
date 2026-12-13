@@ -50,7 +50,7 @@ use windows::Win32::System::DataExchange::{
     SetClipboardData,
 };
 use windows::Win32::System::IO::{CancelIoEx, OVERLAPPED};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
@@ -72,6 +72,7 @@ use crate::icons::{downscale_area_premul, hicon_to_bitmap, trim_jumbo_padding_if
 use crate::tracker::to_wide_null;
 
 const CF_HDROP_FORMAT: u32 = 15;
+const CF_UNICODETEXT_FORMAT: u32 = 13;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 const DRIVE_REMOVABLE_TYPE: u32 = 2;
@@ -113,6 +114,87 @@ fn wide_slice_to_string(slice: &[u16]) -> String {
 pub struct Win32Filesystem;
 
 impl Win32Filesystem {
+    /// Places UTF-16 text onto the Windows clipboard (`CF_UNICODETEXT`).
+    pub fn clipboard_set_text(&self, text: &str) -> Result<(), PortError> {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        // SAFETY: Standard Win32 `CF_UNICODETEXT` clipboard write.
+        unsafe {
+            OpenClipboard(None).map_err(|e| PortError::OsError {
+                op: "OpenClipboard",
+                message: e.to_string(),
+            })?;
+            struct ClipGuard;
+            impl Drop for ClipGuard {
+                fn drop(&mut self) {
+                    let _ = unsafe { CloseClipboard() };
+                }
+            }
+            let _guard = ClipGuard;
+            EmptyClipboard().map_err(|e| PortError::OsError {
+                op: "EmptyClipboard",
+                message: e.to_string(),
+            })?;
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| PortError::OsError {
+                op: "GlobalAlloc",
+                message: e.to_string(),
+            })?;
+            let ptr = GlobalLock(hmem).cast::<u16>();
+            if ptr.is_null() {
+                return Err(PortError::OsError {
+                    op: "GlobalLock",
+                    message: "null clipboard memory".to_string(),
+                });
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+            SetClipboardData(CF_UNICODETEXT_FORMAT, Some(HANDLE(hmem.0))).map_err(|e| {
+                PortError::OsError {
+                    op: "SetClipboardData",
+                    message: e.to_string(),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Reads UTF-16 text from the Windows clipboard (`CF_UNICODETEXT`) if available.
+    pub fn clipboard_get_text(&self) -> Result<Option<String>, PortError> {
+        // SAFETY: Read-only Win32 `CF_UNICODETEXT` clipboard query.
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return Ok(None);
+            }
+            struct ClipGuard;
+            impl Drop for ClipGuard {
+                fn drop(&mut self) {
+                    let _ = unsafe { CloseClipboard() };
+                }
+            }
+            let _guard = ClipGuard;
+            let Ok(handle) = GetClipboardData(CF_UNICODETEXT_FORMAT) else {
+                return Ok(None);
+            };
+            if handle.is_invalid() {
+                return Ok(None);
+            }
+            let hmem = HGLOBAL(handle.0);
+            let max_u16 = GlobalSize(hmem) / 2;
+            if max_u16 == 0 {
+                return Ok(None);
+            }
+            let ptr = GlobalLock(hmem).cast::<u16>();
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            let slice = std::slice::from_raw_parts(ptr, max_u16.min(4096));
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let out = String::from_utf16_lossy(&slice[..len]);
+            let _ = GlobalUnlock(hmem);
+            Ok((!out.is_empty()).then_some(out))
+        }
+    }
+
     /// Streams directory entries in fixed-size chunks using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`
     /// so the UI can paint the first screen of results before a large directory finishes enumerating.
     ///

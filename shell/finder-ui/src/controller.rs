@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use finder_core::{
     DragState, DriveConnectionState, DropTarget, FileEntry, FinderLocation, FinderModel,
-    QuickLookContent, QuickLookState, RenameState, TagColor, ViewMode,
+    GoToFolderState, QuickLookContent, QuickLookState, RenameState, TagColor, ViewMode,
+    path_breadcrumbs,
 };
 use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
@@ -32,7 +33,8 @@ impl DirtyRegion {
     pub const CONTENT: Self = Self(1 << 2);
     pub const STATUS: Self = Self(1 << 3);
     pub const TRAFFIC_LIGHTS: Self = Self(1 << 4);
-    pub const FULL: Self = Self(0x1F);
+    pub const PATH_BAR: Self = Self(1 << 5);
+    pub const FULL: Self = Self(0x3F);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -87,6 +89,8 @@ pub enum KeyCode {
     Tab,
     F2,
     F5,
+    BrowserBack,
+    BrowserForward,
     Char(char),
 }
 
@@ -161,6 +165,9 @@ pub enum ContextMenuKind {
         active_tags: Vec<TagColor>,
     },
     ToolbarMore,
+    PathBarSegment {
+        dir: PathBuf,
+    },
 }
 
 /// Asynchronous OS/worker effects emitted by `FinderController`.
@@ -204,6 +211,17 @@ pub enum FinderEffect {
         query: String,
     },
     LoadQuickLook(FileEntry),
+    QueryPathCompletions {
+        input: String,
+    },
+    SubmitGoToFolder {
+        input: String,
+    },
+    PasteIntoGoToFolder,
+    CopyTextToClipboard {
+        text: String,
+        notice: String,
+    },
     ShowContextMenu {
         kind: ContextMenuKind,
         window_x: f32,
@@ -278,6 +296,7 @@ pub struct FinderController {
     pub spinner_phase: f32,
     resize_drag: Option<ResizeDrag>,
     marquee_drag: Option<MarqueeDrag>,
+    pending_scroll_restore: Option<f32>,
     viewport_width: f32,
     viewport_height: f32,
     dpi_scale: f32,
@@ -307,6 +326,7 @@ impl FinderController {
             spinner_phase: 0.0,
             resize_drag: None,
             marquee_drag: None,
+            pending_scroll_restore: None,
             viewport_width: width,
             viewport_height: height,
             dpi_scale,
@@ -575,7 +595,7 @@ impl FinderController {
                 self.handle_key_down(key, mods, &mut effects);
             }
             UiInput::CharInput(ch) => {
-                self.handle_char_input(ch);
+                self.handle_char_input(ch, &mut effects);
             }
         }
         effects
@@ -698,7 +718,7 @@ impl FinderController {
             FinderHitTarget::SidebarResizeHandle
             | FinderHitTarget::ListColumnDivider(_)
             | FinderHitTarget::MillerColumnDivider(_) => CursorShape::ResizeEw,
-            FinderHitTarget::ToolbarSearch => CursorShape::Text,
+            FinderHitTarget::ToolbarSearch | FinderHitTarget::GoToFolderInput => CursorShape::Text,
             _ => CursorShape::Arrow,
         };
 
@@ -772,12 +792,56 @@ impl FinderController {
                 self.recompute_layout();
                 self.snap_sidebar_physics();
                 self.mark_dirty(DirtyRegion::FULL);
+            } else if let FinderHitTarget::PathBarSegment(seg_idx) = hit
+                && let Some(seg) =
+                    path_breadcrumbs(&self.model.active_tab().location, &self.model.drives)
+                        .into_iter()
+                        .nth(seg_idx)
+            {
+                let loc = seg.location;
+                let tab_idx = self.model.open_new_tab(loc.clone());
+                let tab_id = self.model.tabs[tab_idx].id;
+                effects.push(FinderEffect::LoadLocation {
+                    tab_id,
+                    location: loc,
+                });
+                self.recompute_layout();
+                self.snap_sidebar_physics();
+                self.mark_dirty(DirtyRegion::FULL);
             }
             return;
         }
 
         // Left button
         match hit {
+            FinderHitTarget::GoToFolderScrim => {
+                self.close_go_to_folder();
+            }
+            FinderHitTarget::GoToFolderGoButton => {
+                self.submit_go_to_folder(effects);
+            }
+            FinderHitTarget::GoToFolderSuggestion(idx) => {
+                if let Some(path) = self
+                    .model
+                    .go_to_folder
+                    .as_ref()
+                    .and_then(|g| g.suggestions.get(idx))
+                    .cloned()
+                {
+                    let input = path.to_string_lossy().to_string();
+                    effects.push(FinderEffect::SubmitGoToFolder { input });
+                }
+            }
+            FinderHitTarget::GoToFolderInput | FinderHitTarget::GoToFolderSheet => {}
+            FinderHitTarget::PathBarSegment(seg_idx) => {
+                if let Some(seg) =
+                    path_breadcrumbs(&self.model.active_tab().location, &self.model.drives)
+                        .into_iter()
+                        .nth(seg_idx)
+                {
+                    self.navigate_to(seg.location, effects);
+                }
+            }
             FinderHitTarget::QuickLookClose | FinderHitTarget::QuickLookScrim => {
                 self.model.quick_look = None;
                 self.recompute_layout();
@@ -1128,10 +1192,6 @@ impl FinderController {
             } else if !mods.ctrl && !mods.shift {
                 // Click without drag on an already-selected multi-selection collapses to that single item.
                 let hit = hit_test(&self.layout, x, y);
-        if button == MouseButton::Left {
-            self.pressed = hit;
-            self.mark_dirty(region_for_hit(hit));
-        }
                 if let FinderHitTarget::ListRow(vis_idx) | FinderHitTarget::IconCell(vis_idx) = hit
                     && self.model.active_tab().selection.len() > 1
                 {
@@ -1247,6 +1307,20 @@ impl FinderController {
                     }
                 }
             }
+            FinderHitTarget::PathBarSegment(seg_idx) => {
+                if let Some(seg) =
+                    path_breadcrumbs(&self.model.active_tab().location, &self.model.drives)
+                        .into_iter()
+                        .nth(seg_idx)
+                    && let Some(dir) = seg.location.as_dir_path().map(PathBuf::from)
+                {
+                    effects.push(FinderEffect::ShowContextMenu {
+                        kind: ContextMenuKind::PathBarSegment { dir },
+                        window_x: x,
+                        window_y: y,
+                    });
+                }
+            }
             FinderHitTarget::ContentEmpty | FinderHitTarget::MillerColumnBg(_) => {
                 let dir = self
                     .model
@@ -1326,6 +1400,87 @@ impl FinderController {
     }
 
     fn handle_key_down(&mut self, key: KeyCode, mods: Modifiers, effects: &mut Vec<FinderEffect>) {
+        // 0. Go to Folder modal sheet captures keys first
+        if self.model.go_to_folder.is_some() {
+            let mut query_completions = false;
+            match key {
+                KeyCode::Escape => {
+                    self.close_go_to_folder();
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.submit_go_to_folder(effects);
+                    return;
+                }
+                KeyCode::Tab => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut()
+                        && gtf.accept_suggestion()
+                    {
+                        query_completions = true;
+                    }
+                }
+                KeyCode::Up => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.move_suggestion(-1);
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.move_suggestion(1);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.backspace();
+                        query_completions = true;
+                    }
+                }
+                KeyCode::Delete => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.delete_forward();
+                        query_completions = true;
+                    }
+                }
+                KeyCode::Left => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.move_left();
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.move_right();
+                    }
+                }
+                KeyCode::Home => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.move_home();
+                    }
+                }
+                KeyCode::End => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.move_end();
+                    }
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') if mods.ctrl => {
+                    if let Some(gtf) = self.model.go_to_folder.as_mut() {
+                        gtf.select_all();
+                    }
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') if mods.ctrl => {
+                    effects.push(FinderEffect::PasteIntoGoToFolder);
+                }
+                _ => {}
+            }
+            if query_completions && let Some(ref gtf) = self.model.go_to_folder {
+                effects.push(FinderEffect::QueryPathCompletions {
+                    input: gtf.buffer.clone(),
+                });
+            }
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+            return;
+        }
+
         // 1. Inline rename captures keys first
         if self.model.rename.is_some() {
             match key {
@@ -1444,7 +1599,19 @@ impl FinderController {
         }
 
         // 4. Global Finder shortcuts
-        if mods.alt {
+        match key {
+            KeyCode::BrowserBack => {
+                self.navigate_back(effects);
+                return;
+            }
+            KeyCode::BrowserForward => {
+                self.navigate_forward(effects);
+                return;
+            }
+            _ => {}
+        }
+
+        if mods.alt && !mods.ctrl {
             match key {
                 KeyCode::Left => {
                     self.navigate_back(effects);
@@ -1464,6 +1631,30 @@ impl FinderController {
 
         if mods.ctrl {
             match key {
+                KeyCode::Char('[') => {
+                    self.navigate_back(effects);
+                    return;
+                }
+                KeyCode::Char(']') => {
+                    self.navigate_forward(effects);
+                    return;
+                }
+                KeyCode::Char('g') | KeyCode::Char('G') if mods.shift => {
+                    self.open_go_to_folder(effects);
+                    return;
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    self.open_go_to_folder(effects);
+                    return;
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') if mods.shift => {
+                    self.toggle_path_bar(effects);
+                    return;
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') if mods.alt => {
+                    self.copy_selected_paths_as_text(effects);
+                    return;
+                }
                 KeyCode::Char('f') | KeyCode::Char('F') => {
                     self.model.active_tab_mut().search_active = true;
                     self.recompute_layout();
@@ -1678,8 +1869,17 @@ impl FinderController {
         }
     }
 
-    fn handle_char_input(&mut self, ch: char) {
+    fn handle_char_input(&mut self, ch: char, effects: &mut Vec<FinderEffect>) {
         if ch.is_control() {
+            return;
+        }
+        if let Some(ref mut gtf) = self.model.go_to_folder {
+            gtf.insert_char(ch);
+            effects.push(FinderEffect::QueryPathCompletions {
+                input: gtf.buffer.clone(),
+            });
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
             return;
         }
         if let Some(ref mut rename) = self.model.rename {
@@ -1700,6 +1900,80 @@ impl FinderController {
         }
     }
 
+    /// Applies any scroll position saved in Back/Forward history once the target location finishes loading.
+    pub fn apply_pending_scroll_restore(&mut self) {
+        if let Some(scroll_y) = self.pending_scroll_restore.take() {
+            self.recompute_layout();
+            self.content_scroll.jump_to(scroll_y);
+            self.recompute_layout();
+        }
+    }
+
+    pub fn open_go_to_folder(&mut self, effects: &mut Vec<FinderEffect>) {
+        let initial = self
+            .model
+            .active_tab()
+            .location
+            .as_dir_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.model.quick_look = None;
+        self.model.rename = None;
+        self.model.go_to_folder = Some(GoToFolderState::new(&initial));
+        if !initial.is_empty() {
+            effects.push(FinderEffect::QueryPathCompletions { input: initial });
+        }
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
+    }
+
+    pub fn close_go_to_folder(&mut self) {
+        if self.model.go_to_folder.take().is_some() {
+            self.hovered = FinderHitTarget::None;
+            self.pressed = FinderHitTarget::None;
+            self.cursor_shape = CursorShape::Arrow;
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    pub fn submit_go_to_folder(&mut self, effects: &mut Vec<FinderEffect>) {
+        if let Some(ref gtf) = self.model.go_to_folder {
+            let input = gtf
+                .selected_suggestion
+                .and_then(|idx| gtf.suggestions.get(idx))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| gtf.buffer.clone());
+            effects.push(FinderEffect::SubmitGoToFolder { input });
+        }
+    }
+
+    pub fn toggle_path_bar(&mut self, effects: &mut Vec<FinderEffect>) {
+        self.model.config.show_path_bar = !self.model.config.show_path_bar;
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
+        effects.push(FinderEffect::SaveConfig);
+    }
+
+    pub fn copy_selected_paths_as_text(&mut self, effects: &mut Vec<FinderEffect>) {
+        let paths = self.selected_paths_for_active_view();
+        let text = if !paths.is_empty() {
+            paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        } else if let Some(dir) = self.model.active_tab().location.as_dir_path() {
+            dir.to_string_lossy().into_owned()
+        } else {
+            return;
+        };
+        let notice = finder_strings().path_copied.to_string();
+        self.model.active_tab_mut().status_notice = Some(notice.clone());
+        self.mark_dirty(DirtyRegion::STATUS);
+        effects.push(FinderEffect::CopyTextToClipboard { text, notice });
+    }
+
     pub fn navigate_to(&mut self, loc: FinderLocation, effects: &mut Vec<FinderEffect>) {
         let is_network = loc
             .as_dir_path()
@@ -1710,14 +1984,16 @@ impl FinderController {
                 .map(|d| d.display_name.clone())
         });
 
+        let cur_scroll = self.content_scroll.offset();
         let tab = self.model.active_tab_mut();
         if !matches!(loc, FinderLocation::Search { .. }) {
             tab.search_query.clear();
             tab.search_active = false;
         }
-        let changed = tab.navigate_to(loc.clone());
+        let changed = tab.navigate_to_with_scroll(loc.clone(), cur_scroll);
         let tab_id = tab.id;
         if changed || tab.is_loading {
+            self.pending_scroll_restore = None;
             if is_network {
                 let target_name = net_label.unwrap_or_else(|| loc.title());
                 self.model.active_tab_mut().loading_message =
@@ -1743,7 +2019,9 @@ impl FinderController {
 
     pub fn navigate_back(&mut self, effects: &mut Vec<FinderEffect>) {
         let tab_id = self.model.active_tab().id;
-        if let Some(prev) = self.model.active_tab_mut().go_back() {
+        let cur_scroll = self.content_scroll.offset();
+        if let Some((prev, saved_scroll)) = self.model.active_tab_mut().go_back_with_scroll(cur_scroll) {
+            self.pending_scroll_restore = Some(saved_scroll);
             self.content_scroll.jump_to(0.0);
             self.miller_scroll_x.jump_to(0.0);
             effects.push(FinderEffect::LoadLocation {
@@ -1757,7 +2035,9 @@ impl FinderController {
 
     pub fn navigate_forward(&mut self, effects: &mut Vec<FinderEffect>) {
         let tab_id = self.model.active_tab().id;
-        if let Some(next) = self.model.active_tab_mut().go_forward() {
+        let cur_scroll = self.content_scroll.offset();
+        if let Some((next, saved_scroll)) = self.model.active_tab_mut().go_forward_with_scroll(cur_scroll) {
+            self.pending_scroll_restore = Some(saved_scroll);
             self.content_scroll.jump_to(0.0);
             self.miller_scroll_x.jump_to(0.0);
             effects.push(FinderEffect::LoadLocation {
@@ -2039,6 +2319,16 @@ impl FinderController {
                     dir: col.path.clone(),
                 })
             }
+            FinderHitTarget::PathBarSegment(seg_idx) => {
+                let seg = path_breadcrumbs(&self.model.active_tab().location, &self.model.drives)
+                    .into_iter()
+                    .nth(seg_idx)?;
+                let dir = seg.location.as_dir_path()?.to_path_buf();
+                if dragged.iter().any(|p| p == &dir) {
+                    return None;
+                }
+                Some(DropTarget::PathBarSegment { seg_idx, dir })
+            }
             _ => None,
         }
     }
@@ -2114,7 +2404,15 @@ fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
         FinderHitTarget::QuickLookClose
         | FinderHitTarget::QuickLookOpen
         | FinderHitTarget::QuickLookBody
-        | FinderHitTarget::QuickLookScrim => DirtyRegion::FULL,
+        | FinderHitTarget::QuickLookScrim
+        | FinderHitTarget::GoToFolderInput
+        | FinderHitTarget::GoToFolderGoButton
+        | FinderHitTarget::GoToFolderSuggestion(_)
+        | FinderHitTarget::GoToFolderSheet
+        | FinderHitTarget::GoToFolderScrim => DirtyRegion::FULL,
+        FinderHitTarget::PathBarSegment(_) | FinderHitTarget::PathBarBackground => {
+            DirtyRegion::PATH_BAR
+        }
         _ => DirtyRegion::CONTENT,
     }
 }
@@ -2577,5 +2875,194 @@ mod tests {
         }
         assert!(ctrl.sidebar_motion().hover_alpha < 0.01);
         assert!(!ctrl.is_animating(), "sidebar pill must settle back to 0% idle");
+    }
+
+    #[test]
+    fn path_bar_clicks_drag_drop_and_toggle_work() {
+        let mut ctrl = sample_controller();
+        assert!(ctrl.layout.path_bar_rect.is_some());
+        // C:\Users\Deon -> [This PC, Drive (C:), Users, Deon]
+        assert_eq!(ctrl.layout.path_segments.len(), 4);
+
+        // Drag readme.md onto "Users" breadcrumb segment emits MoveItems to C:\Users
+        let row1 = ctrl.layout.list_rows[1].pill_rect;
+        let users_seg = ctrl.layout.path_segments[2].rect;
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: row1.center_x(),
+            y: row1.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        let _ = ctrl.handle_input(UiInput::PointerMove {
+            x: users_seg.center_x(),
+            y: users_seg.center_y(),
+            mods: Modifiers::default(),
+        });
+        let drop_eff = ctrl.handle_input(UiInput::PointerUp {
+            x: users_seg.center_x(),
+            y: users_seg.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(drop_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::MoveItems { sources, dst_dir }
+            if sources == &[PathBuf::from(r"C:\Users\Deon\readme.md")]
+                && dst_dir == &PathBuf::from(r"C:\Users")
+        )));
+
+        // Middle-clicking "Users" opens C:\Users in a new tab
+        let tab_eff = ctrl.handle_input(UiInput::PointerDown {
+            x: users_seg.center_x(),
+            y: users_seg.center_y(),
+            button: MouseButton::Middle,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(ctrl.model.tabs.len(), 2);
+        assert_eq!(
+            ctrl.model.active_tab().location,
+            FinderLocation::Directory(PathBuf::from(r"C:\Users"))
+        );
+        assert!(tab_eff.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+
+        // Left-clicking Drive (C:) navigates to C:\
+        let drive_seg = ctrl.layout.path_segments[1].rect;
+        let nav_eff = ctrl.handle_input(UiInput::PointerDown {
+            x: drive_seg.center_x(),
+            y: drive_seg.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(
+            ctrl.model.active_tab().location,
+            FinderLocation::Directory(PathBuf::from(r"C:\"))
+        );
+        assert!(nav_eff.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+
+        // Ctrl+Shift+P toggles Path Bar off and persists config
+        let toggle_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('p'),
+            mods: Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+        });
+        assert!(!ctrl.model.config.show_path_bar);
+        assert!(ctrl.layout.path_bar_rect.is_none());
+        assert!(toggle_eff.contains(&FinderEffect::SaveConfig));
+    }
+
+    #[test]
+    fn go_to_folder_modal_opens_completes_submits_and_dismisses_at_zero_idle() {
+        let mut ctrl = sample_controller();
+        let eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('g'),
+            mods: Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+        });
+        assert!(ctrl.model.go_to_folder.is_some());
+        assert!(ctrl.layout.go_to_folder.is_some());
+        assert!(!ctrl.is_animating(), "Go to Folder static caret stays 0% GPU at idle");
+        assert!(eff.iter().any(|e| matches!(e, FinderEffect::QueryPathCompletions { .. })));
+
+        // Typing replaces initial selection and queries completions
+        let eff2 = ctrl.handle_input(UiInput::CharInput('~'));
+        assert_eq!(ctrl.model.go_to_folder.as_ref().unwrap().buffer, "~");
+        assert!(eff2.iter().any(|e| matches!(
+            e,
+            FinderEffect::QueryPathCompletions { input } if input == "~"
+        )));
+
+        // Simulate worker returning suggestions, then Down + Tab + Enter
+        ctrl.model
+            .go_to_folder
+            .as_mut()
+            .unwrap()
+            .set_suggestions(vec![PathBuf::from(r"C:\Users\Deon\Downloads")]);
+        ctrl.recompute_layout();
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Down,
+            mods: Modifiers::default(),
+        });
+        let tab_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Tab,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(
+            ctrl.model.go_to_folder.as_ref().unwrap().buffer,
+            r"C:\Users\Deon\Downloads\"
+        );
+        assert!(tab_eff.iter().any(|e| matches!(e, FinderEffect::QueryPathCompletions { .. })));
+
+        let submit_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Enter,
+            mods: Modifiers::default(),
+        });
+        assert!(submit_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::SubmitGoToFolder { input } if input == r"C:\Users\Deon\Downloads\"
+        )));
+
+        // Escape closes cleanly
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Escape,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.go_to_folder.is_none());
+        assert!(ctrl.layout.go_to_folder.is_none());
+    }
+
+    #[test]
+    fn back_forward_shortcuts_and_scroll_restoration_work() {
+        let mut ctrl = sample_controller();
+        // Give enough height to scroll
+        ctrl.content_scroll.set_bounds(2000.0, 500.0);
+        ctrl.content_scroll.jump_to(320.0);
+
+        let mut effects = Vec::new();
+        ctrl.navigate_to(
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Documents")),
+            &mut effects,
+        );
+        assert_eq!(ctrl.content_scroll.offset(), 0.0);
+
+        // Ctrl+[ navigates back and queues scroll restoration
+        let back_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('['),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(back_eff.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+        assert_eq!(
+            ctrl.model.active_tab().location,
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon"))
+        );
+
+        // Simulate BrowserForward returning to Documents
+        let fwd_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::BrowserForward,
+            mods: Modifiers::default(),
+        });
+        assert!(fwd_eff.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+        assert_eq!(
+            ctrl.model.active_tab().location,
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\Documents"))
+        );
+
+        // BrowserBack returns to Deon
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::BrowserBack,
+            mods: Modifiers::default(),
+        });
+        assert_eq!(
+            ctrl.model.active_tab().location,
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon"))
+        );
     }
 }
