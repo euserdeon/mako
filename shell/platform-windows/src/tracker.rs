@@ -21,8 +21,8 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Threading::{
-    INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+    AttachThreadInput, GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
@@ -30,17 +30,19 @@ use windows::Win32::UI::Shell::{
     ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-    GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    OBJID_WINDOW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNORMAL, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -479,6 +481,20 @@ impl Win32WindowTracker {
         }
     }
 
+    /// Activates `id` asynchronously without ever minimizing it (used by the `Alt+Tab` Window
+    /// Switcher when committing a chosen app).
+    pub fn activate_from_switcher(&self, id: WindowId, trace: DockLaunchTrace) {
+        grant_foreground_for_click();
+        let worker = std::thread::Builder::new()
+            .name("mako-switcher-activate".into())
+            .spawn(move || {
+                activate_window(id, Some(trace));
+            });
+        if let Err(err) = worker {
+            trace.record(format_args!("switcher activation worker spawn failed: {err}"));
+        }
+    }
+
     /// Dock click on a minimized app whose Genie restore is playing: restores and activates it
     /// on a worker, then tells the animation whether the real window is up (`READY`) or not.
     pub(crate) fn focus_from_dock_with_signal(
@@ -670,13 +686,32 @@ fn minimize_window(id: WindowId, trace: Option<DockLaunchTrace>) {
     }
 }
 
-/// Restores `id` if minimized and asks Windows to bring it to the foreground. Returns whether
-/// Windows accepted the foreground request.
+/// True when `hwnd` (or another top-level window of the same `target_pid`, e.g. Chromium/UWP
+/// owned surface) currently holds the foreground.
+fn is_foreground_for(hwnd: HWND, target_pid: u32) -> bool {
+    // SAFETY: Read-only foreground & process queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return true;
+        }
+        if target_pid != 0 && !fg.is_invalid() {
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            return fg_pid == target_pid;
+        }
+        false
+    }
+}
+
+/// Restores `id` if minimized and brings it to the foreground. Works both when the shell already
+/// owns the foreground (Dock click) and when triggered from a non-activating overlay such as the
+/// Liquid Glass `Alt+Tab` Window Switcher (`AttachThreadInput` + `SwitchToThisWindow` fallback).
 fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
     let hwnd = HWND(id.0 as *mut c_void);
     let mut pid: u32 = 0;
-    // SAFETY: Window queries and asynchronous state changes on a worker thread; none of these
-    // calls waits on the target's message loop.
+    // SAFETY: Window queries and state changes on a detached worker thread; none of these calls
+    // blocks the Dock UI thread.
     unsafe {
         let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if tid == 0 {
@@ -700,19 +735,55 @@ fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
             }
         }
         let mut accepted = SetForegroundWindow(hwnd).as_bool();
+        // When invoked from a non-activating overlay (like `Alt+Tab`), Windows' foreground lock
+        // rejects a bare `SetForegroundWindow`. Attach briefly to the current foreground thread
+        // (then detach immediately) so the kernel grants the handoff cleanly.
+        if !is_foreground_for(hwnd, pid) {
+            // `AttachThreadInput` requires the calling worker thread to have a Win32 message queue.
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let cur_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached_fg = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let attached_target = tid != 0
+                && tid != cur_tid
+                && tid != fg_tid
+                && AttachThreadInput(cur_tid, tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            accepted |= SetForegroundWindow(hwnd).as_bool();
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, tid, false);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+        // Final fallback for UIPI-protected foreground windows (e.g. elevated admin window):
+        // `SwitchToThisWindow(hwnd, true)` uses the OS Alt+Tab activation path.
+        if !is_foreground_for(hwnd, pid) {
+            SwitchToThisWindow(hwnd, true);
+        }
         let deadline = Instant::now() + Duration::from_millis(120);
         let mut retried = false;
-        while GetForegroundWindow() != hwnd && Instant::now() < deadline {
+        while !is_foreground_for(hwnd, pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(4));
             if !retried && Instant::now() + Duration::from_millis(60) >= deadline {
                 retried = true;
                 accepted |= SetForegroundWindow(hwnd).as_bool();
             }
         }
-        let accepted = accepted && GetForegroundWindow() == hwnd;
+        let confirmed = is_foreground_for(hwnd, pid);
+        let accepted = confirmed || accepted;
         if let Some(trace) = trace {
             trace.record(format_args!(
-                "activate hwnd={hwnd:?} pid={pid} tid={tid} minimized={minimized} SetForegroundWindow={accepted}"
+                "activate hwnd={hwnd:?} pid={pid} tid={tid} minimized={minimized} confirmed={confirmed}"
             ));
         }
         accepted

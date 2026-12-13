@@ -1803,10 +1803,10 @@ mod windows_app {
                     let trace = DockLaunchTrace::begin();
                     if self.tracker.is_window_minimized(window_id) {
                         if !self.try_restore(window_id, icon_rect, trace) {
-                            self.tracker.focus_from_dock(window_id, trace);
+                            self.tracker.activate_from_switcher(window_id, trace);
                         }
                     } else if !self.try_activate(window_id, trace) {
-                        self.tracker.focus_from_dock(window_id, trace);
+                        self.tracker.activate_from_switcher(window_id, trace);
                     }
                 }
                 SwitcherAction::HideWindows { app_id, windows } => {

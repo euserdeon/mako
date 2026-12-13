@@ -368,15 +368,21 @@ impl WindowSwitcherState {
     }
 
     /// Commits the current selection (when `Alt` is released or an icon is clicked) and begins the
-    /// smooth closing morph.
+    /// smooth closing morph (or settles immediately to `Hidden` if committed before the first frame).
     pub fn commit(&mut self) -> Option<SwitcherAppEntry> {
         if !self.is_interactive() {
             return None;
         }
         let chosen = self.entries.get(self.selected).cloned();
         self.hovered = None;
-        self.phase = SwitcherPhase::Closing;
-        self.morph.set_target(0.0);
+        if self.morph.value <= 0.003 && self.morph.velocity.abs() < 0.02 {
+            self.phase = SwitcherPhase::Hidden;
+            self.morph = SwitcherSpring::settled(0.0);
+            self.entries.clear();
+        } else {
+            self.phase = SwitcherPhase::Closing;
+            self.morph.set_target(0.0);
+        }
         chosen
     }
 
@@ -384,8 +390,14 @@ impl WindowSwitcherState {
     pub fn cancel(&mut self) {
         if self.is_interactive() {
             self.hovered = None;
-            self.phase = SwitcherPhase::Closing;
-            self.morph.set_target(0.0);
+            if self.morph.value <= 0.003 && self.morph.velocity.abs() < 0.02 {
+                self.phase = SwitcherPhase::Hidden;
+                self.morph = SwitcherSpring::settled(0.0);
+                self.entries.clear();
+            } else {
+                self.phase = SwitcherPhase::Closing;
+                self.morph.set_target(0.0);
+            }
         }
     }
 
@@ -600,9 +612,20 @@ mod tests {
         assert!(!sw.is_animating());
 
         // Reverse Alt+Shift+Tab selects last entry; Esc cancels without returning an app.
-        assert!(sw.open(entries, true));
+        assert!(sw.open(entries.clone(), true));
         assert_eq!(sw.selected_index(), 2);
+        sw.step(FRAME);
         sw.cancel();
         assert_eq!(sw.phase(), SwitcherPhase::Closing);
+
+        // Quick Alt+Tab committed before the first animation frame returns the chosen app and
+        // settles immediately to Hidden (0% idle).
+        let expected_second = entries[1].app_id.clone();
+        let mut quick = WindowSwitcherState::new();
+        assert!(quick.open(entries, false));
+        let chosen = quick.commit().expect("quick commit returns previous app");
+        assert_eq!(chosen.app_id, expected_second);
+        assert_eq!(quick.phase(), SwitcherPhase::Hidden);
+        assert!(!quick.is_animating());
     }
 }
