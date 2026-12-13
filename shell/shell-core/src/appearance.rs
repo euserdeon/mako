@@ -596,4 +596,58 @@ impl Appearance {
     pub const fn glass_mode(self, os_dark: bool) -> DockThemeMode {
         self.glass.style.resolve(os_dark)
     }
+
+    /// Serializes this appearance & shell settings profile as pretty JSON for export.
+    pub fn to_profile_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Parses an imported JSON profile (accepting either a standalone [`Appearance`] or a full
+    /// `dock.json` [`crate::DockConfig`]) and sanitizes numeric parameters.
+    pub fn from_profile_json(raw: &str) -> Result<Self, serde_json::Error> {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+            && (val.get("pinned").is_some()
+                || val.get("replace_taskbar").is_some()
+                || val.get("stacks").is_some()
+                || val.get("glass_profile").is_some())
+            && let Ok(config) = serde_json::from_str::<crate::DockConfig>(raw)
+        {
+            let mut app = config.appearance();
+            app.glass = app.glass.sanitize();
+            app.dock = app.dock.sanitize();
+            return Ok(app);
+        }
+        let mut app: Self = serde_json::from_str(raw)?;
+        app.glass = app.glass.sanitize();
+        app.dock = app.dock.sanitize();
+        Ok(app)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_profile_json_round_trips_and_imports_full_dock_config() {
+        let mut custom = Appearance {
+            interface: InterfaceTheme::Dark,
+            accent: AccentColor::Purple,
+            ..Appearance::default()
+        };
+        custom.dock.icon_size = 58.0;
+        custom.menu_bar.show_now_playing = false;
+
+        let json = custom.to_profile_json().unwrap();
+        let imported = Appearance::from_profile_json(&json).unwrap();
+        assert_eq!(imported, custom);
+
+        let mut dock_cfg = crate::DockConfig::default();
+        dock_cfg.set_appearance(custom, custom.glass_mode(true));
+        let full_json = serde_json::to_string_pretty(&dock_cfg).unwrap();
+        let imported_from_dock = Appearance::from_profile_json(&full_json).unwrap();
+        assert_eq!(imported_from_dock, custom);
+
+        assert!(Appearance::from_profile_json("{not-json").is_err());
+    }
 }

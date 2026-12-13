@@ -232,6 +232,14 @@ pub(super) enum Control {
     MenuBarNowPlaying,
     /// General → the language all of Mako speaks.
     Language(LanguagePreference),
+    /// General → `Start Mako at login`.
+    GeneralAutostart,
+    /// General → `Replace Windows taskbar`.
+    GeneralReplaceTaskbar,
+    /// General → `Export…` glass & settings profile.
+    GeneralExportProfile,
+    /// General → `Import…` glass & settings profile.
+    GeneralImportProfile,
     /// Menu Bar → Spotlight on Alt+Space.
     SpotlightHotkey,
     /// Menu Bar → Spotlight quick actions, timers, alarms and Calendar search.
@@ -243,13 +251,32 @@ pub(super) enum Control {
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
 pub(super) use mako_ui::widgets::chrome::NavButton;
 
+/// OS/shell-level General pane state held outside `Appearance`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GeneralState {
+    pub autostart: bool,
+    pub replace_taskbar: bool,
+    pub recovery_ready: bool,
+}
+
 impl Control {
     /// A switch's state, `(on, dimmed)`: `None` for controls that are not switches.
     pub fn toggle_state(self, appearance: &Appearance) -> Option<(bool, bool)> {
+        self.toggle_state_with(appearance, GeneralState::default())
+    }
+
+    /// A switch's state, `(on, dimmed)`, including OS/shell General switches.
+    pub fn toggle_state_with(
+        self,
+        appearance: &Appearance,
+        general: GeneralState,
+    ) -> Option<(bool, bool)> {
         let anims = appearance.animations;
         let dock = appearance.dock;
         let bar = appearance.menu_bar;
         Some(match self {
+            Self::GeneralAutostart => (general.autostart, false),
+            Self::GeneralReplaceTaskbar => (general.replace_taskbar, false),
             Self::ToggleAnimations => (anims.enabled, false),
             Self::MenuBarShow => (bar.enabled, false),
             // Only a bar that shows its battery can print the percentage beside it.
@@ -313,6 +340,8 @@ pub(super) enum WindowButton {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardKind {
     Language,
+    GeneralStartup,
+    GeneralProfile,
     Appearance,
     Theme,
     GlassOptions,
@@ -417,6 +446,25 @@ pub(super) struct ColorRow {
     pub swatches: Vec<(Control, RectF)>,
 }
 
+/// A row with a label, optional subtitle, and one or more push buttons aligned on its right.
+#[derive(Clone)]
+pub(super) struct ActionRow {
+    pub label: &'static str,
+    pub subtitle: &'static str,
+    pub rect: RectF,
+    pub buttons: Vec<(Control, &'static str, RectF)>,
+    pub divider: bool,
+}
+
+/// A read-only informational row with a right-aligned status pill (e.g. Recovery watchdog).
+#[derive(Clone, Copy)]
+pub(super) struct StatusRow {
+    pub label: &'static str,
+    pub subtitle: &'static str,
+    pub rect: RectF,
+    pub divider: bool,
+}
+
 pub(super) struct Layout {
     /// What it says, in the language Settings is in.
     pub strings: &'static SettingsStrings,
@@ -449,6 +497,8 @@ pub(super) struct Layout {
     pub sliders: Vec<SliderRow>,
     pub toggles: Vec<ToggleRow>,
     pub popups: Vec<PopupRow>,
+    pub actions: Vec<ActionRow>,
+    pub statuses: Vec<StatusRow>,
     pub controls: Vec<(Control, RectF)>,
     pub scroll: f32,
     pub max_scroll: f32,
@@ -674,6 +724,8 @@ impl Layout {
         let mut preset_track = RectF::new(0.0, 0.0, 0.0, 0.0);
         let mut toggles: Vec<ToggleRow> = Vec::with_capacity(8);
         let mut popups: Vec<PopupRow> = Vec::with_capacity(6);
+        let mut actions: Vec<ActionRow> = Vec::with_capacity(4);
+        let mut statuses: Vec<StatusRow> = Vec::with_capacity(2);
         let y = if page == Page::Appearance {
             let appearance_top = 68.0;
             let mut y = appearance_top + 12.0;
@@ -1046,6 +1098,90 @@ impl Layout {
                 CardKind::Language,
                 RectF::new(content_x, top, card_w, y - top),
             ));
+
+            // Card 2: Startup & Shell
+            y += 16.0;
+            sections.push((t.general_startup, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let startup_top = y;
+            let mut gen_toggle = |control, label, subtitle: &'static str, divider, y: &mut f32| {
+                let height = if subtitle.is_empty() {
+                    TOGGLE_ROW_HEIGHT
+                } else {
+                    TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
+                };
+                toggles.push(ToggleRow {
+                    control,
+                    label,
+                    subtitle,
+                    rect: RectF::new(inner_x, *y, inner_w, height),
+                    divider,
+                    enabled: true,
+                });
+                *y += height;
+            };
+            gen_toggle(
+                Control::GeneralAutostart,
+                t.general_autostart,
+                t.general_autostart_hint,
+                false,
+                &mut y,
+            );
+            gen_toggle(
+                Control::GeneralReplaceTaskbar,
+                t.general_replace_taskbar,
+                t.general_replace_taskbar_hint,
+                true,
+                &mut y,
+            );
+            y += 6.0;
+            cards.push((
+                CardKind::GeneralStartup,
+                RectF::new(content_x, startup_top, card_w, y - startup_top),
+            ));
+
+            // Card 3: Profile & Recovery
+            y += 16.0;
+            sections.push((t.general_profile, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let profile_top = y;
+            let action_h = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            let btn_h = 26.0;
+            let btn_w = 82.0;
+            let btn_gap = 8.0;
+            let btn_y = y + (action_h - btn_h) * 0.5;
+            let import_x = inner_x + inner_w - btn_w;
+            let export_x = import_x - btn_gap - btn_w;
+            actions.push(ActionRow {
+                label: t.general_profile_row,
+                subtitle: t.general_profile_hint,
+                rect: RectF::new(inner_x, y, inner_w, action_h),
+                buttons: vec![
+                    (
+                        Control::GeneralExportProfile,
+                        t.general_export,
+                        RectF::new(export_x, btn_y, btn_w, btn_h),
+                    ),
+                    (
+                        Control::GeneralImportProfile,
+                        t.general_import,
+                        RectF::new(import_x, btn_y, btn_w, btn_h),
+                    ),
+                ],
+                divider: false,
+            });
+            y += action_h;
+            statuses.push(StatusRow {
+                label: t.general_recovery,
+                subtitle: t.general_recovery_hint,
+                rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT_WITH_SUBTITLE),
+                divider: true,
+            });
+            y += TOGGLE_ROW_HEIGHT_WITH_SUBTITLE + 6.0;
+            cards.push((
+                CardKind::GeneralProfile,
+                RectF::new(content_x, profile_top, card_w, y - profile_top),
+            ));
             y
         } else {
             // Menu Bar, after macOS Tahoe's own pane; Mako's bar has the options below.
@@ -1289,6 +1425,15 @@ impl Layout {
             row.column = map(row.column);
             row.button = row.column;
         }
+        for row in &mut actions {
+            row.rect = map(row.rect);
+            for (_, _, rect) in &mut row.buttons {
+                *rect = map(*rect);
+            }
+        }
+        for row in &mut statuses {
+            row.rect = map(row.rect);
+        }
 
         let mut controls = Vec::with_capacity(42);
         for choice in &interface {
@@ -1318,6 +1463,11 @@ impl Layout {
                 .filter(|row| row.enabled)
                 .map(|row| (Control::Popup(row.id), row.button)),
         );
+        for row in &actions {
+            for &(control, _, rect) in &row.buttons {
+                controls.push((control, rect));
+            }
+        }
         controls.sort_unstable_by_key(|(_, rect)| (rect.y as i32, rect.x as i32));
 
         Self {
@@ -1350,6 +1500,8 @@ impl Layout {
             sliders,
             toggles,
             popups,
+            actions,
+            statuses,
             controls,
             scroll,
             max_scroll,

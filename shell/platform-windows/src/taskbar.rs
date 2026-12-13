@@ -697,6 +697,32 @@ pub fn is_autostart_enabled() -> bool {
         && data_len > 0
 }
 
+/// Resolves the `mako-shell.exe` path to register in `HKCU\...\Run` so enabling autostart from
+/// `mako-settings.exe` always registers the shell executable rather than the settings app itself.
+pub(crate) fn resolve_autostart_exe_path(current: &std::path::Path) -> std::path::PathBuf {
+    let is_shell = current
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("mako-shell.exe"));
+    if is_shell {
+        return current.to_path_buf();
+    }
+    let sibling = current.with_file_name("mako-shell.exe");
+    if sibling.is_file() {
+        sibling
+    } else {
+        current.to_path_buf()
+    }
+}
+
+/// Returns `true` when `shell-recovery.exe` sits alongside the running executable.
+pub fn is_recovery_watchdog_present() -> bool {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("shell-recovery.exe"))
+        .is_some_and(|p| p.is_file())
+}
+
 /// Enables or disables starting Mako Shell automatically with Windows (per-user `HKCU\...\Run`).
 pub fn set_autostart_enabled(enabled: bool) -> Result<(), PortError> {
     let mut hkey = HKEY::default();
@@ -718,10 +744,11 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), PortError> {
     let key = OwnedRegKey(hkey);
 
     if enabled {
-        let exe = std::env::current_exe().map_err(|e| PortError::OsError {
+        let current = std::env::current_exe().map_err(|e| PortError::OsError {
             op: "current_exe",
             message: e.to_string(),
         })?;
+        let exe = resolve_autostart_exe_path(&current);
         let quoted = format!("\"{}\"", exe.display());
         let wide = to_wide_null(&quoted);
         let bytes =
@@ -802,5 +829,20 @@ mod tests {
         let total: u64 = HIDE_RETRY_DELAYS_MS.iter().sum();
         assert_eq!(HIDE_RETRY_DELAYS_MS[0], 0, "first check right away");
         assert!((4000..5000).contains(&total), "{total} ms");
+    }
+
+    #[test]
+    fn autostart_resolves_sibling_mako_shell_when_invoked_from_settings() {
+        let dir = std::env::temp_dir().join(format!("mako-autostart-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let shell_exe = dir.join("mako-shell.exe");
+        let settings_exe = dir.join("mako-settings.exe");
+        let _ = std::fs::write(&shell_exe, b"");
+        let _ = std::fs::write(&settings_exe, b"");
+
+        assert_eq!(resolve_autostart_exe_path(&settings_exe), shell_exe);
+        assert_eq!(resolve_autostart_exe_path(&shell_exe), shell_exe);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

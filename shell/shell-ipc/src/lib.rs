@@ -63,6 +63,10 @@ pub enum FinderMessage {
     AppearancePreview {
         appearance: Appearance,
     },
+    /// Live taskbar replacement toggle from Settings -> General.
+    SetReplaceTaskbar {
+        enabled: bool,
+    },
     WindowStateChanged {
         hwnd: u64,
         focused: bool,

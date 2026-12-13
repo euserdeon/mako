@@ -4,6 +4,7 @@
 
 mod glyphs;
 mod layout;
+mod profile_io;
 mod scene;
 mod search;
 
@@ -32,14 +33,17 @@ use crate::finder_ipc::SettingsIpcServer;
 use crate::app_window::vk;
 use crate::app_window::windows_apps_use_dark_theme;
 use crate::settings_window::{
-    SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
+    SettingsWakeHandle, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
 };
+use crate::taskbar::{is_autostart_enabled, is_recovery_watchdog_present, set_autostart_enabled};
 use crate::dpi::pointer_monitor_metrics;
 use crate::system_ui_language;
 
 use self::layout::{
-    Control, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton, switch,
+    Control, GeneralState, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton,
+    switch,
 };
+use self::profile_io::{pick_export_json_path, pick_import_json_path};
 use self::scene::{Lights, Scene, View};
 use self::search::search_settings;
 
@@ -216,9 +220,13 @@ fn strings_for(appearance: &Appearance) -> &'static SettingsStrings {
 /// Runs the Settings app on the calling thread until its window closes.
 pub fn run_settings_app() -> Result<(), PortError> {
     let config_path = default_dock_config_path();
-    let appearance = DockConfig::load_or_create(&config_path)
-        .map(|config| config.appearance())
-        .unwrap_or_default();
+    let loaded_config = DockConfig::load_or_create(&config_path).unwrap_or_default();
+    let appearance = loaded_config.appearance();
+    let initial_general = GeneralState {
+        autostart: is_autostart_enabled(),
+        replace_taskbar: loaded_config.replace_taskbar,
+        recovery_ready: is_recovery_watchdog_present(),
+    };
     let monitor = pointer_monitor_metrics();
     let area = monitor.work_area;
     let scale = monitor.dpi_scale;
@@ -234,7 +242,17 @@ pub fn run_settings_app() -> Result<(), PortError> {
     let mut window = SettingsWindow::create_settings(rect, appearance.interface.dark(os_dark), true)?;
     let (tx, rx) = mpsc::channel();
     let size = window.client_size_and_dpi();
-    let mut app = SettingsApp::new(PreviewSender::start(config_path), rx, size, appearance, os_dark);
+    let mut app = SettingsApp::new(
+        PreviewSender::start(config_path.clone()),
+        rx,
+        size,
+        appearance,
+        os_dark,
+    );
+    app.view.general = initial_general;
+    app.config_path = config_path;
+    app.os_side_effects = true;
+    app.wake_handle = Some(window.wake_handle());
     app.wallpaper.load(window.window_rect(), window.wake_handle());
     loop {
         let server = SettingsIpcServer::start(tx.clone(), window.wake_handle());
@@ -368,6 +386,12 @@ struct SettingsApp {
     sidebar: SidebarPhysics,
     /// Pointer is hovering the sidebar search text region (shows `WinCursor::Text`).
     pointer_in_search: bool,
+    /// `true` in the live app, `false` in unit tests so tests never touch Registry or file dialogs.
+    os_side_effects: bool,
+    config_path: PathBuf,
+    wake_handle: Option<SettingsWakeHandle>,
+    import_tx: mpsc::Sender<Appearance>,
+    import_rx: Receiver<Appearance>,
     wallpaper: WallpaperProbe,
 }
 
@@ -379,6 +403,7 @@ impl SettingsApp {
         appearance: Appearance,
         os_dark: bool,
     ) -> Self {
+        let (import_tx, import_rx) = mpsc::channel();
         let mut app = Self {
             preview,
             inbox,
@@ -391,6 +416,11 @@ impl SettingsApp {
                 appearance,
                 os_dark,
                 dock_has_optics: true,
+                general: GeneralState {
+                    autostart: false,
+                    replace_taskbar: false,
+                    recovery_ready: true,
+                },
                 ..View::default()
             },
             frame: Vec::new(),
@@ -408,6 +438,11 @@ impl SettingsApp {
             switch: SwitchPhysics::default(),
             sidebar: SidebarPhysics::default(),
             pointer_in_search: false,
+            os_side_effects: false,
+            config_path: PathBuf::new(),
+            wake_handle: None,
+            import_tx,
+            import_rx,
             wallpaper: WallpaperProbe::default(),
         };
         app.fit_popups();
@@ -664,6 +699,10 @@ impl SettingsApp {
 
     fn handle_inbox(&mut self, window: &SettingsWindow) {
         self.sample_wallpaper(window);
+        while let Ok(imported) = self.import_rx.try_recv() {
+            self.preview.send(imported);
+            self.set_appearance(imported);
+        }
         while let Ok(message) = self.inbox.try_recv() {
             if self.apply_ipc_message(message) {
                 window.focus_and_restore();
@@ -787,11 +826,89 @@ impl SettingsApp {
             self.open_list(id, None);
             return;
         }
-        if let Some((on, _)) = control.toggle_state(&self.view.appearance) {
+        if let Some((on, _)) = control.toggle_state_with(&self.view.appearance, self.view.general) {
             // The knob slides over from where it is drawn (keyboard flips included).
             self.switch.begin(control, on);
         }
+        match control {
+            Control::GeneralAutostart => {
+                let next = !self.view.general.autostart;
+                self.view.general.autostart = next;
+                self.mark_control(Some(control));
+                if self.os_side_effects {
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-autostart".into())
+                        .spawn(move || {
+                            let _ = set_autostart_enabled(next);
+                        });
+                }
+                return;
+            }
+            Control::GeneralReplaceTaskbar => {
+                let next = !self.view.general.replace_taskbar;
+                self.view.general.replace_taskbar = next;
+                self.mark_control(Some(control));
+                if self.os_side_effects {
+                    let config_path = self.config_path.clone();
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-taskbar".into())
+                        .spawn(move || {
+                            let pipe = default_dock_pipe_name();
+                            if send_finder_message(
+                                &pipe,
+                                &FinderMessage::SetReplaceTaskbar { enabled: next },
+                            )
+                            .is_err()
+                                && let Ok(mut cfg) = DockConfig::load_or_create(&config_path)
+                            {
+                                cfg.replace_taskbar = next;
+                                let _ = cfg.save(&config_path);
+                            }
+                        });
+                }
+                return;
+            }
+            Control::GeneralExportProfile => {
+                if self.os_side_effects {
+                    let appearance = self.view.appearance;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-export".into())
+                        .spawn(move || {
+                            if let Some(path) = pick_export_json_path()
+                                && let Ok(json) = appearance.to_profile_json()
+                            {
+                                let _ = std::fs::write(path, json);
+                            }
+                        });
+                }
+                return;
+            }
+            Control::GeneralImportProfile => {
+                if self.os_side_effects {
+                    let tx = self.import_tx.clone();
+                    let wake = self.wake_handle;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-import".into())
+                        .spawn(move || {
+                            if let Some(path) = pick_import_json_path()
+                                && let Ok(raw) = std::fs::read_to_string(path)
+                                && let Ok(imported) = Appearance::from_profile_json(&raw)
+                                && tx.send(imported).is_ok()
+                                && let Some(w) = wake
+                            {
+                                w.wake();
+                            }
+                        });
+                }
+                return;
+            }
+            _ => {}
+        }
         self.change(|appearance| match control {
+            Control::GeneralAutostart
+            | Control::GeneralReplaceTaskbar
+            | Control::GeneralExportProfile
+            | Control::GeneralImportProfile => {}
             Control::Interface(value) => appearance.interface = value,
             Control::Accent(value) => appearance.accent = value,
             Control::Mode(value) => appearance.glass.style = value,
@@ -1020,7 +1137,7 @@ impl SettingsApp {
         let on = self
             .switch
             .control
-            .and_then(|control| control.toggle_state(&self.view.appearance))
+            .and_then(|control| control.toggle_state_with(&self.view.appearance, self.view.general))
             .map(|(on, _)| on);
         let moved = self.switch.step(now, on);
         let before = std::mem::replace(&mut self.view.switch_motion, self.switch.motion());
@@ -1313,7 +1430,8 @@ impl SettingsWindowHandler for SettingsApp {
                     self.open_list(id, Some((x, y)));
                 }
                 if let Some(control) = self.pressed
-                    && let Some((on, _)) = control.toggle_state(&self.view.appearance)
+                    && let Some((on, _)) =
+                        control.toggle_state_with(&self.view.appearance, self.view.general)
                     && let Some(&(_, row)) =
                         self.layout.controls.iter().find(|(id, _)| *id == control)
                 {
@@ -1361,7 +1479,9 @@ impl SettingsWindowHandler for SettingsApp {
                 } else if let Some(Some(on)) = switch {
                     // A drag decides by where the knob was let go.
                     if let Some(control) = self.pressed
-                        && control.toggle_state(&self.view.appearance).map(|(was, _)| was)
+                        && control
+                            .toggle_state_with(&self.view.appearance, self.view.general)
+                            .map(|(was, _)| was)
                             != Some(on)
                     {
                         self.activate(control);
@@ -2762,5 +2882,52 @@ mod tests {
         // Back button returns cleanly to Appearance.
         app.go(NavButton::Back);
         assert_eq!(app.page, Page::Appearance);
+    }
+
+    #[test]
+    fn general_pane_toggles_and_profile_buttons_work_and_settle_idle() {
+        let mut app = offscreen_app(Page::General);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial general");
+
+        assert!(
+            app.layout
+                .controls
+                .iter()
+                .any(|(c, _)| *c == Control::GeneralAutostart)
+        );
+        assert!(
+            app.layout
+                .controls
+                .iter()
+                .any(|(c, _)| *c == Control::GeneralReplaceTaskbar)
+        );
+        assert!(
+            app.layout
+                .controls
+                .iter()
+                .any(|(c, _)| *c == Control::GeneralExportProfile)
+        );
+        assert!(
+            app.layout
+                .controls
+                .iter()
+                .any(|(c, _)| *c == Control::GeneralImportProfile)
+        );
+
+        app.activate(Control::GeneralAutostart);
+        assert!(app.view.general.autostart);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle autostart");
+        assert!(share < 0.25, "toggling autostart drew {share} of the window");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        app.activate(Control::GeneralReplaceTaskbar);
+        assert!(app.view.general.replace_taskbar);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle replace taskbar");
+        assert!(share < 0.25, "toggling replace taskbar drew {share} of the window");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
     }
 }

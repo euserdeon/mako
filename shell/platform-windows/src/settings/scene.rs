@@ -25,8 +25,8 @@ use crate::app_kit::popup::{self, ButtonLook, PopupList};
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
-    ColorKind, ColorRow, Control, Layout, Page, Popup, PopupRow, SidebarRow,
-    SliderId, SliderRow, TileChoice, ToggleRow,
+    ActionRow, ColorKind, ColorRow, Control, GeneralState, Layout, Page, Popup, PopupRow,
+    SidebarRow, SliderId, SliderRow, StatusRow, TileChoice, ToggleRow,
 };
 use super::search::SearchEntry;
 
@@ -63,6 +63,8 @@ pub(super) struct View {
     pub sidebar: SidebarMotion,
     /// Interactive sidebar search field and live filtered results.
     pub search: SearchView,
+    /// OS/shell-level General pane toggles & recovery watchdog status.
+    pub general: GeneralState,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
 }
@@ -792,6 +794,24 @@ impl Scene {
             }
             self.draw_popup_row(&mut content, row, view, palette, s);
         }
+        for row in &layout.actions {
+            if RenderClip::from_rect_f(row.rect)
+                .intersect(near)
+                .is_empty()
+            {
+                continue;
+            }
+            self.draw_action_row(&mut content, row, view, palette, s);
+        }
+        for row in &layout.statuses {
+            if RenderClip::from_rect_f(row.rect)
+                .intersect(near)
+                .is_empty()
+            {
+                continue;
+            }
+            self.draw_status_row(&mut content, row, view, palette, s);
+        }
 
         if layout.max_scroll > 0.0 {
             let height = layout.viewport.height / s;
@@ -1337,7 +1357,8 @@ impl Scene {
                 palette.separator,
             );
         }
-        let Some((checked, dimmed)) = row.control.toggle_state(&view.appearance) else {
+        let Some((checked, dimmed)) = row.control.toggle_state_with(&view.appearance, view.general)
+        else {
             return;
         };
         let hovered = row.enabled && view.hovered == Some(row.control);
@@ -1402,6 +1423,135 @@ impl Scene {
             palette,
             s,
         );
+    }
+
+    fn draw_action_row(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        row: &ActionRow,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        if row.divider {
+            canvas.fill_rect(
+                RectF::new(row.rect.x, row.rect.y, row.rect.width, (1.0 * s).round()),
+                palette.separator,
+            );
+        }
+        let buttons_left = row
+            .buttons
+            .iter()
+            .map(|(_, _, r)| r.x)
+            .fold(row.rect.right(), f32::min);
+        let text_w = (buttons_left - row.rect.x - 12.0 * s).max(1.0);
+        let title_rect = if row.subtitle.is_empty() {
+            RectF::new(row.rect.x, row.rect.y, text_w, row.rect.height)
+        } else {
+            RectF::new(row.rect.x, row.rect.y + 8.0 * s, text_w, 18.0 * s)
+        };
+        let sub_rect = RectF::new(row.rect.x, row.rect.y + 27.0 * s, text_w, 16.0 * s);
+        self.text.draw_text_in_rect(
+            canvas,
+            row.label,
+            title_rect,
+            FontFace::Regular,
+            (13.0 * s).round(),
+            palette.primary,
+        );
+        if !row.subtitle.is_empty() {
+            self.text.draw_text_in_rect(
+                canvas,
+                row.subtitle,
+                sub_rect,
+                FontFace::Regular,
+                (11.0 * s).round(),
+                with_alpha(palette.secondary, 0.82),
+            );
+        }
+        for &(control, label, rect) in &row.buttons {
+            let hovered = view.hovered == Some(control);
+            let pressed = view.pressed == Some(control) && hovered;
+            let focused = view.focused && view.keyboard_focus == Some(control);
+            draw_button(
+                canvas,
+                &mut self.text,
+                rect,
+                label,
+                ButtonVariant::Secondary,
+                PushButtonLook {
+                    hovered,
+                    pressed,
+                    focused,
+                    disabled: false,
+                },
+                view.appearance.glass,
+                palette,
+                s,
+            );
+        }
+    }
+
+    fn draw_status_row(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        row: &StatusRow,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        if row.divider {
+            canvas.fill_rect(
+                RectF::new(row.rect.x, row.rect.y, row.rect.width, (1.0 * s).round()),
+                palette.separator,
+            );
+        }
+        let (badge_label, badge_rgb) = if view.general.recovery_ready {
+            (self.strings.general_recovery_ready, 0xFF_34C759)
+        } else {
+            (self.strings.general_recovery_missing, 0xFF_FF9F0A)
+        };
+        let badge_font = (11.5 * s).round();
+        let label_w = self.text.measure_width(badge_label, FontFace::Semibold, badge_font);
+        let pill_w = (label_w + 20.0 * s).round();
+        let pill_h = (22.0 * s).round();
+        let pill = RectF::new(
+            row.rect.right() - pill_w,
+            (row.rect.center_y() - pill_h * 0.5).round(),
+            pill_w,
+            pill_h,
+        );
+        canvas.fill_rounded_rect(pill, pill_h * 0.5, with_alpha(badge_rgb, 0.18));
+        self.text.draw_text_centered(
+            canvas,
+            badge_label,
+            pill,
+            FontFace::Semibold,
+            badge_font,
+            badge_rgb,
+        );
+
+        let text_w = (pill.x - row.rect.x - 12.0 * s).max(1.0);
+        let title_rect = RectF::new(row.rect.x, row.rect.y + 8.0 * s, text_w, 18.0 * s);
+        let sub_rect = RectF::new(row.rect.x, row.rect.y + 27.0 * s, text_w, 16.0 * s);
+        self.text.draw_text_in_rect(
+            canvas,
+            row.label,
+            title_rect,
+            FontFace::Regular,
+            (13.0 * s).round(),
+            palette.primary,
+        );
+        if !row.subtitle.is_empty() {
+            self.text.draw_text_in_rect(
+                canvas,
+                row.subtitle,
+                sub_rect,
+                FontFace::Regular,
+                (11.0 * s).round(),
+                with_alpha(palette.secondary, 0.82),
+            );
+        }
     }
 
     fn draw_slider(
