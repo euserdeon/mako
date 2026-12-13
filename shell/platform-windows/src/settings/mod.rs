@@ -5,6 +5,7 @@
 mod glyphs;
 mod layout;
 mod scene;
+mod search;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -40,6 +41,11 @@ use self::layout::{
     Control, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton, switch,
 };
 use self::scene::{Lights, Scene, View};
+use self::search::search_settings;
+
+const VK_BACK: u16 = 0x08;
+const VK_F: u16 = b'F' as u16;
+const MAX_SEARCH_QUERY_CHARS: usize = 64;
 
 /// The Liquid Glass switch's springs, one switch (a `Control`) at a time.
 type SwitchPhysics = mako_ui::widgets::switch::SwitchPhysics<Control>;
@@ -360,6 +366,8 @@ struct SettingsApp {
     switch: SwitchPhysics,
     /// The sidebar's gliding selection and hover pills.
     sidebar: SidebarPhysics,
+    /// Pointer is hovering the sidebar search text region (shows `WinCursor::Text`).
+    pointer_in_search: bool,
     wallpaper: WallpaperProbe,
 }
 
@@ -399,6 +407,7 @@ impl SettingsApp {
             knob: KnobPhysics::default(),
             switch: SwitchPhysics::default(),
             sidebar: SidebarPhysics::default(),
+            pointer_in_search: false,
             wallpaper: WallpaperProbe::default(),
         };
         app.fit_popups();
@@ -415,6 +424,12 @@ impl SettingsApp {
                 // What an open list says is in the old language: it goes, as it is.
                 self.close_list();
                 self.update_layout(self.layout.scroll);
+                if !self.view.search.query.is_empty() {
+                    let q = self.view.search.query.clone();
+                    self.view.search.results = search_settings(&q, self.layout.strings);
+                    self.view.search.selected = 0;
+                    self.view.search.hovered = None;
+                }
             } else {
                 self.fit_popups();
                 if let Some(list) = self.view.list.as_mut().filter(|list| list.is_open()) {
@@ -438,6 +453,77 @@ impl SettingsApp {
 
     fn mark_pane(&mut self) {
         self.damage.mark(self.layout.pane);
+    }
+
+    fn mark_sidebar(&mut self) {
+        self.damage
+            .mark(RectF::new(0.0, 0.0, self.layout.pane.x, self.layout.pane.height));
+    }
+
+    fn focus_search(&mut self) {
+        self.close_list();
+        self.set_keyboard_focus(None);
+        if !self.view.search.focused {
+            self.view.search.focused = true;
+            self.mark_sidebar();
+        }
+    }
+
+    fn unfocus_search(&mut self) {
+        if self.view.search.focused {
+            self.view.search.focused = false;
+            self.mark_sidebar();
+        }
+    }
+
+    fn set_search_query(&mut self, query: String) {
+        if self.view.search.query == query {
+            return;
+        }
+        self.view.search.results = search_settings(&query, self.layout.strings);
+        self.view.search.query = query;
+        self.view.search.selected = 0;
+        self.view.search.hovered = None;
+        self.view.search.hovered_clear = false;
+        self.mark_sidebar();
+    }
+
+    fn activate_search_result(&mut self, index: usize) {
+        let Some(&entry) = self.view.search.results.get(index) else {
+            return;
+        };
+        self.view.search.query.clear();
+        self.view.search.results.clear();
+        self.view.search.focused = false;
+        self.view.search.selected = 0;
+        self.view.search.hovered = None;
+        self.view.search.hovered_clear = false;
+        self.navigate(entry.page);
+        self.sidebar.snap(&self.layout);
+        self.view.sidebar = self.sidebar.motion();
+        if let Some(control) = entry.control {
+            self.focus_and_scroll_to(control);
+        }
+        self.damage = Damage::FULL;
+    }
+
+    fn focus_and_scroll_to(&mut self, control: Control) {
+        let Some(&(_, rect)) = self.layout.controls.iter().find(|(id, _)| *id == control) else {
+            return;
+        };
+        self.set_keyboard_focus(Some(control));
+        let viewport = self.layout.viewport;
+        let shift = if rect.y < viewport.y {
+            rect.y - viewport.y - 16.0 * self.layout.scale
+        } else if rect.bottom() > viewport.bottom() {
+            rect.bottom() - viewport.bottom() + 16.0 * self.layout.scale
+        } else {
+            0.0
+        };
+        if shift != 0.0 {
+            self.scroll_goal = self.layout.scroll;
+            self.scroll_by(shift / self.layout.scale);
+        }
     }
 
     /// The strip over the pane with its title and the `< >` pill, as far as it fades out.
@@ -1095,7 +1181,30 @@ impl SettingsApp {
         self.set_hovered(self.layout.hit(x, y));
         let pressed = self.view.nav.pressed;
         self.set_nav_pointer(self.layout.nav_at(x, y), pressed);
-        self.sidebar.set_hovered(self.layout.page_at(x, y));
+
+        let has_query = !self.view.search.query.is_empty();
+        let over_clear = !self.layout.compact
+            && has_query
+            && self.layout.search_clear_rect().contains(x, y);
+        let over_search = !self.layout.compact && self.layout.search.contains(x, y);
+        self.pointer_in_search = over_search && !over_clear;
+        if self.view.search.hovered_clear != over_clear {
+            self.view.search.hovered_clear = over_clear;
+            self.mark_sidebar();
+        }
+        if !self.layout.compact && has_query {
+            let hit_res = self
+                .layout
+                .search_result_at(self.view.search.results.len(), x, y);
+            if self.view.search.hovered != hit_res {
+                self.view.search.hovered = hit_res;
+                self.mark_sidebar();
+            }
+            self.sidebar.set_hovered(None);
+        } else {
+            self.sidebar.set_hovered(self.layout.page_at(x, y));
+        }
+
         let lights = &mut self.view.lights.state;
         let changed = lights.on_pointer_move(&self.layout.lights, x, y) | lights.on_alt_changed(alt);
         self.lights_changed(changed);
@@ -1127,7 +1236,11 @@ impl SettingsWindowHandler for SettingsApp {
     }
 
     fn cursor_shape(&self) -> WinCursor {
-        WinCursor::Arrow
+        if self.pointer_in_search {
+            WinCursor::Text
+        } else {
+            WinCursor::Arrow
+        }
     }
 
     fn on_event(&mut self, window: &mut SettingsWindow, event: SettingsWindowEvent) {
@@ -1141,15 +1254,47 @@ impl SettingsWindowHandler for SettingsApp {
                 self.set_hovered(None);
                 self.set_nav_pointer(None, None);
                 self.sidebar.set_hovered(None);
+                self.pointer_in_search = false;
+                if self.view.search.hovered.take().is_some() || self.view.search.hovered_clear {
+                    self.view.search.hovered_clear = false;
+                    self.mark_sidebar();
+                }
                 let changed = self.view.lights.state.on_pointer_leave();
                 self.lights_changed(changed);
             }
             SettingsWindowEvent::MouseDown {
                 x, y, button: 0, ..
             } => {
-                // The sidebar selects on press, as on macOS.
-                if let Some(page) = self.layout.page_at(x, y) {
-                    self.navigate(page);
+                // Sidebar search capsule and live search results take priority in the sidebar.
+                if !self.layout.compact && self.layout.search.contains(x, y) {
+                    if !self.view.search.query.is_empty()
+                        && self.layout.search_clear_rect().contains(x, y)
+                    {
+                        self.set_search_query(String::new());
+                        self.focus_search();
+                    } else {
+                        self.focus_search();
+                    }
+                    window.set_animating(self.needs_frame(window.is_minimized()));
+                    return;
+                }
+                if !self.layout.compact && !self.view.search.query.is_empty() {
+                    if let Some(idx) = self
+                        .layout
+                        .search_result_at(self.view.search.results.len(), x, y)
+                    {
+                        self.activate_search_result(idx);
+                        window.set_animating(self.needs_frame(window.is_minimized()));
+                        return;
+                    }
+                    // Clicking outside the search area dismisses focus cleanly.
+                    self.unfocus_search();
+                } else {
+                    self.unfocus_search();
+                    // The sidebar selects on press, as on macOS.
+                    if let Some(page) = self.layout.page_at(x, y) {
+                        self.navigate(page);
+                    }
                 }
                 let nav = self.layout.nav_at(x, y);
                 self.set_nav_pointer(nav, nav.filter(|&button| self.view.nav.enabled(button)));
@@ -1262,44 +1407,103 @@ impl SettingsWindowHandler for SettingsApp {
             {
                 self.scroll_by(-delta_y * 54.0);
             }
-            SettingsWindowEvent::KeyDown { vk, mods } => match vk {
-                // macOS's Cmd+[ / Cmd+], Windows' Alt+Left / Alt+Right and the keyboard's own
-                // Back / Forward keys.
-                vk::OEM_OPEN_BRACKET if mods.ctrl => self.go(NavButton::Back),
-                vk::OEM_CLOSE_BRACKET if mods.ctrl => self.go(NavButton::Forward),
-                vk::LEFT if mods.alt => self.go(NavButton::Back),
-                vk::RIGHT if mods.alt => self.go(NavButton::Forward),
-                vk::BROWSER_BACK => self.go(NavButton::Back),
-                vk::BROWSER_FORWARD => self.go(NavButton::Forward),
-                vk::TAB => self.select_next_control(mods.shift),
-                vk::PAGE_UP => {
-                    self.scroll_by(-self.layout.viewport.height / self.layout.scale * 0.85)
-                }
-                vk::PAGE_DOWN => {
-                    self.scroll_by(self.layout.viewport.height / self.layout.scale * 0.85)
-                }
-                vk::ENTER | vk::SPACE => {
-                    if let Some(control) = self.view.keyboard_focus {
-                        self.activate(control);
+            SettingsWindowEvent::KeyDown { vk, mods } => {
+                if vk == VK_F && mods.ctrl {
+                    self.focus_search();
+                } else if self.view.search.focused {
+                    match vk {
+                        vk::ESCAPE => {
+                            if !self.view.search.query.is_empty() {
+                                self.set_search_query(String::new());
+                            } else {
+                                self.unfocus_search();
+                            }
+                        }
+                        VK_BACK => {
+                            if mods.ctrl {
+                                self.set_search_query(String::new());
+                            } else if !self.view.search.query.is_empty() {
+                                let mut next = self.view.search.query.clone();
+                                next.pop();
+                                self.set_search_query(next);
+                            }
+                        }
+                        vk::UP => {
+                            let n = self.view.search.results.len();
+                            if n > 0 {
+                                self.view.search.selected = (self.view.search.selected + n - 1) % n;
+                                self.mark_sidebar();
+                            }
+                        }
+                        vk::DOWN => {
+                            let n = self.view.search.results.len();
+                            if n > 0 {
+                                self.view.search.selected = (self.view.search.selected + 1) % n;
+                                self.mark_sidebar();
+                            }
+                        }
+                        vk::ENTER => {
+                            if !self.view.search.results.is_empty() {
+                                let idx = self.view.search.selected;
+                                self.activate_search_result(idx);
+                            }
+                        }
+                        vk::TAB => {
+                            self.unfocus_search();
+                            self.select_next_control(mods.shift);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match vk {
+                        // macOS's Cmd+[ / Cmd+], Windows' Alt+Left / Alt+Right and the keyboard's own
+                        // Back / Forward keys.
+                        vk::OEM_OPEN_BRACKET if mods.ctrl => self.go(NavButton::Back),
+                        vk::OEM_CLOSE_BRACKET if mods.ctrl => self.go(NavButton::Forward),
+                        vk::LEFT if mods.alt => self.go(NavButton::Back),
+                        vk::RIGHT if mods.alt => self.go(NavButton::Forward),
+                        vk::BROWSER_BACK => self.go(NavButton::Back),
+                        vk::BROWSER_FORWARD => self.go(NavButton::Forward),
+                        vk::TAB => self.select_next_control(mods.shift),
+                        vk::PAGE_UP => {
+                            self.scroll_by(-self.layout.viewport.height / self.layout.scale * 0.85)
+                        }
+                        vk::PAGE_DOWN => {
+                            self.scroll_by(self.layout.viewport.height / self.layout.scale * 0.85)
+                        }
+                        vk::ENTER | vk::SPACE => {
+                            if let Some(control) = self.view.keyboard_focus {
+                                self.activate(control);
+                            }
+                        }
+                        vk::UP | vk::DOWN => {
+                            if let Some(Control::Popup(id)) = self.view.keyboard_focus {
+                                self.open_list(id, None);
+                            }
+                        }
+                        vk::LEFT | vk::RIGHT => {
+                            if let Some(Control::Slider(slider)) = self.view.keyboard_focus {
+                                let dark = self.view.os_dark;
+                                let step = if vk == vk::LEFT { -0.025 } else { 0.025 };
+                                self.change(|a| {
+                                    let fraction = slider.fraction(a, dark);
+                                    slider.set_fraction(a, fraction + step);
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                vk::UP | vk::DOWN => {
-                    if let Some(Control::Popup(id)) = self.view.keyboard_focus {
-                        self.open_list(id, None);
-                    }
+            }
+            SettingsWindowEvent::Char(ch) if self.view.search.focused => {
+                if !ch.is_control()
+                    && self.view.search.query.chars().count() < MAX_SEARCH_QUERY_CHARS
+                {
+                    let mut next = self.view.search.query.clone();
+                    next.push(ch);
+                    self.set_search_query(next);
                 }
-                vk::LEFT | vk::RIGHT => {
-                    if let Some(Control::Slider(slider)) = self.view.keyboard_focus {
-                        let dark = self.view.os_dark;
-                        let step = if vk == vk::LEFT { -0.025 } else { 0.025 };
-                        self.change(|a| {
-                            let fraction = slider.fraction(a, dark);
-                            slider.set_fraction(a, fraction + step);
-                        });
-                    }
-                }
-                _ => {}
-            },
+            }
             SettingsWindowEvent::SystemThemeChanged(dark) => {
                 self.view.os_dark = dark;
                 self.damage = Damage::FULL;
@@ -1313,11 +1517,12 @@ impl SettingsWindowHandler for SettingsApp {
                     window.release_pointer();
                     self.drag = None;
                     self.pressed = None;
-                if let Some(prev) = self.view.pressed.take() {
-                    self.mark_control(Some(prev));
-                }
+                    if let Some(prev) = self.view.pressed.take() {
+                        self.mark_control(Some(prev));
+                    }
                     self.switch.cancel();
                     self.close_list();
+                    self.unfocus_search();
                     self.set_nav_pointer(None, None);
                 }
                 self.set_focused(focused);
@@ -2518,5 +2723,44 @@ mod tests {
             Control::SpotlightClipboardHistory.toggle_state(&app.view.appearance),
             Some((false, false))
         );
+    }
+
+    #[test]
+    fn sidebar_search_filters_jumps_to_control_records_history_and_settles_idle() {
+        let mut app = offscreen_app(Page::Appearance);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial");
+
+        // Focus search and type "clipboard".
+        app.focus_search();
+        assert!(app.view.search.focused);
+        app.set_search_query("clipboard".into());
+        assert!(!app.view.search.results.is_empty());
+        assert_eq!(app.view.search.results[0].page, Page::MenuBar);
+        assert_eq!(
+            app.view.search.results[0].control,
+            Some(Control::SpotlightClipboardHistory)
+        );
+        run_and_check(&mut app, "search results rendered");
+        assert!(!app.needs_frame(false), "search view settles to 0% idle");
+
+        // Activating the result jumps to Menu Bar, focuses Clipboard History, scrolls it into view,
+        // clears search, and records Back history to Appearance.
+        app.activate_search_result(0);
+        assert_eq!(app.page, Page::MenuBar);
+        assert!(app.view.search.query.is_empty());
+        assert!(!app.view.search.focused);
+        assert_eq!(
+            app.view.keyboard_focus,
+            Some(Control::SpotlightClipboardHistory)
+        );
+        assert!(app.view.nav.can_back);
+        run_and_check(&mut app, "jumped to searched control");
+        assert!(!app.needs_frame(false), "post-jump settles to 0% idle");
+
+        // Back button returns cleanly to Appearance.
+        app.go(NavButton::Back);
+        assert_eq!(app.page, Page::Appearance);
     }
 }

@@ -1,0 +1,382 @@
+//! Localized full-catalog search index for Mako Settings' sidebar search bar.
+//!
+//! Indexes every interactive page and control using [`SettingsStrings`] directly (title,
+//! hint, section, and choice labels across EN-US and PT-BR), ranked with [`shell_core::fuzzy_score`].
+
+use shell_core::i18n::{SettingsStrings, en_us, pt_br};
+use shell_core::{GlassParameter, fuzzy_score};
+
+use super::glyphs::SidebarGlyph;
+use super::layout::{Control, Page, Popup, SliderId};
+
+/// Maximum number of results displayed inside the sidebar search list.
+pub(super) const MAX_SEARCH_RESULTS: usize = 9;
+
+/// Single indexed setting or pane entry returned by [`search_settings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SearchEntry {
+    pub page: Page,
+    pub control: Option<Control>,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub glyph: SidebarGlyph,
+    pub color: u32,
+}
+
+fn page_icon(page: Page) -> (SidebarGlyph, u32) {
+    match page {
+        Page::General => (SidebarGlyph::General, 0xFF_8E8E93),
+        Page::Appearance => (SidebarGlyph::Appearance, 0xFF_1C1C1E),
+        Page::DesktopDock => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
+        Page::MenuBar => (SidebarGlyph::MenuBar, 0xFF_8E8E93),
+    }
+}
+
+struct IndexedItem {
+    page: Page,
+    control: Option<Control>,
+    title: fn(&SettingsStrings) -> &'static str,
+    extras: &'static [fn(&SettingsStrings) -> &'static str],
+}
+
+const INDEX: &[IndexedItem] = &[
+    // General
+    IndexedItem {
+        page: Page::General,
+        control: Some(Control::Popup(Popup::Language)),
+        title: |t| t.language,
+        extras: &[|t| t.language_region, |t| t.language_hint, |t| t.language_system],
+    },
+    // Appearance
+    IndexedItem {
+        page: Page::Appearance,
+        control: None,
+        title: |t| t.appearance,
+        extras: &[|t| t.light, |t| t.dark, |t| t.auto, |t| t.theme, |t| t.color],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Slider(SliderId::Glass(GlassParameter::Tint))),
+        title: |t| t.tint,
+        extras: &[|t| t.liquid_glass, |t| t.tint_color, |t| t.low_tint, |t| t.high_tint],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Slider(SliderId::Glass(GlassParameter::Blur))),
+        title: |t| t.blur,
+        extras: &[|t| t.liquid_glass, |t| t.low_blur, |t| t.high_blur],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Slider(SliderId::Glass(GlassParameter::Saturation))),
+        title: |t| t.saturation,
+        extras: &[|t| t.liquid_glass, |t| t.low_saturation, |t| t.high_saturation],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Slider(SliderId::Glass(GlassParameter::Refraction))),
+        title: |t| t.refraction,
+        extras: &[|t| t.liquid_glass, |t| t.low_refraction, |t| t.high_refraction],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Slider(SliderId::Glass(GlassParameter::Bevel))),
+        title: |t| t.bevel,
+        extras: &[|t| t.liquid_glass, |t| t.low_bevel, |t| t.high_bevel],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Slider(SliderId::Glass(GlassParameter::Dispersion))),
+        title: |t| t.dispersion,
+        extras: &[|t| t.liquid_glass, |t| t.low_dispersion, |t| t.high_dispersion],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Slider(SliderId::Glass(GlassParameter::Rim))),
+        title: |t| t.rim,
+        extras: &[|t| t.liquid_glass, |t| t.low_rim, |t| t.high_rim],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Slider(SliderId::Glass(GlassParameter::Shadow))),
+        title: |t| t.shadow,
+        extras: &[|t| t.liquid_glass, |t| t.low_shadow, |t| t.high_shadow],
+    },
+    IndexedItem {
+        page: Page::Appearance,
+        control: Some(Control::Reset),
+        title: |t| t.reset,
+        extras: &[|t| t.liquid_glass, |t| t.material],
+    },
+    // Desktop & Dock
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::DockSize)),
+        title: |t| t.size,
+        extras: &[|t| t.dock, |t| t.small, |t| t.large],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::DockMagnification)),
+        title: |t| t.magnification,
+        extras: &[|t| t.dock, |t| t.off, |t| t.large],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::DockPosition)),
+        title: |t| t.position,
+        extras: &[|t| t.dock, |t| t.left, |t| t.bottom, |t| t.right],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::Minimize)),
+        title: |t| t.minimize_using,
+        extras: &[|t| t.genie_effect, |t| t.scale_effect],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::DockHide)),
+        title: |t| t.hide_dock,
+        extras: &[|t| t.never, |t| t.always, |t| t.when_covered],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::DockRevealDelay)),
+        title: |t| t.reveal_delay,
+        extras: &[|t| t.hide_dock, |t| t.instant],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::DockDisplays)),
+        title: |t| t.show_dock_on,
+        extras: &[|t| t.main_display, |t| t.all_displays],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::Popup(Popup::DockApps)),
+        title: |t| t.show_apps_from,
+        extras: &[|t| t.all_displays, |t| t.this_display],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleLaunchBounce),
+        title: |t| t.animate_opening,
+        extras: &[|t| t.dock],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleIndicators),
+        title: |t| t.show_indicators,
+        extras: &[|t| t.dock],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleRecents),
+        title: |t| t.show_recents,
+        extras: &[|t| t.dock],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleAnimations),
+        title: |t| t.window_animations,
+        extras: &[|t| t.windows, |t| t.window_animations_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleTopScale),
+        title: |t| t.top_scale,
+        extras: &[|t| t.windows, |t| t.top_scale_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleSystemHud),
+        title: |t| t.system_hud,
+        extras: &[|t| t.system_overlays, |t| t.system_hud_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleMediaHud),
+        title: |t| t.media_hud,
+        extras: &[|t| t.system_overlays, |t| t.media_hud_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleWindowSwitcher),
+        title: |t| t.window_switcher,
+        extras: &[|t| t.system_overlays, |t| t.window_switcher_hint],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleWindowTiling),
+        title: |t| t.window_tiling,
+        extras: &[|t| t.system_overlays, |t| t.window_tiling_hint],
+    },
+    // Menu Bar & Spotlight
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::MenuBarShow),
+        title: |t| t.show_menu_bar,
+        extras: &[|t| t.show_menu_bar_hint, |t| t.menu_bar_controls],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarHide)),
+        title: |t| t.hide_menu_bar,
+        extras: &[|t| t.in_full_screen, |t| t.never],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarDisplays)),
+        title: |t| t.show_menu_bar_on,
+        extras: &[|t| t.main_display, |t| t.all_displays],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarBattery)),
+        title: |t| t.show_battery,
+        extras: &[|t| t.battery, |t| t.automatic],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::MenuBarBatteryPercentage),
+        title: |t| t.show_battery_percentage,
+        extras: &[|t| t.battery],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarTray)),
+        title: |t| t.system_tray,
+        extras: &[|t| t.menu_bar_controls],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarClock)),
+        title: |t| t.clock,
+        extras: &[|t| t.clock_12, |t| t.clock_24],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::MenuBarLiveTimer),
+        title: |t| t.show_live_timer,
+        extras: &[|t| t.show_live_timer_hint],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::Popup(Popup::MenuBarNextEvent)),
+        title: |t| t.show_next_event,
+        extras: &[|t| t.event_within_2h, |t| t.event_within_15m],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::MenuBarNowPlaying),
+        title: |t| t.show_now_playing,
+        extras: &[|t| t.show_now_playing_hint],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::SpotlightHotkey),
+        title: |t| t.open_spotlight,
+        extras: &[|t| t.spotlight, |t| t.open_spotlight_hint],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::SpotlightQuickActions),
+        title: |t| t.spotlight_quick_actions,
+        extras: &[|t| t.spotlight, |t| t.spotlight_quick_actions_hint],
+    },
+    IndexedItem {
+        page: Page::MenuBar,
+        control: Some(Control::SpotlightClipboardHistory),
+        title: |t| t.spotlight_clipboard_history,
+        extras: &[|t| t.spotlight, |t| t.spotlight_clipboard_history_hint],
+    },
+];
+
+/// Returns up to [`MAX_SEARCH_RESULTS`] ranked Settings matches for `query`.
+pub(super) fn search_settings(query: &str, t: &'static SettingsStrings) -> Vec<SearchEntry> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let all_langs: [&SettingsStrings; 2] = [&en_us::SETTINGS, &pt_br::SETTINGS];
+    let mut scored: Vec<(i32, usize, SearchEntry)> = Vec::new();
+
+    for (idx, item) in INDEX.iter().enumerate() {
+        let title = (item.title)(t);
+        let subtitle = item.page.title(t);
+        let mut best: Option<i32> = None;
+
+        // Primary language gets top ranking; secondary languages still match cleanly so users
+        // can search e.g. "genie" or "clipboard" regardless of active UI language.
+        let mut consider = |score: Option<i32>, offset: i32| {
+            if let Some(s) = score {
+                let adj = s + offset;
+                best = Some(best.map_or(adj, |cur| cur.max(adj)));
+            }
+        };
+
+        consider(fuzzy_score(trimmed, title), 240);
+        consider(fuzzy_score(trimmed, subtitle), -220);
+        for extra in item.extras {
+            consider(fuzzy_score(trimmed, extra(t)), -60);
+        }
+        for lang_tbl in all_langs {
+            consider(fuzzy_score(trimmed, (item.title)(lang_tbl)), 80);
+            consider(fuzzy_score(trimmed, item.page.title(lang_tbl)), -300);
+            for extra in item.extras {
+                consider(fuzzy_score(trimmed, extra(lang_tbl)), -140);
+            }
+        }
+
+        if let Some(score) = best {
+            let (glyph, color) = page_icon(item.page);
+            scored.push((
+                score,
+                idx,
+                SearchEntry {
+                    page: item.page,
+                    control: item.control,
+                    title,
+                    subtitle,
+                    glyph,
+                    color,
+                },
+            ));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(MAX_SEARCH_RESULTS)
+        .map(|(_, _, entry)| entry)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_finds_controls_across_en_and_pt_catalogs() {
+        assert!(search_settings("", &en_us::SETTINGS).is_empty());
+        assert!(search_settings("   ", &en_us::SETTINGS).is_empty());
+
+        let genie = search_settings("genie", &en_us::SETTINGS);
+        assert_eq!(genie[0].page, Page::DesktopDock);
+        assert_eq!(genie[0].control, Some(Control::Popup(Popup::Minimize)));
+
+        let clip = search_settings("clipboard", &en_us::SETTINGS);
+        assert_eq!(clip[0].page, Page::MenuBar);
+        assert_eq!(clip[0].control, Some(Control::SpotlightClipboardHistory));
+
+        let idioma = search_settings("idioma", &pt_br::SETTINGS);
+        assert_eq!(idioma[0].page, Page::General);
+        assert_eq!(idioma[0].control, Some(Control::Popup(Popup::Language)));
+
+        let musica = search_settings("música", &pt_br::SETTINGS);
+        assert!(musica.iter().any(|e| e.control == Some(Control::ToggleMediaHud)));
+
+        assert!(search_settings("zzzz_no_match_999", &en_us::SETTINGS).is_empty());
+    }
+}

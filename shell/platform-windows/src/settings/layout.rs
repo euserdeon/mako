@@ -1392,6 +1392,50 @@ impl Layout {
             .and_then(|row| row.page)
     }
 
+    /// Circular `×` clear button inside the right edge of the sidebar search capsule.
+    pub fn search_clear_rect(&self) -> RectF {
+        let s = self.scale;
+        let sz = (18.0 * s).round();
+        RectF::new(
+            self.search.right() - sz - (7.0 * s).round(),
+            (self.search.center_y() - sz * 0.5).round(),
+            sz,
+            sz,
+        )
+    }
+
+    /// Bounding rectangle for the `index`-th search result row inside the sidebar, or `None` if
+    /// compact or outside the sidebar's bottom edge.
+    pub fn search_result_rect(&self, index: usize) -> Option<RectF> {
+        if self.compact {
+            return None;
+        }
+        let s = self.scale;
+        let row_h = (40.0 * s).round();
+        let stride = row_h + (3.0 * s).round();
+        let y = self.search.bottom() + (12.0 * s).round() + index as f32 * stride;
+        if y + row_h > self.sidebar.bottom() - 6.0 * s {
+            return None;
+        }
+        Some(snap(RectF::new(
+            self.sidebar.x + 8.0 * s,
+            y,
+            (self.sidebar.width - 16.0 * s).max(1.0),
+            row_h,
+        )))
+    }
+
+    /// Hit-tests `count` search results inside the sidebar and returns the matching result index.
+    pub fn search_result_at(&self, count: usize, x: f32, y: f32) -> Option<usize> {
+        for index in 0..count {
+            let rect = self.search_result_rect(index)?;
+            if rect.contains(x, y) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
     /// The history button of the toolbar pill under the pointer.
     pub fn nav_at(&self, x: f32, y: f32) -> Option<NavButton> {
         if self.nav_back.contains(x, y) {
