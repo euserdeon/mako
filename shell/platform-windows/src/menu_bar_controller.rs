@@ -725,7 +725,7 @@ pub fn run_top_bar_item_session(
                         effect = TopBarEffect::LaunchTarget(target_str);
                         break;
                     }
-                    PanelOutcome::Closed => break,
+                    PanelOutcome::Closed | PanelOutcome::RemoveStack(_) => break,
                 }
             }
         }

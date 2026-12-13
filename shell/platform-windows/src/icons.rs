@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use shell_core::{IconBitmap, WindowId};
+use shell_core::{IconBitmap, StackDisplayAs, WindowId};
 use shell_ports::IconProvider;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -36,6 +36,10 @@ pub const WM_APP_ICON_READY: u32 = 0x8000 + 12;
 pub const TRASH_EMPTY_ICON_KEY: &str = "mako-trash-empty";
 /// Cache key for the procedural full Trash icon in `Win32IconProvider`.
 pub const TRASH_FULL_ICON_KEY: &str = "mako-trash-full";
+/// Cache key for the procedural Dock Stack folder icon in `Win32IconProvider`.
+pub const STACK_FOLDER_ICON_KEY: &str = "mako-stack-folder";
+/// Cache key for the procedural Dock Stack layered pile icon in `Win32IconProvider`.
+pub const STACK_PILE_ICON_KEY: &str = "mako-stack-pile";
 
 struct OwnedIcon(HICON);
 impl Drop for OwnedIcon {
@@ -220,6 +224,53 @@ impl Win32IconProvider {
             self.cache.insert(key.clone(), (mip, generation));
         }
         key
+    }
+
+    /// Synchronously ensures the procedural Retina icon for a Dock Stack (`Folder` or `Stack` mode).
+    ///
+    /// In `StackDisplayAs::Stack` mode, returns any cached per-stack composite key (`stack_id`) if
+    /// already populated, otherwise caches and returns the sculpted layered Stack pile icon.
+    pub fn ensure_stack_icon(
+        &mut self,
+        stack_id: &str,
+        display_as: StackDisplayAs,
+        desired_size: u32,
+    ) -> String {
+        match display_as {
+            StackDisplayAs::Folder => {
+                let key = STACK_FOLDER_ICON_KEY.to_string();
+                if !self.cache.contains_key(&key) {
+                    let raw = generate_mako_folder_icon(desired_size.max(128));
+                    let mip = downscale_area_premul(raw, 84);
+                    let generation = self.bump_gen();
+                    self.cache.insert(key.clone(), (mip, generation));
+                }
+                key
+            }
+            StackDisplayAs::Stack => {
+                let custom_key = stack_id.to_ascii_lowercase();
+                if self.cache.contains_key(&custom_key) {
+                    return custom_key;
+                }
+                let key = STACK_PILE_ICON_KEY.to_string();
+                if !self.cache.contains_key(&key) {
+                    let raw = generate_mako_stack_pile_icon(desired_size.max(128));
+                    let mip = downscale_area_premul(raw, 84);
+                    let generation = self.bump_gen();
+                    self.cache.insert(key.clone(), (mip, generation));
+                }
+                key
+            }
+        }
+    }
+
+    /// Installs or refreshes a dynamically generated icon (such as a Stack composite preview) with
+    /// a bumped generation counter so GPU textures update cleanly in-place.
+    pub fn set_custom_icon(&mut self, key: impl Into<String>, bitmap: IconBitmap) {
+        let key = key.into().to_ascii_lowercase();
+        let mip = downscale_area_premul(bitmap, 84);
+        let generation = self.bump_gen();
+        self.cache.insert(key, (mip, generation));
     }
 
     /// Synchronously ensures the icon for `app_id` is cached (used during initial startup so Frame #0
@@ -1010,6 +1061,329 @@ pub(crate) fn generate_mako_trash_icon(size: u32, full: bool) -> IconBitmap {
     IconBitmap::new(size, size, pixels)
 }
 
+#[inline]
+fn sd_rounded_box_2d(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r).max(0.0);
+    let qy = (py - cy).abs() - (hy - r).max(0.0);
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+#[inline]
+fn blend_premul_over_rgba(dst: &mut [f32; 4], r: f32, g: f32, b: f32, a: f32) {
+    let a = a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    dst[0] = r * a + dst[0] * inv;
+    dst[1] = g * a + dst[1] * inv;
+    dst[2] = b * a + dst[2] * inv;
+    dst[3] = a + dst[3] * inv;
+}
+
+/// Generates a crisp macOS-inspired sculpted translucent blue folder icon (`size × size` premul BGRA).
+pub fn generate_mako_folder_icon(size: u32) -> IconBitmap {
+    let size = size.clamp(48, 256);
+    let mut pixels = vec![0u32; (size * size) as usize];
+    let s = size as f32;
+    let inv_s = 1.0 / s;
+    let aa = 1.35 * inv_s;
+
+    for y in 0..size {
+        let ny = (y as f32 + 0.5) * inv_s;
+        for x in 0..size {
+            let nx = (x as f32 + 0.5) * inv_s;
+            let mut acc = [0.0_f32; 4];
+
+            let sh_d = sd_rounded_box_2d(nx, ny, 0.50, 0.875, 0.37, 0.045, 0.04);
+            let sh_a = (1.0 - (sh_d / 0.075).clamp(0.0, 1.0)).powi(2) * 0.24;
+            if sh_a > 1e-3 {
+                blend_premul_over_rgba(&mut acc, 0.04, 0.08, 0.16, sh_a);
+            }
+
+            let tab_d = sd_rounded_box_2d(nx, ny, 0.285, 0.235, 0.195, 0.085, 0.045);
+            let back_d = sd_rounded_box_2d(nx, ny, 0.50, 0.535, 0.41, 0.31, 0.085);
+            let rear_d = tab_d.min(back_d);
+            let rear_cov = (0.5 - rear_d / aa).clamp(0.0, 1.0);
+            if rear_cov > 1e-3 {
+                let vt = ((ny - 0.15) / 0.70).clamp(0.0, 1.0);
+                let r = 0.24 - 0.10 * vt;
+                let g = 0.62 - 0.18 * vt;
+                let b = 0.96 - 0.12 * vt;
+                blend_premul_over_rgba(&mut acc, r, g, b, rear_cov);
+            }
+
+            let sheet_d = sd_rounded_box_2d(nx, ny, 0.50, 0.315, 0.355, 0.055, 0.025);
+            let sheet_cov = (0.5 - sheet_d / aa).clamp(0.0, 1.0);
+            if sheet_cov > 1e-3 {
+                blend_premul_over_rgba(&mut acc, 0.94, 0.97, 1.0, sheet_cov * 0.86);
+            }
+
+            let front_d = sd_rounded_box_2d(nx, ny, 0.50, 0.585, 0.425, 0.275, 0.085);
+            let front_cov = (0.5 - front_d / aa).clamp(0.0, 1.0);
+            if front_cov > 1e-3 {
+                let vt = ((ny - 0.31) / 0.55).clamp(0.0, 1.0);
+                let sheen = (-((ny - 0.335) / 0.06).powi(2)).exp() * 0.20;
+                let rim = (1.0 - (-front_d / (aa * 2.2)).clamp(0.0, 1.0)) * 0.11;
+                let r = (0.34 - 0.19 * vt + sheen - rim * 0.7).clamp(0.0, 1.0);
+                let g = (0.76 - 0.24 * vt + sheen - rim * 0.5).clamp(0.0, 1.0);
+                let b = (0.99 - 0.08 * vt + sheen * 0.4 - rim * 0.2).clamp(0.0, 1.0);
+                blend_premul_over_rgba(&mut acc, r, g, b, front_cov * 0.98);
+            }
+
+            if acc[3] > 1e-4 {
+                let a = (acc[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                let r = (acc[0].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                let g = (acc[1].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                let b = (acc[2].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                pixels[(y * size + x) as usize] =
+                    (a.min(255) << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
+            }
+        }
+    }
+
+    IconBitmap::new(size, size, pixels)
+}
+
+/// Generates a layered macOS-style Stack pile icon (3 fanned cards over a folder base).
+pub fn generate_mako_stack_pile_icon(size: u32) -> IconBitmap {
+    let size = size.clamp(48, 256);
+    let mut pixels = vec![0u32; (size * size) as usize];
+    let s = size as f32;
+    let inv_s = 1.0 / s;
+    let aa = 1.35 * inv_s;
+
+    struct CardSpec {
+        cx: f32,
+        cy: f32,
+        hx: f32,
+        hy: f32,
+        angle: f32,
+        top: [f32; 3],
+        bot: [f32; 3],
+    }
+    let cards = [
+        CardSpec {
+            cx: 0.42,
+            cy: 0.43,
+            hx: 0.27,
+            hy: 0.30,
+            angle: -0.14,
+            top: [0.80, 0.88, 0.97],
+            bot: [0.64, 0.75, 0.90],
+        },
+        CardSpec {
+            cx: 0.58,
+            cy: 0.46,
+            hx: 0.27,
+            hy: 0.30,
+            angle: 0.12,
+            top: [0.92, 0.95, 0.99],
+            bot: [0.78, 0.85, 0.94],
+        },
+        CardSpec {
+            cx: 0.50,
+            cy: 0.56,
+            hx: 0.33,
+            hy: 0.30,
+            angle: 0.0,
+            top: [0.36, 0.78, 0.99],
+            bot: [0.16, 0.52, 0.92],
+        },
+    ];
+
+    for y in 0..size {
+        let ny = (y as f32 + 0.5) * inv_s;
+        for x in 0..size {
+            let nx = (x as f32 + 0.5) * inv_s;
+            let mut acc = [0.0_f32; 4];
+
+            let sh_d = sd_rounded_box_2d(nx, ny, 0.50, 0.89, 0.34, 0.04, 0.035);
+            let sh_a = (1.0 - (sh_d / 0.075).clamp(0.0, 1.0)).powi(2) * 0.24;
+            if sh_a > 1e-3 {
+                blend_premul_over_rgba(&mut acc, 0.04, 0.08, 0.16, sh_a);
+            }
+
+            for (idx, card) in cards.iter().enumerate() {
+                let CardSpec {
+                    cx,
+                    cy,
+                    hx,
+                    hy,
+                    angle,
+                    top,
+                    bot,
+                } = *card;
+                let dx = nx - cx;
+                let dy = ny - cy;
+                let (sa, ca) = angle.sin_cos();
+                let lx = dx * ca + dy * sa;
+                let ly = -dx * sa + dy * ca;
+                let d = sd_rounded_box_2d(lx, ly, 0.0, 0.0, hx, hy, 0.07);
+                if idx > 0 {
+                    let sd = sd_rounded_box_2d(lx, ly - 0.025, 0.0, 0.0, hx, hy, 0.07);
+                    let sa_sh = (1.0 - (sd / 0.05).clamp(0.0, 1.0)).powi(2) * 0.18;
+                    if sa_sh > 1e-3 && d > 0.0 {
+                        blend_premul_over_rgba(&mut acc, 0.05, 0.10, 0.20, sa_sh);
+                    }
+                }
+                let cov = (0.5 - d / aa).clamp(0.0, 1.0);
+                if cov > 1e-3 {
+                    let vt = ((ly + hy) / (2.0 * hy)).clamp(0.0, 1.0);
+                    let rim = (1.0 - (-d / (aa * 2.0)).clamp(0.0, 1.0)) * 0.14;
+                    let mut r = top[0] + (bot[0] - top[0]) * vt;
+                    let mut g = top[1] + (bot[1] - top[1]) * vt;
+                    let mut b = top[2] + (bot[2] - top[2]) * vt;
+                    if idx < 2 && lx.abs() < hx * 0.65 && ly > -hy * 0.55 && ly < hy * 0.35 {
+                        let band = ((ly + hy * 0.55) * 16.0).fract();
+                        if band < 0.26 {
+                            r *= 0.84;
+                            g *= 0.87;
+                            b *= 0.92;
+                        }
+                    } else if idx == 2 {
+                        let sheen = (-((ly + hy * 0.82) / 0.07).powi(2)).exp() * 0.20;
+                        r = (r + sheen).min(1.0);
+                        g = (g + sheen).min(1.0);
+                        b = (b + sheen * 0.4).min(1.0);
+                    }
+                    let r = (r - rim * 0.45).clamp(0.0, 1.0);
+                    let g = (g - rim * 0.40).clamp(0.0, 1.0);
+                    let b = (b - rim * 0.25).clamp(0.0, 1.0);
+                    blend_premul_over_rgba(&mut acc, r, g, b, cov);
+                }
+            }
+
+            if acc[3] > 1e-4 {
+                let a = (acc[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                let r = (acc[0].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                let g = (acc[1].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                let b = (acc[2].clamp(0.0, acc[3]) * 255.0 + 0.5) as u32;
+                pixels[(y * size + x) as usize] =
+                    (a.min(255) << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
+            }
+        }
+    }
+
+    IconBitmap::new(size, size, pixels)
+}
+
+/// Composites up to 3 top item icons into a crisp macOS-style layered Stack pile icon.
+/// Falls back to [`generate_mako_stack_pile_icon`] when `top_icons` is empty.
+pub fn build_stack_composite_icon(top_icons: &[IconBitmap], size: u32) -> IconBitmap {
+    let valid: Vec<&IconBitmap> = top_icons.iter().filter(|b| b.is_valid()).take(3).collect();
+    if valid.is_empty() {
+        return generate_mako_stack_pile_icon(size);
+    }
+    let size = size.clamp(48, 256);
+    let mut dst = vec![0u32; (size * size) as usize];
+    let s = size as f32;
+
+    let layouts: [(f32, f32, f32); 3] = match valid.len() {
+        1 => [(0.50, 0.52, 0.78), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)],
+        2 => [(0.45, 0.44, 0.66), (0.55, 0.57, 0.72), (0.0, 0.0, 0.0)],
+        _ => [(0.42, 0.39, 0.58), (0.58, 0.46, 0.64), (0.50, 0.59, 0.72)],
+    };
+
+    for (draw_idx, bmp) in valid.iter().rev().enumerate() {
+        let (cx, cy, frac) = layouts[draw_idx];
+        let side = (s * frac).round().max(16.0) as u32;
+        let scaled = downscale_area_premul((*bmp).clone(), side);
+        let ox = (cx * s - side as f32 * 0.5).round() as i32;
+        let oy = (cy * s - side as f32 * 0.5).round() as i32;
+
+        for sy in 0..side as i32 {
+            let dy = oy + sy + 2;
+            if dy < 0 || dy >= size as i32 {
+                continue;
+            }
+            for sx in 0..side as i32 {
+                let dx = ox + sx;
+                if dx < 0 || dx >= size as i32 {
+                    continue;
+                }
+                let src = scaled.bgra_premul[(sy as u32 * side + sx as u32) as usize];
+                let sa = (src >> 24) & 0xFF;
+                if sa < 24 {
+                    continue;
+                }
+                let sh_a = (sa * 52) >> 8;
+                let inv = 255 - sh_a;
+                let p = &mut dst[(dy as u32 * size + dx as u32) as usize];
+                let da = (*p >> 24) & 0xFF;
+                let dr = (*p >> 16) & 0xFF;
+                let dg = (*p >> 8) & 0xFF;
+                let db = *p & 0xFF;
+                let oa = (sh_a + ((da * inv) >> 8)).min(255);
+                let or = ((dr * inv) >> 8).min(oa);
+                let og = ((dg * inv) >> 8).min(oa);
+                let ob = ((db * inv) >> 8).min(oa);
+                *p = (oa << 24) | (or << 16) | (og << 8) | ob;
+            }
+        }
+
+        for sy in 0..side as i32 {
+            let dy = oy + sy;
+            if dy < 0 || dy >= size as i32 {
+                continue;
+            }
+            for sx in 0..side as i32 {
+                let dx = ox + sx;
+                if dx < 0 || dx >= size as i32 {
+                    continue;
+                }
+                let src = scaled.bgra_premul[(sy as u32 * side + sx as u32) as usize];
+                let sa = (src >> 24) & 0xFF;
+                if sa == 0 {
+                    continue;
+                }
+                let inv = 255 - sa;
+                let p = &mut dst[(dy as u32 * size + dx as u32) as usize];
+                let da = (*p >> 24) & 0xFF;
+                let dr = (*p >> 16) & 0xFF;
+                let dg = (*p >> 8) & 0xFF;
+                let db = *p & 0xFF;
+                let sr = (src >> 16) & 0xFF;
+                let sg = (src >> 8) & 0xFF;
+                let sb = src & 0xFF;
+                let oa = (sa + ((da * inv) >> 8)).min(255);
+                let or = (sr + ((dr * inv) >> 8)).min(oa);
+                let og = (sg + ((dg * inv) >> 8)).min(oa);
+                let ob = (sb + ((db * inv) >> 8)).min(oa);
+                *p = (oa << 24) | (or << 16) | (og << 8) | ob;
+            }
+        }
+    }
+
+    IconBitmap::new(size, size, dst)
+}
+
+/// Extracts a high-DPI premultiplied BGRA icon/thumbnail for a file or folder (for Stack popovers
+/// and Stack Dock preview composites). Intended for background COM STA worker threads.
+pub fn extract_path_icon_bitmap(path: &Path, is_dir: bool, size: u32) -> IconBitmap {
+    let target = size.clamp(24, 128);
+    if is_dir {
+        return downscale_area_premul(generate_mako_folder_icon(target.max(96)), target);
+    }
+    let path_str = path.to_string_lossy();
+    let wide = to_wide_null(&path_str);
+    if let Ok(factory) = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide.as_ptr()), None)
+    } {
+        let side = target.max(64) as i32;
+        let sz = SIZE { cx: side, cy: side };
+        if let Ok(hbmp) = unsafe { factory.GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK) }
+            && let Some(bmp) = crate::finder_fs::hbitmap_to_icon_bitmap(hbmp)
+        {
+            return downscale_area_premul(bmp, target);
+        }
+    }
+    if let Some(bmp) = extract_high_res_icon_from_exec(&path_str) {
+        return downscale_area_premul(bmp, target);
+    }
+    let label = path.extension().and_then(|e| e.to_str()).unwrap_or("file");
+    downscale_area_premul(generate_monogram_icon(label, target.max(64)), target)
+}
+
 /// Crisp high-res Apple-free squircle fallback badge when an app exposes no Win32 icon.
 fn generate_monogram_icon(label: &str, size: u32) -> IconBitmap {
     let size = size.clamp(48, 256);
@@ -1178,6 +1552,45 @@ mod tests {
             .filter(|(a, b)| a != b)
             .count();
         assert!(diff_px > 250, "empty and full trash icons must differ clearly: {diff_px}");
+    }
+
+    #[test]
+    fn procedural_stack_folder_pile_and_composite_icons_are_valid_and_distinct() {
+        let mut provider = Win32IconProvider::new();
+        let folder_key = provider.ensure_stack_icon("stack:dl", StackDisplayAs::Folder, 128);
+        let pile_key = provider.ensure_stack_icon("stack:dl", StackDisplayAs::Stack, 128);
+        assert_eq!(folder_key, STACK_FOLDER_ICON_KEY);
+        assert_eq!(pile_key, STACK_PILE_ICON_KEY);
+
+        let folder = provider.get_cached(&folder_key).expect("folder icon");
+        let pile = provider.get_cached(&pile_key).expect("pile icon");
+        assert!(folder.is_valid() && pile.is_valid());
+        assert_eq!((folder.width, folder.height), (84, 84));
+        assert_eq!((pile.width, pile.height), (84, 84));
+        assert_eq!(folder.bgra_premul[0], 0);
+        assert_eq!(pile.bgra_premul[0], 0);
+
+        let diff_px = folder
+            .bgra_premul
+            .iter()
+            .zip(&pile.bgra_premul)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_px > 300,
+            "folder and stack pile icons should differ: {diff_px}"
+        );
+
+        let composite = build_stack_composite_icon(&[folder.clone(), pile.clone()], 84);
+        assert!(composite.is_valid());
+        assert_eq!((composite.width, composite.height), (84, 84));
+        assert!(composite.bgra_premul.iter().any(|&p| (p >> 24) > 200));
+
+        provider.set_custom_icon("stack:dl", composite);
+        assert_eq!(
+            provider.ensure_stack_icon("stack:dl", StackDisplayAs::Stack, 128),
+            "stack:dl"
+        );
     }
 
     #[test]

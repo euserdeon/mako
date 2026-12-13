@@ -28,9 +28,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS, VK_CONTROL,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_F10, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS, VK_BROWSER_BACK,
+    VK_BROWSER_FORWARD, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_F10, VK_HOME, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -41,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -83,7 +83,11 @@ use crate::system_tray::{
 };
 use crate::ui_text::{self, Align, TextStyle};
 
-/// Result returned by top-bar popover panels (supporting live menu scrubbing & theme/pref updates).
+#[path = "stack_panel.rs"]
+mod stack_panel;
+pub use stack_panel::show_stack_panel;
+
+/// Result returned by top-bar and Dock popover panels (supporting live menu scrubbing & actions).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PanelOutcome {
     Closed,
@@ -91,6 +95,7 @@ pub enum PanelOutcome {
     NavigateHorizontal(i32),
     OpenFinderFolder(String),
     LaunchApp(String),
+    RemoveStack(String),
 }
 
 /// Live app entry displayed in the Force Quit modal.
@@ -943,6 +948,12 @@ trait GlassPanelController {
     fn size_dip(&self) -> (f32, f32);
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>);
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction;
+    fn on_release(&mut self, _lx: f32, _ly: f32) -> PanelAction {
+        PanelAction::None
+    }
+    fn on_navigate_history(&mut self, _delta: i32) -> PanelAction {
+        PanelAction::None
+    }
     fn on_right_click(&mut self, _lx: f32, _ly: f32) -> PanelAction {
         PanelAction::None
     }
@@ -1692,9 +1703,42 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_LBUTTONUP => {
             if rt.dragging {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let lx = x - rt.cap_x;
+                let ly = y - rt.cap_y;
                 rt.dragging = false;
                 rt.controller.on_drag_end();
-                rt.redraw();
+                match rt.controller.on_release(lx, ly) {
+                    PanelAction::None => rt.redraw(),
+                    PanelAction::Redraw => rt.redraw(),
+                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
+                    PanelAction::Close(outcome) => {
+                        rt.outcome = outcome;
+                        rt.done.store(true, Ordering::Release);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_XBUTTONDOWN => {
+            let btn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let delta = match btn {
+                1 => -1,
+                2 => 1,
+                _ => 0,
+            };
+            if delta != 0 {
+                match rt.controller.on_navigate_history(delta) {
+                    PanelAction::None => {}
+                    PanelAction::Redraw => rt.redraw(),
+                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
+                    PanelAction::Close(outcome) => {
+                        rt.outcome = outcome;
+                        rt.done.store(true, Ordering::Release);
+                    }
+                }
+                return LRESULT(1);
             }
             return LRESULT(0);
         }
@@ -1720,14 +1764,61 @@ unsafe extern "system" fn panel_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
+            if rt.dragging {
+                return LRESULT(0);
+            }
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
             if rt.controller.on_wheel(delta * 3.0) {
                 rt.redraw();
             }
             return LRESULT(0);
         }
+        WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
+                let delta = if vk == VK_LEFT.0 { -1 } else { 1 };
+                match rt.controller.on_navigate_history(delta) {
+                    PanelAction::None => {}
+                    PanelAction::Redraw => rt.redraw(),
+                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
+                    PanelAction::Close(outcome) => {
+                        rt.outcome = outcome;
+                        rt.done.store(true, Ordering::Release);
+                    }
+                }
+                return LRESULT(0);
+            }
+            // Let system keys (Alt+F4, Alt+Space) keep their OS defaults.
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
+            if vk == VK_BROWSER_BACK.0 || vk == VK_BROWSER_FORWARD.0 {
+                let delta = if vk == VK_BROWSER_BACK.0 { -1 } else { 1 };
+                match rt.controller.on_navigate_history(delta) {
+                    PanelAction::None => {}
+                    PanelAction::Redraw => rt.redraw(),
+                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
+                    PanelAction::Close(outcome) => {
+                        rt.outcome = outcome;
+                        rt.done.store(true, Ordering::Release);
+                    }
+                }
+                return LRESULT(0);
+            }
+            let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+            if ctrl_down && (vk == VK_OEM_4.0 || vk == VK_OEM_6.0) {
+                let delta = if vk == VK_OEM_4.0 { -1 } else { 1 };
+                match rt.controller.on_navigate_history(delta) {
+                    PanelAction::None => {}
+                    PanelAction::Redraw => rt.redraw(),
+                    PanelAction::SetTheme(mode) => rt.set_theme(mode),
+                    PanelAction::Close(outcome) => {
+                        rt.outcome = outcome;
+                        rt.done.store(true, Ordering::Release);
+                    }
+                }
+                return LRESULT(0);
+            }
             if rt.controller.supports_scrub()
                 && !rt.scrub_targets.is_empty()
                 && (vk == VK_LEFT.0 || vk == VK_RIGHT.0)

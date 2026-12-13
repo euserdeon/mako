@@ -10,6 +10,7 @@ pub mod error;
 pub mod i18n;
 pub mod menu_bar;
 pub mod policy;
+pub mod stack;
 pub mod theme;
 pub mod tray_filter;
 pub mod window;
@@ -42,6 +43,11 @@ pub use menu_bar::{
     select_pinned_tray_items,
 };
 pub use policy::should_show_in_dock;
+pub use stack::{
+    EffectiveStackView, PinnedStack, StackDisplayAs, StackEntry, StackHistoryEntry, StackNavState,
+    StackSortBy, StackViewMode, folder_display_name, format_stack_file_size, normalize_folder_path,
+    sort_stack_entries, stack_id_for_path,
+};
 pub use theme::{DockTheme, DockThemeMode};
 pub use window::{
     IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo, display_name_from_exe,
