@@ -294,6 +294,8 @@ catalog! {
         system_hud_hint,
         window_switcher,
         window_switcher_hint,
+        window_tiling,
+        window_tiling_hint,
         // Menu Bar pane.
         show_menu_bar,
         show_menu_bar_hint,

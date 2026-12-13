@@ -735,6 +735,9 @@ impl SettingsApp {
             Control::ToggleWindowSwitcher => {
                 appearance.dock.show_window_switcher = !appearance.dock.show_window_switcher;
             }
+            Control::ToggleWindowTiling => {
+                appearance.dock.show_window_tiling = !appearance.dock.show_window_tiling;
+            }
             Control::DockHide(mode) => appearance.dock.hide_mode = mode,
             Control::DockDisplays(displays) => appearance.dock.displays = displays,
             Control::DockApps(scope) => appearance.dock.apps_scope = scope,
@@ -2367,6 +2370,7 @@ mod tests {
         run_and_check(&mut app, "initial");
         assert!(app.view.appearance.dock.show_system_hud);
         assert!(app.view.appearance.dock.show_window_switcher);
+        assert!(app.view.appearance.dock.show_window_tiling);
 
         app.activate(Control::ToggleSystemHud);
         assert!(!app.view.appearance.dock.show_system_hud);
@@ -2380,6 +2384,13 @@ mod tests {
         assert!(app.needs_frame(false));
         let share = run_and_check(&mut app, "toggle window switcher");
         assert!(share < 0.25, "toggling switcher drew {share} of the window");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        app.activate(Control::ToggleWindowTiling);
+        assert!(!app.view.appearance.dock.show_window_tiling);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle window tiling");
+        assert!(share < 0.25, "toggling tiling drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
     }
 

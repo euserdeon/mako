@@ -194,6 +194,8 @@ pub(super) enum Control {
     ToggleSystemHud,
     /// Desktop & Dock → `Window Switcher (Alt+Tab)`.
     ToggleWindowSwitcher,
+    /// Desktop & Dock → `Window tiling shortcuts`.
+    ToggleWindowTiling,
     /// The button that opens a row's list. The choices in it are controls of their own.
     Popup(Popup),
     Minimize(MinimizeEffect),
@@ -255,6 +257,7 @@ impl Control {
             Self::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
             Self::ToggleSystemHud => (dock.show_system_hud, false),
             Self::ToggleWindowSwitcher => (dock.show_window_switcher, false),
+            Self::ToggleWindowTiling => (dock.show_window_tiling, false),
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
             Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
@@ -984,6 +987,11 @@ impl Layout {
                     t.window_switcher,
                     t.window_switcher_hint,
                 ),
+                (
+                    Control::ToggleWindowTiling,
+                    t.window_tiling,
+                    t.window_tiling_hint,
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -1696,6 +1704,7 @@ mod tests {
                 Control::ToggleTopScale,
                 Control::ToggleSystemHud,
                 Control::ToggleWindowSwitcher,
+                Control::ToggleWindowTiling,
             ] {
                 assert!(controls.contains(&wanted), "{wanted:?} is interactive");
             }
@@ -2020,7 +2029,11 @@ mod tests {
             Control::ToggleWindowSwitcher.toggle_state(&appearance),
             Some((true, false))
         );
-        // Turning off window animations does not dim the HUD or Window Switcher toggles.
+        assert_eq!(
+            Control::ToggleWindowTiling.toggle_state(&appearance),
+            Some((true, false))
+        );
+        // Turning off window animations does not dim the HUD, Switcher, or Tiling toggles.
         appearance.animations.enabled = false;
         assert_eq!(
             Control::ToggleTopScale.toggle_state(&appearance),
@@ -2034,14 +2047,23 @@ mod tests {
             Control::ToggleWindowSwitcher.toggle_state(&appearance),
             Some((true, false))
         );
+        assert_eq!(
+            Control::ToggleWindowTiling.toggle_state(&appearance),
+            Some((true, false))
+        );
         appearance.dock.show_system_hud = false;
         appearance.dock.show_window_switcher = false;
+        appearance.dock.show_window_tiling = false;
         assert_eq!(
             Control::ToggleSystemHud.toggle_state(&appearance),
             Some((false, false))
         );
         assert_eq!(
             Control::ToggleWindowSwitcher.toggle_state(&appearance),
+            Some((false, false))
+        );
+        assert_eq!(
+            Control::ToggleWindowTiling.toggle_state(&appearance),
             Some((false, false))
         );
     }

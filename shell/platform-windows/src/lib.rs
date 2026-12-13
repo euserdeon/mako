@@ -92,6 +92,8 @@ pub mod system_status;
 pub mod system_tray;
 #[cfg(windows)]
 pub mod taskbar;
+#[cfg(windows)]
+pub mod tiling;
 #[cfg(all(test, windows))]
 mod finder_snapshot;
 #[cfg(all(test, windows))]
@@ -231,6 +233,11 @@ pub use system_tray::{
 pub use taskbar::{
     TaskbarEnforceHandle, TaskbarReplacementGuard, is_autostart_enabled,
     restore_leftover_taskbar_state, set_autostart_enabled, shutdown_recovery_watchdog,
+};
+#[cfg(windows)]
+pub use tiling::{
+    TILING_HOTKEY_BASE, TilingHotkeysGuard, execute_tile_action, show_tile_preview,
+    tile_action_from_hotkey_id,
 };
 #[cfg(windows)]
 pub use tracker::{

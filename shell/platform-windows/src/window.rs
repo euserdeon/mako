@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use shell_core::{
     DockTheme, DockThemeMode, Language, PinnedStack, ScreenRect, StackDisplayAs, StackSortBy,
-    StackViewMode, TopBarItemId, WindowId, ui_strings,
+    StackViewMode, TileAction, TopBarItemId, WindowId, ui_strings,
 };
 use shell_ports::PortError;
 use shell_ui::DRAG_THRESHOLD_PX;
@@ -72,6 +72,7 @@ use crate::menu_bar_window::{
 };
 use crate::recycle_bin::{WM_APP_TRASH_NOTIFY, WM_APP_TRASH_READY};
 use crate::system_status::WM_APP_STATUS_READY;
+use crate::tiling::tile_action_from_hotkey_id;
 use crate::tracker::{
     WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOWS_READY,
 };
@@ -189,6 +190,8 @@ pub enum DockWindowEvent {
     WindowAttention(WindowId),
     EmergencyExitHotkey,
     SpotlightHotkey,
+    /// Global `Ctrl+Alt+...` window tiling shortcut triggered via `WM_HOTKEY`.
+    TilingHotkey(TileAction),
     ClockMinuteTick,
     MenuBarStatusTick,
     SystemStatusReady,
@@ -2845,12 +2848,16 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_HOTKEY => {
-            if wparam.0 as i32 == EMERGENCY_HOTKEY_ID {
+            let id = wparam.0 as i32;
+            if id == EMERGENCY_HOTKEY_ID {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::EmergencyExitHotkey);
-            } else if wparam.0 as i32 == SPOTLIGHT_HOTKEY_ID {
+            } else if id == SPOTLIGHT_HOTKEY_ID {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::SpotlightHotkey);
+            } else if let Some(action) = tile_action_from_hotkey_id(id) {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::TilingHotkey(action));
             }
             return LRESULT(0);
         }

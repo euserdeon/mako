@@ -490,6 +490,9 @@ pub struct DockPreferences {
     /// Replace Windows `Alt+Tab` with the Liquid Glass Window Switcher.
     #[serde(default = "default_true")]
     pub show_window_switcher: bool,
+    /// Enable global `Ctrl+Alt` window tiling shortcuts and glass snap preview.
+    #[serde(default = "default_true")]
+    pub show_window_tiling: bool,
 }
 
 impl DockPreferences {
@@ -559,6 +562,7 @@ impl Default for DockPreferences {
             reveal_delay_ms: 0,
             show_system_hud: true,
             show_window_switcher: true,
+            show_window_tiling: true,
         }
     }
 }

@@ -34,16 +34,16 @@ mod windows_app {
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
         GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MonitorEntry, PanelOutcome,
         SingleInstanceGuard, SpotlightHotkeyGuard, SwitcherAction, SystemHudService,
-        SystemStatusWorker, TaskbarReplacementGuard,
+        SystemStatusWorker, TaskbarReplacementGuard, TilingHotkeysGuard,
         TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
         WindowAnimator, WindowShadowGuard, WindowSwitcherService, WindowTopSettleAnimator, all_monitors_metrics,
         default_downloads_folder, display_metrics, display_rect_of_window, displays,
-        displays_changed, enable_per_monitor_v2, end_process_after, is_active_window,
+        displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
         is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
         resolve_active_app, restore_leftover_taskbar_state, run_probe_dwm_visual,
-        set_autostart_enabled, shell_diag, shutdown_recovery_watchdog,
+        set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
         spawn_move_paths_to_trash, spawn_notify_calendar, spawn_notify_finder_language,
         spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_recycle_bin,
@@ -58,7 +58,8 @@ mod windows_app {
         DockHideMode, DockModel, DockSlide, DockTheme, DockThemeMode, DockUtilityKind,
         DockVisibility, GlassMode, IconBitmap, InterfaceTheme, Language, MAX_PINNED_TRAY_BAR_ICONS,
         MenuBarConfig,
-        MonitorMetrics, NetworkStatus, PinnedApp, PinnedStack, PowerMode, ScreenRect, TopBarItemId,
+        MonitorMetrics, NetworkStatus, PinnedApp, PinnedStack, PowerMode, ScreenRect, TileHistory,
+        TopBarItemId,
         TopBarSystemItem, TrayIconEntry, VisibilityInput, WindowId, WindowInfo, dock_anchor,
         select_pinned_tray_items, ui_strings,
     };
@@ -505,6 +506,10 @@ mod windows_app {
         switcher: Option<WindowSwitcherService>,
         /// Actions emitted by the Window Switcher thread for the Dock's Genie/focus pipeline.
         switcher_actions: Receiver<SwitcherAction>,
+        /// Global `Ctrl+Alt+...` window tiling hotkeys (RAII, unregistered live when disabled).
+        tiling_hotkeys: Option<TilingHotkeysGuard>,
+        /// Pre-tile bounds history for `TileAction::Restore`.
+        tile_history: TileHistory,
         /// Event-driven off-thread Windows Recycle Bin monitor (`0%` idle CPU).
         trash_monitor: Option<AsyncTrashMonitor>,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
@@ -2350,6 +2355,13 @@ mod windows_app {
                 {
                     switcher.set_enabled(appearance.dock.show_window_switcher);
                 }
+                if previous_dock.show_window_tiling != appearance.dock.show_window_tiling {
+                    main.tiling_hotkeys = if appearance.dock.show_window_tiling {
+                        Some(TilingHotkeysGuard::register(window.hwnd()))
+                    } else {
+                        None
+                    };
+                }
                 main.menu_styler.set_dark_mode(now_dark);
                 for other in &main.others {
                     other.tell(DockNote::Appearance {
@@ -3873,6 +3885,22 @@ mod windows_app {
                     self.pending_modal = Some(DeferredTopBarModal::Spotlight);
                     window.queue_top_bar_modal();
                 }
+                DockWindowEvent::TilingHotkey(action) => {
+                    if self.appearance.dock.show_window_tiling {
+                        let shell_pid = self.shell_pid;
+                        let monitors = all_monitors_metrics();
+                        if let DockRole::Main(main) = &mut self.role
+                            && let Some(target) = execute_tile_action(
+                                action,
+                                &monitors,
+                                &mut main.tile_history,
+                                shell_pid,
+                            )
+                        {
+                            show_tile_preview(target, &self.theme);
+                        }
+                    }
+                }
                 DockWindowEvent::IconsReady => {
                     if self.icons.drain_ready(&self.icon_keys) {
                         self.render_and_present(window);
@@ -4347,6 +4375,11 @@ mod windows_app {
                 window.ipc_wake_handle(),
             ),
             switcher_actions,
+            tiling_hotkeys: appearance
+                .dock
+                .show_window_tiling
+                .then(|| TilingHotkeysGuard::register(window.hwnd())),
+            tile_history: TileHistory::default(),
             trash_monitor,
             win_hooks,
             window_sync,

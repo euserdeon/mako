@@ -497,6 +497,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     system_hud_hint: "Liquid Glass indicator when adjusting volume, mute, or brightness",
     window_switcher: "Window Switcher (Alt+Tab)",
     window_switcher_hint: "Liquid Glass app switcher with Q to close and H to hide",
+    window_tiling: "Window Tiling shortcuts (Ctrl+Alt)",
+    window_tiling_hint: "Snap windows to halves, thirds, quarters, or across displays with glass preview",
     // Menu Bar pane.
     show_menu_bar: "Show menu bar",
     show_menu_bar_hint: "App menus, status and Control Center along the top of the screen",
