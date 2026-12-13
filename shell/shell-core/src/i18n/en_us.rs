@@ -107,6 +107,9 @@ pub const SHELL: UiStrings = UiStrings {
 
     search_placeholder: "Search apps, files, events, or run actions…",
     search_calculator: "Calculator",
+    search_converter: "Converter",
+    search_currency_approx: "Currency (approx.)",
+    search_open_window: "Open Window",
     search_apps: "Applications",
     search_folders: "Folders",
     search_recent: "Recents",

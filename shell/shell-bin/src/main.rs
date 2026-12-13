@@ -61,9 +61,11 @@ mod windows_app {
         DockUtilityKind,
         DockVisibility, GlassMode, IconBitmap, InterfaceTheme, Language, MAX_PINNED_TRAY_BAR_ICONS,
         MenuBarConfig,
-        MonitorMetrics, NetworkStatus, PinnedApp, PinnedStack, PowerMode, ScreenRect, TileHistory,
+        MonitorMetrics, NetworkStatus, PinnedApp, PinnedStack, PowerMode, ScreenRect,
+        SpotlightItem, TileHistory,
         TopBarItemId,
-        TopBarSystemItem, TrayIconEntry, VisibilityInput, WindowId, WindowInfo, dock_anchor_for,
+        TopBarSystemItem, TrayIconEntry, VisibilityInput, WindowId, WindowInfo,
+        build_open_window_spotlight_items, dock_anchor_for,
         select_pinned_tray_items, ui_strings,
     };
     use shell_ipc::{
@@ -4501,7 +4503,7 @@ mod windows_app {
                             is_primary: true,
                             hmon_raw: 0,
                         });
-                    let spotlight_catalog = worker.spotlight_catalog();
+                    let spotlight_catalog = self.merged_spotlight_catalog(worker, lang);
                     worker.request_spotlight_refresh(self.model.pinned().to_vec(), lang);
                     Some(TopBarModalJob::Spotlight {
                         monitor,
@@ -4537,7 +4539,7 @@ mod windows_app {
                     }
                     let (battery, network) = worker.battery_and_network();
                     let control_center = scope.control_center.then(|| worker.control_center());
-                    let spotlight_catalog = worker.spotlight_catalog();
+                    let spotlight_catalog = self.merged_spotlight_catalog(worker, lang);
                     Some(TopBarModalJob::BarItem(Box::new(BarItemJob {
                         monitor_idx,
                         initial_item: item_id,
@@ -4576,6 +4578,25 @@ mod windows_app {
             if self.top_bar.any_animating() {
                 self.wake_bar_animation(window);
             }
+        }
+    }
+
+    impl DockApp {
+        fn merged_spotlight_catalog(
+            &self,
+            worker: &SystemStatusWorker,
+            lang: Language,
+        ) -> Arc<[SpotlightItem]> {
+            let base = worker.spotlight_catalog();
+            let open_windows =
+                build_open_window_spotlight_items(self.windows.as_ref(), self.shell_pid, lang);
+            if open_windows.is_empty() {
+                return base;
+            }
+            let mut merged = Vec::with_capacity(open_windows.len() + base.len());
+            merged.extend(open_windows);
+            merged.extend(base.iter().cloned());
+            Arc::from(merged)
         }
     }
 

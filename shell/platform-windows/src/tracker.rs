@@ -728,7 +728,7 @@ fn is_foreground_for(hwnd: HWND, target_pid: u32) -> bool {
 /// Restores `id` if minimized and brings it to the foreground. Works both when the shell already
 /// owns the foreground (Dock click) and when triggered from a non-activating overlay such as the
 /// Liquid Glass `Alt+Tab` Window Switcher (`AttachThreadInput` + `SwitchToThisWindow` fallback).
-fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
+pub(crate) fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
     let hwnd = HWND(id.0 as *mut c_void);
     let mut pid: u32 = 0;
     // SAFETY: Window queries and state changes on a detached worker thread; none of these calls
