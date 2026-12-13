@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use shell_core::{
     ActiveAppInfo, BatteryStatus, ControlCenterState, DockTheme, DockThemeMode, InterfaceTheme,
-    Language, MAX_PINNED_TRAY_BAR_ICONS, MenuBarConfig, NetworkStatus, PinnedApp, SettingsPage,
-    SpotlightAction, SpotlightItem, TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry,
-    WindowId, WindowInfo, display_name_from_exe, normalize_app_id, should_show_in_dock, ui_strings,
+    Language, MAX_PINNED_TRAY_BAR_ICONS, MediaPlaybackState, MenuBarConfig, NetworkStatus,
+    PinnedApp, SettingsPage, SpotlightAction, SpotlightItem, TopBarItemId, TopBarMenuKind,
+    TopBarSystemItem, TrayIconEntry, WindowId, WindowInfo, display_name_from_exe, normalize_app_id,
+    should_show_in_dock, ui_strings,
 };
 use shell_ipc::{CalendarMessage, DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
@@ -37,16 +38,16 @@ use crate::glass_panels::{
     ForceQuitAppEntry, PanelOutcome, show_about_mako_dialog, show_battery_panel,
     show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel,
     show_force_quit_dialog, show_info_card_dialog, show_live_agenda_timer_panel,
-    show_network_panel, show_spotlight_search, show_tray_panel,
+    show_network_panel, show_now_playing_panel, show_spotlight_search, show_tray_panel,
 };
 use crate::menu_bar_window::BarScrubTarget;
 use crate::system_tray::{TrayAction, invoke_tray_icon, query_tray_icons};
 use crate::system_status::{
-    WindowSnapMode, bring_app_windows_to_front, focus_window_id, hide_app_windows,
+    MediaCommand, WindowSnapMode, bring_app_windows_to_front, focus_window_id, hide_app_windows,
     hide_other_apps, lock_workstation, minimize_window_id, open_shell_target,
     query_battery_status_fast, query_dnd_enabled, query_system_info, quit_app_windows,
-    restart_system, send_shortcut_to_window, set_dnd_enabled, show_all_windows, shutdown_system,
-    sleep_system, snap_window_id, toggle_maximize_window_id,
+    restart_system, send_media_command, send_shortcut_to_window, set_dnd_enabled,
+    show_all_windows, shutdown_system, sleep_system, snap_window_id, toggle_maximize_window_id,
 };
 use crate::tracker::{activate_window, spawn_open_calendar};
 
@@ -246,6 +247,7 @@ pub const fn refresh_scope_for_item(item: TopBarItemId) -> TopBarRefreshScope {
             TopBarSystemItem::Battery
             | TopBarSystemItem::Clock
             | TopBarSystemItem::Tray
+            | TopBarSystemItem::NowPlaying
             | TopBarSystemItem::Live,
         ) => TopBarRefreshScope {
             network_scan: false,
@@ -270,6 +272,7 @@ pub struct TopBarSessionContext<'a> {
     pub battery: BatteryStatus,
     pub network: &'a NetworkStatus,
     pub control_center: Option<&'a ControlCenterState>,
+    pub now_playing_media: &'a MediaPlaybackState,
     pub spotlight_catalog: &'a Arc<[SpotlightItem]>,
     pub pinned_tray_keys: &'a [String],
     pub pinned_tray_items: &'a [TrayIconEntry],
@@ -297,6 +300,7 @@ pub struct BarItemJob {
     pub battery: BatteryStatus,
     pub network: NetworkStatus,
     pub control_center: Option<ControlCenterState>,
+    pub now_playing_media: MediaPlaybackState,
     pub spotlight_catalog: Arc<[SpotlightItem]>,
     pub pinned_tray_keys: Vec<String>,
     pub pinned_tray_items: Vec<TrayIconEntry>,
@@ -346,6 +350,7 @@ impl TopBarModalJob {
                     battery,
                     network,
                     control_center,
+                    now_playing_media,
                     spotlight_catalog,
                     pinned_tray_keys,
                     pinned_tray_items,
@@ -378,6 +383,7 @@ impl TopBarModalJob {
                     battery,
                     network: &network,
                     control_center: control_center.as_ref(),
+                    now_playing_media: &now_playing_media,
                     spotlight_catalog: &spotlight_catalog,
                     pinned_tray_keys: &pinned_tray_keys,
                     pinned_tray_items: &pinned_tray_items,
@@ -663,6 +669,25 @@ pub fn run_top_bar_item_session(
                             Some(item_id),
                             &sync_pins,
                         )
+                    }
+                    TopBarSystemItem::NowPlaying => {
+                        if ctx.secondary_click {
+                            on_active_changed(None);
+                            send_media_command(MediaCommand::PlayPause);
+                            PanelOutcome::Closed
+                        } else {
+                            show_now_playing_panel(
+                                anchor,
+                                mon_rect,
+                                ctx.theme,
+                                dpi,
+                                ctx.now_playing_media.clone(),
+                                ctx.lang,
+                                backdrop,
+                                &scrub_targets,
+                                Some(item_id),
+                            )
+                        }
                     }
                     TopBarSystemItem::Live => show_live_agenda_timer_panel(
                         anchor,

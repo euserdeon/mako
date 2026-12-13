@@ -224,9 +224,9 @@ pub use stack_fs::{
 pub use switcher::{SwitcherAction, WindowSwitcherService};
 #[cfg(windows)]
 pub use system_status::{
-    SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator, open_shell_target,
-    probe_monitors_window_context, query_battery_status, query_battery_status_fast,
-    query_network_status, resolve_active_app,
+    MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,
+    open_shell_target, probe_monitors_window_context, query_battery_status,
+    query_battery_status_fast, query_network_status, resolve_active_app,
 };
 #[cfg(windows)]
 pub use system_tray::{

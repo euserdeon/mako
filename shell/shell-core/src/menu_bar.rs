@@ -94,6 +94,9 @@ pub struct MenuBarConfig {
     /// Show the next Calendar event in the top menu bar live pill.
     #[serde(default)]
     pub show_next_event: MenuBarEventMode,
+    /// Show a compact Now Playing media pill in the top menu bar when media is active.
+    #[serde(default = "default_true")]
+    pub show_now_playing: bool,
     /// Enable quick actions, timers, alarms, and Calendar search inside Spotlight.
     #[serde(default = "default_true")]
     pub spotlight_quick_actions: bool,
@@ -120,6 +123,7 @@ impl Default for MenuBarConfig {
             search_hotkey_enabled: true,
             show_live_timer: true,
             show_next_event: MenuBarEventMode::Upcoming,
+            show_now_playing: true,
             spotlight_quick_actions: true,
             spotlight_clipboard_history: true,
         }
@@ -156,6 +160,8 @@ impl TopBarMenuKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TopBarSystemItem {
     Tray,
+    /// Compact Now Playing media pill (when audio/video playback is active).
+    NowPlaying,
     /// Dynamic live timer countdown or imminent calendar event pill.
     Live,
     Battery,
@@ -166,8 +172,9 @@ pub enum TopBarSystemItem {
 }
 
 impl TopBarSystemItem {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Tray,
+        Self::NowPlaying,
         Self::Live,
         Self::Battery,
         Self::Network,
@@ -426,6 +433,36 @@ pub struct MediaPlaybackState {
     pub title: String,
     pub artist: String,
     pub thumbnail: Option<IconBitmap>,
+}
+
+/// Compact Now Playing summary displayed as a clickable pill in the top menu bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlayingPill {
+    pub label: String,
+    pub playing: bool,
+}
+
+/// Builds a compact menu bar Now Playing pill from the current SMTC playback state.
+///
+/// Returns `None` when no media session is active or the track has no title.
+pub fn format_now_playing_pill(media: &MediaPlaybackState) -> Option<NowPlayingPill> {
+    if !media.active {
+        return None;
+    }
+    let title = media.title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = media.artist.trim();
+    let label = if artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} — {artist}")
+    };
+    Some(NowPlayingPill {
+        label,
+        playing: media.playing,
+    })
 }
 
 /// Aggregated state for the Control Center glass panel.
@@ -1145,12 +1182,14 @@ mod tests {
         let legacy: MenuBarConfig = serde_json::from_str("{}").unwrap();
         assert!(legacy.show_live_timer);
         assert_eq!(legacy.show_next_event, MenuBarEventMode::Upcoming);
+        assert!(legacy.show_now_playing);
         assert!(legacy.spotlight_quick_actions);
         assert!(legacy.spotlight_clipboard_history);
 
         let custom = MenuBarConfig {
             show_live_timer: false,
             show_next_event: MenuBarEventMode::Soon,
+            show_now_playing: false,
             spotlight_quick_actions: false,
             spotlight_clipboard_history: false,
             ..MenuBarConfig::default()
@@ -1161,5 +1200,41 @@ mod tests {
         assert_eq!(MenuBarEventMode::Upcoming.lookahead_minutes(), 120);
         assert_eq!(MenuBarEventMode::Soon.lookahead_minutes(), 15);
         assert_eq!(MenuBarEventMode::Never.lookahead_minutes(), 0);
+    }
+
+    #[test]
+    fn now_playing_pill_formats_active_tracks_and_hides_when_idle() {
+        assert_eq!(format_now_playing_pill(&MediaPlaybackState::default()), None);
+        assert_eq!(
+            format_now_playing_pill(&MediaPlaybackState {
+                active: true,
+                playing: true,
+                title: "   ".into(),
+                artist: "Artist".into(),
+                thumbnail: None,
+            }),
+            None
+        );
+        let pill = format_now_playing_pill(&MediaPlaybackState {
+            active: true,
+            playing: true,
+            title: "Instant Crush".into(),
+            artist: "Daft Punk".into(),
+            thumbnail: None,
+        })
+        .unwrap();
+        assert_eq!(pill.label, "Instant Crush — Daft Punk");
+        assert!(pill.playing);
+
+        let no_artist = format_now_playing_pill(&MediaPlaybackState {
+            active: true,
+            playing: false,
+            title: "Podcast Episode 42".into(),
+            artist: String::new(),
+            thumbnail: None,
+        })
+        .unwrap();
+        assert_eq!(no_artist.label, "Podcast Episode 42");
+        assert!(!no_artist.playing);
     }
 }

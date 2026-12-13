@@ -317,10 +317,14 @@ catalog! {
         show_next_event,
         event_within_2h,
         event_within_15m,
+        show_now_playing,
+        show_now_playing_hint,
         open_spotlight,
         open_spotlight_hint,
         spotlight_quick_actions,
         spotlight_quick_actions_hint,
+        spotlight_clipboard_history,
+        spotlight_clipboard_history_hint,
     }
 }
 

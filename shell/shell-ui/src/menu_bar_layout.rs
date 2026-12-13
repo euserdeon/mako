@@ -67,6 +67,7 @@ impl MenuBarLayout {
         show_tray: bool,
         pinned_tray_count: usize,
         live_pill_text: Option<&str>,
+        now_playing_text: Option<&str>,
         clock_text: &str,
         mut measure_text: F,
     ) -> Self
@@ -186,6 +187,33 @@ impl MenuBarLayout {
                         label,
                         bold: false,
                         icon_width: live_icon_w,
+                    });
+                    cursor_r -= item_gap;
+                }
+            }
+        }
+
+        // Compact Now Playing media pill (sits left of Live pill; drops cleanly when space is tight).
+        if let Some(raw_np) = now_playing_text.map(str::trim).filter(|t| !t.is_empty()) {
+            let np_icon_w = (13.0 * s).round();
+            let np_gap = (5.0 * s).round();
+            let np_pad_x = (8.5 * s).round();
+            let max_np_text_w = ((cursor_r - min_left_reserve - np_icon_w - np_gap - np_pad_x * 2.0)
+                .min(188.0 * s))
+                .max(0.0);
+            if max_np_text_w >= 44.0 * s {
+                let label =
+                    truncate_with_ellipsis(raw_np, max_np_text_w, |t| measure_text(t, false));
+                let tw = measure_text(&label, false).ceil();
+                let np_w = np_icon_w + np_gap + tw + np_pad_x * 2.0;
+                if cursor_r - np_w >= min_left_reserve {
+                    cursor_r -= np_w;
+                    right_slots.push(MenuBarSlot {
+                        id: TopBarItemId::Right(TopBarSystemItem::NowPlaying),
+                        rect: RectF::new(cursor_r, pill_y, np_w, pill_h),
+                        label,
+                        bold: false,
+                        icon_width: np_icon_w,
                     });
                     cursor_r -= item_gap;
                 }
@@ -545,6 +573,7 @@ mod tests {
             true,
             3,
             None,
+            None,
             "Qua 1 Abr  09:41",
             fake_measure,
         );
@@ -580,6 +609,7 @@ mod tests {
             true,
             8,
             Some("04:32"),
+            Some("Instant Crush — Daft Punk"),
             "Qua 1 Abr  09:41",
             fake_measure,
         );
@@ -628,6 +658,7 @@ mod tests {
             false,
             0,
             None,
+            None,
             "Wed Apr 1  9:41 AM",
             fake_measure,
         );
@@ -659,6 +690,7 @@ mod tests {
             true,
             2,
             None,
+            None,
             "Sun Dec 13  09:41",
             fake_measure,
         );
@@ -672,6 +704,7 @@ mod tests {
             true,
             2,
             Some("04:32"),
+            None,
             "Sun Dec 13  09:41",
             fake_measure,
         );
@@ -694,5 +727,35 @@ mod tests {
                 "{sys:?} must not shift when Live pill toggles"
             );
         }
+    }
+
+    #[test]
+    fn now_playing_pill_coexists_with_live_pill_without_overlap() {
+        let layout = MenuBarLayout::compute(
+            1920.0,
+            1.0,
+            Language::EnUs,
+            "Finder",
+            true,
+            None,
+            true,
+            2,
+            Some("04:32"),
+            Some("Instant Crush — Daft Punk"),
+            "Sun Dec 13  09:41",
+            fake_measure,
+        );
+        let tray = layout.slot_for(TopBarItemId::Right(TopBarSystemItem::Tray)).unwrap();
+        let np = layout
+            .slot_for(TopBarItemId::Right(TopBarSystemItem::NowPlaying))
+            .unwrap();
+        let live = layout.slot_for(TopBarItemId::Right(TopBarSystemItem::Live)).unwrap();
+        let bat = layout
+            .slot_for(TopBarItemId::Right(TopBarSystemItem::Battery))
+            .unwrap();
+        assert!(tray.rect.right() <= np.rect.x);
+        assert!(np.rect.right() <= live.rect.x);
+        assert!(live.rect.right() <= bat.rect.x);
+        assert!(!np.label.is_empty());
     }
 }

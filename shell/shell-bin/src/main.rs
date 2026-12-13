@@ -35,7 +35,7 @@ mod windows_app {
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
-        GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MonitorEntry, PanelOutcome,
+        GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MediaWatcher, MonitorEntry, PanelOutcome,
         SingleInstanceGuard, SpotlightHotkeyGuard, SwitcherAction, SystemHudService,
         SystemStatusWorker, TaskbarReplacementGuard, TilingHotkeysGuard,
         TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
@@ -61,12 +61,12 @@ mod windows_app {
         DockHideMode, DockModel, DockPosition, DockSlide, DockTheme, DockThemeMode,
         DockUtilityKind,
         DockVisibility, GlassMode, IconBitmap, InterfaceTheme, Language, MAX_PINNED_TRAY_BAR_ICONS,
-        MenuBarConfig,
+        MediaPlaybackState, MenuBarConfig,
         MonitorMetrics, NetworkStatus, PinnedApp, PinnedStack, PowerMode, ScreenRect,
         SpotlightItem, TileHistory,
         TopBarItemId,
         TopBarSystemItem, TrayIconEntry, VisibilityInput, WindowId, WindowInfo,
-        build_open_window_spotlight_items, dock_anchor_for,
+        build_open_window_spotlight_items, dock_anchor_for, format_now_playing_pill,
         select_pinned_tray_items, ui_strings,
     };
     use shell_ipc::{
@@ -370,6 +370,7 @@ mod windows_app {
         last_active_hwnd: Option<WindowId>,
         battery: BatteryStatus,
         network: NetworkStatus,
+        now_playing_media: MediaPlaybackState,
         /// Battery, network and Spotlight data for the top menu bar (main Dock only).
         status_worker: Option<SystemStatusWorker>,
         /// Saved normalized keys of System Tray apps pinned onto the top menu bar.
@@ -522,6 +523,8 @@ mod windows_app {
         trash_monitor: Option<AsyncTrashMonitor>,
         /// Event-driven Win32 clipboard history listener for Spotlight (`0%` idle CPU).
         clipboard: Option<ClipboardHistoryService>,
+        /// Zero-polling WinRT SMTC media watcher for the top menu bar Now Playing pill.
+        media_watch: Option<MediaWatcher>,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
         // 3) restore Windows taskbar synchronously so no worker can re-hide it during exit.
         win_hooks: Option<WinEventHookGuard>,
@@ -754,6 +757,7 @@ mod windows_app {
                 last_active_hwnd: None,
                 battery: BatteryStatus::default(),
                 network: NetworkStatus::default(),
+                now_playing_media: MediaPlaybackState::default(),
                 status_worker: None,
                 pinned_tray_keys: Vec::new(),
                 tray_sync_slot: Arc::new(Mutex::new(None)),
@@ -1771,6 +1775,22 @@ mod windows_app {
             {
                 clipboard.set_enabled(next.spotlight_clipboard_history);
             }
+            let want_media_watch = next.enabled && next.show_now_playing;
+            let had_media_watch = previous.enabled && previous.show_now_playing;
+            if want_media_watch != had_media_watch {
+                if let DockRole::Main(main) = &mut self.role {
+                    main.media_watch = want_media_watch.then(|| {
+                        let watch = MediaWatcher::start(MediaPlaybackState::default());
+                        let wake = main.wake;
+                        watch.on_change(move || wake.wake());
+                        watch
+                    });
+                }
+                if !want_media_watch {
+                    self.now_playing_media = MediaPlaybackState::default();
+                    self.top_bar.set_now_playing(None);
+                }
+            }
             if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor) {
                 // Bars come and go with their appbar strips, so the Dock re-measures too.
                 self.rebuild_top_bars(window);
@@ -1967,6 +1987,7 @@ mod windows_app {
             main.switcher = None;
             main.hud = None;
             main.clipboard = None;
+            main.media_watch = None;
             main.trash_monitor = None;
             main.win_hooks = None;
             main.window_sync = None;
@@ -4250,7 +4271,9 @@ mod windows_app {
                         && matches!(
                             item_id,
                             TopBarItemId::TrayPin(_)
-                                | TopBarItemId::Right(TopBarSystemItem::Tray)
+                                | TopBarItemId::Right(
+                                    TopBarSystemItem::Tray | TopBarSystemItem::NowPlaying
+                                )
                         )
                     {
                         if window.context_menu_open() {
@@ -4321,6 +4344,7 @@ mod windows_app {
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
+                    let media_update = main.media_watch.as_ref().and_then(MediaWatcher::take);
                     while let Ok(message) = main.ipc_rx.try_recv() {
                         match message {
                             FinderMessage::AppearancePreview { appearance } => {
@@ -4354,6 +4378,27 @@ mod windows_app {
                                 self.top_bar
                                     .present_all(&self.theme, self.battery, &self.network);
                             }
+                        }
+                    }
+                    if let Some(media) = media_update
+                        && media != self.now_playing_media
+                    {
+                        self.now_playing_media = media;
+                        let pill = self
+                            .menu_bar_cfg
+                            .show_now_playing
+                            .then(|| format_now_playing_pill(&self.now_playing_media))
+                            .flatten();
+                        if self.top_bar.set_now_playing(pill) && !self.top_bar.is_empty() {
+                            self.top_bar.relayout_all(
+                                self.resolved_lang(),
+                                &self.active_app,
+                                self.battery,
+                                &self.menu_bar_cfg,
+                                self.replace_taskbar,
+                            );
+                            self.top_bar
+                                .present_all(&self.theme, self.battery, &self.network);
                         }
                     }
                     if let Some(mut appearance) = preview {
@@ -4575,6 +4620,7 @@ mod windows_app {
                         battery,
                         network,
                         control_center,
+                        now_playing_media: self.now_playing_media.clone(),
                         spotlight_catalog,
                         pinned_tray_keys: self.pinned_tray_keys.clone(),
                         pinned_tray_items: self.top_bar.pinned_tray.clone(),
@@ -4823,6 +4869,12 @@ mod windows_app {
             tile_history: TileHistory::default(),
             trash_monitor,
             clipboard: ClipboardHistoryService::start(menu_bar_cfg.spotlight_clipboard_history),
+            media_watch: (menu_bar_cfg.enabled && menu_bar_cfg.show_now_playing).then(|| {
+                let watch = MediaWatcher::start(MediaPlaybackState::default());
+                let wake = window.ipc_wake_handle();
+                watch.on_change(move || wake.wake());
+                watch
+            }),
             win_hooks,
             window_sync,
             others: Vec::new(),

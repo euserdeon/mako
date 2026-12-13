@@ -921,6 +921,61 @@ pub fn draw_live_event_icon(
     }
 }
 
+/// Analytical SDF 3-bar audio waveform glyph for the Menu Bar Now Playing pill.
+///
+/// Renders taller dynamic bars when actively playing, and calm even low bars when paused.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_now_playing_icon(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    playing: bool,
+    rgb: (u8, u8, u8),
+    alpha: f32,
+    shadow_alpha: f32,
+) {
+    let s = scale.clamp(0.75, 4.0);
+    let max_h = 10.0 * s;
+    let bar_w = (2.1 * s).max(1.5);
+    let gap = 1.8 * s;
+    let r = (bar_w * 0.48).max(0.7);
+    let heights = if playing {
+        [max_h * 0.54, max_h, max_h * 0.72]
+    } else {
+        [max_h * 0.40, max_h * 0.40, max_h * 0.40]
+    };
+    let bottom_y = cy + max_h * 0.48;
+
+    let min_x = (cx - 8.5 * s).floor() as i32;
+    let max_x = (cx + 8.5 * s).ceil() as i32;
+    let min_y = (cy - 7.5 * s).floor() as i32;
+    let max_y = (cy + 7.5 * s).ceil() as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let mut d = f32::INFINITY;
+            for (i, &h) in heights.iter().enumerate() {
+                let offset_idx = i as f32 - 1.0;
+                let bx = cx + offset_idx * (bar_w + gap);
+                let by = bottom_y - h * 0.5;
+                d = d.min(sd_rounded_box(fx - bx, fy - by, bar_w * 0.5, h * 0.5, r));
+            }
+            let cov = cov_from_sd(d);
+            if cov > 0.002 {
+                if shadow_alpha > 0.005 {
+                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha);
+                }
+                plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1064,10 @@ mod tests {
             buf.fill(0);
             draw_live_event_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, true, (255, 255, 255), 1.0, 0.2);
             assert!(buf.iter().any(|&p| (p >> 24) > 128), "live event icon empty at {scale}x");
+
+            buf.fill(0);
+            draw_now_playing_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, true, (255, 255, 255), 1.0, 0.2);
+            assert!(buf.iter().any(|&p| (p >> 24) > 128), "now playing icon empty at {scale}x");
         }
     }
 }
