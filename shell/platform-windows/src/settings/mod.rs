@@ -725,6 +725,9 @@ impl SettingsApp {
             Control::ToggleIndicators => {
                 appearance.dock.show_indicators = !appearance.dock.show_indicators;
             }
+            Control::ToggleRecents => {
+                appearance.dock.show_recents = !appearance.dock.show_recents;
+            }
             Control::ToggleTopScale => {
                 appearance.animations.top_scale_transitions =
                     !appearance.animations.top_scale_transitions;

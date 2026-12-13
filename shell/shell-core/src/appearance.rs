@@ -471,6 +471,9 @@ pub struct DockPreferences {
     /// Dots under the icons of running apps.
     #[serde(default = "default_true")]
     pub show_indicators: bool,
+    /// Show up to 3 recently closed unpinned apps in the Dock.
+    #[serde(default)]
+    pub show_recents: bool,
     /// Automatically hide and show the Dock.
     #[serde(default)]
     pub hide_mode: crate::dock_visibility::DockHideMode,
@@ -559,6 +562,7 @@ impl Default for DockPreferences {
             magnification: Self::default_magnification(),
             animate_launch: true,
             show_indicators: true,
+            show_recents: false,
             hide_mode: crate::dock_visibility::DockHideMode::Never,
             displays: crate::display::DockDisplays::Main,
             apps_scope: crate::display::DockAppsScope::AllDisplays,

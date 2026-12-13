@@ -274,8 +274,10 @@ pub enum ContextMenuAction {
     ShowAllWindows,
     MinimizeAllWindows,
     CloseAllWindows,
+    OpenItem,
     PinItem,
     UnpinItem,
+    RemoveRecent,
     CloseWindow,
     OpenTrash,
     EmptyTrash,
@@ -296,6 +298,8 @@ pub enum ContextMenuAction {
 #[derive(Debug, Clone, Default)]
 pub struct ContextMenuState {
     pub item_state: Option<(bool, bool)>,
+    /// `true` when right-clicked on a non-running recent app slot in the Recents section.
+    pub item_is_recent: bool,
     /// Open windows belonging to the right-clicked app (empty for non-running or non-app targets).
     pub item_windows: Vec<ContextMenuWindowEntry>,
     /// `Some(is_full)` when right-clicked on the Dock's Trash icon.
@@ -1824,6 +1828,8 @@ impl PendingContextMenu {
         const CMD_MINIMIZE_ALL_WINDOWS: u32 = 1061;
         const CMD_CLOSE_ALL_WINDOWS: u32 = 1062;
         const CMD_MINIMIZE_SINGLE: u32 = 1063;
+        const CMD_OPEN_ITEM: u32 = 1064;
+        const CMD_REMOVE_RECENT: u32 = 1065;
         const CMD_WINDOW_BASE: u32 = 2000;
         let s = ui_strings(state.lang);
 
@@ -1989,6 +1995,16 @@ impl PendingContextMenu {
                 }
                 entries.push(GlassMenuEntry::Separator);
             }
+            if state.item_is_recent && !is_running && !is_pinned {
+                entries.push(GlassMenuEntry::Item {
+                    id: CMD_OPEN_ITEM,
+                    label: s.dock_menu_open.to_string(),
+                    icon: GlassMenuIcon::Open,
+                    shortcut_text: None,
+                    checked: false,
+                    destructive: false,
+                });
+            }
             if is_pinned {
                 entries.push(GlassMenuEntry::Item {
                     id: CMD_UNPIN,
@@ -2007,6 +2023,16 @@ impl PendingContextMenu {
                     checked: false,
                     destructive: false,
                 });
+                if state.item_is_recent && !is_running {
+                    entries.push(GlassMenuEntry::Item {
+                        id: CMD_REMOVE_RECENT,
+                        label: s.dock_menu_remove_recent.to_string(),
+                        icon: GlassMenuIcon::Unpin,
+                        shortcut_text: None,
+                        checked: false,
+                        destructive: false,
+                    });
+                }
             }
             if is_running {
                 if listed_windows.len() >= 2 {
@@ -2144,6 +2170,8 @@ impl PendingContextMenu {
             CMD_SHOW_ALL_WINDOWS => Some(ContextMenuAction::ShowAllWindows),
             CMD_MINIMIZE_ALL_WINDOWS => Some(ContextMenuAction::MinimizeAllWindows),
             CMD_CLOSE_ALL_WINDOWS => Some(ContextMenuAction::CloseAllWindows),
+            CMD_OPEN_ITEM => Some(ContextMenuAction::OpenItem),
+            CMD_REMOVE_RECENT => Some(ContextMenuAction::RemoveRecent),
             CMD_PIN => Some(ContextMenuAction::PinItem),
             CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
             CMD_CLOSE => Some(ContextMenuAction::CloseWindow),

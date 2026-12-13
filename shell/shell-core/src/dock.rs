@@ -60,6 +60,12 @@ pub struct DockConfig {
     pub animate_launch: bool,
     #[serde(default = "default_true")]
     pub show_indicators: bool,
+    /// `Settings → Desktop & Dock → Show suggested and recent apps in Dock`.
+    #[serde(default)]
+    pub show_recents: bool,
+    /// Up to 3 recently closed unpinned apps remembered across restarts.
+    #[serde(default)]
+    pub recent_apps: Vec<PinnedApp>,
     /// `Settings → Desktop & Dock → Automatically hide and show the Dock`.
     #[serde(default)]
     pub hide_mode: DockHideMode,
@@ -180,6 +186,8 @@ impl DockConfig {
             replace_taskbar: default_replace_taskbar(),
             animate_launch: true,
             show_indicators: true,
+            show_recents: false,
+            recent_apps: Vec::new(),
             hide_mode: DockHideMode::Never,
             displays: DockDisplays::Main,
             apps_scope: DockAppsScope::AllDisplays,
@@ -293,6 +301,7 @@ impl DockConfig {
                 magnification: self.max_magnification,
                 animate_launch: self.animate_launch,
                 show_indicators: self.show_indicators,
+                show_recents: self.show_recents,
                 hide_mode: self.hide_mode,
                 displays: self.displays,
                 apps_scope: self.apps_scope,
@@ -317,6 +326,7 @@ impl DockConfig {
         self.max_magnification = dock.magnification;
         self.animate_launch = dock.animate_launch;
         self.show_indicators = dock.show_indicators;
+        self.show_recents = dock.show_recents;
         self.hide_mode = dock.hide_mode;
         self.displays = dock.displays;
         self.apps_scope = dock.apps_scope;
@@ -439,6 +449,8 @@ pub struct DockItem {
     pub exec: String,
     pub args: Vec<String>,
     pub pinned: bool,
+    /// `true` when this slot represents a recently closed unpinned app shown in the Recents section.
+    pub is_recent: bool,
     pub windows: Vec<WindowId>,
     pub active_window: Option<WindowId>,
     pub is_focused: bool,
@@ -455,6 +467,9 @@ impl DockItem {
         self.active_window.or_else(|| self.windows.first().copied())
     }
 }
+
+/// Maximum number of recently closed unpinned apps kept in the Dock's Recents section.
+pub const MAX_RECENT_DOCK_APPS: usize = 3;
 
 /// Maximum number of individual open windows listed in an app's Dock right-click menu.
 pub const MAX_DOCK_MENU_WINDOWS: usize = 12;
@@ -533,6 +548,10 @@ pub struct DockModel {
     items: Vec<DockItem>,
     /// Preserves discovery order for unpinned running apps across syncs.
     unpinned_order: Vec<String>,
+    /// Whether recently closed unpinned apps are shown after running unpinned apps.
+    show_recents: bool,
+    /// Up to `MAX_RECENT_DOCK_APPS` recently closed unpinned apps, newest first.
+    recent_apps: Vec<PinnedApp>,
     /// Windows that have requested user attention (`HSHELL_FLASH`) and haven't been focused yet.
     attention_windows: HashSet<WindowId>,
     stacks: Vec<PinnedStack>,
@@ -541,6 +560,39 @@ pub struct DockModel {
     trash_full: bool,
     trash_count: u64,
     utilities: Vec<DockUtilityItem>,
+}
+
+fn sanitize_recent_apps(raw: Vec<PinnedApp>, pinned: &[PinnedApp]) -> Vec<PinnedApp> {
+    let mut out = Vec::with_capacity(MAX_RECENT_DOCK_APPS);
+    for entry in raw {
+        let key = entry.id.trim().to_ascii_lowercase();
+        if key.is_empty() || entry.exec.trim().is_empty() {
+            continue;
+        }
+        if pinned.iter().any(|p| p.id.eq_ignore_ascii_case(&key)) {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|existing: &PinnedApp| existing.id.eq_ignore_ascii_case(&key))
+        {
+            continue;
+        }
+        out.push(PinnedApp {
+            id: key,
+            name: if entry.name.trim().is_empty() {
+                display_name_from_exe(&entry.exec, "")
+            } else {
+                entry.name
+            },
+            exec: entry.exec,
+            args: entry.args,
+        });
+        if out.len() >= MAX_RECENT_DOCK_APPS {
+            break;
+        }
+    }
+    out
 }
 
 fn sanitize_stacks(raw: Vec<PinnedStack>) -> Vec<PinnedStack> {
@@ -566,6 +618,8 @@ impl DockModel {
             pinned: config.pinned.clone(),
             items: Vec::new(),
             unpinned_order: Vec::new(),
+            show_recents: config.show_recents,
+            recent_apps: sanitize_recent_apps(config.recent_apps.clone(), &config.pinned),
             attention_windows: HashSet::new(),
             stacks: sanitize_stacks(config.stacks.clone()),
             show_trash: config.show_trash,
@@ -577,6 +631,58 @@ impl DockModel {
         model.rebuild_items(&[], 0);
         model.rebuild_utilities();
         model
+    }
+
+    pub fn show_recents(&self) -> bool {
+        self.show_recents
+    }
+
+    pub fn recent_apps(&self) -> &[PinnedApp] {
+        &self.recent_apps
+    }
+
+    /// Toggles whether recently closed unpinned apps are shown in the Dock.
+    pub fn set_show_recents(
+        &mut self,
+        show: bool,
+        windows: &[WindowInfo],
+        shell_pid: u32,
+    ) -> bool {
+        if self.show_recents == show {
+            return false;
+        }
+        self.show_recents = show;
+        let prev = self.items.clone();
+        self.rebuild_items(windows, shell_pid);
+        self.items != prev
+    }
+
+    /// Replaces the recent-apps list (e.g. from another monitor's Dock sync).
+    pub fn set_recent_apps(
+        &mut self,
+        recents: Vec<PinnedApp>,
+        windows: &[WindowInfo],
+        shell_pid: u32,
+    ) -> bool {
+        let clean = sanitize_recent_apps(recents, &self.pinned);
+        if self.recent_apps == clean {
+            return false;
+        }
+        self.recent_apps = clean;
+        let prev = self.items.clone();
+        self.rebuild_items(windows, shell_pid);
+        self.items != prev
+    }
+
+    /// Removes `app_id` from the Recents section immediately.
+    pub fn remove_recent(&mut self, app_id: &str) -> bool {
+        let before = self.recent_apps.len();
+        self.recent_apps
+            .retain(|r| !r.id.eq_ignore_ascii_case(app_id));
+        let removed_item = self.items.len();
+        self.items
+            .retain(|it| !(it.is_recent && it.app_id.eq_ignore_ascii_case(app_id)));
+        self.recent_apps.len() != before || self.items.len() != removed_item
     }
 
     pub fn items(&self) -> &[DockItem] {
@@ -859,7 +965,41 @@ impl DockModel {
         // Drop attention for windows that closed or just gained focus.
         self.attention_windows.retain(|id| live_ids.contains(id));
 
-        let mut next_items = Vec::with_capacity(self.pinned.len() + grouped.len());
+        // Capture any previously running unpinned app that just closed into `recent_apps` (MRU, max 3).
+        let mut newly_closed: Vec<PinnedApp> = Vec::new();
+        for prev in &self.items {
+            if !prev.pinned
+                && prev.is_running()
+                && !prev.exec.trim().is_empty()
+                && !grouped.contains_key(&prev.app_id)
+                && !self
+                    .pinned
+                    .iter()
+                    .any(|p| p.id.eq_ignore_ascii_case(&prev.app_id))
+            {
+                newly_closed.push(PinnedApp {
+                    id: prev.app_id.clone(),
+                    name: prev.display_name.clone(),
+                    exec: prev.exec.clone(),
+                    args: prev.args.clone(),
+                });
+            }
+        }
+        for app in newly_closed {
+            self.recent_apps
+                .retain(|r| !r.id.eq_ignore_ascii_case(&app.id));
+            self.recent_apps.insert(0, app);
+        }
+        self.recent_apps.retain(|r| {
+            !self
+                .pinned
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case(&r.id))
+        });
+        self.recent_apps.truncate(MAX_RECENT_DOCK_APPS);
+
+        let mut next_items =
+            Vec::with_capacity(self.pinned.len() + grouped.len() + self.recent_apps.len());
 
         // 1. Pinned apps in their configured order.
         for pin in &self.pinned {
@@ -891,6 +1031,7 @@ impl DockModel {
                 exec,
                 args: pin.args.clone(),
                 pinned: true,
+                is_recent: false,
                 windows: window_ids,
                 active_window,
                 is_focused,
@@ -932,10 +1073,36 @@ impl DockModel {
                     exec: first.exe_path.clone(),
                     args: Vec::new(),
                     pinned: false,
+                    is_recent: false,
                     windows: window_ids,
                     active_window,
                     is_focused,
                     needs_attention,
+                });
+            }
+        }
+
+        // 3. Recently closed unpinned apps (when `show_recents` is enabled and not running/pinned).
+        if self.show_recents {
+            for recent in &self.recent_apps {
+                let key = recent.id.to_ascii_lowercase();
+                if next_items
+                    .iter()
+                    .any(|it| it.app_id.eq_ignore_ascii_case(&key))
+                {
+                    continue;
+                }
+                next_items.push(DockItem {
+                    app_id: key,
+                    display_name: recent.name.clone(),
+                    exec: recent.exec.clone(),
+                    args: recent.args.clone(),
+                    pinned: false,
+                    is_recent: true,
+                    windows: Vec::new(),
+                    active_window: None,
+                    is_focused: false,
+                    needs_attention: false,
                 });
             }
         }
@@ -1028,8 +1195,11 @@ impl DockModel {
         );
         self.unpinned_order
             .retain(|id| !id.eq_ignore_ascii_case(&item.app_id));
+        self.recent_apps
+            .retain(|r| !r.id.eq_ignore_ascii_case(&item.app_id));
         let mut slot = self.items.remove(index);
         slot.pinned = true;
+        slot.is_recent = false;
         self.items.insert(insert_at, slot);
         true
     }
@@ -1108,6 +1278,8 @@ impl DockModel {
             replace_taskbar,
             animate_launch: true,
             show_indicators: true,
+            show_recents: self.show_recents,
+            recent_apps: self.recent_apps.clone(),
             hide_mode: DockHideMode::Never,
             displays: DockDisplays::Main,
             apps_scope: DockAppsScope::AllDisplays,
@@ -1137,6 +1309,7 @@ mod tests {
             magnification: 1.0,
             animate_launch: false,
             show_indicators: false,
+            show_recents: true,
             hide_mode: DockHideMode::WhenCovered,
             displays: DockDisplays::All,
             apps_scope: DockAppsScope::ThisDisplay,
@@ -1162,6 +1335,7 @@ mod tests {
         assert!(
             old.animate_launch
                 && old.show_indicators
+                && !old.show_recents
                 && old.show_window_tiling
                 && old.show_media_hud
         );
@@ -1834,5 +2008,66 @@ mod tests {
         let formatted = format_dock_window_label(&long, "Browser", false, "Minimized");
         assert!(formatted.ends_with('…'));
         assert!(formatted.chars().count() <= 42);
+    }
+
+    #[test]
+    fn recents_tracks_closed_unpinned_apps_caps_at_three_and_respects_toggle() {
+        let mut cfg = DockConfig::default_windows_pins();
+        cfg.pinned.truncate(1); // Keep only Finder pinned.
+        cfg.show_recents = true;
+        let mut model = DockModel::from_config(&cfg);
+        assert!(model.show_recents());
+
+        let win = |id: u64, app: &str, exe: &str, title: &str| WindowInfo {
+            id: WindowId(id),
+            title: title.to_string(),
+            exe_path: exe.to_string(),
+            app_id: app.to_string(),
+            class_name: "AppWindow".to_string(),
+            pid: 500 + id as u32,
+            is_visible: true,
+            is_minimized: false,
+            is_focused: false,
+            is_tool_window: false,
+            is_app_window: true,
+            is_cloaked: false,
+            has_owner: false,
+            is_no_activate: false,
+            is_bare_popup: false,
+        };
+
+        let a = win(1, "alpha", r"C:\Apps\Alpha.exe", "Alpha");
+        let b = win(2, "beta", r"C:\Apps\Beta.exe", "Beta");
+        let c = win(3, "gamma", r"C:\Apps\Gamma.exe", "Gamma");
+        let d = win(4, "delta", r"C:\Apps\Delta.exe", "Delta");
+
+        // Open and close 4 unpinned apps one by one -> only newest 3 stay in Recents.
+        model.sync_windows(&[a], 1);
+        model.sync_windows(&[b], 1);
+        model.sync_windows(&[c], 1);
+        model.sync_windows(&[d], 1);
+        model.sync_windows(&[], 1);
+
+        let recents: Vec<&str> = model.recent_apps().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(recents, vec!["delta", "gamma", "beta"]);
+        assert_eq!(model.items().iter().filter(|i| i.is_recent).count(), 3);
+        assert!(model.has_separator());
+
+        // Toggling show_recents off hides them without wiping the remembered list.
+        assert!(model.set_show_recents(false, &[], 1));
+        assert_eq!(model.items().iter().filter(|i| i.is_recent).count(), 0);
+        assert!(model.set_show_recents(true, &[], 1));
+        assert_eq!(model.items().iter().filter(|i| i.is_recent).count(), 3);
+
+        // Pinning a recent app moves it to pinned and removes it from recent_apps.
+        let gamma_idx = model.index_of("gamma").unwrap();
+        assert!(model.pin_item(gamma_idx));
+        assert!(!model.recent_apps().iter().any(|r| r.id == "gamma"));
+        assert!(model.pinned().iter().any(|p| p.id == "gamma"));
+
+        // Removing a recent app drops it immediately.
+        assert!(model.remove_recent("beta"));
+        assert!(!model.recent_apps().iter().any(|r| r.id == "beta"));
+        assert!(model.index_of("beta").is_none());
     }
 }
