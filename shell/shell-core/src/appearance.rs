@@ -455,6 +455,12 @@ pub struct DockPreferences {
     /// milliseconds: `0` brings it back the moment the pointer touches the edge.
     #[serde(default)]
     pub reveal_delay_ms: u32,
+    /// Floating Liquid Glass System HUD for volume, mute, and brightness keys.
+    #[serde(default = "default_true")]
+    pub show_system_hud: bool,
+    /// Replace Windows `Alt+Tab` with the Liquid Glass Window Switcher.
+    #[serde(default = "default_true")]
+    pub show_window_switcher: bool,
 }
 
 impl DockPreferences {
@@ -522,6 +528,8 @@ impl Default for DockPreferences {
             displays: crate::display::DockDisplays::Main,
             apps_scope: crate::display::DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
+            show_system_hud: true,
+            show_window_switcher: true,
         }
     }
 }

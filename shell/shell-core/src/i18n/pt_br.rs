@@ -450,6 +450,11 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     window_animations_hint: "Transições aceleradas pela GPU enquanto o Mako Shell está aberto",
     top_scale: "Escala de cima para baixo",
     top_scale_hint: "Escala presa ao topo ao abrir, fechar e maximizar apps",
+    system_overlays: "Sobreposições do Sistema",
+    system_hud: "HUD de volume e brilho",
+    system_hud_hint: "Indicador em Liquid Glass ao ajustar volume, mudo ou brilho",
+    window_switcher: "Alternador de Janelas (Alt+Tab)",
+    window_switcher_hint: "Seletor de apps em Liquid Glass com Q para fechar e H para ocultar",
     // Menu Bar pane.
     show_menu_bar: "Mostrar a barra de menus",
     show_menu_bar_hint: "Menus, status e Central de Controle no alto da tela",

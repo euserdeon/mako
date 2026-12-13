@@ -289,6 +289,8 @@ impl DockConfig {
                 displays: self.displays,
                 apps_scope: self.apps_scope,
                 reveal_delay_ms: self.reveal_delay_ms,
+                show_system_hud: self.show_system_hud,
+                show_window_switcher: self.show_window_switcher,
             }
             .sanitize(),
             menu_bar: self.menu_bar,
@@ -309,6 +311,8 @@ impl DockConfig {
         self.displays = dock.displays;
         self.apps_scope = dock.apps_scope;
         self.reveal_delay_ms = dock.reveal_delay_ms;
+        self.show_system_hud = dock.show_system_hud;
+        self.show_window_switcher = dock.show_window_switcher;
         self.menu_bar = appearance.menu_bar;
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
@@ -1029,6 +1033,8 @@ mod tests {
             displays: DockDisplays::All,
             apps_scope: DockAppsScope::ThisDisplay,
             reveal_delay_ms: 250,
+            show_system_hud: false,
+            show_window_switcher: false,
         };
         config.set_appearance(appearance, config.theme);
         let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
@@ -1624,5 +1630,28 @@ mod tests {
         assert_eq!(model.stacks().len(), 1);
         assert_eq!(model.utilities().len(), 2);
         assert_eq!(model.utilities()[1].id, TRASH_UTILITY_ID);
+    }
+
+    #[test]
+    fn appearance_roundtrips_system_hud_and_window_switcher() {
+        let mut cfg = DockConfig::default_windows_pins();
+        assert!(cfg.appearance().dock.show_system_hud);
+        assert!(cfg.appearance().dock.show_window_switcher);
+
+        let mut appearance = cfg.appearance();
+        appearance.dock.show_system_hud = false;
+        appearance.dock.show_window_switcher = false;
+        cfg.set_appearance(appearance, DockThemeMode::Dark);
+        assert!(!cfg.show_system_hud);
+        assert!(!cfg.show_window_switcher);
+
+        let restored = DockConfig::from_json_str(&cfg.to_json_pretty().unwrap()).unwrap();
+        assert!(!restored.appearance().dock.show_system_hud);
+        assert!(!restored.appearance().dock.show_window_switcher);
+
+        // Legacy JSON missing both keys still resolves to enabled.
+        let legacy = DockConfig::from_json_str(r#"{"version":7,"pinned":[]}"#).unwrap();
+        assert!(legacy.appearance().dock.show_system_hud);
+        assert!(legacy.appearance().dock.show_window_switcher);
     }
 }

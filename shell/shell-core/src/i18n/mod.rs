@@ -289,6 +289,11 @@ catalog! {
         window_animations_hint,
         top_scale,
         top_scale_hint,
+        system_overlays,
+        system_hud,
+        system_hud_hint,
+        window_switcher,
+        window_switcher_hint,
         // Menu Bar pane.
         show_menu_bar,
         show_menu_bar_hint,
