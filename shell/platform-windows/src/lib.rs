@@ -49,6 +49,8 @@ pub mod glass_panels;
 #[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
+mod hud;
+#[cfg(windows)]
 pub mod icons;
 #[cfg(windows)]
 pub mod live_backdrop;
@@ -163,6 +165,8 @@ pub use glass_panels::{PanelOutcome, show_stack_panel};
 pub use hotkey::{
     EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard, SPOTLIGHT_HOTKEY_ID, SpotlightHotkeyGuard,
 };
+#[cfg(windows)]
+pub use hud::SystemHudService;
 #[cfg(windows)]
 pub use icons::{
     STACK_FOLDER_ICON_KEY, STACK_PILE_ICON_KEY, TRASH_EMPTY_ICON_KEY, TRASH_FULL_ICON_KEY,
