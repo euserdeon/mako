@@ -192,6 +192,10 @@ pub const SHELL: UiStrings = UiStrings {
     hud_muted: "Mudo",
     hud_brightness: "Brilho",
 
+    switcher_hint: "Q Fechar · H Ocultar · Esc Cancelar",
+    switcher_minimized: "Minimizado",
+    switcher_windows_count: "{0} janelas",
+
     tray_title: "Bandeja do Sistema",
     tray_empty: "Nenhum ícone ativo na bandeja",
     tray_empty_hint: "Apps em segundo plano aparecem aqui.",

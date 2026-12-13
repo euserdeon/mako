@@ -643,6 +643,11 @@ pub struct UiStrings {
     pub hud_muted: &'static str,
     pub hud_brightness: &'static str,
 
+    // Liquid Glass Alt+Tab Window Switcher
+    pub switcher_hint: &'static str,
+    pub switcher_minimized: &'static str,
+    pub switcher_windows_count: &'static str,
+
     // System Tray popover & pinned bar menu
     pub tray_title: &'static str,
     pub tray_empty: &'static str,

@@ -86,6 +86,9 @@ pub struct DockConfig {
     /// Whether Mako shows its floating Liquid Glass Volume/Mute/Brightness HUD.
     #[serde(default = "default_true")]
     pub show_system_hud: bool,
+    /// Whether Mako replaces Windows `Alt+Tab` with its Liquid Glass Window Switcher.
+    #[serde(default = "default_true")]
+    pub show_window_switcher: bool,
 }
 
 const fn default_true() -> bool {
@@ -180,6 +183,7 @@ impl DockConfig {
             show_trash: true,
             stacks: Vec::new(),
             show_system_hud: true,
+            show_window_switcher: true,
         }
     }
 
@@ -1003,6 +1007,7 @@ impl DockModel {
             show_trash: self.show_trash,
             stacks: self.stacks.clone(),
             show_system_hud: true,
+            show_window_switcher: true,
         }
     }
 }
@@ -1565,10 +1570,11 @@ mod tests {
 
     #[test]
     fn stacks_sit_before_trash_persist_deduplicate_reorder_and_default_on_legacy_json() {
-        // Legacy dock.json without `stacks` or `show_system_hud` loads with defaults.
+        // Legacy dock.json without `stacks`, `show_system_hud`, or `show_window_switcher` loads with defaults.
         let legacy = DockConfig::from_json_str(r#"{"version":7,"pinned":[]}"#).unwrap();
         assert!(legacy.stacks.is_empty());
         assert!(legacy.show_system_hud);
+        assert!(legacy.show_window_switcher);
 
         let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
         let downloads = PinnedStack::from_folder_path(r"C:\Users\Alex\Downloads\").unwrap();

@@ -33,11 +33,11 @@ mod windows_app {
         ContextMenuState, DisplayInfo, DockIconTargets, DockIpcServer, DockLaunchTrace, DockPlace,
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
         GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MonitorEntry, PanelOutcome,
-        SingleInstanceGuard, SpotlightHotkeyGuard, SystemHudService, SystemStatusWorker,
-        TaskbarReplacementGuard,
+        SingleInstanceGuard, SpotlightHotkeyGuard, SwitcherAction, SystemHudService,
+        SystemStatusWorker, TaskbarReplacementGuard,
         TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
-        WindowAnimator, WindowShadowGuard, WindowTopSettleAnimator, all_monitors_metrics,
+        WindowAnimator, WindowShadowGuard, WindowSwitcherService, WindowTopSettleAnimator, all_monitors_metrics,
         default_downloads_folder, display_metrics, display_rect_of_window, displays,
         displays_changed, enable_per_monitor_v2, end_process_after, is_active_window,
         is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
@@ -344,6 +344,7 @@ mod windows_app {
         reserve_appbar: bool,
         replace_taskbar: bool,
         show_system_hud: bool,
+        show_window_switcher: bool,
         menu_bar_cfg: MenuBarConfig,
         system_lang: Language,
         system_24h: bool,
@@ -500,6 +501,10 @@ mod windows_app {
         alerts: Option<AlertService>,
         /// Floating Liquid Glass System HUD (Volume, Mute, Brightness) with 0% idle CPU/GPU.
         hud: Option<SystemHudService>,
+        /// Floating Liquid Glass `Alt+Tab` Window Switcher with 0% idle CPU/GPU.
+        switcher: Option<WindowSwitcherService>,
+        /// Actions emitted by the Window Switcher thread for the Dock's Genie/focus pipeline.
+        switcher_actions: Receiver<SwitcherAction>,
         /// Event-driven off-thread Windows Recycle Bin monitor (`0%` idle CPU).
         trash_monitor: Option<AsyncTrashMonitor>,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
@@ -705,6 +710,7 @@ mod windows_app {
                 reserve_appbar,
                 replace_taskbar,
                 show_system_hud: true,
+                show_window_switcher: true,
                 theme,
                 appearance,
                 os_dark,
@@ -1788,6 +1794,41 @@ mod windows_app {
             }
         }
 
+        fn handle_switcher_action(&mut self, action: SwitcherAction) {
+            let icon_rect_for = |app: &Self, app_id: &str| {
+                app.model
+                    .index_of(app_id)
+                    .map(|idx| app.icon_screen_rect(idx))
+                    .unwrap_or_else(|| app.glass_screen_rect())
+            };
+            match action {
+                SwitcherAction::Activate { app_id, window_id } => {
+                    let icon_rect = icon_rect_for(self, &app_id);
+                    let trace = DockLaunchTrace::begin();
+                    if self.tracker.is_window_minimized(window_id) {
+                        if !self.try_restore(window_id, icon_rect, trace) {
+                            self.tracker.focus_from_dock(window_id, trace);
+                        }
+                    } else if !self.try_activate(window_id, trace) {
+                        self.tracker.focus_from_dock(window_id, trace);
+                    }
+                }
+                SwitcherAction::HideWindows { app_id, windows } => {
+                    let icon_rect = icon_rect_for(self, &app_id);
+                    for win_id in windows {
+                        if !self.tracker.is_window_minimized(win_id) {
+                            self.minimize_into(win_id, icon_rect);
+                        }
+                    }
+                }
+                SwitcherAction::CloseWindows { windows } => {
+                    for win_id in windows {
+                        self.close_window(win_id);
+                    }
+                }
+            }
+        }
+
         fn shutdown_before_exit(&mut self, window: &mut LayeredDockWindow) {
             // Off the screen at once: nothing below may leave a Dock frozen there.
             window.set_hidden(true);
@@ -1814,6 +1855,7 @@ mod windows_app {
                 other.tell(DockNote::Quit);
             }
             main.window_animator.shutdown();
+            main.switcher = None;
             main.hud = None;
             main.trash_monitor = None;
             main.win_hooks = None;
@@ -2226,6 +2268,7 @@ mod windows_app {
             cfg.set_appearance(self.appearance, mode);
             cfg.pinned_tray_items = self.pinned_tray_keys.clone();
             cfg.show_system_hud = self.show_system_hud;
+            cfg.show_window_switcher = self.show_window_switcher;
             if let Err(err) = cfg.save(&self.config_path) {
                 diag_log(&format!("saving dock config failed: {err}"));
                 return false;
@@ -2262,7 +2305,7 @@ mod windows_app {
             }
             let theme = dock_theme(appearance, self.os_dark);
             if let DockRole::Main(main) = &mut self.role {
-                // Alarm banners and the System HUD dress as the Dock does.
+                // Alarm banners, the System HUD, and the Window Switcher dress as the Dock does.
                 if appearance_changed || self.theme != theme {
                     let look = AlertLook {
                         appearance,
@@ -2272,7 +2315,10 @@ mod windows_app {
                         alerts.set_look(look.clone());
                     }
                     if let Some(hud) = &main.hud {
-                        hud.set_look(look);
+                        hud.set_look(look.clone());
+                    }
+                    if let Some(switcher) = &main.switcher {
+                        switcher.set_look(look);
                     }
                 }
                 main.menu_styler.set_dark_mode(now_dark);
@@ -3540,6 +3586,9 @@ mod windows_app {
                         .and_then(AsyncWindowTracker::take_latest);
                     if let Some(windows) = latest {
                         let windows = Arc::new(windows);
+                        if let Some(switcher) = &main.switcher {
+                            switcher.update_windows(Arc::clone(&windows));
+                        }
                         for other in &main.others {
                             other.tell(DockNote::Windows(Arc::clone(&windows)));
                         }
@@ -3808,6 +3857,8 @@ mod windows_app {
                     // never touch the Dock's Liquid Glass theme.
                     let mut preview = None;
                     let mut calendar = false;
+                    let switcher_actions: Vec<SwitcherAction> =
+                        main.switcher_actions.try_iter().collect();
                     while let Ok(message) = main.ipc_rx.try_recv() {
                         match message {
                             FinderMessage::AppearancePreview { appearance } => {
@@ -3824,6 +3875,9 @@ mod windows_app {
                     if let Some(mut appearance) = preview {
                         appearance.glass = appearance.glass.sanitize();
                         self.apply_appearance(appearance, window);
+                    }
+                    for action in switcher_actions {
+                        self.handle_switcher_action(action);
                     }
                     self.handle_requests(window);
                 }
@@ -4195,8 +4249,10 @@ mod windows_app {
         window_animator.apply_settings(appearance.animations);
 
         let (request_tx, requests) = mpsc::channel();
+        let (switcher_tx, switcher_actions) = mpsc::channel();
         let trash_monitor = Some(AsyncTrashMonitor::start(window.hwnd()));
         let show_system_hud = config.show_system_hud;
+        let show_window_switcher = config.show_window_switcher;
         let main = MainServices {
             window_animator,
             alerts: AlertService::start(
@@ -4215,6 +4271,19 @@ mod windows_app {
                 window.capture_source(),
                 show_system_hud,
             ),
+            switcher: WindowSwitcherService::start(
+                AlertLook {
+                    appearance,
+                    theme: theme.clone(),
+                },
+                window.capture_source(),
+                shell_pid,
+                Arc::clone(&windows),
+                show_window_switcher,
+                switcher_tx,
+                window.ipc_wake_handle(),
+            ),
+            switcher_actions,
             trash_monitor,
             win_hooks,
             window_sync,
@@ -4262,6 +4331,7 @@ mod windows_app {
         app.status_worker = Some(status_worker);
         app.pinned_tray_keys = config.pinned_tray_items.clone();
         app.show_system_hud = show_system_hud;
+        app.show_window_switcher = show_window_switcher;
         app.spotlight_hotkey = spotlight_hotkey;
 
         // Pre-populate startup icons synchronously so Frame #0 renders crisp icons with zero pop-in.
