@@ -10,7 +10,7 @@ use crate::appearance::{
     AccentColor, Appearance, DockPreferences, GlassMode, GlassProfile, InterfaceTheme,
     WindowAnimationSettings,
 };
-use crate::display::{DockAppsScope, DockDisplays};
+use crate::display::{DockAppsScope, DockDisplays, DockPosition};
 use crate::dock_visibility::DockHideMode;
 use crate::error::CoreError;
 use crate::menu_bar::MenuBarConfig;
@@ -66,6 +66,9 @@ pub struct DockConfig {
     /// Up to 3 recently closed unpinned apps remembered across restarts.
     #[serde(default)]
     pub recent_apps: Vec<PinnedApp>,
+    /// `Settings → Desktop & Dock → Position on screen`.
+    #[serde(default)]
+    pub position: DockPosition,
     /// `Settings → Desktop & Dock → Automatically hide and show the Dock`.
     #[serde(default)]
     pub hide_mode: DockHideMode,
@@ -188,6 +191,7 @@ impl DockConfig {
             show_indicators: true,
             show_recents: false,
             recent_apps: Vec::new(),
+            position: DockPosition::Bottom,
             hide_mode: DockHideMode::Never,
             displays: DockDisplays::Main,
             apps_scope: DockAppsScope::AllDisplays,
@@ -302,6 +306,7 @@ impl DockConfig {
                 animate_launch: self.animate_launch,
                 show_indicators: self.show_indicators,
                 show_recents: self.show_recents,
+                position: self.position,
                 hide_mode: self.hide_mode,
                 displays: self.displays,
                 apps_scope: self.apps_scope,
@@ -327,6 +332,7 @@ impl DockConfig {
         self.animate_launch = dock.animate_launch;
         self.show_indicators = dock.show_indicators;
         self.show_recents = dock.show_recents;
+        self.position = dock.position;
         self.hide_mode = dock.hide_mode;
         self.displays = dock.displays;
         self.apps_scope = dock.apps_scope;
@@ -1280,6 +1286,7 @@ impl DockModel {
             show_indicators: true,
             show_recents: self.show_recents,
             recent_apps: self.recent_apps.clone(),
+            position: DockPosition::Bottom,
             hide_mode: DockHideMode::Never,
             displays: DockDisplays::Main,
             apps_scope: DockAppsScope::AllDisplays,
@@ -1310,6 +1317,7 @@ mod tests {
             animate_launch: false,
             show_indicators: false,
             show_recents: true,
+            position: DockPosition::Left,
             hide_mode: DockHideMode::WhenCovered,
             displays: DockDisplays::All,
             apps_scope: DockAppsScope::ThisDisplay,
@@ -1339,6 +1347,7 @@ mod tests {
                 && old.show_window_tiling
                 && old.show_media_hud
         );
+        assert_eq!(old.position, DockPosition::Bottom);
         assert_eq!(
             old.hide_mode,
             DockHideMode::Never,

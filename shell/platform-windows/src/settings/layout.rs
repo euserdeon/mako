@@ -2,8 +2,8 @@ use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::i18n::SettingsStrings;
 use shell_core::{
     AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
-    DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme, Language,
-    LanguagePreference, MenuBarEventMode, TrayDisplayMode,
+    DockPosition, DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme,
+    Language, LanguagePreference, MenuBarEventMode, TrayDisplayMode,
 };
 use shell_ui::RectF;
 
@@ -140,9 +140,6 @@ pub(super) enum MinimizeEffect {
 /// interactive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Unavailable {
-    PositionLeft,
-    PositionBottom,
-    PositionRight,
     TitleBarZoom,
     TitleBarMinimize,
     MinimizeIntoIcon,
@@ -151,7 +148,7 @@ pub(super) enum Unavailable {
 impl Unavailable {
     /// What Mako does today, shown as the (fixed) choice.
     pub const fn is_on(self) -> bool {
-        matches!(self, Self::PositionBottom | Self::TitleBarZoom)
+        matches!(self, Self::TitleBarZoom)
     }
 
     /// Whether the option is drawn as a switch (the rest are choices in a list).
@@ -205,6 +202,8 @@ pub(super) enum Control {
     /// Desktop & Dock → `Show suggested and recent apps in Dock`.
     ToggleRecents,
     Unavailable(Unavailable),
+    /// `Position on screen`: Left, Bottom, or Right.
+    DockPosition(DockPosition),
     /// `Automatically hide the Dock` (macOS: "Automatically hide and show the Dock").
     DockHide(DockHideMode),
     /// `Show Dock on`: the main display or every display.
@@ -278,6 +277,7 @@ impl Control {
                 appearance.animations.genie_minimize == (effect == MinimizeEffect::Genie)
             }
             Self::Unavailable(option) => option.is_on(),
+            Self::DockPosition(pos) => appearance.dock.position == pos,
             Self::DockHide(mode) => appearance.dock.hide_mode == mode,
             Self::DockDisplays(displays) => appearance.dock.displays == displays,
             Self::DockApps(scope) => appearance.dock.apps_scope == scope,
@@ -838,12 +838,8 @@ impl Layout {
                 (
                     Popup::DockPosition,
                     t.position,
-                    false,
-                    &[
-                        (Control::Unavailable(Unavailable::PositionLeft), t.left),
-                        (Control::Unavailable(Unavailable::PositionBottom), t.bottom),
-                        (Control::Unavailable(Unavailable::PositionRight), t.right),
-                    ][..],
+                    true,
+                    &DockPosition::ALL.map(|pos| (Control::DockPosition(pos), pos.label(t)))[..],
                 ),
                 (
                     Popup::Minimize,
@@ -1696,6 +1692,7 @@ mod tests {
                 Control::Slider(SliderId::DockSize),
                 Control::Slider(SliderId::DockMagnification),
                 Control::Slider(SliderId::DockRevealDelay),
+                Control::Popup(Popup::DockPosition),
                 Control::Popup(Popup::Minimize),
                 Control::Popup(Popup::DockHide),
                 Control::Popup(Popup::DockDisplays),
@@ -1716,12 +1713,16 @@ mod tests {
             assert!(!controls.iter().any(|control| {
                 matches!(
                     control,
-                    Control::Unavailable(_)
-                        | Control::Popup(Popup::DockPosition | Popup::TitleBarDoubleClick)
+                    Control::Unavailable(_) | Control::Popup(Popup::TitleBarDoubleClick)
                 )
             }));
             assert_eq!(dock.popups.len(), 6);
             for (id, choices) in [
+                (
+                    Popup::DockPosition,
+                    &[DockPosition::Left, DockPosition::Bottom, DockPosition::Right]
+                        .map(Control::DockPosition)[..],
+                ),
                 (
                     Popup::Minimize,
                     &[MinimizeEffect::Genie, MinimizeEffect::Scale].map(Control::Minimize)[..],
@@ -2139,7 +2140,12 @@ mod tests {
             .collect();
         assert_eq!(
             live,
-            [Popup::Language, Popup::DockHide, Popup::DockDisplays]
+            [
+                Popup::Language,
+                Popup::DockPosition,
+                Popup::DockHide,
+                Popup::DockDisplays
+            ]
         );
     }
 

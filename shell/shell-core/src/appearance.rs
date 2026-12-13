@@ -474,6 +474,9 @@ pub struct DockPreferences {
     /// Show up to 3 recently closed unpinned apps in the Dock.
     #[serde(default)]
     pub show_recents: bool,
+    /// Which edge of the screen the Dock sits on (`Left`, `Bottom`, `Right`).
+    #[serde(default)]
+    pub position: crate::display::DockPosition,
     /// Automatically hide and show the Dock.
     #[serde(default)]
     pub hide_mode: crate::dock_visibility::DockHideMode,
@@ -563,6 +566,7 @@ impl Default for DockPreferences {
             animate_launch: true,
             show_indicators: true,
             show_recents: false,
+            position: crate::display::DockPosition::Bottom,
             hide_mode: crate::dock_visibility::DockHideMode::Never,
             displays: crate::display::DockDisplays::Main,
             apps_scope: crate::display::DockAppsScope::AllDisplays,

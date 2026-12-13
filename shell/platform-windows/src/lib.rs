@@ -128,7 +128,7 @@ pub use app_window::{
     windows_apps_use_dark_theme,
 };
 #[cfg(windows)]
-pub use appbar::{AppBarNotice, Win32AppBarHost};
+pub use appbar::{AppBarEdge, AppBarNotice, Win32AppBarHost};
 #[cfg(windows)]
 pub use calendar::{default_calendar_data_path, run_calendar_app};
 #[cfg(windows)]

@@ -86,12 +86,18 @@ float4 dock_quad_pixel(QuadOut i) : SV_Target {
         float4 fg = float4(quad_color.rgb * fg_a, fg_a);
         return fg + sh * (1.0 - fg.a);
     }
-    // mode == 3: Vertical separator with smooth faded tips and 1px horizontal AA.
-    float cx = quad_rect.x + quad_rect.z * 0.5;
-    float vt = saturate((i.px.y - quad_rect.y) / max(quad_rect.w, 1.0));
-    float v_fade = saturate(min(vt * 5.0, (1.0 - vt) * 5.0));
-    float h_cov = saturate(1.0 - abs(i.px.x - cx));
-    float a = quad_color.a * v_fade * h_cov;
+    // mode == 3: Vertical or horizontal separator with smooth faded tips and 1px AA.
+    bool horiz = quad_rect.z > quad_rect.w;
+    float along_t = horiz
+        ? saturate((i.px.x - quad_rect.x) / max(quad_rect.z, 1.0))
+        : saturate((i.px.y - quad_rect.y) / max(quad_rect.w, 1.0));
+    float tip_fade = saturate(min(along_t * 5.0, (1.0 - along_t) * 5.0));
+    float center_across = horiz
+        ? (quad_rect.y + quad_rect.w * 0.5)
+        : (quad_rect.x + quad_rect.z * 0.5);
+    float across_px = horiz ? i.px.y : i.px.x;
+    float across_cov = saturate(1.0 - abs(across_px - center_across));
+    float a = quad_color.a * tip_fade * across_cov;
     return float4(quad_color.rgb * a, a);
 }
 
@@ -137,17 +143,39 @@ float liquid_distance(float2 p, out float2 normal) {
     float scale = geometry.z;
     float radius = (12.0 + 4.0 * hover.w) * scale * hover.z;
     float smoothing = (7.0 + 4.0 * hover.w) * scale * hover.z;
-    float hover_x = (hover.x * 2.0 - 1.0) * pill.z;
-    if (abs(p.x - hover_x) > radius * 2.0 + smoothing + 14.0
-        || abs(p.y + pill.w) > radius * 1.6 + smoothing + 14.0) {
-        return base;
+    float2 probe;
+    float depth_t;
+    if (material.z < 0.5) {
+        // Bottom Dock: anchor bulge to the top curved lip.
+        float hover_x = (hover.x * 2.0 - 1.0) * pill.z;
+        if (abs(p.x - hover_x) > radius * 2.0 + smoothing + 14.0
+            || abs(p.y + pill.w) > radius * 1.6 + smoothing + 14.0) {
+            return base;
+        }
+        probe = float2(hover_x, -pill.w);
+        depth_t = hover.y;
+    } else if (material.z < 1.5) {
+        // Left Dock: anchor bulge to the inward right lip.
+        float hover_y = (hover.y * 2.0 - 1.0) * pill.w;
+        if (abs(p.y - hover_y) > radius * 2.0 + smoothing + 14.0
+            || abs(p.x - pill.z) > radius * 1.6 + smoothing + 14.0) {
+            return base;
+        }
+        probe = float2(pill.z, hover_y);
+        depth_t = 1.0 - hover.x;
+    } else {
+        // Right Dock: anchor bulge to the inward left lip.
+        float hover_y = (hover.y * 2.0 - 1.0) * pill.w;
+        if (abs(p.y - hover_y) > radius * 2.0 + smoothing + 14.0
+            || abs(p.x + pill.z) > radius * 1.6 + smoothing + 14.0) {
+            return base;
+        }
+        probe = float2(-pill.z, hover_y);
+        depth_t = hover.x;
     }
-
-    // Anchor to the curved top edge so the Dock's bottom remains on its shelf.
-    float2 probe = float2(hover_x, -pill.w);
     float2 outward;
     float edge = pill_distance(probe, outward);
-    float2 center = probe - outward * (edge + radius * lerp(0.53, 0.78, hover.y));
+    float2 center = probe - outward * (edge + radius * lerp(0.53, 0.78, depth_t));
     float2 tangent = float2(-outward.y, outward.x);
     float2 local = p - center;
     float2 stretch = float2(1.10 + 0.42 * hover.w, 1.0 - 0.12 * hover.w);

@@ -7,8 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use shell_core::{
-    DockTheme, DockThemeMode, Language, MAX_DOCK_MENU_WINDOWS, PinnedStack, ScreenRect,
-    StackDisplayAs, StackSortBy, StackViewMode, TileAction, TopBarItemId, WindowId,
+    DockPosition, DockTheme, DockThemeMode, Language, MAX_DOCK_MENU_WINDOWS, PinnedStack,
+    ScreenRect, StackDisplayAs, StackSortBy, StackViewMode, TileAction, TopBarItemId, WindowId,
     format_dock_window_label, ui_strings,
 };
 use shell_ports::PortError;
@@ -1239,11 +1239,13 @@ impl LayeredDockWindow {
     }
 
     /// Draws the Dock; `slid` is how far (px) its pill is below where it rests.
+    #[allow(clippy::too_many_arguments)]
     pub fn present_gpu_scene(
         &mut self,
         rect: ScreenRect,
         pill: [f32; 4],
-        slid: f32,
+        slid: (f32, f32),
+        position: DockPosition,
         radius: f32,
         theme: &DockTheme,
         overlay: &GpuDockOverlay<'_>,
@@ -1254,7 +1256,7 @@ impl LayeredDockWindow {
             .as_mut()
             .ok_or(PortError::Unsupported("D3D11 Dock glass"))?;
         let result = glass
-            .present_scene(rect, pill, slid, radius, theme, overlay)
+            .present_scene(rect, pill, slid, position, radius, theme, overlay)
             .map_err(|error| PortError::OsError {
                 op: "D3D11 Dock scene",
                 message: error.to_string(),

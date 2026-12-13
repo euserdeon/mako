@@ -1,9 +1,10 @@
-use shell_core::{MonitorMetrics, ScreenRect};
+use shell_core::{DockPosition, MonitorMetrics, ScreenRect};
 use shell_ports::{AppBarHost, PortError};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
-    ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP,
-    ABN_POSCHANGED, ABN_STATECHANGE, ABN_WINDOWARRANGE, APPBARDATA, SHAppBarMessage,
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
+    ABN_FULLSCREENAPP, ABN_POSCHANGED, ABN_STATECHANGE, ABN_WINDOWARRANGE, APPBARDATA,
+    SHAppBarMessage,
 };
 
 /// The screen edge an appbar sits on.
@@ -11,6 +12,18 @@ use windows::Win32::UI::Shell::{
 pub enum AppBarEdge {
     Top,
     Bottom,
+    Left,
+    Right,
+}
+
+impl From<DockPosition> for AppBarEdge {
+    fn from(pos: DockPosition) -> Self {
+        match pos {
+            DockPosition::Bottom => Self::Bottom,
+            DockPosition::Left => Self::Left,
+            DockPosition::Right => Self::Right,
+        }
+    }
 }
 
 /// Custom callback message id for AppBar notifications.
@@ -47,24 +60,39 @@ impl AppBarNotice {
     }
 }
 
-/// The strip an appbar on `edge` asks for: the monitor's full width, `height` tall.
-pub(crate) fn edge_strip(monitor: ScreenRect, edge: AppBarEdge, height: i32) -> ScreenRect {
-    let height = height.clamp(1, monitor.height.max(1));
+/// The strip an appbar on `edge` asks for: full edge span with `thickness` pixels deep.
+pub(crate) fn edge_strip(monitor: ScreenRect, edge: AppBarEdge, thickness: i32) -> ScreenRect {
     match edge {
-        AppBarEdge::Top => ScreenRect::new(monitor.x, monitor.y, monitor.width, height),
+        AppBarEdge::Top => {
+            let h = thickness.clamp(1, monitor.height.max(1));
+            ScreenRect::new(monitor.x, monitor.y, monitor.width, h)
+        }
         AppBarEdge::Bottom => {
-            ScreenRect::new(monitor.x, monitor.bottom() - height, monitor.width, height)
+            let h = thickness.clamp(1, monitor.height.max(1));
+            ScreenRect::new(monitor.x, monitor.bottom() - h, monitor.width, h)
+        }
+        AppBarEdge::Left => {
+            let w = thickness.clamp(1, monitor.width.max(1));
+            ScreenRect::new(monitor.x, monitor.y, w, monitor.height)
+        }
+        AppBarEdge::Right => {
+            let w = thickness.clamp(1, monitor.width.max(1));
+            ScreenRect::new(monitor.right() - w, monitor.y, w, monitor.height)
         }
     }
 }
 
 /// Windows' answer to `ABM_QUERYPOS` may move the strip's edge-side (another appbar nearer the
-/// edge); the far side is fixed up to keep the height, as the documentation asks.
-pub(crate) fn fix_strip(queried: ScreenRect, edge: AppBarEdge, height: i32) -> ScreenRect {
+/// edge); the far side is fixed up to keep `thickness`, as the documentation asks.
+pub(crate) fn fix_strip(queried: ScreenRect, edge: AppBarEdge, thickness: i32) -> ScreenRect {
     match edge {
-        AppBarEdge::Top => ScreenRect::new(queried.x, queried.y, queried.width, height),
+        AppBarEdge::Top => ScreenRect::new(queried.x, queried.y, queried.width, thickness),
         AppBarEdge::Bottom => {
-            ScreenRect::new(queried.x, queried.bottom() - height, queried.width, height)
+            ScreenRect::new(queried.x, queried.bottom() - thickness, queried.width, thickness)
+        }
+        AppBarEdge::Left => ScreenRect::new(queried.x, queried.y, thickness, queried.height),
+        AppBarEdge::Right => {
+            ScreenRect::new(queried.right() - thickness, queried.y, thickness, queried.height)
         }
     }
 }
@@ -116,8 +144,18 @@ impl Win32AppBarHost {
             uEdge: match self.edge {
                 AppBarEdge::Top => ABE_TOP,
                 AppBarEdge::Bottom => ABE_BOTTOM,
+                AppBarEdge::Left => ABE_LEFT,
+                AppBarEdge::Right => ABE_RIGHT,
             },
             ..Default::default()
+        }
+    }
+
+    /// Switches which screen edge this appbar reserves (releasing any existing reservation first).
+    pub fn set_edge(&mut self, edge: AppBarEdge) {
+        if self.edge != edge {
+            self.release();
+            self.edge = edge;
         }
     }
 
@@ -225,6 +263,14 @@ mod tests {
             edge_strip(monitor, AppBarEdge::Top, 24),
             ScreenRect::new(-1920, 0, 1920, 24)
         );
+        assert_eq!(
+            edge_strip(monitor, AppBarEdge::Left, 76),
+            ScreenRect::new(-1920, 0, 76, 1080)
+        );
+        assert_eq!(
+            edge_strip(monitor, AppBarEdge::Right, 76),
+            ScreenRect::new(-76, 0, 76, 1080)
+        );
     }
 
     #[test]
@@ -240,6 +286,14 @@ mod tests {
         assert_eq!(
             fix_strip(queried, AppBarEdge::Top, 24),
             ScreenRect::new(0, 30, 1920, 24)
+        );
+        assert_eq!(
+            fix_strip(ScreenRect::new(0, 30, 40, 1050), AppBarEdge::Left, 76),
+            ScreenRect::new(0, 30, 76, 1050)
+        );
+        assert_eq!(
+            fix_strip(ScreenRect::new(1860, 30, 60, 1050), AppBarEdge::Right, 76),
+            ScreenRect::new(1844, 30, 76, 1050)
         );
     }
 

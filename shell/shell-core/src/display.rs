@@ -6,6 +6,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::window::{MonitorMetrics, ScreenRect};
 
+/// Which edge of the screen the Dock sits on (`Settings → Desktop & Dock → Position on screen`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockPosition {
+    #[default]
+    Bottom,
+    Left,
+    Right,
+}
+
+impl DockPosition {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Bottom, Self::Right];
+
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::Left => t.left,
+            Self::Bottom => t.bottom,
+            Self::Right => t.right,
+        }
+    }
+}
+
 /// Which displays have a Dock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,33 +117,84 @@ pub fn reconcile_docks(running: &[String], wanted: &[String]) -> (Vec<String>, V
     (start, stop)
 }
 
-/// The rectangle the Dock sits at the bottom of (its bottom edge is the Dock's floor).
+/// The rectangle the Dock sits against for `position` (`Left`, `Bottom`, or `Right`).
 ///
-/// - Replacing the taskbar, the Dock sits on the screen's own bottom edge: Explorer's taskbar
-///   reserves nothing there (it hides automatically, see `taskbar.rs`).
-/// - Otherwise it sits on the work area's bottom edge (above Explorer's taskbar), except that
-///   the Dock's own reserved strip (`own_strip`, right below the work area) is part of its
-///   floor: the Dock sits *in* the strip it reserved, not above it.
+/// - On `Bottom`: replacing the taskbar anchors to `screen_rect`; otherwise anchors to `work_area`
+///   extended downward by the Dock's own reserved appbar strip.
+/// - On `Left` / `Right`: starts from `work_area` (respecting the top menu bar, and Windows'
+///   taskbar if not replaced), extends down to `screen_rect.bottom()` when replacing the taskbar,
+///   and includes the Dock's own reserved left/right appbar strip so the Dock sits *inside* its
+///   own strip rather than pushed inward past it.
+pub fn dock_anchor_for(
+    monitor: MonitorMetrics,
+    replace_taskbar: bool,
+    own_strip: Option<ScreenRect>,
+    position: DockPosition,
+) -> ScreenRect {
+    match position {
+        DockPosition::Bottom => {
+            if replace_taskbar {
+                return monitor.screen_rect;
+            }
+            let work = monitor.work_area;
+            match own_strip {
+                Some(strip) if strip_is_below(work, strip) => {
+                    ScreenRect::new(work.x, work.y, work.width, strip.bottom() - work.y)
+                }
+                _ => work,
+            }
+        }
+        DockPosition::Left => {
+            let work = monitor.work_area;
+            let bottom = if replace_taskbar {
+                monitor.screen_rect.bottom().max(work.bottom())
+            } else {
+                work.bottom()
+            };
+            let left = match own_strip {
+                Some(strip) if strip_is_left(work, strip) => strip.x,
+                _ => work.x,
+            };
+            ScreenRect::new(left, work.y, work.right() - left, (bottom - work.y).max(1))
+        }
+        DockPosition::Right => {
+            let work = monitor.work_area;
+            let bottom = if replace_taskbar {
+                monitor.screen_rect.bottom().max(work.bottom())
+            } else {
+                work.bottom()
+            };
+            let right = match own_strip {
+                Some(strip) if strip_is_right(work, strip) => strip.right(),
+                _ => work.right(),
+            };
+            ScreenRect::new(work.x, work.y, (right - work.x).max(1), (bottom - work.y).max(1))
+        }
+    }
+}
+
+/// The rectangle the Dock sits at the bottom of (its bottom edge is the Dock's floor).
 pub fn dock_anchor(
     monitor: MonitorMetrics,
     replace_taskbar: bool,
     own_strip: Option<ScreenRect>,
 ) -> ScreenRect {
-    if replace_taskbar {
-        return monitor.screen_rect;
-    }
-    let work = monitor.work_area;
-    match own_strip {
-        Some(strip) if strip_is_below(work, strip) => {
-            ScreenRect::new(work.x, work.y, work.width, strip.bottom() - work.y)
-        }
-        _ => work,
-    }
+    dock_anchor_for(monitor, replace_taskbar, own_strip, DockPosition::Bottom)
 }
 
 /// Whether `strip` lies right below `work` (Windows put the work area's bottom edge on it).
 fn strip_is_below(work: ScreenRect, strip: ScreenRect) -> bool {
     !strip.is_empty() && (strip.y - work.bottom()).abs() <= 1 && strip.bottom() > work.bottom()
+}
+
+/// Whether `strip` lies directly to the left of `work`.
+fn strip_is_left(work: ScreenRect, strip: ScreenRect) -> bool {
+    !strip.is_empty() && (strip.right() - work.x).abs() <= 1 && strip.x < work.x
+}
+
+/// Whether `strip` lies directly to the right of `work`.
+fn strip_is_right(work: ScreenRect, strip: ScreenRect) -> bool {
+    !strip.is_empty() && (strip.x - work.right()).abs() <= 1 && strip.right() > work.right()
 }
 
 #[cfg(test)]

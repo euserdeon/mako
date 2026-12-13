@@ -28,7 +28,8 @@ mod windows_app {
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
     use platform_windows::{
-        AlertLook, AlertService, AppBarNotice, AsyncStackPreviewBuilder, AsyncTrashMonitor,
+        AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
+        AsyncTrashMonitor,
         AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, ContextMenuAction,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
@@ -56,12 +57,13 @@ mod windows_app {
     use shell_core::dock_visibility::NEAR_EDGE_DIPS;
     use shell_core::{
         ActiveAppInfo, Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
-        DockHideMode, DockModel, DockSlide, DockTheme, DockThemeMode, DockUtilityKind,
+        DockHideMode, DockModel, DockPosition, DockSlide, DockTheme, DockThemeMode,
+        DockUtilityKind,
         DockVisibility, GlassMode, IconBitmap, InterfaceTheme, Language, MAX_PINNED_TRAY_BAR_ICONS,
         MenuBarConfig,
         MonitorMetrics, NetworkStatus, PinnedApp, PinnedStack, PowerMode, ScreenRect, TileHistory,
         TopBarItemId,
-        TopBarSystemItem, TrayIconEntry, VisibilityInput, WindowId, WindowInfo, dock_anchor,
+        TopBarSystemItem, TrayIconEntry, VisibilityInput, WindowId, WindowInfo, dock_anchor_for,
         select_pinned_tray_items, ui_strings,
     };
     use shell_ipc::{
@@ -420,8 +422,10 @@ mod windows_app {
         /// When the pointer reached the edge of this hidden Dock: the log says how long it then
         /// took to come back.
         reveal_trace: Option<Instant>,
-        /// How far down the drawn Dock is from where it rests, in canvas pixels (`0` in place).
-        slide_dy: f32,
+        /// How far off its edge the drawn Dock is from where it rests, in canvas pixels (`0` in place).
+        slide_px: f32,
+        /// Signed `(dx, dy)` shift applied by the current hide slide.
+        slide_offset: (f32, f32),
         /// A button is held down on the Dock.
         pressed: bool,
         /// An external OLE file drag is currently hovering over the Dock (keeps auto-hide open).
@@ -650,8 +654,14 @@ mod windows_app {
         utilities: usize,
         theme: &DockTheme,
         monitor: MonitorMetrics,
+        position: DockPosition,
     ) -> (u32, u32) {
-        DockUiState::required_canvas_size_with_utilities(
+        let max_extent = if position.is_vertical() {
+            monitor.work_area.height.max(240) as u32
+        } else {
+            monitor.screen_rect.width.max(220) as u32
+        };
+        DockUiState::required_canvas_size_for_position(
             items + DockApp::CANVAS_HEADROOM_ITEMS,
             utilities,
             2,
@@ -659,7 +669,8 @@ mod windows_app {
                 shell_core::DockPreferences::MAX_ICON_SIZE,
                 shell_core::DockPreferences::MAX_MAGNIFICATION,
             ),
-            monitor.screen_rect.width.max(220) as u32,
+            max_extent,
+            position,
         )
     }
 
@@ -682,6 +693,7 @@ mod windows_app {
             } = parts;
             // Settle the springs so the very first frame is crisp and idle.
             let mut ui = DockUiState::new();
+            ui.set_position(appearance.dock.position);
             ui.set_utilities(model.utilities());
             let canvas_size = (rect.width as u32, rect.height as u32);
             for _ in 0..90 {
@@ -773,7 +785,8 @@ mod windows_app {
                 at_edge: false,
                 visibility_wake: None,
                 reveal_trace: None,
-                slide_dy: 0.0,
+                slide_px: 0.0,
+                slide_offset: (0.0, 0.0),
                 pressed: false,
                 external_drag_over: false,
                 pressed_app_id: None,
@@ -1304,13 +1317,33 @@ mod windows_app {
             canvas_w: u32,
             canvas_h: u32,
             theme: &DockTheme,
+            position: DockPosition,
         ) -> ScreenRect {
-            let w = (canvas_w as i32).min(anchor.width.max(220));
-            let h = canvas_h as i32;
-            let x = anchor.x + (anchor.width - w) / 2;
-            let y =
-                anchor.bottom() - h + DOCK_SHADOW_PAD_BOTTOM as i32 - theme.bottom_margin as i32;
-            ScreenRect::new(x, y.max(anchor.y), w, h)
+            match position {
+                DockPosition::Bottom => {
+                    let w = (canvas_w as i32).min(anchor.width.max(220));
+                    let h = canvas_h as i32;
+                    let x = anchor.x + (anchor.width - w) / 2;
+                    let y = anchor.bottom() - h + DOCK_SHADOW_PAD_BOTTOM as i32
+                        - theme.bottom_margin as i32;
+                    ScreenRect::new(x, y.max(anchor.y), w, h)
+                }
+                DockPosition::Left => {
+                    let w = (canvas_w as i32).min(anchor.width.max(176));
+                    let h = (canvas_h as i32).min(anchor.height.max(220));
+                    let x = anchor.x - DOCK_SHADOW_PAD_BOTTOM as i32 + theme.bottom_margin as i32;
+                    let y = anchor.y + (anchor.height - h) / 2;
+                    ScreenRect::new(x.max(anchor.x - DOCK_SHADOW_PAD_BOTTOM as i32), y.max(anchor.y), w, h)
+                }
+                DockPosition::Right => {
+                    let w = (canvas_w as i32).min(anchor.width.max(176));
+                    let h = (canvas_h as i32).min(anchor.height.max(220));
+                    let x = anchor.right() - w + DOCK_SHADOW_PAD_BOTTOM as i32
+                        - theme.bottom_margin as i32;
+                    let y = anchor.y + (anchor.height - h) / 2;
+                    ScreenRect::new(x, y.max(anchor.y), w, h)
+                }
+            }
         }
 
         /// Room for this many more icons (and the separator) is kept in the Dock window, so
@@ -1328,13 +1361,24 @@ mod windows_app {
             )
         }
 
+        fn dock_position(&self) -> DockPosition {
+            self.appearance.dock.position
+        }
+
         fn refresh_geometry_and_buffers(&mut self) {
-            let (cw, ch) = DockUiState::required_canvas_size_with_utilities(
+            let pos = self.dock_position();
+            let max_extent = if pos.is_vertical() {
+                self.monitor.work_area.height.max(240) as u32
+            } else {
+                self.monitor.screen_rect.width.max(220) as u32
+            };
+            let (cw, ch) = DockUiState::required_canvas_size_for_position(
                 self.model.items().len() + Self::CANVAS_HEADROOM_ITEMS,
                 self.model.utilities().len(),
                 2,
                 &self.canvas_theme(),
-                self.monitor.screen_rect.width.max(220) as u32,
+                max_extent,
+                pos,
             );
             self.apply_canvas(cw, ch);
         }
@@ -1342,19 +1386,32 @@ mod windows_app {
         /// After apps open or close: keep the window as it is while the row still fits, and
         /// only grow it (with fresh headroom) when it no longer does.
         fn refresh_geometry_for_item_change(&mut self) {
+            let pos = self.dock_position();
             let separators = usize::from(self.model.has_separator())
                 + usize::from(self.model.has_utility_separator());
-            let (need_w, need_h) = DockUiState::required_canvas_size_with_utilities(
+            let max_extent = if pos.is_vertical() {
+                self.monitor.work_area.height.max(240) as u32
+            } else {
+                self.monitor.screen_rect.width.max(220) as u32
+            };
+            let (need_w, need_h) = DockUiState::required_canvas_size_for_position(
                 self.model.items().len(),
                 self.model.utilities().len(),
                 separators,
                 &self.canvas_theme(),
-                self.monitor.screen_rect.width.max(220) as u32,
+                max_extent,
+                pos,
             );
             let current = self.window_rect;
-            let fits = need_h as i32 == current.height
-                && (need_w as i32 <= current.width
-                    || current.width >= self.monitor.screen_rect.width);
+            let fits = if pos.is_vertical() {
+                need_w as i32 == current.width
+                    && (need_h as i32 <= current.height
+                        || current.height >= self.monitor.work_area.height)
+            } else {
+                need_h as i32 == current.height
+                    && (need_w as i32 <= current.width
+                        || current.width >= self.monitor.screen_rect.width)
+            };
             if fits {
                 self.hit_region_mode = HitRegionMode::Unset;
             } else {
@@ -1362,13 +1419,19 @@ mod windows_app {
             }
         }
 
-        /// The rectangle the Dock sits at the bottom of (`shell_core::dock_anchor`).
+        /// The rectangle the Dock sits against (`shell_core::dock_anchor_for`).
         fn anchor(&self) -> ScreenRect {
-            dock_anchor(self.monitor, self.replace_taskbar, self.appbar.reserved())
+            dock_anchor_for(
+                self.monitor,
+                self.replace_taskbar,
+                self.appbar.reserved(),
+                self.dock_position(),
+            )
         }
 
         fn apply_canvas(&mut self, cw: u32, ch: u32) {
-            self.window_rect = Self::compute_window_rect(self.anchor(), cw, ch, &self.theme);
+            self.window_rect =
+                Self::compute_window_rect(self.anchor(), cw, ch, &self.theme, self.dock_position());
             self.hit_region_mode = HitRegionMode::Unset;
             if !self.frame_buf.is_empty() {
                 let pixels = (self.window_rect.width as usize) * (self.window_rect.height as usize);
@@ -1905,7 +1968,8 @@ mod windows_app {
 
         /// Where an icon is with the Dock in place, also while it is slid away or on its way.
         fn icon_screen_rect(&self, idx: usize) -> ScreenRect {
-            let top = self.window_rect.y as f32 - self.slide_dy;
+            let origin_x = self.window_rect.x as f32 - self.slide_offset.0;
+            let origin_y = self.window_rect.y as f32 - self.slide_offset.1;
             // By item, not by position: while an icon shrinks out of the row the scene holds an
             // extra slot for it, so scene positions and model indices disagree.
             if let Some(slot) = self
@@ -1915,8 +1979,8 @@ mod windows_app {
                 .find(|slot| slot.item_index == idx && slot.leaving.is_none())
             {
                 ScreenRect::new(
-                    self.window_rect.x + slot.rect.x.round() as i32,
-                    (top + slot.rect.y).round() as i32,
+                    (origin_x + slot.rect.x).round() as i32,
+                    (origin_y + slot.rect.y).round() as i32,
                     slot.rect.width.round().max(1.0) as i32,
                     slot.rect.height.round().max(1.0) as i32,
                 )
@@ -1924,8 +1988,8 @@ mod windows_app {
                 let pill = self.scene.pill_rect;
                 let size = self.theme.base_icon_size.round().max(32.0) as i32;
                 ScreenRect::new(
-                    self.window_rect.x + pill.center_x().round() as i32 - size / 2,
-                    (top + pill.center_y()).round() as i32 - size / 2,
+                    (origin_x + pill.center_x()).round() as i32 - size / 2,
+                    (origin_y + pill.center_y()).round() as i32 - size / 2,
                     size,
                     size,
                 )
@@ -1983,8 +2047,9 @@ mod windows_app {
             let pill = self.scene.pill_rect;
             let size = self.theme.base_icon_size.round().max(32.0) as i32;
             let pill_center = ScreenRect::new(
-                self.window_rect.x + pill.center_x().round() as i32 - size / 2,
-                (self.window_rect.y as f32 - self.slide_dy + pill.center_y()).round() as i32
+                (self.window_rect.x as f32 - self.slide_offset.0 + pill.center_x()).round() as i32
+                    - size / 2,
+                (self.window_rect.y as f32 - self.slide_offset.1 + pill.center_y()).round() as i32
                     - size / 2,
                 size,
                 size,
@@ -2018,13 +2083,42 @@ mod windows_app {
         /// the slide ends.
         fn install_reveal_hit_region(&mut self, window: &mut LayeredDockWindow) {
             let pill = self.scene.pill_rect;
-            let top = self.rest_pill_top();
-            let bottom = self.window_rect.height as f32;
-            window.set_interactive_shapes(
-                [pill.x, top, pill.width, pill.height],
-                self.scene.pill_corner_radius,
-                &[[pill.x, top, pill.width, (bottom - top).max(1.0)]],
-            );
+            let cw = self.window_rect.width as f32;
+            let ch = self.window_rect.height as f32;
+            match self.dock_position() {
+                DockPosition::Bottom => {
+                    let top = self.rest_pill_top();
+                    window.set_interactive_shapes(
+                        [pill.x, top, pill.width, pill.height],
+                        self.scene.pill_corner_radius,
+                        &[[pill.x, top, pill.width, (ch - top).max(1.0)]],
+                    );
+                }
+                DockPosition::Left => {
+                    let right = if self.rest_glass.is_empty() {
+                        cw
+                    } else {
+                        ((self.rest_glass.right() - self.window_rect.x) as f32).clamp(1.0, cw)
+                    };
+                    window.set_interactive_shapes(
+                        [0.0, pill.y, right, pill.height],
+                        self.scene.pill_corner_radius,
+                        &[[0.0, pill.y, right, pill.height]],
+                    );
+                }
+                DockPosition::Right => {
+                    let left = if self.rest_glass.is_empty() {
+                        0.0
+                    } else {
+                        ((self.rest_glass.x - self.window_rect.x) as f32).clamp(0.0, cw)
+                    };
+                    window.set_interactive_shapes(
+                        [left, pill.y, (cw - left).max(1.0), pill.height],
+                        self.scene.pill_corner_radius,
+                        &[[left, pill.y, (cw - left).max(1.0), pill.height]],
+                    );
+                }
+            }
             // A hover while it slides puts up the hover envelope (with room to magnify).
             self.hit_region_mode = HitRegionMode::Unset;
         }
@@ -2032,49 +2126,96 @@ mod windows_app {
         fn install_gpu_hit_region(&mut self, window: &mut LayeredDockWindow, force_tight: bool) {
             let pill = self.scene.pill_rect;
             let pill_arr = [pill.x, pill.y, pill.width, pill.height];
-            // The Dock reaches down to the screen's edge (`DockUiState::hit_test`): the pointer
-            // thrown against it stays on the Dock.
-            let edge = (self.window_rect.height as f32).max(pill.bottom());
+            let pos = self.dock_position();
+            let cw = self.window_rect.width as f32;
+            let ch = self.window_rect.height as f32;
             if !force_tight && self.is_animating {
                 if self.hit_region_mode == HitRegionMode::HoverEnvelope {
                     return;
                 }
                 if self.is_hovering {
-                    let extra_top =
+                    let extra =
                         (self.theme.base_icon_size * (self.theme.max_magnification - 1.0) + 18.0)
                             .ceil();
-                    let cw = self.window_rect.width as f32;
-                    let env_x = (pill.x - 48.0).max(4.0);
-                    let env_r = (pill.right() + 48.0).min((cw - 4.0).max(env_x + 16.0));
-                    // A Dock still sliding in rises to where it rests: keep that reachable.
-                    let top = if self.slide.value() > 0.0 {
-                        pill.y.min(self.rest_pill_top())
-                    } else {
-                        pill.y
+                    let env = match pos {
+                        DockPosition::Bottom => {
+                            let edge = ch.max(pill.bottom());
+                            let env_x = (pill.x - 48.0).max(4.0);
+                            let env_r = (pill.right() + 48.0).min((cw - 4.0).max(env_x + 16.0));
+                            let top = if self.slide.value() > 0.0 {
+                                pill.y.min(self.rest_pill_top())
+                            } else {
+                                pill.y
+                            };
+                            let env_y = (top - extra).max(0.0);
+                            [env_x, env_y, env_r - env_x, (edge - env_y).max(16.0)]
+                        }
+                        DockPosition::Left => {
+                            let env_y = (pill.y - 48.0).max(4.0);
+                            let env_b = (pill.bottom() + 48.0).min((ch - 4.0).max(env_y + 16.0));
+                            let env_r = (pill.right() + extra).min(cw).max(16.0);
+                            [0.0, env_y, env_r, env_b - env_y]
+                        }
+                        DockPosition::Right => {
+                            let edge = cw.max(pill.right());
+                            let env_y = (pill.y - 48.0).max(4.0);
+                            let env_b = (pill.bottom() + 48.0).min((ch - 4.0).max(env_y + 16.0));
+                            let env_x = (pill.x - extra).max(0.0);
+                            [env_x, env_y, (edge - env_x).max(16.0), env_b - env_y]
+                        }
                     };
-                    let env_y = (top - extra_top).max(0.0);
-                    let env = [env_x, env_y, env_r - env_x, (edge - env_y).max(16.0)];
                     window.set_interactive_shapes(pill_arr, self.scene.pill_corner_radius, &[env]);
                     self.hit_region_mode = HitRegionMode::HoverEnvelope;
                 }
                 return;
             }
-            // Each icon down to the edge, and the glass down to it too.
-            let extra_rects: Vec<[f32; 4]> = self
-                .scene
-                .icons
-                .iter()
-                .map(|slot| {
-                    let r = slot.rect;
-                    [r.x, r.y, r.width, (edge - r.y).max(r.height)]
-                })
-                .chain(std::iter::once([
-                    pill.x,
-                    pill.y,
-                    pill.width,
-                    (edge - pill.y).max(pill.height),
-                ]))
-                .collect();
+            // Each icon and the glass reach flush to the Dock's screen edge.
+            let extra_rects: Vec<[f32; 4]> = match pos {
+                DockPosition::Bottom => {
+                    let edge = ch.max(pill.bottom());
+                    self.scene
+                        .icons
+                        .iter()
+                        .map(|slot| {
+                            let r = slot.rect;
+                            [r.x, r.y, r.width, (edge - r.y).max(r.height)]
+                        })
+                        .chain(std::iter::once([
+                            pill.x,
+                            pill.y,
+                            pill.width,
+                            (edge - pill.y).max(pill.height),
+                        ]))
+                        .collect()
+                }
+                DockPosition::Left => self
+                    .scene
+                    .icons
+                    .iter()
+                    .map(|slot| {
+                        let r = slot.rect;
+                        [0.0, r.y, r.right().max(r.width), r.height]
+                    })
+                    .chain(std::iter::once([0.0, pill.y, pill.right(), pill.height]))
+                    .collect(),
+                DockPosition::Right => {
+                    let edge = cw.max(pill.right());
+                    self.scene
+                        .icons
+                        .iter()
+                        .map(|slot| {
+                            let r = slot.rect;
+                            [r.x, r.y, (edge - r.x).max(r.width), r.height]
+                        })
+                        .chain(std::iter::once([
+                            pill.x,
+                            pill.y,
+                            (edge - pill.x).max(pill.width),
+                            pill.height,
+                        ]))
+                        .collect()
+                }
+            };
             window.set_interactive_shapes(pill_arr, self.scene.pill_corner_radius, &extra_rects);
             self.hit_region_mode = HitRegionMode::Tight;
         }
@@ -2091,12 +2232,13 @@ mod windows_app {
                 (cw, ch),
             );
             let slide = self.slide.value();
-            self.slide_dy = 0.0;
+            self.slide_px = 0.0;
+            self.slide_offset = (0.0, 0.0);
             if slide == 0.0 && !self.is_hovering {
                 self.rest_glass = self.glass_screen_rect();
             } else if slide > 0.0 {
-                self.slide_dy = self.scene.slide_travel() * slide;
-                self.scene.shift_down(self.slide_dy);
+                self.slide_px = self.scene.slide_travel() * slide;
+                self.slide_offset = self.scene.shift_off_edge(self.slide_px);
             }
 
             if self.icon_keys.len() != self.model.items().len()
@@ -2180,11 +2322,11 @@ mod windows_app {
                         }
                     })
                     .collect();
-                let separators: Vec<([f32; 3], u32)> = self
+                let separators: Vec<([f32; 4], u32)> = self
                     .scene
                     .separators
                     .iter()
-                    .map(|&(sx, y0, y1)| ([sx, y0, y1], self.theme.separator_argb))
+                    .map(|sep| ([sep.x, sep.y, sep.width, sep.height], self.theme.separator_argb))
                     .collect();
                 let overlay = GpuDockOverlay {
                     icons: &gpu_icons,
@@ -2193,7 +2335,8 @@ mod windows_app {
                 if let Err(err) = window.present_gpu_scene(
                     self.window_rect,
                     [pill.x, pill.y, pill.width, pill.height],
-                    self.slide_dy,
+                    self.slide_offset,
+                    self.dock_position(),
                     self.scene.pill_corner_radius,
                     &self.theme,
                     &overlay,
@@ -2404,6 +2547,16 @@ mod windows_app {
             if previous_dock.displays != dock.displays {
                 self.reconcile_other_docks(window);
             }
+            if previous_dock.position != dock.position {
+                self.ui.set_position(dock.position);
+                self.apply_appbar_if_enabled();
+                self.refresh_geometry_and_buffers();
+                if !window.is_hidden() {
+                    self.render_and_present(window);
+                }
+                self.look_for_cover();
+                self.update_visibility(window);
+            }
             if previous_dock.show_recents != dock.show_recents {
                 let windows = self.my_windows();
                 let shell_pid = self.shell_pid;
@@ -2459,10 +2612,13 @@ mod windows_app {
         }
 
         fn apply_appbar_if_enabled(&mut self) {
+            self.appbar.set_edge(AppBarEdge::from(self.dock_position()));
             if self.reserves() {
                 let _ = self
                     .appbar
-                    .reserve_bottom(Self::reserved_height(&self.theme), self.monitor);
+                    .reserve(Self::reserved_height(&self.theme), self.monitor.screen_rect);
+                self.set_monitor(self.read_monitor());
+            } else {
                 self.set_monitor(self.read_monitor());
             }
         }
@@ -2521,6 +2677,7 @@ mod windows_app {
                 && pointer_near_edge(
                     anchor,
                     (NEAR_EDGE_DIPS * self.monitor.dpi_scale).round() as i32,
+                    self.dock_position(),
                 );
             let input = VisibilityInput {
                 mode,
@@ -2547,9 +2704,10 @@ mod windows_app {
             // would drop as if the Dock were leaving); there the pointer near the edge
             // (`near_edge`) and on the Dock (`over_dock`) hold it.
             let strip = state.edge_trigger && !state.shown;
+            let pos = self.dock_position();
             if let Some(edge) = &mut self.edge {
                 if strip {
-                    edge.place(edge_strip(anchor));
+                    edge.place(edge_strip(anchor, pos));
                 }
                 edge.set_shown(strip);
             }
@@ -2588,12 +2746,12 @@ mod windows_app {
         /// clickable where it is drawn and where it comes to rest, so it never waits for its
         /// slide to end.
         fn hit_at(&self, x: f32, y: f32) -> HitResult {
-            let below = if self.slide.is_hidden() {
+            let offset = if self.slide.is_hidden() {
                 0.0
             } else {
-                self.slide_dy
+                self.slide_px
             };
-            DockUiState::hit_test_arriving(&self.scene, x, y, below)
+            DockUiState::hit_test_arriving(&self.scene, x, y, offset)
         }
     }
 
@@ -2661,7 +2819,7 @@ mod windows_app {
                     "dock reveal: button at ({local_x:.0}, {local_y:.0}) on {hit:?}, {} ms after \
                      the pointer reached the edge, {:.1} px from rest",
                     at.elapsed().as_millis(),
-                    self.slide_dy
+                    self.slide_px
                 ));
             }
             match hit {
@@ -2729,7 +2887,7 @@ mod windows_app {
                                 "dock reveal: pointer on the Dock {} ms after it reached the \
                                  edge, {:.1} px from rest",
                                 at.elapsed().as_millis(),
-                                self.slide_dy
+                                self.slide_px
                             ));
                         }
                         self.update_visibility(window);
@@ -3407,16 +3565,47 @@ mod windows_app {
                                 spawn_open_recycle_bin();
                             }
                             Some(DockUtilityKind::Stack(stack)) => {
-                                let anchor_x = self
+                                let slot_opt = self
                                     .scene
                                     .icons
                                     .iter()
-                                    .find(|s| s.utility_index == Some(u))
-                                    .map_or(self.window_rect.x + lx.round() as i32, |slot| {
-                                        self.window_rect.x + slot.rect.center_x().round() as i32
-                                    });
-                                let anchor_top_y =
-                                    self.window_rect.y + self.scene.pill_rect.y.floor() as i32;
+                                    .find(|s| s.utility_index == Some(u));
+                                let (anchor_x, anchor_top_y) = match self.dock_position() {
+                                    DockPosition::Bottom => (
+                                        slot_opt.map_or(
+                                            self.window_rect.x + lx.round() as i32,
+                                            |slot| {
+                                                self.window_rect.x
+                                                    + slot.rect.center_x().round() as i32
+                                            },
+                                        ),
+                                        self.window_rect.y + self.scene.pill_rect.y.floor() as i32,
+                                    ),
+                                    DockPosition::Left => (
+                                        self.window_rect.x
+                                            + self.scene.pill_rect.right().ceil() as i32
+                                            + 12,
+                                        slot_opt.map_or(
+                                            self.window_rect.y + ly.round() as i32,
+                                            |slot| {
+                                                self.window_rect.y
+                                                    + slot.rect.center_y().round() as i32
+                                            },
+                                        ),
+                                    ),
+                                    DockPosition::Right => (
+                                        self.window_rect.x
+                                            + self.scene.pill_rect.x.floor() as i32
+                                            - 12,
+                                        slot_opt.map_or(
+                                            self.window_rect.y + ly.round() as i32,
+                                            |slot| {
+                                                self.window_rect.y
+                                                    + slot.rect.center_y().round() as i32
+                                            },
+                                        ),
+                                    ),
+                                };
                                 // Relax magnified Dock hover immediately per tidal-glass-liquid-ui
                                 // so the Stack popover unfurls cleanly above the resting Dock pill.
                                 self.is_hovering = false;
@@ -3460,7 +3649,7 @@ mod windows_app {
                     local_x,
                     local_y,
                     screen_x,
-                    screen_y: _,
+                    screen_y,
                 } => {
                     let hit = self.hit_at(local_x, local_y);
                     let hit_idx = match hit {
@@ -3510,26 +3699,39 @@ mod windows_app {
                     // Anchor strictly at a FIXED constant height above the Dock pill's resting top
                     // (never jumping higher when an icon is zoomed!), and smoothly relax Dock hover
                     // just like macOS so magnified icons settle cleanly out of the way.
-                    let anchor_x = if let Some(u) = hit_util
-                        && let Some(slot) = self
-                            .scene
+                    let hit_slot = if let Some(u) = hit_util {
+                        self.scene
                             .icons
                             .iter()
                             .find(|s| s.utility_index == Some(u))
-                    {
-                        self.window_rect.x + slot.rect.center_x().round() as i32
-                    } else if let Some(idx) = hit_idx
-                        && let Some(slot) = self
-                            .scene
+                    } else if let Some(idx) = hit_idx {
+                        self.scene
                             .icons
                             .iter()
                             .find(|s| s.utility_index.is_none() && s.item_index == idx)
-                    {
-                        self.window_rect.x + slot.rect.center_x().round() as i32
                     } else {
-                        screen_x
+                        None
                     };
-                    let anchor_top_y = self.window_rect.y + self.scene.pill_rect.y.floor() as i32;
+                    let (anchor_x, anchor_top_y) = match self.dock_position() {
+                        DockPosition::Bottom => (
+                            hit_slot.map_or(screen_x, |slot| {
+                                self.window_rect.x + slot.rect.center_x().round() as i32
+                            }),
+                            self.window_rect.y + self.scene.pill_rect.y.floor() as i32,
+                        ),
+                        DockPosition::Left => (
+                            self.window_rect.x + self.scene.pill_rect.right().ceil() as i32 + 12,
+                            hit_slot.map_or(screen_y, |slot| {
+                                self.window_rect.y + slot.rect.center_y().round() as i32
+                            }),
+                        ),
+                        DockPosition::Right => (
+                            self.window_rect.x + self.scene.pill_rect.x.floor() as i32 - 12,
+                            hit_slot.map_or(screen_y, |slot| {
+                                self.window_rect.y + slot.rect.center_y().round() as i32
+                            }),
+                        ),
+                    };
 
                     self.is_hovering = false;
                     self.ui.set_hover(None);
@@ -4452,12 +4654,20 @@ mod windows_app {
         }
 
         // Sized for the largest Dock Settings offers (see `DockApp::canvas_theme`).
-        let (cw, ch) = dock_canvas(model.items().len(), model.utilities().len(), &theme, monitor);
+        let dock_pos = appearance.dock.position;
+        let (cw, ch) = dock_canvas(
+            model.items().len(),
+            model.utilities().len(),
+            &theme,
+            monitor,
+            dock_pos,
+        );
         let initial_rect = DockApp::compute_window_rect(
-            dock_anchor(monitor, replace_taskbar, None),
+            dock_anchor_for(monitor, replace_taskbar, None, dock_pos),
             cw,
             ch,
             &theme,
+            dock_pos,
         );
 
         // 3. Create the shader presenter and the separate native input window.
@@ -4490,17 +4700,18 @@ mod windows_app {
         // 5. Optional appbar reservation of the Dock's strip (maximized windows stop above the
         //    Dock). Works with the taskbar replaced too: Mako no longer writes the work area,
         //    so Windows keeps this reservation itself.
-        let mut appbar = Win32AppBarHost::new(window.hwnd());
+        let mut appbar = Win32AppBarHost::on_edge(window.hwnd(), AppBarEdge::from(dock_pos));
         if appearance.dock.hide_mode.reserves() {
-            let _ = appbar.reserve_bottom(DockApp::reserved_height(&theme), monitor);
+            let _ = appbar.reserve(DockApp::reserved_height(&theme), monitor.screen_rect);
             monitor = primary_monitor_metrics();
         }
 
         let rect = DockApp::compute_window_rect(
-            dock_anchor(monitor, replace_taskbar, appbar.reserved()),
+            dock_anchor_for(monitor, replace_taskbar, appbar.reserved(), dock_pos),
             cw,
             ch,
             &theme,
+            dock_pos,
         );
 
         let menu_styler = Win32MenuStylerGuard::install(appearance.interface.dark(os_dark));
@@ -4693,12 +4904,20 @@ mod windows_app {
             return Ok(());
         };
         let theme = dock_theme(appearance, os_dark);
-        let (cw, ch) = dock_canvas(model.items().len(), model.utilities().len(), &theme, monitor);
+        let dock_pos = appearance.dock.position;
+        let (cw, ch) = dock_canvas(
+            model.items().len(),
+            model.utilities().len(),
+            &theme,
+            monitor,
+            dock_pos,
+        );
         let initial_rect = DockApp::compute_window_rect(
-            dock_anchor(monitor, replace_taskbar, None),
+            dock_anchor_for(monitor, replace_taskbar, None, dock_pos),
             cw,
             ch,
             &theme,
+            dock_pos,
         );
         let mut window = match LayeredDockWindow::create(initial_rect) {
             Ok(window) => window,
@@ -4707,16 +4926,17 @@ mod windows_app {
                 return Err(err).context("failed to create a Dock window");
             }
         };
-        let mut appbar = Win32AppBarHost::new(window.hwnd());
+        let mut appbar = Win32AppBarHost::on_edge(window.hwnd(), AppBarEdge::from(dock_pos));
         if appearance.dock.hide_mode.reserves() {
-            let _ = appbar.reserve_bottom(DockApp::reserved_height(&theme), monitor);
+            let _ = appbar.reserve(DockApp::reserved_height(&theme), monitor.screen_rect);
             monitor = display_metrics(&link.device).unwrap_or(monitor);
         }
         let rect = DockApp::compute_window_rect(
-            dock_anchor(monitor, replace_taskbar, appbar.reserved()),
+            dock_anchor_for(monitor, replace_taskbar, appbar.reserved(), dock_pos),
             cw,
             ch,
             &theme,
+            dock_pos,
         );
         let device = link.device.clone();
         let wake = window.ipc_wake_handle();

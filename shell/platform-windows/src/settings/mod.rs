@@ -744,6 +744,7 @@ impl SettingsApp {
             Control::ToggleWindowTiling => {
                 appearance.dock.show_window_tiling = !appearance.dock.show_window_tiling;
             }
+            Control::DockPosition(position) => appearance.dock.position = position,
             Control::DockHide(mode) => appearance.dock.hide_mode = mode,
             Control::DockDisplays(displays) => appearance.dock.displays = displays,
             Control::DockApps(scope) => appearance.dock.apps_scope = scope,

@@ -4,7 +4,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
 
-use shell_core::{DockTheme, IconBitmap, ScreenRect};
+use shell_core::{DockPosition, DockTheme, IconBitmap, ScreenRect};
 use tidal_glass::math::{Spring1D, Spring2D, SpringParams, Vec2};
 use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -51,22 +51,47 @@ const HLSL: &str = include_str!("dock_glass.hlsl");
 /// would come back with the desktop of when it left.
 fn dock_capture_rect(
     canvas: ScreenRect,
-    [_, y, _, h]: [f32; 4],
-    slid: f32,
+    [x, y, w, h]: [f32; 4],
+    slid: (f32, f32),
     scale: f32,
     blur: f32,
+    position: DockPosition,
 ) -> ScreenRect {
-    let y = y - slid;
+    let x = x - slid.0;
+    let y = y - slid.1;
     let margin = (CAPTURE_PADDING_DIPS * scale + blur + 2.0).ceil() as i32;
-    // Include the liquid bulge and reserve the full hover width before the pill expands.
     let pull = (16.0 * scale).ceil() as i32;
-    let top = y.floor() as i32 - margin - pull;
-    ScreenRect::new(
-        canvas.x - margin,
-        canvas.y + top,
-        canvas.width + margin * 2,
-        (y + h).ceil() as i32 + margin - top,
-    )
+    match position {
+        DockPosition::Bottom => {
+            let top = y.floor() as i32 - margin - pull;
+            ScreenRect::new(
+                canvas.x - margin,
+                canvas.y + top,
+                canvas.width + margin * 2,
+                (y + h).ceil() as i32 + margin - top,
+            )
+        }
+        DockPosition::Left => {
+            let left = x.floor() as i32 - margin;
+            let right = (x + w).ceil() as i32 + margin + pull;
+            ScreenRect::new(
+                canvas.x + left,
+                canvas.y - margin,
+                (right - left).max(1),
+                canvas.height + margin * 2,
+            )
+        }
+        DockPosition::Right => {
+            let left = x.floor() as i32 - margin - pull;
+            let right = (x + w).ceil() as i32 + margin;
+            ScreenRect::new(
+                canvas.x + left,
+                canvas.y - margin,
+                (right - left).max(1),
+                canvas.height + margin * 2,
+            )
+        }
+    }
 }
 
 #[repr(C, align(16))]
@@ -438,7 +463,7 @@ pub struct GpuDockIcon<'a> {
 /// Complete foreground description (icons, running dots, separators) rendered on the GPU.
 pub struct GpuDockOverlay<'a> {
     pub icons: &'a [GpuDockIcon<'a>],
-    pub separators: &'a [([f32; 3], u32)],
+    pub separators: &'a [([f32; 4], u32)],
 }
 
 #[repr(C, align(16))]
@@ -476,7 +501,7 @@ struct GpuForeground {
     cache: HashMap<u64, CachedIconTexture>,
     frame_counter: u64,
     drawn_icons: Vec<DrawnIcon>,
-    separators: Vec<([f32; 3], u32)>,
+    separators: Vec<([f32; 4], u32)>,
 }
 
 fn argb_to_rgba_f32(argb: u32) -> [f32; 4] {
@@ -695,11 +720,11 @@ impl GpuForeground {
             context.OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF);
         }
 
-        // 1. Optional vertical separator lines (pinned/unpinned and apps/utilities).
-        for &([sx, y0, y1], argb) in &self.separators {
+        // 1. Optional separator lines (vertical on Bottom Dock, horizontal on Left/Right Docks).
+        for &(rect, argb) in &self.separators {
             let q = QuadConstants {
                 canvas_and_mode: [inv_w, inv_h, 3.0, 0.0],
-                rect: [sx - 1.5, y0, 3.0, (y1 - y0).max(1.0)],
+                rect,
                 color: argb_to_rgba_f32(argb),
                 extra: [0.0; 4],
             };
@@ -915,11 +940,13 @@ impl GpuDockGlass {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn present_scene(
         &mut self,
         canvas: ScreenRect,
         [x, y, w, h]: [f32; 4],
-        slid: f32,
+        slid: (f32, f32),
+        position: DockPosition,
         radius: f32,
         theme: &DockTheme,
         overlay: &GpuDockOverlay<'_>,
@@ -938,7 +965,7 @@ impl GpuDockGlass {
             self.create_target()?;
         }
         self.canvas = canvas;
-        let scale = (h / 60.0).clamp(0.75, 2.5);
+        let scale = (w.min(h) / 60.0).clamp(0.75, 2.5);
         let level = theme.tint_level;
         let glass = theme.glass;
         let dark = theme.mode.is_dark();
@@ -964,7 +991,7 @@ impl GpuDockGlass {
                 blur
             };
             capture.request(
-                dock_capture_rect(canvas, [x, y, w, h], slid, scale, max_blur),
+                dock_capture_rect(canvas, [x, y, w, h], slid, scale, max_blur, position),
                 (
                     size.0 + MAX_CAPTURE_MARGIN * 2,
                     size.1 + MAX_CAPTURE_MARGIN * 2,
@@ -990,7 +1017,12 @@ impl GpuDockGlass {
             1.0,
             theme.flat_glass_opacity(),
         ];
-        self.constants.material = [glass.bevel_width, glass.saturation_boost, 0.0, 0.0];
+        let edge_code = match position {
+            DockPosition::Bottom => 0.0,
+            DockPosition::Left => 1.0,
+            DockPosition::Right => 2.0,
+        };
+        self.constants.material = [glass.bevel_width, glass.saturation_boost, edge_code, 0.0];
         self.foreground
             .update_scene(&self.device, &self.context, overlay);
         self.present_latest(false)
@@ -1210,9 +1242,12 @@ mod tests {
         let expanded = [10.0, 88.0, 560.0, 66.0];
         let scale = 1.1;
         let blur = 1.20 * scale;
-        let region = dock_capture_rect(canvas, resting, 0.0, scale, blur);
+        let region = dock_capture_rect(canvas, resting, (0.0, 0.0), scale, blur, DockPosition::Bottom);
 
-        assert_eq!(region, dock_capture_rect(canvas, expanded, 0.0, scale, blur));
+        assert_eq!(
+            region,
+            dock_capture_rect(canvas, expanded, (0.0, 0.0), scale, blur, DockPosition::Bottom)
+        );
         assert!(region.x < canvas.x && region.right() > canvas.right());
         assert!(region.y < canvas.y + 88 && region.bottom() > canvas.y + 154);
     }
@@ -1222,10 +1257,13 @@ mod tests {
         let display = ScreenRect::new(0, 0, 1920, 1080);
         let canvas = ScreenRect::new(600, 900, 720, 180);
         let rest = [80.0, 104.0, 560.0, 66.0];
-        let behind = dock_capture_rect(canvas, rest, 0.0, 1.0, 1.2);
+        let behind = dock_capture_rect(canvas, rest, (0.0, 0.0), 1.0, 1.2, DockPosition::Bottom);
         for slid in [12.0, 60.0, 140.0] {
             let pill = [rest[0], rest[1] + slid, rest[2], rest[3]];
-            assert_eq!(dock_capture_rect(canvas, pill, slid, 1.0, 1.2), behind);
+            assert_eq!(
+                dock_capture_rect(canvas, pill, (0.0, slid), 1.0, 1.2, DockPosition::Bottom),
+                behind
+            );
         }
         // The capture follows the display the middle of it is on.
         assert!(display.contains(behind.x + behind.width / 2, behind.y + behind.height / 2));
@@ -1314,7 +1352,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let separators = [([420.0, 130.0, 178.0], 0x44_FFFFFF)];
+            let separators = [([418.5, 130.0, 3.0, 48.0], 0x44_FFFFFF)];
             let overlay = GpuDockOverlay {
                 icons: &gpu_icons,
                 separators: &separators,

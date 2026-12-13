@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use shell_core::ScreenRect;
+use shell_core::{DockPosition, ScreenRect};
 use shell_core::dock_visibility::{covers_dock, is_full_screen};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
@@ -48,29 +48,55 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// How thick the edge strip is, in physical pixels: the very edge, where a pushed pointer stops.
 pub const EDGE_THICKNESS: i32 = 2;
 
-/// The edge strip a hidden Dock comes back from: along the `bottom` of `anchor`, the rectangle
-/// the Dock sits at the bottom of.
-pub fn edge_strip(anchor: ScreenRect) -> ScreenRect {
-    ScreenRect::new(
-        anchor.x,
-        anchor.bottom() - EDGE_THICKNESS,
-        anchor.width,
-        EDGE_THICKNESS,
-    )
+/// The edge strip a hidden Dock comes back from along `position` (`Left`, `Bottom`, or `Right`)
+/// of `anchor`.
+pub fn edge_strip(anchor: ScreenRect, position: DockPosition) -> ScreenRect {
+    match position {
+        DockPosition::Bottom => ScreenRect::new(
+            anchor.x,
+            anchor.bottom() - EDGE_THICKNESS,
+            anchor.width,
+            EDGE_THICKNESS,
+        ),
+        DockPosition::Left => ScreenRect::new(anchor.x, anchor.y, EDGE_THICKNESS, anchor.height),
+        DockPosition::Right => ScreenRect::new(
+            anchor.right() - EDGE_THICKNESS,
+            anchor.y,
+            EDGE_THICKNESS,
+            anchor.height,
+        ),
+    }
 }
 
-/// Whether the pointer sits within `band` pixels of the bottom of `anchor` (on or off the
+/// Whether the pointer sits within `band` pixels of `position`'s edge of `anchor` (on or off the
 /// edge strip). A plain read of the cursor, made only when the Dock's hide rule runs.
-pub fn pointer_near_edge(anchor: ScreenRect, band: i32) -> bool {
+pub fn pointer_near_edge(anchor: ScreenRect, band: i32, position: DockPosition) -> bool {
     let mut pt = POINT::default();
     // SAFETY: `pt` is a valid output pointer.
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
         return false;
     }
-    pt.x >= anchor.x
-        && pt.x < anchor.right()
-        && pt.y < anchor.bottom()
-        && pt.y >= anchor.bottom() - band.max(EDGE_THICKNESS)
+    let band = band.max(EDGE_THICKNESS);
+    match position {
+        DockPosition::Bottom => {
+            pt.x >= anchor.x
+                && pt.x < anchor.right()
+                && pt.y < anchor.bottom()
+                && pt.y >= anchor.bottom() - band
+        }
+        DockPosition::Left => {
+            pt.y >= anchor.y
+                && pt.y < anchor.bottom()
+                && pt.x >= anchor.x
+                && pt.x < anchor.x + band
+        }
+        DockPosition::Right => {
+            pt.y >= anchor.y
+                && pt.y < anchor.bottom()
+                && pt.x < anchor.right()
+                && pt.x >= anchor.right() - band
+        }
+    }
 }
 
 struct TriggerState {
@@ -433,11 +459,19 @@ mod tests {
     fn the_edge_strip_is_the_last_rows_of_where_the_dock_sits() {
         let anchor = ScreenRect::new(-1920, 0, 1920, 1080);
         assert_eq!(
-            edge_strip(anchor),
+            edge_strip(anchor, DockPosition::Bottom),
             ScreenRect::new(-1920, 1078, 1920, EDGE_THICKNESS)
+        );
+        assert_eq!(
+            edge_strip(anchor, DockPosition::Left),
+            ScreenRect::new(-1920, 0, EDGE_THICKNESS, 1080)
+        );
+        assert_eq!(
+            edge_strip(anchor, DockPosition::Right),
+            ScreenRect::new(-EDGE_THICKNESS, 0, EDGE_THICKNESS, 1080)
         );
         // Above Windows' own taskbar, the strip follows the Dock up.
         let above_taskbar = ScreenRect::new(0, 0, 2560, 1392);
-        assert_eq!(edge_strip(above_taskbar).bottom(), 1392);
+        assert_eq!(edge_strip(above_taskbar, DockPosition::Bottom).bottom(), 1392);
     }
 }

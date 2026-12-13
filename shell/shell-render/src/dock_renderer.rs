@@ -343,8 +343,8 @@ fn draw_foreground_overlay<'a>(
         );
     }
 
-    for &(sx, y0, y1) in &scene.separators {
-        draw_separator(dst, w, h, sx, y0, y1, theme.separator_argb);
+    for &sep in &scene.separators {
+        draw_separator(dst, w, h, sep, theme.separator_argb);
     }
 
     // Non-dragged shadows sit under all non-dragged icons, including when magnified neighbors overlap.
@@ -411,8 +411,9 @@ fn compute_overlay_key(scene: &DockRenderScene, theme: &DockTheme, icons: &[&Ico
     mix(&mut h, theme.separator_argb as u64);
     mix(&mut h, (theme.mode as u64) + 1);
     mix(&mut h, u64::from(theme.show_indicators));
-    for &(sx, _, _) in &scene.separators {
-        mix(&mut h, sx.to_bits() as u64);
+    for &sep in &scene.separators {
+        mix(&mut h, sep.x.to_bits() as u64);
+        mix(&mut h, sep.y.to_bits() as u64);
     }
     for (slot, icon) in scene.icons.iter().zip(icons.iter()) {
         mix(&mut h, slot.rect.x.to_bits() as u64);
@@ -502,32 +503,41 @@ pub fn generate_fallback_icon(label: &str, size: u32) -> IconBitmap {
     IconBitmap::new(size, size, pixels)
 }
 
-fn draw_separator(
-    dst: &mut [u32],
-    w: usize,
-    h: usize,
-    sx: f32,
-    y0: f32,
-    y1: f32,
-    argb: u32,
-) {
+fn draw_separator(dst: &mut [u32], w: usize, h: usize, rect: RectF, argb: u32) {
     let base_a = ((argb >> 24) & 0xFF) as f32 / 255.0;
     let col = ColorRgb::from_xrgb(argb & 0x00FF_FFFF);
-    let x_start = (sx - 1.5).floor().max(0.0) as usize;
-    let x_end = (sx + 1.5).ceil().min(w as f32) as usize;
-    let y_start = y0.floor().max(0.0) as usize;
-    let y_end = y1.ceil().min(h as f32) as usize;
-    let span = (y1 - y0).max(1.0);
+    let x_start = rect.x.floor().max(0.0) as usize;
+    let x_end = rect.right().ceil().min(w as f32) as usize;
+    let y_start = rect.y.floor().max(0.0) as usize;
+    let y_end = rect.bottom().ceil().min(h as f32) as usize;
+    let horiz = rect.width > rect.height;
+    let span = if horiz {
+        rect.width.max(1.0)
+    } else {
+        rect.height.max(1.0)
+    };
+    let center_across = if horiz {
+        rect.center_y()
+    } else {
+        rect.center_x()
+    };
 
     for y in y_start..y_end {
         let fy = y as f32 + 0.5;
-        let vt = ((fy - y0) / span).clamp(0.0, 1.0);
-        // Smooth fade at top & bottom tips.
-        let v_fade = (vt * 5.0).min((1.0 - vt) * 5.0).clamp(0.0, 1.0);
         for x in x_start..x_end {
             let fx = x as f32 + 0.5;
-            let h_cov = (1.0 - (fx - sx).abs()).clamp(0.0, 1.0);
-            let a = base_a * v_fade * h_cov;
+            let along_t = if horiz {
+                ((fx - rect.x) / span).clamp(0.0, 1.0)
+            } else {
+                ((fy - rect.y) / span).clamp(0.0, 1.0)
+            };
+            let tip_fade = (along_t * 5.0).min((1.0 - along_t) * 5.0).clamp(0.0, 1.0);
+            let across_cov = if horiz {
+                (1.0 - (fy - center_across).abs()).clamp(0.0, 1.0)
+            } else {
+                (1.0 - (fx - center_across).abs()).clamp(0.0, 1.0)
+            };
+            let a = base_a * tip_fade * across_cov;
             if a > 1e-3 {
                 let idx = y * w + x;
                 dst[idx] = blend_premul_over(dst[idx], pack_premul_argb(col, a));
