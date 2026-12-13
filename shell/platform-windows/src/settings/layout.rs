@@ -3,7 +3,7 @@ use shell_core::i18n::SettingsStrings;
 use shell_core::{
     AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
     DockPosition, DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme,
-    Language, LanguagePreference, MenuBarEventMode, TrayDisplayMode,
+    Language, LanguagePreference, MenuBarEventMode, SpotlightHotkey, TrayDisplayMode, WallpaperFit,
 };
 use shell_ui::RectF;
 
@@ -172,6 +172,8 @@ pub(super) enum Popup {
     MenuBarTray,
     MenuBarClock,
     MenuBarNextEvent,
+    SpotlightShortcut,
+    WallpaperFit,
     Language,
 }
 
@@ -240,23 +242,39 @@ pub(super) enum Control {
     GeneralExportProfile,
     /// General → `Import…` glass & settings profile.
     GeneralImportProfile,
-    /// Menu Bar → Spotlight on Alt+Space.
+    /// Spotlight → open with global keyboard shortcut.
     SpotlightHotkey,
-    /// Menu Bar → Spotlight quick actions, timers, alarms and Calendar search.
+    /// Spotlight → chosen global shortcut key combination.
+    SpotlightShortcut(SpotlightHotkey),
+    /// Spotlight → quick actions, timers, alarms and Calendar search.
     SpotlightQuickActions,
-    /// Menu Bar → Spotlight in-memory clipboard history.
+    /// Spotlight → open windows search.
+    SpotlightOpenWindows,
+    /// Spotlight → in-memory clipboard history.
     SpotlightClipboardHistory,
+    /// Wallpaper → choose desktop wallpaper image.
+    WallpaperBrowse,
+    /// Wallpaper → fit mode choice.
+    WallpaperFit(WallpaperFit),
+    /// Wallpaper → switch wallpaper automatically with Light & Dark appearance.
+    WallpaperDynamic,
+    /// Wallpaper → choose Light appearance wallpaper.
+    WallpaperPickLight,
+    /// Wallpaper → choose Dark appearance wallpaper.
+    WallpaperPickDark,
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
 pub(super) use mako_ui::widgets::chrome::NavButton;
 
-/// OS/shell-level General pane state held outside `Appearance`.
+/// OS/shell-level General & Wallpaper pane state held outside `Appearance`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct GeneralState {
     pub autostart: bool,
     pub replace_taskbar: bool,
     pub recovery_ready: bool,
+    pub wallpaper_fit: WallpaperFit,
+    pub dynamic_wallpaper: bool,
 }
 
 impl Control {
@@ -288,7 +306,9 @@ impl Control {
             Self::MenuBarNowPlaying => (bar.show_now_playing, !bar.enabled),
             Self::SpotlightHotkey => (bar.search_hotkey_enabled, false),
             Self::SpotlightQuickActions => (bar.spotlight_quick_actions, false),
+            Self::SpotlightOpenWindows => (bar.spotlight_open_windows, false),
             Self::SpotlightClipboardHistory => (bar.spotlight_clipboard_history, false),
+            Self::WallpaperDynamic => (general.dynamic_wallpaper, false),
             Self::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
             Self::ToggleSystemHud => (dock.show_system_hud, false),
             Self::ToggleMediaHud => (dock.show_media_hud, false),
@@ -303,7 +323,7 @@ impl Control {
     }
 
     /// Whether `appearance` has this choice of a list.
-    fn is_chosen(self, appearance: &Appearance) -> bool {
+    fn is_chosen(self, appearance: &Appearance, general: GeneralState) -> bool {
         let bar = appearance.menu_bar;
         match self {
             Self::Minimize(effect) => {
@@ -320,6 +340,8 @@ impl Control {
             Self::MenuBarTray(mode) => bar.show_tray == mode,
             Self::MenuBarClock(format) => bar.clock_24h == format,
             Self::MenuBarNextEvent(mode) => bar.show_next_event == mode,
+            Self::SpotlightShortcut(hotkey) => bar.spotlight_hotkey == hotkey,
+            Self::WallpaperFit(fit) => general.wallpaper_fit == fit,
             Self::Language(language) => bar.language == language,
             _ => false,
         }
@@ -352,6 +374,9 @@ pub(super) enum CardKind {
     MenuBar,
     MenuBarControls,
     Spotlight,
+    SpotlightCategories,
+    WallpaperDesktop,
+    WallpaperDynamic,
 }
 
 #[derive(Clone)]
@@ -407,9 +432,14 @@ pub(super) struct PopupRow {
 impl PopupRow {
     /// The choice `appearance` has, by its place in the list.
     pub fn chosen(&self, appearance: &Appearance) -> Option<usize> {
+        self.chosen_with(appearance, GeneralState::default())
+    }
+
+    /// The choice `appearance` + `general` has, by its place in the list.
+    pub fn chosen_with(&self, appearance: &Appearance, general: GeneralState) -> Option<usize> {
         self.choices
             .iter()
-            .position(|(control, _)| control.is_chosen(appearance))
+            .position(|(control, _)| control.is_chosen(appearance, general))
     }
 
     /// Whether the row recedes: it is not there yet, or what it sets does not apply right now.
@@ -427,6 +457,8 @@ impl PopupRow {
                 | Popup::MenuBarTray
                 | Popup::MenuBarClock
                 | Popup::MenuBarNextEvent => !appearance.menu_bar.enabled,
+                // Spotlight shortcut choice only applies while the shortcut is enabled.
+                Popup::SpotlightShortcut => !appearance.menu_bar.search_hotkey_enabled,
                 _ => false,
             }
     }
@@ -446,11 +478,20 @@ pub(super) struct ColorRow {
     pub swatches: Vec<(Control, RectF)>,
 }
 
+/// Dynamic subtitle source for Wallpaper `ActionRow`s (resolved at draw time from live paths).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DynamicSubtitle {
+    Current,
+    Light,
+    Dark,
+}
+
 /// A row with a label, optional subtitle, and one or more push buttons aligned on its right.
 #[derive(Clone)]
 pub(super) struct ActionRow {
     pub label: &'static str,
     pub subtitle: &'static str,
+    pub dynamic_sub: Option<DynamicSubtitle>,
     pub rect: RectF,
     pub buttons: Vec<(Control, &'static str, RectF)>,
     pub divider: bool,
@@ -490,6 +531,7 @@ pub(super) struct Layout {
     pub interface: Vec<TileChoice>,
     pub appearance_divider: RectF,
     pub hero: RectF,
+    pub wallpaper_hero: RectF,
     pub modes: Vec<TileChoice>,
     pub presets: Vec<(Control, RectF)>,
     pub preset_track: RectF,
@@ -533,6 +575,8 @@ const fn opens(page: Page, glyph: SidebarGlyph, color: u32) -> SidebarEntry {
             Page::Appearance => |t| t.appearance,
             Page::DesktopDock => |t| t.desktop_dock,
             Page::MenuBar => |t| t.menu_bar,
+            Page::Spotlight => |t| t.spotlight,
+            Page::Wallpaper => |t| t.wallpaper,
         },
         page: Some(page),
         glyph,
@@ -559,8 +603,8 @@ const SIDEBAR_GROUPS: [&[SidebarEntry]; 3] = [
         opens(Page::DesktopDock, SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
         absent(|t| t.displays, SidebarGlyph::Displays, 0xFF_0A84FF),
         opens(Page::MenuBar, SidebarGlyph::MenuBar, 0xFF_8E8E93),
-        absent(|t| t.spotlight, SidebarGlyph::Spotlight, 0xFF_0A84FF),
-        absent(|t| t.wallpaper, SidebarGlyph::Wallpaper, 0xFF_30B0C7),
+        opens(Page::Spotlight, SidebarGlyph::Spotlight, 0xFF_0A84FF),
+        opens(Page::Wallpaper, SidebarGlyph::Wallpaper, 0xFF_30B0C7),
     ],
     &[
         absent(
@@ -721,6 +765,7 @@ impl Layout {
         let inner_w = (card_w - card_pad * 2.0).max(1.0);
         let mut appearance_divider = RectF::new(0.0, 0.0, 0.0, 0.0);
         let mut hero = RectF::new(0.0, 0.0, 0.0, 0.0);
+        let mut wallpaper_hero = RectF::new(0.0, 0.0, 0.0, 0.0);
         let mut preset_track = RectF::new(0.0, 0.0, 0.0, 0.0);
         let mut toggles: Vec<ToggleRow> = Vec::with_capacity(8);
         let mut popups: Vec<PopupRow> = Vec::with_capacity(6);
@@ -1155,6 +1200,7 @@ impl Layout {
             actions.push(ActionRow {
                 label: t.general_profile_row,
                 subtitle: t.general_profile_hint,
+                dynamic_sub: None,
                 rect: RectF::new(inner_x, y, inner_w, action_h),
                 buttons: vec![
                     (
@@ -1183,7 +1229,7 @@ impl Layout {
                 RectF::new(content_x, profile_top, card_w, y - profile_top),
             ));
             y
-        } else {
+        } else if page == Page::MenuBar {
             // Menu Bar, after macOS Tahoe's own pane; Mako's bar has the options below.
             let mut toggle = |control, label, subtitle: &'static str, divider, y: &mut f32| {
                 let height = if subtitle.is_empty() {
@@ -1346,11 +1392,31 @@ impl Layout {
                 CardKind::MenuBarControls,
                 RectF::new(content_x, controls_top, card_w, y - controls_top),
             ));
-
-            y += 16.0;
-            sections.push((t.spotlight, RectF::new(content_x, y, card_w, 18.0)));
+            y
+        } else if page == Page::Spotlight {
+            let mut toggle = |control, label, subtitle: &'static str, divider, y: &mut f32| {
+                let height = if subtitle.is_empty() {
+                    TOGGLE_ROW_HEIGHT
+                } else {
+                    TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
+                };
+                toggles.push(ToggleRow {
+                    control,
+                    label,
+                    subtitle,
+                    rect: RectF::new(inner_x, *y, inner_w, height),
+                    divider,
+                    enabled: true,
+                });
+                *y += height;
+            };
+            let mut y = 68.0;
+            sections.push((
+                t.spotlight_shortcut_section,
+                RectF::new(content_x, y, card_w, 18.0),
+            ));
             y += 24.0;
-            let spotlight_top = y;
+            let shortcut_top = y;
             toggle(
                 Control::SpotlightHotkey,
                 t.open_spotlight,
@@ -1358,10 +1424,42 @@ impl Layout {
                 false,
                 &mut y,
             );
+            let shortcut_choices: Vec<(Control, &'static str)> = SpotlightHotkey::ALL
+                .into_iter()
+                .map(|hk| (Control::SpotlightShortcut(hk), hk.label(t)))
+                .collect();
+            let (row, bottom) = popup_row(
+                Popup::SpotlightShortcut,
+                t.spotlight_shortcut_key,
+                &shortcut_choices,
+                inner_x,
+                y,
+                inner_w,
+                true,
+                true,
+            );
+            popups.push(row);
+            y = bottom + 6.0;
+            cards.push((
+                CardKind::Spotlight,
+                RectF::new(content_x, shortcut_top, card_w, y - shortcut_top),
+            ));
+
+            y += 16.0;
+            sections.push((t.spotlight_categories, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let cats_top = y;
             toggle(
                 Control::SpotlightQuickActions,
                 t.spotlight_quick_actions,
                 t.spotlight_quick_actions_hint,
+                false,
+                &mut y,
+            );
+            toggle(
+                Control::SpotlightOpenWindows,
+                t.spotlight_open_windows,
+                t.spotlight_open_windows_hint,
                 true,
                 &mut y,
             );
@@ -1374,8 +1472,110 @@ impl Layout {
             );
             y += 6.0;
             cards.push((
-                CardKind::Spotlight,
-                RectF::new(content_x, spotlight_top, card_w, y - spotlight_top),
+                CardKind::SpotlightCategories,
+                RectF::new(content_x, cats_top, card_w, y - cats_top),
+            ));
+            y
+        } else {
+            // Wallpaper pane: live desktop wallpaper preview, image picker, fit mode & Light/Dark pair.
+            let mut y = 68.0;
+            sections.push((t.wallpaper_desktop, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let desktop_top = y;
+            y += 14.0;
+            let preview_w = inner_w.min(264.0);
+            let preview_h = (preview_w * 0.58).round();
+            let preview_x = inner_x + ((inner_w - preview_w) * 0.5).floor();
+            wallpaper_hero = RectF::new(preview_x, y, preview_w, preview_h);
+            y += preview_h + 12.0;
+
+            let action_h = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            let btn_h = 26.0;
+            let btn_w = 92.0;
+            let btn_y = y + (action_h - btn_h) * 0.5;
+            actions.push(ActionRow {
+                label: t.wallpaper_picture,
+                subtitle: "",
+                dynamic_sub: Some(DynamicSubtitle::Current),
+                rect: RectF::new(inner_x, y, inner_w, action_h),
+                buttons: vec![(
+                    Control::WallpaperBrowse,
+                    t.wallpaper_choose,
+                    RectF::new(inner_x + inner_w - btn_w, btn_y, btn_w, btn_h),
+                )],
+                divider: true,
+            });
+            y += action_h;
+
+            let fit_choices: Vec<(Control, &'static str)> = WallpaperFit::ALL
+                .into_iter()
+                .map(|fit| (Control::WallpaperFit(fit), fit.label(t)))
+                .collect();
+            let (row, bottom) = popup_row(
+                Popup::WallpaperFit,
+                t.wallpaper_fit,
+                &fit_choices,
+                inner_x,
+                y,
+                inner_w,
+                true,
+                true,
+            );
+            popups.push(row);
+            y = bottom + 6.0;
+            cards.push((
+                CardKind::WallpaperDesktop,
+                RectF::new(content_x, desktop_top, card_w, y - desktop_top),
+            ));
+
+            y += 16.0;
+            sections.push((
+                t.wallpaper_dynamic_section,
+                RectF::new(content_x, y, card_w, 18.0),
+            ));
+            y += 24.0;
+            let dyn_top = y;
+            toggles.push(ToggleRow {
+                control: Control::WallpaperDynamic,
+                label: t.wallpaper_dynamic,
+                subtitle: t.wallpaper_dynamic_hint,
+                rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT_WITH_SUBTITLE),
+                divider: false,
+                enabled: true,
+            });
+            y += TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+
+            for (control, label, sub_kind) in [
+                (
+                    Control::WallpaperPickLight,
+                    t.wallpaper_light_row,
+                    DynamicSubtitle::Light,
+                ),
+                (
+                    Control::WallpaperPickDark,
+                    t.wallpaper_dark_row,
+                    DynamicSubtitle::Dark,
+                ),
+            ] {
+                let by = y + (action_h - btn_h) * 0.5;
+                actions.push(ActionRow {
+                    label,
+                    subtitle: "",
+                    dynamic_sub: Some(sub_kind),
+                    rect: RectF::new(inner_x, y, inner_w, action_h),
+                    buttons: vec![(
+                        control,
+                        t.wallpaper_choose,
+                        RectF::new(inner_x + inner_w - btn_w, by, btn_w, btn_h),
+                    )],
+                    divider: true,
+                });
+                y += action_h;
+            }
+            y += 6.0;
+            cards.push((
+                CardKind::WallpaperDynamic,
+                RectF::new(content_x, dyn_top, card_w, y - dyn_top),
             ));
             y
         };
@@ -1400,6 +1600,7 @@ impl Layout {
         }
         let appearance_divider = map(appearance_divider);
         let hero = map(hero);
+        let wallpaper_hero = map(wallpaper_hero);
         for choice in &mut modes {
             choice.tile = map(choice.tile);
             choice.label = map(choice.label);
@@ -1493,6 +1694,7 @@ impl Layout {
             interface,
             appearance_divider,
             hero,
+            wallpaper_hero,
             modes,
             presets,
             preset_track,
@@ -1510,9 +1712,20 @@ impl Layout {
 
     /// Draws each pop-up button in around the choice `appearance` has, given how wide a button
     /// is around a label.
+    #[cfg(test)]
     pub fn fit_popups(&mut self, appearance: &Appearance, mut width: impl FnMut(&str) -> f32) {
+        self.fit_popups_with(appearance, GeneralState::default(), &mut width);
+    }
+
+    /// Draws each pop-up button in around the choice `appearance` + `general` has.
+    pub fn fit_popups_with(
+        &mut self,
+        appearance: &Appearance,
+        general: GeneralState,
+        mut width: impl FnMut(&str) -> f32,
+    ) {
         for row in &mut self.popups {
-            let Some(index) = row.chosen(appearance) else {
+            let Some(index) = row.chosen_with(appearance, general) else {
                 continue;
             };
             let width = width(row.choices[index].1).min(row.column.width);
@@ -2034,7 +2247,8 @@ mod tests {
                 Control::Popup(Popup::MenuBarBattery),
                 Control::MenuBarBatteryPercentage,
                 Control::Popup(Popup::MenuBarClock),
-                Control::SpotlightHotkey,
+                Control::MenuBarLiveTimer,
+                Control::MenuBarNowPlaying,
             ] {
                 assert_eq!(
                     controls
@@ -2082,6 +2296,54 @@ mod tests {
                     bar.cards.iter().any(|(_, card)| card.contains(x, y)),
                     "{} is inside a card",
                     row.label
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spotlight_and_wallpaper_pages_open_from_sidebar_with_all_controls() {
+        for dpi in [1.0, 1.5, 2.0] {
+            let (width, height) = ((780.0 * dpi) as u32, (720.0 * dpi) as u32);
+            let appearance = Layout::new(width, height, dpi, 0.0, Page::Appearance, ENGLISH);
+            for (label, page) in [("Spotlight", Page::Spotlight), ("Wallpaper", Page::Wallpaper)] {
+                let row = appearance
+                    .sidebar_rows
+                    .iter()
+                    .find(|row| row.label == label)
+                    .unwrap();
+                assert_eq!(
+                    appearance.page_at(row.rect.center_x(), row.rect.center_y()),
+                    Some(page)
+                );
+            }
+
+            let spot = Layout::new(width, height, dpi, 0.0, Page::Spotlight, ENGLISH);
+            for wanted in [
+                Control::SpotlightHotkey,
+                Control::Popup(Popup::SpotlightShortcut),
+                Control::SpotlightQuickActions,
+                Control::SpotlightOpenWindows,
+                Control::SpotlightClipboardHistory,
+            ] {
+                assert!(
+                    spot.controls.iter().any(|(c, _)| *c == wanted),
+                    "missing {wanted:?} on Spotlight page"
+                );
+            }
+
+            let wall = Layout::new(width, height, dpi, 0.0, Page::Wallpaper, ENGLISH);
+            assert!(wall.wallpaper_hero.width > 0.0 && wall.wallpaper_hero.height > 0.0);
+            for wanted in [
+                Control::WallpaperBrowse,
+                Control::Popup(Popup::WallpaperFit),
+                Control::WallpaperDynamic,
+                Control::WallpaperPickLight,
+                Control::WallpaperPickDark,
+            ] {
+                assert!(
+                    wall.controls.iter().any(|(c, _)| *c == wanted),
+                    "missing {wanted:?} on Wallpaper page"
                 );
             }
         }

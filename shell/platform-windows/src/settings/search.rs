@@ -29,6 +29,8 @@ fn page_icon(page: Page) -> (SidebarGlyph, u32) {
         Page::Appearance => (SidebarGlyph::Appearance, 0xFF_1C1C1E),
         Page::DesktopDock => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
         Page::MenuBar => (SidebarGlyph::MenuBar, 0xFF_8E8E93),
+        Page::Spotlight => (SidebarGlyph::Spotlight, 0xFF_0A84FF),
+        Page::Wallpaper => (SidebarGlyph::Wallpaper, 0xFF_30B0C7),
     }
 }
 
@@ -296,23 +298,67 @@ const INDEX: &[IndexedItem] = &[
         title: |t| t.show_now_playing,
         extras: &[|t| t.show_now_playing_hint],
     },
+    // Spotlight
     IndexedItem {
-        page: Page::MenuBar,
+        page: Page::Spotlight,
         control: Some(Control::SpotlightHotkey),
         title: |t| t.open_spotlight,
-        extras: &[|t| t.spotlight, |t| t.open_spotlight_hint],
+        extras: &[|t| t.spotlight, |t| t.open_spotlight_hint, |t| t.spotlight_shortcut_section],
     },
     IndexedItem {
-        page: Page::MenuBar,
+        page: Page::Spotlight,
+        control: Some(Control::Popup(Popup::SpotlightShortcut)),
+        title: |t| t.spotlight_shortcut_key,
+        extras: &[|t| t.spotlight, |t| t.shortcut_alt_space, |t| t.shortcut_ctrl_space],
+    },
+    IndexedItem {
+        page: Page::Spotlight,
         control: Some(Control::SpotlightQuickActions),
         title: |t| t.spotlight_quick_actions,
-        extras: &[|t| t.spotlight, |t| t.spotlight_quick_actions_hint],
+        extras: &[|t| t.spotlight, |t| t.spotlight_quick_actions_hint, |t| t.spotlight_categories],
     },
     IndexedItem {
-        page: Page::MenuBar,
+        page: Page::Spotlight,
+        control: Some(Control::SpotlightOpenWindows),
+        title: |t| t.spotlight_open_windows,
+        extras: &[|t| t.spotlight, |t| t.spotlight_open_windows_hint, |t| t.spotlight_categories],
+    },
+    IndexedItem {
+        page: Page::Spotlight,
         control: Some(Control::SpotlightClipboardHistory),
         title: |t| t.spotlight_clipboard_history,
-        extras: &[|t| t.spotlight, |t| t.spotlight_clipboard_history_hint],
+        extras: &[|t| t.spotlight, |t| t.spotlight_clipboard_history_hint, |t| t.spotlight_categories],
+    },
+    // Wallpaper
+    IndexedItem {
+        page: Page::Wallpaper,
+        control: Some(Control::WallpaperBrowse),
+        title: |t| t.wallpaper_picture,
+        extras: &[|t| t.wallpaper, |t| t.wallpaper_desktop, |t| t.wallpaper_choose],
+    },
+    IndexedItem {
+        page: Page::Wallpaper,
+        control: Some(Control::Popup(Popup::WallpaperFit)),
+        title: |t| t.wallpaper_fit,
+        extras: &[|t| t.wallpaper, |t| t.wallpaper_fit_fill, |t| t.wallpaper_fit_fit],
+    },
+    IndexedItem {
+        page: Page::Wallpaper,
+        control: Some(Control::WallpaperDynamic),
+        title: |t| t.wallpaper_dynamic,
+        extras: &[|t| t.wallpaper, |t| t.wallpaper_dynamic_section, |t| t.wallpaper_dynamic_hint],
+    },
+    IndexedItem {
+        page: Page::Wallpaper,
+        control: Some(Control::WallpaperPickLight),
+        title: |t| t.wallpaper_light_row,
+        extras: &[|t| t.wallpaper, |t| t.light],
+    },
+    IndexedItem {
+        page: Page::Wallpaper,
+        control: Some(Control::WallpaperPickDark),
+        title: |t| t.wallpaper_dark_row,
+        extras: &[|t| t.wallpaper, |t| t.dark],
     },
 ];
 
@@ -391,8 +437,11 @@ mod tests {
         assert_eq!(genie[0].control, Some(Control::Popup(Popup::Minimize)));
 
         let clip = search_settings("clipboard", &en_us::SETTINGS);
-        assert_eq!(clip[0].page, Page::MenuBar);
+        assert_eq!(clip[0].page, Page::Spotlight);
         assert_eq!(clip[0].control, Some(Control::SpotlightClipboardHistory));
+
+        let wall = search_settings("wallpaper", &en_us::SETTINGS);
+        assert_eq!(wall[0].page, Page::Wallpaper);
 
         let idioma = search_settings("idioma", &pt_br::SETTINGS);
         assert_eq!(idioma[0].page, Page::General);

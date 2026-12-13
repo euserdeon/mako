@@ -61,6 +61,35 @@ impl MenuBarEventMode {
 /// Maximum number of individually pinned System Tray icons displayed directly on the top menu bar.
 pub const MAX_PINNED_TRAY_BAR_ICONS: usize = 8;
 
+/// Global keyboard shortcut that opens Mako Spotlight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotlightHotkey {
+    #[default]
+    AltSpace,
+    CtrlSpace,
+    CtrlAltSpace,
+    AltS,
+}
+
+impl SpotlightHotkey {
+    pub const ALL: [Self; 4] = [
+        Self::AltSpace,
+        Self::CtrlSpace,
+        Self::CtrlAltSpace,
+        Self::AltS,
+    ];
+
+    pub const fn label(self, t: &crate::i18n::SettingsStrings) -> &'static str {
+        match self {
+            Self::AltSpace => t.shortcut_alt_space,
+            Self::CtrlSpace => t.shortcut_ctrl_space,
+            Self::CtrlAltSpace => t.shortcut_ctrl_alt_space,
+            Self::AltS => t.shortcut_alt_s,
+        }
+    }
+}
+
 /// Persistent configuration for the Mako top menu bar, embedded inside `dock.json`.
 ///
 /// Settings → Menu Bar edits it; it travels with [`crate::Appearance`] to the Dock.
@@ -88,6 +117,9 @@ pub struct MenuBarConfig {
     pub auto_hide_fullscreen: bool,
     #[serde(default = "default_true")]
     pub search_hotkey_enabled: bool,
+    /// Global shortcut key combination that opens Spotlight when `search_hotkey_enabled` is on.
+    #[serde(default)]
+    pub spotlight_hotkey: SpotlightHotkey,
     /// Show a live countdown pill in the top menu bar while a Calendar timer is active.
     #[serde(default = "default_true")]
     pub show_live_timer: bool,
@@ -100,6 +132,9 @@ pub struct MenuBarConfig {
     /// Enable quick actions, timers, alarms, and Calendar search inside Spotlight.
     #[serde(default = "default_true")]
     pub spotlight_quick_actions: bool,
+    /// Include open desktop windows in Spotlight search results.
+    #[serde(default = "default_true")]
+    pub spotlight_open_windows: bool,
     /// Record copied text snippets in memory so Spotlight can search clipboard history.
     #[serde(default = "default_true")]
     pub spotlight_clipboard_history: bool,
@@ -121,10 +156,12 @@ impl Default for MenuBarConfig {
             language: LanguagePreference::default(),
             auto_hide_fullscreen: true,
             search_hotkey_enabled: true,
+            spotlight_hotkey: SpotlightHotkey::AltSpace,
             show_live_timer: true,
             show_next_event: MenuBarEventMode::Upcoming,
             show_now_playing: true,
             spotlight_quick_actions: true,
+            spotlight_open_windows: true,
             spotlight_clipboard_history: true,
         }
     }
@@ -1183,14 +1220,18 @@ mod tests {
         assert!(legacy.show_live_timer);
         assert_eq!(legacy.show_next_event, MenuBarEventMode::Upcoming);
         assert!(legacy.show_now_playing);
+        assert_eq!(legacy.spotlight_hotkey, SpotlightHotkey::AltSpace);
         assert!(legacy.spotlight_quick_actions);
+        assert!(legacy.spotlight_open_windows);
         assert!(legacy.spotlight_clipboard_history);
 
         let custom = MenuBarConfig {
             show_live_timer: false,
             show_next_event: MenuBarEventMode::Soon,
             show_now_playing: false,
+            spotlight_hotkey: SpotlightHotkey::CtrlSpace,
             spotlight_quick_actions: false,
+            spotlight_open_windows: false,
             spotlight_clipboard_history: false,
             ..MenuBarConfig::default()
         };

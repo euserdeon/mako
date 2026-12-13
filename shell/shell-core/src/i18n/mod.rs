@@ -340,6 +340,32 @@ catalog! {
         spotlight_quick_actions_hint,
         spotlight_clipboard_history,
         spotlight_clipboard_history_hint,
+        // Spotlight pane.
+        spotlight_shortcut_section,
+        spotlight_shortcut_key,
+        shortcut_alt_space,
+        shortcut_ctrl_space,
+        shortcut_ctrl_alt_space,
+        shortcut_alt_s,
+        spotlight_categories,
+        spotlight_open_windows,
+        spotlight_open_windows_hint,
+        // Wallpaper pane.
+        wallpaper_desktop,
+        wallpaper_picture,
+        wallpaper_choose,
+        wallpaper_fit,
+        wallpaper_fit_fill,
+        wallpaper_fit_fit,
+        wallpaper_fit_stretch,
+        wallpaper_fit_center,
+        wallpaper_fit_span,
+        wallpaper_dynamic_section,
+        wallpaper_dynamic,
+        wallpaper_dynamic_hint,
+        wallpaper_light_row,
+        wallpaper_dark_row,
+        wallpaper_not_set,
     }
 }
 

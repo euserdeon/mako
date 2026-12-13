@@ -36,6 +36,7 @@ use crate::settings_window::{
     SettingsWakeHandle, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler, WinCursor,
 };
 use crate::taskbar::{is_autostart_enabled, is_recovery_watchdog_present, set_autostart_enabled};
+use crate::wallpaper::{apply_desktop_wallpaper, apply_wallpaper_fit, current_wallpaper_info};
 use crate::dpi::pointer_monitor_metrics;
 use crate::system_ui_language;
 
@@ -43,7 +44,9 @@ use self::layout::{
     Control, GeneralState, Layout, MinimizeEffect, NavButton, Page, Popup, SliderId, WindowButton,
     switch,
 };
-use self::profile_io::{pick_export_json_path, pick_import_json_path};
+use self::profile_io::{
+    pick_export_json_path, pick_import_json_path, pick_wallpaper_image_path,
+};
 use self::scene::{Lights, Scene, View};
 use self::search::search_settings;
 
@@ -222,10 +225,13 @@ pub fn run_settings_app() -> Result<(), PortError> {
     let config_path = default_dock_config_path();
     let loaded_config = DockConfig::load_or_create(&config_path).unwrap_or_default();
     let appearance = loaded_config.appearance();
+    let (current_wp_path, wallpaper_fit) = current_wallpaper_info();
     let initial_general = GeneralState {
         autostart: is_autostart_enabled(),
         replace_taskbar: loaded_config.replace_taskbar,
         recovery_ready: is_recovery_watchdog_present(),
+        wallpaper_fit,
+        dynamic_wallpaper: loaded_config.dynamic_wallpaper,
     };
     let monitor = pointer_monitor_metrics();
     let area = monitor.work_area;
@@ -250,6 +256,13 @@ pub fn run_settings_app() -> Result<(), PortError> {
         os_dark,
     );
     app.view.general = initial_general;
+    app.light_wallpaper = loaded_config.light_wallpaper;
+    app.dark_wallpaper = loaded_config.dark_wallpaper;
+    app.view.wallpaper.current_name = wallpaper_display_name(current_wp_path.as_deref());
+    app.view.wallpaper.light_name =
+        wallpaper_display_name(app.light_wallpaper.as_deref().map(Path::new));
+    app.view.wallpaper.dark_name =
+        wallpaper_display_name(app.dark_wallpaper.as_deref().map(Path::new));
     app.config_path = config_path;
     app.os_side_effects = true;
     app.wake_handle = Some(window.wake_handle());
@@ -353,6 +366,20 @@ impl Damage {
     }
 }
 
+/// Asynchronous wallpaper picker completion message delivered to `SettingsApp`.
+enum WallpaperPickResult {
+    Current(PathBuf),
+    Light(PathBuf),
+    Dark(PathBuf),
+}
+
+fn wallpaper_display_name(path: Option<&Path>) -> String {
+    path.and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
 struct SettingsApp {
     preview: PreviewSender,
     inbox: Receiver<SettingsMessage>,
@@ -392,6 +419,10 @@ struct SettingsApp {
     wake_handle: Option<SettingsWakeHandle>,
     import_tx: mpsc::Sender<Appearance>,
     import_rx: Receiver<Appearance>,
+    wp_pick_tx: mpsc::Sender<WallpaperPickResult>,
+    wp_pick_rx: Receiver<WallpaperPickResult>,
+    light_wallpaper: Option<String>,
+    dark_wallpaper: Option<String>,
     wallpaper: WallpaperProbe,
 }
 
@@ -404,6 +435,7 @@ impl SettingsApp {
         os_dark: bool,
     ) -> Self {
         let (import_tx, import_rx) = mpsc::channel();
+        let (wp_pick_tx, wp_pick_rx) = mpsc::channel();
         let mut app = Self {
             preview,
             inbox,
@@ -420,6 +452,8 @@ impl SettingsApp {
                     autostart: false,
                     replace_taskbar: false,
                     recovery_ready: true,
+                    wallpaper_fit: shell_core::WallpaperFit::Fill,
+                    dynamic_wallpaper: false,
                 },
                 ..View::default()
             },
@@ -443,6 +477,10 @@ impl SettingsApp {
             wake_handle: None,
             import_tx,
             import_rx,
+            wp_pick_tx,
+            wp_pick_rx,
+            light_wallpaper: None,
+            dark_wallpaper: None,
             wallpaper: WallpaperProbe::default(),
         };
         app.fit_popups();
@@ -471,7 +509,7 @@ impl SettingsApp {
                     list.checked = self
                         .layout
                         .popup(list.id)
-                        .and_then(|row| row.chosen(&appearance));
+                        .and_then(|row| row.chosen_with(&appearance, self.view.general));
                 }
             }
             if chrome || language {
@@ -680,6 +718,46 @@ impl SettingsApp {
             let pane = self.layout.pane;
             self.damage.mark(RectF::new(0.0, 0.0, pane.x, pane.height));
         }
+        if let Some(thumb) = self.wallpaper.thumbnail(320, 186) {
+            let changed = self.view.wallpaper.preview.as_ref() != Some(&thumb);
+            if changed {
+                self.view.wallpaper.preview = Some(thumb);
+                if self.page == Page::Wallpaper {
+                    self.mark_pane();
+                }
+            }
+        }
+    }
+
+    fn sync_dynamic_wallpaper(&self) {
+        if !self.os_side_effects {
+            return;
+        }
+        let enabled = self.view.general.dynamic_wallpaper;
+        let light_path = self.light_wallpaper.clone();
+        let dark_path = self.dark_wallpaper.clone();
+        let config_path = self.config_path.clone();
+        let _ = thread::Builder::new()
+            .name("mako-settings-dyn-wp".into())
+            .spawn(move || {
+                let pipe = default_dock_pipe_name();
+                if send_finder_message(
+                    &pipe,
+                    &FinderMessage::SetDynamicWallpaper {
+                        enabled,
+                        light_path: light_path.clone(),
+                        dark_path: dark_path.clone(),
+                    },
+                )
+                .is_err()
+                    && let Ok(mut cfg) = DockConfig::load_or_create(&config_path)
+                {
+                    cfg.dynamic_wallpaper = enabled;
+                    cfg.light_wallpaper = light_path;
+                    cfg.dark_wallpaper = dark_path;
+                    let _ = cfg.save(&config_path);
+                }
+            });
     }
 
     /// Processes one IPC message; returns `true` when the window should be brought forward.
@@ -703,6 +781,33 @@ impl SettingsApp {
             self.preview.send(imported);
             self.set_appearance(imported);
         }
+        while let Ok(pick) = self.wp_pick_rx.try_recv() {
+            match pick {
+                WallpaperPickResult::Current(path) => {
+                    self.view.wallpaper.current_name = wallpaper_display_name(Some(&path));
+                    self.wallpaper.load(window.window_rect(), window.wake_handle());
+                    if self.page == Page::Wallpaper {
+                        self.mark_pane();
+                    }
+                }
+                WallpaperPickResult::Light(path) => {
+                    self.view.wallpaper.light_name = wallpaper_display_name(Some(&path));
+                    self.light_wallpaper = Some(path.to_string_lossy().into_owned());
+                    self.sync_dynamic_wallpaper();
+                    if self.page == Page::Wallpaper {
+                        self.mark_pane();
+                    }
+                }
+                WallpaperPickResult::Dark(path) => {
+                    self.view.wallpaper.dark_name = wallpaper_display_name(Some(&path));
+                    self.dark_wallpaper = Some(path.to_string_lossy().into_owned());
+                    self.sync_dynamic_wallpaper();
+                    if self.page == Page::Wallpaper {
+                        self.mark_pane();
+                    }
+                }
+            }
+        }
         while let Ok(message) = self.inbox.try_recv() {
             if self.apply_ipc_message(message) {
                 window.focus_and_restore();
@@ -724,9 +829,13 @@ impl SettingsApp {
             return;
         };
         let now = Instant::now();
-        let mut list = self
-            .scene
-            .open_list(&self.layout, row, &self.view.appearance, now);
+        let mut list = self.scene.open_list(
+            &self.layout,
+            row,
+            &self.view.appearance,
+            self.view.general,
+            now,
+        );
         match pointer {
             Some((x, y)) => {
                 list.press(x, y, true, now);
@@ -902,13 +1011,91 @@ impl SettingsApp {
                 }
                 return;
             }
+            Control::WallpaperFit(fit) => {
+                if self.view.general.wallpaper_fit != fit {
+                    self.view.general.wallpaper_fit = fit;
+                    self.fit_popups();
+                    self.mark_pane();
+                    if self.os_side_effects {
+                        let _ = thread::Builder::new()
+                            .name("mako-settings-wp-fit".into())
+                            .spawn(move || {
+                                let _ = apply_wallpaper_fit(fit);
+                            });
+                    }
+                }
+                return;
+            }
+            Control::WallpaperDynamic => {
+                self.view.general.dynamic_wallpaper = !self.view.general.dynamic_wallpaper;
+                self.mark_control(Some(control));
+                self.sync_dynamic_wallpaper();
+                return;
+            }
+            Control::WallpaperBrowse => {
+                if self.os_side_effects {
+                    let tx = self.wp_pick_tx.clone();
+                    let wake = self.wake_handle;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-wp-browse".into())
+                        .spawn(move || {
+                            if let Some(path) = pick_wallpaper_image_path()
+                                && apply_desktop_wallpaper(&path).is_ok()
+                                && tx.send(WallpaperPickResult::Current(path)).is_ok()
+                                && let Some(w) = wake
+                            {
+                                w.wake();
+                            }
+                        });
+                }
+                return;
+            }
+            Control::WallpaperPickLight => {
+                if self.os_side_effects {
+                    let tx = self.wp_pick_tx.clone();
+                    let wake = self.wake_handle;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-wp-light".into())
+                        .spawn(move || {
+                            if let Some(path) = pick_wallpaper_image_path()
+                                && tx.send(WallpaperPickResult::Light(path)).is_ok()
+                                && let Some(w) = wake
+                            {
+                                w.wake();
+                            }
+                        });
+                }
+                return;
+            }
+            Control::WallpaperPickDark => {
+                if self.os_side_effects {
+                    let tx = self.wp_pick_tx.clone();
+                    let wake = self.wake_handle;
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-wp-dark".into())
+                        .spawn(move || {
+                            if let Some(path) = pick_wallpaper_image_path()
+                                && tx.send(WallpaperPickResult::Dark(path)).is_ok()
+                                && let Some(w) = wake
+                            {
+                                w.wake();
+                            }
+                        });
+                }
+                return;
+            }
             _ => {}
         }
         self.change(|appearance| match control {
             Control::GeneralAutostart
             | Control::GeneralReplaceTaskbar
             | Control::GeneralExportProfile
-            | Control::GeneralImportProfile => {}
+            | Control::GeneralImportProfile
+            | Control::WallpaperBrowse
+            | Control::WallpaperFit(_)
+            | Control::WallpaperDynamic
+            | Control::WallpaperPickLight
+            | Control::WallpaperPickDark => {}
             Control::Interface(value) => appearance.interface = value,
             Control::Accent(value) => appearance.accent = value,
             Control::Mode(value) => appearance.glass.style = value,
@@ -975,9 +1162,16 @@ impl SettingsApp {
                 appearance.menu_bar.search_hotkey_enabled =
                     !appearance.menu_bar.search_hotkey_enabled;
             }
+            Control::SpotlightShortcut(hotkey) => {
+                appearance.menu_bar.spotlight_hotkey = hotkey;
+            }
             Control::SpotlightQuickActions => {
                 appearance.menu_bar.spotlight_quick_actions =
                     !appearance.menu_bar.spotlight_quick_actions;
+            }
+            Control::SpotlightOpenWindows => {
+                appearance.menu_bar.spotlight_open_windows =
+                    !appearance.menu_bar.spotlight_open_windows;
             }
             Control::SpotlightClipboardHistory => {
                 appearance.menu_bar.spotlight_clipboard_history =
@@ -1094,7 +1288,7 @@ impl SettingsApp {
 
     fn fit_popups(&mut self) {
         self.scene
-            .fit_popups(&mut self.layout, &self.view.appearance);
+            .fit_popups(&mut self.layout, &self.view.appearance, self.view.general);
     }
 
     fn set_focused(&mut self, focused: bool) {
@@ -2094,6 +2288,46 @@ mod tests {
                 false,
                 Page::DesktopDock,
             ),
+            (
+                "general-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::General,
+            ),
+            (
+                "spotlight-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::Spotlight,
+            ),
+            (
+                "spotlight-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                0.0,
+                false,
+                Page::Spotlight,
+            ),
+            (
+                "wallpaper-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::Wallpaper,
+            ),
+            (
+                "wallpaper-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                0.0,
+                false,
+                Page::Wallpaper,
+            ),
         ] {
             let (w, h) = if name.ends_with("maximized") {
                 (1920, 1052)
@@ -2122,14 +2356,21 @@ mod tests {
             if menubar_live {
                 appearance.menu_bar.show_next_event = shell_core::MenuBarEventMode::Soon;
             }
-            scene.fit_popups(&mut layout, &appearance);
+            let general = GeneralState {
+                autostart: true,
+                replace_taskbar: true,
+                recovery_ready: true,
+                wallpaper_fit: shell_core::WallpaperFit::Fill,
+                dynamic_wallpaper: true,
+            };
+            scene.fit_popups(&mut layout, &appearance, general);
             let list = name.contains("-list").then(|| {
                 let id = match page {
                     Page::DesktopDock => Popup::DockHide,
                     _ => Popup::Language,
                 };
                 let row = layout.popup(id).unwrap();
-                let mut list = scene.open_list(&layout, row, &appearance, now);
+                let mut list = scene.open_list(&layout, row, &appearance, general, now);
                 list.highlight(Some(1));
                 let shown = if name.contains("fading") { 55 } else { 1000 };
                 list.step(now + Duration::from_millis(shown));
@@ -2137,12 +2378,13 @@ mod tests {
             });
             let view = View {
                 appearance,
+                general,
                 list,
                 // The button under the pointer, and the one with the keyboard.
                 keyboard_focus: if dock_overlays {
                     Some(Control::ToggleWindowSwitcher)
                 } else if menubar_live {
-                    Some(Control::SpotlightQuickActions)
+                    Some(Control::MenuBarNowPlaying)
                 } else {
                     name.ends_with("list-light")
                         .then_some(Control::Popup(Popup::DockDisplays))
@@ -2170,7 +2412,7 @@ mod tests {
                     })
                 } else if menubar_live {
                     Some(SwitchMotion {
-                        control: Control::SpotlightQuickActions,
+                        control: Control::MenuBarNowPlaying,
                         position: 0.55,
                         morph: 1.0,
                         stretch: 0.12,
@@ -2802,16 +3044,6 @@ mod tests {
             shell_core::MenuBarEventMode::Soon
         );
 
-        app.activate(Control::SpotlightQuickActions);
-        assert!(!app.view.appearance.menu_bar.spotlight_quick_actions);
-        assert!(app.needs_frame(false));
-        let share = run_and_check(&mut app, "toggle spotlight quick actions");
-        assert!(
-            share < 0.25,
-            "toggling spotlight quick actions drew {share} of the window"
-        );
-        assert!(!app.needs_frame(false), "settled to 0% idle");
-
         app.activate(Control::MenuBarNowPlaying);
         assert!(!app.view.appearance.menu_bar.show_now_playing);
         assert!(app.needs_frame(false));
@@ -2822,17 +3054,7 @@ mod tests {
         );
         assert!(!app.needs_frame(false), "settled to 0% idle");
 
-        app.activate(Control::SpotlightClipboardHistory);
-        assert!(!app.view.appearance.menu_bar.spotlight_clipboard_history);
-        assert!(app.needs_frame(false));
-        let share = run_and_check(&mut app, "toggle spotlight clipboard history");
-        assert!(
-            share < 0.25,
-            "toggling clipboard history drew {share} of the window"
-        );
-        assert!(!app.needs_frame(false), "settled to 0% idle");
-
-        // Dimming invariant: disabling Menu Bar dims Now Playing while keeping Clipboard History active.
+        // Dimming invariant: disabling Menu Bar dims Now Playing while keeping Spotlight controls active.
         app.activate(Control::MenuBarShow);
         assert!(!app.view.appearance.menu_bar.enabled);
         assert_eq!(
@@ -2841,8 +3063,64 @@ mod tests {
         );
         assert_eq!(
             Control::SpotlightClipboardHistory.toggle_state(&app.view.appearance),
-            Some((false, false))
+            Some((true, false))
         );
+
+        // Spotlight dedicated pane controls animate and settle cleanly to 0% idle.
+        app.navigate(Page::Spotlight);
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "spotlight pane");
+        app.activate(Control::SpotlightQuickActions);
+        assert!(!app.view.appearance.menu_bar.spotlight_quick_actions);
+        let share = run_and_check(&mut app, "toggle spotlight quick actions");
+        assert!(share < 0.25);
+        assert!(!app.needs_frame(false));
+
+        app.activate(Control::SpotlightOpenWindows);
+        assert!(!app.view.appearance.menu_bar.spotlight_open_windows);
+        run_and_check(&mut app, "toggle spotlight open windows");
+        assert!(!app.needs_frame(false));
+
+        app.activate(Control::SpotlightClipboardHistory);
+        assert!(!app.view.appearance.menu_bar.spotlight_clipboard_history);
+        run_and_check(&mut app, "toggle spotlight clipboard history");
+        assert!(!app.needs_frame(false));
+
+        app.activate(Control::SpotlightShortcut(
+            shell_core::SpotlightHotkey::CtrlSpace,
+        ));
+        assert_eq!(
+            app.view.appearance.menu_bar.spotlight_hotkey,
+            shell_core::SpotlightHotkey::CtrlSpace
+        );
+        // Disabling Spotlight shortcut dims the shortcut selector popup.
+        app.activate(Control::SpotlightHotkey);
+        assert!(
+            app.layout
+                .popup(Popup::SpotlightShortcut)
+                .unwrap()
+                .dimmed(&app.view.appearance)
+        );
+    }
+
+    #[test]
+    fn wallpaper_pane_controls_fit_mode_and_dynamic_toggle_settle_idle() {
+        let mut app = offscreen_app(Page::Wallpaper);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial wallpaper");
+
+        app.activate(Control::WallpaperFit(shell_core::WallpaperFit::Fit));
+        assert_eq!(app.view.general.wallpaper_fit, shell_core::WallpaperFit::Fit);
+        run_and_check(&mut app, "wallpaper fit");
+        assert!(!app.needs_frame(false));
+
+        app.activate(Control::WallpaperDynamic);
+        assert!(app.view.general.dynamic_wallpaper);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle dynamic wallpaper");
+        assert!(share < 0.25);
+        assert!(!app.needs_frame(false), "settled to 0% idle");
     }
 
     #[test]
@@ -2857,7 +3135,7 @@ mod tests {
         assert!(app.view.search.focused);
         app.set_search_query("clipboard".into());
         assert!(!app.view.search.results.is_empty());
-        assert_eq!(app.view.search.results[0].page, Page::MenuBar);
+        assert_eq!(app.view.search.results[0].page, Page::Spotlight);
         assert_eq!(
             app.view.search.results[0].control,
             Some(Control::SpotlightClipboardHistory)
@@ -2865,10 +3143,10 @@ mod tests {
         run_and_check(&mut app, "search results rendered");
         assert!(!app.needs_frame(false), "search view settles to 0% idle");
 
-        // Activating the result jumps to Menu Bar, focuses Clipboard History, scrolls it into view,
+        // Activating the result jumps to Spotlight, focuses Clipboard History, scrolls it into view,
         // clears search, and records Back history to Appearance.
         app.activate_search_result(0);
-        assert_eq!(app.page, Page::MenuBar);
+        assert_eq!(app.page, Page::Spotlight);
         assert!(app.view.search.query.is_empty());
         assert!(!app.view.search.focused);
         assert_eq!(

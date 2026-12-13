@@ -67,6 +67,12 @@ pub enum FinderMessage {
     SetReplaceTaskbar {
         enabled: bool,
     },
+    /// Dynamic Light/Dark desktop wallpaper preferences from Settings -> Wallpaper.
+    SetDynamicWallpaper {
+        enabled: bool,
+        light_path: Option<String>,
+        dark_path: Option<String>,
+    },
     WindowStateChanged {
         hwnd: u64,
         focused: bool,

@@ -250,7 +250,9 @@ pub use tracker::{
     spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
 };
 #[cfg(windows)]
-pub use wallpaper::Win32WallpaperBackdrop;
+pub use wallpaper::{
+    Win32WallpaperBackdrop, apply_desktop_wallpaper, apply_wallpaper_fit, current_wallpaper_info,
+};
 #[cfg(windows)]
 pub use win_anim::{DockIconTargets, DockPlace, WindowAnimator};
 #[cfg(windows)]

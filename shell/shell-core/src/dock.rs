@@ -104,6 +104,15 @@ pub struct DockConfig {
     /// Whether Mako enables global `Ctrl+Alt` window tiling shortcuts and glass snap preview.
     #[serde(default = "default_true")]
     pub show_window_tiling: bool,
+    /// Automatically swap Windows desktop wallpaper when switching between Light and Dark themes.
+    #[serde(default)]
+    pub dynamic_wallpaper: bool,
+    /// Wallpaper file path applied in Light appearance when `dynamic_wallpaper` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_wallpaper: Option<String>,
+    /// Wallpaper file path applied in Dark appearance when `dynamic_wallpaper` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark_wallpaper: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -204,6 +213,9 @@ impl DockConfig {
             show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
+            dynamic_wallpaper: false,
+            light_wallpaper: None,
+            dark_wallpaper: None,
         }
     }
 
@@ -1299,6 +1311,9 @@ impl DockModel {
             show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
+            dynamic_wallpaper: false,
+            light_wallpaper: None,
+            dark_wallpaper: None,
         }
     }
 }

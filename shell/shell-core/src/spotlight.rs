@@ -554,6 +554,14 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
             SettingsPage::MenuBar,
             "settings preferences ajustes menu bar barra menus clock relogio tray bandeja bateria",
         ),
+        (
+            SettingsPage::Spotlight,
+            "settings preferences ajustes spotlight search busca hotkey atalho clipboard",
+        ),
+        (
+            SettingsPage::Wallpaper,
+            "settings preferences ajustes wallpaper papel parede fundo background",
+        ),
     ] {
         entries.push((
             SpotlightEntry {

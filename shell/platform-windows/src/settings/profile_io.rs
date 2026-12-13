@@ -82,3 +82,28 @@ pub(super) fn pick_import_json_path() -> Option<PathBuf> {
         path_str.map(PathBuf::from)
     }
 }
+
+/// Shows a native Win32 Open File dialog for picking a desktop wallpaper image.
+pub(super) fn pick_wallpaper_image_path() -> Option<PathBuf> {
+    let _com = StaGuard::init();
+    // SAFETY: Standard Win32 COM `FileOpenDialog` lifecycle on a dedicated STA thread.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().unwrap_or_default();
+        dialog
+            .SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST)
+            .ok()?;
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(w!("Images").as_ptr()),
+            pszSpec: PCWSTR(w!("*.jpg;*.jpeg;*.png;*.bmp;*.webp").as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filter);
+        dialog.Show(None).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0.cast::<c_void>()));
+        path_str.map(PathBuf::from)
+    }
+}
