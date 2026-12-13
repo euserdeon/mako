@@ -12,14 +12,18 @@ pub enum SettingsPage {
     Appearance,
     DesktopDock,
     MenuBar,
+    Spotlight,
+    Wallpaper,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Appearance,
         Self::DesktopDock,
         Self::MenuBar,
+        Self::Spotlight,
+        Self::Wallpaper,
     ];
 
     pub const fn title(self, t: &SettingsStrings) -> &'static str {
@@ -28,6 +32,40 @@ impl SettingsPage {
             Self::Appearance => t.appearance,
             Self::DesktopDock => t.desktop_dock,
             Self::MenuBar => t.menu_bar,
+            Self::Spotlight => t.spotlight,
+            Self::Wallpaper => t.wallpaper,
+        }
+    }
+}
+
+/// How the desktop wallpaper image is fitted onto the monitor.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperFit {
+    #[default]
+    Fill,
+    Fit,
+    Stretch,
+    Center,
+    Span,
+}
+
+impl WallpaperFit {
+    pub const ALL: [Self; 5] = [
+        Self::Fill,
+        Self::Fit,
+        Self::Stretch,
+        Self::Center,
+        Self::Span,
+    ];
+
+    pub const fn label(self, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::Fill => t.wallpaper_fit_fill,
+            Self::Fit => t.wallpaper_fit_fit,
+            Self::Stretch => t.wallpaper_fit_stretch,
+            Self::Center => t.wallpaper_fit_center,
+            Self::Span => t.wallpaper_fit_span,
         }
     }
 }

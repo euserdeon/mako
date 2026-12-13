@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
-use shell_core::{MonitorMetrics, ScreenRect};
+use shell_core::{MonitorMetrics, ScreenRect, WallpaperFit};
 use shell_ports::{BackdropProvider, PortError};
 use windows::Win32::Foundation::{
     ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ, RECT, RPC_E_CHANGED_MODE,
@@ -19,12 +19,13 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::Shell::{
-    DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
-    DesktopWallpaper, IDesktopWallpaper,
+    DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH,
+    DWPOS_TILE, DesktopWallpaper, IDesktopWallpaper,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{Interface, PCWSTR, PWSTR, w};
 
@@ -925,6 +926,70 @@ fn read_wallpaper_path() -> Option<String> {
         return None;
     }
     Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn fit_from_position(pos: WallpaperPosition) -> WallpaperFit {
+    match pos {
+        WallpaperPosition::Center => WallpaperFit::Center,
+        WallpaperPosition::Stretch => WallpaperFit::Stretch,
+        WallpaperPosition::Fit => WallpaperFit::Fit,
+        WallpaperPosition::Span => WallpaperFit::Span,
+        WallpaperPosition::Fill | WallpaperPosition::Tile => WallpaperFit::Fill,
+    }
+}
+
+fn dwpos_from_fit(fit: WallpaperFit) -> DESKTOP_WALLPAPER_POSITION {
+    match fit {
+        WallpaperFit::Fill => DWPOS_FILL,
+        WallpaperFit::Fit => DWPOS_FIT,
+        WallpaperFit::Stretch => DWPOS_STRETCH,
+        WallpaperFit::Center => DWPOS_CENTER,
+        WallpaperFit::Span => DWPOS_SPAN,
+    }
+}
+
+/// Reads the current Windows desktop wallpaper path and fit mode without mutating system state.
+pub fn current_wallpaper_info() -> (Option<PathBuf>, WallpaperFit) {
+    let path = read_wallpaper_path()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let fit = fit_from_position(read_registry_position());
+    (path, fit)
+}
+
+/// Applies `path` as the Windows desktop wallpaper and broadcasts `WM_SETTINGCHANGE`.
+pub fn apply_desktop_wallpaper(path: &std::path::Path) -> Result<(), PortError> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: Standard Win32 `SPI_SETDESKWALLPAPER` with NUL-terminated UTF-16 path buffer.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_ptr().cast_mut().cast::<c_void>()),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(|e| PortError::OsError {
+        op: "SystemParametersInfoW(SPI_SETDESKWALLPAPER)",
+        message: e.to_string(),
+    })
+}
+
+/// Applies the Windows desktop wallpaper fit position (`Fill`, `Fit`, `Stretch`, `Center`, `Span`).
+pub fn apply_wallpaper_fit(fit: WallpaperFit) -> Result<(), PortError> {
+    let _com = ComApartmentGuard::init()?;
+    // SAFETY: Standard COM `IDesktopWallpaper::SetPosition` call on an initialized STA thread.
+    let desktop: IDesktopWallpaper =
+        unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }.map_err(|e| {
+            PortError::OsError {
+                op: "CoCreateInstance(DesktopWallpaper)",
+                message: e.to_string(),
+            }
+        })?;
+    unsafe { desktop.SetPosition(dwpos_from_fit(fit)) }.map_err(|e| PortError::OsError {
+        op: "IDesktopWallpaper::SetPosition",
+        message: e.to_string(),
+    })
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use shell_core::ScreenRect;
+use shell_core::{IconBitmap, ScreenRect};
 use shell_ports::BackdropProvider;
 
 use crate::dpi::{monitor_metrics_at, primary_monitor_metrics};
@@ -86,6 +86,32 @@ impl WallpaperProbe {
         let probe = self.0.lock().ok()?;
         let backdrop = probe.backdrop.as_ref()?;
         luminance_of(rect, |x, y| backdrop.pixel(x, y))
+    }
+
+    /// Downsamples the already-loaded monitor wallpaper into a compact preview bitmap for
+    /// Settings → Wallpaper without touching disk again.
+    pub fn thumbnail(&self, width: u32, height: u32) -> Option<IconBitmap> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let probe = self.0.lock().ok()?;
+        let monitor = probe.monitor?;
+        let backdrop = probe.backdrop.as_ref()?;
+        if monitor.width <= 0 || monitor.height <= 0 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            let sy = monitor.y
+                + ((y as f32 + 0.5) / height as f32 * monitor.height as f32) as i32;
+            for x in 0..width {
+                let sx = monitor.x
+                    + ((x as f32 + 0.5) / width as f32 * monitor.width as f32) as i32;
+                let px = backdrop.pixel(sx, sy).unwrap_or(0xFF_202832);
+                pixels.push(0xFF00_0000 | (px & 0x00FF_FFFF));
+            }
+        }
+        Some(IconBitmap::new(width, height, pixels))
     }
 }
 

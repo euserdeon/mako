@@ -25,8 +25,8 @@ use crate::app_kit::popup::{self, ButtonLook, PopupList};
 
 use super::glyphs::{self, SidebarGlyph};
 use super::layout::{
-    ActionRow, ColorKind, ColorRow, Control, GeneralState, Layout, Page, Popup, PopupRow,
-    SidebarRow, SliderId, SliderRow, StatusRow, TileChoice, ToggleRow,
+    ActionRow, ColorKind, ColorRow, Control, DynamicSubtitle, GeneralState, Layout, Page, Popup,
+    PopupRow, SidebarRow, SliderId, SliderRow, StatusRow, TileChoice, ToggleRow,
 };
 use super::search::SearchEntry;
 
@@ -39,6 +39,15 @@ pub(super) struct SearchView {
     pub selected: usize,
     pub hovered: Option<usize>,
     pub hovered_clear: bool,
+}
+
+/// Live desktop wallpaper thumbnail & display names shown in Settings → Wallpaper.
+#[derive(Default)]
+pub(super) struct WallpaperView {
+    pub preview: Option<IconBitmap>,
+    pub current_name: String,
+    pub light_name: String,
+    pub dark_name: String,
 }
 
 #[derive(Default)]
@@ -65,6 +74,8 @@ pub(super) struct View {
     pub search: SearchView,
     /// OS/shell-level General pane toggles & recovery watchdog status.
     pub general: GeneralState,
+    /// Desktop wallpaper preview thumbnail & chosen filenames (Settings → Wallpaper).
+    pub wallpaper: WallpaperView,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
 }
@@ -185,9 +196,9 @@ impl Scene {
     }
 
     /// Draws each pop-up button of `layout` in around the choice it shows.
-    pub fn fit_popups(&mut self, layout: &mut Layout, appearance: &Appearance) {
+    pub fn fit_popups(&mut self, layout: &mut Layout, appearance: &Appearance, general: GeneralState) {
         let s = layout.scale;
-        layout.fit_popups(appearance, |label| {
+        layout.fit_popups_with(appearance, general, |label| {
             popup::button_width(popup::label_width(&mut self.text, label, s), s)
         });
     }
@@ -198,6 +209,7 @@ impl Scene {
         layout: &Layout,
         row: &PopupRow,
         appearance: &Appearance,
+        general: GeneralState,
         now: Instant,
     ) -> PopupList<Popup> {
         let labels: Vec<_> = row.choices.iter().map(|&(_, label)| label).collect();
@@ -208,7 +220,7 @@ impl Scene {
             row.id,
             row.button,
             labels,
-            row.chosen(appearance),
+            row.chosen_with(appearance, general),
             widest,
             layout.pane,
             layout.scale,
@@ -740,6 +752,13 @@ impl Scene {
         {
             self.draw_hero(&mut content, layout.hero, view, palette, s);
         }
+        if layout.page == Page::Wallpaper
+            && !RenderClip::from_rect_f(layout.wallpaper_hero)
+                .intersect(near)
+                .is_empty()
+        {
+            self.draw_wallpaper_hero(&mut content, layout.wallpaper_hero, view, palette, s);
+        }
         for choice in &layout.modes {
             if RenderClip::from_rect_f(choice_hit(choice))
                 .intersect(near)
@@ -1262,7 +1281,7 @@ impl Scene {
             with_alpha(palette.primary, if dimmed { 0.45 } else { 1.0 }),
         );
         let button = Some(Control::Popup(row.id));
-        let choice = row.chosen(&view.appearance);
+        let choice = row.chosen_with(&view.appearance, view.general);
         let list = view.list.as_ref().filter(|list| list.id == row.id);
         popup::draw_button(
             canvas,
@@ -1445,7 +1464,31 @@ impl Scene {
             .map(|(_, _, r)| r.x)
             .fold(row.rect.right(), f32::min);
         let text_w = (buttons_left - row.rect.x - 12.0 * s).max(1.0);
-        let title_rect = if row.subtitle.is_empty() {
+        let resolved_sub: &str = match row.dynamic_sub {
+            Some(DynamicSubtitle::Current) => {
+                if view.wallpaper.current_name.is_empty() {
+                    self.strings.wallpaper_not_set
+                } else {
+                    &view.wallpaper.current_name
+                }
+            }
+            Some(DynamicSubtitle::Light) => {
+                if view.wallpaper.light_name.is_empty() {
+                    self.strings.wallpaper_not_set
+                } else {
+                    &view.wallpaper.light_name
+                }
+            }
+            Some(DynamicSubtitle::Dark) => {
+                if view.wallpaper.dark_name.is_empty() {
+                    self.strings.wallpaper_not_set
+                } else {
+                    &view.wallpaper.dark_name
+                }
+            }
+            None => row.subtitle,
+        };
+        let title_rect = if resolved_sub.is_empty() {
             RectF::new(row.rect.x, row.rect.y, text_w, row.rect.height)
         } else {
             RectF::new(row.rect.x, row.rect.y + 8.0 * s, text_w, 18.0 * s)
@@ -1459,10 +1502,10 @@ impl Scene {
             (13.0 * s).round(),
             palette.primary,
         );
-        if !row.subtitle.is_empty() {
+        if !resolved_sub.is_empty() {
             self.text.draw_text_in_rect(
                 canvas,
-                row.subtitle,
+                resolved_sub,
                 sub_rect,
                 FontFace::Regular,
                 (11.0 * s).round(),
@@ -1552,6 +1595,67 @@ impl Scene {
                 with_alpha(palette.secondary, 0.82),
             );
         }
+    }
+
+    /// Rounded miniature desktop preview showing the live desktop wallpaper (or fallback) under a
+    /// miniature translucent Menu Bar and Liquid Glass Dock.
+    fn draw_wallpaper_hero(
+        &self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let radius = (12.0 * s).round();
+        canvas.fill_rounded_rect(rect, radius, 0xFF_26323B);
+        let bmp = view.wallpaper.preview.as_ref().unwrap_or(&self.lake);
+        canvas.blit_bitmap(bmp, rect, 1.0);
+        canvas.round_corners(rect, radius, straight_to_premul(palette.card));
+
+        let dark = view.appearance.glass_mode(view.os_dark).is_dark();
+        let (bar_fill, dock_fill, rim) = if dark {
+            (0xA8_181A20, 0xA8_1C1E26, 0x55_FFFFFF)
+        } else {
+            (0xB8_F4F6FA, 0xB8_FFFFFF, 0xD8_FFFFFF)
+        };
+        // Miniature Menu Bar strip along top of the preview.
+        let bar = RectF::new(rect.x, rect.y, rect.width, (11.0 * s).round());
+        {
+            let mut top_clip = canvas.with_clip(RenderClip::from_rect_f(bar));
+            top_clip.fill_rounded_rect(
+                RectF::new(rect.x, rect.y, rect.width, bar.height + radius),
+                radius,
+                bar_fill,
+            );
+        }
+        // Miniature Liquid Glass Dock centered near bottom of the preview.
+        let dock_w = (rect.width * 0.56).round();
+        let dock_h = (16.0 * s).round();
+        let dock = RectF::new(
+            (rect.center_x() - dock_w * 0.5).round(),
+            rect.bottom() - dock_h - (8.0 * s).round(),
+            dock_w,
+            dock_h,
+        );
+        canvas.draw_rounded_shadow(dock, dock_h * 0.5, 4.0 * s, 1.0 * s, 0x3A_000000);
+        canvas.fill_rounded_rect(dock, dock_h * 0.5, dock_fill);
+        canvas.stroke_rounded_rect_specular(dock, dock_h * 0.5, rim, with_alpha(rim, 0.35));
+        for i in 0..5 {
+            let d = (9.0 * s).round();
+            let x = dock.x + dock.width * (0.16 + 0.17 * i as f32) - d * 0.5;
+            canvas.fill_rounded_rect(
+                RectF::new(x.round(), (dock.center_y() - d * 0.5).round(), d, d),
+                (2.5 * s).round(),
+                [0xFF_0A84FF, 0xFF_34C759, 0xFF_FF9F0A, 0xFF_FF453A, 0xFF_AF52DE][i],
+            );
+        }
+        canvas.stroke_rounded_rect_specular(
+            rect,
+            radius,
+            palette.card_rim,
+            palette.card_rim_low,
+        );
     }
 
     fn draw_slider(
@@ -1896,10 +2000,16 @@ mod tests {
                             _ => {}
                         }
                     }
-                    scene.fit_popups(&mut layout, &view.appearance);
+                    scene.fit_popups(&mut layout, &view.appearance, view.general);
                     for open in 0..layout.popups.len().max(1) {
                         view.list = layout.popups.get(open).map(|row| {
-                            let mut list = scene.open_list(&layout, row, &view.appearance, now);
+                            let mut list = scene.open_list(
+                                &layout,
+                                row,
+                                &view.appearance,
+                                view.general,
+                                now,
+                            );
                             list.step(now + std::time::Duration::from_secs(1));
                             list
                         });

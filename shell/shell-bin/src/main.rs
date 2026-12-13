@@ -40,7 +40,8 @@ mod windows_app {
         SystemStatusWorker, TaskbarReplacementGuard, TilingHotkeysGuard,
         TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
-        WindowAnimator, WindowShadowGuard, WindowSwitcherService, WindowTopSettleAnimator, all_monitors_metrics,
+        WindowAnimator, WindowShadowGuard, WindowSwitcherService, WindowTopSettleAnimator,
+        all_monitors_metrics, apply_desktop_wallpaper,
         default_downloads_folder, display_metrics, display_rect_of_window, displays,
         displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
         is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
@@ -525,6 +526,10 @@ mod windows_app {
         clipboard: Option<ClipboardHistoryService>,
         /// Zero-polling WinRT SMTC media watcher for the top menu bar Now Playing pill.
         media_watch: Option<MediaWatcher>,
+        /// Dynamic Light/Dark wallpaper preferences (Settings -> Wallpaper).
+        dynamic_wallpaper: bool,
+        light_wallpaper: Option<String>,
+        dark_wallpaper: Option<String>,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
         // 3) restore Windows taskbar synchronously so no worker can re-hide it during exit.
         win_hooks: Option<WinEventHookGuard>,
@@ -1753,7 +1758,11 @@ mod windows_app {
                 }
             }
             if self.menu_bar_cfg.search_hotkey_enabled && self.spotlight_hotkey.is_none() {
-                self.spotlight_hotkey = SpotlightHotkeyGuard::register(window.hwnd()).ok();
+                self.spotlight_hotkey = SpotlightHotkeyGuard::register_hotkey(
+                    window.hwnd(),
+                    self.menu_bar_cfg.spotlight_hotkey,
+                )
+                .ok();
             } else if !self.menu_bar_cfg.search_hotkey_enabled {
                 self.spotlight_hotkey = None;
             }
@@ -1791,6 +1800,17 @@ mod windows_app {
                     self.top_bar.set_now_playing(None);
                 }
             }
+            if (previous.search_hotkey_enabled, previous.spotlight_hotkey)
+                != (next.search_hotkey_enabled, next.spotlight_hotkey)
+            {
+                // Drop old guard first so Win32 releases the hotkey ID before re-registering.
+                self.spotlight_hotkey = None;
+                self.spotlight_hotkey = if next.search_hotkey_enabled {
+                    SpotlightHotkeyGuard::register_hotkey(window.hwnd(), next.spotlight_hotkey).ok()
+                } else {
+                    None
+                };
+            }
             if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor) {
                 // Bars come and go with their appbar strips, so the Dock re-measures too.
                 self.rebuild_top_bars(window);
@@ -1798,13 +1818,6 @@ mod windows_app {
                 self.refresh_geometry_and_buffers();
                 self.render_and_present(window);
                 return;
-            }
-            if previous.search_hotkey_enabled != next.search_hotkey_enabled {
-                self.spotlight_hotkey = if next.search_hotkey_enabled {
-                    SpotlightHotkeyGuard::register(window.hwnd()).ok()
-                } else {
-                    None
-                };
             }
             if !next.enabled || self.top_bar.is_empty() {
                 return;
@@ -2482,6 +2495,11 @@ mod windows_app {
             // `set_appearance` writes the menu bar, HUD, and Window Switcher flags too.
             cfg.set_appearance(self.appearance, mode);
             cfg.pinned_tray_items = self.pinned_tray_keys.clone();
+            if let DockRole::Main(main) = &self.role {
+                cfg.dynamic_wallpaper = main.dynamic_wallpaper;
+                cfg.light_wallpaper = main.light_wallpaper.clone();
+                cfg.dark_wallpaper = main.dark_wallpaper.clone();
+            }
             if let Err(err) = cfg.save(&self.config_path) {
                 diag_log(&format!("saving dock config failed: {err}"));
                 return false;
@@ -2495,6 +2513,7 @@ mod windows_app {
 
         fn apply_appearance(&mut self, appearance: Appearance, window: &mut LayeredDockWindow) {
             let appearance_changed = self.appearance != appearance;
+            let previous_dark = self.appearance.interface.dark(self.os_dark);
             let now_dark = appearance.interface.dark(self.os_dark);
             let next_mode = appearance.glass_mode(self.os_dark);
             let previous_mode = self.theme.mode;
@@ -2557,6 +2576,20 @@ mod windows_app {
                     };
                 }
                 main.menu_styler.set_dark_mode(now_dark);
+                if previous_dark != now_dark && main.dynamic_wallpaper {
+                    let chosen = if now_dark {
+                        main.dark_wallpaper.clone()
+                    } else {
+                        main.light_wallpaper.clone()
+                    };
+                    if let Some(path) = chosen.filter(|p| !p.trim().is_empty()) {
+                        let _ = std::thread::Builder::new()
+                            .name("mako-dynamic-wallpaper".into())
+                            .spawn(move || {
+                                let _ = apply_desktop_wallpaper(std::path::Path::new(&path));
+                            });
+                    }
+                }
                 for other in &main.others {
                     other.tell(DockNote::Appearance {
                         appearance,
@@ -4342,6 +4375,7 @@ mod windows_app {
                     // never touch the Dock's Liquid Glass theme.
                     let mut preview = None;
                     let mut set_replace_taskbar = None;
+                    let mut set_dynamic_wallpaper = None;
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
@@ -4353,6 +4387,13 @@ mod windows_app {
                             }
                             FinderMessage::SetReplaceTaskbar { enabled } => {
                                 set_replace_taskbar = Some(enabled);
+                            }
+                            FinderMessage::SetDynamicWallpaper {
+                                enabled,
+                                light_path,
+                                dark_path,
+                            } => {
+                                set_dynamic_wallpaper = Some((enabled, light_path, dark_path));
                             }
                             FinderMessage::CalendarChanged => calendar = true,
                             _ => {}
@@ -4413,6 +4454,31 @@ mod windows_app {
                         && enabled != self.replace_taskbar
                     {
                         self.toggle_replace_taskbar(window);
+                    }
+                    if let Some((enabled, light_path, dark_path)) = set_dynamic_wallpaper {
+                        let now_dark = self.appearance.interface.dark(self.os_dark);
+                        if let DockRole::Main(main) = &mut self.role {
+                            main.dynamic_wallpaper = enabled;
+                            main.light_wallpaper = light_path;
+                            main.dark_wallpaper = dark_path;
+                            if enabled {
+                                let chosen = if now_dark {
+                                    main.dark_wallpaper.clone()
+                                } else {
+                                    main.light_wallpaper.clone()
+                                };
+                                if let Some(path) = chosen.filter(|p| !p.trim().is_empty()) {
+                                    let _ = std::thread::Builder::new()
+                                        .name("mako-dynamic-wallpaper".into())
+                                        .spawn(move || {
+                                            let _ = apply_desktop_wallpaper(
+                                                std::path::Path::new(&path),
+                                            );
+                                        });
+                                }
+                            }
+                        }
+                        self.save_config();
                     }
                     for action in switcher_actions {
                         self.handle_switcher_action(action);
@@ -4660,8 +4726,11 @@ mod windows_app {
             lang: Language,
         ) -> Arc<[SpotlightItem]> {
             let base = worker.spotlight_catalog();
-            let open_windows =
-                build_open_window_spotlight_items(self.windows.as_ref(), self.shell_pid, lang);
+            let open_windows = if self.menu_bar_cfg.spotlight_open_windows {
+                build_open_window_spotlight_items(self.windows.as_ref(), self.shell_pid, lang)
+            } else {
+                Vec::new()
+            };
             let clipboard_items = if self.menu_bar_cfg.spotlight_clipboard_history
                 && let DockRole::Main(main) = &self.role
                 && let Some(clipboard) = &main.clipboard
@@ -4884,6 +4953,9 @@ mod windows_app {
                 watch.on_change(move || wake.wake());
                 watch
             }),
+            dynamic_wallpaper: config.dynamic_wallpaper,
+            light_wallpaper: config.light_wallpaper.clone(),
+            dark_wallpaper: config.dark_wallpaper.clone(),
             win_hooks,
             window_sync,
             others: Vec::new(),
