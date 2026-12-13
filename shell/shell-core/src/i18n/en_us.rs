@@ -495,6 +495,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     system_overlays: "System Overlays",
     system_hud: "Volume & brightness HUD",
     system_hud_hint: "Liquid Glass indicator when adjusting volume, mute, or brightness",
+    media_hud: "Now Playing HUD",
+    media_hud_hint: "Briefly show album art and track info on song changes",
     window_switcher: "Window Switcher (Alt+Tab)",
     window_switcher_hint: "Liquid Glass app switcher with Q to close and H to hide",
     window_tiling: "Window Tiling shortcuts (Ctrl+Alt)",

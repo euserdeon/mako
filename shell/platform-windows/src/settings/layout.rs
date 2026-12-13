@@ -192,6 +192,8 @@ pub(super) enum Control {
     ToggleTopScale,
     /// Desktop & Dock → `Volume & brightness HUD`.
     ToggleSystemHud,
+    /// Desktop & Dock → `Now Playing HUD`.
+    ToggleMediaHud,
     /// Desktop & Dock → `Window Switcher (Alt+Tab)`.
     ToggleWindowSwitcher,
     /// Desktop & Dock → `Window tiling shortcuts`.
@@ -256,6 +258,7 @@ impl Control {
             Self::SpotlightQuickActions => (bar.spotlight_quick_actions, false),
             Self::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
             Self::ToggleSystemHud => (dock.show_system_hud, false),
+            Self::ToggleMediaHud => (dock.show_media_hud, false),
             Self::ToggleWindowSwitcher => (dock.show_window_switcher, false),
             Self::ToggleWindowTiling => (dock.show_window_tiling, false),
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
@@ -982,6 +985,7 @@ impl Layout {
             let overlays_top = y;
             for (index, (control, label, subtitle)) in [
                 (Control::ToggleSystemHud, t.system_hud, t.system_hud_hint),
+                (Control::ToggleMediaHud, t.media_hud, t.media_hud_hint),
                 (
                     Control::ToggleWindowSwitcher,
                     t.window_switcher,
@@ -1703,6 +1707,7 @@ mod tests {
                 Control::ToggleAnimations,
                 Control::ToggleTopScale,
                 Control::ToggleSystemHud,
+                Control::ToggleMediaHud,
                 Control::ToggleWindowSwitcher,
                 Control::ToggleWindowTiling,
             ] {
@@ -2026,6 +2031,10 @@ mod tests {
             Some((true, false))
         );
         assert_eq!(
+            Control::ToggleMediaHud.toggle_state(&appearance),
+            Some((true, false))
+        );
+        assert_eq!(
             Control::ToggleWindowSwitcher.toggle_state(&appearance),
             Some((true, false))
         );
@@ -2033,7 +2042,7 @@ mod tests {
             Control::ToggleWindowTiling.toggle_state(&appearance),
             Some((true, false))
         );
-        // Turning off window animations does not dim the HUD, Switcher, or Tiling toggles.
+        // Turning off window animations does not dim the HUD, Media, Switcher, or Tiling toggles.
         appearance.animations.enabled = false;
         assert_eq!(
             Control::ToggleTopScale.toggle_state(&appearance),
@@ -2041,6 +2050,10 @@ mod tests {
         );
         assert_eq!(
             Control::ToggleSystemHud.toggle_state(&appearance),
+            Some((true, false))
+        );
+        assert_eq!(
+            Control::ToggleMediaHud.toggle_state(&appearance),
             Some((true, false))
         );
         assert_eq!(
@@ -2052,10 +2065,15 @@ mod tests {
             Some((true, false))
         );
         appearance.dock.show_system_hud = false;
+        appearance.dock.show_media_hud = false;
         appearance.dock.show_window_switcher = false;
         appearance.dock.show_window_tiling = false;
         assert_eq!(
             Control::ToggleSystemHud.toggle_state(&appearance),
+            Some((false, false))
+        );
+        assert_eq!(
+            Control::ToggleMediaHud.toggle_state(&appearance),
             Some((false, false))
         );
         assert_eq!(

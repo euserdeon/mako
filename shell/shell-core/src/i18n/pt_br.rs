@@ -495,6 +495,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     system_overlays: "Sobreposições do Sistema",
     system_hud: "HUD de volume e brilho",
     system_hud_hint: "Indicador em Liquid Glass ao ajustar volume, mudo ou brilho",
+    media_hud: "HUD de Reprodução",
+    media_hud_hint: "Mostrar brevemente a capa e a faixa atual ao trocar de música",
     window_switcher: "Alternador de Janelas (Alt+Tab)",
     window_switcher_hint: "Seletor de apps em Liquid Glass com Q para fechar e H para ocultar",
     window_tiling: "Atalhos de Organização de Janelas (Ctrl+Alt)",

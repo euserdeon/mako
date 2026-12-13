@@ -292,6 +292,8 @@ catalog! {
         system_overlays,
         system_hud,
         system_hud_hint,
+        media_hud,
+        media_hud_hint,
         window_switcher,
         window_switcher_hint,
         window_tiling,
