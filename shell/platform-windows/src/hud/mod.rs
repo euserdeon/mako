@@ -11,6 +11,7 @@
 
 mod audio_watch;
 mod key_hook;
+mod native_osd;
 mod render;
 
 use std::cell::Cell;
@@ -594,6 +595,10 @@ struct HudRuntime {
     hud_window: Option<HudWindow>,
     state: SystemHudState,
     hold_timer_armed: bool,
+    /// Short window after a trigger during which we suppress any late-arriving native Windows
+    /// volume/brightness flyout (HID knobs, Bluetooth headsets, brightness keys); `None` at idle.
+    suppress_osd_until: Option<Instant>,
+    last_osd_suppress: Option<Instant>,
     dirty: bool,
 }
 
@@ -633,6 +638,8 @@ impl HudRuntime {
             hud_window: None,
             state: SystemHudState::new(),
             hold_timer_armed: false,
+            suppress_osd_until: None,
+            last_osd_suppress: None,
             dirty: false,
         }
     }
@@ -693,6 +700,10 @@ impl HudRuntime {
         }
         self.clear_hold_timer();
         self.state.trigger(event);
+        let now = Instant::now();
+        self.suppress_osd_until = Some(now + Duration::from_millis(280));
+        self.last_osd_suppress = Some(now);
+        native_osd::suppress_native_osd(primary_monitor_metrics());
         self.dirty = true;
     }
 
@@ -741,10 +752,28 @@ impl HudRuntime {
 
         if self.state.phase() == HudPhase::Hidden {
             self.clear_hold_timer();
+            self.suppress_osd_until = None;
+            self.last_osd_suppress = None;
             if let Some(win) = &mut self.hud_window {
                 win.hide();
             }
             return;
+        }
+
+        if let Some(until) = self.suppress_osd_until {
+            let now = Instant::now();
+            if now <= until {
+                let due = self
+                    .last_osd_suppress
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(28));
+                if due {
+                    native_osd::suppress_native_osd(primary_monitor_metrics());
+                    self.last_osd_suppress = Some(now);
+                }
+            } else {
+                self.suppress_osd_until = None;
+                self.last_osd_suppress = None;
+            }
         }
 
         let lang = self.resolved_lang();

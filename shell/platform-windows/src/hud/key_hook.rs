@@ -12,13 +12,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use super::WM_HUD_VOLUME_KEY;
-
-/// `LLKHF_INJECTED` flag in `KBDLLHOOKSTRUCT::flags`.
-const LLKHF_INJECTED_MASK: u32 = 0x10;
 
 /// Encoded `WPARAM` actions posted from the hook callback to the HUD service thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,24 +37,40 @@ impl HudKeyAction {
     }
 }
 
+/// Pure decision for a low-level keyboard event in the Volume HUD hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HudKeyDecision {
+    /// Unrelated key: pass straight through to Windows.
+    PassThrough,
+    /// Swallow key-up of a volume key so Windows never sees a stray release and opens its flyout.
+    ConsumeOnly,
+    /// Swallow key-down and step volume/mute via Core Audio.
+    ConsumeAndTrigger(HudKeyAction),
+}
+
 /// Pure classifier deciding whether a low-level keyboard event belongs to the Volume HUD.
+///
+/// Consumes both key-down and key-up (and both physical and driver/software-injected volume keys,
+/// such as keyboard dials/Fn utilities, since Mako itself adjusts volume via Core Audio and never
+/// injects `VK_VOLUME_*`).
 #[inline]
-pub(crate) fn classify_hud_key(
-    vk: u32,
-    msg: u32,
-    injected: bool,
-) -> Option<HudKeyAction> {
-    if injected || (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN) {
-        return None;
-    }
-    if vk == u32::from(VK_VOLUME_UP.0) {
-        Some(HudKeyAction::Up)
+pub(crate) fn classify_hud_key(vk: u32, msg: u32) -> HudKeyDecision {
+    let action = if vk == u32::from(VK_VOLUME_UP.0) {
+        HudKeyAction::Up
     } else if vk == u32::from(VK_VOLUME_DOWN.0) {
-        Some(HudKeyAction::Down)
+        HudKeyAction::Down
     } else if vk == u32::from(VK_VOLUME_MUTE.0) {
-        Some(HudKeyAction::Mute)
+        HudKeyAction::Mute
     } else {
-        None
+        return HudKeyDecision::PassThrough;
+    };
+
+    if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+        HudKeyDecision::ConsumeAndTrigger(action)
+    } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+        HudKeyDecision::ConsumeOnly
+    } else {
+        HudKeyDecision::PassThrough
     }
 }
 
@@ -73,20 +86,24 @@ unsafe extern "system" fn hud_keyboard_proc(
         if target_raw != 0 {
             // SAFETY: Win32 guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT` when `ncode == HC_ACTION`.
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            let injected = (kb.flags.0 & LLKHF_INJECTED_MASK) != 0;
-            if let Some(action) = classify_hud_key(kb.vkCode, wparam.0 as u32, injected) {
-                let target = HWND(target_raw as *mut c_void);
-                // Non-blocking post keeps the low-level hook callback under ~1 µs; swallowing the
-                // key prevents Windows 11's native volume flyout from appearing on top of Mako.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(target),
-                        WM_HUD_VOLUME_KEY,
-                        WPARAM(action as usize),
-                        LPARAM(0),
-                    )
-                };
-                return LRESULT(1);
+            match classify_hud_key(kb.vkCode, wparam.0 as u32) {
+                HudKeyDecision::PassThrough => {}
+                HudKeyDecision::ConsumeOnly => return LRESULT(1),
+                HudKeyDecision::ConsumeAndTrigger(action) => {
+                    let target = HWND(target_raw as *mut c_void);
+                    // Non-blocking post keeps the low-level hook callback under ~1 µs; swallowing
+                    // both key-down and key-up prevents Windows 11's native volume flyout from
+                    // appearing alongside Mako's Liquid Glass HUD.
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(target),
+                            WM_HUD_VOLUME_KEY,
+                            WPARAM(action as usize),
+                            LPARAM(0),
+                        )
+                    };
+                    return LRESULT(1);
+                }
             }
         }
     }
@@ -128,28 +145,32 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::WM_KEYUP;
 
     #[test]
-    fn classify_hud_key_matches_volume_keys_and_ignores_others_and_injected() {
+    fn classify_hud_key_consumes_down_and_up_volume_keys_and_ignores_others() {
         assert_eq!(
-            classify_hud_key(u32::from(VK_VOLUME_UP.0), WM_KEYDOWN, false),
-            Some(HudKeyAction::Up)
+            classify_hud_key(u32::from(VK_VOLUME_UP.0), WM_KEYDOWN),
+            HudKeyDecision::ConsumeAndTrigger(HudKeyAction::Up)
         );
         assert_eq!(
-            classify_hud_key(u32::from(VK_VOLUME_DOWN.0), WM_SYSKEYDOWN, false),
-            Some(HudKeyAction::Down)
+            classify_hud_key(u32::from(VK_VOLUME_DOWN.0), WM_SYSKEYDOWN),
+            HudKeyDecision::ConsumeAndTrigger(HudKeyAction::Down)
         );
         assert_eq!(
-            classify_hud_key(u32::from(VK_VOLUME_MUTE.0), WM_KEYDOWN, false),
-            Some(HudKeyAction::Mute)
+            classify_hud_key(u32::from(VK_VOLUME_MUTE.0), WM_KEYDOWN),
+            HudKeyDecision::ConsumeAndTrigger(HudKeyAction::Mute)
         );
-        // Key-up, injected events, and unrelated keys pass straight through.
+        // Key-up of volume keys is swallowed silently so Windows never shows a stray flyout.
         assert_eq!(
-            classify_hud_key(u32::from(VK_VOLUME_UP.0), WM_KEYUP, false),
-            None
+            classify_hud_key(u32::from(VK_VOLUME_UP.0), WM_KEYUP),
+            HudKeyDecision::ConsumeOnly
         );
         assert_eq!(
-            classify_hud_key(u32::from(VK_VOLUME_UP.0), WM_KEYDOWN, true),
-            None
+            classify_hud_key(u32::from(VK_VOLUME_MUTE.0), WM_SYSKEYUP),
+            HudKeyDecision::ConsumeOnly
         );
-        assert_eq!(classify_hud_key(0x41, WM_KEYDOWN, false), None);
+        // Unrelated keys pass straight through.
+        assert_eq!(
+            classify_hud_key(0x41, WM_KEYDOWN),
+            HudKeyDecision::PassThrough
+        );
     }
 }
