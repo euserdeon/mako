@@ -15,6 +15,7 @@ use crate::dock_visibility::DockHideMode;
 use crate::error::CoreError;
 use crate::menu_bar::MenuBarConfig;
 use crate::policy::should_show_in_dock;
+use crate::stack::{PinnedStack, StackDisplayAs, StackSortBy, StackViewMode};
 use crate::theme::DockThemeMode;
 use crate::window::{WindowId, WindowInfo, display_name_from_exe, normalize_app_id};
 
@@ -79,6 +80,9 @@ pub struct DockConfig {
     /// Whether the right-hand Trash (Recycle Bin) icon is shown in the Dock.
     #[serde(default = "default_true")]
     pub show_trash: bool,
+    /// User-pinned folder Stacks shown in the right-hand section of the Dock before Trash.
+    #[serde(default)]
+    pub stacks: Vec<PinnedStack>,
 }
 
 const fn default_true() -> bool {
@@ -171,6 +175,7 @@ impl DockConfig {
             menu_bar: MenuBarConfig::default(),
             pinned_tray_items: Vec::new(),
             show_trash: true,
+            stacks: Vec::new(),
         }
     }
 
@@ -219,6 +224,7 @@ impl DockConfig {
             mut config,
             appearance,
         } = serde_json::from_str(raw)?;
+        config.stacks = sanitize_stacks(config.stacks);
         let mut migrated = false;
         if let Some(old) = appearance
             && config.liquid_glass.is_none()
@@ -427,9 +433,11 @@ impl DockItem {
 /// Stable identifier for the Dock's right-hand Trash utility slot.
 pub const TRASH_UTILITY_ID: &str = "mako-trash";
 
-/// Kind of utility slot living in the right-hand section of the Dock (Stacks in future, Trash last).
+/// Kind of utility slot living in the right-hand section of the Dock (Stacks first, Trash last).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DockUtilityKind {
+    /// A pinned folder Stack shown before Trash.
+    Stack(PinnedStack),
     /// System Recycle Bin / Trash anchored at the far right of the Dock.
     Trash {
         /// Whether the Recycle Bin currently contains at least one item.
@@ -464,11 +472,29 @@ pub struct DockModel {
     items: Vec<DockItem>,
     /// Preserves discovery order for unpinned running apps across syncs.
     unpinned_order: Vec<String>,
+    stacks: Vec<PinnedStack>,
     show_trash: bool,
     trash_label: String,
     trash_full: bool,
     trash_count: u64,
     utilities: Vec<DockUtilityItem>,
+}
+
+fn sanitize_stacks(raw: Vec<PinnedStack>) -> Vec<PinnedStack> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some(clean) = entry.sanitize() else {
+            continue;
+        };
+        let key = clean.normalized_path_key();
+        if !out
+            .iter()
+            .any(|existing: &PinnedStack| existing.normalized_path_key() == key)
+        {
+            out.push(clean);
+        }
+    }
+    out
 }
 
 impl DockModel {
@@ -477,6 +503,7 @@ impl DockModel {
             pinned: config.pinned.clone(),
             items: Vec::new(),
             unpinned_order: Vec::new(),
+            stacks: sanitize_stacks(config.stacks.clone()),
             show_trash: config.show_trash,
             trash_label: ui_strings(Language::default()).dock_trash.to_string(),
             trash_full: false,
@@ -500,9 +527,134 @@ impl DockModel {
         self.pinned.len()
     }
 
-    /// Items in the right-hand utility section (Trash always last when shown).
+    /// Items in the right-hand utility section (Stacks first, Trash always last when shown).
     pub fn utilities(&self) -> &[DockUtilityItem] {
         &self.utilities
+    }
+
+    /// Pinned folder Stacks in their configured order.
+    pub fn stacks(&self) -> &[PinnedStack] {
+        &self.stacks
+    }
+
+    /// Number of pinned folder Stacks.
+    pub fn stack_count(&self) -> usize {
+        self.stacks.len()
+    }
+
+    /// Looks up a pinned Stack by its stable utility `id`.
+    pub fn stack_by_id(&self, id: &str) -> Option<&PinnedStack> {
+        self.stacks.iter().find(|s| s.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Returns the index in `utilities()` for `id`, if present.
+    pub fn utility_index_of(&self, id: &str) -> Option<usize> {
+        self.utilities
+            .iter()
+            .position(|u| u.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Pins a folder Stack at the end of the Stacks section (immediately before Trash).
+    /// Returns `false` if a Stack for the same folder path is already pinned.
+    pub fn pin_stack(&mut self, stack: PinnedStack) -> bool {
+        self.pin_stack_at(stack, self.stacks.len())
+    }
+
+    /// Pins a folder Stack at `index` within the Stacks section (deduplicated by normalized path).
+    pub fn pin_stack_at(&mut self, stack: PinnedStack, index: usize) -> bool {
+        let Some(clean) = stack.sanitize() else {
+            return false;
+        };
+        let key = clean.normalized_path_key();
+        if self
+            .stacks
+            .iter()
+            .any(|s| s.normalized_path_key() == key)
+        {
+            return false;
+        }
+        let at = index.min(self.stacks.len());
+        self.stacks.insert(at, clean);
+        self.rebuild_utilities();
+        true
+    }
+
+    /// Removes the pinned Stack with `id`. Returns `true` if a Stack was removed.
+    pub fn unpin_stack(&mut self, id: &str) -> bool {
+        let before = self.stacks.len();
+        self.stacks.retain(|s| !s.id.eq_ignore_ascii_case(id));
+        if self.stacks.len() == before {
+            return false;
+        }
+        self.rebuild_utilities();
+        true
+    }
+
+    /// Reorders a pinned Stack from `from` to `to` within the Stacks section (never displacing Trash).
+    pub fn move_stack(&mut self, from: usize, to: usize) -> bool {
+        let n = self.stacks.len();
+        if from >= n || n < 2 {
+            return false;
+        }
+        let target = to.min(n - 1);
+        if from == target {
+            return false;
+        }
+        let stack = self.stacks.remove(from);
+        self.stacks.insert(target, stack);
+        self.rebuild_utilities();
+        true
+    }
+
+    /// Updates presentation/sorting options for the Stack with `id`.
+    pub fn update_stack_options(
+        &mut self,
+        id: &str,
+        sort_by: Option<StackSortBy>,
+        display_as: Option<StackDisplayAs>,
+        view_mode: Option<StackViewMode>,
+    ) -> bool {
+        let Some(stack) = self
+            .stacks
+            .iter_mut()
+            .find(|s| s.id.eq_ignore_ascii_case(id))
+        else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(s) = sort_by
+            && stack.sort_by != s
+        {
+            stack.sort_by = s;
+            changed = true;
+        }
+        if let Some(d) = display_as
+            && stack.display_as != d
+        {
+            stack.display_as = d;
+            changed = true;
+        }
+        if let Some(v) = view_mode
+            && stack.view_mode != v
+        {
+            stack.view_mode = v;
+            changed = true;
+        }
+        if changed {
+            self.rebuild_utilities();
+        }
+        changed
+    }
+
+    /// Replaces pinned Stacks from another monitor's Dock sync (`DockNote::Stacks`).
+    pub fn set_stacks(&mut self, stacks: Vec<PinnedStack>) -> bool {
+        let clean = sanitize_stacks(stacks);
+        if self.stacks == clean {
+            return false;
+        }
+        self.stacks = clean;
+        self.rebuild_utilities();
+        true
     }
 
     pub fn show_trash(&self) -> bool {
@@ -547,6 +699,13 @@ impl DockModel {
 
     fn rebuild_utilities(&mut self) {
         self.utilities.clear();
+        for stack in &self.stacks {
+            self.utilities.push(DockUtilityItem {
+                id: stack.id.clone(),
+                display_name: stack.name.clone(),
+                kind: DockUtilityKind::Stack(stack.clone()),
+            });
+        }
         if self.show_trash {
             let label = if self.trash_label.is_empty() {
                 ui_strings(Language::default()).dock_trash.to_string()
@@ -838,6 +997,7 @@ impl DockModel {
             menu_bar: MenuBarConfig::default(),
             pinned_tray_items: Vec::new(),
             show_trash: self.show_trash,
+            stacks: self.stacks.clone(),
         }
     }
 }
@@ -1396,5 +1556,61 @@ mod tests {
         assert_eq!(cfg, parsed);
         assert!(!cfg.toggle_tray_pin("discord"));
         assert!(!cfg.is_tray_pinned("discord"));
+    }
+
+    #[test]
+    fn stacks_sit_before_trash_persist_deduplicate_reorder_and_default_on_legacy_json() {
+        // Legacy dock.json without `stacks` loads with an empty stack list.
+        let legacy = DockConfig::from_json_str(r#"{"version":7,"pinned":[]}"#).unwrap();
+        assert!(legacy.stacks.is_empty());
+
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let downloads = PinnedStack::from_folder_path(r"C:\Users\Alex\Downloads\").unwrap();
+        let docs = PinnedStack::from_folder_path(r"C:\Users\Alex\Documents").unwrap();
+
+        assert!(model.pin_stack(downloads.clone()));
+        // Case-insensitive duplicate path is rejected.
+        assert!(!model.pin_stack(PinnedStack::from_folder_path(r"c:\users\alex\downloads").unwrap()));
+        assert!(model.pin_stack(docs.clone()));
+
+        // Utilities order: [Downloads, Documents, Trash].
+        assert_eq!(model.utilities().len(), 3);
+        assert_eq!(model.utilities()[0].display_name, "Downloads");
+        assert_eq!(model.utilities()[1].display_name, "Documents");
+        assert_eq!(model.utilities()[2].id, TRASH_UTILITY_ID);
+
+        // Reorder stacks keeps Trash at the far right.
+        assert!(model.move_stack(0, 1));
+        assert_eq!(model.utilities()[0].display_name, "Documents");
+        assert_eq!(model.utilities()[1].display_name, "Downloads");
+        assert_eq!(model.utilities()[2].id, TRASH_UTILITY_ID);
+
+        // Update stack options.
+        assert!(model.update_stack_options(
+            &downloads.id,
+            Some(StackSortBy::Name),
+            Some(StackDisplayAs::Folder),
+            Some(StackViewMode::Grid),
+        ));
+        let updated = model.stack_by_id(&downloads.id).unwrap();
+        assert_eq!(updated.sort_by, StackSortBy::Name);
+        assert_eq!(updated.display_as, StackDisplayAs::Folder);
+        assert_eq!(updated.view_mode, StackViewMode::Grid);
+
+        // Round-trip through dock.json.
+        let cfg = model.to_config(DockThemeMode::Dark, 48.0, 1.75, false, true);
+        let parsed = DockConfig::from_json_str(&cfg.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(parsed.stacks, model.stacks());
+
+        // Multi-monitor sync and unpin.
+        let mut other = DockModel::from_config(&DockConfig::default_windows_pins());
+        assert!(other.set_stacks(model.stacks().to_vec()));
+        assert!(!other.set_stacks(model.stacks().to_vec()));
+        assert_eq!(other.utilities().len(), 3);
+
+        assert!(model.unpin_stack(&docs.id));
+        assert_eq!(model.stacks().len(), 1);
+        assert_eq!(model.utilities().len(), 2);
+        assert_eq!(model.utilities()[1].id, TRASH_UTILITY_ID);
     }
 }
