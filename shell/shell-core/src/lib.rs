@@ -22,7 +22,10 @@ pub use appearance::{
     InterfaceTheme, WindowAnimationSettings,
 };
 pub use display::{DockAppsScope, DockDisplays, dock_anchor};
-pub use dock::{DockCommand, DockConfig, DockItem, DockModel, PinnedApp};
+pub use dock::{
+    DockCommand, DockConfig, DockItem, DockModel, DockUtilityItem, DockUtilityKind, PinnedApp,
+    TRASH_UTILITY_ID,
+};
 pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInput};
 pub use error::CoreError;
 pub use i18n::{

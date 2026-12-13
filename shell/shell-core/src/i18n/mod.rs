@@ -609,6 +609,9 @@ pub struct UiStrings {
     pub dock_menu_unpin: &'static str,
     pub dock_menu_close: &'static str,
     pub dock_menu_quit: &'static str,
+    pub dock_trash: &'static str,
+    pub dock_menu_open: &'static str,
+    pub dock_menu_empty_trash: &'static str,
 
     // System Tray popover & pinned bar menu
     pub tray_title: &'static str,
