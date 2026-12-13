@@ -343,7 +343,7 @@ fn draw_foreground_overlay<'a>(
         );
     }
 
-    if let Some((sx, y0, y1)) = scene.separator {
+    for &(sx, y0, y1) in &scene.separators {
         draw_separator(dst, w, h, sx, y0, y1, theme.separator_argb);
     }
 
@@ -406,7 +406,7 @@ fn compute_overlay_key(scene: &DockRenderScene, theme: &DockTheme, icons: &[&Ico
     mix(&mut h, theme.separator_argb as u64);
     mix(&mut h, (theme.mode as u64) + 1);
     mix(&mut h, u64::from(theme.show_indicators));
-    if let Some((sx, _, _)) = scene.separator {
+    for &(sx, _, _) in &scene.separators {
         mix(&mut h, sx.to_bits() as u64);
     }
     for (slot, icon) in scene.icons.iter().zip(icons.iter()) {
