@@ -5,11 +5,14 @@
 //! without colliding with calculator expressions or ordinary app/file queries.
 
 use crate::appearance::{InterfaceTheme, SettingsPage};
+use crate::calendar::clocks::format_duration;
 use crate::calendar::{
-    DEFAULT_QUICK_EVENT_MINUTES, Date, DateTime, ItemId, MAX_QUICK_EVENT_MINUTES,
-    MAX_TIMER_DURATION_MS, MIN_TIMER_DURATION_MS, Section, TimeOfDay,
+    CalendarData, DEFAULT_QUICK_EVENT_MINUTES, Date, DateTime, ItemId, MAX_QUICK_EVENT_MINUTES,
+    MAX_TIMER_DURATION_MS, MIN_TIMER_DURATION_MS, Runtime, Section, TimeOfDay, UpcomingEvent,
+    active_timers, calendar_strings, next_timed_event, search_events,
 };
-use crate::menu_bar::evaluate_calculator_expr;
+use crate::i18n::{Language, fill, settings_strings, ui_strings};
+use crate::menu_bar::{SpotlightItem, SpotlightItemKind, evaluate_calculator_expr, fuzzy_score};
 
 /// Structured executable action returned by Spotlight items and quick commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +59,465 @@ pub enum SpotlightAction {
     LockScreen,
     /// Put the computer to sleep.
     Sleep,
+}
+
+/// Single ranked entry ready to render and execute in the Spotlight panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotlightEntry {
+    pub kind: SpotlightItemKind,
+    pub title: String,
+    pub subtitle: String,
+    pub action: SpotlightAction,
+    /// Optional semantic accent colour (`0xRRGGBB`, e.g. the event's calendar colour).
+    pub accent_rgb: Option<u32>,
+}
+
+/// Formats a [`TimeOfDay`] in 24-hour (`14:30`) or 12-hour (`2:30 PM`) style.
+pub fn format_wall_time(time: TimeOfDay, use_24h: bool) -> String {
+    if use_24h {
+        format!("{:02}:{:02}", time.hour, time.minute)
+    } else {
+        let suffix = if time.hour < 12 { "AM" } else { "PM" };
+        let h12 = match time.hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{h12}:{:02} {suffix}", time.minute)
+    }
+}
+
+/// Formats a short human-readable date/time summary for a calendar occurrence relative to `now`.
+pub fn format_event_when(
+    ev: &UpcomingEvent,
+    now: DateTime,
+    lang: Language,
+    use_24h: bool,
+) -> String {
+    let cal = calendar_strings(lang);
+    let ui = ui_strings(lang);
+    let day_label = if ev.start.date == now.date {
+        cal.today.to_string()
+    } else if ev.start.date == now.date.add_days(1) {
+        cal.tomorrow.to_string()
+    } else {
+        let mo = ui.months_short[(ev.start.date.month.saturating_sub(1) as usize) % 12];
+        match lang {
+            Language::PtBr => format!("{} {mo}", ev.start.date.day),
+            Language::EnUs => format!("{mo} {}", ev.start.date.day),
+        }
+    };
+    if ev.all_day {
+        format!("{day_label} · {}", cal.all_day)
+    } else {
+        format!(
+            "{day_label}, {}",
+            format_wall_time(ev.start.time, use_24h)
+        )
+    }
+}
+
+/// Builds the ranked list of Spotlight results combining calculator, quick commands (timer,
+/// alarm, event), active timers, calendar events, Mako Settings deep-links, quick system/Mako
+/// actions, and the user's app/folder/recent-file catalog.
+#[allow(clippy::too_many_arguments)]
+pub fn build_spotlight_results(
+    query: &str,
+    catalog: &[SpotlightItem],
+    calendar: &CalendarData,
+    runtime: &Runtime,
+    now: DateTime,
+    now_ms: u64,
+    lang: Language,
+    use_24h: bool,
+    limit: usize,
+) -> Vec<SpotlightEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let ui = ui_strings(lang);
+    let cal = calendar_strings(lang);
+    let trimmed = query.trim();
+    let mut top: Vec<SpotlightEntry> = Vec::new();
+
+    // 1. Calculator result always claims the top slot when a math expression evaluates.
+    if let Some(calc) = evaluate_calculator_expr(trimmed) {
+        top.push(SpotlightEntry {
+            kind: SpotlightItemKind::Calculator,
+            title: format!("= {calc}"),
+            subtitle: format!("{}  •  {}", ui.search_calculator, ui.search_copy_hint),
+            action: SpotlightAction::CopyText(calc),
+            accent_rgb: None,
+        });
+    }
+
+    // 2. Natural quick command (timer / alarm / calendar event).
+    if let Some(cmd) = parse_spotlight_command(trimmed, now) {
+        match cmd {
+            SpotlightCommand::StartTimer { duration_ms, label } => {
+                let dur = format_duration(duration_ms, lang);
+                let title = if label.is_empty() {
+                    fill(ui.search_timer_start, &[&dur])
+                } else {
+                    fill(ui.search_timer_start_named, &[&dur, &label])
+                };
+                top.push(SpotlightEntry {
+                    kind: SpotlightItemKind::Timer,
+                    title,
+                    subtitle: ui.search_timer_subtitle.to_string(),
+                    action: SpotlightAction::StartTimer { duration_ms, label },
+                    accent_rgb: None,
+                });
+            }
+            SpotlightCommand::CreateAlarm { time, label } => {
+                let when = format_wall_time(time, use_24h);
+                let title = if label.is_empty() {
+                    fill(ui.search_alarm_create, &[&when])
+                } else {
+                    fill(ui.search_alarm_create_named, &[&when, &label])
+                };
+                top.push(SpotlightEntry {
+                    kind: SpotlightItemKind::Alarm,
+                    title,
+                    subtitle: ui.search_alarm_subtitle.to_string(),
+                    action: SpotlightAction::CreateAlarm { time, label },
+                    accent_rgb: None,
+                });
+            }
+            SpotlightCommand::CreateEvent {
+                title,
+                start,
+                duration_minutes,
+            } => {
+                let ev_stub = UpcomingEvent {
+                    event_id: 0,
+                    title: title.clone(),
+                    location: String::new(),
+                    color: 0,
+                    start,
+                    end: start.add_minutes(duration_minutes),
+                    all_day: false,
+                    minutes_until_start: now.minutes_until(start),
+                };
+                let when = format_event_when(&ev_stub, now, lang, use_24h);
+                let dur_str = duration_minutes.to_string();
+                top.push(SpotlightEntry {
+                    kind: SpotlightItemKind::CalendarEvent,
+                    title: fill(ui.search_event_create, &[&title]),
+                    subtitle: fill(ui.search_event_subtitle, &[&when, &dur_str]),
+                    action: SpotlightAction::CreateEvent {
+                        title,
+                        start,
+                        duration_minutes,
+                    },
+                    accent_rgb: None,
+                });
+            }
+        }
+    }
+
+    let timers = active_timers(calendar, runtime, now_ms);
+
+    // 3. Empty query: show glanceable live context (active timers + imminent/next event),
+    //    followed by top catalog apps/folders without dumping all system actions.
+    if trimmed.is_empty() {
+        for timer in timers.iter().take(2) {
+            top.push(entry_for_live_timer(timer, ui, cal));
+        }
+        if let Some(next_ev) = next_timed_event(calendar, now, 12 * 60) {
+            top.push(entry_for_calendar_event(&next_ev, now, lang, use_24h));
+        }
+        for item in catalog {
+            if top.len() >= limit {
+                break;
+            }
+            top.push(entry_for_catalog_item(item));
+        }
+        top.truncate(limit);
+        return top;
+    }
+
+    // 4. Non-empty query: score active timers, calendar events, quick actions, Settings pages,
+    //    and catalog items together.
+    let mut scored: Vec<(i32, SpotlightEntry)> = Vec::new();
+
+    for timer in &timers {
+        let entry = entry_for_live_timer(timer, ui, cal);
+        let kw = if timer.is_running() {
+            "timer temporizador pause pausar"
+        } else {
+            "timer temporizador resume retomar"
+        };
+        let best = [
+            fuzzy_score(trimmed, &entry.title),
+            fuzzy_score(trimmed, kw).map(|s| s - 150),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        if let Some(score) = best {
+            scored.push((score + 260, entry));
+        }
+    }
+
+    for ev in search_events(calendar, trimmed, now, 30, 4) {
+        let title_score = fuzzy_score(trimmed, &ev.title);
+        let loc_score = if ev.location.is_empty() {
+            None
+        } else {
+            fuzzy_score(trimmed, &ev.location).map(|s| s - 200)
+        };
+        if let Some(score) = title_score.into_iter().chain(loc_score).max() {
+            scored.push((score + 180, entry_for_calendar_event(&ev, now, lang, use_24h)));
+        }
+    }
+
+    for (entry, keywords) in builtin_ecosystem_entries(lang) {
+        let best = [
+            fuzzy_score(trimmed, &entry.title),
+            fuzzy_score(trimmed, &entry.subtitle).map(|s| s - 350),
+            fuzzy_score(trimmed, keywords).map(|s| s - 120),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        if let Some(score) = best {
+            let bonus = match entry.kind {
+                SpotlightItemKind::Setting => 140,
+                SpotlightItemKind::Action => 130,
+                _ => 0,
+            };
+            scored.push((score + bonus, entry));
+        }
+    }
+
+    for item in catalog {
+        let s1 = fuzzy_score(trimmed, &item.title);
+        let s2 = fuzzy_score(trimmed, &item.subtitle).map(|v| v - 400);
+        let best = match (s1, s2) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(score) = best {
+            let bonus = match item.kind {
+                SpotlightItemKind::App => 120,
+                SpotlightItemKind::Folder => 80,
+                _ => 0,
+            };
+            scored.push((score + bonus, entry_for_catalog_item(item)));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    let remaining = limit.saturating_sub(top.len());
+    for (_, entry) in scored.into_iter().take(remaining) {
+        top.push(entry);
+    }
+    top.truncate(limit);
+    top
+}
+
+fn entry_for_live_timer(
+    timer: &crate::calendar::LiveTimer,
+    ui: &crate::i18n::UiStrings,
+    cal: &crate::calendar::CalendarStrings,
+) -> SpotlightEntry {
+    let rem = timer.formatted_remaining();
+    let title = if timer.label.is_empty() {
+        format!("{} · {rem}", cal.timer)
+    } else {
+        format!("{} · {rem}", timer.label)
+    };
+    let (status, hint, action) = if timer.is_running() {
+        (
+            fill(ui.search_timer_running, &[&rem]),
+            ui.search_timer_pause_hint,
+            SpotlightAction::PauseTimer { timer_id: timer.id },
+        )
+    } else {
+        (
+            fill(ui.search_timer_paused, &[&rem]),
+            ui.search_timer_resume_hint,
+            SpotlightAction::ResumeTimer { timer_id: timer.id },
+        )
+    };
+    SpotlightEntry {
+        kind: SpotlightItemKind::Timer,
+        title,
+        subtitle: format!("{status}  •  {hint}"),
+        action,
+        accent_rgb: None,
+    }
+}
+
+fn entry_for_calendar_event(
+    ev: &UpcomingEvent,
+    now: DateTime,
+    lang: Language,
+    use_24h: bool,
+) -> SpotlightEntry {
+    let ui = ui_strings(lang);
+    let when = format_event_when(ev, now, lang, use_24h);
+    let subtitle = if ev.location.is_empty() {
+        fill(ui.search_event_open_hint, &[&when])
+    } else {
+        format!("{} · {}", fill(ui.search_event_open_hint, &[&when]), ev.location)
+    };
+    SpotlightEntry {
+        kind: SpotlightItemKind::CalendarEvent,
+        title: ev.title.clone(),
+        subtitle,
+        action: SpotlightAction::OpenCalendarEvent {
+            event_id: ev.event_id,
+            date: ev.start.date,
+        },
+        accent_rgb: Some(ev.color & 0x00FF_FFFF),
+    }
+}
+
+fn entry_for_catalog_item(item: &SpotlightItem) -> SpotlightEntry {
+    let action = match item.kind {
+        SpotlightItemKind::Calculator => SpotlightAction::CopyText(item.target.clone()),
+        SpotlightItemKind::Folder => SpotlightAction::OpenFinderPath(item.target.clone()),
+        _ => SpotlightAction::LaunchTarget(item.target.clone()),
+    };
+    SpotlightEntry {
+        kind: item.kind,
+        title: item.title.clone(),
+        subtitle: item.subtitle.clone(),
+        action,
+        accent_rgb: None,
+    }
+}
+
+fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static str)> {
+    let ui = ui_strings(lang);
+    let set = settings_strings(lang);
+    let mut entries = Vec::with_capacity(16);
+
+    // Settings deep-links (every sidebar page).
+    for (page, kw) in [
+        (
+            SettingsPage::General,
+            "settings preferences ajustes geral general language idioma",
+        ),
+        (
+            SettingsPage::Appearance,
+            "settings preferences ajustes appearance aparencia theme tema glass vidro accent cor",
+        ),
+        (
+            SettingsPage::DesktopDock,
+            "settings preferences ajustes dock desktop mesa hud switcher alt tab genie animacao",
+        ),
+        (
+            SettingsPage::MenuBar,
+            "settings preferences ajustes menu bar barra menus clock relogio tray bandeja bateria",
+        ),
+    ] {
+        entries.push((
+            SpotlightEntry {
+                kind: SpotlightItemKind::Setting,
+                title: page.title(set).to_string(),
+                subtitle: ui.search_settings_category.to_string(),
+                action: SpotlightAction::OpenSettingsPage(page),
+                accent_rgb: None,
+            },
+            kw,
+        ));
+    }
+
+    // Calendar section deep-links.
+    for (section, title, kw) in [
+        (
+            Section::Calendar,
+            ui.search_action_open_calendar,
+            "calendar calendario agenda events eventos",
+        ),
+        (
+            Section::Timer,
+            ui.search_action_open_timers,
+            "timer timers temporizador countdown",
+        ),
+        (
+            Section::Alarms,
+            ui.search_action_open_alarms,
+            "alarm alarms alarme alarmes despertador",
+        ),
+        (
+            Section::Stopwatch,
+            ui.search_action_open_stopwatch,
+            "stopwatch cronometro lap volta",
+        ),
+        (
+            Section::WorldClock,
+            ui.search_action_open_world_clock,
+            "world clock relogio mundial timezone fuso",
+        ),
+    ] {
+        entries.push((
+            SpotlightEntry {
+                kind: SpotlightItemKind::Action,
+                title: title.to_string(),
+                subtitle: ui.search_action_category.to_string(),
+                action: SpotlightAction::OpenCalendarSection(section),
+                accent_rgb: None,
+            },
+            kw,
+        ));
+    }
+
+    // Quick Mako & System actions.
+    for (title, action, kw) in [
+        (
+            ui.search_action_light_mode,
+            SpotlightAction::SetTheme(InterfaceTheme::Light),
+            "light mode tema claro appearance aparencia",
+        ),
+        (
+            ui.search_action_dark_mode,
+            SpotlightAction::SetTheme(InterfaceTheme::Dark),
+            "dark mode tema escuro appearance aparencia",
+        ),
+        (
+            ui.search_action_auto_mode,
+            SpotlightAction::SetTheme(InterfaceTheme::Auto),
+            "auto theme tema automatico system sistema",
+        ),
+        (
+            ui.search_action_toggle_dnd,
+            SpotlightAction::ToggleDnd,
+            "dnd do not disturb focus nao perturbe foco",
+        ),
+        (
+            ui.search_action_empty_trash,
+            SpotlightAction::EmptyTrash,
+            "empty trash recycle bin esvaziar lixeira",
+        ),
+        (
+            ui.search_action_lock_screen,
+            SpotlightAction::LockScreen,
+            "lock screen workstation bloquear tela",
+        ),
+        (
+            ui.search_action_sleep,
+            SpotlightAction::Sleep,
+            "sleep suspend suspender dormir",
+        ),
+    ] {
+        entries.push((
+            SpotlightEntry {
+                kind: SpotlightItemKind::Action,
+                title: title.to_string(),
+                subtitle: ui.search_action_category.to_string(),
+                action,
+                accent_rgb: None,
+            },
+            kw,
+        ));
+    }
+
+    entries
 }
 
 /// Natural-language quick command recognized from the Spotlight search bar.
@@ -564,5 +1026,54 @@ mod tests {
         );
         // Missing title should not emit an empty event.
         assert_eq!(parse_spotlight_command("evento 15:00", now()), None);
+    }
+
+    #[test]
+    fn spotlight_results_surface_live_timers_events_commands_and_actions() {
+        let mut cal = CalendarData::default();
+        let runtime = Runtime::default();
+        let now = now();
+        let now_ms = 2_000_000;
+        let timer_id = cal.start_quick_timer(300_000, "Coffee".into(), now_ms);
+        let event_id = cal.create_quick_event("Sprint Planning".into(), now.date.at(11, 0), 60, Language::EnUs);
+        let catalog = vec![SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: "Firefox".into(),
+            subtitle: "Applications".into(),
+            target: "firefox.exe".into(),
+        }];
+
+        // Empty query surfaces active timer, upcoming event, and catalog apps.
+        let empty = build_spotlight_results("", &catalog, &cal, &runtime, now, now_ms + 5_000, Language::EnUs, true, 7);
+        assert_eq!(empty[0].action, SpotlightAction::PauseTimer { timer_id });
+        assert_eq!(
+            empty[1].action,
+            SpotlightAction::OpenCalendarEvent {
+                event_id,
+                date: now.date,
+            }
+        );
+        assert_eq!(empty[2].action, SpotlightAction::LaunchTarget("firefox.exe".into()));
+
+        // Quick timer command claims top slot.
+        let quick = build_spotlight_results("10m tea", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, 7);
+        assert_eq!(
+            quick[0].action,
+            SpotlightAction::StartTimer {
+                duration_ms: 600_000,
+                label: "tea".into(),
+            }
+        );
+
+        // Calendar event search matches Sprint Planning.
+        let evs = build_spotlight_results("sprint", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, 7);
+        assert!(evs.iter().any(|e| matches!(e.action, SpotlightAction::OpenCalendarEvent { event_id: id, .. } if id == event_id)));
+
+        // Settings deep-link and quick actions work in both EN and PT-BR.
+        let pt_dark = build_spotlight_results("escuro", &catalog, &cal, &runtime, now, now_ms, Language::PtBr, true, 7);
+        assert!(pt_dark.iter().any(|e| e.action == SpotlightAction::SetTheme(InterfaceTheme::Dark)));
+
+        let menubar = build_spotlight_results("menu bar", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, 7);
+        assert!(menubar.iter().any(|e| e.action == SpotlightAction::OpenSettingsPage(SettingsPage::MenuBar)));
     }
 }

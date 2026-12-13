@@ -9,12 +9,12 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use shell_core::{
-    ActiveAppInfo, BatteryStatus, ControlCenterState, DockTheme, DockThemeMode, Language,
-    MAX_PINNED_TRAY_BAR_ICONS, MenuBarConfig, NetworkStatus, PinnedApp, SpotlightItem,
-    TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry, WindowId, WindowInfo,
-    display_name_from_exe, normalize_app_id, should_show_in_dock, ui_strings,
+    ActiveAppInfo, BatteryStatus, ControlCenterState, DockTheme, DockThemeMode, InterfaceTheme,
+    Language, MAX_PINNED_TRAY_BAR_ICONS, MenuBarConfig, NetworkStatus, PinnedApp, SettingsPage,
+    SpotlightAction, SpotlightItem, TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry,
+    WindowId, WindowInfo, display_name_from_exe, normalize_app_id, should_show_in_dock, ui_strings,
 };
-use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
+use shell_ipc::{CalendarMessage, DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
 use crate::dpi::MonitorEntry;
+use crate::ecosystem::{CalendarCommand, spawn_calendar_command};
 use crate::glass_menu::{
     GlassBackdropContext, GlassMenuOutcome, show_glass_menu, show_glass_menu_with_scrub,
 };
@@ -43,10 +44,11 @@ use crate::system_tray::{TrayAction, invoke_tray_icon, query_tray_icons};
 use crate::system_status::{
     WindowSnapMode, bring_app_windows_to_front, focus_window_id, hide_app_windows,
     hide_other_apps, lock_workstation, minimize_window_id, open_shell_target,
-    query_battery_status_fast, query_system_info, quit_app_windows, restart_system,
-    send_shortcut_to_window, show_all_windows, shutdown_system, sleep_system, snap_window_id,
-    toggle_maximize_window_id,
+    query_battery_status_fast, query_dnd_enabled, query_system_info, quit_app_windows,
+    restart_system, send_shortcut_to_window, set_dnd_enabled, show_all_windows, shutdown_system,
+    sleep_system, snap_window_id, toggle_maximize_window_id,
 };
+use crate::tracker::spawn_open_calendar;
 
 /// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
 /// on a monitor's top menu bar during seamless horizontal menu scrubbing.
@@ -195,11 +197,17 @@ const CMD_TRAY_PIN_OPEN_PANEL: u32 = 903;
 #[derive(Debug, Clone, PartialEq)]
 pub enum TopBarEffect {
     None,
+    /// An external or companion Mako window was opened/activated: do not restore previous focus.
+    ActivatedExternal,
     SetTheme(DockThemeMode),
+    SetInterfaceTheme(InterfaceTheme),
     /// Open Mako's Settings app, which owns every preference (the menu bar's included).
     OpenSettings,
+    /// Open Mako's Settings app directly on a specific sidebar page.
+    OpenSettingsPage(SettingsPage),
     OpenFinderAt(PathBuf),
     LaunchTarget(String),
+    EmptyTrash,
     QuitMako,
 }
 
@@ -304,6 +312,7 @@ pub enum TopBarModalJob {
         /// Boxed, like `BarItem`'s payload, so the job stays small to move.
         theme: Box<DockTheme>,
         lang: Language,
+        use_24h: bool,
         spotlight_catalog: Arc<[SpotlightItem]>,
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
@@ -401,6 +410,7 @@ impl TopBarModalJob {
                 monitor,
                 theme,
                 lang,
+                use_24h,
                 spotlight_catalog,
                 dcomp_ctx,
                 capture_source,
@@ -415,7 +425,7 @@ impl TopBarModalJob {
                     hands_back_foreground: true,
                     instant_open: false,
                 };
-                run_spotlight_dialog(monitor, &theme, lang, spotlight_catalog, backdrop)
+                run_spotlight_dialog(monitor, &theme, lang, use_24h, spotlight_catalog, backdrop)
             }
         }
     }
@@ -673,6 +683,7 @@ pub fn run_top_bar_item_session(
                             dpi,
                             Arc::clone(ctx.spotlight_catalog),
                             ctx.lang,
+                            ctx.use_24h,
                             backdrop,
                         )
                     }
@@ -725,6 +736,10 @@ pub fn run_top_bar_item_session(
                         effect = TopBarEffect::LaunchTarget(target_str);
                         break;
                     }
+                    PanelOutcome::SpotlightAction(action) => {
+                        effect = execute_spotlight_action(action, ctx.lang);
+                        break;
+                    }
                     PanelOutcome::Closed | PanelOutcome::RemoveStack(_) => break,
                 }
             }
@@ -734,7 +749,10 @@ pub fn run_top_bar_item_session(
     on_active_changed(None);
     // A launch or a window being opened takes the foreground over from Mako's keeper; anything
     // else hands it back to the app, as macOS menus never took it away.
-    if matches!(effect, TopBarEffect::None | TopBarEffect::SetTheme(_)) {
+    if matches!(
+        effect,
+        TopBarEffect::None | TopBarEffect::SetTheme(_) | TopBarEffect::SetInterfaceTheme(_)
+    ) {
         let app = ctx
             .active_app
             .hwnd
@@ -776,6 +794,91 @@ fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
+/// Dispatches a typed [`SpotlightAction`] returned by Spotlight search.
+fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEffect {
+    match action {
+        SpotlightAction::CopyText(_) => TopBarEffect::None,
+        SpotlightAction::LaunchTarget(target) => TopBarEffect::LaunchTarget(target),
+        SpotlightAction::OpenFinderPath(path) => TopBarEffect::OpenFinderAt(PathBuf::from(path)),
+        SpotlightAction::StartTimer { duration_ms, label } => {
+            spawn_calendar_command(CalendarCommand::StartTimer { duration_ms, label }, lang);
+            TopBarEffect::None
+        }
+        SpotlightAction::PauseTimer { timer_id } => {
+            spawn_calendar_command(CalendarCommand::PauseTimer { timer: timer_id }, lang);
+            TopBarEffect::None
+        }
+        SpotlightAction::ResumeTimer { timer_id } => {
+            spawn_calendar_command(CalendarCommand::ResumeTimer { timer: timer_id }, lang);
+            TopBarEffect::None
+        }
+        SpotlightAction::AddTimerTime { timer_id, extra_ms } => {
+            spawn_calendar_command(
+                CalendarCommand::AddTimerTime {
+                    timer: timer_id,
+                    extra_ms,
+                },
+                lang,
+            );
+            TopBarEffect::None
+        }
+        SpotlightAction::ResetTimer { timer_id } => {
+            spawn_calendar_command(CalendarCommand::ResetTimer { timer: timer_id }, lang);
+            TopBarEffect::None
+        }
+        SpotlightAction::RemoveTimer { timer_id } => {
+            spawn_calendar_command(CalendarCommand::RemoveTimer { timer: timer_id }, lang);
+            TopBarEffect::None
+        }
+        SpotlightAction::CreateAlarm { time, label } => {
+            spawn_calendar_command(CalendarCommand::CreateAlarm { time, label }, lang);
+            TopBarEffect::None
+        }
+        SpotlightAction::CreateEvent {
+            title,
+            start,
+            duration_minutes,
+        } => {
+            spawn_calendar_command(
+                CalendarCommand::CreateEvent {
+                    title,
+                    start,
+                    duration_minutes,
+                },
+                lang,
+            );
+            TopBarEffect::None
+        }
+        SpotlightAction::OpenCalendarSection(section) => {
+            spawn_open_calendar(CalendarMessage::ShowSection { section });
+            TopBarEffect::ActivatedExternal
+        }
+        SpotlightAction::OpenCalendarEvent { event_id, date } => {
+            spawn_open_calendar(CalendarMessage::ShowEvent {
+                event: event_id,
+                date,
+            });
+            TopBarEffect::ActivatedExternal
+        }
+        SpotlightAction::OpenSettingsPage(page) => TopBarEffect::OpenSettingsPage(page),
+        SpotlightAction::SetTheme(interface) => TopBarEffect::SetInterfaceTheme(interface),
+        SpotlightAction::ToggleDnd => {
+            let next = !query_dnd_enabled();
+            set_dnd_enabled(next);
+            TopBarEffect::None
+        }
+        SpotlightAction::EmptyTrash => TopBarEffect::EmptyTrash,
+        SpotlightAction::LockScreen => {
+            lock_workstation();
+            TopBarEffect::None
+        }
+        SpotlightAction::Sleep => {
+            sleep_system();
+            TopBarEffect::None
+        }
+    }
+}
+
 /// Opens the standalone Spotlight Universal Search floating bar (triggered via `Alt+Space`).
 ///
 /// Closed without a choice, it gives the foreground back to the window that had it, rather than
@@ -784,6 +887,7 @@ pub fn run_spotlight_dialog(
     monitor: MonitorEntry,
     theme: &DockTheme,
     lang: Language,
+    use_24h: bool,
     catalog: Arc<[SpotlightItem]>,
     backdrop: GlassBackdropContext<'_>,
 ) -> TopBarEffect {
@@ -796,6 +900,7 @@ pub fn run_spotlight_dialog(
         monitor.metrics.dpi_scale,
         catalog,
         lang,
+        use_24h,
         GlassBackdropContext {
             hands_back_foreground: true,
             ..backdrop
@@ -803,6 +908,7 @@ pub fn run_spotlight_dialog(
     ) {
         PanelOutcome::OpenFinderFolder(path) => TopBarEffect::OpenFinderAt(PathBuf::from(path)),
         PanelOutcome::LaunchApp(t) => TopBarEffect::LaunchTarget(t),
+        PanelOutcome::SpotlightAction(action) => execute_spotlight_action(action, lang),
         _ => TopBarEffect::None,
     };
     // Opened from a top-bar menu (Help > Search), the foreground was already parked on Mako's
@@ -811,7 +917,11 @@ pub fn run_spotlight_dialog(
     let parked = previous.is_some_and(|hwnd| {
         window_pid(hwnd) == shell_pid && !unsafe { IsWindowVisible(hwnd) }.as_bool()
     });
-    if matches!(effect, TopBarEffect::None) && !parked {
+    if matches!(
+        effect,
+        TopBarEffect::None | TopBarEffect::SetTheme(_) | TopBarEffect::SetInterfaceTheme(_)
+    ) && !parked
+    {
         hand_foreground_back(shell_pid, previous);
     }
     effect
@@ -1391,6 +1501,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             ctx.monitor,
             ctx.theme,
             ctx.lang,
+            ctx.use_24h,
             Arc::clone(ctx.spotlight_catalog),
             ctx.backdrop,
         ),

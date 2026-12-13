@@ -47,7 +47,8 @@ mod windows_app {
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
         spawn_move_paths_to_trash, spawn_notify_calendar, spawn_notify_finder_language,
         spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_recycle_bin,
-        spawn_open_settings, spawn_pick_stack_folder, system_prefers_24h_clock, system_ui_language,
+        spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
+        system_prefers_24h_clock, system_ui_language,
         wait_answering_messages, windows_apps_use_dark_theme,
     };
     use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
@@ -55,7 +56,8 @@ mod windows_app {
     use shell_core::{
         ActiveAppInfo, Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
         DockHideMode, DockModel, DockSlide, DockTheme, DockThemeMode, DockUtilityKind,
-        DockVisibility, GlassMode, IconBitmap, Language, MAX_PINNED_TRAY_BAR_ICONS, MenuBarConfig,
+        DockVisibility, GlassMode, IconBitmap, InterfaceTheme, Language, MAX_PINNED_TRAY_BAR_ICONS,
+        MenuBarConfig,
         MonitorMetrics, NetworkStatus, PinnedApp, PinnedStack, PowerMode, ScreenRect, TopBarItemId,
         TopBarSystemItem, TrayIconEntry, VisibilityInput, WindowId, WindowInfo, dock_anchor,
         select_pinned_tray_items, ui_strings,
@@ -1762,15 +1764,27 @@ mod windows_app {
 
         fn apply_top_bar_effect(&mut self, effect: TopBarEffect, window: &mut LayeredDockWindow) {
             match effect {
-                TopBarEffect::None => {}
+                TopBarEffect::None | TopBarEffect::ActivatedExternal => {}
                 TopBarEffect::SetTheme(next_mode) => {
                     let mut appearance = self.appearance;
                     appearance.glass.style = GlassMode::fixed(next_mode);
                     self.apply_appearance(appearance, window);
                     spawn_notify_settings(appearance);
                 }
+                TopBarEffect::SetInterfaceTheme(interface) => {
+                    let mut appearance = self.appearance;
+                    appearance.interface = interface;
+                    appearance.glass.style = match interface {
+                        InterfaceTheme::Light => GlassMode::LightGlass,
+                        InterfaceTheme::Dark => GlassMode::DarkGlass,
+                        InterfaceTheme::Auto => GlassMode::MatchSystem,
+                    };
+                    self.apply_appearance(appearance, window);
+                    spawn_notify_settings(appearance);
+                }
                 // Mako's own Preferences are Settings (Menu Bar and the rest).
                 TopBarEffect::OpenSettings => spawn_open_settings(),
+                TopBarEffect::OpenSettingsPage(page) => spawn_open_settings_page(page),
                 TopBarEffect::OpenFinderAt(path) => {
                     self.open_finder_at(path);
                 }
@@ -1783,6 +1797,9 @@ mod windows_app {
                     } else {
                         open_shell_target(&target);
                     }
+                }
+                TopBarEffect::EmptyTrash => {
+                    self.empty_trash(window);
                 }
                 TopBarEffect::QuitMako => {
                     self.shutdown_before_exit(window);
@@ -3174,7 +3191,8 @@ mod windows_app {
                         }
                         PanelOutcome::Closed
                         | PanelOutcome::ScrubTo(_)
-                        | PanelOutcome::NavigateHorizontal(_) => {}
+                        | PanelOutcome::NavigateHorizontal(_)
+                        | PanelOutcome::SpotlightAction(_) => {}
                     }
                 }
                 DockWindowEvent::LeftClick(lx, ly) => {
@@ -4037,6 +4055,7 @@ mod windows_app {
                         monitor,
                         theme: Box::new(self.theme.clone()),
                         lang,
+                        use_24h,
                         spotlight_catalog,
                         dcomp_ctx,
                         capture_source: self.capture_for(&monitor, window),

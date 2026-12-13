@@ -51,7 +51,8 @@ pub use menu_bar::{
 };
 pub use policy::should_show_in_dock;
 pub use spotlight::{
-    SpotlightAction, SpotlightCommand, parse_colon_duration_prefix, parse_duration_prefix,
+    SpotlightAction, SpotlightCommand, SpotlightEntry, build_spotlight_results,
+    format_event_when, format_wall_time, parse_colon_duration_prefix, parse_duration_prefix,
     parse_spotlight_command, parse_time_prefix,
 };
 pub use stack::{

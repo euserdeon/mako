@@ -9,13 +9,14 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use shell_core::calendar::{CalendarData, Date, DateTime, Runtime, TimeOfDay};
 use shell_core::{
     BatteryStatus, CalendarMonth, ControlCenterState, DockTheme, DockThemeMode, IconBitmap,
-    Language, NetworkKind, NetworkStatus, PowerMode, ScreenRect, SpotlightItem, SpotlightItemKind,
-    TopBarItemId, TrayIconEntry, evaluate_calculator_expr, format_calendar_heading,
-    format_remaining_time, fuzzy_score, ui_strings,
+    Language, NetworkKind, NetworkStatus, PowerMode, ScreenRect, SpotlightAction, SpotlightEntry,
+    SpotlightItem, SpotlightItemKind, TopBarItemId, TrayIconEntry, build_spotlight_results,
+    format_calendar_heading, format_remaining_time, ui_strings,
 };
 use shell_ui::{AnchorPlacement, RectF, compute_menu_origin};
 use windows::Win32::Foundation::{
@@ -30,7 +31,8 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS, VK_BROWSER_BACK,
     VK_BROWSER_FORWARD, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_F10, VK_HOME, VK_LEFT,
-    VK_MENU, VK_NEXT, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_MENU, VK_NEXT, VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -96,6 +98,7 @@ pub enum PanelOutcome {
     OpenFinderFolder(String),
     LaunchApp(String),
     RemoveStack(String),
+    SpotlightAction(SpotlightAction),
 }
 
 /// Live app entry displayed in the Force Quit modal.
@@ -5273,12 +5276,20 @@ pub fn show_clock_calendar_panel(
 // 5. Spotlight Universal Search (Floating Central Liquid Glass Bar)
 // ===========================================================================
 
+const SPOTLIGHT_MAX_ROWS: usize = 7;
+
 struct SpotlightPanel {
     lang: Language,
+    use_24h: bool,
     query: TextField,
     catalog: Arc<[SpotlightItem]>,
-    results: Vec<SpotlightItem>,
+    calendar: CalendarData,
+    runtime: Runtime,
+    now: DateTime,
+    now_ms: u64,
+    results: Vec<SpotlightEntry>,
     selected: usize,
+    pressed: Option<usize>,
     row_rects: Vec<UiRect>,
 }
 
@@ -5293,14 +5304,48 @@ fn current_ui_modifiers() -> UiModifiers {
     }
 }
 
+fn spotlight_now_snapshot() -> (DateTime, u64) {
+    let clock = LocalClockNow::now();
+    let local = DateTime {
+        date: Date::new(clock.year, clock.month, clock.day),
+        time: TimeOfDay::new(clock.hour, clock.minute),
+    };
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    (local, unix_ms)
+}
+
+fn rgb_from_u32(hex: u32) -> (u8, u8, u8) {
+    (
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+    )
+}
+
 impl SpotlightPanel {
-    fn new(catalog: Arc<[SpotlightItem]>, lang: Language) -> Self {
+    fn new(
+        catalog: Arc<[SpotlightItem]>,
+        calendar: CalendarData,
+        runtime: Runtime,
+        now: DateTime,
+        now_ms: u64,
+        lang: Language,
+        use_24h: bool,
+    ) -> Self {
         let mut s = Self {
             lang,
-            query: TextField::new("", 64),
+            use_24h,
+            query: TextField::new("", 96),
             catalog,
+            calendar,
+            runtime,
+            now,
+            now_ms,
             results: Vec::new(),
             selected: 0,
+            pressed: None,
             row_rects: Vec::new(),
         };
         s.recompute_results();
@@ -5308,69 +5353,58 @@ impl SpotlightPanel {
     }
 
     fn recompute_results(&mut self) {
-        self.results.clear();
-        let str_tbl = ui_strings(self.lang);
-        let query = self.query.text();
-        if let Some(calc) = evaluate_calculator_expr(query) {
-            self.results.push(SpotlightItem {
-                kind: SpotlightItemKind::Calculator,
-                title: format!("= {calc}"),
-                subtitle: format!("{}  •  {}", str_tbl.search_calculator, str_tbl.search_copy_hint),
-                target: calc,
-            });
-        }
-
-        let mut scored: Vec<(i32, &SpotlightItem)> = self
-            .catalog
-            .iter()
-            .filter_map(|item| {
-                let s1 = fuzzy_score(query, &item.title);
-                let s2 = fuzzy_score(query, &item.subtitle).map(|v| v - 400);
-                let best = match (s1, s2) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                }?;
-                // Slight preference for apps & folders when query is short.
-                let bonus = match item.kind {
-                    SpotlightItemKind::App => 120,
-                    SpotlightItemKind::Folder => 80,
-                    _ => 0,
-                };
-                Some((best + bonus, item))
-            })
-            .collect();
-        scored.sort_by_key(|b| std::cmp::Reverse(b.0));
-        for (_, item) in scored.into_iter().take(7) {
-            self.results.push(item.clone());
-        }
-        self.results.truncate(7);
+        self.results = build_spotlight_results(
+            self.query.text(),
+            &self.catalog,
+            &self.calendar,
+            &self.runtime,
+            self.now,
+            self.now_ms,
+            self.lang,
+            self.use_24h,
+            SPOTLIGHT_MAX_ROWS,
+        );
+        self.pressed = None;
         if self.selected >= self.results.len() {
             self.selected = 0;
         }
     }
 
+    fn hit_row(&self, lx: f32, ly: f32) -> Option<usize> {
+        self.row_rects
+            .iter()
+            .position(|r| r.contains(lx, ly))
+    }
+
+    fn step_selection(&mut self, delta: isize) -> bool {
+        if self.results.is_empty() {
+            return false;
+        }
+        let len = self.results.len() as isize;
+        let next = (self.selected as isize + delta).rem_euclid(len) as usize;
+        if next != self.selected {
+            self.selected = next;
+            return true;
+        }
+        false
+    }
+
     fn activate_index(&self, idx: usize) -> PanelAction {
-        let Some(item) = self.results.get(idx) else {
+        let Some(entry) = self.results.get(idx) else {
             return PanelAction::None;
         };
-        match item.kind {
-            SpotlightItemKind::Calculator => {
-                copy_text_to_clipboard(&item.target);
+        match &entry.action {
+            SpotlightAction::CopyText(text) => {
+                copy_text_to_clipboard(text);
                 PanelAction::Close(PanelOutcome::Closed)
             }
-            SpotlightItemKind::Folder => {
-                PanelAction::Close(PanelOutcome::OpenFinderFolder(item.target.clone()))
+            SpotlightAction::OpenFinderPath(path) => {
+                PanelAction::Close(PanelOutcome::OpenFinderFolder(path.clone()))
             }
-            SpotlightItemKind::App | SpotlightItemKind::RecentFile => {
-                PanelAction::Close(PanelOutcome::LaunchApp(item.target.clone()))
+            SpotlightAction::LaunchTarget(target) => {
+                PanelAction::Close(PanelOutcome::LaunchApp(target.clone()))
             }
-            SpotlightItemKind::Timer
-            | SpotlightItemKind::Alarm
-            | SpotlightItemKind::CalendarEvent
-            | SpotlightItemKind::Action
-            | SpotlightItemKind::Setting => PanelAction::Close(PanelOutcome::Closed),
+            action => PanelAction::Close(PanelOutcome::SpotlightAction(action.clone())),
         }
     }
 }
@@ -5381,14 +5415,14 @@ impl GlassPanelController for SpotlightPanel {
     }
 
     fn size_dip(&self) -> (f32, f32) {
-        (580.0, 386.0)
+        (600.0, 444.0)
     }
 
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
         let s = c.scale;
         let str_tbl = ui_strings(self.lang);
         let pad = 16.0 * s;
-        let inner_w = 580.0 * s - pad * 2.0;
+        let inner_w = 600.0 * s - pad * 2.0;
 
         // Top Search Input Bar
         let input_h = 46.0 * s;
@@ -5470,91 +5504,157 @@ impl GlassPanelController for SpotlightPanel {
                 c.muted_rgb(),
                 0.78,
             );
-            return;
-        }
+        } else {
+            for (idx, item) in self.results.iter().enumerate() {
+                let row = UiRect::new(pad - 4.0 * s, y, inner_w + 8.0 * s, 44.0 * s);
+                self.row_rects.push(row);
+                let is_sel = idx == self.selected;
+                let is_pressed = self.pressed == Some(idx);
+                let is_hov = c.over(hover_pt, row);
+                if is_sel {
+                    let alpha = if is_pressed { 0.76 } else { 0.90 };
+                    c.fill_rounded_rect(row, 10.0 * s, c.accent_rgb(), alpha);
+                } else if is_pressed {
+                    c.fill_rounded_rect(row, 10.0 * s, c.hover_rgb(), (c.hover_alpha() * 1.45).min(0.45));
+                } else if is_hov {
+                    c.fill_rounded_rect(row, 10.0 * s, c.hover_rgb(), c.hover_alpha());
+                }
 
-        for (idx, item) in self.results.iter().enumerate() {
-            let row = UiRect::new(pad - 4.0 * s, y, inner_w + 8.0 * s, 42.0 * s);
-            self.row_rects.push(row);
-            let is_sel = idx == self.selected;
-            let is_hov = c.over(hover_pt, row);
-            if is_sel {
-                c.fill_rounded_rect(row, 10.0 * s, c.accent_rgb(), 0.90);
-            } else if is_hov {
-                c.fill_rounded_rect(row, 10.0 * s, c.hover_rgb(), c.hover_alpha());
+                let badge = match item.kind {
+                    SpotlightItemKind::Calculator => "=",
+                    SpotlightItemKind::Timer => "◔",
+                    SpotlightItemKind::Alarm => "◷",
+                    SpotlightItemKind::CalendarEvent => "◫",
+                    SpotlightItemKind::Action => "⚡",
+                    SpotlightItemKind::Setting => "⚙",
+                    SpotlightItemKind::App => "◈",
+                    SpotlightItemKind::Folder => "▣",
+                    SpotlightItemKind::RecentFile => "▤",
+                };
+                let (badge_bg, badge_bg_alpha, badge_fg) = if is_sel {
+                    ((255, 255, 255), 0.24, (255, 255, 255))
+                } else if let Some(rgb) = item.accent_rgb {
+                    let tint = rgb_from_u32(rgb);
+                    (tint, 0.20, tint)
+                } else {
+                    match item.kind {
+                        SpotlightItemKind::Timer => ((255, 159, 10), 0.20, (255, 159, 10)),
+                        SpotlightItemKind::Alarm => ((255, 105, 97), 0.20, (255, 105, 97)),
+                        SpotlightItemKind::Action => (c.accent_rgb(), 0.18, c.accent_rgb()),
+                        SpotlightItemKind::Calculator => ((48, 209, 88), 0.18, (48, 209, 88)),
+                        _ => (c.hover_rgb(), 0.14, c.text_rgb()),
+                    }
+                };
+                let bcx = row.x + 22.0 * s;
+                let bcy = row.cy();
+                c.fill_circle(bcx, bcy, 13.0 * s, badge_bg, badge_bg_alpha);
+                c.draw_text(
+                    badge,
+                    UiRect::new(bcx - 10.0 * s, bcy - 10.0 * s, 20.0 * s, 20.0 * s),
+                    FontRole::Semibold,
+                    TextAlign::Center,
+                    badge_fg,
+                    0.96,
+                );
+
+                let fg = if is_sel { (255, 255, 255) } else { c.text_rgb() };
+                let sub_fg = if is_sel { (235, 244, 255) } else { c.muted_rgb() };
+                c.draw_text(
+                    &item.title,
+                    UiRect::new(row.x + 44.0 * s, row.y + 4.0 * s, row.w - 56.0 * s, 20.0 * s),
+                    FontRole::Semibold,
+                    TextAlign::Left,
+                    fg,
+                    0.98,
+                );
+                c.draw_text(
+                    &item.subtitle,
+                    UiRect::new(row.x + 44.0 * s, row.y + 23.0 * s, row.w - 56.0 * s, 16.0 * s),
+                    FontRole::Small,
+                    TextAlign::Left,
+                    sub_fg,
+                    0.88,
+                );
+                y += 46.0 * s;
             }
-
-            let badge = match item.kind {
-                SpotlightItemKind::Calculator => "=",
-                SpotlightItemKind::Timer => "◔",
-                SpotlightItemKind::Alarm => "◷",
-                SpotlightItemKind::CalendarEvent => "◫",
-                SpotlightItemKind::Action => "⚡",
-                SpotlightItemKind::Setting => "⚙",
-                SpotlightItemKind::App => "◈",
-                SpotlightItemKind::Folder => "▣",
-                SpotlightItemKind::RecentFile => "▤",
-            };
-            let bcx = row.x + 22.0 * s;
-            let bcy = row.cy();
-            c.fill_circle(
-                bcx,
-                bcy,
-                13.0 * s,
-                if is_sel { (255, 255, 255) } else { c.hover_rgb() },
-                if is_sel { 0.24 } else { 0.14 },
-            );
-            c.draw_text(
-                badge,
-                UiRect::new(bcx - 10.0 * s, bcy - 10.0 * s, 20.0 * s, 20.0 * s),
-                FontRole::Semibold,
-                TextAlign::Center,
-                if is_sel { (255, 255, 255) } else { c.text_rgb() },
-                0.96,
-            );
-
-            let fg = if is_sel { (255, 255, 255) } else { c.text_rgb() };
-            let sub_fg = if is_sel { (235, 244, 255) } else { c.muted_rgb() };
-            c.draw_text(
-                &item.title,
-                UiRect::new(row.x + 44.0 * s, row.y + 4.0 * s, row.w - 56.0 * s, 20.0 * s),
-                FontRole::Semibold,
-                TextAlign::Left,
-                fg,
-                0.98,
-            );
-            c.draw_text(
-                &item.subtitle,
-                UiRect::new(row.x + 44.0 * s, row.y + 22.0 * s, row.w - 56.0 * s, 16.0 * s),
-                FontRole::Small,
-                TextAlign::Left,
-                sub_fg,
-                0.88,
-            );
-            y += 44.0 * s;
         }
+
+        // Bottom keyboard hint bar
+        let footer_y = 444.0 * s - 32.0 * s;
+        c.draw_divider(pad, pad + inner_w, footer_y);
+        c.draw_text(
+            str_tbl.search_footer_hint,
+            UiRect::new(pad, footer_y + 6.0 * s, inner_w, 18.0 * s),
+            FontRole::Small,
+            TextAlign::Center,
+            c.muted_rgb(),
+            0.78,
+        );
     }
 
     fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
-        for (idx, r) in self.row_rects.iter().enumerate() {
-            if r.contains(lx, ly) {
-                self.selected = idx;
-                return self.activate_index(idx);
-            }
+        if let Some(idx) = self.hit_row(lx, ly) {
+            self.selected = idx;
+            self.pressed = Some(idx);
+            return PanelAction::Redraw;
         }
+        self.pressed = None;
         PanelAction::None
+    }
+
+    fn on_release(&mut self, lx: f32, ly: f32) -> PanelAction {
+        let Some(pressed) = self.pressed.take() else {
+            return PanelAction::None;
+        };
+        if self.hit_row(lx, ly) == Some(pressed) {
+            self.selected = pressed;
+            return self.activate_index(pressed);
+        }
+        PanelAction::Redraw
+    }
+
+    fn on_wheel(&mut self, delta_lines: f32) -> bool {
+        if delta_lines > 0.0 {
+            self.step_selection(-1)
+        } else if delta_lines < 0.0 {
+            self.step_selection(1)
+        } else {
+            false
+        }
     }
 
     fn on_key(&mut self, vk: u16) -> PanelAction {
         if vk == VK_ESCAPE.0 {
             return PanelAction::Close(PanelOutcome::Closed);
         }
-        if vk == VK_DOWN.0 && !self.results.is_empty() {
-            self.selected = (self.selected + 1) % self.results.len();
+        if vk == VK_DOWN.0 {
+            return if self.step_selection(1) {
+                PanelAction::Redraw
+            } else {
+                PanelAction::None
+            };
+        }
+        if vk == VK_UP.0 {
+            return if self.step_selection(-1) {
+                PanelAction::Redraw
+            } else {
+                PanelAction::None
+            };
+        }
+        if vk == VK_TAB.0 {
+            let delta = if current_ui_modifiers().shift { -1 } else { 1 };
+            return if self.step_selection(delta) {
+                PanelAction::Redraw
+            } else {
+                PanelAction::None
+            };
+        }
+        if vk == VK_PRIOR.0 && !self.results.is_empty() && self.selected != 0 {
+            self.selected = 0;
             return PanelAction::Redraw;
         }
-        if vk == VK_UP.0 && !self.results.is_empty() {
-            self.selected = (self.selected + self.results.len() - 1) % self.results.len();
+        if vk == VK_NEXT.0 && !self.results.is_empty() && self.selected + 1 != self.results.len() {
+            self.selected = self.results.len() - 1;
             return PanelAction::Redraw;
         }
         if vk == VK_RETURN.0 {
@@ -5592,9 +5692,12 @@ pub fn show_spotlight_search(
     dpi_scale: f32,
     catalog: Arc<[SpotlightItem]>,
     lang: Language,
+    use_24h: bool,
     backdrop: GlassBackdropContext<'_>,
 ) -> PanelOutcome {
-    let mut panel = SpotlightPanel::new(catalog, lang);
+    let (calendar, runtime) = crate::ecosystem::load_calendar_snapshot();
+    let (now, now_ms) = spotlight_now_snapshot();
+    let mut panel = SpotlightPanel::new(catalog, calendar, runtime, now, now_ms, lang, use_24h);
     run_glass_panel(
         (monitor_rect.x, monitor_rect.y),
         AnchorPlacement::Below,
@@ -8841,5 +8944,86 @@ mod tests {
             (126..=129).contains(&center_a),
             "expected ~50% alpha at ink=0.5, got {center_a}"
         );
+    }
+
+    #[test]
+    fn spotlight_panel_handles_press_release_keyboard_wheel_and_quick_commands() {
+        let mut cal = CalendarData::default();
+        let now = Date::new(2026, 12, 13).at(10, 0);
+        let now_ms = 2_000_000;
+        let timer_id = cal.start_quick_timer(300_000, "Coffee".into(), now_ms);
+        let catalog: Arc<[SpotlightItem]> = Arc::from([
+            SpotlightItem {
+                kind: SpotlightItemKind::App,
+                title: "Firefox".into(),
+                subtitle: "Applications".into(),
+                target: "firefox.exe".into(),
+            },
+            SpotlightItem {
+                kind: SpotlightItemKind::Folder,
+                title: "Downloads".into(),
+                subtitle: "Folders".into(),
+                target: r"C:\Users\Test\Downloads".into(),
+            },
+        ]);
+        let mut panel = SpotlightPanel::new(
+            catalog,
+            cal,
+            Runtime::default(),
+            now,
+            now_ms + 1_000,
+            Language::EnUs,
+            true,
+        );
+        // Zero idle animations or background timers.
+        assert!(!panel.is_animating());
+        assert_eq!(panel.wants_timer_ms(), None);
+
+        // Draw offscreen once to populate `row_rects` (and verify hover changes pixels cleanly).
+        let (away, _) = drawn_with_pointer(&mut panel, None);
+        assert!(panel.row_rects.len() >= 3);
+        let row1 = panel.row_rects[1];
+        let (hovered, _) = drawn_with_pointer(&mut panel, Some((row1.cx(), row1.cy())));
+        assert!(hovered != away, "hover on unselected row must be visible");
+
+        // Press on row 0 and release outside cancels without activating.
+        assert!(matches!(
+            panel.on_click(panel.row_rects[0].cx(), panel.row_rects[0].cy()),
+            PanelAction::Redraw
+        ));
+        assert!(matches!(panel.on_release(1.0, 1.0), PanelAction::Redraw));
+
+        // Press and release on row 0 activates the live timer pause action.
+        assert!(matches!(
+            panel.on_click(panel.row_rects[0].cx(), panel.row_rects[0].cy()),
+            PanelAction::Redraw
+        ));
+        assert!(matches!(
+            panel.on_release(panel.row_rects[0].cx(), panel.row_rects[0].cy()),
+            PanelAction::Close(PanelOutcome::SpotlightAction(SpotlightAction::PauseTimer {
+                timer_id: id
+            })) if id == timer_id
+        ));
+
+        // Wheel and keyboard navigation move selection smoothly.
+        assert!(panel.on_wheel(-3.0));
+        assert_eq!(panel.selected, 1);
+        assert!(matches!(panel.on_key(VK_PRIOR.0), PanelAction::Redraw));
+        assert_eq!(panel.selected, 0);
+        assert!(matches!(panel.on_key(VK_NEXT.0), PanelAction::Redraw));
+        assert_eq!(panel.selected, panel.results.len() - 1);
+
+        // Typing a quick timer command ("5m tea") immediately elevates StartTimer to row 0.
+        for ch in "5m tea".chars() {
+            assert!(panel.on_char(ch));
+        }
+        assert_eq!(panel.selected, 0);
+        assert!(matches!(
+            panel.on_key(VK_RETURN.0),
+            PanelAction::Close(PanelOutcome::SpotlightAction(SpotlightAction::StartTimer {
+                duration_ms: 300_000,
+                ref label
+            })) if label == "tea"
+        ));
     }
 }
