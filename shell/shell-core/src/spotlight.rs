@@ -11,14 +11,19 @@ use crate::calendar::{
     MAX_TIMER_DURATION_MS, MIN_TIMER_DURATION_MS, Runtime, Section, TimeOfDay, UpcomingEvent,
     active_timers, calendar_strings, next_timed_event, search_events,
 };
+use crate::converter::evaluate_conversion;
 use crate::i18n::{Language, fill, settings_strings, ui_strings};
 use crate::menu_bar::{SpotlightItem, SpotlightItemKind, evaluate_calculator_expr, fuzzy_score};
+use crate::policy::should_show_in_dock;
+use crate::window::{WindowId, WindowInfo, display_name_from_exe};
 
 /// Structured executable action returned by Spotlight items and quick commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotlightAction {
     /// Launch an executable, shortcut, URL, or file path.
     LaunchTarget(String),
+    /// Focus and bring an open top-level window to the foreground.
+    FocusWindow(WindowId),
     /// Copy text (for example a calculator result) to the clipboard.
     CopyText(String),
     /// Create and immediately start a countdown timer in Mako Calendar.
@@ -151,6 +156,24 @@ pub fn build_spotlight_results(
             action: SpotlightAction::CopyText(calc),
             accent_rgb: None,
         });
+    } else if let Some(conv) = evaluate_conversion(trimmed) {
+        // 1b. Unit & offline reference-rate currency converter (e.g. `30 c to f`, `100 usd to brl`).
+        let prefix = if conv.is_approximate { "≈" } else { "=" };
+        let category = if conv.is_approximate {
+            ui.search_currency_approx
+        } else {
+            ui.search_converter
+        };
+        top.push(SpotlightEntry {
+            kind: SpotlightItemKind::Converter,
+            title: format!("{prefix} {}", conv.formatted_value),
+            subtitle: format!(
+                "{}  •  {}  •  {}",
+                conv.expression, category, ui.search_copy_hint
+            ),
+            action: SpotlightAction::CopyText(conv.copy_value),
+            accent_rgb: None,
+        });
     }
 
     // 2. Natural quick command (timer / alarm / calendar event).
@@ -239,6 +262,9 @@ pub fn build_spotlight_results(
             if top.len() >= limit {
                 break;
             }
+            if item.kind == SpotlightItemKind::OpenWindow {
+                continue;
+            }
             top.push(entry_for_catalog_item(item));
         }
         top.truncate(limit);
@@ -312,6 +338,7 @@ pub fn build_spotlight_results(
         };
         if let Some(score) = best {
             let bonus = match item.kind {
+                SpotlightItemKind::OpenWindow => 155,
                 SpotlightItemKind::App => 120,
                 SpotlightItemKind::Folder => 80,
                 _ => 0,
@@ -389,8 +416,17 @@ fn entry_for_calendar_event(
 
 fn entry_for_catalog_item(item: &SpotlightItem) -> SpotlightEntry {
     let action = match item.kind {
-        SpotlightItemKind::Calculator => SpotlightAction::CopyText(item.target.clone()),
+        SpotlightItemKind::Calculator | SpotlightItemKind::Converter => {
+            SpotlightAction::CopyText(item.target.clone())
+        }
         SpotlightItemKind::Folder => SpotlightAction::OpenFinderPath(item.target.clone()),
+        SpotlightItemKind::OpenWindow => {
+            if let Ok(raw) = item.target.parse::<u64>() {
+                SpotlightAction::FocusWindow(WindowId(raw))
+            } else {
+                SpotlightAction::LaunchTarget(item.target.clone())
+            }
+        }
         _ => SpotlightAction::LaunchTarget(item.target.clone()),
     };
     SpotlightEntry {
@@ -400,6 +436,44 @@ fn entry_for_catalog_item(item: &SpotlightItem) -> SpotlightEntry {
         action,
         accent_rgb: None,
     }
+}
+
+/// Converts currently open top-level desktop windows into searchable Spotlight catalog items.
+///
+/// Filters out shell/tool windows via [`should_show_in_dock`] and skips blank titles so Spotlight
+/// surfaces only real user windows that can be restored and focused directly.
+pub fn build_open_window_spotlight_items(
+    windows: &[WindowInfo],
+    shell_pid: u32,
+    lang: Language,
+) -> Vec<SpotlightItem> {
+    let ui = ui_strings(lang);
+    let mut items = Vec::new();
+    for w in windows {
+        if !should_show_in_dock(w, shell_pid) {
+            continue;
+        }
+        let title = w.title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let app_name = display_name_from_exe(&w.exe_path, title);
+        let subtitle = if w.is_minimized {
+            format!(
+                "{app_name} · {} · {}",
+                ui.search_open_window, ui.switcher_minimized
+            )
+        } else {
+            format!("{app_name} · {}", ui.search_open_window)
+        };
+        items.push(SpotlightItem {
+            kind: SpotlightItemKind::OpenWindow,
+            title: title.to_string(),
+            subtitle,
+            target: w.id.0.to_string(),
+        });
+    }
+    items
 }
 
 fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static str)> {
@@ -1093,5 +1167,82 @@ mod tests {
 
         let menubar = build_spotlight_results("menu bar", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, true, 7);
         assert!(menubar.iter().any(|e| e.action == SpotlightAction::OpenSettingsPage(SettingsPage::MenuBar)));
+    }
+
+    #[test]
+    fn spotlight_surfaces_unit_and_currency_conversions_and_open_windows() {
+        let cal = CalendarData::default();
+        let runtime = Runtime::default();
+        let now = now();
+        let windows = vec![
+            WindowInfo {
+                id: WindowId(77),
+                app_id: "code".into(),
+                exe_path: r"C:\Apps\VSCode\Code.exe".into(),
+                title: "spotlight.rs — mako".into(),
+                class_name: "Chrome_WidgetWin_1".into(),
+                pid: 1001,
+                is_visible: true,
+                is_minimized: false,
+                is_focused: true,
+                is_tool_window: false,
+                is_app_window: false,
+                is_cloaked: false,
+                has_owner: false,
+                is_no_activate: false,
+                is_bare_popup: false,
+            },
+            WindowInfo {
+                id: WindowId(88),
+                app_id: "discord".into(),
+                exe_path: r"C:\Apps\Discord\Discord.exe".into(),
+                title: "#general — Discord".into(),
+                class_name: "Chrome_WidgetWin_1".into(),
+                pid: 1002,
+                is_visible: true,
+                is_minimized: true,
+                is_focused: false,
+                is_tool_window: false,
+                is_app_window: false,
+                is_cloaked: false,
+                has_owner: false,
+                is_no_activate: false,
+                is_bare_popup: false,
+            },
+        ];
+        let mut catalog = build_open_window_spotlight_items(&windows, 9999, Language::EnUs);
+        catalog.push(SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: "Visual Studio Code".into(),
+            subtitle: "Applications".into(),
+            target: "code.exe".into(),
+        });
+
+        // Empty query keeps default app list uncluttered by open windows.
+        let empty = build_spotlight_results("", &catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].kind, SpotlightItemKind::App);
+
+        // Searching by window title focuses the exact open window.
+        let found = build_spotlight_results("spotlight.rs", &catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert_eq!(found[0].kind, SpotlightItemKind::OpenWindow);
+        assert_eq!(found[0].action, SpotlightAction::FocusWindow(WindowId(77)));
+
+        // Minimized window matches by channel/app title and includes minimized tag in subtitle.
+        let disc = build_spotlight_results("#general", &catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert_eq!(disc[0].action, SpotlightAction::FocusWindow(WindowId(88)));
+        assert!(disc[0].subtitle.contains("Minimized"));
+
+        // Unit conversion claims the top slot with CopyText action.
+        let temp = build_spotlight_results("30 c to f", &catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert_eq!(temp[0].kind, SpotlightItemKind::Converter);
+        assert_eq!(temp[0].title, "= 86 °F");
+        assert_eq!(temp[0].action, SpotlightAction::CopyText("86 °F".into()));
+
+        // Currency conversion uses ≈ prefix and localized category in PT-BR.
+        let fx = build_spotlight_results("100 usd para brl", &catalog, &cal, &runtime, now, 0, Language::PtBr, true, true, 7);
+        assert_eq!(fx[0].kind, SpotlightItemKind::Converter);
+        assert!(fx[0].title.starts_with("≈ R$ "));
+        assert!(fx[0].subtitle.contains("Moeda (aprox.)"));
     }
 }

@@ -21,6 +21,7 @@ pub mod window;
 
 pub mod appearance;
 pub mod calendar;
+pub mod converter;
 
 pub use appearance::{
     AccentColor, Appearance, DockPreferences, GlassMode, GlassParameter, GlassPreset, GlassProfile,
@@ -30,6 +31,7 @@ pub use calendar::{
     DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES, MenuBarLiveKind, MenuBarLivePill,
     compute_menu_bar_live_pill,
 };
+pub use converter::{ConversionResult, evaluate_conversion};
 pub use display::{DockAppsScope, DockDisplays, DockPosition, dock_anchor, dock_anchor_for};
 pub use dock::{
     DockCommand, DockConfig, DockItem, DockModel, DockUtilityItem, DockUtilityKind,
@@ -58,9 +60,9 @@ pub use menu_bar::{
 };
 pub use policy::should_show_in_dock;
 pub use spotlight::{
-    SpotlightAction, SpotlightCommand, SpotlightEntry, build_spotlight_results,
-    format_event_when, format_wall_time, parse_colon_duration_prefix, parse_duration_prefix,
-    parse_spotlight_command, parse_time_prefix,
+    SpotlightAction, SpotlightCommand, SpotlightEntry, build_open_window_spotlight_items,
+    build_spotlight_results, format_event_when, format_wall_time, parse_colon_duration_prefix,
+    parse_duration_prefix, parse_spotlight_command, parse_time_prefix,
 };
 pub use stack::{
     EffectiveStackView, PinnedStack, StackDisplayAs, StackEntry, StackHistoryEntry, StackNavState,

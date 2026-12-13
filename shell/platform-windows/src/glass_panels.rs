@@ -6184,11 +6184,13 @@ impl GlassPanelController for SpotlightPanel {
 
                 let badge = match item.kind {
                     SpotlightItemKind::Calculator => "=",
+                    SpotlightItemKind::Converter => "⇄",
                     SpotlightItemKind::Timer => "◔",
                     SpotlightItemKind::Alarm => "◷",
                     SpotlightItemKind::CalendarEvent => "◫",
                     SpotlightItemKind::Action => "⚡",
                     SpotlightItemKind::Setting => "⚙",
+                    SpotlightItemKind::OpenWindow => "❏",
                     SpotlightItemKind::App => "◈",
                     SpotlightItemKind::Folder => "▣",
                     SpotlightItemKind::RecentFile => "▤",
@@ -6203,7 +6205,10 @@ impl GlassPanelController for SpotlightPanel {
                         SpotlightItemKind::Timer => ((255, 159, 10), 0.20, (255, 159, 10)),
                         SpotlightItemKind::Alarm => ((255, 105, 97), 0.20, (255, 105, 97)),
                         SpotlightItemKind::Action => (c.accent_rgb(), 0.18, c.accent_rgb()),
-                        SpotlightItemKind::Calculator => ((48, 209, 88), 0.18, (48, 209, 88)),
+                        SpotlightItemKind::Calculator | SpotlightItemKind::Converter => {
+                            ((48, 209, 88), 0.18, (48, 209, 88))
+                        }
+                        SpotlightItemKind::OpenWindow => ((64, 156, 255), 0.20, (64, 156, 255)),
                         _ => (c.hover_rgb(), 0.14, c.text_rgb()),
                     }
                 };

@@ -569,6 +569,9 @@ pub struct UiStrings {
     // Spotlight Search
     pub search_placeholder: &'static str,
     pub search_calculator: &'static str,
+    pub search_converter: &'static str,
+    pub search_currency_approx: &'static str,
+    pub search_open_window: &'static str,
     pub search_apps: &'static str,
     pub search_folders: &'static str,
     pub search_recent: &'static str,
