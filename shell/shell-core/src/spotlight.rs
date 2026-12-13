@@ -60,6 +60,8 @@ pub enum SpotlightAction {
     ToggleDnd,
     /// Open the Empty Trash flow.
     EmptyTrash,
+    /// Clear Mako's in-memory clipboard history.
+    ClearClipboardHistory,
     /// Lock the Windows workstation.
     LockScreen,
     /// Put the computer to sleep.
@@ -262,13 +264,61 @@ pub fn build_spotlight_results(
             if top.len() >= limit {
                 break;
             }
-            if item.kind == SpotlightItemKind::OpenWindow {
+            if matches!(
+                item.kind,
+                SpotlightItemKind::OpenWindow | SpotlightItemKind::Clipboard
+            ) {
                 continue;
             }
             top.push(entry_for_catalog_item(item));
         }
         top.truncate(limit);
         return top;
+    }
+
+    // 3b. Dedicated clipboard browse prefix (`clip`, `cb`, `clipboard`, `copiado`, `clip <filter>`).
+    if let Some(clip_filter) = parse_clipboard_browse_query(trimmed) {
+        let clip_items: Vec<&SpotlightItem> = catalog
+            .iter()
+            .filter(|i| i.kind == SpotlightItemKind::Clipboard)
+            .collect();
+        if clip_filter.is_empty() {
+            for item in &clip_items {
+                if top.len() >= limit {
+                    break;
+                }
+                top.push(entry_for_catalog_item(item));
+            }
+            if !clip_items.is_empty() && top.len() < limit {
+                top.push(SpotlightEntry {
+                    kind: SpotlightItemKind::Action,
+                    title: ui.search_action_clear_clipboard.to_string(),
+                    subtitle: ui.search_action_category.to_string(),
+                    action: SpotlightAction::ClearClipboardHistory,
+                    accent_rgb: None,
+                });
+            }
+            if !top.is_empty() {
+                top.truncate(limit);
+                return top;
+            }
+        } else {
+            let mut filtered: Vec<(i32, SpotlightEntry)> = Vec::new();
+            for (idx, item) in clip_items.iter().enumerate() {
+                let s1 = fuzzy_score(clip_filter, &item.title);
+                let s2 = fuzzy_score(clip_filter, &item.target).map(|v| v - 100);
+                if let Some(score) = s1.into_iter().chain(s2).max() {
+                    // Slight MRU tie-breaker so newer clips win on equal fuzzy score.
+                    filtered.push((score - idx as i32, entry_for_catalog_item(item)));
+                }
+            }
+            filtered.sort_by_key(|b| std::cmp::Reverse(b.0));
+            for (_, entry) in filtered.into_iter().take(limit.saturating_sub(top.len())) {
+                top.push(entry);
+            }
+            top.truncate(limit);
+            return top;
+        }
     }
 
     // 4. Non-empty query: score active timers, calendar events, quick actions, Settings pages,
@@ -329,7 +379,11 @@ pub fn build_spotlight_results(
 
     for item in catalog {
         let s1 = fuzzy_score(trimmed, &item.title);
-        let s2 = fuzzy_score(trimmed, &item.subtitle).map(|v| v - 400);
+        let s2 = if item.kind == SpotlightItemKind::Clipboard {
+            fuzzy_score(trimmed, &item.target).map(|v| v - 150)
+        } else {
+            fuzzy_score(trimmed, &item.subtitle).map(|v| v - 400)
+        };
         let best = match (s1, s2) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
@@ -341,6 +395,7 @@ pub fn build_spotlight_results(
                 SpotlightItemKind::OpenWindow => 155,
                 SpotlightItemKind::App => 120,
                 SpotlightItemKind::Folder => 80,
+                SpotlightItemKind::Clipboard => 60,
                 _ => 0,
             };
             scored.push((score + bonus, entry_for_catalog_item(item)));
@@ -416,9 +471,9 @@ fn entry_for_calendar_event(
 
 fn entry_for_catalog_item(item: &SpotlightItem) -> SpotlightEntry {
     let action = match item.kind {
-        SpotlightItemKind::Calculator | SpotlightItemKind::Converter => {
-            SpotlightAction::CopyText(item.target.clone())
-        }
+        SpotlightItemKind::Calculator
+        | SpotlightItemKind::Converter
+        | SpotlightItemKind::Clipboard => SpotlightAction::CopyText(item.target.clone()),
         SpotlightItemKind::Folder => SpotlightAction::OpenFinderPath(item.target.clone()),
         SpotlightItemKind::OpenWindow => {
             if let Ok(raw) = item.target.parse::<u64>() {
@@ -580,6 +635,11 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
             "empty trash recycle bin esvaziar lixeira",
         ),
         (
+            ui.search_action_clear_clipboard,
+            SpotlightAction::ClearClipboardHistory,
+            "clear clipboard history limpar historico area transferencia",
+        ),
+        (
             ui.search_action_lock_screen,
             SpotlightAction::LockScreen,
             "lock screen workstation bloquear tela",
@@ -603,6 +663,32 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
     }
 
     entries
+}
+
+/// Recognizes dedicated clipboard-browse queries (`clip`, `cb`, `clipboard`, `copiado`,
+/// `clip <filter>`, `cb <filter>`, etc.) and returns the optional sub-filter text.
+fn parse_clipboard_browse_query(trimmed: &str) -> Option<&str> {
+    let lower = trimmed.to_lowercase();
+    for kw in [
+        "clipboard",
+        "clip",
+        "cb",
+        "copiado",
+        "copiados",
+        "área de transferência",
+        "area de transferencia",
+    ] {
+        if lower == kw {
+            return Some("");
+        }
+        if let Some(rest) = lower.strip_prefix(kw)
+            && rest.starts_with(char::is_whitespace)
+        {
+            let offset = trimmed.len().saturating_sub(rest.len());
+            return Some(trimmed.get(offset..).unwrap_or("").trim());
+        }
+    }
+    None
 }
 
 /// Natural-language quick command recognized from the Spotlight search bar.
@@ -1244,5 +1330,58 @@ mod tests {
         assert_eq!(fx[0].kind, SpotlightItemKind::Converter);
         assert!(fx[0].title.starts_with("≈ R$ "));
         assert!(fx[0].subtitle.contains("Moeda (aprox.)"));
+    }
+
+    #[test]
+    fn spotlight_surfaces_clipboard_history_on_prefix_and_fuzzy_search() {
+        let cal = CalendarData::default();
+        let runtime = Runtime::default();
+        let now = now();
+        let mut hist = crate::ClipboardHistory::new();
+        hist.push("https://mako.shell/docs");
+        hist.push("cargo clippy --workspace --all-targets");
+
+        let mut catalog = hist.build_spotlight_items(Language::EnUs);
+        catalog.push(SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: "Terminal".into(),
+            subtitle: "Applications".into(),
+            target: "wt.exe".into(),
+        });
+
+        // Empty query excludes clipboard entries.
+        let empty = build_spotlight_results("", &catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].kind, SpotlightItemKind::App);
+
+        // `clip` lists clipboard history in MRU order followed by Clear Clipboard History action.
+        let browse = build_spotlight_results("clip", &catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert_eq!(browse.len(), 3);
+        assert_eq!(browse[0].kind, SpotlightItemKind::Clipboard);
+        assert_eq!(
+            browse[0].action,
+            SpotlightAction::CopyText("cargo clippy --workspace --all-targets".into())
+        );
+        assert_eq!(
+            browse[1].action,
+            SpotlightAction::CopyText("https://mako.shell/docs".into())
+        );
+        assert_eq!(browse[2].action, SpotlightAction::ClearClipboardHistory);
+
+        // `clip docs` filters strictly within clipboard history.
+        let filtered = build_spotlight_results("clip docs", &catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered[0].action,
+            SpotlightAction::CopyText("https://mako.shell/docs".into())
+        );
+
+        // Direct fuzzy search also finds copied snippets.
+        let fuzzy = build_spotlight_results("mako.shell", &catalog, &cal, &runtime, now, 0, Language::EnUs, true, true, 7);
+        assert_eq!(fuzzy[0].kind, SpotlightItemKind::Clipboard);
+        assert_eq!(
+            fuzzy[0].action,
+            SpotlightAction::CopyText("https://mako.shell/docs".into())
+        );
     }
 }

@@ -6191,6 +6191,7 @@ impl GlassPanelController for SpotlightPanel {
                     SpotlightItemKind::Action => "⚡",
                     SpotlightItemKind::Setting => "⚙",
                     SpotlightItemKind::OpenWindow => "❏",
+                    SpotlightItemKind::Clipboard => "⎘",
                     SpotlightItemKind::App => "◈",
                     SpotlightItemKind::Folder => "▣",
                     SpotlightItemKind::RecentFile => "▤",
@@ -6209,6 +6210,7 @@ impl GlassPanelController for SpotlightPanel {
                             ((48, 209, 88), 0.18, (48, 209, 88))
                         }
                         SpotlightItemKind::OpenWindow => ((64, 156, 255), 0.20, (64, 156, 255)),
+                        SpotlightItemKind::Clipboard => ((175, 130, 255), 0.20, (175, 130, 255)),
                         _ => (c.hover_rgb(), 0.14, c.text_rgb()),
                     }
                 };

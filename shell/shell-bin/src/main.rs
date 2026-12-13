@@ -30,7 +30,8 @@ mod windows_app {
     use platform_windows::{
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
-        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, ContextMenuAction,
+        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, ClipboardHistoryService,
+        ContextMenuAction,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
@@ -519,6 +520,8 @@ mod windows_app {
         tile_history: TileHistory,
         /// Event-driven off-thread Windows Recycle Bin monitor (`0%` idle CPU).
         trash_monitor: Option<AsyncTrashMonitor>,
+        /// Event-driven Win32 clipboard history listener for Spotlight (`0%` idle CPU).
+        clipboard: Option<ClipboardHistoryService>,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
         // 3) restore Windows taskbar synchronously so no worker can re-hide it during exit.
         win_hooks: Option<WinEventHookGuard>,
@@ -1762,6 +1765,12 @@ mod windows_app {
             if previous == next || !self.is_main() {
                 return;
             }
+            if previous.spotlight_clipboard_history != next.spotlight_clipboard_history
+                && let DockRole::Main(main) = &self.role
+                && let Some(clipboard) = &main.clipboard
+            {
+                clipboard.set_enabled(next.spotlight_clipboard_history);
+            }
             if (previous.enabled, previous.multi_monitor) != (next.enabled, next.multi_monitor) {
                 // Bars come and go with their appbar strips, so the Dock re-measures too.
                 self.rebuild_top_bars(window);
@@ -1881,6 +1890,13 @@ mod windows_app {
                 TopBarEffect::EmptyTrash => {
                     self.empty_trash(window);
                 }
+                TopBarEffect::ClearClipboardHistory => {
+                    if let DockRole::Main(main) = &self.role
+                        && let Some(clipboard) = &main.clipboard
+                    {
+                        clipboard.clear();
+                    }
+                }
                 TopBarEffect::QuitMako => {
                     self.shutdown_before_exit(window);
                 }
@@ -1950,6 +1966,7 @@ mod windows_app {
             main.window_animator.shutdown();
             main.switcher = None;
             main.hud = None;
+            main.clipboard = None;
             main.trash_monitor = None;
             main.win_hooks = None;
             main.window_sync = None;
@@ -4590,11 +4607,21 @@ mod windows_app {
             let base = worker.spotlight_catalog();
             let open_windows =
                 build_open_window_spotlight_items(self.windows.as_ref(), self.shell_pid, lang);
-            if open_windows.is_empty() {
+            let clipboard_items = if self.menu_bar_cfg.spotlight_clipboard_history
+                && let DockRole::Main(main) = &self.role
+                && let Some(clipboard) = &main.clipboard
+            {
+                clipboard.snapshot_spotlight_items(lang)
+            } else {
+                Vec::new()
+            };
+            if open_windows.is_empty() && clipboard_items.is_empty() {
                 return base;
             }
-            let mut merged = Vec::with_capacity(open_windows.len() + base.len());
+            let mut merged =
+                Vec::with_capacity(open_windows.len() + clipboard_items.len() + base.len());
             merged.extend(open_windows);
+            merged.extend(clipboard_items);
             merged.extend(base.iter().cloned());
             Arc::from(merged)
         }
@@ -4795,6 +4822,7 @@ mod windows_app {
                 .then(|| TilingHotkeysGuard::register(window.hwnd())),
             tile_history: TileHistory::default(),
             trash_monitor,
+            clipboard: ClipboardHistoryService::start(menu_bar_cfg.spotlight_clipboard_history),
             win_hooks,
             window_sync,
             others: Vec::new(),
