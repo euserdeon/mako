@@ -89,6 +89,9 @@ pub struct DockConfig {
     /// Whether Mako replaces Windows `Alt+Tab` with its Liquid Glass Window Switcher.
     #[serde(default = "default_true")]
     pub show_window_switcher: bool,
+    /// Whether Mako enables global `Ctrl+Alt` window tiling shortcuts and glass snap preview.
+    #[serde(default = "default_true")]
+    pub show_window_tiling: bool,
 }
 
 const fn default_true() -> bool {
@@ -184,6 +187,7 @@ impl DockConfig {
             stacks: Vec::new(),
             show_system_hud: true,
             show_window_switcher: true,
+            show_window_tiling: true,
         }
     }
 
@@ -291,6 +295,7 @@ impl DockConfig {
                 reveal_delay_ms: self.reveal_delay_ms,
                 show_system_hud: self.show_system_hud,
                 show_window_switcher: self.show_window_switcher,
+                show_window_tiling: self.show_window_tiling,
             }
             .sanitize(),
             menu_bar: self.menu_bar,
@@ -313,6 +318,7 @@ impl DockConfig {
         self.reveal_delay_ms = dock.reveal_delay_ms;
         self.show_system_hud = dock.show_system_hud;
         self.show_window_switcher = dock.show_window_switcher;
+        self.show_window_tiling = dock.show_window_tiling;
         self.menu_bar = appearance.menu_bar;
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
@@ -1071,6 +1077,7 @@ impl DockModel {
             stacks: self.stacks.clone(),
             show_system_hud: true,
             show_window_switcher: true,
+            show_window_tiling: true,
         }
     }
 }
@@ -1094,6 +1101,7 @@ mod tests {
             reveal_delay_ms: 250,
             show_system_hud: false,
             show_window_switcher: false,
+            show_window_tiling: false,
         };
         config.set_appearance(appearance, config.theme);
         let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
@@ -1108,7 +1116,7 @@ mod tests {
                 .appearance()
                 .dock;
         assert_eq!((old.icon_size, old.magnification), (40.0, 2.0));
-        assert!(old.animate_launch && old.show_indicators);
+        assert!(old.animate_launch && old.show_indicators && old.show_window_tiling);
         assert_eq!(
             old.hide_mode,
             DockHideMode::Never,

@@ -497,6 +497,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     system_hud_hint: "Indicador em Liquid Glass ao ajustar volume, mudo ou brilho",
     window_switcher: "Alternador de Janelas (Alt+Tab)",
     window_switcher_hint: "Seletor de apps em Liquid Glass com Q para fechar e H para ocultar",
+    window_tiling: "Atalhos de Organização de Janelas (Ctrl+Alt)",
+    window_tiling_hint: "Ajuste janelas em metades, terços, cantos ou entre monitores com prévia em vidro",
     // Menu Bar pane.
     show_menu_bar: "Mostrar a barra de menus",
     show_menu_bar_hint: "Menus, status e Central de Controle no alto da tela",
