@@ -36,8 +36,8 @@ use crate::glass_menu::{
 use crate::glass_panels::{
     ForceQuitAppEntry, PanelOutcome, show_about_mako_dialog, show_battery_panel,
     show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel,
-    show_force_quit_dialog, show_info_card_dialog, show_network_panel, show_spotlight_search,
-    show_tray_panel,
+    show_force_quit_dialog, show_info_card_dialog, show_live_agenda_timer_panel,
+    show_network_panel, show_spotlight_search, show_tray_panel,
 };
 use crate::menu_bar_window::BarScrubTarget;
 use crate::system_tray::{TrayAction, invoke_tray_icon, query_tray_icons};
@@ -242,7 +242,10 @@ pub const fn refresh_scope_for_item(item: TopBarItemId) -> TopBarRefreshScope {
         TopBarItemId::Left(_)
         | TopBarItemId::TrayPin(_)
         | TopBarItemId::Right(
-            TopBarSystemItem::Battery | TopBarSystemItem::Clock | TopBarSystemItem::Tray,
+            TopBarSystemItem::Battery
+            | TopBarSystemItem::Clock
+            | TopBarSystemItem::Tray
+            | TopBarSystemItem::Live,
         ) => TopBarRefreshScope {
             network_scan: false,
             control_center: false,
@@ -650,6 +653,17 @@ pub fn run_top_bar_item_session(
                             &sync_pins,
                         )
                     }
+                    TopBarSystemItem::Live => show_live_agenda_timer_panel(
+                        anchor,
+                        mon_rect,
+                        ctx.theme,
+                        dpi,
+                        ctx.lang,
+                        ctx.use_24h,
+                        backdrop,
+                        &scrub_targets,
+                        Some(item_id),
+                    ),
                     TopBarSystemItem::Battery => {
                         let fresh = query_battery_status_fast(ctx.battery.power_mode);
                         show_battery_panel(
@@ -1553,6 +1567,7 @@ mod tests {
             assert!(scrubs_to(TopBarItemId::Left(kind)), "{kind:?}");
         }
         for (item, scrubs) in [
+            (TopBarSystemItem::Live, true),
             (TopBarSystemItem::Battery, true),
             (TopBarSystemItem::Network, true),
             (TopBarSystemItem::Search, false),

@@ -66,6 +66,7 @@ impl MenuBarLayout {
         battery_pct_text: Option<&str>,
         show_tray: bool,
         pinned_tray_count: usize,
+        live_pill_text: Option<&str>,
         clock_text: &str,
         mut measure_text: F,
     ) -> Self
@@ -160,6 +161,37 @@ impl MenuBarLayout {
             cursor_r -= item_gap;
         }
 
+        // Leave guaranteed breathing room for the left Mako emblem + active app name + center gap.
+        let min_left_reserve =
+            edge_pad + (156.0 * s).round() + (MENU_BAR_MIN_CENTER_GAP_DIP * s).round();
+
+        // Live Timer / Next Event pill (sits left of Battery so Clock/Search/CC never shift).
+        if let Some(raw_live) = live_pill_text.map(str::trim).filter(|t| !t.is_empty()) {
+            let live_icon_w = (13.5 * s).round();
+            let live_gap = (5.0 * s).round();
+            let live_pad_x = (8.5 * s).round();
+            let max_live_text_w = ((cursor_r - min_left_reserve - live_icon_w - live_gap - live_pad_x * 2.0)
+                .min(180.0 * s))
+                .max(0.0);
+            if max_live_text_w >= 28.0 * s {
+                let label =
+                    truncate_with_ellipsis(raw_live, max_live_text_w, |t| measure_text(t, false));
+                let tw = measure_text(&label, false).ceil();
+                let live_w = live_icon_w + live_gap + tw + live_pad_x * 2.0;
+                if cursor_r - live_w >= min_left_reserve {
+                    cursor_r -= live_w;
+                    right_slots.push(MenuBarSlot {
+                        id: TopBarItemId::Right(TopBarSystemItem::Live),
+                        rect: RectF::new(cursor_r, pill_y, live_w, pill_h),
+                        label,
+                        bold: false,
+                        icon_width: live_icon_w,
+                    });
+                    cursor_r -= item_gap;
+                }
+            }
+        }
+
         // System Tray chevron + individually pinned tray icons (when visible).
         if show_tray {
             let tray_icon_w = (13.5 * s).round();
@@ -174,8 +206,6 @@ impl MenuBarLayout {
             });
             cursor_r -= item_gap;
 
-            // Leave guaranteed breathing room for the left Mako emblem + active app name + center gap.
-            let min_left_reserve = edge_pad + (156.0 * s).round() + (MENU_BAR_MIN_CENTER_GAP_DIP * s).round();
             let pin_icon_w = (16.0 * s).round();
             let pin_pad_x = (6.0 * s).round();
             let pin_w = pin_icon_w + pin_pad_x * 2.0;
@@ -514,6 +544,7 @@ mod tests {
             None,
             true,
             3,
+            None,
             "Qua 1 Abr  09:41",
             fake_measure,
         );
@@ -548,6 +579,7 @@ mod tests {
             Some("88%"),
             true,
             8,
+            Some("04:32"),
             "Qua 1 Abr  09:41",
             fake_measure,
         );
@@ -595,6 +627,7 @@ mod tests {
             None,
             false,
             0,
+            None,
             "Wed Apr 1  9:41 AM",
             fake_measure,
         );
@@ -612,5 +645,54 @@ mod tests {
         let last = layout.slots.last().unwrap().id;
         assert_eq!(layout.step_item(first, -1), Some(last));
         assert_eq!(layout.step_item(last, 1), Some(first));
+    }
+
+    #[test]
+    fn live_pill_appears_without_shifting_right_corner_controls() {
+        let without = MenuBarLayout::compute(
+            1920.0,
+            1.0,
+            Language::EnUs,
+            "Finder",
+            true,
+            None,
+            true,
+            2,
+            None,
+            "Sun Dec 13  09:41",
+            fake_measure,
+        );
+        let with = MenuBarLayout::compute(
+            1920.0,
+            1.0,
+            Language::EnUs,
+            "Finder",
+            true,
+            None,
+            true,
+            2,
+            Some("04:32"),
+            "Sun Dec 13  09:41",
+            fake_measure,
+        );
+        assert!(without.slot_for(TopBarItemId::Right(TopBarSystemItem::Live)).is_none());
+        let live = with.slot_for(TopBarItemId::Right(TopBarSystemItem::Live)).unwrap();
+        let bat = with.slot_for(TopBarItemId::Right(TopBarSystemItem::Battery)).unwrap();
+        let tray = with.slot_for(TopBarItemId::Right(TopBarSystemItem::Tray)).unwrap();
+        assert!(tray.rect.right() <= live.rect.x && live.rect.right() <= bat.rect.x);
+        // Rightmost corner controls stay at the exact same pixel coordinates (zero jump).
+        for sys in [
+            TopBarSystemItem::Battery,
+            TopBarSystemItem::Network,
+            TopBarSystemItem::Search,
+            TopBarSystemItem::ControlCenter,
+            TopBarSystemItem::Clock,
+        ] {
+            assert_eq!(
+                without.slot_for(TopBarItemId::Right(sys)).unwrap().rect,
+                with.slot_for(TopBarItemId::Right(sys)).unwrap().rect,
+                "{sys:?} must not shift when Live pill toggles"
+            );
+        }
     }
 }

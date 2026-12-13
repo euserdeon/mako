@@ -25,6 +25,10 @@ pub use appearance::{
     AccentColor, Appearance, DockPreferences, GlassMode, GlassParameter, GlassPreset, GlassProfile,
     InterfaceTheme, SettingsPage, WindowAnimationSettings,
 };
+pub use calendar::{
+    DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES, MenuBarLiveKind, MenuBarLivePill,
+    compute_menu_bar_live_pill,
+};
 pub use display::{DockAppsScope, DockDisplays, dock_anchor};
 pub use dock::{
     DockCommand, DockConfig, DockItem, DockModel, DockUtilityItem, DockUtilityKind, PinnedApp,
