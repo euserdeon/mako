@@ -47,6 +47,30 @@ const INDEX: &[IndexedItem] = &[
         title: |t| t.language,
         extras: &[|t| t.language_region, |t| t.language_hint, |t| t.language_system],
     },
+    IndexedItem {
+        page: Page::General,
+        control: Some(Control::GeneralAutostart),
+        title: |t| t.general_autostart,
+        extras: &[|t| t.general_startup, |t| t.general_autostart_hint],
+    },
+    IndexedItem {
+        page: Page::General,
+        control: Some(Control::GeneralReplaceTaskbar),
+        title: |t| t.general_replace_taskbar,
+        extras: &[|t| t.general_startup, |t| t.general_replace_taskbar_hint],
+    },
+    IndexedItem {
+        page: Page::General,
+        control: Some(Control::GeneralExportProfile),
+        title: |t| t.general_export,
+        extras: &[|t| t.general_profile, |t| t.general_profile_row, |t| t.general_profile_hint],
+    },
+    IndexedItem {
+        page: Page::General,
+        control: Some(Control::GeneralImportProfile),
+        title: |t| t.general_import,
+        extras: &[|t| t.general_profile, |t| t.general_profile_row, |t| t.general_profile_hint],
+    },
     // Appearance
     IndexedItem {
         page: Page::Appearance,

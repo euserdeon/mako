@@ -4341,6 +4341,7 @@ mod windows_app {
                     // Only the newest live edit from Settings matters; Finder's other messages
                     // never touch the Dock's Liquid Glass theme.
                     let mut preview = None;
+                    let mut set_replace_taskbar = None;
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
@@ -4349,6 +4350,9 @@ mod windows_app {
                         match message {
                             FinderMessage::AppearancePreview { appearance } => {
                                 preview = Some(appearance);
+                            }
+                            FinderMessage::SetReplaceTaskbar { enabled } => {
+                                set_replace_taskbar = Some(enabled);
                             }
                             FinderMessage::CalendarChanged => calendar = true,
                             _ => {}
@@ -4404,6 +4408,11 @@ mod windows_app {
                     if let Some(mut appearance) = preview {
                         appearance.glass = appearance.glass.sanitize();
                         self.apply_appearance(appearance, window);
+                    }
+                    if let Some(enabled) = set_replace_taskbar
+                        && enabled != self.replace_taskbar
+                    {
+                        self.toggle_replace_taskbar(window);
                     }
                     for action in switcher_actions {
                         self.handle_switcher_action(action);
