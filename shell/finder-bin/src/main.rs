@@ -29,8 +29,8 @@ mod windows_finder {
     use anyhow::Context;
     use finder_core::{
         DriveConnectionState, FileEntry, FileKind, FinderConfig, FinderLocation, FinderModel,
-        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore, expand_folder_input,
-        unix_secs_to_local_datetime,
+        FinderThemeMode, LocalDateTime, QuickLookContent, TagColor, TagStore, UndoAction,
+        compute_duplicate_name, expand_folder_input, unix_secs_to_local_datetime,
     };
     use finder_render::{
         FileIconVariant, FinderRenderContext, FinderRenderer, IconLruCache, frame_image_thumbnail,
@@ -221,6 +221,19 @@ mod windows_finder {
             from: PathBuf,
             new_name: String,
         },
+        BatchRename {
+            pairs: Vec<(PathBuf, String)>,
+        },
+        DuplicateItems {
+            sources: Vec<PathBuf>,
+            copy_word: String,
+        },
+        ExecuteUndo {
+            action: UndoAction,
+        },
+        ExecuteRedo {
+            action: UndoAction,
+        },
         CopyItems {
             sources: Vec<PathBuf>,
             dst_dir: PathBuf,
@@ -304,9 +317,13 @@ mod windows_finder {
             entries: Vec<FsEntryRaw>,
         },
         MutationDone {
-            renamed: Option<(PathBuf, PathBuf)>,
+            renamed_pairs: Vec<(PathBuf, PathBuf)>,
             created_folder: Option<PathBuf>,
-            notice: Option<String>,
+            undo_record: Option<UndoAction>,
+            redo_record: Option<UndoAction>,
+            undo_after_redo: Option<UndoAction>,
+            status_notice: Option<String>,
+            error_notice: Option<String>,
         },
         IconReady {
             key: String,
@@ -469,6 +486,64 @@ mod windows_finder {
         starts.extend(contains);
         starts.truncate(6);
         starts
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let dst_child = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive(&entry.path(), &dst_child)?;
+            } else {
+                std::fs::copy(entry.path(), dst_child)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate_single_path(src: &Path, dst: &Path) -> std::io::Result<()> {
+        if src.is_dir() {
+            copy_dir_recursive(src, dst)
+        } else {
+            std::fs::copy(src, dst).map(|_| ())
+        }
+    }
+
+    /// Executes a batch of `(from_path, new_name)` renames safely using a two-phase temporary
+    /// pass when a target name matches another source in the same batch.
+    fn execute_batch_rename(
+        fs: &Win32Filesystem,
+        pairs: &[(PathBuf, String)],
+    ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+        let mut staged: Vec<(PathBuf, PathBuf, String)> = Vec::with_capacity(pairs.len());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for (idx, (from, new_name)) in pairs.iter().enumerate() {
+            let tmp_name = format!(".mako-tmp-{nonce}-{idx}");
+            match fs.rename_item(from, &tmp_name) {
+                Ok(tmp_path) => staged.push((from.clone(), tmp_path, new_name.clone())),
+                Err(e) => {
+                    // Roll back any already-staged items.
+                    for (orig, tmp, _) in staged.into_iter().rev() {
+                        if let Some(orig_name) = orig.file_name().and_then(|n| n.to_str()) {
+                            let _ = fs.rename_item(&tmp, orig_name);
+                        }
+                    }
+                    return Err(e.to_string());
+                }
+            }
+        }
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
+        for (orig, tmp, final_name) in staged {
+            match fs.rename_item(&tmp, &final_name) {
+                Ok(final_path) => done.push((orig, final_path)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(done)
     }
 
     const FS_WORKER_COUNT: usize = 3;
@@ -643,75 +718,338 @@ mod windows_finder {
                             }
                             FsJob::CreateFolder { parent } => {
                                 let res = fs.create_folder(&parent, finder_strings().untitled_folder);
-                                let (created_folder, notice) = match res {
-                                    Ok(p) => (Some(p), None),
-                                    Err(e) => (None, Some(fill(finder_strings().create_folder_failed, &[&e]))),
+                                let (created_folder, undo_record, error_notice) = match res {
+                                    Ok(p) => (
+                                        Some(p.clone()),
+                                        Some(UndoAction::CreateFolder { path: p }),
+                                        None,
+                                    ),
+                                    Err(e) => (
+                                        None,
+                                        None,
+                                        Some(fill(finder_strings().create_folder_failed, &[&e])),
+                                    ),
                                 };
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
-                                    renamed: None,
+                                    renamed_pairs: Vec::new(),
                                     created_folder,
-                                    notice,
+                                    undo_record,
+                                    redo_record: None,
+                                    undo_after_redo: None,
+                                    status_notice: None,
+                                    error_notice,
                                 });
                                 wake.wake();
                             }
                             FsJob::Rename { from, new_name } => {
                                 let res = fs.rename_item(&from, &new_name);
-                                let (renamed, notice) = match res {
-                                    Ok(to) => (Some((from, to)), None),
-                                    Err(e) => (None, Some(fill(finder_strings().rename_failed, &[&e]))),
+                                let (renamed_pairs, undo_record, error_notice) = match res {
+                                    Ok(to) => {
+                                        let pairs = vec![(from, to)];
+                                        (
+                                            pairs.clone(),
+                                            Some(UndoAction::Rename { pairs }),
+                                            None,
+                                        )
+                                    }
+                                    Err(e) => (
+                                        Vec::new(),
+                                        None,
+                                        Some(fill(finder_strings().rename_failed, &[&e])),
+                                    ),
                                 };
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
-                                    renamed,
+                                    renamed_pairs,
                                     created_folder: None,
-                                    notice,
+                                    undo_record,
+                                    redo_record: None,
+                                    undo_after_redo: None,
+                                    status_notice: None,
+                                    error_notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::BatchRename { pairs } => {
+                                let (renamed_pairs, undo_record, status_notice, error_notice) =
+                                    match execute_batch_rename(&fs, &pairs) {
+                                        Ok(done) => {
+                                            let count = done.len();
+                                            (
+                                                done.clone(),
+                                                Some(UndoAction::Rename { pairs: done }),
+                                                Some(fill(
+                                                    finder_strings().batch_renamed_count,
+                                                    &[&count],
+                                                )),
+                                                None,
+                                            )
+                                        }
+                                        Err(e) => (
+                                            Vec::new(),
+                                            None,
+                                            None,
+                                            Some(fill(finder_strings().rename_failed, &[&e])),
+                                        ),
+                                    };
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed_pairs,
+                                    created_folder: None,
+                                    undo_record,
+                                    redo_record: None,
+                                    undo_after_redo: None,
+                                    status_notice,
+                                    error_notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::DuplicateItems { sources, copy_word } => {
+                                let mut created_pairs = Vec::new();
+                                let mut error_notice = None;
+                                for src in sources {
+                                    let Some(parent) = src.parent() else {
+                                        continue;
+                                    };
+                                    let Some(orig_name) = src.file_name().and_then(|n| n.to_str())
+                                    else {
+                                        continue;
+                                    };
+                                    let dup_name = compute_duplicate_name(
+                                        orig_name,
+                                        src.is_dir(),
+                                        &copy_word,
+                                        |cand| parent.join(cand).exists(),
+                                    );
+                                    let dst = parent.join(dup_name);
+                                    match duplicate_single_path(&src, &dst) {
+                                        Ok(()) => created_pairs.push((src, dst)),
+                                        Err(e) => {
+                                            error_notice = Some(fill(
+                                                finder_strings().duplicate_failed,
+                                                &[&e],
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                                let undo_record = (!created_pairs.is_empty())
+                                    .then_some(UndoAction::Duplicate { pairs: created_pairs });
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed_pairs: Vec::new(),
+                                    created_folder: None,
+                                    undo_record,
+                                    redo_record: None,
+                                    undo_after_redo: None,
+                                    status_notice: None,
+                                    error_notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::ExecuteUndo { action } => {
+                                let label = action.undo_label();
+                                let mut renamed_pairs = Vec::new();
+                                let mut err: Option<String> = None;
+                                match &action {
+                                    UndoAction::Rename { pairs } => {
+                                        let rev: Vec<(PathBuf, String)> = pairs
+                                            .iter()
+                                            .rev()
+                                            .filter_map(|(orig, to)| {
+                                                let name = orig.file_name()?.to_str()?.to_string();
+                                                Some((to.clone(), name))
+                                            })
+                                            .collect();
+                                        match execute_batch_rename(&fs, &rev) {
+                                            Ok(done) => renamed_pairs = done,
+                                            Err(e) => err = Some(e),
+                                        }
+                                    }
+                                    UndoAction::Move { pairs } => {
+                                        for (orig, moved) in pairs.iter().rev() {
+                                            if let Some(orig_parent) = orig.parent() {
+                                                if let Err(e) =
+                                                    fs.move_items(std::slice::from_ref(moved), orig_parent)
+                                                {
+                                                    err = Some(e.to_string());
+                                                    break;
+                                                }
+                                                renamed_pairs.push((moved.clone(), orig.clone()));
+                                            }
+                                        }
+                                    }
+                                    UndoAction::CreateFolder { path } => {
+                                        if let Err(e) = fs.trash_items(std::slice::from_ref(path)) {
+                                            err = Some(e.to_string());
+                                        }
+                                    }
+                                    UndoAction::Duplicate { pairs } => {
+                                        let created: Vec<PathBuf> =
+                                            pairs.iter().map(|(_, dst)| dst.clone()).collect();
+                                        if let Err(e) = fs.trash_items(&created) {
+                                            err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                let (redo_record, status_notice, error_notice) = match err {
+                                    None => (
+                                        Some(action),
+                                        Some(fill(finder_strings().undid_action, &[&label])),
+                                        None,
+                                    ),
+                                    Some(e) => (None, None, Some(e)),
+                                };
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed_pairs,
+                                    created_folder: None,
+                                    undo_record: None,
+                                    redo_record,
+                                    undo_after_redo: None,
+                                    status_notice,
+                                    error_notice,
+                                });
+                                wake.wake();
+                            }
+                            FsJob::ExecuteRedo { action } => {
+                                let label = action.redo_label();
+                                let mut renamed_pairs = Vec::new();
+                                let mut err: Option<String> = None;
+                                match &action {
+                                    UndoAction::Rename { pairs } => {
+                                        let fwd: Vec<(PathBuf, String)> = pairs
+                                            .iter()
+                                            .filter_map(|(orig, to)| {
+                                                let name = to.file_name()?.to_str()?.to_string();
+                                                Some((orig.clone(), name))
+                                            })
+                                            .collect();
+                                        match execute_batch_rename(&fs, &fwd) {
+                                            Ok(done) => renamed_pairs = done,
+                                            Err(e) => err = Some(e),
+                                        }
+                                    }
+                                    UndoAction::Move { pairs } => {
+                                        for (orig, moved) in pairs {
+                                            if let Some(dst_parent) = moved.parent() {
+                                                if let Err(e) =
+                                                    fs.move_items(std::slice::from_ref(orig), dst_parent)
+                                                {
+                                                    err = Some(e.to_string());
+                                                    break;
+                                                }
+                                                renamed_pairs.push((orig.clone(), moved.clone()));
+                                            }
+                                        }
+                                    }
+                                    UndoAction::CreateFolder { path } => {
+                                        if let Err(e) = std::fs::create_dir_all(path) {
+                                            err = Some(e.to_string());
+                                        }
+                                    }
+                                    UndoAction::Duplicate { pairs } => {
+                                        for (src, dst) in pairs {
+                                            if let Err(e) = duplicate_single_path(src, dst) {
+                                                err = Some(e.to_string());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                let (undo_after_redo, status_notice, error_notice) = match err {
+                                    None => (
+                                        Some(action),
+                                        Some(fill(finder_strings().redid_action, &[&label])),
+                                        None,
+                                    ),
+                                    Some(e) => (None, None, Some(e)),
+                                };
+                                let _ = tx_worker.send(WorkerMsg::MutationDone {
+                                    renamed_pairs,
+                                    created_folder: None,
+                                    undo_record: None,
+                                    redo_record: None,
+                                    undo_after_redo,
+                                    status_notice,
+                                    error_notice,
                                 });
                                 wake.wake();
                             }
                             FsJob::CopyItems { sources, dst_dir } => {
-                                let notice = fs
+                                let error_notice = fs
                                     .copy_items(&sources, &dst_dir)
                                     .err()
                                     .map(|e| fill(finder_strings().copy_failed, &[&e]));
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
-                                    renamed: None,
+                                    renamed_pairs: Vec::new(),
                                     created_folder: None,
-                                    notice,
+                                    undo_record: None,
+                                    redo_record: None,
+                                    undo_after_redo: None,
+                                    status_notice: None,
+                                    error_notice,
                                 });
                                 wake.wake();
                             }
                             FsJob::MoveItems { sources, dst_dir } => {
-                                let notice = fs
-                                    .move_items(&sources, &dst_dir)
-                                    .err()
-                                    .map(|e| fill(finder_strings().move_failed, &[&e]));
+                                let planned_pairs: Vec<(PathBuf, PathBuf)> = sources
+                                    .iter()
+                                    .filter_map(|s| {
+                                        let name = s.file_name()?;
+                                        Some((s.clone(), dst_dir.join(name)))
+                                    })
+                                    .collect();
+                                let res = fs.move_items(&sources, &dst_dir);
+                                let (renamed_pairs, undo_record, error_notice) = match res {
+                                    Ok(()) => (
+                                        planned_pairs.clone(),
+                                        (!planned_pairs.is_empty())
+                                            .then_some(UndoAction::Move { pairs: planned_pairs }),
+                                        None,
+                                    ),
+                                    Err(e) => (
+                                        Vec::new(),
+                                        None,
+                                        Some(fill(finder_strings().move_failed, &[&e])),
+                                    ),
+                                };
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
-                                    renamed: None,
+                                    renamed_pairs,
                                     created_folder: None,
-                                    notice,
+                                    undo_record,
+                                    redo_record: None,
+                                    undo_after_redo: None,
+                                    status_notice: None,
+                                    error_notice,
                                 });
                                 wake.wake();
                             }
                             FsJob::TrashItems { paths } => {
-                                let notice = fs
+                                let error_notice = fs
                                     .trash_items(&paths)
                                     .err()
                                     .map(|e| fill(finder_strings().trash_failed, &[&e]));
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
-                                    renamed: None,
+                                    renamed_pairs: Vec::new(),
                                     created_folder: None,
-                                    notice,
+                                    undo_record: None,
+                                    redo_record: None,
+                                    undo_after_redo: None,
+                                    status_notice: None,
+                                    error_notice,
                                 });
                                 wake.wake();
                             }
                             FsJob::DeletePermanent { paths } => {
-                                let notice = fs
+                                let error_notice = fs
                                     .delete_permanent(&paths)
                                     .err()
                                     .map(|e| fill(finder_strings().delete_failed, &[&e]));
                                 let _ = tx_worker.send(WorkerMsg::MutationDone {
-                                    renamed: None,
+                                    renamed_pairs: Vec::new(),
                                     created_folder: None,
-                                    notice,
+                                    undo_record: None,
+                                    redo_record: None,
+                                    undo_after_redo: None,
+                                    status_notice: None,
+                                    error_notice,
                                 });
                                 wake.wake();
                             }
@@ -1220,6 +1558,21 @@ mod windows_finder {
                     FinderEffect::RenamePath { from, new_name } => {
                         let _ = self.fs_tx.send(FsJob::Rename { from, new_name });
                     }
+                    FinderEffect::BatchRename { pairs } => {
+                        let _ = self.fs_tx.send(FsJob::BatchRename { pairs });
+                    }
+                    FinderEffect::DuplicateItems { sources } => {
+                        let copy_word = finder_strings().duplicate_suffix.to_string();
+                        let _ = self
+                            .fs_tx
+                            .send(FsJob::DuplicateItems { sources, copy_word });
+                    }
+                    FinderEffect::PerformUndo(action) => {
+                        let _ = self.fs_tx.send(FsJob::ExecuteUndo { action });
+                    }
+                    FinderEffect::PerformRedo(action) => {
+                        let _ = self.fs_tx.send(FsJob::ExecuteRedo { action });
+                    }
                     FinderEffect::CopyToClipboard(paths) => {
                         let _ = self.fs.clipboard_set_files(&paths, false);
                     }
@@ -1410,6 +1763,7 @@ mod windows_finder {
             let spec = FinderMenuSpec {
                 is_item_menu,
                 is_single_item,
+                selected_count: target_paths.len(),
                 is_toolbar_tags_only,
                 is_toolbar_more_only,
                 is_path_bar_menu,
@@ -1418,6 +1772,18 @@ mod windows_finder {
                 show_hidden: self.controller.model.config.show_hidden,
                 show_path_bar: self.controller.model.config.show_path_bar,
                 folders_first: self.controller.model.config.folders_first,
+                undo_label: self
+                    .controller
+                    .model
+                    .undo_stack
+                    .peek_undo_label()
+                    .map(str::to_string),
+                redo_label: self
+                    .controller
+                    .model
+                    .undo_stack
+                    .peek_redo_label()
+                    .map(str::to_string),
                 glass_dark_mode: self.glass_dark_mode,
                 glass_appearance: if self.glass_follows_dock {
                     self.config_path.parent().and_then(load_global_dock_glass)
@@ -1519,6 +1885,13 @@ mod windows_finder {
                         effects.push(FinderEffect::CopyToClipboard(target_paths));
                     }
                 }
+                FinderMenuAction::Duplicate => {
+                    if !target_paths.is_empty() {
+                        effects.push(FinderEffect::DuplicateItems {
+                            sources: target_paths,
+                        });
+                    }
+                }
                 FinderMenuAction::Paste => {
                     if let Some(dst_dir) = self.controller.current_writable_dir() {
                         effects.push(FinderEffect::PasteFromClipboard { dst_dir });
@@ -1526,6 +1899,15 @@ mod windows_finder {
                 }
                 FinderMenuAction::Rename => {
                     self.controller.start_inline_rename();
+                }
+                FinderMenuAction::BatchRename => {
+                    self.controller.start_batch_rename();
+                }
+                FinderMenuAction::Undo => {
+                    self.controller.request_undo(&mut effects);
+                }
+                FinderMenuAction::Redo => {
+                    self.controller.request_redo(&mut effects);
                 }
                 FinderMenuAction::Trash => {
                     if !target_paths.is_empty() {
@@ -1802,22 +2184,41 @@ mod windows_finder {
                         self.queue_visible_icons(true);
                     }
                     WorkerMsg::MutationDone {
-                        renamed,
+                        renamed_pairs,
                         created_folder,
-                        notice,
+                        undo_record,
+                        redo_record,
+                        undo_after_redo,
+                        status_notice,
+                        error_notice,
                     } => {
-                        if let Some((from, to)) = renamed {
-                            self.controller.model.tag_store.update_path(&from, &to);
+                        if !renamed_pairs.is_empty() {
+                            for (from, to) in &renamed_pairs {
+                                self.controller.model.tag_store.update_path(from, to);
+                            }
                             self.save_tags();
+                        }
+                        if let Some(action) = undo_record {
+                            self.controller.model.undo_stack.push(action);
+                        }
+                        if let Some(action) = redo_record {
+                            self.controller.model.undo_stack.push_redo(action);
+                        }
+                        if let Some(action) = undo_after_redo {
+                            self.controller.model.undo_stack.push_undo_after_redo(action);
                         }
                         if let Some(new_dir) = created_folder {
                             self.pending_select_and_rename = Some(new_dir);
                         }
-                        if let Some(msg) = notice {
+                        if let Some(msg) = error_notice {
                             self.controller.model.active_tab_mut().status_notice = Some(msg);
                             self.controller.mark_dirty(DirtyRegion::STATUS);
                         } else {
                             self.controller.reload_active_tab(&mut reload_effects);
+                            if let Some(msg) = status_notice {
+                                self.controller.model.active_tab_mut().status_notice = Some(msg);
+                                self.controller.mark_dirty(DirtyRegion::STATUS);
+                            }
                         }
                     }
                     WorkerMsg::IconReady { key, bitmap } => {

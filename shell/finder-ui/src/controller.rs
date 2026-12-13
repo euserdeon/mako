@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use finder_core::{
-    DragState, DriveConnectionState, DropTarget, FileEntry, FinderLocation, FinderModel,
-    GoToFolderState, QuickLookContent, QuickLookState, RenameState, TagColor, ViewMode,
-    path_breadcrumbs,
+    BatchRenameField, BatchRenameState, DragState, DriveConnectionState, DropTarget, FileEntry,
+    FinderLocation, FinderModel, GoToFolderState, QuickLookContent, QuickLookState, RenameState,
+    TagColor, UndoAction, ViewMode, path_breadcrumbs,
 };
 use mako_chrome::{
     ChromeAction, ChromeAnimation, ChromeHitTarget, WindowCapabilities, WindowChromeState,
@@ -190,6 +190,14 @@ pub enum FinderEffect {
         from: PathBuf,
         new_name: String,
     },
+    BatchRename {
+        pairs: Vec<(PathBuf, String)>,
+    },
+    DuplicateItems {
+        sources: Vec<PathBuf>,
+    },
+    PerformUndo(UndoAction),
+    PerformRedo(UndoAction),
     CopyToClipboard(Vec<PathBuf>),
     CutToClipboard(Vec<PathBuf>),
     PasteFromClipboard {
@@ -718,7 +726,10 @@ impl FinderController {
             FinderHitTarget::SidebarResizeHandle
             | FinderHitTarget::ListColumnDivider(_)
             | FinderHitTarget::MillerColumnDivider(_) => CursorShape::ResizeEw,
-            FinderHitTarget::ToolbarSearch | FinderHitTarget::GoToFolderInput => CursorShape::Text,
+            FinderHitTarget::ToolbarSearch
+            | FinderHitTarget::GoToFolderInput
+            | FinderHitTarget::BatchRenamePrimaryInput
+            | FinderHitTarget::BatchRenameSecondaryInput => CursorShape::Text,
             _ => CursorShape::Arrow,
         };
 
@@ -814,6 +825,38 @@ impl FinderController {
 
         // Left button
         match hit {
+            FinderHitTarget::BatchRenameScrim | FinderHitTarget::BatchRenameCancel => {
+                self.close_batch_rename();
+            }
+            FinderHitTarget::BatchRenameConfirm => {
+                self.commit_batch_rename(effects);
+            }
+            FinderHitTarget::BatchRenameMode(mode) => {
+                if let Some(br) = self.model.batch_rename.as_mut() {
+                    br.set_mode(mode);
+                    self.recompute_layout();
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::BatchRenamePosition(pos) => {
+                if let Some(br) = self.model.batch_rename.as_mut() {
+                    br.position = pos;
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::BatchRenamePrimaryInput => {
+                if let Some(br) = self.model.batch_rename.as_mut() {
+                    br.set_active_field(BatchRenameField::Primary);
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::BatchRenameSecondaryInput => {
+                if let Some(br) = self.model.batch_rename.as_mut() {
+                    br.set_active_field(BatchRenameField::Secondary);
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::BatchRenameSheet => {}
             FinderHitTarget::GoToFolderScrim => {
                 self.close_go_to_folder();
             }
@@ -1400,7 +1443,59 @@ impl FinderController {
     }
 
     fn handle_key_down(&mut self, key: KeyCode, mods: Modifiers, effects: &mut Vec<FinderEffect>) {
-        // 0. Go to Folder modal sheet captures keys first
+        // 0a. Batch Rename modal captures keys first
+        if self.model.batch_rename.is_some() {
+            match key {
+                KeyCode::Escape => {
+                    self.close_batch_rename();
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.commit_batch_rename(effects);
+                    return;
+                }
+                KeyCode::Tab => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.toggle_field();
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.backspace();
+                    }
+                }
+                KeyCode::Delete => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.delete_forward();
+                    }
+                }
+                KeyCode::Left => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.move_left();
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.move_right();
+                    }
+                }
+                KeyCode::Home => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.move_home();
+                    }
+                }
+                KeyCode::End => {
+                    if let Some(br) = self.model.batch_rename.as_mut() {
+                        br.move_end();
+                    }
+                }
+                _ => {}
+            }
+            self.mark_dirty(DirtyRegion::FULL);
+            return;
+        }
+
+        // 0b. Go to Folder modal sheet captures keys next
         if self.model.go_to_folder.is_some() {
             let mut query_completions = false;
             match key {
@@ -1655,6 +1750,22 @@ impl FinderController {
                     self.copy_selected_paths_as_text(effects);
                     return;
                 }
+                KeyCode::Char('z') | KeyCode::Char('Z') if mods.shift => {
+                    self.request_redo(effects);
+                    return;
+                }
+                KeyCode::Char('z') | KeyCode::Char('Z') => {
+                    self.request_undo(effects);
+                    return;
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.request_redo(effects);
+                    return;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.duplicate_selected(effects);
+                    return;
+                }
                 KeyCode::Char('f') | KeyCode::Char('F') => {
                     self.model.active_tab_mut().search_active = true;
                     self.recompute_layout();
@@ -1773,7 +1884,13 @@ impl FinderController {
                 }
             }
             KeyCode::F2 => {
-                self.start_inline_rename();
+                if self.model.config.view_mode != ViewMode::Columns
+                    && self.model.active_tab().selection.len() >= 2
+                {
+                    self.start_batch_rename();
+                } else {
+                    self.start_inline_rename();
+                }
             }
             KeyCode::F5 => {
                 self.reload_active_tab(effects);
@@ -1871,6 +1988,11 @@ impl FinderController {
 
     fn handle_char_input(&mut self, ch: char, effects: &mut Vec<FinderEffect>) {
         if ch.is_control() {
+            return;
+        }
+        if let Some(ref mut br) = self.model.batch_rename {
+            br.insert_char(ch);
+            self.mark_dirty(DirtyRegion::FULL);
             return;
         }
         if let Some(ref mut gtf) = self.model.go_to_folder {
@@ -2117,6 +2239,76 @@ impl FinderController {
         {
             self.model.rename = Some(RenameState::for_entry(vis_idx, &entry));
             self.mark_dirty(DirtyRegion::CONTENT);
+        }
+    }
+
+    pub fn start_batch_rename(&mut self) {
+        let selected = self.model.active_tab().selected_entries();
+        if let Some(state) = BatchRenameState::from_entries(&selected) {
+            self.model.rename = None;
+            self.model.quick_look = None;
+            self.model.go_to_folder = None;
+            self.model.batch_rename = Some(state);
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    pub fn close_batch_rename(&mut self) {
+        if self.model.batch_rename.take().is_some() {
+            self.hovered = FinderHitTarget::None;
+            self.pressed = FinderHitTarget::None;
+            self.cursor_shape = CursorShape::Arrow;
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
+        }
+    }
+
+    pub fn commit_batch_rename(&mut self, effects: &mut Vec<FinderEffect>) {
+        let Some(ref br) = self.model.batch_rename else {
+            return;
+        };
+        let plan = br.plan();
+        if !plan.can_apply() {
+            return;
+        }
+        let pairs: Vec<(PathBuf, String)> = plan
+            .pairs
+            .into_iter()
+            .filter(|(p, new_name)| {
+                p.file_name().and_then(|n| n.to_str()) != Some(new_name.as_str())
+            })
+            .collect();
+        self.close_batch_rename();
+        if !pairs.is_empty() {
+            effects.push(FinderEffect::BatchRename { pairs });
+        }
+    }
+
+    pub fn duplicate_selected(&mut self, effects: &mut Vec<FinderEffect>) {
+        let paths = self.selected_paths_for_active_view();
+        if !paths.is_empty() {
+            effects.push(FinderEffect::DuplicateItems { sources: paths });
+        }
+    }
+
+    pub fn request_undo(&mut self, effects: &mut Vec<FinderEffect>) {
+        if let Some(action) = self.model.undo_stack.pop_undo() {
+            effects.push(FinderEffect::PerformUndo(action));
+        } else {
+            self.model.active_tab_mut().status_notice =
+                Some(finder_strings().nothing_to_undo.to_string());
+            self.mark_dirty(DirtyRegion::STATUS);
+        }
+    }
+
+    pub fn request_redo(&mut self, effects: &mut Vec<FinderEffect>) {
+        if let Some(action) = self.model.undo_stack.pop_redo() {
+            effects.push(FinderEffect::PerformRedo(action));
+        } else {
+            self.model.active_tab_mut().status_notice =
+                Some(finder_strings().nothing_to_redo.to_string());
+            self.mark_dirty(DirtyRegion::STATUS);
         }
     }
 
@@ -2409,7 +2601,15 @@ fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
         | FinderHitTarget::GoToFolderGoButton
         | FinderHitTarget::GoToFolderSuggestion(_)
         | FinderHitTarget::GoToFolderSheet
-        | FinderHitTarget::GoToFolderScrim => DirtyRegion::FULL,
+        | FinderHitTarget::GoToFolderScrim
+        | FinderHitTarget::BatchRenameMode(_)
+        | FinderHitTarget::BatchRenamePosition(_)
+        | FinderHitTarget::BatchRenamePrimaryInput
+        | FinderHitTarget::BatchRenameSecondaryInput
+        | FinderHitTarget::BatchRenameCancel
+        | FinderHitTarget::BatchRenameConfirm
+        | FinderHitTarget::BatchRenameSheet
+        | FinderHitTarget::BatchRenameScrim => DirtyRegion::FULL,
         FinderHitTarget::PathBarSegment(_) | FinderHitTarget::PathBarBackground => {
             DirtyRegion::PATH_BAR
         }
@@ -3064,5 +3264,97 @@ mod tests {
             ctrl.model.active_tab().location,
             FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon"))
         );
+    }
+
+    #[test]
+    fn batch_rename_duplicate_and_undo_redo_shortcuts_work() {
+        let mut ctrl = sample_controller();
+        // Select both entries (Documents and readme.md)
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('a'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(ctrl.model.active_tab().selection.len(), 2);
+
+        // Ctrl+D emits DuplicateItems for both
+        let dup_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('d'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(dup_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::DuplicateItems { sources } if sources.len() == 2
+        )));
+
+        // F2 with 2+ selected opens Batch Rename modal (0% GPU at idle)
+        let _ = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::F2,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.batch_rename.is_some());
+        assert!(ctrl.layout.batch_rename.is_some());
+        assert!(!ctrl.is_animating());
+
+        // Click Format mode, type prefix "Doc", Tab to start number, Enter to apply
+        let fmt_btn = ctrl.layout.batch_rename.as_ref().unwrap().mode_format_btn;
+        let _ = ctrl.handle_input(UiInput::PointerDown {
+            x: fmt_btn.center_x(),
+            y: fmt_btn.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        for ch in ['I', 't', 'e', 'm'] {
+            let _ = ctrl.handle_input(UiInput::CharInput(ch));
+        }
+        let apply_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Enter,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.batch_rename.is_none());
+        assert!(apply_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::BatchRename { pairs }
+            if pairs.len() == 2 && pairs[0].1 == "Item 1" && pairs[1].1 == "Item 2.md"
+        )));
+
+        // Ctrl+Z with empty stack sets status notice; with action emits PerformUndo
+        let empty_undo = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('z'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(empty_undo.is_empty());
+        assert!(ctrl.model.active_tab().status_notice.is_some());
+
+        let act = UndoAction::CreateFolder {
+            path: PathBuf::from(r"C:\Users\Deon\Test"),
+        };
+        ctrl.model.undo_stack.push(act.clone());
+        let undo_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('z'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(undo_eff.contains(&FinderEffect::PerformUndo(act.clone())));
+
+        ctrl.model.undo_stack.push_redo(act.clone());
+        let redo_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('y'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        assert!(redo_eff.contains(&FinderEffect::PerformRedo(act)));
     }
 }

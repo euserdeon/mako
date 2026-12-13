@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
-use shell_core::i18n::{active_language, finder_strings, ui_strings};
+use shell_core::i18n::{active_language, fill, finder_strings, ui_strings};
 use shell_core::{Appearance, DockTheme, DockThemeMode, ScreenRect};
 use shell_ports::PortError;
 
@@ -116,8 +116,12 @@ pub enum FinderMenuAction {
     Cut,
     Copy,
     CopyPath,
+    Duplicate,
     Paste,
     Rename,
+    BatchRename,
+    Undo,
+    Redo,
     Trash,
     DeletePermanent,
     OpenInTerminal,
@@ -136,6 +140,7 @@ pub enum FinderMenuAction {
 pub struct FinderMenuSpec {
     pub is_item_menu: bool,
     pub is_single_item: bool,
+    pub selected_count: usize,
     pub is_toolbar_tags_only: bool,
     pub is_toolbar_more_only: bool,
     pub is_path_bar_menu: bool,
@@ -144,6 +149,8 @@ pub struct FinderMenuSpec {
     pub show_hidden: bool,
     pub show_path_bar: bool,
     pub folders_first: bool,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
     pub glass_dark_mode: bool,
     /// The Dock's whole glass settings and whether Windows is dark, read as the menu opens, so
     /// Finder's menus wear the same glass as the Dock's; `None` keeps `glass_dark_mode` alone.
@@ -384,6 +391,10 @@ impl PendingFinderMenu {
         const ID_GO_TO_FOLDER: u32 = 118;
         const ID_OPEN_NEW_TAB: u32 = 119;
         const ID_COPY_PATH: u32 = 120;
+        const ID_DUPLICATE: u32 = 121;
+        const ID_BATCH_RENAME: u32 = 122;
+        const ID_UNDO: u32 = 123;
+        const ID_REDO: u32 = 124;
         const ID_TAG_BASE: u32 = 200;
 
         let t = finder_strings();
@@ -476,6 +487,15 @@ impl PendingFinderMenu {
                     false,
                 ));
             }
+            if spec.undo_label.is_some() || spec.redo_label.is_some() {
+                entries.push(GlassMenuEntry::Separator);
+                if let Some(ref lbl) = spec.undo_label {
+                    entries.push(item(ID_UNDO, lbl, GlassMenuIcon::Rename, Some("Ctrl+Z"), false, false));
+                }
+                if let Some(ref lbl) = spec.redo_label {
+                    entries.push(item(ID_REDO, lbl, GlassMenuIcon::Rename, Some("Ctrl+Y"), false, false));
+                }
+            }
             entries.push(GlassMenuEntry::Separator);
             entries.push(item(
                 ID_PATH_BAR,
@@ -541,11 +561,29 @@ impl PendingFinderMenu {
                 false,
                 false,
             ));
+            entries.push(item(
+                ID_DUPLICATE,
+                t.duplicate,
+                GlassMenuIcon::Copy,
+                Some("Ctrl+D"),
+                false,
+                false,
+            ));
             if spec.can_paste {
                 entries.push(item(ID_PASTE, t.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
             }
             if spec.is_single_item {
                 entries.push(item(ID_RENAME, t.rename, GlassMenuIcon::Rename, Some("F2"), false, false));
+            } else if spec.selected_count >= 2 {
+                let lbl = fill(t.batch_rename_menu, &[&spec.selected_count]);
+                entries.push(item(
+                    ID_BATCH_RENAME,
+                    &lbl,
+                    GlassMenuIcon::Rename,
+                    Some("F2"),
+                    false,
+                    false,
+                ));
             }
             entries.push(GlassMenuEntry::Separator);
             entries.push(GlassMenuEntry::Submenu {
@@ -610,6 +648,12 @@ impl PendingFinderMenu {
             }
             if spec.can_paste {
                 entries.push(item(ID_PASTE, t.paste, GlassMenuIcon::Paste, Some("Ctrl+V"), false, false));
+            }
+            if let Some(ref lbl) = spec.undo_label {
+                entries.push(item(ID_UNDO, lbl, GlassMenuIcon::Rename, Some("Ctrl+Z"), false, false));
+            }
+            if let Some(ref lbl) = spec.redo_label {
+                entries.push(item(ID_REDO, lbl, GlassMenuIcon::Rename, Some("Ctrl+Y"), false, false));
             }
             if !entries.is_empty() {
                 entries.push(GlassMenuEntry::Separator);
@@ -677,8 +721,12 @@ impl PendingFinderMenu {
             ID_CUT => Some(FinderMenuAction::Cut),
             ID_COPY => Some(FinderMenuAction::Copy),
             ID_COPY_PATH => Some(FinderMenuAction::CopyPath),
+            ID_DUPLICATE => Some(FinderMenuAction::Duplicate),
             ID_PASTE => Some(FinderMenuAction::Paste),
             ID_RENAME => Some(FinderMenuAction::Rename),
+            ID_BATCH_RENAME => Some(FinderMenuAction::BatchRename),
+            ID_UNDO => Some(FinderMenuAction::Undo),
+            ID_REDO => Some(FinderMenuAction::Redo),
             ID_TRASH => Some(FinderMenuAction::Trash),
             ID_DELETE_PERM => Some(FinderMenuAction::DeletePermanent),
             ID_TERMINAL => Some(FinderMenuAction::OpenInTerminal),

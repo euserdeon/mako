@@ -16,6 +16,7 @@ use crate::model::{
 use crate::sort::sort_entries;
 use crate::tags::{TagColor, TagStore};
 use crate::theme::{FinderTheme, FinderThemeMode};
+use crate::undo::{BatchRenameState, UndoStack};
 
 /// Multi-selection state supporting single-click, Ctrl-toggle, Shift-range, and Ctrl+A.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1052,7 +1053,9 @@ pub struct FinderModel {
     /// Per-drive live connection status keyed by normalized uppercase root (e.g. `"P:\\"`).
     pub drive_states: HashMap<String, DriveConnectionState>,
     pub tag_store: TagStore,
+    pub undo_stack: UndoStack,
     pub rename: Option<RenameState>,
+    pub batch_rename: Option<BatchRenameState>,
     pub quick_look: Option<QuickLookState>,
     pub go_to_folder: Option<GoToFolderState>,
     pub drag: Option<DragState>,
@@ -1084,7 +1087,9 @@ impl FinderModel {
             drives: Vec::new(),
             drive_states: HashMap::new(),
             tag_store,
+            undo_stack: UndoStack::new(),
             rename: None,
+            batch_rename: None,
             quick_look: None,
             go_to_folder: None,
             drag: None,

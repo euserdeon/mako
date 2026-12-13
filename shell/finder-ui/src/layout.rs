@@ -1,6 +1,8 @@
 //! Responsive pixel-accurate macOS Tahoe Finder layout and viewport virtualization.
 
-use finder_core::{FinderModel, SortColumn, ViewMode, path_breadcrumbs};
+use finder_core::{
+    BatchRenameMode, FinderModel, SortColumn, ViewMode, path_breadcrumbs,
+};
 pub use mako_chrome::TrafficLightsLayout;
 use mako_chrome::{ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics, WindowCapabilities};
 use shell_ui::RectF;
@@ -131,6 +133,26 @@ pub struct GoToFolderLayout {
     pub hint_rect: RectF,
 }
 
+#[derive(Debug, Clone)]
+pub struct BatchRenameLayout {
+    pub sheet_rect: RectF,
+    pub title_rect: RectF,
+    pub mode_track: RectF,
+    pub mode_replace_btn: RectF,
+    pub mode_add_btn: RectF,
+    pub mode_format_btn: RectF,
+    pub primary_label_rect: RectF,
+    pub primary_input_rect: RectF,
+    pub secondary_label_rect: Option<RectF>,
+    pub secondary_input_rect: Option<RectF>,
+    pub pos_track: Option<RectF>,
+    pub pos_before_btn: Option<RectF>,
+    pub pos_after_btn: Option<RectF>,
+    pub preview_rect: RectF,
+    pub cancel_btn: RectF,
+    pub confirm_btn: RectF,
+}
+
 /// Complete frame layout computed from `FinderModel`, viewport size, DPI scale, and scroll offsets.
 #[derive(Debug, Clone)]
 pub struct FinderLayout {
@@ -182,9 +204,10 @@ pub struct FinderLayout {
     pub scrollbar_track: RectF,
     pub scrollbar_thumb: Option<RectF>,
 
-    // Quick Look & Go to Folder floating modals
+    // Quick Look, Go to Folder & Batch Rename floating modals
     pub quick_look: Option<QuickLookLayout>,
     pub go_to_folder: Option<GoToFolderLayout>,
+    pub batch_rename: Option<BatchRenameLayout>,
 
     // Centered loading / error status card action button (`Cancel` or `Try Again`)
     pub status_card_rect: Option<RectF>,
@@ -803,6 +826,110 @@ impl FinderLayout {
             }
         });
 
+        // 7c. Batch Rename Floating Glass Sheet (`F2` on 2+ selected items)
+        let batch_rename = model.batch_rename.as_ref().map(|br| {
+            let sw = (w * 0.56).clamp(430.0 * s, 560.0 * s).min(w - 40.0 * s).round();
+            let pad = (18.0 * s).round();
+            let title_h = (22.0 * s).round();
+            let mode_h = (28.0 * s).round();
+            let label_h = (16.0 * s).round();
+            let input_h = (30.0 * s).round();
+            let gap = (10.0 * s).round();
+            let preview_h = (22.0 * s).round();
+            let btn_h = (30.0 * s).round();
+            let sh = (pad
+                + title_h
+                + gap
+                + mode_h
+                + gap
+                + label_h
+                + (4.0 * s).round()
+                + input_h
+                + gap
+                + label_h
+                + (4.0 * s).round()
+                + input_h
+                + gap
+                + preview_h
+                + gap
+                + btn_h
+                + pad)
+                .min(h - 40.0 * s)
+                .round();
+            let sx = ((w - sw) * 0.5).round();
+            let sy = ((h - sh) * 0.45).max(16.0 * s).round();
+            let sheet_rect = RectF::new(sx, sy, sw, sh);
+            let inner_x = sx + pad;
+            let inner_w = (sw - pad * 2.0).max(80.0);
+
+            let title_rect = RectF::new(inner_x, sy + pad, inner_w, title_h);
+            let mode_track = RectF::new(inner_x, title_rect.bottom() + gap, inner_w, mode_h);
+            let seg_pad = (2.0 * s).round();
+            let seg_w = ((inner_w - seg_pad * 2.0) / 3.0).floor();
+            let seg_h = (mode_h - seg_pad * 2.0).max(14.0);
+            let mode_replace_btn = RectF::new(mode_track.x + seg_pad, mode_track.y + seg_pad, seg_w, seg_h);
+            let mode_add_btn = RectF::new(mode_replace_btn.right(), mode_track.y + seg_pad, seg_w, seg_h);
+            let mode_format_btn = RectF::new(
+                mode_add_btn.right(),
+                mode_track.y + seg_pad,
+                (mode_track.right() - seg_pad - mode_add_btn.right()).max(24.0),
+                seg_h,
+            );
+
+            let primary_label_rect = RectF::new(inner_x, mode_track.bottom() + gap, inner_w, label_h);
+            let primary_input_rect =
+                RectF::new(inner_x, primary_label_rect.bottom() + (4.0 * s).round(), inner_w, input_h);
+
+            let row2_y = primary_input_rect.bottom() + gap;
+            let (secondary_label_rect, secondary_input_rect, pos_track, pos_before_btn, pos_after_btn) =
+                if br.mode == BatchRenameMode::AddText {
+                    let pt = RectF::new(inner_x, row2_y + label_h + (4.0 * s).round(), inner_w, input_h);
+                    let half = ((inner_w - seg_pad * 2.0) * 0.5).floor();
+                    let ph = (input_h - seg_pad * 2.0).max(14.0);
+                    let before = RectF::new(pt.x + seg_pad, pt.y + seg_pad, half, ph);
+                    let after = RectF::new(
+                        before.right(),
+                        pt.y + seg_pad,
+                        (pt.right() - seg_pad - before.right()).max(24.0),
+                        ph,
+                    );
+                    (None, None, Some(pt), Some(before), Some(after))
+                } else {
+                    let lbl = RectF::new(inner_x, row2_y, inner_w, label_h);
+                    let inp = RectF::new(inner_x, lbl.bottom() + (4.0 * s).round(), inner_w, input_h);
+                    (Some(lbl), Some(inp), None, None, None)
+                };
+
+            let row2_bottom = secondary_input_rect
+                .or(pos_track)
+                .map_or(primary_input_rect.bottom(), |r| r.bottom());
+            let preview_rect = RectF::new(inner_x, row2_bottom + gap, inner_w, preview_h);
+            let btn_y = sheet_rect.bottom() - pad - btn_h;
+            let confirm_w = (104.0 * s).round();
+            let cancel_w = (96.0 * s).round();
+            let confirm_btn = RectF::new(inner_x + inner_w - confirm_w, btn_y, confirm_w, btn_h);
+            let cancel_btn = RectF::new(confirm_btn.x - (8.0 * s).round() - cancel_w, btn_y, cancel_w, btn_h);
+
+            BatchRenameLayout {
+                sheet_rect,
+                title_rect,
+                mode_track,
+                mode_replace_btn,
+                mode_add_btn,
+                mode_format_btn,
+                primary_label_rect,
+                primary_input_rect,
+                secondary_label_rect,
+                secondary_input_rect,
+                pos_track,
+                pos_before_btn,
+                pos_after_btn,
+                preview_rect,
+                cancel_btn,
+                confirm_btn,
+            }
+        });
+
         // 8. Centered Loading / Connection Error status card button (`Cancel` or `Try Again`)
         let (status_card_rect, status_action_btn) =
             if active_tab.load_error.is_some() || (active_tab.is_loading && active_tab.visible_len() == 0) {
@@ -867,6 +994,7 @@ impl FinderLayout {
             scrollbar_thumb,
             quick_look,
             go_to_folder,
+            batch_rename,
             status_card_rect,
             status_action_btn,
         }

@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 
 use finder_core::{
-    DriveConnectionState, DropTarget, FileEntry, FinderLocation, LocalDateTime, QuickLookContent,
-    SidebarIconKind, SortColumn, SortOrder, ViewMode, format_bytes_short, format_file_size,
-    format_macos_date, format_status_bar,
+    BatchRenameField, BatchRenameMode, BatchRenamePosition, DriveConnectionState, DropTarget,
+    FileEntry, FinderLocation, LocalDateTime, QuickLookContent, SidebarIconKind, SortColumn,
+    SortOrder, ViewMode, format_bytes_short, format_file_size, format_macos_date,
+    format_status_bar,
 };
 use finder_ui::{DirtyRegion, FinderController, FinderHitTarget};
 use mako_chrome::{ChromeClipRect, TrafficLightRasterCache, render_traffic_lights_animated};
@@ -95,9 +96,10 @@ impl FinderRenderer {
         let s = layout.scale;
         self.icons.ensure_scale(s);
 
-        // Quick Look, Go to Folder, or active Drag overlays require a clean full pass for accurate compositing.
+        // Quick Look, Go to Folder, Batch Rename, or active Drag overlays require a clean full pass.
         let effective_dirty = if model.quick_look.is_some()
             || model.go_to_folder.is_some()
+            || model.batch_rename.is_some()
             || model.drag.as_ref().is_some_and(|d| d.active)
             || dirty == DirtyRegion::FULL
         {
@@ -132,6 +134,9 @@ impl FinderRenderer {
             }
             if model.go_to_folder.is_some() {
                 self.render_go_to_folder(&mut canvas, ctx);
+            }
+            if model.batch_rename.is_some() {
+                self.render_batch_rename(&mut canvas, ctx);
             }
             if let Some(ref drag) = model.drag
                 && drag.active
@@ -1511,6 +1516,272 @@ impl FinderRenderer {
             (11.0 * s).round(),
             theme.text_muted,
         );
+    }
+
+    fn render_batch_rename(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let ctrl = ctx.controller;
+        let Some(ref br_layout) = ctrl.layout.batch_rename else {
+            return;
+        };
+        let Some(ref br) = ctrl.model.batch_rename else {
+            return;
+        };
+        let theme = &ctrl.model.theme;
+        let tokens = Self::tokens_for(&ctrl.model);
+        let s = ctrl.layout.scale;
+        let t = finder_strings();
+        let plan = br.plan();
+
+        // Scrim & elevated Liquid Glass sheet
+        canvas.fill_rect(
+            RectF::new(0.0, 0.0, ctrl.layout.width, ctrl.layout.height),
+            theme.quicklook_scrim,
+        );
+        let radius = (14.0 * s).round();
+        canvas.draw_rounded_shadow(br_layout.sheet_rect, radius, 18.0 * s, 6.0 * s, 0x78_000000);
+        canvas.fill_rounded_rect(br_layout.sheet_rect, radius, theme.quicklook_bg);
+        canvas.stroke_rounded_rect_specular(
+            br_layout.sheet_rect,
+            radius,
+            theme.quicklook_border,
+            theme.sidebar_border_bottom,
+        );
+
+        // Title ("Rename N Items")
+        let title = fill(t.batch_rename_title, &[&br.entries.len()]);
+        self.text.draw_text_in_rect(
+            canvas,
+            &title,
+            br_layout.title_rect,
+            FontFace::Semibold,
+            (14.0 * s).round(),
+            theme.text_primary,
+        );
+
+        // Mode segmented control (Replace Text | Add Text | Format)
+        let track_r = (8.0 * s).round();
+        canvas.fill_rounded_rect(br_layout.mode_track, track_r, tokens.control);
+        canvas.stroke_rounded_rect_specular(
+            br_layout.mode_track,
+            track_r,
+            tokens.panel_rim,
+            tokens.panel_rim_low,
+        );
+        for (mode, rect, label) in [
+            (BatchRenameMode::ReplaceText, br_layout.mode_replace_btn, t.batch_mode_replace),
+            (BatchRenameMode::AddText, br_layout.mode_add_btn, t.batch_mode_add),
+            (BatchRenameMode::Format, br_layout.mode_format_btn, t.batch_mode_format),
+        ] {
+            let active = br.mode == mode;
+            let hovered = ctrl.hovered == FinderHitTarget::BatchRenameMode(mode);
+            let seg_r = (6.0 * s).round();
+            if active {
+                canvas.fill_rounded_rect(rect, seg_r, tokens.segment);
+                canvas.stroke_rounded_rect_specular(rect, seg_r, tokens.panel_rim, tokens.panel_rim_low);
+            } else if hovered {
+                canvas.fill_rounded_rect(rect, seg_r, tokens.control_hover);
+            }
+            self.text.draw_text_centered(
+                canvas,
+                label,
+                rect,
+                if active { FontFace::Semibold } else { FontFace::Regular },
+                (12.0 * s).round(),
+                if active { theme.text_primary } else { theme.text_secondary },
+            );
+        }
+
+        // Primary label & input
+        let primary_label = match br.mode {
+            BatchRenameMode::ReplaceText => t.batch_find,
+            BatchRenameMode::AddText => t.batch_add_text,
+            BatchRenameMode::Format => t.batch_custom_format,
+        };
+        self.text.draw_text_in_rect(
+            canvas,
+            primary_label,
+            br_layout.primary_label_rect,
+            FontFace::Regular,
+            (11.5 * s).round(),
+            theme.text_secondary,
+        );
+        self.draw_batch_text_input(
+            canvas,
+            br_layout.primary_input_rect,
+            &br.primary,
+            br.active_field == BatchRenameField::Primary,
+            br.cursor_char,
+            theme,
+            &tokens,
+            s,
+        );
+
+        // Secondary input (Replace / Format) OR Position segmented control (AddText)
+        if let (Some(lbl_r), Some(inp_r)) =
+            (br_layout.secondary_label_rect, br_layout.secondary_input_rect)
+        {
+            let sec_label = match br.mode {
+                BatchRenameMode::Format => t.batch_start_at,
+                _ => t.batch_replace_with,
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                sec_label,
+                lbl_r,
+                FontFace::Regular,
+                (11.5 * s).round(),
+                theme.text_secondary,
+            );
+            self.draw_batch_text_input(
+                canvas,
+                inp_r,
+                &br.secondary,
+                br.active_field == BatchRenameField::Secondary,
+                br.cursor_char,
+                theme,
+                &tokens,
+                s,
+            );
+        } else if let (Some(pt), Some(before_r), Some(after_r)) = (
+            br_layout.pos_track,
+            br_layout.pos_before_btn,
+            br_layout.pos_after_btn,
+        ) {
+            canvas.fill_rounded_rect(pt, track_r, tokens.control);
+            canvas.stroke_rounded_rect_specular(pt, track_r, tokens.panel_rim, tokens.panel_rim_low);
+            for (pos, rect, label) in [
+                (BatchRenamePosition::BeforeName, before_r, t.batch_before_name),
+                (BatchRenamePosition::AfterName, after_r, t.batch_after_name),
+            ] {
+                let active = br.position == pos;
+                let hovered = ctrl.hovered == FinderHitTarget::BatchRenamePosition(pos);
+                let seg_r = (6.0 * s).round();
+                if active {
+                    canvas.fill_rounded_rect(rect, seg_r, tokens.segment);
+                    canvas.stroke_rounded_rect_specular(rect, seg_r, tokens.panel_rim, tokens.panel_rim_low);
+                } else if hovered {
+                    canvas.fill_rounded_rect(rect, seg_r, tokens.control_hover);
+                }
+                self.text.draw_text_centered(
+                    canvas,
+                    label,
+                    rect,
+                    if active { FontFace::Semibold } else { FontFace::Regular },
+                    (12.0 * s).round(),
+                    if active { theme.text_primary } else { theme.text_secondary },
+                );
+            }
+        }
+
+        // Live Example Preview or validation warning
+        let (preview_text, preview_color) = if plan.has_conflict {
+            (t.batch_conflict.to_string(), tokens.destructive)
+        } else if plan.has_invalid_name {
+            (t.batch_invalid_name.to_string(), tokens.destructive)
+        } else if plan.changed_count == 0 {
+            (
+                fill(t.batch_example, &[&plan.example_preview]),
+                theme.text_muted,
+            )
+        } else {
+            (
+                fill(t.batch_example, &[&plan.example_preview]),
+                theme.text_secondary,
+            )
+        };
+        self.text.draw_text_in_rect(
+            canvas,
+            &preview_text,
+            br_layout.preview_rect,
+            FontFace::Regular,
+            (12.0 * s).round(),
+            preview_color,
+        );
+
+        // Cancel & Rename buttons
+        let cancel_hovered = ctrl.hovered == FinderHitTarget::BatchRenameCancel;
+        let cancel_pressed = ctrl.pressed == FinderHitTarget::BatchRenameCancel && cancel_hovered;
+        draw_button(
+            canvas,
+            &mut self.text,
+            br_layout.cancel_btn,
+            t.cancel,
+            ButtonVariant::Secondary,
+            ButtonLook {
+                hovered: cancel_hovered,
+                pressed: cancel_pressed,
+                focused: false,
+                disabled: false,
+            },
+            ctrl.model.appearance.glass,
+            &tokens,
+            s,
+        );
+
+        let can_apply = plan.can_apply();
+        let ok_hovered = can_apply && ctrl.hovered == FinderHitTarget::BatchRenameConfirm;
+        let ok_pressed = ok_hovered && ctrl.pressed == FinderHitTarget::BatchRenameConfirm;
+        draw_button(
+            canvas,
+            &mut self.text,
+            br_layout.confirm_btn,
+            t.rename_btn,
+            ButtonVariant::Primary,
+            ButtonLook {
+                hovered: ok_hovered,
+                pressed: ok_pressed,
+                focused: false,
+                disabled: !can_apply,
+            },
+            ctrl.model.appearance.glass,
+            &tokens,
+            s,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_batch_text_input(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        value: &str,
+        focused: bool,
+        cursor_char: usize,
+        theme: &finder_core::FinderTheme,
+        tokens: &ThemeTokens,
+        s: f32,
+    ) {
+        let r = (7.0 * s).round();
+        canvas.fill_rounded_rect(rect, r, tokens.search);
+        if focused {
+            canvas.focus_ring(rect, r, with_alpha(tokens.blue, 0.78), s);
+        }
+        canvas.stroke_rounded_rect_specular(rect, r, tokens.search_rim, tokens.search_rim_low);
+        let pad = (9.0 * s).round();
+        let inner = RectF::new(rect.x + pad, rect.y, (rect.width - pad * 2.0).max(20.0), rect.height);
+        if focused {
+            self.text.draw_editable_text(
+                canvas,
+                value,
+                inner,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                theme.text_primary,
+                None,
+                theme.input_selection_bg,
+                cursor_char,
+                theme.text_primary,
+            );
+        } else {
+            self.text.draw_text_in_rect(
+                canvas,
+                value,
+                inner,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                theme.text_primary,
+            );
+        }
     }
 
     fn render_status_bar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
