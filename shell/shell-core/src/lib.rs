@@ -7,6 +7,7 @@ pub mod display;
 pub mod dock;
 pub mod dock_visibility;
 pub mod error;
+pub mod hud;
 pub mod i18n;
 pub mod menu_bar;
 pub mod policy;
@@ -29,6 +30,10 @@ pub use dock::{
 };
 pub use dock_visibility::{DockHideMode, DockSlide, DockVisibility, VisibilityInput};
 pub use error::CoreError;
+pub use hud::{
+    BRIGHTNESS_STEP_PERCENT, HUD_HOLD_SECONDS, HudPhase, SystemHudEvent, SystemHudKind,
+    SystemHudState, VOLUME_STEP_PERCENT, step_brightness_percent, step_volume_percent,
+};
 pub use i18n::{
     Language, LanguagePreference, UiStrings, active_language, set_active_language, ui_strings,
 };

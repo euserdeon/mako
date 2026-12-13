@@ -188,6 +188,10 @@ pub const SHELL: UiStrings = UiStrings {
     stack_item_count_one: "1 item",
     stack_item_count_many: "{0} itens",
 
+    hud_volume: "Volume",
+    hud_muted: "Mudo",
+    hud_brightness: "Brilho",
+
     tray_title: "Bandeja do Sistema",
     tray_empty: "Nenhum ícone ativo na bandeja",
     tray_empty_hint: "Apps em segundo plano aparecem aqui.",

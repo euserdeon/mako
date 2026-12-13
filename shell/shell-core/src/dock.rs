@@ -83,6 +83,9 @@ pub struct DockConfig {
     /// User-pinned folder Stacks shown in the right-hand section of the Dock before Trash.
     #[serde(default)]
     pub stacks: Vec<PinnedStack>,
+    /// Whether Mako shows its floating Liquid Glass Volume/Mute/Brightness HUD.
+    #[serde(default = "default_true")]
+    pub show_system_hud: bool,
 }
 
 const fn default_true() -> bool {
@@ -176,6 +179,7 @@ impl DockConfig {
             pinned_tray_items: Vec::new(),
             show_trash: true,
             stacks: Vec::new(),
+            show_system_hud: true,
         }
     }
 
@@ -998,6 +1002,7 @@ impl DockModel {
             pinned_tray_items: Vec::new(),
             show_trash: self.show_trash,
             stacks: self.stacks.clone(),
+            show_system_hud: true,
         }
     }
 }
@@ -1560,9 +1565,10 @@ mod tests {
 
     #[test]
     fn stacks_sit_before_trash_persist_deduplicate_reorder_and_default_on_legacy_json() {
-        // Legacy dock.json without `stacks` loads with an empty stack list.
+        // Legacy dock.json without `stacks` or `show_system_hud` loads with defaults.
         let legacy = DockConfig::from_json_str(r#"{"version":7,"pinned":[]}"#).unwrap();
         assert!(legacy.stacks.is_empty());
+        assert!(legacy.show_system_hud);
 
         let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
         let downloads = PinnedStack::from_folder_path(r"C:\Users\Alex\Downloads\").unwrap();
