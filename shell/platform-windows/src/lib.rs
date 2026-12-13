@@ -79,6 +79,8 @@ mod settings_window;
 #[cfg(windows)]
 pub mod single_instance;
 #[cfg(windows)]
+pub mod stack_fs;
+#[cfg(windows)]
 pub mod system_status;
 #[cfg(windows)]
 pub mod system_tray;
@@ -156,13 +158,16 @@ pub use glass_menu::{
     show_glass_context_menu, show_glass_menu, show_glass_menu_with_scrub,
 };
 #[cfg(windows)]
-pub use glass_panels::PanelOutcome;
+pub use glass_panels::{PanelOutcome, show_stack_panel};
 #[cfg(windows)]
 pub use hotkey::{
     EMERGENCY_HOTKEY_ID, EmergencyHotkeyGuard, SPOTLIGHT_HOTKEY_ID, SpotlightHotkeyGuard,
 };
 #[cfg(windows)]
-pub use icons::{TRASH_EMPTY_ICON_KEY, TRASH_FULL_ICON_KEY, Win32IconProvider};
+pub use icons::{
+    STACK_FOLDER_ICON_KEY, STACK_PILE_ICON_KEY, TRASH_EMPTY_ICON_KEY, TRASH_FULL_ICON_KEY,
+    Win32IconProvider,
+};
 #[cfg(windows)]
 pub use live_backdrop::{DxgiLiveBackdrop, DxgiLiveStats, LiveCaptureStatus, WM_APP_LIVE_FRAME};
 #[cfg(windows)]
@@ -190,6 +195,12 @@ pub use recycle_bin::{
 pub use settings::{default_dock_config_path, run_settings_app};
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
+#[cfg(windows)]
+pub use stack_fs::{
+    AsyncStackPreviewBuilder, WM_APP_STACK_CHANGED, WM_APP_STACK_FOLDER_PICKED,
+    WM_APP_STACK_ICON_READY, default_downloads_folder, spawn_drop_paths_into_folder,
+    spawn_pick_stack_folder,
+};
 #[cfg(windows)]
 pub use system_status::{
     SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator, open_shell_target,

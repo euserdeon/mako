@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use shell_core::{DockTheme, DockThemeMode, Language, ScreenRect, TopBarItemId, ui_strings};
+use shell_core::{
+    DockTheme, DockThemeMode, Language, PinnedStack, ScreenRect, StackDisplayAs, StackSortBy,
+    StackViewMode, TopBarItemId, ui_strings,
+};
 use shell_ports::PortError;
 use shell_ui::DRAG_THRESHOLD_PX;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -51,8 +54,10 @@ use crate::dock_capture::CaptureSource;
 use crate::dock_drop::DockDropTargetGuard;
 use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
 use crate::glass_menu::{
-    GlassMenuEntry, GlassMenuIcon, WM_APP_DISMISS_POPUP, show_glass_context_menu_with_capture,
+    GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, WM_APP_DISMISS_POPUP,
+    show_glass_context_menu_with_capture,
 };
+use crate::glass_panels::{PanelOutcome, show_stack_panel};
 use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
 use crate::icons::WM_APP_ICON_READY;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
@@ -126,6 +131,7 @@ pub enum DockWindowEvent {
         local_x: f32,
         local_y: f32,
         has_files: bool,
+        has_dirs: bool,
     },
     /// An external OLE file drag left the Dock without dropping.
     ExternalDragLeave,
@@ -134,6 +140,19 @@ pub enum DockWindowEvent {
         local_x: f32,
         local_y: f32,
         paths: Vec<PathBuf>,
+        copy: bool,
+    },
+    /// Off-thread Stack composite preview icon finished rendering.
+    StackIconReady,
+    /// Native Windows folder picker returned a folder to pin as a Stack.
+    StackFolderPicked,
+    /// Files were moved/copied into a Stack folder so its preview can refresh.
+    StackChanged,
+    /// Modal Liquid Glass Stack popover finished with an outcome (and optional live view change).
+    StackPanelFinished {
+        stack_id: String,
+        outcome: PanelOutcome,
+        view_mode_changed: Option<StackViewMode>,
     },
     RightClick {
         local_x: f32,
@@ -228,6 +247,12 @@ pub enum ContextMenuAction {
     CloseWindow,
     OpenTrash,
     EmptyTrash,
+    StackSort(StackSortBy),
+    StackDisplay(StackDisplayAs),
+    StackView(StackViewMode),
+    StackOpenInFinder,
+    StackRemove,
+    AddFolderToDock,
     ToggleTheme,
     OpenSettings,
     ToggleReplaceTaskbar,
@@ -236,14 +261,28 @@ pub enum ContextMenuAction {
 }
 
 /// Current state passed to `show_context_menu` for checkmarks and item actions.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ContextMenuState {
     pub item_state: Option<(bool, bool)>,
     /// `Some(is_full)` when right-clicked on the Dock's Trash icon.
     pub trash_state: Option<bool>,
+    /// `Some(stack)` when right-clicked on a pinned Stack utility icon.
+    pub stack_state: Option<PinnedStack>,
     pub replace_taskbar: bool,
     pub autostart_enabled: bool,
     pub lang: Language,
+}
+
+struct PendingStackPopup {
+    anchor: (i32, i32),
+    monitor_rect: ScreenRect,
+    theme: DockTheme,
+    dpi_scale: f32,
+    stack: PinnedStack,
+    lang: Language,
+    dcomp_ctx: Option<Rc<DCompContext>>,
+    capture_source: Option<CaptureSource>,
+    asked_at: Instant,
 }
 
 struct PendingContextMenu {
@@ -287,8 +326,15 @@ pub trait DockWindowHandler {
     fn can_drag_target(&self, _local_x: f32, _local_y: f32) -> bool {
         true
     }
-    /// Whether an external OLE drag carrying files (`has_files`) can drop at `(local_x, local_y)`.
-    fn accepts_external_drop(&self, _local_x: f32, _local_y: f32, _has_files: bool) -> bool {
+    /// Whether an external OLE drag carrying files (`has_files`) / folders (`has_dirs`) can drop at
+    /// `(local_x, local_y)`.
+    fn accepts_external_drop(
+        &self,
+        _local_x: f32,
+        _local_y: f32,
+        _has_files: bool,
+        _has_dirs: bool,
+    ) -> bool {
         false
     }
     fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent);
@@ -785,6 +831,8 @@ pub struct LayeredDockWindow {
     saved_thread_priority: Option<i32>,
     tracking_mouse_leave: bool,
     pending_context_menu: Option<PendingContextMenu>,
+    pending_stack_popup: Option<PendingStackPopup>,
+    active_stack_popup_id: Option<String>,
     menu_theme_update: Option<Rc<RefCell<Option<DockTheme>>>>,
     context_menu_open: bool,
     pending_top_bar_modal: bool,
@@ -971,6 +1019,8 @@ impl LayeredDockWindow {
             saved_thread_priority: None,
             tracking_mouse_leave: false,
             pending_context_menu: None,
+            pending_stack_popup: None,
+            active_stack_popup_id: None,
             menu_theme_update: None,
             context_menu_open: false,
             pending_top_bar_modal: false,
@@ -1510,6 +1560,52 @@ impl LayeredDockWindow {
             .filter(|menu| context_menu_still_wanted(menu.asked_at, Instant::now()))
     }
 
+    /// Queues a Liquid Glass Stack popover floating cleanly above `(anchor_x, anchor_top_y)`.
+    /// Clicking the already-open Stack dismisses it cleanly instead of re-opening.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_stack_popup(
+        &mut self,
+        anchor_x: i32,
+        anchor_top_y: i32,
+        monitor_rect: ScreenRect,
+        theme: &DockTheme,
+        dpi_scale: f32,
+        stack: PinnedStack,
+        lang: Language,
+    ) -> bool {
+        if self.context_menu_open {
+            let same_stack = self
+                .active_stack_popup_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&stack.id));
+            self.dismiss_popup(same_stack);
+            if same_stack {
+                return false;
+            }
+        }
+        self.pending_stack_popup = Some(PendingStackPopup {
+            anchor: (anchor_x, anchor_top_y),
+            monitor_rect,
+            theme: theme.clone(),
+            dpi_scale,
+            stack,
+            lang,
+            dcomp_ctx: self.dcomp_ctx.clone(),
+            capture_source: self
+                .gpu_glass
+                .as_deref()
+                .and_then(GpuDockGlass::capture_source),
+            asked_at: Instant::now(),
+        });
+        true
+    }
+
+    fn take_stack_popup(&mut self) -> Option<PendingStackPopup> {
+        self.pending_stack_popup
+            .take()
+            .filter(|popup| context_menu_still_wanted(popup.asked_at, Instant::now()))
+    }
+
     pub fn set_context_menu_theme(&mut self, theme: &DockTheme) {
         if let Some(menu) = &mut self.pending_context_menu {
             menu.theme = theme.clone();
@@ -1565,6 +1661,53 @@ impl LayeredDockWindow {
                     if let Some(action) = action {
                         handler.on_event(window, DockWindowEvent::ContextMenuSelected(action));
                     }
+                    continue;
+                }
+                let pending_stack = ctx.borrow_mut().window.take_stack_popup();
+                if let Some(popup) = pending_stack {
+                    let stack_id = popup.stack.id.clone();
+                    {
+                        let mut context = ctx.borrow_mut();
+                        context.window.context_menu_open = true;
+                        context.window.active_stack_popup_id = Some(stack_id.clone());
+                        context.window.refresh_pacer();
+                    }
+                    let view_override = RefCell::new(None);
+                    let backdrop = GlassBackdropContext {
+                        dcomp_ctx: popup.dcomp_ctx.as_deref(),
+                        capture_source: popup.capture_source.as_ref(),
+                        host_backdrop: None,
+                        liquid_droplet: true,
+                        dock_material: true,
+                        hands_back_foreground: false,
+                        instant_open: false,
+                    };
+                    let outcome = show_stack_panel(
+                        popup.anchor,
+                        popup.monitor_rect,
+                        &popup.theme,
+                        popup.dpi_scale,
+                        popup.stack,
+                        popup.lang,
+                        backdrop,
+                        &|mode| {
+                            *view_override.borrow_mut() = Some(mode);
+                        },
+                    );
+                    let view_mode_changed = view_override.into_inner();
+                    let mut context = ctx.borrow_mut();
+                    let WndProcContext { window, handler } = &mut *context;
+                    window.context_menu_open = false;
+                    window.active_stack_popup_id = None;
+                    window.refresh_pacer();
+                    handler.on_event(
+                        window,
+                        DockWindowEvent::StackPanelFinished {
+                            stack_id,
+                            outcome,
+                            view_mode_changed,
+                        },
+                    );
                     continue;
                 }
                 let modal_job = {
@@ -1625,10 +1768,140 @@ impl PendingContextMenu {
         const CMD_SETTINGS: u32 = 1010;
         const CMD_OPEN_TRASH: u32 = 1011;
         const CMD_EMPTY_TRASH: u32 = 1012;
+        const CMD_ADD_FOLDER: u32 = 1013;
+        const CMD_STACK_SORT_NAME: u32 = 1020;
+        const CMD_STACK_SORT_MODIFIED: u32 = 1021;
+        const CMD_STACK_SORT_CREATED: u32 = 1022;
+        const CMD_STACK_SORT_KIND: u32 = 1023;
+        const CMD_STACK_DISPLAY_FOLDER: u32 = 1030;
+        const CMD_STACK_DISPLAY_STACK: u32 = 1031;
+        const CMD_STACK_VIEW_AUTO: u32 = 1040;
+        const CMD_STACK_VIEW_FAN: u32 = 1041;
+        const CMD_STACK_VIEW_GRID: u32 = 1042;
+        const CMD_STACK_VIEW_LIST: u32 = 1043;
+        const CMD_STACK_OPEN_FINDER: u32 = 1050;
+        const CMD_STACK_REMOVE: u32 = 1051;
         let s = ui_strings(state.lang);
 
-        let mut entries = Vec::with_capacity(12);
-        if let Some(is_full) = state.trash_state {
+        let mut entries = Vec::with_capacity(14);
+        if let Some(stack) = state.stack_state {
+            entries.push(GlassMenuEntry::Submenu {
+                label: s.stack_sort_by.to_string(),
+                icon: GlassMenuIcon::ViewList,
+                items: vec![
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_SORT_NAME,
+                        label: s.stack_sort_name.to_string(),
+                        icon: GlassMenuIcon::None,
+                        shortcut_text: None,
+                        checked: stack.sort_by == StackSortBy::Name,
+                        destructive: false,
+                    },
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_SORT_MODIFIED,
+                        label: s.stack_sort_date_modified.to_string(),
+                        icon: GlassMenuIcon::None,
+                        shortcut_text: None,
+                        checked: stack.sort_by == StackSortBy::DateModified,
+                        destructive: false,
+                    },
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_SORT_CREATED,
+                        label: s.stack_sort_date_created.to_string(),
+                        icon: GlassMenuIcon::None,
+                        shortcut_text: None,
+                        checked: stack.sort_by == StackSortBy::DateCreated,
+                        destructive: false,
+                    },
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_SORT_KIND,
+                        label: s.stack_sort_kind.to_string(),
+                        icon: GlassMenuIcon::None,
+                        shortcut_text: None,
+                        checked: stack.sort_by == StackSortBy::Kind,
+                        destructive: false,
+                    },
+                ],
+            });
+            entries.push(GlassMenuEntry::Submenu {
+                label: s.stack_display_as.to_string(),
+                icon: GlassMenuIcon::Folder,
+                items: vec![
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_DISPLAY_FOLDER,
+                        label: s.stack_display_folder.to_string(),
+                        icon: GlassMenuIcon::Folder,
+                        shortcut_text: None,
+                        checked: stack.display_as == StackDisplayAs::Folder,
+                        destructive: false,
+                    },
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_DISPLAY_STACK,
+                        label: s.stack_display_stack.to_string(),
+                        icon: GlassMenuIcon::ViewIcons,
+                        shortcut_text: None,
+                        checked: stack.display_as == StackDisplayAs::Stack,
+                        destructive: false,
+                    },
+                ],
+            });
+            entries.push(GlassMenuEntry::Submenu {
+                label: s.stack_view_as.to_string(),
+                icon: GlassMenuIcon::ViewIcons,
+                items: vec![
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_VIEW_AUTO,
+                        label: s.stack_view_auto.to_string(),
+                        icon: GlassMenuIcon::None,
+                        shortcut_text: None,
+                        checked: stack.view_mode == StackViewMode::Auto,
+                        destructive: false,
+                    },
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_VIEW_FAN,
+                        label: s.stack_view_fan.to_string(),
+                        icon: GlassMenuIcon::ViewColumns,
+                        shortcut_text: None,
+                        checked: stack.view_mode == StackViewMode::Fan,
+                        destructive: false,
+                    },
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_VIEW_GRID,
+                        label: s.stack_view_grid.to_string(),
+                        icon: GlassMenuIcon::ViewIcons,
+                        shortcut_text: None,
+                        checked: stack.view_mode == StackViewMode::Grid,
+                        destructive: false,
+                    },
+                    GlassMenuEntry::Item {
+                        id: CMD_STACK_VIEW_LIST,
+                        label: s.stack_view_list.to_string(),
+                        icon: GlassMenuIcon::ViewList,
+                        shortcut_text: None,
+                        checked: stack.view_mode == StackViewMode::List,
+                        destructive: false,
+                    },
+                ],
+            });
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(GlassMenuEntry::Item {
+                id: CMD_STACK_OPEN_FINDER,
+                label: s.stack_open_in_finder.to_string(),
+                icon: GlassMenuIcon::Open,
+                shortcut_text: None,
+                checked: false,
+                destructive: false,
+            });
+            entries.push(GlassMenuEntry::Item {
+                id: CMD_STACK_REMOVE,
+                label: s.stack_remove_from_dock.to_string(),
+                icon: GlassMenuIcon::Unpin,
+                shortcut_text: None,
+                checked: false,
+                destructive: true,
+            });
+            entries.push(GlassMenuEntry::Separator);
+        } else if let Some(is_full) = state.trash_state {
             entries.push(GlassMenuEntry::Item {
                 id: CMD_OPEN_TRASH,
                 label: s.dock_menu_open.to_string(),
@@ -1678,6 +1951,16 @@ impl PendingContextMenu {
                     destructive: true,
                 });
             }
+            entries.push(GlassMenuEntry::Separator);
+        } else {
+            entries.push(GlassMenuEntry::Item {
+                id: CMD_ADD_FOLDER,
+                label: s.dock_menu_add_folder.to_string(),
+                icon: GlassMenuIcon::NewFolder,
+                shortcut_text: None,
+                checked: false,
+                destructive: false,
+            });
             entries.push(GlassMenuEntry::Separator);
         }
 
@@ -1739,6 +2022,21 @@ impl PendingContextMenu {
             CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
             CMD_OPEN_TRASH => Some(ContextMenuAction::OpenTrash),
             CMD_EMPTY_TRASH => Some(ContextMenuAction::EmptyTrash),
+            CMD_ADD_FOLDER => Some(ContextMenuAction::AddFolderToDock),
+            CMD_STACK_SORT_NAME => Some(ContextMenuAction::StackSort(StackSortBy::Name)),
+            CMD_STACK_SORT_MODIFIED => Some(ContextMenuAction::StackSort(StackSortBy::DateModified)),
+            CMD_STACK_SORT_CREATED => Some(ContextMenuAction::StackSort(StackSortBy::DateCreated)),
+            CMD_STACK_SORT_KIND => Some(ContextMenuAction::StackSort(StackSortBy::Kind)),
+            CMD_STACK_DISPLAY_FOLDER => {
+                Some(ContextMenuAction::StackDisplay(StackDisplayAs::Folder))
+            }
+            CMD_STACK_DISPLAY_STACK => Some(ContextMenuAction::StackDisplay(StackDisplayAs::Stack)),
+            CMD_STACK_VIEW_AUTO => Some(ContextMenuAction::StackView(StackViewMode::Auto)),
+            CMD_STACK_VIEW_FAN => Some(ContextMenuAction::StackView(StackViewMode::Fan)),
+            CMD_STACK_VIEW_GRID => Some(ContextMenuAction::StackView(StackViewMode::Grid)),
+            CMD_STACK_VIEW_LIST => Some(ContextMenuAction::StackView(StackViewMode::List)),
+            CMD_STACK_OPEN_FINDER => Some(ContextMenuAction::StackOpenInFinder),
+            CMD_STACK_REMOVE => Some(ContextMenuAction::StackRemove),
             CMD_THEME => Some(ContextMenuAction::ToggleTheme),
             CMD_SETTINGS => Some(ContextMenuAction::OpenSettings),
             CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
@@ -1878,6 +2176,7 @@ pub(crate) fn on_ole_drag_over(
     screen_x: i32,
     screen_y: i32,
     has_files: bool,
+    has_dirs: bool,
 ) -> bool {
     // SAFETY: Reads `GWLP_USERDATA` installed by `run_event_loop` on this UI thread.
     let raw = unsafe { GetWindowLongPtrW(input_hwnd, GWLP_USERDATA) };
@@ -1896,13 +2195,16 @@ pub(crate) fn on_ole_drag_over(
     let _ = unsafe { ScreenToClient(visual_hwnd, &mut pt) };
     let (lx, ly) = (pt.x as f32, pt.y as f32);
     let ctx = &mut *context;
-    let accepts = ctx.handler.accepts_external_drop(lx, ly, has_files);
+    let accepts = ctx
+        .handler
+        .accepts_external_drop(lx, ly, has_files, has_dirs);
     ctx.handler.on_event(
         ctx.window,
         DockWindowEvent::ExternalDragOver {
             local_x: lx,
             local_y: ly,
             has_files,
+            has_dirs,
         },
     );
     accepts
@@ -1931,6 +2233,7 @@ pub(crate) fn on_ole_drop_files(
     screen_x: i32,
     screen_y: i32,
     paths: Vec<PathBuf>,
+    copy: bool,
 ) -> bool {
     // SAFETY: Reads `GWLP_USERDATA` installed by `run_event_loop` on this UI thread.
     let raw = unsafe { GetWindowLongPtrW(input_hwnd, GWLP_USERDATA) };
@@ -1948,8 +2251,9 @@ pub(crate) fn on_ole_drop_files(
     // SAFETY: Maps screen coordinates into visual Dock canvas local space.
     let _ = unsafe { ScreenToClient(visual_hwnd, &mut pt) };
     let (lx, ly) = (pt.x as f32, pt.y as f32);
+    let has_dirs = paths.iter().any(|p| p.is_dir());
     let ctx = &mut *context;
-    let accepts = !paths.is_empty() && ctx.handler.accepts_external_drop(lx, ly, true);
+    let accepts = !paths.is_empty() && ctx.handler.accepts_external_drop(lx, ly, true, has_dirs);
     if accepts {
         ctx.handler.on_event(
             ctx.window,
@@ -1957,6 +2261,7 @@ pub(crate) fn on_ole_drop_files(
                 local_x: lx,
                 local_y: ly,
                 paths,
+                copy,
             },
         );
     } else {
@@ -2374,6 +2679,21 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_APP_TRASH_READY => {
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::TrashReady);
+            return LRESULT(0);
+        }
+        crate::stack_fs::WM_APP_STACK_ICON_READY => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::StackIconReady);
+            return LRESULT(0);
+        }
+        crate::stack_fs::WM_APP_STACK_FOLDER_PICKED => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::StackFolderPicked);
+            return LRESULT(0);
+        }
+        crate::stack_fs::WM_APP_STACK_CHANGED => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::StackChanged);
             return LRESULT(0);
         }
         WM_APP_MENUBAR_SET_ACTIVE => {
