@@ -22,6 +22,7 @@ use windows::core::{Ref, Result as WinResult, implement};
 use crate::ole_drag::OleInitGuard;
 
 const CF_HDROP_ID: u16 = 15;
+const MK_CONTROL_MASK: u32 = 0x0008;
 
 #[inline]
 fn hdrop_format() -> FORMATETC {
@@ -78,11 +79,13 @@ fn extract_hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
 }
 
 #[inline]
-fn resolve_drop_effect(accepts: bool, allowed: DROPEFFECT) -> DROPEFFECT {
+fn resolve_drop_effect(accepts: bool, allowed: DROPEFFECT, copy_preferred: bool) -> DROPEFFECT {
     if !accepts {
         return DROPEFFECT_NONE;
     }
-    if (allowed.0 & DROPEFFECT_MOVE.0) != 0 {
+    if copy_preferred && (allowed.0 & DROPEFFECT_COPY.0) != 0 {
+        DROPEFFECT_COPY
+    } else if (allowed.0 & DROPEFFECT_MOVE.0) != 0 {
         DROPEFFECT_MOVE
     } else if (allowed.0 & DROPEFFECT_COPY.0) != 0 {
         DROPEFFECT_COPY
@@ -96,6 +99,7 @@ struct DockDropTarget {
     input_hwnd: isize,
     visual_hwnd: isize,
     has_files: AtomicBool,
+    has_dirs: AtomicBool,
 }
 
 impl DockDropTarget {
@@ -112,19 +116,35 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
     fn DragEnter(
         &self,
         pdataobj: Ref<'_, IDataObject>,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
+        grfkeystate: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> WinResult<()> {
         let has_files = pdataobj.as_ref().is_some_and(data_has_files);
+        let has_dirs = if has_files {
+            pdataobj
+                .as_ref()
+                .map(extract_hdrop_paths)
+                .is_some_and(|paths| paths.iter().any(|p| p.is_dir()))
+        } else {
+            false
+        };
         self.has_files.store(has_files, Ordering::Release);
+        self.has_dirs.store(has_dirs, Ordering::Release);
         let (input_hwnd, visual_hwnd) = self.hwnds();
-        let accepts =
-            crate::window::on_ole_drag_over(input_hwnd, visual_hwnd, pt.x, pt.y, has_files);
+        let accepts = crate::window::on_ole_drag_over(
+            input_hwnd,
+            visual_hwnd,
+            pt.x,
+            pt.y,
+            has_files,
+            has_dirs,
+        );
+        let copy_mod = (grfkeystate.0 & MK_CONTROL_MASK) != 0;
         if !pdweffect.is_null() {
             // SAFETY: OLE guarantees `pdweffect` is a valid in/out pointer.
             unsafe {
-                *pdweffect = resolve_drop_effect(accepts, *pdweffect);
+                *pdweffect = resolve_drop_effect(accepts, *pdweffect, copy_mod);
             }
         }
         Ok(())
@@ -132,7 +152,7 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
 
     fn DragOver(
         &self,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
+        grfkeystate: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> WinResult<()> {
@@ -143,11 +163,13 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
             pt.x,
             pt.y,
             self.has_files.load(Ordering::Acquire),
+            self.has_dirs.load(Ordering::Acquire),
         );
+        let copy_mod = (grfkeystate.0 & MK_CONTROL_MASK) != 0;
         if !pdweffect.is_null() {
             // SAFETY: OLE guarantees `pdweffect` is a valid in/out pointer.
             unsafe {
-                *pdweffect = resolve_drop_effect(accepts, *pdweffect);
+                *pdweffect = resolve_drop_effect(accepts, *pdweffect, copy_mod);
             }
         }
         Ok(())
@@ -155,6 +177,7 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
 
     fn DragLeave(&self) -> WinResult<()> {
         self.has_files.store(false, Ordering::Release);
+        self.has_dirs.store(false, Ordering::Release);
         let (input_hwnd, _) = self.hwnds();
         crate::window::on_ole_drag_leave(input_hwnd);
         Ok(())
@@ -163,22 +186,24 @@ impl IDropTarget_Impl for DockDropTarget_Impl {
     fn Drop(
         &self,
         pdataobj: Ref<'_, IDataObject>,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
+        grfkeystate: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> WinResult<()> {
         self.has_files.store(false, Ordering::Release);
+        self.has_dirs.store(false, Ordering::Release);
         let paths = pdataobj
             .as_ref()
             .map(extract_hdrop_paths)
             .unwrap_or_default();
+        let copy_mod = (grfkeystate.0 & MK_CONTROL_MASK) != 0;
         let (input_hwnd, visual_hwnd) = self.hwnds();
         let accepted =
-            crate::window::on_ole_drop_files(input_hwnd, visual_hwnd, pt.x, pt.y, paths);
+            crate::window::on_ole_drop_files(input_hwnd, visual_hwnd, pt.x, pt.y, paths, copy_mod);
         if !pdweffect.is_null() {
             // SAFETY: OLE guarantees `pdweffect` is a valid in/out pointer.
             unsafe {
-                *pdweffect = resolve_drop_effect(accepted, *pdweffect);
+                *pdweffect = resolve_drop_effect(accepted, *pdweffect, copy_mod);
             }
         }
         Ok(())
@@ -202,6 +227,7 @@ impl DockDropTargetGuard {
             input_hwnd: input_hwnd.0 as isize,
             visual_hwnd: visual_hwnd.0 as isize,
             has_files: AtomicBool::new(false),
+            has_dirs: AtomicBool::new(false),
         }
         .into();
         // SAFETY: `input_hwnd` is an owned top-level window on this OLE-initialized STA thread.
@@ -229,12 +255,22 @@ mod tests {
 
     #[test]
     fn resolve_drop_effect_respects_acceptance_and_source_flags() {
-        assert_eq!(resolve_drop_effect(false, DROPEFFECT_MOVE), DROPEFFECT_NONE);
         assert_eq!(
-            resolve_drop_effect(true, DROPEFFECT_MOVE | DROPEFFECT_COPY),
+            resolve_drop_effect(false, DROPEFFECT_MOVE, false),
+            DROPEFFECT_NONE
+        );
+        assert_eq!(
+            resolve_drop_effect(true, DROPEFFECT_MOVE | DROPEFFECT_COPY, false),
             DROPEFFECT_MOVE
         );
-        assert_eq!(resolve_drop_effect(true, DROPEFFECT_COPY), DROPEFFECT_COPY);
+        assert_eq!(
+            resolve_drop_effect(true, DROPEFFECT_MOVE | DROPEFFECT_COPY, true),
+            DROPEFFECT_COPY
+        );
+        assert_eq!(
+            resolve_drop_effect(true, DROPEFFECT_COPY, false),
+            DROPEFFECT_COPY
+        );
     }
 
     #[test]
