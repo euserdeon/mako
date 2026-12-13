@@ -33,7 +33,8 @@ mod windows_app {
         ContextMenuState, DisplayInfo, DockIconTargets, DockIpcServer, DockLaunchTrace, DockPlace,
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
         GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MonitorEntry, PanelOutcome,
-        SingleInstanceGuard, SpotlightHotkeyGuard, SystemStatusWorker, TaskbarReplacementGuard,
+        SingleInstanceGuard, SpotlightHotkeyGuard, SystemHudService, SystemStatusWorker,
+        TaskbarReplacementGuard,
         TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
         WindowAnimator, WindowShadowGuard, WindowTopSettleAnimator, all_monitors_metrics,
@@ -342,6 +343,7 @@ mod windows_app {
         config_path: PathBuf,
         reserve_appbar: bool,
         replace_taskbar: bool,
+        show_system_hud: bool,
         menu_bar_cfg: MenuBarConfig,
         system_lang: Language,
         system_24h: bool,
@@ -496,6 +498,8 @@ mod windows_app {
         window_animator: WindowAnimator,
         /// Rings the Calendar's alarms, timers and event alerts, the app open or not.
         alerts: Option<AlertService>,
+        /// Floating Liquid Glass System HUD (Volume, Mute, Brightness) with 0% idle CPU/GPU.
+        hud: Option<SystemHudService>,
         /// Event-driven off-thread Windows Recycle Bin monitor (`0%` idle CPU).
         trash_monitor: Option<AsyncTrashMonitor>,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
@@ -700,6 +704,7 @@ mod windows_app {
                 config_path,
                 reserve_appbar,
                 replace_taskbar,
+                show_system_hud: true,
                 theme,
                 appearance,
                 os_dark,
@@ -1809,6 +1814,7 @@ mod windows_app {
                 other.tell(DockNote::Quit);
             }
             main.window_animator.shutdown();
+            main.hud = None;
             main.trash_monitor = None;
             main.win_hooks = None;
             main.window_sync = None;
@@ -2219,6 +2225,7 @@ mod windows_app {
             // `set_appearance` writes the menu bar too (Settings → Menu Bar).
             cfg.set_appearance(self.appearance, mode);
             cfg.pinned_tray_items = self.pinned_tray_keys.clone();
+            cfg.show_system_hud = self.show_system_hud;
             if let Err(err) = cfg.save(&self.config_path) {
                 diag_log(&format!("saving dock config failed: {err}"));
                 return false;
@@ -2255,14 +2262,18 @@ mod windows_app {
             }
             let theme = dock_theme(appearance, self.os_dark);
             if let DockRole::Main(main) = &mut self.role {
-                // Alarm banners dress as the Dock does.
-                if (appearance_changed || self.theme != theme)
-                    && let Some(alerts) = &main.alerts
-                {
-                    alerts.set_look(AlertLook {
+                // Alarm banners and the System HUD dress as the Dock does.
+                if appearance_changed || self.theme != theme {
+                    let look = AlertLook {
                         appearance,
                         theme: theme.clone(),
-                    });
+                    };
+                    if let Some(alerts) = &main.alerts {
+                        alerts.set_look(look.clone());
+                    }
+                    if let Some(hud) = &main.hud {
+                        hud.set_look(look);
+                    }
                 }
                 main.menu_styler.set_dark_mode(now_dark);
                 for other in &main.others {
@@ -4185,6 +4196,7 @@ mod windows_app {
 
         let (request_tx, requests) = mpsc::channel();
         let trash_monitor = Some(AsyncTrashMonitor::start(window.hwnd()));
+        let show_system_hud = config.show_system_hud;
         let main = MainServices {
             window_animator,
             alerts: AlertService::start(
@@ -4194,6 +4206,14 @@ mod windows_app {
                 },
                 // The banners are carved from the Dock's glass.
                 window.capture_source(),
+            ),
+            hud: SystemHudService::start(
+                AlertLook {
+                    appearance,
+                    theme: theme.clone(),
+                },
+                window.capture_source(),
+                show_system_hud,
             ),
             trash_monitor,
             win_hooks,
@@ -4241,6 +4261,7 @@ mod windows_app {
         app.network = network;
         app.status_worker = Some(status_worker);
         app.pinned_tray_keys = config.pinned_tray_items.clone();
+        app.show_system_hud = show_system_hud;
         app.spotlight_hotkey = spotlight_hotkey;
 
         // Pre-populate startup icons synchronously so Frame #0 renders crisp icons with zero pop-in.
