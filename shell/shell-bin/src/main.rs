@@ -30,7 +30,8 @@ mod windows_app {
     use platform_windows::{
         AlertLook, AlertService, AppBarNotice, AsyncStackPreviewBuilder, AsyncTrashMonitor,
         AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, ContextMenuAction,
-        ContextMenuState, DisplayInfo, DockIconTargets, DockIpcServer, DockLaunchTrace, DockPlace,
+        ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
+        DockLaunchTrace, DockPlace,
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
         GpuDockIcon, GpuDockOverlay, LayeredDockWindow, MonitorEntry, PanelOutcome,
         SingleInstanceGuard, SpotlightHotkeyGuard, SwitcherAction, SystemHudService,
@@ -2628,6 +2629,11 @@ mod windows_app {
             }
             match self.hit_at(local_x, local_y) {
                 HitResult::Utility(u) => self.model.utilities().get(u).is_some(),
+                HitResult::Item(idx) => self
+                    .model
+                    .items()
+                    .get(idx)
+                    .is_some_and(|it| !it.exec.trim().is_empty()),
                 HitResult::PillBackground => has_dirs,
                 _ => false,
             }
@@ -3130,6 +3136,35 @@ mod windows_app {
                     } else if let Some((_, stack)) = self.utility_stack_at(local_x, local_y) {
                         let dest = PathBuf::from(&stack.path);
                         spawn_drop_paths_into_folder(paths, dest, copy, window.hwnd());
+                    } else if let HitResult::Item(idx) = self.hit_at(local_x, local_y)
+                        && let Some(item) = self.model.items().get(idx).cloned()
+                    {
+                        if Self::is_finder(&item) {
+                            if let Some(dir) = paths.iter().find(|p| p.is_dir()) {
+                                self.open_finder_at(dir.clone());
+                            } else if let Some(parent) =
+                                paths.first().and_then(|p| p.parent()).map(PathBuf::from)
+                            {
+                                self.open_finder_at(parent);
+                            }
+                        } else if !item.exec.trim().is_empty() {
+                            let mut args = item.args.clone();
+                            args.extend(
+                                paths
+                                    .into_iter()
+                                    .map(|p| p.to_string_lossy().into_owned()),
+                            );
+                            if self.appearance.dock.animate_launch {
+                                self.ui.start_launch_bounce(idx);
+                                self.wake_animation(window);
+                            }
+                            spawn_launch_app(
+                                item.exec,
+                                args,
+                                DockLaunchTrace::begin(),
+                                window.focus_return(),
+                            );
+                        }
                     } else if matches!(self.hit_at(local_x, local_y), HitResult::PillBackground) {
                         let mut added = false;
                         for path in paths {
@@ -3426,6 +3461,27 @@ mod windows_app {
                     let item_state = hit_idx
                         .and_then(|i| self.model.items().get(i))
                         .map(|it| (it.pinned, it.is_running()));
+                    let item_windows: Vec<ContextMenuWindowEntry> = hit_idx
+                        .and_then(|i| self.model.items().get(i))
+                        .map(|it| {
+                            let all_windows = self.my_windows();
+                            it.windows
+                                .iter()
+                                .filter_map(|&wid| {
+                                    all_windows.iter().find(|w| w.id == wid).map(|w| {
+                                        ContextMenuWindowEntry {
+                                            id: w.id,
+                                            title: w.title.clone(),
+                                            app_name: it.display_name.clone(),
+                                            is_focused: w.is_focused
+                                                || it.active_window == Some(w.id),
+                                            is_minimized: w.is_minimized,
+                                        }
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let (trash_state, stack_state) = match hit_util
                         .and_then(|u| self.model.utilities().get(u))
                         .map(|u| &u.kind)
@@ -3482,6 +3538,7 @@ mod windows_app {
                     let menu_stack_id = stack_state.as_ref().map(|s| s.id.clone());
                     let menu_state = ContextMenuState {
                         item_state,
+                        item_windows,
                         trash_state,
                         stack_state,
                         replace_taskbar: self.replace_taskbar,
@@ -3509,6 +3566,79 @@ mod windows_app {
                     });
                     let hit_stack_id = self.menu_stack_id.take();
                     match action {
+                        ContextMenuAction::FocusWindow(win_id) => {
+                            let trace = DockLaunchTrace::begin();
+                            let icon_rect = hit_idx
+                                .map(|idx| self.icon_screen_rect(idx))
+                                .unwrap_or(self.window_rect);
+                            if self.tracker.is_window_minimized(win_id) {
+                                if !self.try_restore(win_id, icon_rect, trace) {
+                                    self.tracker.activate_from_switcher(win_id, trace);
+                                }
+                            } else if !self.try_activate(win_id, trace) {
+                                self.tracker.activate_from_switcher(win_id, trace);
+                            }
+                        }
+                        ContextMenuAction::MinimizeWindow(win_id) => {
+                            if !self.tracker.is_window_minimized(win_id) {
+                                let icon_rect = hit_idx
+                                    .map(|idx| self.icon_screen_rect(idx))
+                                    .unwrap_or(self.window_rect);
+                                self.minimize_into(win_id, icon_rect);
+                            }
+                        }
+                        ContextMenuAction::ShowAllWindows => {
+                            if let Some(idx) = hit_idx
+                                && let Some(item) = self.model.items().get(idx).cloned()
+                            {
+                                let icon_rect = self.icon_screen_rect(idx);
+                                let primary = item.primary_window();
+                                for &win_id in &item.windows {
+                                    if Some(win_id) == primary {
+                                        continue;
+                                    }
+                                    let trace = DockLaunchTrace::begin();
+                                    self.tracker.activate_from_switcher(win_id, trace);
+                                }
+                                if let Some(win_id) = primary {
+                                    let trace = DockLaunchTrace::begin();
+                                    if self.tracker.is_window_minimized(win_id) {
+                                        if !self.try_restore(win_id, icon_rect, trace) {
+                                            self.tracker.activate_from_switcher(win_id, trace);
+                                        }
+                                    } else if !self.try_activate(win_id, trace) {
+                                        self.tracker.activate_from_switcher(win_id, trace);
+                                    }
+                                }
+                            }
+                        }
+                        ContextMenuAction::MinimizeAllWindows => {
+                            if let Some(idx) = hit_idx
+                                && let Some(item) = self.model.items().get(idx).cloned()
+                            {
+                                let icon_rect = self.icon_screen_rect(idx);
+                                let primary = item.primary_window();
+                                for &win_id in &item.windows {
+                                    if !self.tracker.is_window_minimized(win_id) {
+                                        if Some(win_id) == primary {
+                                            self.minimize_into(win_id, icon_rect);
+                                        } else {
+                                            self.tracker.minimize_window_async(win_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ContextMenuAction::CloseAllWindows => {
+                            if let Some(idx) = hit_idx
+                                && let Some(windows) =
+                                    self.model.items().get(idx).map(|i| i.windows.clone())
+                            {
+                                for win_id in windows {
+                                    self.close_window(win_id);
+                                }
+                            }
+                        }
                         ContextMenuAction::PinItem => {
                             if let Some(idx) = hit_idx
                                 && self.model.pin_item(idx)

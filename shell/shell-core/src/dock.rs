@@ -456,6 +456,41 @@ impl DockItem {
     }
 }
 
+/// Maximum number of individual open windows listed in an app's Dock right-click menu.
+pub const MAX_DOCK_MENU_WINDOWS: usize = 12;
+
+/// Formats a window title for an app's Dock right-click menu, falling back to `app_name` when
+/// empty, truncating long UTF-8 titles cleanly with `…`, and tagging minimized windows.
+pub fn format_dock_window_label(
+    title: &str,
+    app_name: &str,
+    is_minimized: bool,
+    minimized_tag: &str,
+) -> String {
+    const MAX_CHARS: usize = 42;
+    let raw = title.trim();
+    let base = if raw.is_empty() {
+        app_name.trim()
+    } else {
+        raw
+    };
+    let mut out: String = if base.chars().count() > MAX_CHARS {
+        let mut s: String = base.chars().take(MAX_CHARS - 1).collect();
+        while s.ends_with(' ') {
+            s.pop();
+        }
+        s.push('…');
+        s
+    } else {
+        base.to_string()
+    };
+    if is_minimized && !minimized_tag.trim().is_empty() {
+        out.push_str(" · ");
+        out.push_str(minimized_tag.trim());
+    }
+    out
+}
+
 /// Stable identifier for the Dock's right-hand Trash utility slot.
 pub const TRASH_UTILITY_ID: &str = "mako-trash";
 
@@ -1783,5 +1818,21 @@ mod tests {
         assert!(model.mark_window_attention(WindowId(101)).is_some());
         assert!(model.sync_windows(&[w2], 1));
         assert!(model.items().iter().all(|it| !it.needs_attention));
+    }
+
+    #[test]
+    fn format_dock_window_label_handles_fallback_truncation_and_minimized_tag() {
+        assert_eq!(
+            format_dock_window_label("  ", "Chrome", false, "Minimized"),
+            "Chrome"
+        );
+        assert_eq!(
+            format_dock_window_label("Inbox - Mail", "Mail", true, "Minimized"),
+            "Inbox - Mail · Minimized"
+        );
+        let long = "A".repeat(60);
+        let formatted = format_dock_window_label(&long, "Browser", false, "Minimized");
+        assert!(formatted.ends_with('…'));
+        assert!(formatted.chars().count() <= 42);
     }
 }

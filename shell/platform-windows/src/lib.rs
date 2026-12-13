@@ -251,8 +251,8 @@ pub use wallpaper::Win32WallpaperBackdrop;
 pub use win_anim::{DockIconTargets, DockPlace, WindowAnimator};
 #[cfg(windows)]
 pub use window::{
-    ContextMenuAction, ContextMenuState, DockWakeHandle, DockWindowEvent, DockWindowHandler,
-    FocusReturn, LayeredDockWindow,
+    ContextMenuAction, ContextMenuState, ContextMenuWindowEntry, DockWakeHandle, DockWindowEvent,
+    DockWindowHandler, FocusReturn, LayeredDockWindow,
 };
 #[cfg(windows)]
 pub use window_shadows::WindowShadowGuard;

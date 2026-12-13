@@ -7,8 +7,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use shell_core::{
-    DockTheme, DockThemeMode, Language, PinnedStack, ScreenRect, StackDisplayAs, StackSortBy,
-    StackViewMode, TileAction, TopBarItemId, WindowId, ui_strings,
+    DockTheme, DockThemeMode, Language, MAX_DOCK_MENU_WINDOWS, PinnedStack, ScreenRect,
+    StackDisplayAs, StackSortBy, StackViewMode, TileAction, TopBarItemId, WindowId,
+    format_dock_window_label, ui_strings,
 };
 use shell_ports::PortError;
 use shell_ui::DRAG_THRESHOLD_PX;
@@ -255,9 +256,24 @@ pub(crate) fn shell_hook_message() -> u32 {
 /// `HSHELL_FLASH` (`HSHELL_REDRAW | HSHELL_HIGHBIT`): a top-level window flashed for attention.
 const HSHELL_FLASH: usize = 0x8006;
 
+/// One open window entry shown at the top of an app's Dock right-click context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuWindowEntry {
+    pub id: WindowId,
+    pub title: String,
+    pub app_name: String,
+    pub is_focused: bool,
+    pub is_minimized: bool,
+}
+
 /// Action chosen by the user in the native Win32 Dock right-click context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuAction {
+    FocusWindow(WindowId),
+    MinimizeWindow(WindowId),
+    ShowAllWindows,
+    MinimizeAllWindows,
+    CloseAllWindows,
     PinItem,
     UnpinItem,
     CloseWindow,
@@ -280,6 +296,8 @@ pub enum ContextMenuAction {
 #[derive(Debug, Clone, Default)]
 pub struct ContextMenuState {
     pub item_state: Option<(bool, bool)>,
+    /// Open windows belonging to the right-clicked app (empty for non-running or non-app targets).
+    pub item_windows: Vec<ContextMenuWindowEntry>,
     /// `Some(is_full)` when right-clicked on the Dock's Trash icon.
     pub trash_state: Option<bool>,
     /// `Some(stack)` when right-clicked on a pinned Stack utility icon.
@@ -1802,9 +1820,19 @@ impl PendingContextMenu {
         const CMD_STACK_VIEW_LIST: u32 = 1043;
         const CMD_STACK_OPEN_FINDER: u32 = 1050;
         const CMD_STACK_REMOVE: u32 = 1051;
+        const CMD_SHOW_ALL_WINDOWS: u32 = 1060;
+        const CMD_MINIMIZE_ALL_WINDOWS: u32 = 1061;
+        const CMD_CLOSE_ALL_WINDOWS: u32 = 1062;
+        const CMD_MINIMIZE_SINGLE: u32 = 1063;
+        const CMD_WINDOW_BASE: u32 = 2000;
         let s = ui_strings(state.lang);
 
-        let mut entries = Vec::with_capacity(14);
+        let listed_windows: Vec<ContextMenuWindowEntry> = state
+            .item_windows
+            .into_iter()
+            .take(MAX_DOCK_MENU_WINDOWS)
+            .collect();
+        let mut entries = Vec::with_capacity(14 + listed_windows.len());
         if let Some(stack) = state.stack_state {
             entries.push(GlassMenuEntry::Submenu {
                 label: s.stack_sort_by.to_string(),
@@ -1943,6 +1971,24 @@ impl PendingContextMenu {
             }
             entries.push(GlassMenuEntry::Separator);
         } else if let Some((is_pinned, is_running)) = state.item_state {
+            if !listed_windows.is_empty() {
+                for (idx, win) in listed_windows.iter().enumerate() {
+                    entries.push(GlassMenuEntry::Item {
+                        id: CMD_WINDOW_BASE + idx as u32,
+                        label: format_dock_window_label(
+                            &win.title,
+                            &win.app_name,
+                            win.is_minimized,
+                            s.switcher_minimized,
+                        ),
+                        icon: GlassMenuIcon::None,
+                        shortcut_text: None,
+                        checked: win.is_focused && !win.is_minimized,
+                        destructive: false,
+                    });
+                }
+                entries.push(GlassMenuEntry::Separator);
+            }
             if is_pinned {
                 entries.push(GlassMenuEntry::Item {
                     id: CMD_UNPIN,
@@ -1963,14 +2009,62 @@ impl PendingContextMenu {
                 });
             }
             if is_running {
-                entries.push(GlassMenuEntry::Item {
-                    id: CMD_CLOSE,
-                    label: s.dock_menu_close.to_string(),
-                    icon: GlassMenuIcon::Close,
-                    shortcut_text: None,
-                    checked: false,
-                    destructive: true,
-                });
+                if listed_windows.len() >= 2 {
+                    entries.push(GlassMenuEntry::Item {
+                        id: CMD_SHOW_ALL_WINDOWS,
+                        label: s.dock_menu_show_all_windows.to_string(),
+                        icon: GlassMenuIcon::Open,
+                        shortcut_text: None,
+                        checked: false,
+                        destructive: false,
+                    });
+                    entries.push(GlassMenuEntry::Item {
+                        id: CMD_MINIMIZE_ALL_WINDOWS,
+                        label: s.dock_menu_minimize_all.to_string(),
+                        icon: GlassMenuIcon::None,
+                        shortcut_text: None,
+                        checked: false,
+                        destructive: false,
+                    });
+                    entries.push(GlassMenuEntry::Item {
+                        id: CMD_CLOSE_ALL_WINDOWS,
+                        label: s.dock_menu_close_all.to_string(),
+                        icon: GlassMenuIcon::Close,
+                        shortcut_text: None,
+                        checked: false,
+                        destructive: true,
+                    });
+                } else {
+                    if let Some(only) = listed_windows.first() {
+                        if only.is_minimized {
+                            entries.push(GlassMenuEntry::Item {
+                                id: CMD_WINDOW_BASE,
+                                label: s.dock_menu_show.to_string(),
+                                icon: GlassMenuIcon::Open,
+                                shortcut_text: None,
+                                checked: false,
+                                destructive: false,
+                            });
+                        } else {
+                            entries.push(GlassMenuEntry::Item {
+                                id: CMD_MINIMIZE_SINGLE,
+                                label: s.minimize.to_string(),
+                                icon: GlassMenuIcon::None,
+                                shortcut_text: None,
+                                checked: false,
+                                destructive: false,
+                            });
+                        }
+                    }
+                    entries.push(GlassMenuEntry::Item {
+                        id: CMD_CLOSE,
+                        label: s.dock_menu_close.to_string(),
+                        icon: GlassMenuIcon::Close,
+                        shortcut_text: None,
+                        checked: false,
+                        destructive: true,
+                    });
+                }
             }
             entries.push(GlassMenuEntry::Separator);
         } else {
@@ -2038,6 +2132,18 @@ impl PendingContextMenu {
             update,
         )?;
         match cmd {
+            id if id >= CMD_WINDOW_BASE => {
+                let idx = (id - CMD_WINDOW_BASE) as usize;
+                listed_windows
+                    .get(idx)
+                    .map(|w| ContextMenuAction::FocusWindow(w.id))
+            }
+            CMD_MINIMIZE_SINGLE => listed_windows
+                .first()
+                .map(|w| ContextMenuAction::MinimizeWindow(w.id)),
+            CMD_SHOW_ALL_WINDOWS => Some(ContextMenuAction::ShowAllWindows),
+            CMD_MINIMIZE_ALL_WINDOWS => Some(ContextMenuAction::MinimizeAllWindows),
+            CMD_CLOSE_ALL_WINDOWS => Some(ContextMenuAction::CloseAllWindows),
             CMD_PIN => Some(ContextMenuAction::PinItem),
             CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
             CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
