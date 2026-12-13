@@ -228,12 +228,16 @@ pub(super) enum Control {
     MenuBarLiveTimer,
     /// Menu Bar → `Show next event` lookahead mode.
     MenuBarNextEvent(MenuBarEventMode),
+    /// Menu Bar → `Show Now Playing` compact media pill.
+    MenuBarNowPlaying,
     /// General → the language all of Mako speaks.
     Language(LanguagePreference),
     /// Menu Bar → Spotlight on Alt+Space.
     SpotlightHotkey,
     /// Menu Bar → Spotlight quick actions, timers, alarms and Calendar search.
     SpotlightQuickActions,
+    /// Menu Bar → Spotlight in-memory clipboard history.
+    SpotlightClipboardHistory,
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
@@ -254,8 +258,10 @@ impl Control {
                 !bar.enabled || bar.show_battery == BatteryDisplayMode::Never,
             ),
             Self::MenuBarLiveTimer => (bar.show_live_timer, !bar.enabled),
+            Self::MenuBarNowPlaying => (bar.show_now_playing, !bar.enabled),
             Self::SpotlightHotkey => (bar.search_hotkey_enabled, false),
             Self::SpotlightQuickActions => (bar.spotlight_quick_actions, false),
+            Self::SpotlightClipboardHistory => (bar.spotlight_clipboard_history, false),
             Self::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
             Self::ToggleSystemHud => (dock.show_system_hud, false),
             Self::ToggleMediaHud => (dock.show_media_hud, false),
@@ -1192,6 +1198,13 @@ impl Layout {
             );
             popups.push(row);
             y = bottom;
+            toggle(
+                Control::MenuBarNowPlaying,
+                t.show_now_playing,
+                t.show_now_playing_hint,
+                true,
+                &mut y,
+            );
             y += 6.0;
             cards.push((
                 CardKind::MenuBarControls,
@@ -1213,6 +1226,13 @@ impl Layout {
                 Control::SpotlightQuickActions,
                 t.spotlight_quick_actions,
                 t.spotlight_quick_actions_hint,
+                true,
+                &mut y,
+            );
+            toggle(
+                Control::SpotlightClipboardHistory,
+                t.spotlight_clipboard_history,
+                t.spotlight_clipboard_history_hint,
                 true,
                 &mut y,
             );

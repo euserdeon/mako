@@ -530,10 +530,14 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     show_next_event: "Show next event",
     event_within_2h: "Within 2 Hours",
     event_within_15m: "Within 15 Minutes",
+    show_now_playing: "Show Now Playing",
+    show_now_playing_hint: "Compact media pill when music or video is active",
     open_spotlight: "Open Spotlight with Alt+Space",
     open_spotlight_hint: "Search apps, files and folders from anywhere",
     spotlight_quick_actions: "Quick actions, timers & events",
     spotlight_quick_actions_hint: "Start timers, create alarms or events, and run Mako actions",
+    spotlight_clipboard_history: "Clipboard history",
+    spotlight_clipboard_history_hint: "Search recent copied text snippets in Spotlight",
 };
 
 /// Finder.

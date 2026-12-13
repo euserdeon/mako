@@ -55,12 +55,12 @@ pub use i18n::{
 pub use menu_bar::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus, CalendarCell,
     CalendarMonth, ControlCenterState, MAX_PINNED_TRAY_BAR_ICONS, MediaPlaybackState,
-    MenuBarConfig, MenuBarEventMode, NetworkKind, NetworkStatus, PowerMode, SpotlightItem,
-    SpotlightItemKind, TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayDisplayMode,
-    TrayIconEntry, WifiNetwork, evaluate_calculator_expr, format_calendar_heading,
-    format_menu_bar_clock, format_remaining_time, fuzzy_score, is_builtin_windows_tray_exe,
-    is_builtin_windows_tray_item, normalize_tray_pin_key, sanitize_tray_tooltip,
-    select_pinned_tray_items,
+    MenuBarConfig, MenuBarEventMode, NetworkKind, NetworkStatus, NowPlayingPill, PowerMode,
+    SpotlightItem, SpotlightItemKind, TopBarItemId, TopBarMenuKind, TopBarSystemItem,
+    TrayDisplayMode, TrayIconEntry, WifiNetwork, evaluate_calculator_expr, format_calendar_heading,
+    format_menu_bar_clock, format_now_playing_pill, format_remaining_time, fuzzy_score,
+    is_builtin_windows_tray_exe, is_builtin_windows_tray_item, normalize_tray_pin_key,
+    sanitize_tray_tooltip, select_pinned_tray_items,
 };
 pub use policy::should_show_in_dock;
 pub use spotlight::{

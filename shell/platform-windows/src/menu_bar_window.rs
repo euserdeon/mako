@@ -23,8 +23,9 @@ use shell_core::calendar::{
     compute_menu_bar_live_pill, next_timer_tick_ms,
 };
 use shell_core::{
-    ActiveAppInfo, BatteryStatus, DockTheme, Language, MenuBarConfig, NetworkStatus, ScreenRect,
-    TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry, format_menu_bar_clock,
+    ActiveAppInfo, BatteryStatus, DockTheme, Language, MenuBarConfig, NetworkStatus,
+    NowPlayingPill, ScreenRect, TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry,
+    format_menu_bar_clock,
 };
 use shell_ui::{MENU_BAR_HEIGHT_DIP, MenuBarLayout, MenuBarUiState, RectF};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -68,7 +69,8 @@ use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
     blend_over, blit_tray_pin_icon, draw_battery_icon, draw_control_center_icon,
     draw_live_event_icon, draw_live_timer_icon, draw_mako_shark_icon, draw_network_icon,
-    draw_search_icon, draw_tray_icon, plot_ink_pixel, premul_argb, sd_rounded_box,
+    draw_now_playing_icon, draw_search_icon, draw_tray_icon, plot_ink_pixel, premul_argb,
+    sd_rounded_box,
 };
 use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
@@ -887,6 +889,7 @@ pub struct MonitorMenuBar {
     peek_dwell_start: Option<Instant>,
     peeking_fullscreen: bool,
     live_kind: Option<MenuBarLiveKind>,
+    now_playing_active: bool,
 }
 
 impl MonitorMenuBar {
@@ -1009,6 +1012,7 @@ impl MonitorMenuBar {
             peek_dwell_start: None,
             peeking_fullscreen: false,
             live_kind: None,
+            now_playing_active: false,
         })
     }
 
@@ -1128,6 +1132,7 @@ impl MonitorMenuBar {
         replace_taskbar: bool,
         pinned_tray_count: usize,
         live_pill: Option<&MenuBarLivePill>,
+        now_playing: Option<&NowPlayingPill>,
         clock_text: &str,
     ) {
         let show_bat = battery.should_show(cfg.show_battery);
@@ -1139,6 +1144,9 @@ impl MonitorMenuBar {
         let show_tray = cfg.show_tray.is_visible(replace_taskbar);
         self.live_kind = live_pill.map(|p| p.kind);
         let live_text = live_pill.map(|p| p.label.as_str());
+        let np_pill = cfg.show_now_playing.then_some(now_playing).flatten();
+        self.now_playing_active = np_pill.is_some_and(|p| p.playing);
+        let np_text = np_pill.map(|p| p.label.as_str());
         let fonts = &self.fonts;
         self.layout = MenuBarLayout::compute(
             self.rect.width as f32,
@@ -1150,6 +1158,7 @@ impl MonitorMenuBar {
             show_tray,
             pinned_tray_count,
             live_text,
+            np_text,
             clock_text,
             |text, bold| fonts.measure_width(text, bold),
         );
@@ -1235,6 +1244,40 @@ impl MonitorMenuBar {
                         0.96,
                         shadow_alpha,
                     );
+                }
+                TopBarItemId::Right(TopBarSystemItem::NowPlaying) => {
+                    let pad_x = (8.5 * s).round();
+                    let icon_cx = slot.rect.x + pad_x + slot.icon_width * 0.5;
+                    let playing = self.now_playing_active;
+                    let alpha = if playing { 0.98 } else { 0.74 };
+                    draw_now_playing_icon(
+                        &mut self.fg_buf,
+                        bw,
+                        bh,
+                        icon_cx,
+                        cy,
+                        s,
+                        playing,
+                        ink_rgb,
+                        alpha,
+                        shadow_alpha,
+                    );
+                    if !slot.label.is_empty() {
+                        let tx = (slot.rect.x + pad_x + slot.icon_width + (5.0 * s).round())
+                            .round() as i32;
+                        self.fonts.draw_text(
+                            &mut self.fg_buf,
+                            bw,
+                            bh,
+                            &slot.label,
+                            false,
+                            tx,
+                            cy_i,
+                            ink_rgb,
+                            if playing { 0.96 } else { 0.78 },
+                            shadow_alpha,
+                        );
+                    }
                 }
                 TopBarItemId::Right(TopBarSystemItem::Live) => {
                     let pad_x = (8.5 * s).round();
@@ -1696,6 +1739,7 @@ pub struct TopMenuBarHost {
     pub bars: Vec<MonitorMenuBar>,
     pub clock_text: String,
     pub live_pill: Option<MenuBarLivePill>,
+    pub now_playing: Option<NowPlayingPill>,
     pub pinned_tray: Vec<TrayIconEntry>,
     calendar: CalendarData,
     runtime: Runtime,
@@ -1709,6 +1753,7 @@ impl TopMenuBarHost {
             bars: Vec::new(),
             clock_text: String::new(),
             live_pill: None,
+            now_playing: None,
             pinned_tray: Vec::new(),
             calendar,
             runtime,
@@ -1827,6 +1872,15 @@ impl TopMenuBarHost {
         (clock_changed || live_changed, next_ms)
     }
 
+    /// Updates the Menu Bar Now Playing pill state and returns `true` if it changed.
+    pub fn set_now_playing(&mut self, pill: Option<NowPlayingPill>) -> bool {
+        if self.now_playing == pill {
+            return false;
+        }
+        self.now_playing = pill;
+        true
+    }
+
     pub fn relayout_all(
         &mut self,
         lang: Language,
@@ -1837,6 +1891,7 @@ impl TopMenuBarHost {
     ) {
         let pin_count = self.pinned_tray.len();
         let live_pill = self.live_pill.as_ref();
+        let now_playing = self.now_playing.as_ref();
         for bar in &mut self.bars {
             bar.rebuild_layout(
                 lang,
@@ -1846,6 +1901,7 @@ impl TopMenuBarHost {
                 replace_taskbar,
                 pin_count,
                 live_pill,
+                now_playing,
                 &self.clock_text,
             );
         }

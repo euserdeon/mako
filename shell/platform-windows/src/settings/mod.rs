@@ -764,6 +764,9 @@ impl SettingsApp {
                 appearance.menu_bar.show_live_timer = !appearance.menu_bar.show_live_timer;
             }
             Control::MenuBarNextEvent(mode) => appearance.menu_bar.show_next_event = mode,
+            Control::MenuBarNowPlaying => {
+                appearance.menu_bar.show_now_playing = !appearance.menu_bar.show_now_playing;
+            }
             Control::Language(language) => appearance.menu_bar.language = language,
             Control::SpotlightHotkey => {
                 appearance.menu_bar.search_hotkey_enabled =
@@ -772,6 +775,10 @@ impl SettingsApp {
             Control::SpotlightQuickActions => {
                 appearance.menu_bar.spotlight_quick_actions =
                     !appearance.menu_bar.spotlight_quick_actions;
+            }
+            Control::SpotlightClipboardHistory => {
+                appearance.menu_bar.spotlight_clipboard_history =
+                    !appearance.menu_bar.spotlight_clipboard_history;
             }
         });
     }
@@ -2479,5 +2486,37 @@ mod tests {
             "toggling spotlight quick actions drew {share} of the window"
         );
         assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        app.activate(Control::MenuBarNowPlaying);
+        assert!(!app.view.appearance.menu_bar.show_now_playing);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle menu bar now playing");
+        assert!(
+            share < 0.25,
+            "toggling now playing drew {share} of the window"
+        );
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        app.activate(Control::SpotlightClipboardHistory);
+        assert!(!app.view.appearance.menu_bar.spotlight_clipboard_history);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle spotlight clipboard history");
+        assert!(
+            share < 0.25,
+            "toggling clipboard history drew {share} of the window"
+        );
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        // Dimming invariant: disabling Menu Bar dims Now Playing while keeping Clipboard History active.
+        app.activate(Control::MenuBarShow);
+        assert!(!app.view.appearance.menu_bar.enabled);
+        assert_eq!(
+            Control::MenuBarNowPlaying.toggle_state(&app.view.appearance),
+            Some((false, true))
+        );
+        assert_eq!(
+            Control::SpotlightClipboardHistory.toggle_state(&app.view.appearance),
+            Some((false, false))
+        );
     }
 }
