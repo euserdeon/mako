@@ -1,6 +1,6 @@
 use std::f32::consts::FRAC_PI_2;
 
-use shell_core::{DockItem, DockTheme, DockUtilityItem};
+use shell_core::{DockItem, DockTheme, DockUtilityItem, DockUtilityKind};
 use tidal_glass::math::{Spring1D, SpringParams};
 
 /// Floating-point rectangle in Dock canvas-local coordinates.
@@ -96,6 +96,10 @@ pub enum DockDragOutcome {
     MoveUnpinned { app_id: String, to: usize },
     /// A pinned item was dragged off the Dock and released to unpin it.
     Unpin { app_id: String },
+    /// A pinned Stack was reordered to `to` within the Stacks section.
+    MoveStack { stack_id: String, to: usize },
+    /// A pinned Stack was dragged off the Dock or onto Trash to unpin it (folder is not deleted).
+    UnpinStack { stack_id: String },
 }
 
 impl IconSlotLayout {
@@ -338,12 +342,45 @@ const DRAG_ICON_SPRING: SpringParams = SpringParams {
     damping: 38.0,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackDragTarget {
+    /// Previewing insertion at index `0..stack_count` within the Stacks section.
+    Slot(usize),
+    /// Pulled far enough off the Dock (or onto Trash) to unpin this Stack.
+    Remove,
+}
+
+#[derive(Debug, Clone)]
+struct StackDragState {
+    stack_id: String,
+    pointer: (f32, f32),
+    grab_offset: (f32, f32),
+    target: StackDragTarget,
+    scale: Spring1D,
+    opacity: Spring1D,
+}
+
+impl StackDragState {
+    fn moving(&self) -> bool {
+        !self.scale.is_settled() || !self.opacity.is_settled()
+    }
+
+    fn advance(&mut self, dt: f32) {
+        self.scale.step(dt, DRAG_ICON_SPRING);
+        self.opacity.step(dt, DRAG_ICON_SPRING);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct UtilitySpringState {
     id: String,
     display_name: String,
+    is_trash: bool,
     scale: Spring1D,
     lift_y: Spring1D,
+    offset_x: Spring1D,
+    offset_y: Spring1D,
+    appear: Spring1D,
     pressed: bool,
     press: f32,
     drop_highlight: Spring1D,
@@ -354,8 +391,12 @@ impl UtilitySpringState {
         Self {
             id: item.id.clone(),
             display_name: item.display_name.clone(),
+            is_trash: matches!(item.kind, DockUtilityKind::Trash { .. }),
             scale: Spring1D::new(1.0),
             lift_y: Spring1D::new(0.0),
+            offset_x: Spring1D::new(0.0),
+            offset_y: Spring1D::new(0.0),
+            appear: Spring1D::new(1.0),
             pressed: false,
             press: 0.0,
             drop_highlight: Spring1D::new(0.0),
@@ -365,6 +406,9 @@ impl UtilitySpringState {
     fn moving(&self) -> bool {
         !self.scale.is_settled()
             || !self.lift_y.is_settled()
+            || !self.offset_x.is_settled()
+            || !self.offset_y.is_settled()
+            || !self.appear.is_settled()
             || !self.drop_highlight.is_settled()
             || (self.pressed && self.press < 1.0)
             || (!self.pressed && self.press > 0.0)
@@ -373,6 +417,9 @@ impl UtilitySpringState {
     fn advance(&mut self, dt: f32) {
         self.scale.step(dt, SCALE_SPRING);
         self.lift_y.step(dt, SCALE_SPRING);
+        self.offset_x.step(dt, DRAG_SLIDE_SPRING);
+        self.offset_y.step(dt, DRAG_SLIDE_SPRING);
+        self.appear.step(dt, APPEAR_SPRING);
         self.drop_highlight.step(dt, DRAG_ICON_SPRING);
         if self.pressed {
             self.press = (self.press + dt / PRESS_IN).min(1.0);
@@ -404,12 +451,14 @@ pub struct DockUiState {
     last_tooltip_label: String,
     initialized_width: bool,
     drag: Option<DragState>,
+    stack_drag: Option<StackDragState>,
     drag_sep_scale: Spring1D,
     sep_offset_x: Spring1D,
     drop_hover_utility: Option<usize>,
     /// Captured `(app_id, drawn_cx, drawn_cy, drawn_scale)` right before a drag ends so every
     /// icon lands/glides from its exact visual position with zero single-frame jump.
     pending_glide: Vec<(String, f32, f32, f32)>,
+    pending_util_glide: Vec<(String, f32, f32, f32)>,
     pending_sep_x: Option<f32>,
     /// Prevents a torn-off unpinned icon from spawning a leaving ghost inside the closed row.
     suppress_leaving_app: Option<String>,
@@ -435,10 +484,12 @@ impl DockUiState {
             last_tooltip_label: String::new(),
             initialized_width: false,
             drag: None,
+            stack_drag: None,
             drag_sep_scale: Spring1D::new(1.0),
             sep_offset_x: Spring1D::new(0.0),
             drop_hover_utility: None,
             pending_glide: Vec::new(),
+            pending_util_glide: Vec::new(),
             pending_sep_x: None,
             suppress_leaving_app: None,
         }
@@ -502,6 +553,7 @@ impl DockUiState {
         {
             for (st, u) in self.utilities.iter_mut().zip(utilities) {
                 st.display_name.clone_from(&u.display_name);
+                st.is_trash = matches!(u.kind, DockUtilityKind::Trash { .. });
             }
             return;
         }
@@ -516,6 +568,7 @@ impl DockUiState {
                     .and_then(Option::take)
                     .unwrap_or_else(|| UtilitySpringState::settled(u));
                 st.display_name.clone_from(&u.display_name);
+                st.is_trash = matches!(u.kind, DockUtilityKind::Trash { .. });
                 st
             })
             .collect();
@@ -583,13 +636,14 @@ impl DockUiState {
             || !self.sep_offset_x.is_settled()
             || !self.leaving.is_empty()
             || self.drag.as_ref().is_some_and(DragState::moving)
+            || self.stack_drag.as_ref().is_some_and(StackDragState::moving)
             || self.springs.iter().any(ItemSpringState::moving)
             || self.utilities.iter().any(UtilitySpringState::moving)
     }
 
-    /// Returns `true` while an icon is being dragged on the Dock.
+    /// Returns `true` while an icon or Stack is being dragged on the Dock.
     pub fn is_dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.stack_drag.is_some()
     }
 
     /// App id of the icon currently being dragged, if any.
@@ -597,10 +651,19 @@ impl DockUiState {
         self.drag.as_ref().map(|d| d.app_id.as_str())
     }
 
-    /// Returns `true` when a dragged pinned icon is pulled far enough off the Dock that releasing
-    /// will unpin/remove it.
+    /// Utility id of the Stack currently being dragged, if any.
+    pub fn dragged_stack_id(&self) -> Option<&str> {
+        self.stack_drag.as_ref().map(|d| d.stack_id.as_str())
+    }
+
+    /// Returns `true` when a dragged pinned icon or Stack is pulled far enough off the Dock that
+    /// releasing will unpin/remove it.
     pub fn is_drag_removing(&self) -> bool {
         matches!(self.drag.as_ref().map(|d| d.target), Some(DragTarget::Remove))
+            || matches!(
+                self.stack_drag.as_ref().map(|d| d.target),
+                Some(StackDragTarget::Remove)
+            )
     }
 
     /// Starts dragging the icon at `index` from canvas-local `pointer`.
@@ -648,6 +711,7 @@ impl DockUiState {
         };
         let mut scale = Spring1D::new(initial_scale);
         scale.set_target(DRAG_LIFT_SCALE);
+        self.stack_drag = None;
         self.drag = Some(DragState {
             app_id: item.app_id.clone(),
             origin_pinned,
@@ -661,7 +725,65 @@ impl DockUiState {
         true
     }
 
-    /// Updates the live pointer position of an active icon drag.
+    /// Starts dragging a pinned Stack utility slot at `utility_index` from canvas-local `pointer`.
+    /// Returns `false` for Trash or out-of-range indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_utility_drag(
+        &mut self,
+        utility_index: usize,
+        pointer: (f32, f32),
+        items: &[DockItem],
+        pinned_count: usize,
+        has_separator: bool,
+        theme: &DockTheme,
+        canvas_size: (u32, u32),
+    ) -> bool {
+        let Some(util) = self.utilities.get(utility_index) else {
+            return false;
+        };
+        if util.is_trash {
+            return false;
+        }
+        let stack_id = util.id.clone();
+        self.reconcile(items);
+        let current = self.build_scene(items, pinned_count, has_separator, theme, canvas_size);
+        let slot = current
+            .icons
+            .iter()
+            .find(|s| s.utility_index == Some(utility_index));
+        let (grab_offset, initial_scale) = match slot {
+            Some(s) => (
+                (s.rect.center_x() - pointer.0, s.rect.center_y() - pointer.1),
+                (s.rect.width / theme.base_icon_size.max(1.0)).max(0.5),
+            ),
+            None => ((0.0, 0.0), 1.0),
+        };
+        for st in &mut self.springs {
+            st.pressed = false;
+            st.press = 0.0;
+        }
+        for st in &mut self.utilities {
+            st.pressed = false;
+            st.press = 0.0;
+        }
+        self.hovered_index = None;
+        self.tooltip_alpha.set_target(0.0);
+        let mut scale = Spring1D::new(initial_scale);
+        scale.set_target(DRAG_LIFT_SCALE);
+        self.drag = None;
+        self.stack_drag = Some(StackDragState {
+            stack_id,
+            pointer,
+            grab_offset,
+            target: StackDragTarget::Slot(utility_index),
+            scale,
+            opacity: Spring1D::new(1.0),
+        });
+        self.update_targets(items, pinned_count, has_separator, theme, canvas_size);
+        true
+    }
+
+    /// Updates the live pointer position of an active icon or Stack drag.
     pub fn update_drag(
         &mut self,
         pointer: (f32, f32),
@@ -673,6 +795,9 @@ impl DockUiState {
     ) {
         if let Some(drag) = &mut self.drag {
             drag.pointer = pointer;
+            self.update_targets(items, pinned_count, has_separator, theme, canvas_size);
+        } else if let Some(sdrag) = &mut self.stack_drag {
+            sdrag.pointer = pointer;
             self.update_targets(items, pinned_count, has_separator, theme, canvas_size);
         }
     }
@@ -690,6 +815,34 @@ impl DockUiState {
         theme: &DockTheme,
         canvas_size: (u32, u32),
     ) -> DockDragOutcome {
+        if self.stack_drag.is_some() {
+            self.capture_glide_snapshot(items, pinned_count, has_separator, theme, canvas_size);
+            let sdrag = self.stack_drag.take().expect("checked above");
+            let origin_idx = self.utilities.iter().position(|u| u.id == sdrag.stack_id);
+            let outcome = match sdrag.target {
+                StackDragTarget::Remove => DockDragOutcome::UnpinStack {
+                    stack_id: sdrag.stack_id,
+                },
+                StackDragTarget::Slot(to) => {
+                    if origin_idx == Some(to) {
+                        DockDragOutcome::Cancelled
+                    } else {
+                        DockDragOutcome::MoveStack {
+                            stack_id: sdrag.stack_id,
+                            to,
+                        }
+                    }
+                }
+            };
+            for st in &mut self.utilities {
+                st.appear.set_target(1.0);
+                st.drop_highlight.set_target(0.0);
+            }
+            if outcome == DockDragOutcome::Cancelled {
+                self.update_targets(items, pinned_count, has_separator, theme, canvas_size);
+            }
+            return outcome;
+        }
         if self.drag.is_none() {
             return DockDragOutcome::Cancelled;
         }
@@ -756,13 +909,18 @@ impl DockUiState {
         theme: &DockTheme,
         canvas_size: (u32, u32),
     ) -> bool {
-        if self.drag.is_none() {
+        if self.drag.is_none() && self.stack_drag.is_none() {
             return false;
         }
         self.capture_glide_snapshot(items, pinned_count, has_separator, theme, canvas_size);
         self.drag = None;
+        self.stack_drag = None;
         for st in &mut self.springs {
             st.appear.set_target(1.0);
+        }
+        for st in &mut self.utilities {
+            st.appear.set_target(1.0);
+            st.drop_highlight.set_target(0.0);
         }
         self.drag_sep_scale.set_target(1.0);
         self.sep_offset_x.set_target(0.0);
@@ -780,12 +938,22 @@ impl DockUiState {
     ) {
         let current = self.build_scene(items, pinned_count, has_separator, theme, canvas_size);
         self.pending_glide.clear();
+        self.pending_util_glide.clear();
         let base = theme.base_icon_size.max(1.0);
         for slot in &current.icons {
-            if slot.is_leaving() || slot.is_utility() {
+            if slot.is_leaving() {
                 continue;
             }
-            if let Some(item) = items.get(slot.item_index) {
+            if let Some(u) = slot.utility_index {
+                if let Some(util) = self.utilities.get(u) {
+                    self.pending_util_glide.push((
+                        util.id.clone(),
+                        slot.rect.center_x(),
+                        slot.rect.center_y(),
+                        (slot.rect.width / base).max(0.25),
+                    ));
+                }
+            } else if let Some(item) = items.get(slot.item_index) {
                 self.pending_glide.push((
                     item.app_id.clone(),
                     slot.rect.center_x(),
@@ -844,6 +1012,9 @@ impl DockUiState {
         if let Some(drag) = &mut self.drag {
             drag.advance(dt);
         }
+        if let Some(sdrag) = &mut self.stack_drag {
+            sdrag.advance(dt);
+        }
         self.drag_sep_scale.step(dt, APPEAR_SPRING);
         self.sep_offset_x.step(dt, DRAG_SLIDE_SPRING);
         self.pill_width.step(dt, PILL_SPRING);
@@ -892,8 +1063,9 @@ impl DockUiState {
 
         // If a drag just ended, seed every surviving icon's glide spring from its live drawn
         // position before the model changed so nothing jumps on release or cancel.
-        if !self.pending_glide.is_empty() {
+        if !self.pending_glide.is_empty() || !self.pending_util_glide.is_empty() {
             let pending = std::mem::take(&mut self.pending_glide);
+            let pending_util = std::mem::take(&mut self.pending_util_glide);
             let pending_sep = self.pending_sep_x.take();
             let baseline_y = pill_bottom - 10.5;
             for st in &mut self.springs {
@@ -902,6 +1074,14 @@ impl DockUiState {
                 {
                     st.appear = Spring1D::new(1.0);
                     st.appear_delay = 0.0;
+                    st.scale = Spring1D::new(drawn_scale);
+                }
+            }
+            for st in &mut self.utilities {
+                if let Some(&(_, _, _, drawn_scale)) =
+                    pending_util.iter().find(|(id, ..)| id == &st.id)
+                {
+                    st.appear = Spring1D::new(1.0);
                     st.scale = Spring1D::new(drawn_scale);
                 }
             }
@@ -936,6 +1116,21 @@ impl DockUiState {
                 }
                 x += size + theme.icon_gap;
             }
+            if has_util_sep {
+                x += util_sep_w;
+            }
+            for st in &mut self.utilities {
+                let size = theme.base_icon_size * st.scale.value;
+                let nom_cx = x + size * 0.5;
+                let nom_cy = baseline_y - size * 0.5 - st.lift_y.value;
+                if let Some(&(_, drawn_cx, drawn_cy, _)) =
+                    pending_util.iter().find(|(id, ..)| id == &st.id)
+                {
+                    st.offset_x = Spring1D::new(drawn_cx - nom_cx);
+                    st.offset_y = Spring1D::new(drawn_cy - nom_cy);
+                }
+                x += size + theme.icon_gap;
+            }
             if let (Some(old_sx), Some(new_sx)) = (pending_sep, new_sep_x) {
                 self.sep_offset_x = Spring1D::new(old_sx - new_sx);
             } else {
@@ -951,6 +1146,14 @@ impl DockUiState {
         {
             self.drag = None;
         }
+        if let Some(sdrag) = &self.stack_drag
+            && !self
+                .utilities
+                .iter()
+                .any(|u| !u.is_trash && u.id == sdrag.stack_id)
+        {
+            self.stack_drag = None;
+        }
 
         if let Some(drag_idx) = self
             .drag
@@ -961,6 +1164,24 @@ impl DockUiState {
                 drag_idx,
                 items,
                 pinned_count,
+                has_separator,
+                theme,
+                canvas_size,
+                pill_top,
+                rest_start_x,
+                rest_pill_w,
+            );
+            return;
+        }
+
+        if let Some(drag_util_idx) = self
+            .stack_drag
+            .as_ref()
+            .and_then(|d| self.utilities.iter().position(|u| u.id == d.stack_id))
+        {
+            self.update_stack_drag_targets(
+                drag_util_idx,
+                items,
                 has_separator,
                 theme,
                 canvas_size,
@@ -1047,6 +1268,9 @@ impl DockUiState {
             let target_lift = (target_scale - 1.0) * 5.0 + if drop_active { 2.5 } else { 0.0 };
             st.scale.set_target(target_scale);
             st.lift_y.set_target(target_lift);
+            st.offset_x.set_target(0.0);
+            st.offset_y.set_target(0.0);
+            st.appear.set_target(1.0);
             st.drop_highlight
                 .set_target(if drop_active { 1.0 } else { 0.0 });
 
@@ -1123,12 +1347,10 @@ impl DockUiState {
         } else {
             0.0
         };
-        let trash_start_x = if util_count > 0 {
-            let last_util_offset = (util_count - 1) as f32 * step;
-            Some(rest_start_x + items.len() as f32 * step + sep_w + util_sep_w + last_util_offset)
-        } else {
-            None
-        };
+        let trash_idx = self.utilities.iter().position(|u| u.is_trash);
+        let trash_start_x = trash_idx.map(|ti| {
+            rest_start_x + items.len() as f32 * step + sep_w + util_sep_w + ti as f32 * step
+        });
 
         let (target, origin_pinned, over_trash) = {
             let drag = self.drag.as_mut().expect("drag active");
@@ -1204,12 +1426,14 @@ impl DockUiState {
             st.lift_y.set_target(0.0);
             st.pressed = false;
         }
-        let last_util = util_count.checked_sub(1);
         for (u, st) in self.utilities.iter_mut().enumerate() {
-            let trash_hit = over_trash && Some(u) == last_util;
+            let trash_hit = over_trash && Some(u) == trash_idx;
             st.scale
                 .set_target(if trash_hit { DROP_HOVER_SCALE } else { 1.0 });
             st.lift_y.set_target(if trash_hit { 3.0 } else { 0.0 });
+            st.offset_x.set_target(0.0);
+            st.offset_y.set_target(0.0);
+            st.appear.set_target(1.0);
             st.drop_highlight
                 .set_target(if trash_hit { 1.0 } else { 0.0 });
             st.pressed = false;
@@ -1350,6 +1574,161 @@ impl DockUiState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn update_stack_drag_targets(
+        &mut self,
+        drag_util_idx: usize,
+        items: &[DockItem],
+        has_separator: bool,
+        theme: &DockTheme,
+        canvas_size: (u32, u32),
+        pill_top: f32,
+        rest_start_x: f32,
+        rest_pill_w: f32,
+    ) {
+        let (canvas_width, _) = canvas_size;
+        let step = theme.base_icon_size + theme.icon_gap;
+        let pill_left = (canvas_width as f32 - rest_pill_w) * 0.5;
+        let pill_right = pill_left + rest_pill_w;
+        let sep_w = if has_separator {
+            theme.separator_width
+        } else {
+            0.0
+        };
+        let util_count = self.utilities.len();
+        let stack_count = self.utilities.iter().filter(|u| !u.is_trash).count();
+        let trash_idx = self.utilities.iter().position(|u| u.is_trash);
+        let has_util_sep = util_count > 0 && !items.is_empty();
+        let util_sep_w = if has_util_sep {
+            theme.separator_width
+        } else {
+            0.0
+        };
+        let util_start_x = rest_start_x + items.len() as f32 * step + sep_w + util_sep_w;
+        let trash_start_x = trash_idx.map(|ti| util_start_x + ti as f32 * step);
+
+        let (target, over_trash) = {
+            let sdrag = self.stack_drag.as_mut().expect("stack drag active");
+            let px = sdrag.pointer.0 + sdrag.grab_offset.0;
+            let py = sdrag.pointer.1 + sdrag.grab_offset.1;
+
+            let over_trash = trash_start_x.is_some_and(|tx| {
+                px >= tx - theme.icon_gap * 0.5
+                    && px <= tx + theme.base_icon_size + theme.icon_gap
+                    && py >= pill_top - theme.base_icon_size * 0.5
+            });
+            let (up_dist, side_dist) = if sdrag.target == StackDragTarget::Remove {
+                (
+                    (theme.base_icon_size * 0.85).max(38.0),
+                    (theme.base_icon_size * 1.0).max(48.0),
+                )
+            } else {
+                (
+                    (theme.base_icon_size * 1.15).max(52.0),
+                    (theme.base_icon_size * 1.4).max(68.0),
+                )
+            };
+            let removing = over_trash
+                || py < pill_top - up_dist
+                || px < pill_left - side_dist
+                || px > pill_right + side_dist;
+
+            let next_target = if removing {
+                StackDragTarget::Remove
+            } else {
+                let raw = ((px - (util_start_x - theme.icon_gap * 0.5)) / step).floor() as isize;
+                let slot = raw.clamp(0, stack_count.saturating_sub(1) as isize) as usize;
+                StackDragTarget::Slot(slot)
+            };
+            sdrag.target = next_target;
+            if next_target == StackDragTarget::Remove {
+                sdrag.scale.set_target(DRAG_REMOVE_SCALE);
+                sdrag.opacity.set_target(DRAG_REMOVE_OPACITY);
+            } else {
+                sdrag.scale.set_target(DRAG_LIFT_SCALE);
+                sdrag.opacity.set_target(1.0);
+            }
+            (next_target, over_trash)
+        };
+
+        self.hovered_index = None;
+        self.tooltip_alpha.set_target(0.0);
+        self.drag_sep_scale.set_target(1.0);
+        self.sep_offset_x.set_target(0.0);
+        for st in &mut self.springs {
+            st.scale.set_target(1.0);
+            st.lift_y.set_target(0.0);
+            st.offset_x.set_target(0.0);
+            st.offset_y.set_target(0.0);
+            st.pressed = false;
+        }
+        for (u, st) in self.utilities.iter_mut().enumerate() {
+            let trash_hit = over_trash && Some(u) == trash_idx;
+            st.scale
+                .set_target(if trash_hit { DROP_HOVER_SCALE } else { 1.0 });
+            st.lift_y.set_target(if trash_hit { 3.0 } else { 0.0 });
+            st.drop_highlight
+                .set_target(if trash_hit { 1.0 } else { 0.0 });
+            st.pressed = false;
+        }
+
+        if target == StackDragTarget::Remove {
+            self.utilities[drag_util_idx].appear.set_target(0.0);
+            for st in &mut self.utilities {
+                st.offset_x.set_target(0.0);
+                st.offset_y.set_target(0.0);
+            }
+            let rem_utils = util_count.saturating_sub(1);
+            let rem_total = items.len() + rem_utils;
+            let rem_util_sep = if rem_utils > 0 && !items.is_empty() {
+                theme.separator_width
+            } else {
+                0.0
+            };
+            let rem_w = rem_total as f32 * theme.base_icon_size
+                + rem_total.saturating_sub(1) as f32 * theme.icon_gap
+                + sep_w
+                + rem_util_sep;
+            let target_pill_w = (rem_w + theme.pill_padding_x * 2.0)
+                .clamp(76.0, (canvas_width as f32 - 36.0).max(76.0));
+            self.pill_width.set_target(target_pill_w);
+            return;
+        }
+
+        self.utilities[drag_util_idx].appear.set_target(1.0);
+
+        // Part neighboring Stacks around the preview slot while keeping Trash pinned on the right.
+        let mut preview_stacks: Vec<Option<usize>> = (0..stack_count)
+            .filter(|&u| u != drag_util_idx)
+            .map(Some)
+            .collect();
+        if let StackDragTarget::Slot(slot) = target {
+            let at = slot.min(preview_stacks.len());
+            preview_stacks.insert(at, None);
+        }
+        for (preview_pos, entry) in preview_stacks.iter().enumerate() {
+            if let Some(orig_u) = *entry {
+                let delta_x = (preview_pos as f32 - orig_u as f32) * step;
+                self.utilities[orig_u].offset_x.set_target(delta_x);
+                self.utilities[orig_u].offset_y.set_target(0.0);
+            }
+        }
+        self.utilities[drag_util_idx].offset_x.set_target(0.0);
+        self.utilities[drag_util_idx].offset_y.set_target(0.0);
+        if let Some(ti) = trash_idx {
+            self.utilities[ti].offset_x.set_target(0.0);
+            self.utilities[ti].offset_y.set_target(0.0);
+        }
+
+        let target_pill_w = rest_pill_w.clamp(76.0, (canvas_width as f32 - 36.0).max(76.0));
+        if !self.initialized_width {
+            self.pill_width = Spring1D::new(target_pill_w);
+            self.initialized_width = true;
+        } else {
+            self.pill_width.set_target(target_pill_w);
+        }
+    }
+
     /// Builds the concrete `DockRenderScene` from current spring values.
     pub fn build_scene(
         &self,
@@ -1444,8 +1823,13 @@ impl DockUiState {
             .iter()
             .map(|&e| slot(e).1)
             .fold(0.0f32, f32::max);
-        let util_sep_w = if !self.utilities.is_empty() && app_open > 0.0 {
-            theme.separator_width * app_open
+        let util_open = self
+            .utilities
+            .iter()
+            .map(|st| st.appear.value.clamp(0.0, 1.0))
+            .fold(0.0f32, f32::max);
+        let util_sep_w = if !self.utilities.is_empty() && app_open > 0.0 && util_open > 0.0 {
+            theme.separator_width * app_open.min(util_open)
         } else {
             0.0
         };
@@ -1454,9 +1838,11 @@ impl DockUiState {
             live_content_w += theme.base_icon_size * slot(entry).0 + gap_after(k);
         }
         for (u, st) in self.utilities.iter().enumerate() {
-            live_content_w += theme.base_icon_size * st.scale.value;
+            let appear = st.appear.value.max(0.0);
+            live_content_w += theme.base_icon_size * st.scale.value * appear;
             if u + 1 < self.utilities.len() {
-                live_content_w += theme.icon_gap;
+                let next_appear = self.utilities[u + 1].appear.value.clamp(0.0, 1.0);
+                live_content_w += theme.icon_gap * appear.min(1.0).min(next_appear);
             }
         }
 
@@ -1581,7 +1967,11 @@ impl DockUiState {
             cur_x += size + gap_after(k);
         }
 
-        // Right-hand utility section (separator + Trash / future Stacks).
+        // Right-hand utility section (separator + Stacks + Trash).
+        let stack_drag_idx = self
+            .stack_drag
+            .as_ref()
+            .and_then(|d| self.utilities.iter().position(|u| u.id == d.stack_id));
         if util_sep_w > 0.0 {
             if util_sep_w >= 0.5 {
                 let sx = cur_x + util_sep_w * 0.5;
@@ -1590,14 +1980,49 @@ impl DockUiState {
             cur_x += util_sep_w;
         }
         for (u, st) in self.utilities.iter().enumerate() {
+            let appear = st.appear.value.max(0.0);
+            let slot_w = theme.base_icon_size * st.scale.value * appear;
+            let next_gap = if u + 1 < self.utilities.len() {
+                let next_appear = self.utilities[u + 1].appear.value.clamp(0.0, 1.0);
+                theme.icon_gap * appear.min(1.0).min(next_appear)
+            } else {
+                0.0
+            };
+            if let Some(sdrag) = self.stack_drag.as_ref()
+                && Some(u) == stack_drag_idx
+            {
+                let icon = theme.base_icon_size * sdrag.scale.value.max(0.25);
+                let half = icon * 0.5;
+                let cx = (sdrag.pointer.0 + sdrag.grab_offset.0)
+                    .clamp(half + 4.0, (canvas_width as f32 - half - 4.0).max(half + 4.0));
+                let cy = (sdrag.pointer.1 + sdrag.grab_offset.1)
+                    .clamp(half + 4.0, (baseline_y - half).max(half + 4.0));
+                let rect = RectF::new(cx - half, cy - half, icon, icon);
+                dragged_slot = Some(IconSlotLayout {
+                    item_index: usize::MAX,
+                    utility_index: Some(u),
+                    rect,
+                    scale: sdrag.scale.value,
+                    is_running: false,
+                    is_focused: false,
+                    dot_center: (rect.center_x(), dot_y),
+                    leaving: None,
+                    press_inset: 0.0,
+                    opacity: sdrag.opacity.value.clamp(0.0, 1.0),
+                    is_dragged: true,
+                    drop_highlight: 0.0,
+                });
+                cur_x += slot_w + next_gap;
+                continue;
+            }
             let icon = theme.base_icon_size * st.scale.value;
             let icon_y = baseline_y - icon - st.lift_y.value;
-            let full = RectF::new(cur_x, icon_y, icon, icon);
+            let full = RectF::new(cur_x + (slot_w - icon) * 0.5, icon_y, icon, icon);
             let pk = st.press.clamp(0.0, 1.0);
             let pressed = icon * (1.0 - PRESS_SHRINK * pk * pk * (3.0 - 2.0 * pk));
             let rect = RectF::new(
-                full.x + (icon - pressed) * 0.5,
-                full.y + (icon - pressed) * 0.5,
+                full.x + (icon - pressed) * 0.5 + st.offset_x.value,
+                full.y + (icon - pressed) * 0.5 + st.offset_y.value,
                 pressed,
                 pressed,
             );
@@ -1615,10 +2040,7 @@ impl DockUiState {
                 is_dragged: false,
                 drop_highlight: st.drop_highlight.value.clamp(0.0, 1.0),
             });
-            cur_x += icon;
-            if u + 1 < self.utilities.len() {
-                cur_x += theme.icon_gap;
-            }
+            cur_x += slot_w + next_gap;
         }
 
         // Draw the dragged icon last so it floats cleanly above every neighbor and utility.
@@ -2617,6 +3039,183 @@ mod tests {
         );
         assert_eq!(outcome, DockDragOutcome::Unpin { app_id: target_id });
         assert!(model.unpin_item(0));
+        settle(&mut ui, &model, &theme, size, 180);
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn stacks_reorder_tear_off_and_never_trigger_trash_for_app_drag() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        let dl = shell_core::PinnedStack::from_folder_path(r"C:\Users\Alex\Downloads").unwrap();
+        let docs = shell_core::PinnedStack::from_folder_path(r"C:\Users\Alex\Documents").unwrap();
+        assert!(model.pin_stack(dl.clone()));
+        assert!(model.pin_stack(docs.clone()));
+
+        let theme = DockTheme::light();
+        let size = DockUiState::required_canvas_size_with_utilities(
+            model.items().len(),
+            model.utilities().len(),
+            2,
+            &theme,
+            1920,
+        );
+        let mut ui = DockUiState::new();
+        ui.set_utilities(model.utilities());
+        settle(&mut ui, &model, &theme, size, 120);
+
+        // Trash cannot be dragged; Stacks can.
+        let rest = scene(&ui, &model, &theme, size);
+        let stack0_c = rest
+            .icons
+            .iter()
+            .find(|s| s.utility_index == Some(0))
+            .map(|s| (s.rect.center_x(), s.rect.center_y()))
+            .unwrap();
+        let stack1_c = rest
+            .icons
+            .iter()
+            .find(|s| s.utility_index == Some(1))
+            .map(|s| (s.rect.center_x(), s.rect.center_y()))
+            .unwrap();
+        let trash_c = rest
+            .icons
+            .iter()
+            .find(|s| s.utility_index == Some(2))
+            .map(|s| (s.rect.center_x(), s.rect.center_y()))
+            .unwrap();
+        assert!(!ui.begin_utility_drag(
+            2,
+            trash_c,
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        ));
+
+        // Dragging a pinned app onto a Stack does NOT mark it as Trash remove.
+        let app0_c = (rest.icons[0].rect.center_x(), rest.icons[0].rect.center_y());
+        assert!(ui.begin_drag(
+            0,
+            app0_c,
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        ));
+        ui.update_drag(
+            stack0_c,
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        );
+        assert!(!ui.is_drag_removing());
+        assert!(ui.cancel_drag(
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        ));
+        settle(&mut ui, &model, &theme, size, 180);
+
+        // Drag Stack 0 onto Stack 1 -> MoveStack { to: 1 } and zero-idle settle.
+        assert!(ui.begin_utility_drag(
+            0,
+            stack0_c,
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        ));
+        assert!(ui.is_dragging());
+        ui.update_drag(
+            stack1_c,
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        );
+        settle(&mut ui, &model, &theme, size, 120);
+        let outcome = ui.finish_drag(
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        );
+        assert_eq!(
+            outcome,
+            DockDragOutcome::MoveStack {
+                stack_id: dl.id.clone(),
+                to: 1,
+            }
+        );
+        assert!(model.move_stack(0, 1));
+        ui.set_utilities(model.utilities());
+        settle(&mut ui, &model, &theme, size, 180);
+        assert!(!ui.is_animating());
+
+        // Drag Stack onto Trash -> swells Trash and UnpinStack.
+        let rest2 = scene(&ui, &model, &theme, size);
+        let s0 = rest2
+            .icons
+            .iter()
+            .find(|s| s.utility_index == Some(0))
+            .map(|s| (s.rect.center_x(), s.rect.center_y()))
+            .unwrap();
+        let tr = rest2
+            .icons
+            .iter()
+            .find(|s| s.utility_index == Some(2))
+            .map(|s| (s.rect.center_x(), s.rect.center_y()))
+            .unwrap();
+        assert!(ui.begin_utility_drag(
+            0,
+            s0,
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        ));
+        ui.update_drag(
+            tr,
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        );
+        settle(&mut ui, &model, &theme, size, 120);
+        assert!(ui.is_drag_removing());
+        let over_tr = scene(&ui, &model, &theme, size);
+        let trash_hi = over_tr
+            .icons
+            .iter()
+            .find(|s| s.utility_index == Some(2))
+            .unwrap();
+        assert!(trash_hi.drop_highlight > 0.8);
+        let unpin = ui.finish_drag(
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            size,
+        );
+        assert_eq!(
+            unpin,
+            DockDragOutcome::UnpinStack {
+                stack_id: docs.id.clone(),
+            }
+        );
+        assert!(model.unpin_stack(&docs.id));
+        ui.set_utilities(model.utilities());
         settle(&mut ui, &model, &theme, size, 180);
         assert!(!ui.is_animating());
     }
