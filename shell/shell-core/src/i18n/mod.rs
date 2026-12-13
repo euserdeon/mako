@@ -638,6 +638,11 @@ pub struct UiStrings {
     pub stack_item_count_one: &'static str,
     pub stack_item_count_many: &'static str,
 
+    // Floating System HUD (Volume / Mute / Brightness)
+    pub hud_volume: &'static str,
+    pub hud_muted: &'static str,
+    pub hud_brightness: &'static str,
+
     // System Tray popover & pinned bar menu
     pub tray_title: &'static str,
     pub tray_empty: &'static str,

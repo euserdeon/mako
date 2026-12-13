@@ -188,6 +188,10 @@ pub const SHELL: UiStrings = UiStrings {
     stack_item_count_one: "1 item",
     stack_item_count_many: "{0} items",
 
+    hud_volume: "Volume",
+    hud_muted: "Muted",
+    hud_brightness: "Brightness",
+
     tray_title: "System Tray",
     tray_empty: "No active tray icons",
     tray_empty_hint: "Background apps appear here while running.",
