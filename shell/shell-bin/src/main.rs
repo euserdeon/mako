@@ -343,8 +343,6 @@ mod windows_app {
         config_path: PathBuf,
         reserve_appbar: bool,
         replace_taskbar: bool,
-        show_system_hud: bool,
-        show_window_switcher: bool,
         menu_bar_cfg: MenuBarConfig,
         system_lang: Language,
         system_24h: bool,
@@ -709,8 +707,6 @@ mod windows_app {
                 config_path,
                 reserve_appbar,
                 replace_taskbar,
-                show_system_hud: true,
-                show_window_switcher: true,
                 theme,
                 appearance,
                 os_dark,
@@ -2264,11 +2260,9 @@ mod windows_app {
                 self.reserve_appbar,
                 self.replace_taskbar,
             );
-            // `set_appearance` writes the menu bar too (Settings → Menu Bar).
+            // `set_appearance` writes the menu bar, HUD, and Window Switcher flags too.
             cfg.set_appearance(self.appearance, mode);
             cfg.pinned_tray_items = self.pinned_tray_keys.clone();
-            cfg.show_system_hud = self.show_system_hud;
-            cfg.show_window_switcher = self.show_window_switcher;
             if let Err(err) = cfg.save(&self.config_path) {
                 diag_log(&format!("saving dock config failed: {err}"));
                 return false;
@@ -2320,6 +2314,16 @@ mod windows_app {
                     if let Some(switcher) = &main.switcher {
                         switcher.set_look(look);
                     }
+                }
+                if previous_dock.show_system_hud != appearance.dock.show_system_hud
+                    && let Some(hud) = &main.hud
+                {
+                    hud.set_enabled(appearance.dock.show_system_hud);
+                }
+                if previous_dock.show_window_switcher != appearance.dock.show_window_switcher
+                    && let Some(switcher) = &main.switcher
+                {
+                    switcher.set_enabled(appearance.dock.show_window_switcher);
                 }
                 main.menu_styler.set_dark_mode(now_dark);
                 for other in &main.others {
@@ -4251,8 +4255,6 @@ mod windows_app {
         let (request_tx, requests) = mpsc::channel();
         let (switcher_tx, switcher_actions) = mpsc::channel();
         let trash_monitor = Some(AsyncTrashMonitor::start(window.hwnd()));
-        let show_system_hud = config.show_system_hud;
-        let show_window_switcher = config.show_window_switcher;
         let main = MainServices {
             window_animator,
             alerts: AlertService::start(
@@ -4269,7 +4271,7 @@ mod windows_app {
                     theme: theme.clone(),
                 },
                 window.capture_source(),
-                show_system_hud,
+                appearance.dock.show_system_hud,
             ),
             switcher: WindowSwitcherService::start(
                 AlertLook {
@@ -4279,7 +4281,7 @@ mod windows_app {
                 window.capture_source(),
                 shell_pid,
                 Arc::clone(&windows),
-                show_window_switcher,
+                appearance.dock.show_window_switcher,
                 switcher_tx,
                 window.ipc_wake_handle(),
             ),
@@ -4330,8 +4332,6 @@ mod windows_app {
         app.network = network;
         app.status_worker = Some(status_worker);
         app.pinned_tray_keys = config.pinned_tray_items.clone();
-        app.show_system_hud = show_system_hud;
-        app.show_window_switcher = show_window_switcher;
         app.spotlight_hotkey = spotlight_hotkey;
 
         // Pre-populate startup icons synchronously so Frame #0 renders crisp icons with zero pop-in.
