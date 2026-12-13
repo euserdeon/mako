@@ -592,6 +592,11 @@ impl CalendarMonth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpotlightItemKind {
     Calculator,
+    Timer,
+    Alarm,
+    CalendarEvent,
+    Action,
+    Setting,
     App,
     Folder,
     RecentFile,

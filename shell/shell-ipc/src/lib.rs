@@ -8,8 +8,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use shell_core::calendar::{Date, ItemId, Section};
-use shell_core::{Appearance, Language, ScreenRect};
+use shell_core::calendar::{Date, DateTime, ItemId, Section, TimeOfDay};
+use shell_core::{Appearance, Language, ScreenRect, SettingsPage};
 use thiserror::Error;
 
 /// Errors returned by IPC message framing or pipe client I/O.
@@ -82,6 +82,8 @@ pub enum FinderMessage {
 pub enum SettingsMessage {
     /// Bring the existing Settings window forward (single instance).
     Focus,
+    /// Open a specific sidebar page and bring the Settings window forward.
+    ShowPage { page: SettingsPage },
     /// The Dock changed the appearance itself (for example from its context menu).
     AppearanceChanged { appearance: Appearance },
 }
@@ -104,6 +106,26 @@ pub enum CalendarMessage {
     RuntimeChanged,
     /// "Repeat" on a timer's banner: start that timer again.
     RestartTimer { timer: ItemId },
+    /// Create and immediately start a countdown timer without stealing focus.
+    StartTimer { duration_ms: u64, label: String },
+    /// Pause a running timer without stealing focus.
+    PauseTimer { timer: ItemId },
+    /// Resume a paused timer (or start an idle one) without stealing focus.
+    ResumeTimer { timer: ItemId },
+    /// Extend a running or paused timer by `extra_ms` without stealing focus.
+    AddTimerTime { timer: ItemId, extra_ms: u64 },
+    /// Reset a timer back to idle without stealing focus.
+    ResetTimer { timer: ItemId },
+    /// Delete a timer without stealing focus.
+    RemoveTimer { timer: ItemId },
+    /// Create and arm a one-shot alarm without stealing focus.
+    CreateAlarm { time: TimeOfDay, label: String },
+    /// Create a timed calendar event without stealing focus.
+    CreateEvent {
+        title: String,
+        start: DateTime,
+        duration_minutes: i64,
+    },
 }
 
 /// Control commands sent from Mako Shell / Settings to the optional `mako-decorator.exe` host.
@@ -346,11 +368,22 @@ mod tests {
         assert_eq!(decode_line::<FinderMessage>(&line).unwrap(), preview);
         for msg in [
             SettingsMessage::Focus,
+            SettingsMessage::ShowPage {
+                page: SettingsPage::MenuBar,
+            },
             SettingsMessage::AppearanceChanged { appearance },
         ] {
             let line = encode_line(&msg).unwrap();
             assert_eq!(decode_line::<SettingsMessage>(&line).unwrap(), msg);
         }
+        assert_eq!(
+            encode_line(&SettingsMessage::ShowPage {
+                page: SettingsPage::DesktopDock,
+            })
+            .unwrap()
+            .trim(),
+            "{\"type\":\"show_page\",\"page\":\"desktop_dock\"}"
+        );
         assert_eq!(
             settings_pipe_name_for_user("Deon M"),
             r"\\.\pipe\mako-settings-deon_m"
@@ -369,6 +402,29 @@ mod tests {
             },
             CalendarMessage::AppearanceChanged {
                 appearance: Appearance::default(),
+            },
+            CalendarMessage::RuntimeChanged,
+            CalendarMessage::RestartTimer { timer: 7 },
+            CalendarMessage::StartTimer {
+                duration_ms: 600_000,
+                label: "Coffee".into(),
+            },
+            CalendarMessage::PauseTimer { timer: 7 },
+            CalendarMessage::ResumeTimer { timer: 7 },
+            CalendarMessage::AddTimerTime {
+                timer: 7,
+                extra_ms: 60_000,
+            },
+            CalendarMessage::ResetTimer { timer: 7 },
+            CalendarMessage::RemoveTimer { timer: 7 },
+            CalendarMessage::CreateAlarm {
+                time: TimeOfDay::new(7, 30),
+                label: "Wake".into(),
+            },
+            CalendarMessage::CreateEvent {
+                title: "Standup".into(),
+                start: date.at(9, 30),
+                duration_minutes: 30,
             },
         ] {
             let line = encode_line(&msg).unwrap();

@@ -1430,6 +1430,7 @@ impl CalendarApp {
         let Some(path) = &self.data_path else {
             return;
         };
+        let _lock = crate::ecosystem::CalendarDataLock::acquire();
         match store::save(path, &self.data) {
             Ok(()) => tell_dock(),
             Err(err) => eprintln!("saving the calendar: {err}"),
@@ -4400,6 +4401,136 @@ impl CalendarApp {
         self.damage = Damage::Full;
     }
 
+    /// Handles one incoming IPC message. Returns `true` when the message should bring the
+    /// Calendar window forward (background mutations from Spotlight/Menu Bar never steal focus).
+    fn apply_ipc_message(&mut self, message: CalendarMessage) -> bool {
+        match message {
+            CalendarMessage::Focus => true,
+            CalendarMessage::ShowDate { date } => {
+                if date.is_valid() {
+                    self.dismiss_editor();
+                    self.show_section(Section::Calendar);
+                    self.select(date);
+                }
+                true
+            }
+            CalendarMessage::ShowEvent { event, date } => {
+                if date.is_valid() {
+                    self.dismiss_editor();
+                    self.show_section(Section::Calendar);
+                    self.select(date);
+                    let occurrence = self.agenda.iter().find(|item| item.event == event);
+                    if let Some(start) = occurrence.map(|item| item.start) {
+                        self.open_event(event, start, date);
+                    }
+                }
+                true
+            }
+            CalendarMessage::ShowSection { section } => {
+                self.show_section(section);
+                true
+            }
+            CalendarMessage::AppearanceChanged { appearance } => {
+                self.set_appearance(appearance);
+                false
+            }
+            CalendarMessage::RuntimeChanged => {
+                self.reload_runtime();
+                false
+            }
+            CalendarMessage::RestartTimer { timer } => {
+                self.restart_timer(timer);
+                false
+            }
+            CalendarMessage::StartTimer { duration_ms, label } => {
+                self.data
+                    .start_quick_timer(duration_ms, label, (self.now_ms)());
+                self.save();
+                self.update_layout();
+                if self.section == Section::Timer {
+                    self.damage.mark(Damage::Pane);
+                }
+                false
+            }
+            CalendarMessage::PauseTimer { timer } => {
+                if self.data.pause_timer(timer, (self.now_ms)()) {
+                    self.save();
+                    self.update_layout();
+                    if self.section == Section::Timer {
+                        self.damage.mark(Damage::Pane);
+                    }
+                }
+                false
+            }
+            CalendarMessage::ResumeTimer { timer } => {
+                if self.data.resume_timer(timer, (self.now_ms)()) {
+                    self.save();
+                    self.update_layout();
+                    if self.section == Section::Timer {
+                        self.damage.mark(Damage::Pane);
+                    }
+                }
+                false
+            }
+            CalendarMessage::AddTimerTime { timer, extra_ms } => {
+                if self.data.add_timer_time(timer, extra_ms, (self.now_ms)()) {
+                    self.save();
+                    self.update_layout();
+                    if self.section == Section::Timer {
+                        self.damage.mark(Damage::Pane);
+                    }
+                }
+                false
+            }
+            CalendarMessage::ResetTimer { timer } => {
+                if self.data.reset_timer(timer) {
+                    self.save();
+                    self.update_layout();
+                    if self.section == Section::Timer {
+                        self.damage.mark(Damage::Pane);
+                    }
+                }
+                false
+            }
+            CalendarMessage::RemoveTimer { timer } => {
+                if self.data.remove_timer(timer) {
+                    self.save();
+                    self.update_layout();
+                    if self.section == Section::Timer {
+                        self.damage.mark(Damage::Pane);
+                    }
+                }
+                false
+            }
+            CalendarMessage::CreateAlarm { time, label } => {
+                self.data.create_quick_alarm(time, label, self.now());
+                self.save();
+                self.update_layout();
+                if self.section == Section::Alarms {
+                    self.damage.mark(Damage::Pane);
+                }
+                false
+            }
+            CalendarMessage::CreateEvent {
+                title,
+                start,
+                duration_minutes,
+            } => {
+                if start.date.is_valid() && !title.trim().is_empty() {
+                    let lang = self.strings.lang;
+                    self.data
+                        .create_quick_event(title, start, duration_minutes, lang);
+                    self.save();
+                    self.refresh();
+                    if self.section == Section::Calendar {
+                        self.damage = Damage::Full;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     fn handle_inbox(&mut self, window: &SettingsWindow) {
         self.sample_wallpaper(window);
         self.refresh_today();
@@ -4419,37 +4550,8 @@ impl CalendarApp {
             .map(|inbox| inbox.try_iter().collect())
             .unwrap_or_default();
         for message in messages {
-            match message {
-                CalendarMessage::Focus => self.bring_forward(window),
-                CalendarMessage::ShowDate { date } => {
-                    if date.is_valid() {
-                        self.dismiss_editor();
-                        self.show_section(Section::Calendar);
-                        self.select(date);
-                    }
-                    self.bring_forward(window);
-                }
-                CalendarMessage::ShowEvent { event, date } => {
-                    if date.is_valid() {
-                        self.dismiss_editor();
-                        self.show_section(Section::Calendar);
-                        self.select(date);
-                        let occurrence = self.agenda.iter().find(|item| item.event == event);
-                        if let Some(start) = occurrence.map(|item| item.start) {
-                            self.open_event(event, start, date);
-                        }
-                    }
-                    self.bring_forward(window);
-                }
-                CalendarMessage::ShowSection { section } => {
-                    self.show_section(section);
-                    self.bring_forward(window);
-                }
-                CalendarMessage::AppearanceChanged { appearance } => {
-                    self.set_appearance(appearance);
-                }
-                CalendarMessage::RuntimeChanged => self.reload_runtime(),
-                CalendarMessage::RestartTimer { timer } => self.restart_timer(timer),
+            if self.apply_ipc_message(message) {
+                self.bring_forward(window);
             }
         }
     }
@@ -7711,5 +7813,58 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn ecosystem_ipc_mutations_update_calendar_state_without_stealing_focus() {
+        let mut app = app_with(&[]);
+        app.now_ms = || 10_000_000;
+        assert_eq!(app.section, Section::Calendar);
+
+        // Background mutations must NOT request window focus or switch the user's section.
+        assert!(!app.apply_ipc_message(CalendarMessage::StartTimer {
+            duration_ms: 300_000,
+            label: "Tea".into(),
+        }));
+        assert_eq!(app.section, Section::Calendar);
+        assert_eq!(app.data.timers.len(), 1);
+        let timer_id = app.data.timers[0].id;
+
+        assert!(!app.apply_ipc_message(CalendarMessage::AddTimerTime {
+            timer: timer_id,
+            extra_ms: 60_000,
+        }));
+        assert!(!app.apply_ipc_message(CalendarMessage::PauseTimer { timer: timer_id }));
+        assert_eq!(
+            app.data.timer(timer_id).unwrap().remaining_ms(10_000_000),
+            360_000
+        );
+        assert!(!app.apply_ipc_message(CalendarMessage::ResumeTimer { timer: timer_id }));
+        assert!(!app.apply_ipc_message(CalendarMessage::ResetTimer { timer: timer_id }));
+        assert!(!app.apply_ipc_message(CalendarMessage::RemoveTimer { timer: timer_id }));
+        assert!(app.data.timers.is_empty());
+
+        assert!(!app.apply_ipc_message(CalendarMessage::CreateAlarm {
+            time: TimeOfDay::new(6, 45),
+            label: "Run".into(),
+        }));
+        assert_eq!(app.data.alarms.len(), 1);
+
+        assert!(!app.apply_ipc_message(CalendarMessage::CreateEvent {
+            title: "Sync".into(),
+            start: TODAY.at(14, 0),
+            duration_minutes: 30,
+        }));
+        assert!(app.agenda.iter().any(|o| {
+            app.data
+                .event(o.event)
+                .is_some_and(|ev| ev.title == "Sync")
+        }));
+
+        // Explicit navigation messages DO request focus.
+        assert!(app.apply_ipc_message(CalendarMessage::ShowSection {
+            section: Section::Timer,
+        }));
+        assert_eq!(app.section, Section::Timer);
     }
 }

@@ -8,6 +8,7 @@ pub mod alerts;
 pub mod cities;
 pub mod clocks;
 pub mod date;
+pub mod live;
 pub mod model;
 pub mod month_view;
 pub mod recur;
@@ -19,6 +20,12 @@ pub mod time_grid;
 
 pub use alerts::{Alert, AlertAction, AlertKind, AlertSound, AlertWords, alert_for};
 pub use date::{Date, DateTime, MINUTES_PER_DAY, TimeOfDay, Weekday, WeekdaySet, month_grid};
+pub use live::{
+    DEFAULT_EVENT_REMINDER_MINUTES, DEFAULT_QUICK_EVENT_MINUTES, LiveTimer,
+    MAX_QUICK_EVENT_MINUTES, MAX_TIMER_DURATION_MS, MIN_TIMER_DURATION_MS, UpcomingEvent,
+    active_timers, day_events, format_timer_countdown, next_timed_event, next_timer_tick_ms,
+    primary_live_timer, search_events, upcoming_events,
+};
 pub use model::{
     Alarm, CalendarData, CalendarInfo, CalendarSettings, CalendarView, Event, ItemId, Repeat,
     RepeatUnit, Runtime, Section, Stopwatch, StopwatchState, Timer, TimerState, WorldClock,
