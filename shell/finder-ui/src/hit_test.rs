@@ -5,6 +5,15 @@ pub use mako_chrome::TrafficLightKind;
 
 use crate::layout::FinderLayout;
 
+/// Quick action buttons inside the collapsible Preview / Inspector pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorActionKind {
+    QuickLook,
+    Open,
+    CopyPath,
+    Reveal,
+}
+
 /// Interactive element located beneath a pointer coordinate `(x, y)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinderHitTarget {
@@ -38,9 +47,15 @@ pub enum FinderHitTarget {
     ScrollbarTrack,
     ContentEmpty,
     QuickLookClose,
+    QuickLookCopyPath,
     QuickLookOpen,
+    QuickLookPrevPage,
+    QuickLookNextPage,
     QuickLookBody,
     QuickLookScrim,
+    InspectorTagDot(usize),
+    InspectorAction(InspectorActionKind),
+    InspectorBackground,
     GoToFolderInput,
     GoToFolderGoButton,
     GoToFolderSuggestion(usize),
@@ -126,8 +141,21 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
         if ql.close_btn.contains(x, y) {
             return FinderHitTarget::QuickLookClose;
         }
+        if ql.copy_path_btn.contains(x, y) {
+            return FinderHitTarget::QuickLookCopyPath;
+        }
         if ql.open_btn.contains(x, y) {
             return FinderHitTarget::QuickLookOpen;
+        }
+        if let Some(prev) = ql.prev_page_btn
+            && prev.contains(x, y)
+        {
+            return FinderHitTarget::QuickLookPrevPage;
+        }
+        if let Some(next) = ql.next_page_btn
+            && next.contains(x, y)
+        {
+            return FinderHitTarget::QuickLookNextPage;
         }
         if ql.sheet_rect.contains(x, y) {
             return FinderHitTarget::QuickLookBody;
@@ -264,6 +292,30 @@ pub fn hit_test(layout: &FinderLayout, x: f32, y: f32) -> FinderHitTarget {
             }
         }
         return FinderHitTarget::PathBarBackground;
+    }
+
+    // 8c. Collapsible Right Preview / Inspector Pane
+    if let Some(insp) = layout.preview_inspector
+        && insp.rect.contains(x, y)
+    {
+        for (idx, dot) in insp.tag_dots.iter().enumerate() {
+            if dot.contains(x, y) {
+                return FinderHitTarget::InspectorTagDot(idx);
+            }
+        }
+        if insp.action_quick_look.contains(x, y) {
+            return FinderHitTarget::InspectorAction(InspectorActionKind::QuickLook);
+        }
+        if insp.action_open.contains(x, y) {
+            return FinderHitTarget::InspectorAction(InspectorActionKind::Open);
+        }
+        if insp.action_copy_path.contains(x, y) {
+            return FinderHitTarget::InspectorAction(InspectorActionKind::CopyPath);
+        }
+        if insp.action_reveal.contains(x, y) {
+            return FinderHitTarget::InspectorAction(InspectorActionKind::Reveal);
+        }
+        return FinderHitTarget::InspectorBackground;
     }
 
     // 9. Active Content Viewport

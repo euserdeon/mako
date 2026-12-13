@@ -10,6 +10,7 @@ pub mod finder_renderer;
 pub mod icon_cache;
 pub mod icons;
 pub mod primitives;
+pub mod syntax;
 pub mod text;
 
 pub use finder_renderer::{FinderRenderContext, FinderRenderer};

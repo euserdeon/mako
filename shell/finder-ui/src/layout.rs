@@ -1,7 +1,7 @@
 //! Responsive pixel-accurate macOS Tahoe Finder layout and viewport virtualization.
 
 use finder_core::{
-    BatchRenameMode, FinderModel, SortColumn, ViewMode, path_breadcrumbs,
+    BatchRenameMode, FinderModel, QuickLookContent, SortColumn, ViewMode, path_breadcrumbs,
 };
 pub use mako_chrome::TrafficLightsLayout;
 use mako_chrome::{ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics, WindowCapabilities};
@@ -105,12 +105,27 @@ pub struct MillerInspectorLayout {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct PreviewInspectorLayout {
+    pub rect: RectF,
+    pub preview_rect: RectF,
+    pub tag_dots: [RectF; 7],
+    pub action_quick_look: RectF,
+    pub action_open: RectF,
+    pub action_copy_path: RectF,
+    pub action_reveal: RectF,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct QuickLookLayout {
     pub sheet_rect: RectF,
     pub header_rect: RectF,
     pub close_btn: RectF,
+    pub copy_path_btn: RectF,
     pub open_btn: RectF,
     pub body_rect: RectF,
+    pub footer_rect: Option<RectF>,
+    pub prev_page_btn: Option<RectF>,
+    pub next_page_btn: Option<RectF>,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +214,7 @@ pub struct FinderLayout {
     pub icon_cell_height: f32,
     pub miller_columns: Vec<MillerColumnLayout>,
     pub miller_inspector: Option<MillerInspectorLayout>,
+    pub preview_inspector: Option<PreviewInspectorLayout>,
     pub content_total_height: f32,
     pub content_total_width: f32,
     pub scrollbar_track: RectF,
@@ -495,15 +511,71 @@ impl FinderLayout {
             };
         let main_rect = RectF::new(main_x, content_top, main_w, (content_bottom - content_top).max(40.0));
 
+        // 4b. Optional Collapsible Right Preview / Inspector Pane (List & Icon Views)
+        let (list_area_w, preview_inspector) =
+            if model.config.show_preview_pane && model.config.view_mode != ViewMode::Columns && main_w >= 460.0 * s {
+                let insp_w = (264.0 * s).min((main_w * 0.36).max(196.0 * s)).round();
+                let area_w = (main_w - insp_w).max(200.0 * s);
+                let insp_rect = RectF::new(main_x + area_w, content_top, insp_w, main_rect.height);
+                let prev_sz = (112.0 * s).min(insp_w - 36.0 * s).max(64.0 * s).round();
+                let preview_rect = RectF::new(
+                    (insp_rect.center_x() - prev_sz * 0.5).round(),
+                    insp_rect.y + (20.0 * s).round(),
+                    prev_sz,
+                    prev_sz,
+                );
+                let pad = (16.0 * s).round();
+                let rw = (insp_w - pad * 2.0).max(40.0);
+                // Interactive 7-color tag row sits below title/subtitle + divider
+                let tag_y = preview_rect.bottom() + (68.0 * s).round();
+                let dot_sz = (18.0 * s).round();
+                let dot_gap = ((rw - dot_sz * 7.0) / 6.0).clamp(2.0 * s, 10.0 * s);
+                let total_dots_w = dot_sz * 7.0 + dot_gap * 6.0;
+                let dot_x0 = (insp_rect.center_x() - total_dots_w * 0.5).round();
+                let mut tag_dots = [RectF::new(0.0, 0.0, 0.0, 0.0); 7];
+                for (i, slot) in tag_dots.iter_mut().enumerate() {
+                    *slot = RectF::new(
+                        dot_x0 + (i as f32) * (dot_sz + dot_gap),
+                        tag_y,
+                        dot_sz,
+                        dot_sz,
+                    );
+                }
+                // 2x2 Quick Actions pill row anchored cleanly near the bottom of the inspector
+                let btn_h = (26.0 * s).round();
+                let btn_gap = (6.0 * s).round();
+                let btn_w = ((rw - btn_gap) * 0.5).floor();
+                let row2_y = (insp_rect.bottom() - pad - btn_h).max(tag_y + 120.0 * s);
+                let row1_y = row2_y - btn_gap - btn_h;
+                let action_quick_look = RectF::new(insp_rect.x + pad, row1_y, btn_w, btn_h);
+                let action_open = RectF::new(action_quick_look.right() + btn_gap, row1_y, btn_w, btn_h);
+                let action_copy_path = RectF::new(insp_rect.x + pad, row2_y, btn_w, btn_h);
+                let action_reveal = RectF::new(action_copy_path.right() + btn_gap, row2_y, btn_w, btn_h);
+                (
+                    area_w,
+                    Some(PreviewInspectorLayout {
+                        rect: insp_rect,
+                        preview_rect,
+                        tag_dots,
+                        action_quick_look,
+                        action_open,
+                        action_copy_path,
+                        action_reveal,
+                    }),
+                )
+            } else {
+                (main_w, None)
+            };
+
         // 5. List View Column Headers (Name flexes to fill remaining width cleanly)
         let list_header_h = if model.config.view_mode == ViewMode::List {
             (26.0 * s).round()
         } else {
             0.0
         };
-        let list_header_rect = RectF::new(main_x, content_top, main_w, list_header_h);
+        let list_header_rect = RectF::new(main_x, content_top, list_area_w, list_header_h);
         let row_inset_x = (10.0 * s).round();
-        let inner_w = (main_w - row_inset_x * 2.0).max(200.0);
+        let inner_w = (list_area_w - row_inset_x * 2.0).max(200.0);
 
         let col_size_w = (model.config.list_column_widths[1] * s).min(inner_w * 0.22);
         let col_kind_w = (model.config.list_column_widths[2] * s).min(inner_w * 0.28);
@@ -533,7 +605,12 @@ impl FinderLayout {
             },
             ColumnHeaderLayout {
                 column: SortColumn::Modified,
-                rect: RectF::new(cx3, list_header_rect.y, (main_rect.right() - row_inset_x - cx3).max(60.0), list_header_h),
+                rect: RectF::new(
+                    cx3,
+                    list_header_rect.y,
+                    (list_header_rect.right() - row_inset_x - cx3).max(60.0),
+                    list_header_h,
+                ),
                 divider_rect: None,
             },
         ];
@@ -541,7 +618,7 @@ impl FinderLayout {
         let content_viewport = RectF::new(
             main_x,
             list_header_rect.bottom(),
-            main_w,
+            list_area_w,
             (content_bottom - list_header_rect.bottom()).max(20.0),
         );
 
@@ -727,7 +804,7 @@ impl FinderLayout {
         };
 
         // 7. Quick Look Floating Glass Modal
-        let quick_look = model.quick_look.as_ref().map(|_| {
+        let quick_look = model.quick_look.as_ref().map(|ql| {
             let sw = (w * 0.72).clamp(420.0 * s, 960.0 * s).min(w - 48.0 * s);
             let sh = (h * 0.76).clamp(300.0 * s, 720.0 * s).min(h - 48.0 * s);
             let sheet_rect = RectF::new(((w - sw) * 0.5).round(), ((h - sh) * 0.5).round(), sw.round(), sh.round());
@@ -740,7 +817,7 @@ impl FinderLayout {
                 close_sz,
                 close_sz,
             );
-            let open_w = (108.0 * s).round();
+            let open_w = (96.0 * s).round();
             let open_h = (24.0 * s).round();
             let open_btn = RectF::new(
                 sheet_rect.right() - open_w - (12.0 * s).round(),
@@ -748,18 +825,63 @@ impl FinderLayout {
                 open_w,
                 open_h,
             );
+            let copy_w = (88.0 * s).round();
+            let copy_path_btn = RectF::new(
+                open_btn.x - copy_w - (8.0 * s).round(),
+                header_rect.center_y() - open_h * 0.5,
+                copy_w,
+                open_h,
+            );
+            let has_footer = matches!(
+                ql.content,
+                QuickLookContent::Image { .. } | QuickLookContent::PdfPage { .. }
+            );
+            let footer_h = if has_footer { (32.0 * s).round() } else { 0.0 };
+            let footer_rect = has_footer.then_some(RectF::new(
+                sheet_rect.x,
+                sheet_rect.bottom() - footer_h,
+                sheet_rect.width,
+                footer_h,
+            ));
+            let (prev_page_btn, next_page_btn) =
+                if let (Some(fr), QuickLookContent::PdfPage { page_count, .. }) =
+                    (footer_rect, &ql.content)
+                    && *page_count > 1
+                {
+                    let nav_sz = (24.0 * s).round();
+                    let span_half = (68.0 * s).round();
+                    let prev = RectF::new(
+                        fr.center_x() - span_half - nav_sz,
+                        fr.center_y() - nav_sz * 0.5,
+                        nav_sz,
+                        nav_sz,
+                    );
+                    let next = RectF::new(
+                        fr.center_x() + span_half,
+                        fr.center_y() - nav_sz * 0.5,
+                        nav_sz,
+                        nav_sz,
+                    );
+                    (Some(prev), Some(next))
+                } else {
+                    (None, None)
+                };
             let body_rect = RectF::new(
                 sheet_rect.x + (14.0 * s).round(),
                 header_rect.bottom() + (10.0 * s).round(),
                 (sheet_rect.width - 28.0 * s).max(40.0),
-                (sheet_rect.height - hdr_h - 24.0 * s).max(40.0),
+                (sheet_rect.height - hdr_h - footer_h - 24.0 * s).max(40.0),
             );
             QuickLookLayout {
                 sheet_rect,
                 header_rect,
                 close_btn,
+                copy_path_btn,
                 open_btn,
                 body_rect,
+                footer_rect,
+                prev_page_btn,
+                next_page_btn,
             }
         });
 
@@ -988,6 +1110,7 @@ impl FinderLayout {
             icon_cell_height,
             miller_columns,
             miller_inspector,
+            preview_inspector,
             content_total_height,
             content_total_width,
             scrollbar_track,

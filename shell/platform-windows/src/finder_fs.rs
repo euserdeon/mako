@@ -853,13 +853,14 @@ impl FilesystemPort for Win32Filesystem {
         decode_wic_image_scaled(path, side, side, true)
     }
 
-    fn load_pdf_preview(
+    fn load_pdf_page_preview(
         &self,
         path: &Path,
+        page_index: u32,
         max_w: u32,
         max_h: u32,
-    ) -> Result<IconBitmap, PortError> {
-        decode_pdf_page_scaled(path, max_w.max(24), max_h.max(24))
+    ) -> Result<(IconBitmap, u32), PortError> {
+        decode_pdf_page_scaled(path, page_index, max_w.max(24), max_h.max(24))
     }
 }
 
@@ -1129,9 +1130,14 @@ fn decode_wic_image_scaled(
     }
 }
 
-/// Renders page 1 of a PDF file using Windows' native `Windows.Data.Pdf` runtime directly into
-/// an in-memory stream at the requested tiny dimensions (zero external DLLs, zero temp files).
-fn decode_pdf_page_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBitmap, PortError> {
+/// Renders `page_index` (0-based) of a PDF file using Windows' native `Windows.Data.Pdf` runtime
+/// directly into an in-memory stream, returning `(bitmap, total_page_count)`.
+fn decode_pdf_page_scaled(
+    path: &Path,
+    page_index: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Result<(IconBitmap, u32), PortError> {
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let should_uninit = hr.is_ok();
     if !should_uninit && hr != RPC_E_CHANGED_MODE {
@@ -1167,14 +1173,16 @@ fn decode_pdf_page_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBit
             op: "PdfDocument::LoadFromFileAsync",
             message: e.to_string(),
         })?;
-    if doc.PageCount().unwrap_or(0) == 0 {
+    let page_count = doc.PageCount().unwrap_or(0);
+    if page_count == 0 {
         return Err(PortError::OsError {
             op: "PdfDocument",
             message: "PDF contains zero pages".to_string(),
         });
     }
-    let page = doc.GetPage(0).map_err(|e| PortError::OsError {
-        op: "PdfDocument::GetPage(0)",
+    let clamped_idx = page_index.min(page_count - 1);
+    let page = doc.GetPage(clamped_idx).map_err(|e| PortError::OsError {
+        op: "PdfDocument::GetPage",
         message: e.to_string(),
     })?;
     let page_sz = page.Size().map_err(|e| PortError::OsError {
@@ -1236,7 +1244,8 @@ fn decode_pdf_page_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<IconBit
         message: e.to_string(),
     })?;
 
-    decode_wic_bytes_scaled(&encoded, dst_w, dst_h)
+    let bitmap = decode_wic_bytes_scaled(&encoded, dst_w, dst_h)?;
+    Ok((bitmap, page_count))
 }
 
 /// Decodes an encoded image held in memory (PNG, JPEG, BMP, ...) via WIC into a premultiplied

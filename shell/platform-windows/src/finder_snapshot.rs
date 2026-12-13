@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use finder_core::{
-    FileEntry, FinderConfig, FinderLocation, FinderModel, LocalDateTime, SortColumn, SortOrder,
-    TagStore, ViewMode,
+    BatchRenameMode, BatchRenameState, FileEntry, FinderConfig, FinderLocation, FinderModel,
+    FinderThemeMode, GoToFolderState, LocalDateTime, QuickLookContent, QuickLookState, SortColumn,
+    SortOrder, TagColor, TagStore, ViewMode,
 };
 use finder_render::{FinderRenderContext, FinderRenderer};
 use finder_ui::{DirtyRegion, FinderController};
@@ -26,8 +27,21 @@ fn finder_snapshot() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    let mut renderer = FinderRenderer::new(&Win32FontSource.load_ui_fonts());
+    let mut fonts = Win32FontSource.load_ui_fonts();
+    fonts.mono = Win32FontSource.load_mono_font();
+    let mut renderer = FinderRenderer::new(&fonts);
     let (w, h) = (1140usize, 700usize);
+    let now_local = LocalDateTime {
+        year: 2026,
+        month: 12,
+        day: 4,
+        hour: 18,
+        minute: 0,
+        second: 0,
+    };
+    let icons = HashMap::new();
+
+    // 1. Classic EN-US / PT-BR views
     for lang in Language::ALL {
         for (name, mode, empty) in [
             ("list", ViewMode::List, false),
@@ -38,41 +52,133 @@ fn finder_snapshot() {
             with_language(lang, || {
                 let entries = if empty { Vec::new() } else { files() };
                 let controller =
-                    FinderController::new(model(mode, entries), w as f32, h as f32, 1.0);
-                let icons = HashMap::new();
-                let ctx = FinderRenderContext {
-                    controller: &controller,
-                    os_icons: &icons,
-                    now_local: LocalDateTime {
-                        year: 2026,
-                        month: 12,
-                        day: 4,
-                        hour: 18,
-                        minute: 0,
-                        second: 0,
-                    },
-                    glass_backdrop: false,
-                };
-                let mut frame = vec![0u32; w * h];
-                renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut frame);
-                let rgb: Vec<u8> = frame
-                    .iter()
-                    .flat_map(|px| [(px >> 16) as u8, (px >> 8) as u8, *px as u8])
-                    .collect();
-                std::fs::write(
-                    dir.join(format!("finder-{}-{name}.png", lang.code())),
-                    crate::test_png::encode_png(w as u32, h as u32, &rgb),
-                )
-                .unwrap();
+                    FinderController::new(model(mode, entries, FinderThemeMode::Dark), w as f32, h as f32, 1.0);
+                write_snap(&mut renderer, &controller, &icons, now_local, w, h, &dir.join(format!("finder-{}-{name}.png", lang.code())));
             });
         }
     }
+
+    // 2. Finder Pro 2x Light & Dark visual review snapshots
+    let (w2, h2) = (2280usize, 1400usize);
+    for (theme_name, mode) in [("dark", FinderThemeMode::Dark), ("light", FinderThemeMode::Light)] {
+        with_language(Language::PtBr, || {
+            // Inspector + Path Bar + Pinned Favorite + Tagged Item
+            let mut m = model(ViewMode::List, files(), mode);
+            m.config.show_path_bar = true;
+            m.config.show_preview_pane = true;
+            m.pin_favorite(PathBuf::from(r"X:\Projects\mako"));
+            let drives = std::mem::take(&mut m.drives);
+            let t = finder_strings();
+            let home = PathBuf::from(r"C:\Users\Someone");
+            let folders = [
+                (KnownFolderKind::Desktop, t.desktop),
+                (KnownFolderKind::Documents, t.documents),
+                (KnownFolderKind::Downloads, t.downloads),
+                (KnownFolderKind::Pictures, t.pictures),
+                (KnownFolderKind::Music, t.music),
+                (KnownFolderKind::Videos, t.videos),
+            ]
+            .map(|(kind, name)| (kind, name.to_string(), home.join(name)));
+            m.rebuild_sidebar(&folders, drives);
+            if let Some(e) = m.active_tab_mut().entries.get_mut(1) {
+                e.tags = vec![TagColor::Blue, TagColor::Green];
+            }
+            m.active_tab_mut().selection.select_only(1);
+            let ctrl = FinderController::new(m, w2 as f32, h2 as f32, 2.0);
+            write_snap(&mut renderer, &ctrl, &icons, now_local, w2, h2, &dir.join(format!("finder-pro-inspector-{theme_name}-2x.png")));
+
+            // Go to Folder sheet with live suggestions
+            let mut m_go = model(ViewMode::List, files(), mode);
+            let mut gtf = GoToFolderState::new(r"C:\Users\Someone\Do");
+            gtf.selection_chars = None;
+            gtf.set_suggestions(vec![
+                PathBuf::from(r"C:\Users\Someone\Documents"),
+                PathBuf::from(r"C:\Users\Someone\Downloads"),
+            ]);
+            gtf.selected_suggestion = Some(0);
+            m_go.go_to_folder = Some(gtf);
+            let ctrl_go = FinderController::new(m_go, w2 as f32, h2 as f32, 2.0);
+            write_snap(&mut renderer, &ctrl_go, &icons, now_local, w2, h2, &dir.join(format!("finder-pro-goto-{theme_name}-2x.png")));
+
+            // Batch Rename sheet
+            let mut m_br = model(ViewMode::List, files(), mode);
+            m_br.active_tab_mut().selection.set_indices(0..4);
+            let sel = m_br.active_tab().selected_entries();
+            let mut br = BatchRenameState::from_entries(&sel).unwrap();
+            br.set_mode(BatchRenameMode::Format);
+            br.primary = "Projeto Mako".to_string();
+            br.secondary = "1".to_string();
+            m_br.batch_rename = Some(br);
+            let ctrl_br = FinderController::new(m_br, w2 as f32, h2 as f32, 2.0);
+            write_snap(&mut renderer, &ctrl_br, &icons, now_local, w2, h2, &dir.join(format!("finder-pro-batch-rename-{theme_name}-2x.png")));
+
+            // Quick Look Pro with syntax-highlighted Rust code + line numbers
+            let mut m_ql = model(ViewMode::List, files(), mode);
+            let code_entry = m_ql
+                .active_tab()
+                .entries
+                .iter()
+                .find(|e| e.extension == "rs")
+                .cloned()
+                .unwrap();
+            m_ql.quick_look = Some(QuickLookState {
+                entry: code_entry,
+                content: QuickLookContent::Text {
+                    lines: vec![
+                        "//! Mako Finder Pro Quick Look preview".to_string(),
+                        "#[derive(Debug, Clone)]".to_string(),
+                        "pub struct QuickLookSample {".to_string(),
+                        "    pub title: String,".to_string(),
+                        "    pub pages: u32,".to_string(),
+                        "}".to_string(),
+                        "".to_string(),
+                        "pub fn summarize(item: &QuickLookSample) -> String {".to_string(),
+                        "    let count = item.pages + 1; // 1-based page".to_string(),
+                        r#"    format!("{} ({} pages)", item.title, count)"#.to_string(),
+                        "}".to_string(),
+                    ],
+                    truncated: false,
+                },
+                scroll_y: 0.0,
+            });
+            let ctrl_ql = FinderController::new(m_ql, w2 as f32, h2 as f32, 2.0);
+            write_snap(&mut renderer, &ctrl_ql, &icons, now_local, w2, h2, &dir.join(format!("finder-pro-quicklook-code-{theme_name}-2x.png")));
+        });
+    }
 }
 
-fn model(mode: ViewMode, entries: Vec<FileEntry>) -> FinderModel {
+fn write_snap(
+    renderer: &mut FinderRenderer,
+    controller: &FinderController,
+    icons: &HashMap<String, shell_core::IconBitmap>,
+    now_local: LocalDateTime,
+    w: usize,
+    h: usize,
+    path: &std::path::Path,
+) {
+    let ctx = FinderRenderContext {
+        controller,
+        os_icons: icons,
+        now_local,
+        glass_backdrop: false,
+    };
+    let mut frame = vec![0u32; w * h];
+    renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut frame);
+    let rgb: Vec<u8> = frame
+        .iter()
+        .flat_map(|px| [(px >> 16) as u8, (px >> 8) as u8, *px as u8])
+        .collect();
+    std::fs::write(path, crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
+}
+
+fn model(mode: ViewMode, entries: Vec<FileEntry>, theme_mode: FinderThemeMode) -> FinderModel {
     let home = PathBuf::from(r"C:\Users\Someone");
+    let cfg = FinderConfig {
+        theme: theme_mode,
+        ..FinderConfig::default()
+    };
     let mut model = FinderModel::new(
-        FinderConfig::default(),
+        cfg,
         TagStore::new(),
         FinderLocation::Directory(home.clone()),
         0,

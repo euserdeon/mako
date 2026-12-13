@@ -130,6 +130,9 @@ pub enum FinderMenuAction {
     ToggleHidden,
     ToggleFoldersFirst,
     TogglePathBar,
+    TogglePreviewPane,
+    AddToSidebar,
+    RemoveFromSidebar,
     GoToFolder,
     NewTab,
     ToggleTag(u8),
@@ -140,14 +143,18 @@ pub enum FinderMenuAction {
 pub struct FinderMenuSpec {
     pub is_item_menu: bool,
     pub is_single_item: bool,
+    pub is_single_dir: bool,
+    pub is_pinned_favorite: bool,
     pub selected_count: usize,
     pub is_toolbar_tags_only: bool,
     pub is_toolbar_more_only: bool,
     pub is_path_bar_menu: bool,
+    pub is_sidebar_favorite_menu: bool,
     pub can_paste: bool,
     pub can_create_folder: bool,
     pub show_hidden: bool,
     pub show_path_bar: bool,
+    pub show_preview_pane: bool,
     pub folders_first: bool,
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
@@ -395,6 +402,9 @@ impl PendingFinderMenu {
         const ID_BATCH_RENAME: u32 = 122;
         const ID_UNDO: u32 = 123;
         const ID_REDO: u32 = 124;
+        const ID_PREVIEW_PANE: u32 = 125;
+        const ID_ADD_SIDEBAR: u32 = 126;
+        const ID_REMOVE_SIDEBAR: u32 = 127;
         const ID_TAG_BASE: u32 = 200;
 
         let t = finder_strings();
@@ -432,6 +442,25 @@ impl PendingFinderMenu {
         let mut entries = Vec::with_capacity(16);
         if spec.is_toolbar_tags_only {
             entries.extend(build_tag_items());
+        } else if spec.is_sidebar_favorite_menu {
+            entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, None, false, false));
+            entries.push(item(
+                ID_OPEN_NEW_TAB,
+                t.open_in_new_tab,
+                GlassMenuIcon::NewTab,
+                None,
+                false,
+                false,
+            ));
+            entries.push(GlassMenuEntry::Separator);
+            entries.push(item(
+                ID_REMOVE_SIDEBAR,
+                t.remove_from_sidebar,
+                GlassMenuIcon::Trash,
+                None,
+                false,
+                true,
+            ));
         } else if spec.is_path_bar_menu {
             entries.push(item(ID_OPEN, t.open, GlassMenuIcon::Open, None, false, false));
             entries.push(item(
@@ -503,6 +532,14 @@ impl PendingFinderMenu {
                 GlassMenuIcon::Folder,
                 Some("Ctrl+Shift+P"),
                 spec.show_path_bar,
+                false,
+            ));
+            entries.push(item(
+                ID_PREVIEW_PANE,
+                t.show_preview,
+                GlassMenuIcon::QuickLook,
+                Some("Ctrl+Shift+I"),
+                spec.show_preview_pane,
                 false,
             ));
             entries.push(item(
@@ -608,6 +645,27 @@ impl PendingFinderMenu {
                 false,
                 false,
             ));
+            if spec.is_single_dir {
+                if spec.is_pinned_favorite {
+                    entries.push(item(
+                        ID_REMOVE_SIDEBAR,
+                        t.remove_from_sidebar,
+                        GlassMenuIcon::Folder,
+                        None,
+                        false,
+                        false,
+                    ));
+                } else {
+                    entries.push(item(
+                        ID_ADD_SIDEBAR,
+                        t.add_to_sidebar,
+                        GlassMenuIcon::Folder,
+                        None,
+                        false,
+                        false,
+                    ));
+                }
+            }
             if spec.is_single_item {
                 entries.push(item(
                     ID_PROPS,
@@ -735,6 +793,9 @@ impl PendingFinderMenu {
             ID_HIDDEN => Some(FinderMenuAction::ToggleHidden),
             ID_FOLDERS_FIRST => Some(FinderMenuAction::ToggleFoldersFirst),
             ID_PATH_BAR => Some(FinderMenuAction::TogglePathBar),
+            ID_PREVIEW_PANE => Some(FinderMenuAction::TogglePreviewPane),
+            ID_ADD_SIDEBAR => Some(FinderMenuAction::AddToSidebar),
+            ID_REMOVE_SIDEBAR => Some(FinderMenuAction::RemoveFromSidebar),
             ID_GO_TO_FOLDER => Some(FinderMenuAction::GoToFolder),
             ID_NEW_TAB => Some(FinderMenuAction::NewTab),
             id if (ID_TAG_BASE..ID_TAG_BASE + 7).contains(&id) => {

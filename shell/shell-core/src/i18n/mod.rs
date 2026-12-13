@@ -539,6 +539,24 @@ catalog! {
         batch_no_changes,
         batch_renamed_count,
         rename_btn,
+        // Preview Inspector, Quick Look Pro & Pinned Favorites.
+        show_preview,
+        preview_no_selection,
+        preview_selected_count,
+        preview_total_size,
+        preview_where,
+        preview_dimensions,
+        preview_tags_label,
+        quicklook_page_of,
+        add_to_sidebar,
+        remove_from_sidebar,
+        pinned_to_sidebar,
+        removed_from_sidebar,
+        inspector_open,
+        inspector_quick_look,
+        inspector_copy_path,
+        inspector_terminal,
+        inspector_reveal,
     }
 }
 

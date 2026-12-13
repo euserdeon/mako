@@ -283,6 +283,12 @@ mod windows_finder {
             max_w: u32,
             max_h: u32,
         },
+        QuickLookPdfPage {
+            path: PathBuf,
+            page_index: u32,
+            max_w: u32,
+            max_h: u32,
+        },
     }
 
     enum WorkerMsg {
@@ -1190,11 +1196,11 @@ mod windows_finder {
                                         Err(_) => QuickLookContent::MetadataOnly,
                                     }
                                 } else if FileKind::is_previewable_pdf(&entry.extension) {
-                                    match fs.load_pdf_preview(&entry.path, max_w, max_h) {
-                                        Ok(bitmap) => QuickLookContent::Image {
-                                            natural_width: bitmap.width,
-                                            natural_height: bitmap.height,
+                                    match fs.load_pdf_page_preview(&entry.path, 0, max_w, max_h) {
+                                        Ok((bitmap, page_count)) => QuickLookContent::PdfPage {
                                             bitmap,
+                                            page_index: 0,
+                                            page_count,
                                         },
                                         Err(_) => QuickLookContent::MetadataOnly,
                                     }
@@ -1215,6 +1221,27 @@ mod windows_finder {
                                     content,
                                 });
                                 wake.wake();
+                            }
+                            IconJob::QuickLookPdfPage {
+                                path,
+                                page_index,
+                                max_w,
+                                max_h,
+                            } => {
+                                if let Ok((bitmap, page_count)) =
+                                    fs.load_pdf_page_preview(&path, page_index, max_w, max_h)
+                                {
+                                    let clamped = page_index.min(page_count.saturating_sub(1));
+                                    let _ = tx_worker.send(WorkerMsg::QuickLookReady {
+                                        path,
+                                        content: QuickLookContent::PdfPage {
+                                            bitmap,
+                                            page_index: clamped,
+                                            page_count,
+                                        },
+                                    });
+                                    wake.wake();
+                                }
                             }
                         }
                     }
@@ -1629,6 +1656,16 @@ mod windows_finder {
                             max_h,
                         });
                     }
+                    FinderEffect::LoadQuickLookPdfPage { path, page_index } => {
+                        let max_w = (self.width as u32 * 70 / 100).clamp(240, 1280);
+                        let max_h = (self.height as u32 * 70 / 100).clamp(200, 960);
+                        let _ = self.icon_tx.send(IconJob::QuickLookPdfPage {
+                            path,
+                            page_index,
+                            max_w,
+                            max_h,
+                        });
+                    }
                     FinderEffect::QueryPathCompletions { input } => {
                         self.path_comp_gen = self.path_comp_gen.wrapping_add(1).max(1);
                         let _ = self.fs_tx.send(FsJob::PathCompletions {
@@ -1731,28 +1768,88 @@ mod windows_finder {
             let (
                 is_item_menu,
                 is_single_item,
+                is_single_dir,
                 is_toolbar_tags_only,
                 is_toolbar_more_only,
                 is_path_bar_menu,
+                is_sidebar_favorite_menu,
                 active_tags,
                 target_paths,
             ) = match &kind {
-                ContextMenuKind::Item { paths, active_tags, .. } => {
-                    (true, paths.len() == 1, false, false, false, active_tags.clone(), paths.clone())
-                }
-                ContextMenuKind::Background { .. } => {
-                    (false, false, false, false, false, Vec::new(), Vec::new())
-                }
-                ContextMenuKind::ToolbarTags { paths, active_tags } => {
-                    (false, paths.len() == 1, true, false, false, active_tags.clone(), paths.clone())
-                }
-                ContextMenuKind::ToolbarMore => {
-                    (false, false, false, true, false, Vec::new(), Vec::new())
-                }
-                ContextMenuKind::PathBarSegment { dir } => {
-                    (false, true, false, false, true, Vec::new(), vec![dir.clone()])
-                }
+                ContextMenuKind::Item {
+                    paths,
+                    is_single_dir,
+                    active_tags,
+                } => (
+                    true,
+                    paths.len() == 1,
+                    *is_single_dir,
+                    false,
+                    false,
+                    false,
+                    false,
+                    active_tags.clone(),
+                    paths.clone(),
+                ),
+                ContextMenuKind::Background { .. } => (
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                ContextMenuKind::ToolbarTags { paths, active_tags } => (
+                    false,
+                    paths.len() == 1,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    active_tags.clone(),
+                    paths.clone(),
+                ),
+                ContextMenuKind::ToolbarMore => (
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                ContextMenuKind::PathBarSegment { dir } => (
+                    false,
+                    true,
+                    true,
+                    false,
+                    false,
+                    true,
+                    false,
+                    Vec::new(),
+                    vec![dir.clone()],
+                ),
+                ContextMenuKind::SidebarFavorite { path } => (
+                    false,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    true,
+                    Vec::new(),
+                    vec![path.clone()],
+                ),
             };
+            let is_pinned_favorite = target_paths
+                .first()
+                .is_some_and(|p| self.controller.model.is_pinned_favorite(p));
             let mut mask = 0u8;
             for (i, &c) in TagColor::ALL.iter().enumerate() {
                 if active_tags.contains(&c) {
@@ -1763,14 +1860,18 @@ mod windows_finder {
             let spec = FinderMenuSpec {
                 is_item_menu,
                 is_single_item,
+                is_single_dir,
+                is_pinned_favorite,
                 selected_count: target_paths.len(),
                 is_toolbar_tags_only,
                 is_toolbar_more_only,
                 is_path_bar_menu,
+                is_sidebar_favorite_menu,
                 can_paste,
                 can_create_folder: can_create,
                 show_hidden: self.controller.model.config.show_hidden,
                 show_path_bar: self.controller.model.config.show_path_bar,
+                show_preview_pane: self.controller.model.config.show_preview_pane,
                 folders_first: self.controller.model.config.folders_first,
                 undo_label: self
                     .controller
@@ -1855,6 +1956,42 @@ mod windows_finder {
                 }
                 FinderMenuAction::TogglePathBar => {
                     self.controller.toggle_path_bar(&mut effects);
+                }
+                FinderMenuAction::TogglePreviewPane => {
+                    self.controller.toggle_preview_pane(&mut effects);
+                }
+                FinderMenuAction::AddToSidebar => {
+                    if let Some(p) = target_paths.first()
+                        && p.is_dir()
+                        && self.controller.model.pin_favorite(p.clone())
+                    {
+                        let drives = std::mem::take(&mut self.controller.model.drives);
+                        self.controller
+                            .model
+                            .rebuild_sidebar(&self.known_folders, drives);
+                        self.controller.model.active_tab_mut().status_notice =
+                            Some(finder_strings().pinned_to_sidebar.to_string());
+                        self.controller.recompute_layout();
+                        self.controller
+                            .mark_dirty(DirtyRegion::SIDEBAR.union(DirtyRegion::STATUS));
+                        effects.push(FinderEffect::SaveConfig);
+                    }
+                }
+                FinderMenuAction::RemoveFromSidebar => {
+                    if let Some(p) = target_paths.first()
+                        && self.controller.model.unpin_favorite(p)
+                    {
+                        let drives = std::mem::take(&mut self.controller.model.drives);
+                        self.controller
+                            .model
+                            .rebuild_sidebar(&self.known_folders, drives);
+                        self.controller.model.active_tab_mut().status_notice =
+                            Some(finder_strings().removed_from_sidebar.to_string());
+                        self.controller.recompute_layout();
+                        self.controller
+                            .mark_dirty(DirtyRegion::SIDEBAR.union(DirtyRegion::STATUS));
+                        effects.push(FinderEffect::SaveConfig);
+                    }
                 }
                 FinderMenuAction::GoToFolder => {
                     self.controller.open_go_to_folder(&mut effects);

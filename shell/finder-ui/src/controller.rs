@@ -18,7 +18,7 @@ use mako_ui::widgets::sidebar::{SidebarMotion, SidebarPhysics, SidebarRows};
 use shell_core::i18n::{fill, finder_strings};
 use shell_ui::RectF;
 
-use crate::hit_test::{FinderHitTarget, hit_test};
+use crate::hit_test::{FinderHitTarget, InspectorActionKind, hit_test};
 use crate::layout::FinderLayout;
 use crate::scroll::SmoothScroller;
 
@@ -168,6 +168,9 @@ pub enum ContextMenuKind {
     PathBarSegment {
         dir: PathBuf,
     },
+    SidebarFavorite {
+        path: PathBuf,
+    },
 }
 
 /// Asynchronous OS/worker effects emitted by `FinderController`.
@@ -219,6 +222,10 @@ pub enum FinderEffect {
         query: String,
     },
     LoadQuickLook(FileEntry),
+    LoadQuickLookPdfPage {
+        path: PathBuf,
+        page_index: u32,
+    },
     QueryPathCompletions {
         input: String,
     },
@@ -898,6 +905,38 @@ impl FinderController {
                     self.mark_dirty(DirtyRegion::FULL);
                 }
             }
+            FinderHitTarget::QuickLookCopyPath => {
+                if let Some(ref ql) = self.model.quick_look {
+                    let text = ql.entry.path.to_string_lossy().into_owned();
+                    let notice = finder_strings().path_copied.to_string();
+                    self.model.active_tab_mut().status_notice = Some(notice.clone());
+                    effects.push(FinderEffect::CopyTextToClipboard { text, notice });
+                    self.mark_dirty(DirtyRegion::FULL);
+                }
+            }
+            FinderHitTarget::QuickLookPrevPage => {
+                self.step_quick_look_pdf_page(-1, effects);
+            }
+            FinderHitTarget::QuickLookNextPage => {
+                self.step_quick_look_pdf_page(1, effects);
+            }
+            FinderHitTarget::InspectorTagDot(idx) => {
+                if let Some(&color) = TagColor::ALL.get(idx) {
+                    let paths = self.selected_paths_for_active_view();
+                    if !paths.is_empty() {
+                        for p in &paths {
+                            self.model.tag_store.toggle_tag(p, color);
+                        }
+                        self.model.refresh_entry_tags();
+                        self.mark_dirty(DirtyRegion::CONTENT);
+                        effects.push(FinderEffect::SaveTags);
+                    }
+                }
+            }
+            FinderHitTarget::InspectorAction(kind) => {
+                self.trigger_inspector_action(kind, effects);
+            }
+            FinderHitTarget::InspectorBackground => {}
             FinderHitTarget::TrafficLight(_)
                 if self.chrome.on_pointer_down(&self.layout.traffic_lights, x, y) =>
             {
@@ -1350,6 +1389,25 @@ impl FinderController {
                     }
                 }
             }
+            FinderHitTarget::SidebarItem {
+                section_idx,
+                item_idx,
+            } => {
+                if let Some(item) = self
+                    .model
+                    .sidebar_sections
+                    .get(section_idx)
+                    .and_then(|s| s.items.get(item_idx))
+                    && item.id.starts_with("fav:pin:")
+                    && let Some(dir) = item.location.as_dir_path().map(PathBuf::from)
+                {
+                    effects.push(FinderEffect::ShowContextMenu {
+                        kind: ContextMenuKind::SidebarFavorite { path: dir },
+                        window_x: x,
+                        window_y: y,
+                    });
+                }
+            }
             FinderHitTarget::PathBarSegment(seg_idx) => {
                 if let Some(seg) =
                     path_breadcrumbs(&self.model.active_tab().location, &self.model.drives)
@@ -1689,6 +1747,14 @@ impl FinderController {
                     }
                     return;
                 }
+                KeyCode::Left => {
+                    self.step_quick_look_pdf_page(-1, effects);
+                    return;
+                }
+                KeyCode::Right => {
+                    self.step_quick_look_pdf_page(1, effects);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1744,6 +1810,10 @@ impl FinderController {
                 }
                 KeyCode::Char('p') | KeyCode::Char('P') if mods.shift => {
                     self.toggle_path_bar(effects);
+                    return;
+                }
+                KeyCode::Char('i') | KeyCode::Char('I') if mods.shift => {
+                    self.toggle_preview_pane(effects);
                     return;
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') if mods.alt => {
@@ -2075,6 +2145,70 @@ impl FinderController {
         self.recompute_layout();
         self.mark_dirty(DirtyRegion::FULL);
         effects.push(FinderEffect::SaveConfig);
+    }
+
+    pub fn toggle_preview_pane(&mut self, effects: &mut Vec<FinderEffect>) {
+        self.model.config.show_preview_pane = !self.model.config.show_preview_pane;
+        self.recompute_layout();
+        self.mark_dirty(DirtyRegion::FULL);
+        effects.push(FinderEffect::SaveConfig);
+    }
+
+    fn step_quick_look_pdf_page(&mut self, delta: i32, effects: &mut Vec<FinderEffect>) {
+        if let Some(ref ql) = self.model.quick_look
+            && let QuickLookContent::PdfPage {
+                page_index,
+                page_count,
+                ..
+            } = ql.content
+            && page_count > 1
+        {
+            let next = (page_index as i64 + delta as i64).clamp(0, (page_count - 1) as i64) as u32;
+            if next != page_index {
+                effects.push(FinderEffect::LoadQuickLookPdfPage {
+                    path: ql.entry.path.clone(),
+                    page_index: next,
+                });
+            }
+        }
+    }
+
+    fn trigger_inspector_action(&mut self, kind: InspectorActionKind, effects: &mut Vec<FinderEffect>) {
+        let selected_count = self.model.active_tab().selection.len();
+        if selected_count >= 2 && self.model.config.view_mode != ViewMode::Columns {
+            match kind {
+                InspectorActionKind::QuickLook => self.start_batch_rename(),
+                InspectorActionKind::Open => self.duplicate_selected(effects),
+                InspectorActionKind::CopyPath => self.copy_selected_paths_as_text(effects),
+                InspectorActionKind::Reveal => {
+                    let paths = self.selected_paths_for_active_view();
+                    if !paths.is_empty() {
+                        effects.push(FinderEffect::TrashItems(paths));
+                    }
+                }
+            }
+            return;
+        }
+        let Some(entry) = self
+            .model
+            .active_tab()
+            .active_entry_for_view(self.model.config.view_mode)
+            .cloned()
+        else {
+            return;
+        };
+        match kind {
+            InspectorActionKind::QuickLook => self.open_quick_look_for(entry, effects),
+            InspectorActionKind::Open => self.activate_entry(&entry, effects),
+            InspectorActionKind::CopyPath => self.copy_selected_paths_as_text(effects),
+            InspectorActionKind::Reveal => {
+                if entry.is_dir {
+                    effects.push(FinderEffect::OpenInTerminal(entry.path));
+                } else {
+                    effects.push(FinderEffect::RevealInExplorer(entry.path));
+                }
+            }
+        }
     }
 
     pub fn copy_selected_paths_as_text(&mut self, effects: &mut Vec<FinderEffect>) {
@@ -2594,7 +2728,10 @@ fn region_for_hit(hit: FinderHitTarget) -> DirtyRegion {
         | FinderHitTarget::TabClose(_)
         | FinderHitTarget::NewTabButton => DirtyRegion::TOOLBAR,
         FinderHitTarget::QuickLookClose
+        | FinderHitTarget::QuickLookCopyPath
         | FinderHitTarget::QuickLookOpen
+        | FinderHitTarget::QuickLookPrevPage
+        | FinderHitTarget::QuickLookNextPage
         | FinderHitTarget::QuickLookBody
         | FinderHitTarget::QuickLookScrim
         | FinderHitTarget::GoToFolderInput
@@ -3356,5 +3493,77 @@ mod tests {
             },
         });
         assert!(redo_eff.contains(&FinderEffect::PerformRedo(act)));
+    }
+
+    #[test]
+    fn preview_inspector_toggle_tags_quick_actions_and_pdf_quick_look_work() {
+        let mut ctrl = sample_controller();
+        assert!(ctrl.layout.preview_inspector.is_none());
+
+        // Ctrl+Shift+I toggles Preview Inspector on and persists config
+        let eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Char('i'),
+            mods: Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+        });
+        assert!(ctrl.model.config.show_preview_pane);
+        assert!(eff.contains(&FinderEffect::SaveConfig));
+        let insp = ctrl.layout.preview_inspector.expect("preview inspector visible");
+        assert!(insp.rect.x >= ctrl.layout.content_viewport.right() - 1.0);
+
+        // Select readme.md and click tag dot 0 (Red) inside Inspector
+        ctrl.model.active_tab_mut().selection.select_only(1);
+        let red_dot = insp.tag_dots[0];
+        let tag_eff = ctrl.handle_input(UiInput::PointerDown {
+            x: red_dot.center_x(),
+            y: red_dot.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(tag_eff.contains(&FinderEffect::SaveTags));
+        assert_eq!(
+            ctrl.model.tag_store.tags_for(std::path::Path::new(r"C:\Users\Deon\readme.md")),
+            vec![TagColor::Red]
+        );
+
+        // Click Quick Look action inside Inspector
+        let ql_eff = ctrl.handle_input(UiInput::PointerDown {
+            x: insp.action_quick_look.center_x(),
+            y: insp.action_quick_look.center_y(),
+            button: MouseButton::Left,
+            mods: Modifiers::default(),
+        });
+        assert!(ctrl.model.quick_look.is_some());
+        assert!(ql_eff.iter().any(|e| matches!(e, FinderEffect::LoadQuickLook(_))));
+
+        // Simulate multi-page PDF loaded in Quick Look and press Right arrow -> loads page 1
+        ctrl.model.quick_look.as_mut().unwrap().content = QuickLookContent::PdfPage {
+            bitmap: shell_core::IconBitmap {
+                width: 4,
+                height: 4,
+                bgra_premul: vec![0xFF; 64],
+            },
+            page_index: 0,
+            page_count: 5,
+        };
+        ctrl.recompute_layout();
+        let page_eff = ctrl.handle_input(UiInput::KeyDown {
+            key: KeyCode::Right,
+            mods: Modifiers::default(),
+        });
+        assert!(page_eff.iter().any(|e| matches!(
+            e,
+            FinderEffect::LoadQuickLookPdfPage { page_index: 1, .. }
+        )));
+
+        // Pinned sidebar favorites deduplicate and unpin cleanly
+        assert!(ctrl.model.pin_favorite(PathBuf::from(r"C:\Projects")));
+        assert!(!ctrl.model.pin_favorite(PathBuf::from(r"c:\projects\")));
+        assert!(ctrl.model.is_pinned_favorite(std::path::Path::new(r"C:\Projects")));
+        assert!(ctrl.model.unpin_favorite(std::path::Path::new(r"C:\Projects")));
+        assert!(!ctrl.model.is_pinned_favorite(std::path::Path::new(r"C:\Projects")));
     }
 }
