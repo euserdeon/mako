@@ -13,9 +13,10 @@ pub use controller::{
 };
 pub use hit_test::{FinderHitTarget, TrafficLightKind, hit_test};
 pub use layout::{
-    ColumnHeaderLayout, FinderLayout, IconCellLayout, ListRowLayout, MillerColumnLayout,
-    MillerInspectorLayout, QuickLookLayout, SidebarItemLayout, SidebarSectionLayout, TabItemLayout,
-    ToolbarLayout, TrafficLightsLayout, visible_index_range,
+    ColumnHeaderLayout, FinderLayout, GoToFolderLayout, IconCellLayout, ListRowLayout,
+    MillerColumnLayout, MillerInspectorLayout, PathBarSegmentLayout, QuickLookLayout,
+    SidebarItemLayout, SidebarSectionLayout, TabItemLayout, ToolbarLayout, TrafficLightsLayout,
+    visible_index_range,
 };
 pub use mako_chrome::{ChromeHitTarget, ChromeLayout, WindowChromeState};
 pub use scroll::SmoothScroller;

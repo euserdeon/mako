@@ -95,8 +95,9 @@ impl FinderRenderer {
         let s = layout.scale;
         self.icons.ensure_scale(s);
 
-        // Quick Look or active Drag overlays require a clean full pass for accurate compositing.
+        // Quick Look, Go to Folder, or active Drag overlays require a clean full pass for accurate compositing.
         let effective_dirty = if model.quick_look.is_some()
+            || model.go_to_folder.is_some()
             || model.drag.as_ref().is_some_and(|d| d.active)
             || dirty == DirtyRegion::FULL
         {
@@ -124,9 +125,13 @@ impl FinderRenderer {
             self.render_sidebar(&mut canvas, ctx);
             self.render_toolbar(&mut canvas, ctx);
             self.render_content(&mut canvas, ctx);
+            self.render_path_bar(&mut canvas, ctx);
             self.render_status_bar(&mut canvas, ctx);
             if model.quick_look.is_some() {
                 self.render_quick_look(&mut canvas, ctx);
+            }
+            if model.go_to_folder.is_some() {
+                self.render_go_to_folder(&mut canvas, ctx);
             }
             if let Some(ref drag) = model.drag
                 && drag.active
@@ -211,6 +216,16 @@ impl FinderRenderer {
             let mut sub = canvas.with_clip(clip);
             sub.fill_rect(r, theme.content_bg);
             self.render_content(&mut sub, ctx);
+            push_clip_rect(&mut present_rects, clip);
+        }
+
+        if effective_dirty.contains(DirtyRegion::PATH_BAR)
+            && let Some(r) = layout.path_bar_rect
+        {
+            let clip = ClipRect::from_rect_f(r).intersect(canvas.clip);
+            let mut sub = canvas.with_clip(clip);
+            sub.fill_rect(r, theme.content_bg);
+            self.render_path_bar(&mut sub, ctx);
             push_clip_rect(&mut present_rects, clip);
         }
 
@@ -1207,6 +1222,295 @@ impl FinderRenderer {
                 y += 22.0 * s;
             }
         }
+    }
+
+    fn render_path_bar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let ctrl = ctx.controller;
+        let layout = &ctrl.layout;
+        let Some(pb_rect) = layout.path_bar_rect else {
+            return;
+        };
+        let model = &ctrl.model;
+        let theme = &model.theme;
+        let tokens = Self::tokens_for(model);
+        let s = layout.scale;
+        let drag_target = model.drag.as_ref().and_then(|d| d.drop_target.as_ref());
+
+        // Top hairline separating content viewport from Path Bar
+        canvas.fill_rect(
+            RectF::new(
+                pb_rect.x + 10.0 * s,
+                pb_rect.y,
+                (pb_rect.width - 20.0 * s).max(10.0),
+                1.0,
+            ),
+            theme.divider_hairline,
+        );
+
+        let mut pb = canvas.with_clip(ClipRect::from_rect_f(pb_rect));
+        let font_px = (11.5 * s).round();
+        let icon_sz = (12.0 * s).round() as u32;
+        let chev_sz = (9.0 * s).round() as u32;
+        let chev_w = (14.0 * s).round();
+
+        if layout.path_bar_truncated {
+            let ell_rect = RectF::new(
+                pb_rect.x + (12.0 * s).round(),
+                pb_rect.y,
+                (20.0 * s).round(),
+                pb_rect.height,
+            );
+            self.text.draw_text_centered(
+                &mut pb,
+                "…",
+                ell_rect,
+                FontFace::Regular,
+                font_px,
+                theme.text_muted,
+            );
+            let chev_r = RectF::new(ell_rect.right(), pb_rect.y, chev_w, pb_rect.height);
+            self.draw_toolbar_icon(&mut pb, ToolbarIconKind::ChevronRight, chev_r, chev_sz, theme.text_muted);
+        }
+
+        for (pos, seg) in layout.path_segments.iter().enumerate() {
+            let is_hovered = ctrl.hovered == FinderHitTarget::PathBarSegment(seg.seg_idx);
+            let is_pressed =
+                ctrl.pressed == FinderHitTarget::PathBarSegment(seg.seg_idx) && is_hovered;
+            let is_drop = matches!(
+                drag_target,
+                Some(DropTarget::PathBarSegment { seg_idx, .. }) if *seg_idx == seg.seg_idx
+            );
+
+            let pill_r = (5.0 * s).round();
+            if is_drop {
+                pb.fill_rounded_rect(seg.rect, pill_r, theme.drop_target_fill);
+                pb.stroke_rounded_rect_specular(
+                    seg.rect,
+                    pill_r,
+                    theme.drop_target_ring,
+                    theme.drop_target_ring,
+                );
+            } else if is_pressed {
+                pb.fill_rounded_rect(seg.rect, pill_r, with_alpha(tokens.primary, 0.14));
+            } else if is_hovered {
+                pb.fill_rounded_rect(seg.rect, pill_r, with_alpha(tokens.primary, 0.08));
+            }
+
+            // Mini folder / drive icon
+            let icon_kind = if seg.is_drive {
+                SidebarIconKind::Drive
+            } else {
+                SidebarIconKind::Documents
+            };
+            let mask = self.icons.sidebar_mask(icon_kind, icon_sz);
+            let mask_side = mask.len().isqrt();
+            let ix = (seg.rect.x + 5.0 * s).round() as i32;
+            let iy = (seg.rect.center_y() - mask_side as f32 * 0.5).round() as i32;
+            let icon_tint = if seg.is_last || is_hovered || is_drop {
+                tokens.blue
+            } else {
+                theme.text_muted
+            };
+            pb.blit_alpha_mask(mask, mask_side, mask_side, ix, iy, icon_tint);
+
+            let txt_x = seg.rect.x + (5.0 * s).round() + mask_side as f32 + (4.0 * s).round();
+            let txt_r = RectF::new(
+                txt_x,
+                seg.rect.y,
+                (seg.rect.right() - txt_x - 4.0 * s).max(12.0),
+                seg.rect.height,
+            );
+            let face = if seg.is_last {
+                FontFace::Semibold
+            } else {
+                FontFace::Regular
+            };
+            let txt_col = if seg.is_last || is_hovered || is_drop {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
+            self.text.draw_text_in_rect(&mut pb, &seg.label, txt_r, face, font_px, txt_col);
+
+            if pos + 1 < layout.path_segments.len() {
+                let chev_r = RectF::new(seg.rect.right(), pb_rect.y, chev_w, pb_rect.height);
+                self.draw_toolbar_icon(
+                    &mut pb,
+                    ToolbarIconKind::ChevronRight,
+                    chev_r,
+                    chev_sz,
+                    theme.text_muted,
+                );
+            }
+        }
+    }
+
+    fn render_go_to_folder(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {
+        let ctrl = ctx.controller;
+        let Some(ref gtf_layout) = ctrl.layout.go_to_folder else {
+            return;
+        };
+        let Some(ref gtf) = ctrl.model.go_to_folder else {
+            return;
+        };
+        let theme = &ctrl.model.theme;
+        let tokens = Self::tokens_for(&ctrl.model);
+        let s = ctrl.layout.scale;
+
+        // Soft backdrop scrim
+        canvas.fill_rect(
+            RectF::new(0.0, 0.0, ctrl.layout.width, ctrl.layout.height),
+            theme.quicklook_scrim,
+        );
+
+        // Elevated Liquid Glass sheet card
+        let radius = (14.0 * s).round();
+        canvas.draw_rounded_shadow(
+            gtf_layout.sheet_rect,
+            radius,
+            18.0 * s,
+            6.0 * s,
+            0x78_000000,
+        );
+        canvas.fill_rounded_rect(gtf_layout.sheet_rect, radius, theme.quicklook_bg);
+        canvas.stroke_rounded_rect_specular(
+            gtf_layout.sheet_rect,
+            radius,
+            theme.quicklook_border,
+            theme.sidebar_border_bottom,
+        );
+
+        // Title
+        self.text.draw_text_in_rect(
+            canvas,
+            finder_strings().go_to_folder,
+            gtf_layout.title_rect,
+            FontFace::Semibold,
+            (13.5 * s).round(),
+            theme.text_primary,
+        );
+
+        // Path text field with focus ring + static caret (0% GPU at idle)
+        let input_r = (8.0 * s).round();
+        canvas.fill_rounded_rect(gtf_layout.input_rect, input_r, tokens.search);
+        canvas.focus_ring(gtf_layout.input_rect, input_r, with_alpha(tokens.blue, 0.78), s);
+        canvas.stroke_rounded_rect_specular(
+            gtf_layout.input_rect,
+            input_r,
+            tokens.search_rim,
+            tokens.search_rim_low,
+        );
+        let text_pad = (10.0 * s).round();
+        let inner_input = RectF::new(
+            gtf_layout.input_rect.x + text_pad,
+            gtf_layout.input_rect.y,
+            (gtf_layout.input_rect.width - text_pad * 2.0).max(20.0),
+            gtf_layout.input_rect.height,
+        );
+        if gtf.buffer.is_empty() {
+            self.text.draw_text_in_rect(
+                canvas,
+                finder_strings().go_to_folder_placeholder,
+                inner_input,
+                FontFace::Regular,
+                (12.5 * s).round(),
+                theme.text_muted,
+            );
+        }
+        self.text.draw_editable_text(
+            canvas,
+            &gtf.buffer,
+            inner_input,
+            FontFace::Regular,
+            (12.5 * s).round(),
+            theme.text_primary,
+            gtf.selection_chars,
+            theme.input_selection_bg,
+            gtf.cursor_char,
+            theme.text_primary,
+        );
+
+        // Primary "Go" button
+        let go_hovered = ctrl.hovered == FinderHitTarget::GoToFolderGoButton;
+        let go_pressed = ctrl.pressed == FinderHitTarget::GoToFolderGoButton && go_hovered;
+        draw_button(
+            canvas,
+            &mut self.text,
+            gtf_layout.go_btn,
+            finder_strings().go_btn,
+            ButtonVariant::Primary,
+            ButtonLook {
+                hovered: go_hovered,
+                pressed: go_pressed,
+                focused: false,
+                disabled: gtf.buffer.trim().is_empty(),
+            },
+            ctrl.model.appearance.glass,
+            &tokens,
+            s,
+        );
+
+        // Optional validation error message
+        if let (Some(err_rect), Some(err_msg)) = (gtf_layout.error_rect, gtf.error.as_deref()) {
+            self.text.draw_text_in_rect(
+                canvas,
+                err_msg,
+                err_rect,
+                FontFace::Regular,
+                (11.5 * s).round(),
+                tokens.destructive,
+            );
+        }
+
+        // Live path completion suggestions
+        let icon_sz = (13.0 * s).round() as u32;
+        for (idx, row_rect) in gtf_layout.suggestion_rows.iter().enumerate() {
+            let Some(path) = gtf.suggestions.get(idx) else {
+                continue;
+            };
+            let is_selected = gtf.selected_suggestion == Some(idx);
+            let is_hovered = ctrl.hovered == FinderHitTarget::GoToFolderSuggestion(idx);
+            let row_r = (6.0 * s).round();
+            if is_selected {
+                canvas.fill_rounded_rect(*row_rect, row_r, theme.row_selected_focused_bg);
+            } else if is_hovered {
+                canvas.fill_rounded_rect(*row_rect, row_r, theme.row_hover_bg);
+            }
+
+            let mask = self.icons.sidebar_mask(SidebarIconKind::Documents, icon_sz);
+            let mask_side = mask.len().isqrt();
+            let ix = (row_rect.x + 8.0 * s).round() as i32;
+            let iy = (row_rect.center_y() - mask_side as f32 * 0.5).round() as i32;
+            let icon_col = if is_selected { 0xFF_FFFFFF } else { tokens.blue };
+            canvas.blit_alpha_mask(mask, mask_side, mask_side, ix, iy, icon_col);
+
+            let txt_x = row_rect.x + (8.0 * s).round() + mask_side as f32 + (8.0 * s).round();
+            let txt_r = RectF::new(
+                txt_x,
+                row_rect.y,
+                (row_rect.right() - txt_x - 8.0 * s).max(20.0),
+                row_rect.height,
+            );
+            let label = path.to_string_lossy();
+            self.text.draw_text_in_rect(
+                canvas,
+                &label,
+                txt_r,
+                if is_selected { FontFace::Semibold } else { FontFace::Regular },
+                (12.0 * s).round(),
+                if is_selected { theme.row_selected_text } else { theme.text_primary },
+            );
+        }
+
+        // Keyboard hint footer
+        self.text.draw_text_in_rect(
+            canvas,
+            finder_strings().go_to_folder_hint,
+            gtf_layout.hint_rect,
+            FontFace::Regular,
+            (11.0 * s).round(),
+            theme.text_muted,
+        );
     }
 
     fn render_status_bar(&mut self, canvas: &mut Canvas<'_>, ctx: &FinderRenderContext<'_>) {

@@ -1,6 +1,6 @@
 //! Responsive pixel-accurate macOS Tahoe Finder layout and viewport virtualization.
 
-use finder_core::{FinderModel, SortColumn, ViewMode};
+use finder_core::{FinderModel, SortColumn, ViewMode, path_breadcrumbs};
 pub use mako_chrome::TrafficLightsLayout;
 use mako_chrome::{ChromeLayout, ChromeRect, ChromeStyle, TrafficLightMetrics, WindowCapabilities};
 use shell_ui::RectF;
@@ -111,6 +111,26 @@ pub struct QuickLookLayout {
     pub body_rect: RectF,
 }
 
+#[derive(Debug, Clone)]
+pub struct PathBarSegmentLayout {
+    pub seg_idx: usize,
+    pub label: String,
+    pub rect: RectF,
+    pub is_drive: bool,
+    pub is_last: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoToFolderLayout {
+    pub sheet_rect: RectF,
+    pub title_rect: RectF,
+    pub input_rect: RectF,
+    pub go_btn: RectF,
+    pub error_rect: Option<RectF>,
+    pub suggestion_rows: Vec<RectF>,
+    pub hint_rect: RectF,
+}
+
 /// Complete frame layout computed from `FinderModel`, viewport size, DPI scale, and scroll offsets.
 #[derive(Debug, Clone)]
 pub struct FinderLayout {
@@ -142,6 +162,9 @@ pub struct FinderLayout {
     pub list_header_rect: RectF,
     pub list_columns: [ColumnHeaderLayout; 4],
     pub content_viewport: RectF,
+    pub path_bar_rect: Option<RectF>,
+    pub path_segments: Vec<PathBarSegmentLayout>,
+    pub path_bar_truncated: bool,
     pub status_bar_rect: RectF,
 
     // Virtualized active view geometry
@@ -159,8 +182,9 @@ pub struct FinderLayout {
     pub scrollbar_track: RectF,
     pub scrollbar_thumb: Option<RectF>,
 
-    // Quick Look floating modal
+    // Quick Look & Go to Folder floating modals
     pub quick_look: Option<QuickLookLayout>,
+    pub go_to_folder: Option<GoToFolderLayout>,
 
     // Centered loading / error status card action button (`Cancel` or `Try Again`)
     pub status_card_rect: Option<RectF>,
@@ -389,10 +413,64 @@ impl FinderLayout {
             content_top = tb_rect.bottom() + (2.0 * s).round();
         }
 
-        // 4. Bottom Status Bar
+        // 4. Bottom Status Bar & optional Breadcrumb Path Bar directly above it
         let status_h = (24.0 * s).round();
         let status_bar_rect = RectF::new(main_x, h - status_h, main_w, status_h);
-        let main_rect = RectF::new(main_x, content_top, main_w, (status_bar_rect.y - content_top).max(40.0));
+        let (path_bar_rect, path_segments, path_bar_truncated, content_bottom) =
+            if model.config.show_path_bar {
+                let pb_h = (26.0 * s).round();
+                let pb_rect = RectF::new(main_x, status_bar_rect.y - pb_h, main_w, pb_h);
+                let raw_segs = path_breadcrumbs(&active_tab.location, &model.drives);
+                let pad_x = (12.0 * s).round();
+                let chev_w = (14.0 * s).round();
+                let ellipsis_w = (20.0 * s).round();
+                let avail_w = (pb_rect.width - pad_x * 2.0).max(40.0);
+                let seg_widths: Vec<f32> = raw_segs
+                    .iter()
+                    .map(|seg| {
+                        let chars = seg.label.chars().count().clamp(1, 28) as f32;
+                        let icon_w = (14.0 * s).round();
+                        (icon_w + chars * (6.7 * s) + 14.0 * s)
+                            .clamp(42.0 * s, (186.0 * s).min(avail_w))
+                            .round()
+                    })
+                    .collect();
+
+                // Fit from the right so the current folder and nearest parents always stay visible.
+                let mut start_idx = raw_segs.len();
+                let mut used_w = 0.0_f32;
+                for idx in (0..raw_segs.len()).rev() {
+                    let add = seg_widths[idx] + if idx + 1 < raw_segs.len() { chev_w } else { 0.0 };
+                    let reserve = if idx > 0 { ellipsis_w + chev_w } else { 0.0 };
+                    if used_w + add + reserve <= avail_w || start_idx == raw_segs.len() {
+                        used_w += add;
+                        start_idx = idx;
+                    } else {
+                        break;
+                    }
+                }
+                let truncated = start_idx > 0;
+                let mut cursor_x = pb_rect.x + pad_x + if truncated { ellipsis_w + chev_w } else { 0.0 };
+                let pill_h = (20.0 * s).round();
+                let pill_y = (pb_rect.center_y() - pill_h * 0.5).round();
+                let mut layouts = Vec::with_capacity(raw_segs.len().saturating_sub(start_idx));
+                for (i, seg) in raw_segs.iter().enumerate().skip(start_idx) {
+                    let max_rem = (pb_rect.right() - pad_x - cursor_x).max(32.0 * s);
+                    let w_pill = seg_widths[i].min(max_rem);
+                    layouts.push(PathBarSegmentLayout {
+                        seg_idx: i,
+                        label: seg.label.clone(),
+                        rect: RectF::new(cursor_x, pill_y, w_pill, pill_h),
+                        is_drive: seg.is_drive,
+                        is_last: i + 1 == raw_segs.len(),
+                    });
+                    cursor_x += w_pill + chev_w;
+                }
+                (Some(pb_rect), layouts, truncated, pb_rect.y)
+            } else {
+                (None, Vec::new(), false, status_bar_rect.y)
+            };
+        let main_rect = RectF::new(main_x, content_top, main_w, (content_bottom - content_top).max(40.0));
 
         // 5. List View Column Headers (Name flexes to fill remaining width cleanly)
         let list_header_h = if model.config.view_mode == ViewMode::List {
@@ -441,7 +519,7 @@ impl FinderLayout {
             main_x,
             list_header_rect.bottom(),
             main_w,
-            (status_bar_rect.y - list_header_rect.bottom()).max(20.0),
+            (content_bottom - list_header_rect.bottom()).max(20.0),
         );
 
         // 6. Virtualized View Geometry (scaled by `content_scale` so zoom only affects files/folders)
@@ -662,6 +740,69 @@ impl FinderLayout {
             }
         });
 
+        // 7b. Go to Folder Floating Glass Sheet (`Ctrl+Shift+G` / `Ctrl+L`)
+        let go_to_folder = model.go_to_folder.as_ref().map(|gtf| {
+            let sw = (w * 0.56).clamp(420.0 * s, 600.0 * s).min(w - 40.0 * s).round();
+            let pad = (16.0 * s).round();
+            let title_h = (22.0 * s).round();
+            let input_h = (32.0 * s).round();
+            let go_w = (68.0 * s).round();
+            let gap = (8.0 * s).round();
+            let err_h = if gtf.error.is_some() { (20.0 * s).round() } else { 0.0 };
+            let row_h = (26.0 * s).round();
+            let sug_count = gtf.suggestions.len().min(6);
+            let sug_h = if sug_count > 0 {
+                (sug_count as f32) * row_h + (8.0 * s).round()
+            } else {
+                0.0
+            };
+            let hint_h = (18.0 * s).round();
+            let sh = (pad + title_h + gap + input_h + err_h + sug_h + gap + hint_h + pad)
+                .min(h - 48.0 * s)
+                .round();
+            let sx = ((w - sw) * 0.5).round();
+            let sy = (toolbar_rect.bottom() + 26.0 * s)
+                .min((h - sh - 20.0 * s).max(16.0 * s))
+                .round();
+            let sheet_rect = RectF::new(sx, sy, sw, sh);
+            let inner_x = sx + pad;
+            let inner_w = (sw - pad * 2.0).max(80.0);
+            let title_rect = RectF::new(inner_x, sy + pad, inner_w, title_h);
+            let input_y = title_rect.bottom() + gap;
+            let input_rect = RectF::new(inner_x, input_y, (inner_w - go_w - gap).max(80.0), input_h);
+            let go_btn = RectF::new(input_rect.right() + gap, input_y, go_w, input_h);
+            let mut cur_y = input_rect.bottom() + (4.0 * s).round();
+            let error_rect = gtf.error.as_ref().map(|_| {
+                let r = RectF::new(inner_x, cur_y, inner_w, err_h);
+                cur_y = r.bottom() + (2.0 * s).round();
+                r
+            });
+            let mut suggestion_rows = Vec::with_capacity(sug_count);
+            if sug_count > 0 {
+                cur_y += (4.0 * s).round();
+                for _ in 0..sug_count {
+                    let r = RectF::new(inner_x, cur_y, inner_w, row_h);
+                    suggestion_rows.push(r);
+                    cur_y += row_h;
+                }
+            }
+            let hint_rect = RectF::new(
+                inner_x,
+                sheet_rect.bottom() - pad - hint_h,
+                inner_w,
+                hint_h,
+            );
+            GoToFolderLayout {
+                sheet_rect,
+                title_rect,
+                input_rect,
+                go_btn,
+                error_rect,
+                suggestion_rows,
+                hint_rect,
+            }
+        });
+
         // 8. Centered Loading / Connection Error status card button (`Cancel` or `Try Again`)
         let (status_card_rect, status_action_btn) =
             if active_tab.load_error.is_some() || (active_tab.is_loading && active_tab.visible_len() == 0) {
@@ -707,6 +848,9 @@ impl FinderLayout {
             list_header_rect,
             list_columns,
             content_viewport,
+            path_bar_rect,
+            path_segments,
+            path_bar_truncated,
             status_bar_rect,
             row_height,
             miller_row_height,
@@ -722,6 +866,7 @@ impl FinderLayout {
             scrollbar_track,
             scrollbar_thumb,
             quick_look,
+            go_to_folder,
             status_card_rect,
             status_action_btn,
         }
