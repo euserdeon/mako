@@ -160,6 +160,9 @@ pub const SHELL: UiStrings = UiStrings {
     dock_menu_unpin: "Remover do Dock",
     dock_menu_close: "Fechar Janela",
     dock_menu_quit: "Encerrar Mako",
+    dock_trash: "Lixeira",
+    dock_menu_open: "Abrir",
+    dock_menu_empty_trash: "Esvaziar Lixeira…",
 
     tray_title: "Bandeja do Sistema",
     tray_empty: "Nenhum ícone ativo na bandeja",

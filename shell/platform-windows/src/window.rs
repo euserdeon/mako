@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -47,6 +48,7 @@ use crate::appbar::{AppBarNotice, WM_APP_APPBAR_CALLBACK};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::display_clock::Refreshes;
 use crate::dock_capture::CaptureSource;
+use crate::dock_drop::DockDropTargetGuard;
 use crate::dock_glass::{GpuDockGlass, GpuDockOverlay};
 use crate::glass_menu::{
     GlassMenuEntry, GlassMenuIcon, WM_APP_DISMISS_POPUP, show_glass_context_menu_with_capture,
@@ -62,6 +64,7 @@ use crate::menu_bar_window::{
     MENUBAR_EV_APPBAR_POSCHANGED, MENUBAR_EV_CLICK, MENUBAR_EV_LEAVE, MENUBAR_EV_LIVE_FRAME,
     MENUBAR_EV_MOVE, MENUBAR_EV_TICK, WM_APP_MENUBAR_EVENT,
 };
+use crate::recycle_bin::{WM_APP_TRASH_NOTIFY, WM_APP_TRASH_READY};
 use crate::system_status::WM_APP_STATUS_READY;
 use crate::tracker::{
     WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOWS_READY,
@@ -91,7 +94,7 @@ impl DockWakeHandle {
 }
 
 /// High-level events dispatched by the Win32 layered Dock window.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum DockWindowEvent {
     MouseMove(f32, f32),
     MouseLeave,
@@ -114,6 +117,24 @@ pub enum DockWindowEvent {
     DragEnd,
     /// Active drag was cancelled (Escape, right-click, or lost mouse capture).
     DragCancel,
+    /// Windows Recycle Bin shell notification arrived (`SHChangeNotifyRegister` or action done).
+    TrashNotify,
+    /// Off-thread Recycle Bin query finished with an updated `TrashStatus`.
+    TrashReady,
+    /// An external OLE file drag is hovering over the Dock at canvas-local `(local_x, local_y)`.
+    ExternalDragOver {
+        local_x: f32,
+        local_y: f32,
+        has_files: bool,
+    },
+    /// An external OLE file drag left the Dock without dropping.
+    ExternalDragLeave,
+    /// External files were dropped onto the Dock at canvas-local `(local_x, local_y)`.
+    ExternalFilesDropped {
+        local_x: f32,
+        local_y: f32,
+        paths: Vec<PathBuf>,
+    },
     RightClick {
         local_x: f32,
         local_y: f32,
@@ -205,6 +226,8 @@ pub enum ContextMenuAction {
     PinItem,
     UnpinItem,
     CloseWindow,
+    OpenTrash,
+    EmptyTrash,
     ToggleTheme,
     OpenSettings,
     ToggleReplaceTaskbar,
@@ -216,6 +239,8 @@ pub enum ContextMenuAction {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContextMenuState {
     pub item_state: Option<(bool, bool)>,
+    /// `Some(is_full)` when right-clicked on the Dock's Trash icon.
+    pub trash_state: Option<bool>,
     pub replace_taskbar: bool,
     pub autostart_enabled: bool,
     pub lang: Language,
@@ -255,6 +280,15 @@ pub trait DockWindowHandler {
     /// an app makes the Dock foreground first; a press on the already active app (which then
     /// minimizes it) or on empty space must not.
     fn activates_on_press(&self, _local_x: f32, _local_y: f32) -> bool {
+        false
+    }
+    /// Whether the target under `(local_x, local_y)` can be dragged to reorder (apps: yes;
+    /// anchored utilities like Trash: no).
+    fn can_drag_target(&self, _local_x: f32, _local_y: f32) -> bool {
+        true
+    }
+    /// Whether an external OLE drag carrying files (`has_files`) can drop at `(local_x, local_y)`.
+    fn accepts_external_drop(&self, _local_x: f32, _local_y: f32, _has_files: bool) -> bool {
         false
     }
     fn on_event(&mut self, window: &mut LayeredDockWindow, event: DockWindowEvent);
@@ -762,6 +796,8 @@ pub struct LayeredDockWindow {
     focus_return: FocusReturn,
     /// Slid away by auto-hide: off the screen, and presenting does not show it again.
     hidden: bool,
+    /// OLE `IDropTarget` guard registered on `input_hwnd` (revoked before window teardown).
+    drop_target: Option<DockDropTargetGuard>,
 }
 
 impl LayeredDockWindow {
@@ -917,6 +953,7 @@ impl LayeredDockWindow {
         }
 
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_ANIM_VSYNC, 0, None);
+        let drop_target = DockDropTargetGuard::register(input_hwnd, hwnd);
 
         Ok(Self {
             hwnd,
@@ -944,6 +981,7 @@ impl LayeredDockWindow {
             mouse_down: false,
             focus_return: FocusReturn::default(),
             hidden: false,
+            drop_target,
         })
     }
 
@@ -1585,10 +1623,32 @@ impl PendingContextMenu {
         const CMD_AUTOSTART: u32 = 1006;
         const CMD_EXIT: u32 = 1007;
         const CMD_SETTINGS: u32 = 1010;
+        const CMD_OPEN_TRASH: u32 = 1011;
+        const CMD_EMPTY_TRASH: u32 = 1012;
         let s = ui_strings(state.lang);
 
         let mut entries = Vec::with_capacity(12);
-        if let Some((is_pinned, is_running)) = state.item_state {
+        if let Some(is_full) = state.trash_state {
+            entries.push(GlassMenuEntry::Item {
+                id: CMD_OPEN_TRASH,
+                label: s.dock_menu_open.to_string(),
+                icon: GlassMenuIcon::Open,
+                shortcut_text: None,
+                checked: false,
+                destructive: false,
+            });
+            if is_full {
+                entries.push(GlassMenuEntry::Item {
+                    id: CMD_EMPTY_TRASH,
+                    label: s.dock_menu_empty_trash.to_string(),
+                    icon: GlassMenuIcon::Trash,
+                    shortcut_text: None,
+                    checked: false,
+                    destructive: true,
+                });
+            }
+            entries.push(GlassMenuEntry::Separator);
+        } else if let Some((is_pinned, is_running)) = state.item_state {
             if is_pinned {
                 entries.push(GlassMenuEntry::Item {
                     id: CMD_UNPIN,
@@ -1677,6 +1737,8 @@ impl PendingContextMenu {
             CMD_PIN => Some(ContextMenuAction::PinItem),
             CMD_UNPIN => Some(ContextMenuAction::UnpinItem),
             CMD_CLOSE => Some(ContextMenuAction::CloseWindow),
+            CMD_OPEN_TRASH => Some(ContextMenuAction::OpenTrash),
+            CMD_EMPTY_TRASH => Some(ContextMenuAction::EmptyTrash),
             CMD_THEME => Some(ContextMenuAction::ToggleTheme),
             CMD_SETTINGS => Some(ContextMenuAction::OpenSettings),
             CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
@@ -1696,6 +1758,8 @@ impl Drop for LayeredDockWindow {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prev));
             }
         }
+        // Revoke OLE IDropTarget BEFORE destroying `input_hwnd`.
+        self.drop_target = None;
         // Drop DirectComposition surface cleanly BEFORE destroying the HWND.
         self.gpu_glass = None;
         self.dcomp_surface = None;
@@ -1807,6 +1871,101 @@ pub(crate) fn is_relevant_setting_change(wparam: WPARAM, lparam: LPARAM) -> Sett
     classify_setting_change_parts(wparam.0, section_owned.as_deref())
 }
 
+/// Routes OLE `IDropTarget::DragEnter` / `DragOver` into the active Dock handler.
+pub(crate) fn on_ole_drag_over(
+    input_hwnd: HWND,
+    visual_hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    has_files: bool,
+) -> bool {
+    // SAFETY: Reads `GWLP_USERDATA` installed by `run_event_loop` on this UI thread.
+    let raw = unsafe { GetWindowLongPtrW(input_hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return false;
+    }
+    let cell = unsafe { &*(raw as *const RefCell<WndProcContext<'_>>) };
+    let Ok(mut context) = cell.try_borrow_mut() else {
+        return false;
+    };
+    let mut pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    // SAFETY: Maps screen coordinates into visual Dock canvas local space.
+    let _ = unsafe { ScreenToClient(visual_hwnd, &mut pt) };
+    let (lx, ly) = (pt.x as f32, pt.y as f32);
+    let ctx = &mut *context;
+    let accepts = ctx.handler.accepts_external_drop(lx, ly, has_files);
+    ctx.handler.on_event(
+        ctx.window,
+        DockWindowEvent::ExternalDragOver {
+            local_x: lx,
+            local_y: ly,
+            has_files,
+        },
+    );
+    accepts
+}
+
+/// Routes OLE `IDropTarget::DragLeave` into the active Dock handler.
+pub(crate) fn on_ole_drag_leave(input_hwnd: HWND) {
+    // SAFETY: Reads `GWLP_USERDATA` installed by `run_event_loop` on this UI thread.
+    let raw = unsafe { GetWindowLongPtrW(input_hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return;
+    }
+    let cell = unsafe { &*(raw as *const RefCell<WndProcContext<'_>>) };
+    let Ok(mut context) = cell.try_borrow_mut() else {
+        return;
+    };
+    let ctx = &mut *context;
+    ctx.handler
+        .on_event(ctx.window, DockWindowEvent::ExternalDragLeave);
+}
+
+/// Routes OLE `IDropTarget::Drop` into the active Dock handler.
+pub(crate) fn on_ole_drop_files(
+    input_hwnd: HWND,
+    visual_hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    paths: Vec<PathBuf>,
+) -> bool {
+    // SAFETY: Reads `GWLP_USERDATA` installed by `run_event_loop` on this UI thread.
+    let raw = unsafe { GetWindowLongPtrW(input_hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return false;
+    }
+    let cell = unsafe { &*(raw as *const RefCell<WndProcContext<'_>>) };
+    let Ok(mut context) = cell.try_borrow_mut() else {
+        return false;
+    };
+    let mut pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    // SAFETY: Maps screen coordinates into visual Dock canvas local space.
+    let _ = unsafe { ScreenToClient(visual_hwnd, &mut pt) };
+    let (lx, ly) = (pt.x as f32, pt.y as f32);
+    let ctx = &mut *context;
+    let accepts = !paths.is_empty() && ctx.handler.accepts_external_drop(lx, ly, true);
+    if accepts {
+        ctx.handler.on_event(
+            ctx.window,
+            DockWindowEvent::ExternalFilesDropped {
+                local_x: lx,
+                local_y: ly,
+                paths,
+            },
+        );
+    } else {
+        ctx.handler
+            .on_event(ctx.window, DockWindowEvent::ExternalDragLeave);
+    }
+    accepts
+}
+
 /// Cancels an active icon drag, optionally releasing mouse capture, and returns focus.
 fn cancel_active_drag(ctx: &mut WndProcContext<'_>, release_capture: bool) {
     ctx.window.drag_active = false;
@@ -1849,6 +2008,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 | WM_APP_WINDOWS_READY
                 | WM_APP_ICON_READY
                 | WM_APP_DOCK_IPC
+                | WM_APP_TRASH_NOTIFY
+                | WM_APP_TRASH_READY
                 | crate::menu_bar_controller::WM_APP_MENUBAR_TRAY_SYNC
                 | crate::system_tray::WM_APP_TRAY_READY
         ) {
@@ -1981,7 +2142,9 @@ unsafe extern "system" fn dock_wnd_proc(
             if let Some((ox, oy)) = ctx.window.press_origin
                 && ctx.window.press_target.is_some()
             {
-                if drag_threshold_exceeded((ox, oy), (lx, ly)) {
+                if ctx.handler.can_drag_target(ox, oy)
+                    && drag_threshold_exceeded((ox, oy), (lx, ly))
+                {
                     ctx.window.drag_active = true;
                     ctx.window.release_glass_pointer();
                     ctx.handler.on_event(
@@ -2201,6 +2364,16 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_APP_STATUS_READY => {
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::SystemStatusReady);
+            return LRESULT(0);
+        }
+        WM_APP_TRASH_NOTIFY => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::TrashNotify);
+            return LRESULT(0);
+        }
+        WM_APP_TRASH_READY => {
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::TrashReady);
             return LRESULT(0);
         }
         WM_APP_MENUBAR_SET_ACTIVE => {

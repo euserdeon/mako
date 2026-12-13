@@ -1,4 +1,4 @@
-use crate::i18n::LanguagePreference;
+use crate::i18n::{Language, LanguagePreference, ui_strings};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -76,6 +76,9 @@ pub struct DockConfig {
     /// Normalized keys of System Tray apps pinned directly onto the top menu bar.
     #[serde(default)]
     pub pinned_tray_items: Vec<String>,
+    /// Whether the right-hand Trash (Recycle Bin) icon is shown in the Dock.
+    #[serde(default = "default_true")]
+    pub show_trash: bool,
 }
 
 const fn default_true() -> bool {
@@ -167,6 +170,7 @@ impl DockConfig {
             reveal_delay_ms: 0,
             menu_bar: MenuBarConfig::default(),
             pinned_tray_items: Vec::new(),
+            show_trash: true,
         }
     }
 
@@ -420,6 +424,29 @@ impl DockItem {
     }
 }
 
+/// Stable identifier for the Dock's right-hand Trash utility slot.
+pub const TRASH_UTILITY_ID: &str = "mako-trash";
+
+/// Kind of utility slot living in the right-hand section of the Dock (Stacks in future, Trash last).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockUtilityKind {
+    /// System Recycle Bin / Trash anchored at the far right of the Dock.
+    Trash {
+        /// Whether the Recycle Bin currently contains at least one item.
+        is_full: bool,
+        /// Total item count reported by the OS Recycle Bin.
+        item_count: u64,
+    },
+}
+
+/// A single slot in the right-hand utility section of the Dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockUtilityItem {
+    pub id: String,
+    pub display_name: String,
+    pub kind: DockUtilityKind,
+}
+
 /// High-level command emitted by user interaction on the Dock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DockCommand {
@@ -430,13 +457,18 @@ pub enum DockCommand {
     ExitShell,
 }
 
-/// Pure-Rust Dock state machine merging pinned apps and live OS windows.
+/// Pure-Rust Dock state machine merging pinned apps, live OS windows, and right-hand utilities.
 #[derive(Debug, Clone, Default)]
 pub struct DockModel {
     pinned: Vec<PinnedApp>,
     items: Vec<DockItem>,
     /// Preserves discovery order for unpinned running apps across syncs.
     unpinned_order: Vec<String>,
+    show_trash: bool,
+    trash_label: String,
+    trash_full: bool,
+    trash_count: u64,
+    utilities: Vec<DockUtilityItem>,
 }
 
 impl DockModel {
@@ -445,8 +477,14 @@ impl DockModel {
             pinned: config.pinned.clone(),
             items: Vec::new(),
             unpinned_order: Vec::new(),
+            show_trash: config.show_trash,
+            trash_label: ui_strings(Language::default()).dock_trash.to_string(),
+            trash_full: false,
+            trash_count: 0,
+            utilities: Vec::new(),
         };
         model.rebuild_items(&[], 0);
+        model.rebuild_utilities();
         model
     }
 
@@ -462,10 +500,79 @@ impl DockModel {
         self.pinned.len()
     }
 
+    /// Items in the right-hand utility section (Trash always last when shown).
+    pub fn utilities(&self) -> &[DockUtilityItem] {
+        &self.utilities
+    }
+
+    pub fn show_trash(&self) -> bool {
+        self.show_trash
+    }
+
+    pub fn set_show_trash(&mut self, show: bool) -> bool {
+        if self.show_trash == show {
+            return false;
+        }
+        self.show_trash = show;
+        self.rebuild_utilities();
+        true
+    }
+
+    pub fn trash_is_full(&self) -> bool {
+        self.trash_full
+    }
+
+    pub fn trash_item_count(&self) -> u64 {
+        self.trash_count
+    }
+
+    /// Updates live Recycle Bin state. Returns `true` when visibility/fullness or item count changed.
+    pub fn set_trash_state(&mut self, is_full: bool, item_count: u64) -> bool {
+        if self.trash_full == is_full && self.trash_count == item_count {
+            return false;
+        }
+        self.trash_full = is_full;
+        self.trash_count = item_count;
+        self.rebuild_utilities();
+        true
+    }
+
+    /// Updates the localized display name of the Trash utility slot.
+    pub fn set_trash_label(&mut self, label: &str) {
+        if self.trash_label != label {
+            self.trash_label = label.to_string();
+            self.rebuild_utilities();
+        }
+    }
+
+    fn rebuild_utilities(&mut self) {
+        self.utilities.clear();
+        if self.show_trash {
+            let label = if self.trash_label.is_empty() {
+                ui_strings(Language::default()).dock_trash.to_string()
+            } else {
+                self.trash_label.clone()
+            };
+            self.utilities.push(DockUtilityItem {
+                id: TRASH_UTILITY_ID.to_string(),
+                display_name: label,
+                kind: DockUtilityKind::Trash {
+                    is_full: self.trash_full,
+                    item_count: self.trash_count,
+                },
+            });
+        }
+    }
+
     /// Returns `true` if there is at least one pinned app AND at least one unpinned running app.
     pub fn has_separator(&self) -> bool {
         let pinned_n = self.pinned.len();
         pinned_n > 0 && self.items.len() > pinned_n
+    }
+
+    /// Returns `true` if the right-hand utility section should be separated from the app row.
+    pub fn has_utility_separator(&self) -> bool {
+        !self.utilities.is_empty() && !self.items.is_empty()
     }
 
     /// Reconciles live top-level windows against pinned entries.
@@ -730,6 +837,7 @@ impl DockModel {
             reveal_delay_ms: 0,
             menu_bar: MenuBarConfig::default(),
             pinned_tray_items: Vec::new(),
+            show_trash: self.show_trash,
         }
     }
 }
@@ -1232,6 +1340,50 @@ mod tests {
         assert_eq!(model.items()[p].app_id, "gamma");
         assert_eq!(model.items()[p + 1].app_id, "alpha");
         assert_eq!(model.items()[p + 2].app_id, "beta");
+    }
+
+    #[test]
+    fn utility_section_tracks_trash_state_localization_and_legacy_config_default() {
+        // Legacy dock.json without `show_trash` defaults to showing Trash.
+        let legacy = DockConfig::from_json_str(r#"{"version":7,"pinned":[]}"#).unwrap();
+        assert!(legacy.show_trash);
+
+        let mut cfg = DockConfig::default_windows_pins();
+        let mut model = DockModel::from_config(&cfg);
+        assert_eq!(model.utilities().len(), 1);
+        assert!(model.has_utility_separator());
+        assert!(!model.trash_is_full());
+        assert_eq!(model.utilities()[0].id, TRASH_UTILITY_ID);
+        assert_eq!(
+            model.utilities()[0].kind,
+            DockUtilityKind::Trash {
+                is_full: false,
+                item_count: 0,
+            }
+        );
+
+        assert!(model.set_trash_state(true, 7));
+        assert!(!model.set_trash_state(true, 7));
+        assert!(model.trash_is_full());
+        assert_eq!(model.trash_item_count(), 7);
+        assert_eq!(
+            model.utilities()[0].kind,
+            DockUtilityKind::Trash {
+                is_full: true,
+                item_count: 7,
+            }
+        );
+
+        model.set_trash_label(ui_strings(Language::PtBr).dock_trash);
+        assert_eq!(model.utilities()[0].display_name, "Lixeira");
+
+        // Hiding Trash removes the utility slot and round-trips through JSON.
+        assert!(model.set_show_trash(false));
+        assert!(model.utilities().is_empty());
+        assert!(!model.has_utility_separator());
+        cfg = model.to_config(DockThemeMode::Light, 48.0, 1.75, false, true);
+        let restored = DockConfig::from_json_str(&cfg.to_json_pretty().unwrap()).unwrap();
+        assert!(!restored.show_trash);
     }
 
     #[test]

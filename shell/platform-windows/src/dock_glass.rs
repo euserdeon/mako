@@ -434,10 +434,10 @@ pub struct GpuDockIcon<'a> {
     pub is_dragged: bool,
 }
 
-/// Complete foreground description (icons, running dots, separator) rendered on the GPU.
+/// Complete foreground description (icons, running dots, separators) rendered on the GPU.
 pub struct GpuDockOverlay<'a> {
     pub icons: &'a [GpuDockIcon<'a>],
-    pub separator: Option<([f32; 3], u32)>,
+    pub separators: &'a [([f32; 3], u32)],
 }
 
 #[repr(C, align(16))]
@@ -474,7 +474,7 @@ struct GpuForeground {
     cache: HashMap<u64, CachedIconTexture>,
     frame_counter: u64,
     drawn_icons: Vec<DrawnIcon>,
-    separator: Option<([f32; 3], u32)>,
+    separators: Vec<([f32; 3], u32)>,
 }
 
 fn argb_to_rgba_f32(argb: u32) -> [f32; 4] {
@@ -543,7 +543,7 @@ impl GpuForeground {
             cache: HashMap::with_capacity(32),
             frame_counter: 0,
             drawn_icons: Vec::with_capacity(24),
-            separator: None,
+            separators: Vec::with_capacity(2),
         })
     }
 
@@ -610,7 +610,8 @@ impl GpuForeground {
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame = self.frame_counter;
-        self.separator = overlay.separator;
+        self.separators.clear();
+        self.separators.extend_from_slice(overlay.separators);
         self.drawn_icons.clear();
         self.drawn_icons.reserve(overlay.icons.len());
 
@@ -691,8 +692,8 @@ impl GpuForeground {
             context.OMSetBlendState(&self.premul_blend, None, 0xFFFF_FFFF);
         }
 
-        // 1. Optional vertical separator line.
-        if let Some(([sx, y0, y1], argb)) = self.separator {
+        // 1. Optional vertical separator lines (pinned/unpinned and apps/utilities).
+        for &([sx, y0, y1], argb) in &self.separators {
             let q = QuadConstants {
                 canvas_and_mode: [inv_w, inv_h, 3.0, 0.0],
                 rect: [sx - 1.5, y0, 3.0, (y1 - y0).max(1.0)],
@@ -1290,9 +1291,10 @@ mod tests {
                     }
                 })
                 .collect();
+            let separators = [([420.0, 130.0, 178.0], 0x44_FFFFFF)];
             let overlay = GpuDockOverlay {
                 icons: &gpu_icons,
-                separator: Some(([420.0, 130.0, 178.0], 0x44_FFFFFF)),
+                separators: &separators,
             };
             fg.update_scene(device, context, &overlay);
             unsafe {

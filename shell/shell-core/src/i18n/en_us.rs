@@ -160,6 +160,9 @@ pub const SHELL: UiStrings = UiStrings {
     dock_menu_unpin: "Remove from Dock",
     dock_menu_close: "Close Window",
     dock_menu_quit: "Quit Mako",
+    dock_trash: "Trash",
+    dock_menu_open: "Open",
+    dock_menu_empty_trash: "Empty Trash…",
 
     tray_title: "System Tray",
     tray_empty: "No active tray icons",
