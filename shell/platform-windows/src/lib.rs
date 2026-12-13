@@ -83,6 +83,8 @@ pub mod single_instance;
 #[cfg(windows)]
 pub mod stack_fs;
 #[cfg(windows)]
+mod switcher;
+#[cfg(windows)]
 pub mod system_status;
 #[cfg(windows)]
 pub mod system_tray;
@@ -205,6 +207,8 @@ pub use stack_fs::{
     WM_APP_STACK_ICON_READY, default_downloads_folder, spawn_drop_paths_into_folder,
     spawn_pick_stack_folder,
 };
+#[cfg(windows)]
+pub use switcher::{SwitcherAction, WindowSwitcherService};
 #[cfg(windows)]
 pub use system_status::{
     SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator, open_shell_target,
