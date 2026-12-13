@@ -719,6 +719,12 @@ impl SettingsApp {
                 appearance.animations.top_scale_transitions =
                     !appearance.animations.top_scale_transitions;
             }
+            Control::ToggleSystemHud => {
+                appearance.dock.show_system_hud = !appearance.dock.show_system_hud;
+            }
+            Control::ToggleWindowSwitcher => {
+                appearance.dock.show_window_switcher = !appearance.dock.show_window_switcher;
+            }
             Control::DockHide(mode) => appearance.dock.hide_mode = mode,
             Control::DockDisplays(displays) => appearance.dock.displays = displays,
             Control::DockApps(scope) => appearance.dock.apps_scope = scope,
@@ -1609,6 +1615,22 @@ mod tests {
                 Page::DesktopDock,
             ),
             (
+                "dock-overlays-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                9999.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "dock-overlays-light-2x",
+                shell_core::InterfaceTheme::Light,
+                2.0,
+                9999.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
                 "general-dark",
                 shell_core::InterfaceTheme::Dark,
                 1.0,
@@ -1712,9 +1734,13 @@ mod tests {
             // The dock "sliding" shots also catch a switch mid-flip (glass), a hovered off
             // switch and live history on the toolbar pill.
             let dock_motion = sliding && page == Page::DesktopDock;
+            let dock_overlays = name.starts_with("dock-overlays-");
             if dock_motion {
                 appearance.dock.animate_launch = false;
                 appearance.dock.hide_mode = shell_core::DockHideMode::WhenCovered;
+            }
+            if dock_overlays {
+                appearance.dock.show_system_hud = false;
             }
             scene.fit_popups(&mut layout, &appearance);
             let list = name.contains("-list").then(|| {
@@ -1733,8 +1759,12 @@ mod tests {
                 appearance,
                 list,
                 // The button under the pointer, and the one with the keyboard.
-                keyboard_focus: name.ends_with("list-light")
-                    .then_some(Control::Popup(Popup::DockDisplays)),
+                keyboard_focus: if dock_overlays {
+                    Some(Control::ToggleWindowSwitcher)
+                } else {
+                    name.ends_with("list-light")
+                        .then_some(Control::Popup(Popup::DockDisplays))
+                },
                 dock_has_optics: true,
                 focused: true,
                 slider_motion: sliding.then(|| SliderMotion {
@@ -1742,13 +1772,30 @@ mod tests {
                     morph: 1.0,
                     stretch: 0.25,
                 }),
-                switch_motion: dock_motion.then_some(SwitchMotion {
-                    control: Control::ToggleIndicators,
-                    position: 0.55,
-                    morph: 1.0,
-                    stretch: 0.12,
-                }),
-                hovered: dock_motion.then_some(Control::ToggleLaunchBounce),
+                switch_motion: if dock_motion {
+                    Some(SwitchMotion {
+                        control: Control::ToggleIndicators,
+                        position: 0.55,
+                        morph: 1.0,
+                        stretch: 0.12,
+                    })
+                } else if dock_overlays {
+                    Some(SwitchMotion {
+                        control: Control::ToggleWindowSwitcher,
+                        position: 0.55,
+                        morph: 1.0,
+                        stretch: 0.12,
+                    })
+                } else {
+                    None
+                },
+                hovered: if dock_motion {
+                    Some(Control::ToggleLaunchBounce)
+                } else if dock_overlays {
+                    Some(Control::ToggleSystemHud)
+                } else {
+                    None
+                },
                 // Mid-glide from Appearance to Desktop & Dock, the hover pill on Appearance.
                 sidebar: if dock_motion {
                     let from = SidebarPhysics::row_center(&layout, Page::Appearance).unwrap();
@@ -2261,5 +2308,29 @@ mod tests {
         let saved = DockConfig::load_or_create(&path).unwrap().appearance();
         assert_eq!(saved.glass.tint_level, Some(0.35));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggling_system_hud_and_window_switcher_animates_and_settles_to_idle() {
+        let mut app = offscreen_app(Page::DesktopDock);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial");
+        assert!(app.view.appearance.dock.show_system_hud);
+        assert!(app.view.appearance.dock.show_window_switcher);
+
+        app.activate(Control::ToggleSystemHud);
+        assert!(!app.view.appearance.dock.show_system_hud);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle system hud");
+        assert!(share < 0.25, "toggling HUD drew {share} of the window");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        app.activate(Control::ToggleWindowSwitcher);
+        assert!(!app.view.appearance.dock.show_window_switcher);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle window switcher");
+        assert!(share < 0.25, "toggling switcher drew {share} of the window");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
     }
 }

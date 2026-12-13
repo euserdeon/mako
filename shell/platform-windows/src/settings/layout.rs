@@ -207,6 +207,10 @@ pub(super) enum Control {
     Slider(SliderId),
     ToggleAnimations,
     ToggleTopScale,
+    /// Desktop & Dock → `Volume & brightness HUD`.
+    ToggleSystemHud,
+    /// Desktop & Dock → `Window Switcher (Alt+Tab)`.
+    ToggleWindowSwitcher,
     /// The button that opens a row's list. The choices in it are controls of their own.
     Popup(Popup),
     Minimize(MinimizeEffect),
@@ -258,6 +262,8 @@ impl Control {
             ),
             Self::SpotlightHotkey => (bar.search_hotkey_enabled, false),
             Self::ToggleTopScale => (anims.top_scale_transitions, !anims.enabled),
+            Self::ToggleSystemHud => (dock.show_system_hud, false),
+            Self::ToggleWindowSwitcher => (dock.show_window_switcher, false),
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
             Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
@@ -307,6 +313,7 @@ pub(super) enum CardKind {
     Material,
     Dock,
     Windows,
+    SystemOverlays,
     MenuBar,
     MenuBarControls,
     Spotlight,
@@ -972,6 +979,37 @@ impl Layout {
                 CardKind::Windows,
                 RectF::new(content_x, windows_top, card_w, y - windows_top),
             ));
+
+            y += 16.0;
+            sections.push((t.system_overlays, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            let overlays_top = y;
+            for (index, (control, label, subtitle)) in [
+                (Control::ToggleSystemHud, t.system_hud, t.system_hud_hint),
+                (
+                    Control::ToggleWindowSwitcher,
+                    t.window_switcher,
+                    t.window_switcher_hint,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                toggles.push(ToggleRow {
+                    control,
+                    label,
+                    subtitle,
+                    rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT_WITH_SUBTITLE),
+                    divider: index > 0,
+                    enabled: true,
+                });
+                y += TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            }
+            y += 6.0;
+            cards.push((
+                CardKind::SystemOverlays,
+                RectF::new(content_x, overlays_top, card_w, y - overlays_top),
+            ));
             y
         } else if page == Page::General {
             let mut y = 68.0;
@@ -1627,6 +1665,8 @@ mod tests {
                 Control::ToggleIndicators,
                 Control::ToggleAnimations,
                 Control::ToggleTopScale,
+                Control::ToggleSystemHud,
+                Control::ToggleWindowSwitcher,
             ] {
                 assert!(controls.contains(&wanted), "{wanted:?} is interactive");
             }
@@ -1917,6 +1957,43 @@ mod tests {
         );
         // Choices are not switches.
         assert_eq!(Control::MenuBarClock(None).toggle_state(&appearance), None);
+    }
+
+    #[test]
+    fn system_overlay_switches_read_state_and_stay_independent_of_animations() {
+        let mut appearance = Appearance::default();
+        assert_eq!(
+            Control::ToggleSystemHud.toggle_state(&appearance),
+            Some((true, false))
+        );
+        assert_eq!(
+            Control::ToggleWindowSwitcher.toggle_state(&appearance),
+            Some((true, false))
+        );
+        // Turning off window animations does not dim the HUD or Window Switcher toggles.
+        appearance.animations.enabled = false;
+        assert_eq!(
+            Control::ToggleTopScale.toggle_state(&appearance),
+            Some((true, true))
+        );
+        assert_eq!(
+            Control::ToggleSystemHud.toggle_state(&appearance),
+            Some((true, false))
+        );
+        assert_eq!(
+            Control::ToggleWindowSwitcher.toggle_state(&appearance),
+            Some((true, false))
+        );
+        appearance.dock.show_system_hud = false;
+        appearance.dock.show_window_switcher = false;
+        assert_eq!(
+            Control::ToggleSystemHud.toggle_state(&appearance),
+            Some((false, false))
+        );
+        assert_eq!(
+            Control::ToggleWindowSwitcher.toggle_state(&appearance),
+            Some((false, false))
+        );
     }
 
     /// The choices of a row's list.
