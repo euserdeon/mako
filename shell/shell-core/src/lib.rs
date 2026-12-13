@@ -12,6 +12,7 @@ pub mod i18n;
 pub mod menu_bar;
 pub mod policy;
 pub mod stack;
+pub mod switcher;
 pub mod theme;
 pub mod tray_filter;
 pub mod window;
@@ -53,6 +54,7 @@ pub use stack::{
     StackSortBy, StackViewMode, folder_display_name, format_stack_file_size, normalize_folder_path,
     sort_stack_entries, stack_id_for_path,
 };
+pub use switcher::{MruWindowOrder, SwitcherAppEntry, SwitcherPhase, WindowSwitcherState};
 pub use theme::{DockTheme, DockThemeMode};
 pub use window::{
     IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo, display_name_from_exe,
