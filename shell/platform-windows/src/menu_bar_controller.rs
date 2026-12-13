@@ -316,6 +316,7 @@ pub enum TopBarModalJob {
         theme: Box<DockTheme>,
         lang: Language,
         use_24h: bool,
+        quick_actions: bool,
         spotlight_catalog: Arc<[SpotlightItem]>,
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
@@ -414,6 +415,7 @@ impl TopBarModalJob {
                 theme,
                 lang,
                 use_24h,
+                quick_actions,
                 spotlight_catalog,
                 dcomp_ctx,
                 capture_source,
@@ -428,7 +430,15 @@ impl TopBarModalJob {
                     hands_back_foreground: true,
                     instant_open: false,
                 };
-                run_spotlight_dialog(monitor, &theme, lang, use_24h, spotlight_catalog, backdrop)
+                run_spotlight_dialog(
+                    monitor,
+                    &theme,
+                    lang,
+                    use_24h,
+                    quick_actions,
+                    spotlight_catalog,
+                    backdrop,
+                )
             }
         }
     }
@@ -698,6 +708,7 @@ pub fn run_top_bar_item_session(
                             Arc::clone(ctx.spotlight_catalog),
                             ctx.lang,
                             ctx.use_24h,
+                            ctx.menu_bar_cfg.spotlight_quick_actions,
                             backdrop,
                         )
                     }
@@ -902,6 +913,7 @@ pub fn run_spotlight_dialog(
     theme: &DockTheme,
     lang: Language,
     use_24h: bool,
+    quick_actions: bool,
     catalog: Arc<[SpotlightItem]>,
     backdrop: GlassBackdropContext<'_>,
 ) -> TopBarEffect {
@@ -915,6 +927,7 @@ pub fn run_spotlight_dialog(
         catalog,
         lang,
         use_24h,
+        quick_actions,
         GlassBackdropContext {
             hands_back_foreground: true,
             ..backdrop
@@ -1516,6 +1529,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             ctx.theme,
             ctx.lang,
             ctx.use_24h,
+            ctx.menu_bar_cfg.spotlight_quick_actions,
             Arc::clone(ctx.spotlight_catalog),
             ctx.backdrop,
         ),

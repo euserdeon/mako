@@ -35,6 +35,29 @@ impl TrayDisplayMode {
     }
 }
 
+/// Controls when upcoming Calendar events appear in the top menu bar's live pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuBarEventMode {
+    /// Show events currently in progress or starting within 2 hours.
+    #[default]
+    Upcoming,
+    /// Show events currently in progress or starting within 15 minutes.
+    Soon,
+    /// Never show Calendar events in the menu bar live pill.
+    Never,
+}
+
+impl MenuBarEventMode {
+    pub const fn lookahead_minutes(self) -> i64 {
+        match self {
+            Self::Upcoming => 120,
+            Self::Soon => 15,
+            Self::Never => 0,
+        }
+    }
+}
+
 /// Maximum number of individually pinned System Tray icons displayed directly on the top menu bar.
 pub const MAX_PINNED_TRAY_BAR_ICONS: usize = 8;
 
@@ -65,6 +88,15 @@ pub struct MenuBarConfig {
     pub auto_hide_fullscreen: bool,
     #[serde(default = "default_true")]
     pub search_hotkey_enabled: bool,
+    /// Show a live countdown pill in the top menu bar while a Calendar timer is active.
+    #[serde(default = "default_true")]
+    pub show_live_timer: bool,
+    /// Show the next Calendar event in the top menu bar live pill.
+    #[serde(default)]
+    pub show_next_event: MenuBarEventMode,
+    /// Enable quick actions, timers, alarms, and Calendar search inside Spotlight.
+    #[serde(default = "default_true")]
+    pub spotlight_quick_actions: bool,
 }
 
 const fn default_true() -> bool {
@@ -83,6 +115,9 @@ impl Default for MenuBarConfig {
             language: LanguagePreference::default(),
             auto_hide_fullscreen: true,
             search_hotkey_enabled: true,
+            show_live_timer: true,
+            show_next_event: MenuBarEventMode::Upcoming,
+            spotlight_quick_actions: true,
         }
     }
 }
@@ -1096,5 +1131,26 @@ mod tests {
         assert_eq!(selected[0].id, "obs64");
         assert_eq!(selected[1].id, "discord");
         assert!(selected[0].is_pinned);
+    }
+
+    #[test]
+    fn live_menu_bar_and_spotlight_settings_round_trip_and_survive_legacy_json() {
+        let legacy: MenuBarConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.show_live_timer);
+        assert_eq!(legacy.show_next_event, MenuBarEventMode::Upcoming);
+        assert!(legacy.spotlight_quick_actions);
+
+        let custom = MenuBarConfig {
+            show_live_timer: false,
+            show_next_event: MenuBarEventMode::Soon,
+            spotlight_quick_actions: false,
+            ..MenuBarConfig::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: MenuBarConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
+        assert_eq!(MenuBarEventMode::Upcoming.lookahead_minutes(), 120);
+        assert_eq!(MenuBarEventMode::Soon.lookahead_minutes(), 15);
+        assert_eq!(MenuBarEventMode::Never.lookahead_minutes(), 0);
     }
 }

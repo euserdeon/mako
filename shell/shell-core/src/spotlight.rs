@@ -119,6 +119,8 @@ pub fn format_event_when(
 /// Builds the ranked list of Spotlight results combining calculator, quick commands (timer,
 /// alarm, event), active timers, calendar events, Mako Settings deep-links, quick system/Mako
 /// actions, and the user's app/folder/recent-file catalog.
+///
+/// When `quick_actions` is `false`, restricts results to calculator + apps/folders/recent files.
 #[allow(clippy::too_many_arguments)]
 pub fn build_spotlight_results(
     query: &str,
@@ -129,6 +131,7 @@ pub fn build_spotlight_results(
     now_ms: u64,
     lang: Language,
     use_24h: bool,
+    quick_actions: bool,
     limit: usize,
 ) -> Vec<SpotlightEntry> {
     if limit == 0 {
@@ -151,7 +154,7 @@ pub fn build_spotlight_results(
     }
 
     // 2. Natural quick command (timer / alarm / calendar event).
-    if let Some(cmd) = parse_spotlight_command(trimmed, now) {
+    if quick_actions && let Some(cmd) = parse_spotlight_command(trimmed, now) {
         match cmd {
             SpotlightCommand::StartTimer { duration_ms, label } => {
                 let dur = format_duration(duration_ms, lang);
@@ -215,16 +218,22 @@ pub fn build_spotlight_results(
         }
     }
 
-    let timers = active_timers(calendar, runtime, now_ms);
+    let timers = if quick_actions {
+        active_timers(calendar, runtime, now_ms)
+    } else {
+        Vec::new()
+    };
 
     // 3. Empty query: show glanceable live context (active timers + imminent/next event),
     //    followed by top catalog apps/folders without dumping all system actions.
     if trimmed.is_empty() {
-        for timer in timers.iter().take(2) {
-            top.push(entry_for_live_timer(timer, ui, cal));
-        }
-        if let Some(next_ev) = next_timed_event(calendar, now, 12 * 60) {
-            top.push(entry_for_calendar_event(&next_ev, now, lang, use_24h));
+        if quick_actions {
+            for timer in timers.iter().take(2) {
+                top.push(entry_for_live_timer(timer, ui, cal));
+            }
+            if let Some(next_ev) = next_timed_event(calendar, now, 12 * 60) {
+                top.push(entry_for_calendar_event(&next_ev, now, lang, use_24h));
+            }
         }
         for item in catalog {
             if top.len() >= limit {
@@ -240,53 +249,55 @@ pub fn build_spotlight_results(
     //    and catalog items together.
     let mut scored: Vec<(i32, SpotlightEntry)> = Vec::new();
 
-    for timer in &timers {
-        let entry = entry_for_live_timer(timer, ui, cal);
-        let kw = if timer.is_running() {
-            "timer temporizador pause pausar"
-        } else {
-            "timer temporizador resume retomar"
-        };
-        let best = [
-            fuzzy_score(trimmed, &entry.title),
-            fuzzy_score(trimmed, kw).map(|s| s - 150),
-        ]
-        .into_iter()
-        .flatten()
-        .max();
-        if let Some(score) = best {
-            scored.push((score + 260, entry));
-        }
-    }
-
-    for ev in search_events(calendar, trimmed, now, 30, 4) {
-        let title_score = fuzzy_score(trimmed, &ev.title);
-        let loc_score = if ev.location.is_empty() {
-            None
-        } else {
-            fuzzy_score(trimmed, &ev.location).map(|s| s - 200)
-        };
-        if let Some(score) = title_score.into_iter().chain(loc_score).max() {
-            scored.push((score + 180, entry_for_calendar_event(&ev, now, lang, use_24h)));
-        }
-    }
-
-    for (entry, keywords) in builtin_ecosystem_entries(lang) {
-        let best = [
-            fuzzy_score(trimmed, &entry.title),
-            fuzzy_score(trimmed, &entry.subtitle).map(|s| s - 350),
-            fuzzy_score(trimmed, keywords).map(|s| s - 120),
-        ]
-        .into_iter()
-        .flatten()
-        .max();
-        if let Some(score) = best {
-            let bonus = match entry.kind {
-                SpotlightItemKind::Setting => 140,
-                SpotlightItemKind::Action => 130,
-                _ => 0,
+    if quick_actions {
+        for timer in &timers {
+            let entry = entry_for_live_timer(timer, ui, cal);
+            let kw = if timer.is_running() {
+                "timer temporizador pause pausar"
+            } else {
+                "timer temporizador resume retomar"
             };
-            scored.push((score + bonus, entry));
+            let best = [
+                fuzzy_score(trimmed, &entry.title),
+                fuzzy_score(trimmed, kw).map(|s| s - 150),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(score) = best {
+                scored.push((score + 260, entry));
+            }
+        }
+
+        for ev in search_events(calendar, trimmed, now, 30, 4) {
+            let title_score = fuzzy_score(trimmed, &ev.title);
+            let loc_score = if ev.location.is_empty() {
+                None
+            } else {
+                fuzzy_score(trimmed, &ev.location).map(|s| s - 200)
+            };
+            if let Some(score) = title_score.into_iter().chain(loc_score).max() {
+                scored.push((score + 180, entry_for_calendar_event(&ev, now, lang, use_24h)));
+            }
+        }
+
+        for (entry, keywords) in builtin_ecosystem_entries(lang) {
+            let best = [
+                fuzzy_score(trimmed, &entry.title),
+                fuzzy_score(trimmed, &entry.subtitle).map(|s| s - 350),
+                fuzzy_score(trimmed, keywords).map(|s| s - 120),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(score) = best {
+                let bonus = match entry.kind {
+                    SpotlightItemKind::Setting => 140,
+                    SpotlightItemKind::Action => 130,
+                    _ => 0,
+                };
+                scored.push((score + bonus, entry));
+            }
         }
     }
 
@@ -1044,7 +1055,7 @@ mod tests {
         }];
 
         // Empty query surfaces active timer, upcoming event, and catalog apps.
-        let empty = build_spotlight_results("", &catalog, &cal, &runtime, now, now_ms + 5_000, Language::EnUs, true, 7);
+        let empty = build_spotlight_results("", &catalog, &cal, &runtime, now, now_ms + 5_000, Language::EnUs, true, true, 7);
         assert_eq!(empty[0].action, SpotlightAction::PauseTimer { timer_id });
         assert_eq!(
             empty[1].action,
@@ -1056,7 +1067,7 @@ mod tests {
         assert_eq!(empty[2].action, SpotlightAction::LaunchTarget("firefox.exe".into()));
 
         // Quick timer command claims top slot.
-        let quick = build_spotlight_results("10m tea", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, 7);
+        let quick = build_spotlight_results("10m tea", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, true, 7);
         assert_eq!(
             quick[0].action,
             SpotlightAction::StartTimer {
@@ -1065,15 +1076,22 @@ mod tests {
             }
         );
 
+        // When quick_actions is disabled, timers, events and commands are suppressed cleanly.
+        let classic = build_spotlight_results("10m tea", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, false, 7);
+        assert!(classic.is_empty());
+        let classic_empty = build_spotlight_results("", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, false, 7);
+        assert_eq!(classic_empty.len(), 1);
+        assert_eq!(classic_empty[0].action, SpotlightAction::LaunchTarget("firefox.exe".into()));
+
         // Calendar event search matches Sprint Planning.
-        let evs = build_spotlight_results("sprint", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, 7);
+        let evs = build_spotlight_results("sprint", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, true, 7);
         assert!(evs.iter().any(|e| matches!(e.action, SpotlightAction::OpenCalendarEvent { event_id: id, .. } if id == event_id)));
 
         // Settings deep-link and quick actions work in both EN and PT-BR.
-        let pt_dark = build_spotlight_results("escuro", &catalog, &cal, &runtime, now, now_ms, Language::PtBr, true, 7);
+        let pt_dark = build_spotlight_results("escuro", &catalog, &cal, &runtime, now, now_ms, Language::PtBr, true, true, 7);
         assert!(pt_dark.iter().any(|e| e.action == SpotlightAction::SetTheme(InterfaceTheme::Dark)));
 
-        let menubar = build_spotlight_results("menu bar", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, 7);
+        let menubar = build_spotlight_results("menu bar", &catalog, &cal, &runtime, now, now_ms, Language::EnUs, true, true, 7);
         assert!(menubar.iter().any(|e| e.action == SpotlightAction::OpenSettingsPage(SettingsPage::MenuBar)));
     }
 }

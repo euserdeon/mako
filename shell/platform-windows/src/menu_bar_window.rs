@@ -19,8 +19,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shell_core::calendar::{
-    CalendarData, DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES, Date, DateTime, MenuBarLiveKind,
-    MenuBarLivePill, Runtime, TimeOfDay, compute_menu_bar_live_pill, next_timer_tick_ms,
+    CalendarData, Date, DateTime, MenuBarLiveKind, MenuBarLivePill, Runtime, TimeOfDay,
+    compute_menu_bar_live_pill, next_timer_tick_ms,
 };
 use shell_core::{
     ActiveAppInfo, BatteryStatus, DockTheme, Language, MenuBarConfig, NetworkStatus, ScreenRect,
@@ -1773,7 +1773,12 @@ impl TopMenuBarHost {
         }
     }
 
-    pub fn update_clock(&mut self, lang: Language, use_24h: bool) -> (bool, u32) {
+    pub fn update_clock(
+        &mut self,
+        lang: Language,
+        use_24h: bool,
+        cfg: &MenuBarConfig,
+    ) -> (bool, u32) {
         let now = LocalClockNow::now();
         let now_dt = DateTime {
             date: Date::new(now.year, now.month, now.day),
@@ -1784,7 +1789,9 @@ impl TopMenuBarHost {
             .map_or(0, |since| since.as_millis() as u64);
 
         let mut next_ms = now.ms_until_next_minute();
-        if let Some(timer_ms) = next_timer_tick_ms(&self.calendar, &self.runtime, now_ms) {
+        if cfg.show_live_timer
+            && let Some(timer_ms) = next_timer_tick_ms(&self.calendar, &self.runtime, now_ms)
+        {
             let wake_ms = (timer_ms.saturating_add(20)).min(u64::from(u32::MAX)) as u32;
             next_ms = next_ms.min(wake_ms.max(40));
         }
@@ -1805,8 +1812,8 @@ impl TopMenuBarHost {
             now_dt,
             now_ms,
             lang,
-            true,
-            DEFAULT_MENUBAR_EVENT_LOOKAHEAD_MINUTES,
+            cfg.show_live_timer,
+            cfg.show_next_event.lookahead_minutes(),
         );
         let clock_changed = key != self.last_minute || self.clock_text != formatted;
         let live_changed = self.live_pill != next_live;

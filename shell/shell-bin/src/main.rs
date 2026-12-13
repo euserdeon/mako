@@ -1646,9 +1646,11 @@ mod windows_app {
             self.monitor = primary_monitor_metrics();
             window.set_menubar_status_timer(self.menu_bar_cfg.enabled);
             if self.menu_bar_cfg.enabled {
-                let (_, next_ms) = self
-                    .top_bar
-                    .update_clock(self.resolved_lang(), self.resolved_24h());
+                let (_, next_ms) = self.top_bar.update_clock(
+                    self.resolved_lang(),
+                    self.resolved_24h(),
+                    &self.menu_bar_cfg,
+                );
                 window.schedule_clock_timer(next_ms);
                 self.top_bar.relayout_all(
                     self.resolved_lang(),
@@ -1702,9 +1704,11 @@ mod windows_app {
             if !next.enabled || self.top_bar.is_empty() {
                 return;
             }
-            let (_, next_ms) = self
-                .top_bar
-                .update_clock(self.resolved_lang(), self.resolved_24h());
+            let (_, next_ms) = self.top_bar.update_clock(
+                self.resolved_lang(),
+                self.resolved_24h(),
+                &self.menu_bar_cfg,
+            );
             window.schedule_clock_timer(next_ms);
             self.top_bar.relayout_all(
                 self.resolved_lang(),
@@ -3654,9 +3658,11 @@ mod windows_app {
                 }
                 DockWindowEvent::ClockMinuteTick => {
                     if !self.top_bar.is_empty() {
-                        let (changed, next_ms) = self
-                            .top_bar
-                            .update_clock(self.resolved_lang(), self.resolved_24h());
+                        let (changed, next_ms) = self.top_bar.update_clock(
+                            self.resolved_lang(),
+                            self.resolved_24h(),
+                            &self.menu_bar_cfg,
+                        );
                         window.schedule_clock_timer(next_ms);
                         if changed {
                             self.top_bar.relayout_all(
@@ -3897,9 +3903,11 @@ mod windows_app {
                         }
                         self.top_bar.reload_calendar();
                         if !self.top_bar.is_empty() {
-                            let (changed, next_ms) = self
-                                .top_bar
-                                .update_clock(self.resolved_lang(), self.resolved_24h());
+                            let (changed, next_ms) = self.top_bar.update_clock(
+                                self.resolved_lang(),
+                                self.resolved_24h(),
+                                &self.menu_bar_cfg,
+                            );
                             window.schedule_clock_timer(next_ms);
                             if changed {
                                 self.top_bar.relayout_all(
@@ -4076,6 +4084,7 @@ mod windows_app {
                         theme: Box::new(self.theme.clone()),
                         lang,
                         use_24h,
+                        quick_actions: self.menu_bar_cfg.spotlight_quick_actions,
                         spotlight_catalog,
                         dcomp_ctx,
                         capture_source: self.capture_for(&monitor, window),

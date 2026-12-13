@@ -5938,6 +5938,7 @@ const SPOTLIGHT_MAX_ROWS: usize = 7;
 struct SpotlightPanel {
     lang: Language,
     use_24h: bool,
+    quick_actions: bool,
     query: TextField,
     catalog: Arc<[SpotlightItem]>,
     calendar: CalendarData,
@@ -5982,6 +5983,7 @@ fn rgb_from_u32(hex: u32) -> (u8, u8, u8) {
 }
 
 impl SpotlightPanel {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         catalog: Arc<[SpotlightItem]>,
         calendar: CalendarData,
@@ -5990,10 +5992,12 @@ impl SpotlightPanel {
         now_ms: u64,
         lang: Language,
         use_24h: bool,
+        quick_actions: bool,
     ) -> Self {
         let mut s = Self {
             lang,
             use_24h,
+            quick_actions,
             query: TextField::new("", 96),
             catalog,
             calendar,
@@ -6019,6 +6023,7 @@ impl SpotlightPanel {
             self.now_ms,
             self.lang,
             self.use_24h,
+            self.quick_actions,
             SPOTLIGHT_MAX_ROWS,
         );
         self.pressed = None;
@@ -6343,6 +6348,7 @@ impl GlassPanelController for SpotlightPanel {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_spotlight_search(
     monitor_rect: ScreenRect,
     theme: &DockTheme,
@@ -6350,11 +6356,21 @@ pub fn show_spotlight_search(
     catalog: Arc<[SpotlightItem]>,
     lang: Language,
     use_24h: bool,
+    quick_actions: bool,
     backdrop: GlassBackdropContext<'_>,
 ) -> PanelOutcome {
     let (calendar, runtime) = crate::ecosystem::load_calendar_snapshot();
     let (now, now_ms) = spotlight_now_snapshot();
-    let mut panel = SpotlightPanel::new(catalog, calendar, runtime, now, now_ms, lang, use_24h);
+    let mut panel = SpotlightPanel::new(
+        catalog,
+        calendar,
+        runtime,
+        now,
+        now_ms,
+        lang,
+        use_24h,
+        quick_actions,
+    );
     run_glass_panel(
         (monitor_rect.x, monitor_rect.y),
         AnchorPlacement::Below,
@@ -9630,6 +9646,7 @@ mod tests {
             now,
             now_ms + 1_000,
             Language::EnUs,
+            true,
             true,
         );
         // Zero idle animations or background timers.

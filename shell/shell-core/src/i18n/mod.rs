@@ -308,8 +308,15 @@ catalog! {
         clock,
         clock_12,
         clock_24,
+        show_live_timer,
+        show_live_timer_hint,
+        show_next_event,
+        event_within_2h,
+        event_within_15m,
         open_spotlight,
         open_spotlight_hint,
+        spotlight_quick_actions,
+        spotlight_quick_actions_hint,
     }
 }
 

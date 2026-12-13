@@ -511,8 +511,15 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     clock: "Relógio",
     clock_12: "12 Horas",
     clock_24: "24 Horas",
+    show_live_timer: "Mostrar timer ativo",
+    show_live_timer_hint: "Contagem regressiva na barra de menus enquanto um timer roda",
+    show_next_event: "Mostrar próximo evento",
+    event_within_2h: "Em até 2 horas",
+    event_within_15m: "Em até 15 minutos",
     open_spotlight: "Abrir o Spotlight com Alt+Espaço",
     open_spotlight_hint: "Buscar apps, arquivos e pastas de qualquer lugar",
+    spotlight_quick_actions: "Ações rápidas, timers e eventos",
+    spotlight_quick_actions_hint: "Inicie timers, crie alarmes ou eventos e execute ações do Mako",
 };
 
 /// Finder.
