@@ -28,6 +28,18 @@ use super::layout::{
     ColorKind, ColorRow, Control, Layout, Page, Popup, PopupRow, SidebarRow,
     SliderId, SliderRow, TileChoice, ToggleRow,
 };
+use super::search::SearchEntry;
+
+/// Live state of the sidebar search capsule and filtered result list.
+#[derive(Default)]
+pub(super) struct SearchView {
+    pub query: String,
+    pub focused: bool,
+    pub results: Vec<SearchEntry>,
+    pub selected: usize,
+    pub hovered: Option<usize>,
+    pub hovered_clear: bool,
+}
 
 #[derive(Default)]
 pub(super) struct View {
@@ -49,6 +61,8 @@ pub(super) struct View {
     pub switch_motion: Option<SwitchMotion>,
     /// The sidebar's selection and hover pills.
     pub sidebar: SidebarMotion,
+    /// Interactive sidebar search field and live filtered results.
+    pub search: SearchView,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
 }
@@ -255,7 +269,11 @@ impl Scene {
             palette,
             &mut self.traffic_cache,
         );
-        self.draw_search(canvas, layout, palette, s);
+        self.draw_search(canvas, layout, view, palette, s);
+        if !layout.compact && !view.search.query.is_empty() {
+            self.draw_search_results(canvas, layout, view, palette, s);
+            return;
+        }
         self.draw_profile(canvas, layout, palette, s);
         let visible = |row: &&SidebarRow| row.rect.bottom() <= layout.sidebar.bottom() - 4.0 * s;
         let motion = view.sidebar;
@@ -279,19 +297,38 @@ impl Scene {
         }
     }
 
-    fn draw_search(&mut self, canvas: &mut Canvas<'_>, layout: &Layout, palette: &Palette, s: f32) {
+    fn draw_search(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
         let search = layout.search;
         // A Liquid Glass capsule: lifted off the sidebar material by a soft shadow, lit from
         // above and edged with a specular rim, so it reads over any wallpaper.
         // No drop shadow: under the sidebar's blur it read as a smudge below the field.
         let radius = search.height * 0.5;
         canvas.fill_rounded_gradient(search, radius, palette.search_top, palette.search);
-        canvas.stroke_rounded_rect_specular(
-            search,
-            radius,
-            palette.search_rim,
-            palette.search_rim_low,
-        );
+        if view.focused && view.search.focused {
+            let ring = inflate(search, (1.0 * s).round());
+            let ring_color = with_alpha(palette.blue, 0.85);
+            canvas.stroke_rounded_rect_specular(
+                ring,
+                ring.height * 0.5,
+                ring_color,
+                ring_color,
+            );
+            canvas.stroke_rounded_rect_specular(search, radius, ring_color, ring_color);
+        } else {
+            canvas.stroke_rounded_rect_specular(
+                search,
+                radius,
+                palette.search_rim,
+                palette.search_rim_low,
+            );
+        }
         let icon_size = (14.0 * s).round() as u32;
         let icon_x = if layout.compact {
             search.center_x()
@@ -306,19 +343,179 @@ impl Scene {
             search.center_y(),
             with_alpha(palette.primary, 0.87),
         );
-        if !layout.compact {
+        if layout.compact {
+            return;
+        }
+
+        let has_query = !view.search.query.is_empty();
+        let text_left = search.x + (29.0 * s).round();
+        let right_pad = if has_query {
+            (28.0 * s).round()
+        } else {
+            (8.0 * s).round()
+        };
+        let text_rect = RectF::new(
+            text_left,
+            search.y,
+            (search.right() - text_left - right_pad).max(1.0),
+            search.height,
+        );
+        let font_px = (13.5 * s).round();
+        if has_query {
+            self.text.draw_text_in_rect(
+                canvas,
+                &view.search.query,
+                text_rect,
+                FontFace::Regular,
+                font_px,
+                palette.primary,
+            );
+            if view.focused && view.search.focused {
+                let measured = self
+                    .text
+                    .measure_width(&view.search.query, FontFace::Regular, font_px)
+                    .min(text_rect.width - 2.0 * s);
+                let caret_x = (text_rect.x + measured + 1.0 * s).round();
+                let caret_h = (15.0 * s).round();
+                canvas.fill_rounded_rect(
+                    RectF::new(
+                        caret_x,
+                        (search.center_y() - caret_h * 0.5).round(),
+                        (1.5 * s).max(1.5),
+                        caret_h,
+                    ),
+                    0.75 * s,
+                    palette.blue,
+                );
+            }
+            // Crisp circular `×` clear button on the right edge of the capsule.
+            let clear = layout.search_clear_rect();
+            let bg_alpha = if view.search.hovered_clear { 0.34 } else { 0.20 };
+            canvas.fill_circle(
+                clear.center_x(),
+                clear.center_y(),
+                clear.width * 0.5,
+                with_alpha(palette.primary, bg_alpha),
+            );
+            self.text.draw_text_centered(
+                canvas,
+                "×",
+                RectF::new(clear.x, clear.y - 0.5 * s, clear.width, clear.height),
+                FontFace::Semibold,
+                (12.0 * s).round(),
+                palette.primary,
+            );
+        } else {
+            let ph_alpha = if view.search.focused { 0.52 } else { 0.88 };
             self.text.draw_text_in_rect(
                 canvas,
                 self.strings.search,
-                RectF::new(
-                    search.x + (29.0 * s).round(),
-                    search.y,
-                    search.width - (37.0 * s).round(),
-                    search.height,
-                ),
+                text_rect,
                 FontFace::Regular,
-                (13.5 * s).round(),
-                with_alpha(palette.primary, 0.88),
+                font_px,
+                with_alpha(palette.primary, ph_alpha),
+            );
+            if view.focused && view.search.focused {
+                let caret_h = (15.0 * s).round();
+                canvas.fill_rounded_rect(
+                    RectF::new(
+                        text_rect.x.round(),
+                        (search.center_y() - caret_h * 0.5).round(),
+                        (1.5 * s).max(1.5),
+                        caret_h,
+                    ),
+                    0.75 * s,
+                    palette.blue,
+                );
+            }
+        }
+    }
+
+    fn draw_search_results(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        layout: &Layout,
+        view: &View,
+        palette: &Palette,
+        s: f32,
+    ) {
+        if view.search.results.is_empty() {
+            let empty_rect = RectF::new(
+                layout.sidebar.x + 12.0 * s,
+                layout.search.bottom() + 28.0 * s,
+                (layout.sidebar.width - 24.0 * s).max(1.0),
+                22.0 * s,
+            );
+            self.text.draw_text_centered(
+                canvas,
+                self.strings.search_no_results,
+                empty_rect,
+                FontFace::Regular,
+                (13.0 * s).round(),
+                with_alpha(palette.primary, 0.55),
+            );
+            return;
+        }
+
+        let radius = (8.0 * s).round();
+        let icon_size = (21.0 * s).round();
+        for (idx, entry) in view.search.results.iter().enumerate() {
+            let Some(rect) = layout.search_result_rect(idx) else {
+                break;
+            };
+            let selected = idx == view.search.selected;
+            let hovered = view.search.hovered == Some(idx);
+            if selected {
+                canvas.fill_rounded_rect(rect, radius, palette.blue);
+            } else if hovered {
+                canvas.fill_rounded_rect(rect, radius, with_alpha(palette.primary, 0.10));
+            }
+            let icon = RectF::new(
+                rect.x + (9.0 * s).round(),
+                (rect.center_y() - icon_size * 0.5).round(),
+                icon_size,
+                icon_size,
+            );
+            draw_sidebar_tile(canvas, icon, entry.color, s);
+            self.blit_glyph(
+                canvas,
+                entry.glyph,
+                (15.0 * s).round() as u32,
+                icon.center_x(),
+                icon.center_y(),
+                0xFF_FFFFFF,
+            );
+            let tx = rect.x + (36.0 * s).round();
+            let tw = (rect.right() - tx - 8.0 * s).max(1.0);
+            let title_color = if selected {
+                0xFF_FFFFFF
+            } else {
+                palette.primary
+            };
+            let sub_color = if selected {
+                with_alpha(0xFF_FFFFFF, 0.84)
+            } else {
+                with_alpha(palette.primary, 0.60)
+            };
+            self.text.draw_text_in_rect(
+                canvas,
+                entry.title,
+                RectF::new(tx, rect.y + 4.0 * s, tw, 17.0 * s),
+                if selected {
+                    FontFace::Semibold
+                } else {
+                    FontFace::Regular
+                },
+                (12.5 * s).round(),
+                title_color,
+            );
+            self.text.draw_text_in_rect(
+                canvas,
+                entry.subtitle,
+                RectF::new(tx, rect.y + 21.0 * s, tw, 15.0 * s),
+                FontFace::Regular,
+                (11.0 * s).round(),
+                sub_color,
             );
         }
     }
@@ -1664,6 +1861,7 @@ mod tests {
                     scene.draw_search(
                         &mut Canvas::new(&mut frame, width as usize, 720),
                         &layout,
+                        &View::default(),
                         &palette,
                         1.0,
                     );

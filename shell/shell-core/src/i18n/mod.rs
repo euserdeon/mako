@@ -188,6 +188,7 @@ catalog! {
         notifications,
         sound,
         search,
+        search_no_results,
         unavailable,
         // General pane.
         language_region,

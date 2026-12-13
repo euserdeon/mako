@@ -401,6 +401,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     notifications: "Notifications",
     sound: "Sound",
     search: "Search",
+    search_no_results: "No results",
     unavailable: "Not available in Mako yet",
     // General pane.
     language_region: "Language",
