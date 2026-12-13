@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use shell_core::{
     DockTheme, DockThemeMode, Language, PinnedStack, ScreenRect, StackDisplayAs, StackSortBy,
-    StackViewMode, TopBarItemId, ui_strings,
+    StackViewMode, TopBarItemId, WindowId, ui_strings,
 };
 use shell_ports::PortError;
 use shell_ui::DRAG_THRESHOLD_PX;
@@ -30,10 +30,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_ACTIVATE,
-    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
+    LWA_ALPHA, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW,
     SPI_SETDESKPATTERN, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
@@ -184,6 +185,8 @@ pub enum DockWindowEvent {
     /// Windows moved, appeared, went or came forward: what covers the Dock, or whether an app
     /// is full screen, may have changed (`dock_edge::CoverWatch`).
     WindowsMoved,
+    /// A background top-level window requested user attention (`HSHELL_FLASH` / `FLASHW`).
+    WindowAttention(WindowId),
     EmergencyExitHotkey,
     SpotlightHotkey,
     ClockMinuteTick,
@@ -238,6 +241,16 @@ pub(crate) fn taskbar_created_message() -> u32 {
     // SAFETY: Registers (or looks up) a system-wide message name; no pointers are kept.
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
+
+/// `SHELLHOOK`, delivered to windows registered with `RegisterShellHookWindow` (`HSHELL_FLASH`).
+pub(crate) fn shell_hook_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: Registers (or looks up) a system-wide message name; no pointers are kept.
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) })
+}
+
+/// `HSHELL_FLASH` (`HSHELL_REDRAW | HSHELL_HIGHBIT`): a top-level window flashed for attention.
+const HSHELL_FLASH: usize = 0x8006;
 
 /// Action chosen by the user in the native Win32 Dock right-click context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -818,6 +831,7 @@ fn drag_threshold_exceeded(origin: (f32, f32), current: (f32, f32)) -> bool {
 pub struct LayeredDockWindow {
     hwnd: HWND,
     input_hwnd: HWND,
+    shell_hook_registered: bool,
     hit_region: DockHitRegion,
     dcomp_ctx: Option<Rc<DCompContext>>,
     dcomp_surface: Option<DCompWindowSurface>,
@@ -1003,9 +1017,13 @@ impl LayeredDockWindow {
         let vsync_pacer = DwmVsyncPacer::new(hwnd, WM_APP_ANIM_VSYNC, 0, None);
         let drop_target = DockDropTargetGuard::register(input_hwnd, hwnd);
 
+        // SAFETY: Receives `SHELLHOOK` (`HSHELL_FLASH`) notifications for flashing windows without
+        // polling or injecting into other apps; deregistered in `Drop`.
+        let shell_hook_registered = unsafe { RegisterShellHookWindow(hwnd).as_bool() };
         Ok(Self {
             hwnd,
             input_hwnd,
+            shell_hook_registered,
             hit_region: DockHitRegion::new(initial_rect.height),
             dcomp_ctx,
             dcomp_surface,
@@ -2066,8 +2084,11 @@ impl Drop for LayeredDockWindow {
             let _ = DestroyWindow(self.input_hwnd);
         }
         if !self.hwnd.is_invalid() {
-            // SAFETY: Stops timers and destroys the owned Win32 window.
+            // SAFETY: Stops timers, deregisters shell hook, and destroys the owned Win32 window.
             unsafe {
+                if self.shell_hook_registered {
+                    let _ = DeregisterShellHookWindow(self.hwnd);
+                }
                 let _ = KillTimer(Some(self.hwnd), HEARTBEAT_TIMER_ID);
                 let _ = KillTimer(Some(self.hwnd), VISIBILITY_TIMER_ID);
                 let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER_ID);
@@ -2324,6 +2345,7 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         if msg == WM_APP_APPBAR_CALLBACK
             || msg == taskbar_created_message()
+            || msg == shell_hook_message()
             || (msg == WM_APP_MENUBAR_EVENT && wparam.0 & 0xFFFF == MENUBAR_EV_TICK)
         {
             // SAFETY: They carry plain values: re-post them as they came.
@@ -2363,6 +2385,14 @@ unsafe extern "system" fn dock_wnd_proc(
         if hwnd == ctx.window.hwnd && !crate::system_tray::is_recent_self_taskbar_broadcast() {
             ctx.handler
                 .on_event(ctx.window, DockWindowEvent::ExplorerRestarted);
+        }
+        return LRESULT(0);
+    }
+    if msg == shell_hook_message() {
+        if hwnd == ctx.window.hwnd && wparam.0 == HSHELL_FLASH && lparam.0 != 0 {
+            let win_id = WindowId(lparam.0 as usize as u64);
+            ctx.handler
+                .on_event(ctx.window, DockWindowEvent::WindowAttention(win_id));
         }
         return LRESULT(0);
     }

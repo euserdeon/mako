@@ -2154,12 +2154,16 @@ mod windows_app {
                                     argb,
                                 )
                             });
+                        let badge = slot
+                            .attention_badge()
+                            .map(|(center, radius)| (center, radius, 0xFF_FF3B30));
                         GpuDockIcon {
                             key,
                             generation,
                             bitmap,
                             rect: [slot.rect.x, slot.rect.y, slot.rect.width, slot.rect.height],
                             dot,
+                            badge,
                             opacity: slot.opacity,
                             is_dragged: slot.is_dragged,
                         }
@@ -4018,6 +4022,15 @@ mod windows_app {
                 DockWindowEvent::VisibilityWake => {
                     self.visibility_wake = None;
                     self.update_visibility(window);
+                }
+                DockWindowEvent::WindowAttention(win_id) => {
+                    if let Some(idx) = self.model.mark_window_attention(win_id) {
+                        if self.appearance.dock.animate_launch {
+                            self.ui.start_attention_bounce(idx);
+                            self.wake_animation(window);
+                        }
+                        self.render_and_present(window);
+                    }
                 }
                 DockWindowEvent::AppBar(_) => {}
                 DockWindowEvent::ExplorerRestarted => {
