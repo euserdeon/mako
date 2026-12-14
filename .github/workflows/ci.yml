@@ -82,6 +82,8 @@ jobs:
         run: |
           set -euo pipefail
           SAFE_CRATE_ROOTS=(
+            "crates/mako-chrome/src/lib.rs"
+            "crates/mako-ui/src/lib.rs"
             "crates/tidal-glass/src/lib.rs"
             "shell/shell-core/src/lib.rs"
             "shell/shell-ipc/src/lib.rs"
@@ -94,6 +96,9 @@ jobs:
             "shell/platform-linux/src/lib.rs"
             "shell/shell-bin/src/main.rs"
             "shell/finder-bin/src/main.rs"
+            "shell/settings-bin/src/main.rs"
+            "shell/calendar-bin/src/main.rs"
+            "decorator/decorator-policy/src/lib.rs"
           )
 
           missing=0
@@ -124,7 +129,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build Windows binaries
-        run: cargo build -p shell-bin -p finder-bin -p shell-recovery
+        run: cargo build -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p shell-recovery
 
       - name: Check tidal-glass feature matrix
         run: |

@@ -77,3 +77,34 @@ Copy-Item target\release-dll\mako_decorator_hook.dll target\release\mako_decorat
    - Terminate `mako-decorator.exe` forcibly in Task Manager -> verify all decorated windows automatically restore their native Windows titlebar within `< 100 ms`.
 4. **Games / Anti-cheat / Custom Chrome exclusion**:
    - Verify Chrome/Edge/VS Code, Steam/Launchers, elevated Admin windows, and fullscreen games are never attached (`decorator.log` shows zero attach attempts).
+
+---
+
+## Finder Pro (`mako-finder.exe`)
+
+1. **Path Bar & Go to Folder (`Ctrl+Shift+P`, `Ctrl+Shift+G` / `Ctrl+L`)**:
+   - Verify clickable breadcrumb segments navigate up, middle-clicking opens a new tab, right-clicking opens the segment menu, and dragging a file onto a parent breadcrumb moves it into that folder.
+   - Press `Ctrl+Shift+G`, type `~\Do`, press `Tab` to autocomplete, and `Enter` to navigate. Verify Back/Forward (`Alt+Left/Right`, `Ctrl+[/]`, mouse side buttons) restores previous scroll position.
+2. **Undo/Redo, Duplicate & Batch Rename (`Ctrl+Z`/`Ctrl+Y`, `Ctrl+D`, `F2`)**:
+   - Duplicate a file with `Ctrl+D` (`name copy.ext`), press `Ctrl+Z` to undo safely to Recycle Bin, and `Ctrl+Y` to redo.
+   - Select 2+ files, press `F2`, test *Replace Text*, *Add Text*, and *Format* modes with live Example preview, apply, and verify `Ctrl+Z` reverts all names cleanly.
+3. **Preview Inspector, Quick Look Pro & Pinned Favorites (`Ctrl+Shift+I`, `Space`)**:
+   - Press `Ctrl+Shift+I` to toggle the Preview Inspector in List and Icon views; click color tag dots and Quick Actions (*Quick Look*, *Open*, *Copy Path*, *Reveal*/*Terminal*), and select 2+ items to confirm multi-selection summary.
+   - Press `Space` on a `.rs`/`.ts`/`.py` file to verify syntax highlighting + line numbers, and on a multi-page `.pdf` to step pages with `←`/`→`.
+   - Right-click a folder -> *Add to Sidebar*, restart Finder to verify persistence, then right-click the pinned Favorite -> *Remove from Sidebar*.
+
+---
+
+## Shell, Spotlight Pro, Settings & Onboarding (`mako-shell.exe`, `mako-settings.exe`)
+
+1. **First-Run Welcome & Shortcuts**:
+   - Launch `mako-shell.exe --welcome` and verify Light/Dark legibility, `Tab`/`Enter`/`Esc` navigation, *Open Settings* button, and 0% idle GPU.
+   - Open Help -> *Mako Shortcuts* and verify the live Spotlight hotkey and complete shortcut table fit cleanly.
+2. **Spotlight Pro & Menu Bar Now Playing**:
+   - Press `Alt+Space` and test unit/currency conversion (`30 c to f`, `100 usd em brl`), open window search, and `clip` clipboard history after copying text with `Ctrl+C`.
+   - Play media in Spotify or a browser and verify the Menu Bar *Now Playing* pill appears, left-click opens the interactive popover, and right-click toggles Play/Pause.
+3. **Settings Controls**:
+   - Press `Ctrl+F` in `mako-settings.exe` to jump to controls, test *General* (Autostart, Replace Taskbar live IPC, Export/Import profile JSON), *Spotlight* hotkey re-registration, and *Wallpaper* live preview + fit + dynamic Light/Dark swap.
+4. **Portable Release Bundle**:
+   - Run `.\scripts\package-release.ps1 -StaticCrt`, extract `dist\mako-*-windows-x64.zip` to a clean folder, verify `SHA256SUMS.txt`, and launch `mako-shell.exe` directly from the extracted directory.
+

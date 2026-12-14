@@ -4,35 +4,49 @@
 [![Security Audit](https://github.com/euserdeon/mako/actions/workflows/security.yml/badge.svg)](https://github.com/euserdeon/mako/actions/workflows/security.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Lightweight desktop shell for Windows written in Rust. Built to run smoothly on low-end hardware without Electron, WebView, or heavy GPU frameworks.
+Lightweight, native desktop shell for Windows 11 written in Rust. Built to run smoothly with **0% GPU/CPU at idle** and zero Electron, WebView2, or heavy runtime overhead.
 
-Currently implements the core shell workspace, a custom refracting glass Dock (`mako-shell.exe`), a native macOS-inspired file manager (`mako-finder.exe`) with live Tidal Glass surfaces and async thumbnails, and a zero-overhead crash-safe Windows taskbar recovery watchdog (`shell-recovery.exe`).
+Mako ships as a cohesive five-binary Liquid Glass suite:
+
+- **`mako-shell.exe`** — Liquid Glass Dock (parabolic magnification, folder Stacks, live Trash, recent apps, multi-display support), macOS-style Top Menu Bar (Control Center, System Tray proxy, live Timer/Agenda pill, interactive Now Playing media pill), Spotlight Pro (`Alt+Space` — apps, math, unit/currency converter, open windows, clipboard history, quick timers/alarms/events), Liquid Glass `Alt+Tab` Window Switcher, `Ctrl+Alt` Window Tiling with snap preview, floating Volume/Brightness/Media HUD, and first-run Welcome guide.
+- **`mako-finder.exe`** — Native macOS-inspired file manager with live Tidal Glass sidebar/toolbar, List/Icon/Miller Column views, clickable breadcrumb Path Bar (with drag-and-drop), Go to Folder (`Ctrl+Shift+G`/`Ctrl+L`), Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), Duplicate (`Ctrl+D`), Batch Rename (`F2`), collapsible Preview/Inspector pane (`Ctrl+Shift+I`), Quick Look Pro (`Space` with syntax highlighting + multi-page PDF navigation), color tags, pinned Favorites, and external OLE drag-and-drop.
+- **`mako-settings.exe`** — Native Liquid Glass Settings app with live sidebar search (`Ctrl+F`), Appearance & Liquid Glass tuning, Desktop & Dock, Menu Bar, Spotlight hotkey & category controls, Wallpaper & dynamic Light/Dark wallpaper pairs, and General (startup, taskbar replacement, JSON profile export/import, recovery watchdog status).
+- **`mako-calendar.exe`** — Native Calendar, Timers, Alarms, Stopwatch, and World Clock companion synchronized live with the Menu Bar and Spotlight.
+- **`shell-recovery.exe`** — Standalone emergency recovery utility and zero-CPU kernel-wait (`WaitForSingleObject`) crash failsafe watchdog.
 
 ## Workspace Layout
 
 ```text
 crates/
+  mako-chrome/        Canonical macOS traffic lights, 8-edge resize chrome, press/release state machine
+  mako-ui/            Unified Golden Gate UI tokens, widgets, spring motion, and SDF primitives
   tidal-glass/        CPU optical glass renderer (Snell meniscus refraction, Gaussian blur, springs, SDF AA)
 shell/
-  shell-core/         Pure Dock domain state (dock model, window eligibility policy, theme, JSON config)
-  shell-ipc/          Newline-delimited JSON IPC contract over Windows named pipes (Dock <-> Finder)
+  shell-core/         Pure domain state (Dock, Menu Bar, Spotlight, Converter, Clipboard, Switcher, Tiling, HUD, Calendar, i18n)
+  shell-ipc/          Newline-delimited JSON IPC contract over Windows named pipes (Dock <-> Finder <-> Settings <-> Calendar)
   shell-ports/        OS abstraction traits (WindowTracker, IconProvider, BackdropProvider, FilesystemPort, ...)
-  shell-ui/           Dock layout, parabolic magnification curve, spring state, glass menu positioning
+  shell-ui/           Dock layout, parabolic magnification curve, Menu Bar layout, glass menu placement
   shell-render/       SceneRenderer trait and TidalGlass-backed Dock renderer
-  finder-core/        Pure Finder domain state (navigation, sorting, color tags, JSON config)
+  finder-core/        Pure Finder domain state (navigation, scroll history, Undo/Redo, Batch Rename, tags, config)
   finder-ui/          Finder controller, layout geometry, hit-testing, smooth scrolling
-  finder-render/      Finder CPU renderer, procedural icons, thumbnail framing, icon LRU cache
-  platform-windows/   Win32/DComp/DXGI/WIC/OLE adapters, GPU glass shaders, hooks, taskbar guard
+  finder-render/      Finder CPU renderer, procedural icons, syntax highlighter, thumbnail framing, icon LRU cache
+  platform-windows/   Win32/DComp/DXGI/WIC/WinRT/OLE adapters, HLSL glass shaders, hooks, Settings & Finder hosts
   platform-linux/     Wayland stub + portable FS adapter (enforces platform-agnostic core boundaries)
-  shell-bin/          mako-shell.exe (event-driven Win32 Dock loop + stall watchdog)
-  finder-bin/         mako-finder.exe (native Finder window + async FS/icon/thumbnail workers)
+  shell-bin/          mako-shell.exe (Dock, Menu Bar, Spotlight, HUD, Switcher, Tiling)
+  finder-bin/         mako-finder.exe (Finder Pro + async FS/icon/thumbnail/Quick Look workers)
+  settings-bin/       mako-settings.exe (Mako Settings)
+  calendar-bin/       mako-calendar.exe (Mako Calendar, Timers & Alarms)
 tools/
   shell-recovery/     shell-recovery.exe (standalone recovery utility and kernel-wait crash failsafe)
+decorator/
+  decorator-policy/   Pure safety policy & quarantine ledger for optional third-party titlebar decorator
+  mako-decorator-host/ Out-of-context WinEvent observer host (disabled by default)
+  mako-decorator-hook/ Isolated panic-free DLL (disabled by default)
 ```
 
-All 12 pure/non-FFI crates (`tidal-glass`, `shell-core`, `shell-ipc`, `shell-ports`, `shell-ui`, `shell-render`, `finder-core`, `finder-ui`, `finder-render`, `platform-linux`, `shell-bin`, and `finder-bin`) enforce `#![forbid(unsafe_code)]`. All Win32 FFI lives inside `platform-windows` and `shell-recovery`.
+All 17 pure/non-FFI crates enforce `#![forbid(unsafe_code)]` (verified in CI). All Win32 FFI lives inside `platform-windows`, `shell-recovery`, and the optional isolated `decorator/` binaries.
 
-## Building
+## Building & Packaging
 
 Requires Rust **1.85+** (edition 2024) on Windows `x86_64` MSVC.
 
@@ -41,61 +55,52 @@ Requires Rust **1.85+** (edition 2024) on Windows `x86_64` MSVC.
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Build release binaries
-cargo build --release -p shell-bin -p finder-bin -p shell-recovery
+# Build all five core release binaries
+cargo build --release -p shell-bin -p finder-bin -p settings-bin -p calendar-bin -p shell-recovery
 ```
 
-For standalone portable `.exe` builds with no VC++ runtime dependency:
+To build a portable standalone ZIP release (static CRT, no VC++ redistributable needed) with `SHA256SUMS.txt`:
 
 ```powershell
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
-cargo build --release -p shell-bin -p finder-bin -p shell-recovery
+.\scripts\package-release.ps1 -StaticCrt
 ```
 
-Binaries are written to `target/release/`:
+Optional Windows installer (Inno Setup 6):
 
-- `mako-shell.exe` — Tidal Glass Dock
-- `mako-finder.exe` — Native Finder file manager
-- `shell-recovery.exe` — Emergency recovery & kernel-wait crash watchdog
+```powershell
+iscc /DMyAppVersion=0.1.0 installer\mako.iss
+```
 
-Keep all three executables in the same directory so the Dock can launch `mako-finder.exe` and spawn `shell-recovery.exe` automatically.
+Keep all five executables (`mako-shell.exe`, `mako-finder.exe`, `mako-settings.exe`, `mako-calendar.exe`, `shell-recovery.exe`) in the same directory so the Dock, Menu Bar, Settings, and Recovery watchdog discover one another automatically.
 
-## Running
+## Running & Essential Shortcuts
 
-Double-click `mako-shell.exe` or launch it from a terminal:
+Double-click `mako-shell.exe` or launch it from PowerShell:
 
 ```powershell
 .\target\release\mako-shell.exe
 ```
 
-Common `mako-shell.exe` flags:
+| Shortcut | Action |
+| --- | --- |
+| `Alt + Space` | Spotlight Search (customizable in *Settings → Spotlight*) |
+| `Alt + Tab` | Liquid Glass Window Switcher |
+| `Ctrl + Alt + ←/→/↑/C` | Window Tiling (Left/Right/Maximize/Center; `Enter` restores) |
+| `Ctrl + Shift + G` / `Ctrl + L` | Finder: Go to Folder (supports `~`, `%ENV%`, Tab completion) |
+| `Ctrl + Shift + P` / `Ctrl + Shift + I` | Finder: Toggle Path Bar / Toggle Preview Inspector |
+| `Space` / `F2` | Finder: Quick Look Pro / Rename (or Batch Rename on 2+ items) |
+| `Ctrl + Z` / `Ctrl + Y` / `Ctrl + D` | Finder: Undo / Redo / Duplicate |
+| `Ctrl + Alt + Shift + F11` | **Emergency Exit & Restore Windows Taskbar** |
 
-- `--replace-taskbar` / `--keep-taskbar`: override whether the Windows taskbar is hidden while running
-- `--dark` / `--light` / `--dynamic-light` / `--dynamic-dark`: override initial glass theme
-- `--reserve-appbar`: reserve bottom work area via `SHAppBarMessage` (when keeping the taskbar)
-- `--config <path>`: use a custom `dock.json` path (default: `%APPDATA%\MakoShell\dock.json`)
-
-Launch Finder directly or from the Dock:
-
-```powershell
-.\target\release\mako-finder.exe "$env:USERPROFILE\Downloads"
-```
-
-See [docs/configuration.md](docs/configuration.md) for the full CLI flag, JSON config, and environment variable reference.
-
-Right-clicking the Dock opens a native Liquid Glass menu to pin/unpin apps, close windows, switch themes (synced with Finder via IPC), toggle taskbar replacement, or toggle `Start with Windows` (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
-
-On supported Windows 11 systems, the Dock uses the live desktop backdrop from DWM and appears in display captures by default. It follows the Windows transparency setting. Systems without this compositor path automatically fall back to DXGI desktop duplication.
+See [docs/configuration.md](docs/configuration.md) for all CLI flags (`--replace-taskbar`, `--keep-taskbar`, `--welcome`, `--config`, etc.) and JSON schemas.
 
 ### Recovery & Safety
 
 - Press `Ctrl+Alt+Shift+F11` at any time to quit and immediately restore the Windows taskbar and work area.
-- While taskbar replacement is active, `mako-shell.exe` spawns `shell-recovery.exe --watch-pid <pid>` sleeping on `WaitForSingleObject` (0% CPU). If `mako-shell.exe` crashes or is terminated in Task Manager, the taskbar and original work area are restored immediately.
+- While taskbar replacement is active, `mako-shell.exe` spawns `shell-recovery.exe --watch-pid <pid>` sleeping in `WaitForSingleObject` (0% CPU). If `mako-shell.exe` crashes or is terminated in Task Manager, the taskbar and work area restore immediately.
 - Running `shell-recovery.exe` manually terminates any lingering `mako-shell.exe`, restores `Shell_TrayWnd` and secondary taskbars, restores the work area, and relaunches `explorer.exe` if needed.
 
 ## Standalone Glass Demo
-
-`crates/tidal-glass` also builds as a standalone interactive demo (drag-and-drop images/videos or press `U` to test live refraction over media; requires `ffmpeg` on `PATH` for video playback):
 
 ```powershell
 cargo run --release -p tidal-glass --features demo-app
@@ -110,7 +115,7 @@ cargo run --release -p tidal-glass --features demo-app
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Emergency recovery, multi-monitor/DPI notes, DWM/DXGI fallback, and log locations |
 | [PERFORMANCE.md](PERFORMANCE.md) | Criterion microbenchmarks, SSE2 stress tests, and runtime memory/CPU measurements |
 | [docs/perf.md](docs/perf.md) | Opt-in Finder performance tracing (`MAKO_PERF_TRACE`) |
-| [docs/manual-tests.md](docs/manual-tests.md) | Manual Win32/OLE/UI verification procedures |
+| [docs/manual-tests.md](docs/manual-tests.md) | Manual Win32/OLE/UI verification procedures across the full suite |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, coding standards, commit conventions, and PR workflow |
 | [SECURITY.md](SECURITY.md) | Private vulnerability reporting policy and security boundaries |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and unreleased changes |
