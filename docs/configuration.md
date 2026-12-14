@@ -21,6 +21,7 @@ mako-shell.exe [OPTIONS]
 | `--dynamic-light` | Override initial Dock glass theme to adaptive `dynamic_light`. |
 | `--dynamic-dark` | Override initial Dock glass theme to adaptive `dynamic_dark`. |
 | `--reserve-appbar` | Reserve bottom work area via `SHAppBarMessage` (primarily used alongside `--keep-taskbar`). |
+| `--welcome` | Open the Liquid Glass Welcome dialog on launch even if onboarding was already completed. |
 | `--config <path>` | Load and save Dock configuration from `<path>` instead of `%APPDATA%\MakoShell\dock.json`. |
 | `--probe-dwm-visual` | Run the DWM shared backdrop visual probe and log diagnostic output. |
 | `--smoke-test-ms <ms>` | Automatically exit cleanly after `<ms>` milliseconds (clamped to `50..=30000`), useful for automated smoke checks. |
@@ -65,18 +66,29 @@ All persistent user configuration is stored in `%APPDATA%\MakoShell\` and create
 
 ### `%APPDATA%\MakoShell\dock.json`
 
-Persists Dock pins, theme, magnification, and taskbar replacement preferences (current schema version: `4`).
+Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpaper, and Liquid Glass appearance preferences (current schema version: `7`). Every newly added field uses `#[serde(default)]` so older config files load seamlessly.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `version` | `u32` | `4` | Schema version (older versions `< 4` are migrated automatically on load). |
-| `pinned` | `PinnedApp[]` | Finder, Edge, Notepad, PowerShell, Calculator | Ordered list of pinned applications (`{ id, name, exec, args }`). |
+| `version` | `u32` | `7` | Schema version (older versions are migrated automatically on load). |
+| `pinned` | `PinnedApp[]` | Finder, Edge, Calendar, Notepad, PowerShell, Calculator | Ordered list of pinned applications (`{ id, name, exec, args }`). |
+| `stacks` | `PinnedStack[]` | `[]` | User-pinned folder Stacks shown before Trash (`{ id, path, label, sort_by, display_as, view_as }`). |
+| `show_trash` | `bool` | `true` | Show the Recycle Bin icon in the right-hand Dock section. |
 | `theme` | `string` | `"light"` | One of `"light"`, `"dark"`, `"dynamic_light"`, `"dynamic_dark"`. |
-| `tint_level` | `f32 \| null` | `null` (omitted) | Optional custom glass tint intensity override. When omitted, uses the theme's default tint level (`0.12` light, `0.055` dark). |
+| `system_appearance` | `string \| null` | `"auto"` | Interface theme (`"light"`, `"dark"`, `"auto"`). |
+| `accent_color` | `string` | `"multicolor"` | Accent tint (`"multicolor"`, `"blue"`, `"purple"`, `"pink"`, `"red"`, `"orange"`, `"yellow"`, `"green"`, `"graphite"`). |
+| `liquid_glass` | `GlassProfile \| null` | Tahoe preset | Live optical parameters (tint, blur, saturation, refraction, bevel, dispersion, rim, shadow). |
 | `icon_size` | `f32` | `48.0` | Base Dock icon size in DIPs. |
 | `max_magnification` | `f32` | `1.75` | Peak hover magnification multiplier. |
-| `reserve_appbar` | `bool` | `false` | Whether to reserve bottom work area via `SHAppBarMessage`. |
-| `replace_taskbar` | `bool` | `true` | Whether to hide the native Windows taskbar while Mako Dock is running. |
+| `replace_taskbar` | `bool` | `true` | Hide the native Windows taskbar while Mako Dock is running. |
+| `menu_bar` | `MenuBarConfig` | enabled | Top menu bar visibility, language (`en_us`/`pt_br`/`auto`), live pill, Now Playing pill, tray display mode, Spotlight hotkey & categories (`quick_actions`, `open_windows`, `clipboard_history`). |
+| `pinned_tray_items` | `string[]` | `[]` | Normalized tray app keys pinned directly onto the Menu Bar. |
+| `show_system_hud` | `bool` | `true` | Floating Liquid Glass Volume/Mute/Brightness HUD. |
+| `show_media_hud` | `bool` | `true` | Floating Liquid Glass Media Track change HUD. |
+| `show_window_switcher` | `bool` | `true` | Replace `Alt+Tab` with Mako's Liquid Glass Window Switcher. |
+| `show_window_tiling` | `bool` | `true` | Global `Ctrl+Alt` window tiling hotkeys & glass snap preview. |
+| `dynamic_wallpaper` | `bool` | `false` | Automatically swap desktop wallpaper on Light/Dark changes (`light_wallpaper` / `dark_wallpaper`). |
+| `onboarding_completed` | `bool` | `false` (fresh) / `true` (legacy) | Whether the first-run Liquid Glass Welcome dialog has been completed. |
 
 Example `dock.json`:
 
@@ -118,6 +130,9 @@ Persists Mako Finder preferences and window geometry (current schema version: `1
 | `sort_order` | `string` | `"asc"` | `"asc"` or `"desc"`. |
 | `folders_first` | `bool` | `true` | Keep directories sorted ahead of files. |
 | `show_hidden` | `bool` | `false` | Display hidden files and folders. |
+| `show_path_bar` | `bool` | `true` | Display the clickable breadcrumb Path Bar above the status bar (`Ctrl+Shift+P`). |
+| `show_preview_pane` | `bool` | `false` | Display the collapsible right-hand Preview / Inspector pane (`Ctrl+Shift+I`). |
+| `pinned_favorites` | `PathBuf[]` | `[]` | Custom user-pinned folders shown in the Sidebar Favorites section. |
 | `sidebar_width` | `f32` | `214.0` | Clamped to `168.0..=340.0`. |
 | `list_column_widths` | `[f32; 4]` | `[420.0, 96.0, 148.0, 210.0]` | `[Name (160..=1200), Size (64..=240), Kind (84..=320), Date Modified (130..=360)]`. |
 | `miller_column_width` | `f32` | `244.0` | Clamped to `180.0..=420.0`. |

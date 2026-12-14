@@ -3,32 +3,43 @@
 All notable changes to **Mako** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.html).
 
 ## [Unreleased]
 
 ### Added
 
-- **CI/CD & Automation:**
-  - GitHub Actions CI workflow (`.github/workflows/ci.yml`) running diff-scoped `rustfmt`, `#![forbid(unsafe_code)]` boundary verification, Windows MSVC Clippy/tests/builds, and Linux portability boundary checks.
-  - Weekly and dependency-triggered security & license audit workflow (`.github/workflows/security.yml`) using `cargo-deny` and `cargo-audit` with GPL-3.0-compatible license allowlist (`deny.toml`).
-  - Dependabot configuration (`.github/dependabot.yml`) for grouped weekly Cargo and GitHub Actions updates.
-- **GitHub Templates & Community Docs:**
-  - Structured YAML Issue Forms (`bug_report.yml`, `feature_request.yml`, `config.yml`) and Pull Request template.
-  - `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, and `rustfmt.toml`.
-  - Technical documentation: `docs/architecture.md`, `docs/configuration.md`, and `docs/troubleshooting.md`.
-- **Mako Finder (`mako-finder.exe`):**
-  - Native Windows file manager with Tidal Glass HostBackdrop sidebar/toolbar, async directory/icon/thumbnail workers (images & PDFs), minimalist file icons, color tags, Miller columns, Quick Look, external OLE drag-and-drop, smooth VSync scrolling, and global theme synchronization with the Dock via `shell-ipc`.
-- **Mako Dock (`mako-shell.exe`):**
-  - Refracting Liquid Glass Dock with DWM live backdrop / DXGI Desktop Duplication fallback, parabolic spring magnification, Liquid Glass context menus with hover submenus, high-DPI icon extraction, and taskbar replacement.
-- **Recovery & Safety (`shell-recovery.exe`):**
-  - Standalone recovery utility and zero-CPU kernel-wait (`WaitForSingleObject`) crash failsafe watchdog, plus `Ctrl+Alt+Shift+F11` emergency hotkey.
-- **Tidal Glass (`crates/tidal-glass`):**
-  - Pure safe-Rust CPU optical glass renderer with Snell meniscus refraction, Gaussian blur, spring physics, Criterion benchmarks, legacy SSE2 stress harness, and standalone interactive demo app.
-
-### Changed
-
-- Updated `README.md` with CI/security/license badges, full workspace layout (including Finder and `shell-ipc`), release build commands, and documentation index.
+- **Onboarding, Shortcuts & Distribution (Phase F):**
+  - First-run Liquid Glass Welcome dialog (`show_welcome_dialog`, `DockConfig::onboarding_completed`, `--welcome` CLI flag, Help → *Welcome to Mako…*) with zero interruption to legacy configs and 0% GPU at idle.
+  - Updated *Mako Keyboard Shortcuts* guide displaying live Spotlight hotkey, Window Switcher, Window Tiling, Finder Pro, and Emergency Recovery shortcuts.
+  - Portable Windows x64 release packaging script (`scripts/package-release.ps1` with `-StaticCrt` and `SHA256SUMS.txt`), Inno Setup installer script (`installer/mako.iss`), and automated GitHub Release workflow (`.github/workflows/release.yml`).
+  - Expanded CI `#![forbid(unsafe_code)]` boundary checks to all 17 safe crates and Windows build verification to all 5 core executables.
+- **Finder Pro (`mako-finder.exe`, Phase E):**
+  - Interactive Breadcrumb Path Bar (`Ctrl+Shift+P`) with ancestor click navigation, middle-click open in new tab, right-click context menu, drag-and-drop onto ancestor segments, and narrow-window truncation.
+  - Liquid Glass *Go to Folder…* modal (`Ctrl+Shift+G` / `Ctrl+L`) with `~` / `%ENV%` expansion, async live subdirectory suggestions (`Tab` completion), clipboard paste (`Ctrl+V`), and inline validation.
+  - Back/Forward vertical scroll position restoration plus `Ctrl+[` / `Ctrl+]` and keyboard Browser Back/Forward shortcuts.
+  - Bounded Undo/Redo file operation history (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`) for Rename, Batch Rename, Move, Create Folder, and Duplicate.
+  - Collision-free macOS-style *Duplicate* (`Ctrl+D`), *Copy Path* (`Ctrl+Alt+C`), and multi-item *Batch Rename* sheet (`F2` with *Replace Text*, *Add Text*, and *Format* modes, live Example preview, and collision detection).
+  - Collapsible right-hand Preview / Inspector pane (`Ctrl+Shift+I`) across List and Icon views with interactive 7-color macOS Tag swatches, metadata table, 2×2 Quick Actions, and multi-selection summary.
+  - Quick Look Pro (`Space`) with zero-dependency Xcode-inspired Light/Dark syntax highlighting + line-number gutter, WinRT multi-page PDF navigation (`←`/`→`), image dimensions footer, and header *Copy Path* action.
+  - Custom Pinned Sidebar Favorites (*Add to Sidebar* / *Remove from Sidebar*) persisted in `finder.json`.
+- **Complete Settings (`mako-settings.exe`, Phase D):**
+  - Live bilingual sidebar search (`Ctrl+F`) jumping directly to pages and focusing matching controls with Back/Forward history.
+  - Complete *General* pane: Start at Login (pointing at `mako-shell.exe`), live Replace Taskbar toggle via IPC, JSON glass/settings profile Export & Import, and `shell-recovery.exe` watchdog status badge.
+  - Dedicated *Spotlight* pane (live global hotkey switcher + category toggles) and *Wallpaper* pane (live miniature desktop preview, wallpaper picker, screen fit modes via `IDesktopWallpaper`, and dynamic Light/Dark wallpaper pair sync).
+- **Spotlight Power-User & Menu Bar Media (Phase C):**
+  - Offline unit and currency converter (`30 c to f`, `5 km para mi`, `100 usd em brl`) and open-window switcher inside Spotlight.
+  - Event-driven in-memory Clipboard History (`AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`, 0% idle CPU) searchable via `clip` / fuzzy matching with quick clear action.
+  - Interactive Menu Bar *Now Playing* pill (SDF audio bars + SMTC `MediaWatcher` with zero polling), Liquid Glass popover with album art & playback controls, right-click quick Play/Pause, and Settings toggles.
+- **Window Management, System Tray & Live Menu Bar (Phases A–B):**
+  - Dock Folder Stacks (Fan/Grid/List popovers, sorting, drag-and-drop), Trash live badge & Empty Trash, and Recents section.
+  - Floating Liquid Glass System HUD (Volume/Mute/Brightness/Media track changes), Liquid Glass `Alt+Tab` Window Switcher, and global `Ctrl+Alt` Window Tiling with snap preview overlay.
+  - Event-driven `Shell_TrayWnd` System Tray proxy with pinned bar icons and Liquid Glass overflow popover.
+  - Live Menu Bar Timer/Agenda pill & popover synchronized with `mako-calendar.exe` and Spotlight quick timer/alarm/event creation.
+- **Internationalization (`shell-core::i18n`):**
+  - Full EN-US and PT-BR localization across Shell, Menu Bar, Spotlight, Settings, Finder, and Calendar enforced by compile-time catalog checks and `no_loose_text`.
+- **CI/CD, Security & Docs:**
+  - GitHub Actions CI, weekly `cargo-deny` / `cargo-audit` security workflow, Dependabot, issue/PR templates, and full technical documentation (`docs/architecture.md`, `docs/configuration.md`, `docs/troubleshooting.md`, `docs/manual-tests.md`).
 
 ### Licensing
 

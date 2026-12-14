@@ -81,20 +81,25 @@ flowchart TB
 
 | Crate | Safety | Responsibility |
 | --- | --- | --- |
+| `crates/mako-chrome` | `#![forbid(unsafe_code)]` | Canonical macOS traffic light visual tokens, DPI-scaled geometry, 8-edge resize borders, press/release state machine, and zero-allocation SDF rasterizer. |
+| `crates/mako-ui` | `#![forbid(unsafe_code)]` | Unified Golden Gate UI design system (Light/Dark tokens, AccentColor, widgets, spring motion, sidebar physics, SDF helpers). |
 | `crates/tidal-glass` | `#![forbid(unsafe_code)]` | Zero-allocation-per-frame CPU optical glass engine (Snell meniscus refraction, Gaussian blur, superellipse SDF, polynomial smooth-min, 1D/2D spring physics) + optional standalone `demo-app`. |
-| `shell/shell-core` | `#![forbid(unsafe_code)]` | Dock domain model, running-window eligibility policy, theme tokens, and `dock.json` persistence/migration. |
-| `shell/shell-ipc` | `#![forbid(unsafe_code)]` | Newline-delimited JSON protocol and named-pipe client helpers for Dock ↔ Finder communication. |
+| `shell/shell-core` | `#![forbid(unsafe_code)]` | Pure domain state for Dock, Stacks, Menu Bar, Spotlight, Converter, Clipboard History, HUD, Window Switcher, Window Tiling, Calendar/Timers/Alarms, Appearance, i18n (`en_us`/`pt_br`), and `dock.json` persistence. |
+| `shell/shell-ipc` | `#![forbid(unsafe_code)]` | Newline-delimited JSON protocol and named-pipe client helpers connecting Dock ↔ Finder ↔ Settings ↔ Calendar. |
 | `shell/shell-ports` | `#![forbid(unsafe_code)]` | Platform traits (`WindowTracker`, `AppLauncher`, `IconProvider`, `BackdropProvider`, `AppBarHost`, `HotkeyHost`, `FilesystemPort`, `FileIconPort`, `FontSourcePort`). |
-| `shell/shell-ui` | `#![forbid(unsafe_code)]` | Dock parabolic magnification curve, spring state, hit-testing, and anchor-aware Liquid Glass menu placement. |
+| `shell/shell-ui` | `#![forbid(unsafe_code)]` | Dock parabolic magnification curve, Menu Bar layout, spring state, hit-testing, and anchor-aware Liquid Glass menu placement. |
 | `shell/shell-render` | `#![forbid(unsafe_code)]` | `SceneRenderer` trait and `TidalGlassDockRenderer` CPU fallback renderer. |
-| `shell/finder-core` | `#![forbid(unsafe_code)]` | Pure Finder state (tabs, navigation history, Miller columns, natural sorting, Quick Look state, macOS color tags, `finder.json` persistence). |
-| `shell/finder-ui` | `#![forbid(unsafe_code)]` | Finder input controller, geometry layout, hit-testing, dirty-region tracking, and smooth scroll physics. |
-| `shell/finder-render` | `#![forbid(unsafe_code)]` | CPU BGRA Finder renderer, minimalist procedural file icons, image/PDF thumbnail framing, text layout (`fontdue`), and `IconLruCache`. |
-| `shell/platform-windows` | Win32 FFI (RAII) | Win32 windows, DirectComposition/D3D11 glass shaders (`dock_glass.hlsl`, `menu_glass.hlsl`), DWM shared visual & DXGI capture, WIC wallpaper/thumbnails, WinRT PDF rendering, OLE drag-and-drop, named-pipe servers, hooks, taskbar guard. |
+| `shell/finder-core` | `#![forbid(unsafe_code)]` | Pure Finder state (tabs, scroll-restoring history, breadcrumbs, Go to Folder, Undo/Redo, Batch Rename, Miller columns, Quick Look state, color tags, `finder.json`). |
+| `shell/finder-ui` | `#![forbid(unsafe_code)]` | Finder input controller, geometry layout (Path Bar, Preview Inspector, modals), hit-testing, dirty-region tracking, and smooth scroll physics. |
+| `shell/finder-render` | `#![forbid(unsafe_code)]` | CPU BGRA Finder renderer, procedural icons, zero-dependency syntax highlighter, thumbnail framing, text layout (`fontdue`), and `IconLruCache`. |
+| `shell/platform-windows` | Win32 FFI (RAII) | Win32 windows, DirectComposition/D3D11 glass shaders (`dock_glass.hlsl`, `menu_bar_glass.hlsl`, `menu_glass.hlsl`), DWM shared visual & DXGI capture, WIC/WinRT PDF & SMTC media, clipboard listener, tray proxy, Settings/Calendar/Finder hosts. |
 | `shell/platform-linux` | `#![forbid(unsafe_code)]` | Wayland/Linux stub implementing `shell-ports` (including portable `std::fs` directory listing) to enforce OS-agnostic core boundaries in CI. |
-| `shell/shell-bin` | `#![forbid(unsafe_code)]` | `mako-shell.exe` entry point, CLI parsing, event loop orchestration, and `SentinelGuard` UI stall watchdog. |
-| `shell/finder-bin` | `#![forbid(unsafe_code)]` | `mako-finder.exe` entry point, CLI parsing, async worker threads (FS, icons, image/PDF thumbnails, Quick Look), and opt-in perf tracing. |
+| `shell/shell-bin` | `#![forbid(unsafe_code)]` | `mako-shell.exe` entry point (Dock, Menu Bar, Spotlight, HUD, Switcher, Tiling, Welcome dialog, `SentinelGuard`). |
+| `shell/finder-bin` | `#![forbid(unsafe_code)]` | `mako-finder.exe` entry point + async FS, icon, thumbnail, path-completion, and Quick Look workers. |
+| `shell/settings-bin` | `#![forbid(unsafe_code)]` | `mako-settings.exe` single-instance native Settings application. |
+| `shell/calendar-bin` | `#![forbid(unsafe_code)]` | `mako-calendar.exe` single-instance native Calendar, Timers, Alarms, Stopwatch, and World Clock application. |
 | `tools/shell-recovery` | Win32 FFI (minimal) | Zero-shell-dependency standalone recovery tool and kernel-wait crash failsafe watchdog (`shell-recovery.exe`). |
+| `decorator/*` | Policy: `#![forbid(unsafe_code)]`; Host/Hook: isolated Win32 | Optional, disabled-by-default third-party Win32 titlebar decorator (`decorator-policy`, `mako-decorator-host`, `mako-decorator-hook`). |
 
 ## Rendering & Backdrop Pipelines
 
