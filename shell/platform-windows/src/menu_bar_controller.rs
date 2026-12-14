@@ -15,6 +15,7 @@ use shell_core::{
     TopBarSystemItem, TrayIconEntry, WindowId, WindowInfo, display_name_from_exe, normalize_app_id,
     should_show_in_dock, ui_strings,
 };
+use shell_core::i18n::settings_strings;
 use shell_ipc::{CalendarMessage, DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
 use shell_ui::{AnchorPlacement, GlassMenuEntry, GlassMenuIcon};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -35,10 +36,11 @@ use crate::glass_menu::{
     GlassBackdropContext, GlassMenuOutcome, show_glass_menu, show_glass_menu_with_scrub,
 };
 use crate::glass_panels::{
-    ForceQuitAppEntry, PanelOutcome, show_about_mako_dialog, show_battery_panel,
+    ForceQuitAppEntry, PanelOutcome, WelcomeOutcome, show_about_mako_dialog, show_battery_panel,
     show_clock_calendar_panel, show_confirm_dialog, show_control_center_panel,
     show_force_quit_dialog, show_info_card_dialog, show_live_agenda_timer_panel,
     show_network_panel, show_now_playing_panel, show_spotlight_search, show_tray_panel,
+    show_welcome_dialog,
 };
 use crate::menu_bar_window::BarScrubTarget;
 use crate::system_tray::{TrayAction, invoke_tray_icon, query_tray_icons};
@@ -188,6 +190,7 @@ const CMD_HELP_APP: u32 = 800;
 const CMD_HELP_SEARCH: u32 = 801;
 const CMD_HELP_SHORTCUTS: u32 = 802;
 const CMD_HELP_ABOUT: u32 = 803;
+const CMD_HELP_WELCOME: u32 = 804;
 
 const CMD_TRAY_PIN_OPEN: u32 = 900;
 const CMD_TRAY_PIN_NATIVE_MENU: u32 = 901;
@@ -210,6 +213,8 @@ pub enum TopBarEffect {
     LaunchTarget(String),
     EmptyTrash,
     ClearClipboardHistory,
+    /// First-run Welcome dialog finished (optionally opening Mako Settings).
+    WelcomeCompleted { open_settings: bool },
     QuitMako,
 }
 
@@ -323,6 +328,14 @@ pub enum TopBarModalJob {
         use_24h: bool,
         quick_actions: bool,
         spotlight_catalog: Arc<[SpotlightItem]>,
+        dcomp_ctx: Option<Rc<DCompContext>>,
+        capture_source: Option<CaptureSource>,
+    },
+    Welcome {
+        monitor: MonitorEntry,
+        theme: Box<DockTheme>,
+        lang: Language,
+        spotlight_hotkey: String,
         dcomp_ctx: Option<Rc<DCompContext>>,
         capture_source: Option<CaptureSource>,
     },
@@ -446,6 +459,35 @@ impl TopBarModalJob {
                     spotlight_catalog,
                     backdrop,
                 )
+            }
+            Self::Welcome {
+                monitor,
+                theme,
+                lang,
+                spotlight_hotkey,
+                dcomp_ctx,
+                capture_source,
+            } => {
+                let backdrop = GlassBackdropContext {
+                    dcomp_ctx: dcomp_ctx.as_deref(),
+                    capture_source: capture_source.as_ref(),
+                    host_backdrop: None,
+                    liquid_droplet: false,
+                    dock_material: true,
+                    hands_back_foreground: true,
+                    instant_open: false,
+                };
+                let outcome = show_welcome_dialog(
+                    monitor.metrics.screen_rect,
+                    &theme,
+                    monitor.metrics.dpi_scale,
+                    lang,
+                    spotlight_hotkey,
+                    backdrop,
+                );
+                TopBarEffect::WelcomeCompleted {
+                    open_settings: outcome == WelcomeOutcome::OpenSettings,
+                }
             }
         }
     }
@@ -1199,8 +1241,16 @@ fn build_left_menu_entries(kind: TopBarMenuKind, ctx: &TopBarSessionContext<'_>)
             entries
         }
         TopBarMenuKind::Help => vec![
-            item(CMD_HELP_SEARCH, s.mako_search, GlassMenuIcon::Search, Some("Alt+Space"), false, false),
+            item(
+                CMD_HELP_SEARCH,
+                s.mako_search,
+                GlassMenuIcon::Search,
+                Some("Alt+Space"),
+                false,
+                false,
+            ),
             item(CMD_HELP_SHORTCUTS, s.mako_shortcuts, GlassMenuIcon::Help, None, false, false),
+            item(CMD_HELP_WELCOME, s.welcome_menu, GlassMenuIcon::Info, None, false, false),
             GlassMenuEntry::Separator,
             item(CMD_HELP_APP, s.app_help, GlassMenuIcon::Help, Some("F1"), false, false),
             item(CMD_HELP_ABOUT, s.about_mako, GlassMenuIcon::Info, None, false, false),
@@ -1568,13 +1618,57 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             send_shortcut_to_window(target_hwnd, VK_F1.0, false, false, false);
             TopBarEffect::None
         }
+        CMD_HELP_WELCOME => {
+            let outcome = show_welcome_dialog(
+                mon_rect,
+                ctx.theme,
+                dpi,
+                ctx.lang,
+                ctx.menu_bar_cfg
+                    .spotlight_hotkey
+                    .label(settings_strings(ctx.lang))
+                    .to_string(),
+                ctx.backdrop,
+            );
+            if outcome == WelcomeOutcome::OpenSettings {
+                TopBarEffect::OpenSettings
+            } else {
+                TopBarEffect::None
+            }
+        }
         CMD_HELP_SHORTCUTS => {
+            let spotlight_key = ctx
+                .menu_bar_cfg
+                .spotlight_hotkey
+                .label(settings_strings(ctx.lang))
+                .to_string();
             let lines = vec![
-                (s.mako_search.to_string(), format!("Alt + {}", s.key_space)),
-                (s.quit_mako_restore.to_string(), "Ctrl + Alt + Shift + F11".to_string()),
-                (s.close_window.to_string(), "Alt + F4 / Ctrl + W".to_string()),
-                (s.new_finder_window.to_string(), "Ctrl + N".to_string()),
-                (s.lock_screen.to_string(), "Win + L".to_string()),
+                (s.mako_search.to_string(), spotlight_key),
+                (s.shortcut_window_switcher.to_string(), "Alt + Tab".to_string()),
+                (
+                    s.shortcut_window_tiling.to_string(),
+                    "Ctrl + Alt + ←/→/↑/C".to_string(),
+                ),
+                (
+                    s.shortcut_finder_goto.to_string(),
+                    "Ctrl + Shift + G / Ctrl + L".to_string(),
+                ),
+                (
+                    s.shortcut_finder_bars.to_string(),
+                    "Ctrl + Shift + P / I".to_string(),
+                ),
+                (
+                    s.shortcut_finder_quicklook.to_string(),
+                    format!("{} / F2", s.key_space),
+                ),
+                (
+                    s.shortcut_finder_ops.to_string(),
+                    "Ctrl + Z / D / Alt + C".to_string(),
+                ),
+                (
+                    s.quit_mako_restore.to_string(),
+                    "Ctrl + Alt + Shift + F11".to_string(),
+                ),
             ];
             show_info_card_dialog(
                 mon_rect,

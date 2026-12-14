@@ -92,6 +92,7 @@ mod windows_app {
         theme_override: Option<DockThemeMode>,
         config_path: Option<PathBuf>,
         smoke_test_ms: Option<u64>,
+        show_welcome: bool,
     }
 
     impl CliOptions {
@@ -103,6 +104,7 @@ mod windows_app {
                 theme_override: None,
                 config_path: None,
                 smoke_test_ms: None,
+                show_welcome: false,
             };
             let mut args = std::env::args().skip(1);
             while let Some(arg) = args.next() {
@@ -115,6 +117,7 @@ mod windows_app {
                     "--light" => opts.theme_override = Some(DockThemeMode::Light),
                     "--dynamic-light" => opts.theme_override = Some(DockThemeMode::DynamicLight),
                     "--dynamic-dark" => opts.theme_override = Some(DockThemeMode::DynamicDark),
+                    "--welcome" => opts.show_welcome = true,
                     "--config" => {
                         if let Some(p) = args.next() {
                             opts.config_path = Some(PathBuf::from(p));
@@ -340,6 +343,7 @@ mod windows_app {
             secondary_click: bool,
         },
         Spotlight,
+        Welcome,
     }
 
     /// Whether an animation tick renders the Dock: it moves, it moved on the last tick (the
@@ -530,6 +534,7 @@ mod windows_app {
         dynamic_wallpaper: bool,
         light_wallpaper: Option<String>,
         dark_wallpaper: Option<String>,
+        onboarding_completed: bool,
         // Drop order matters: 1) unhook WinEvent callbacks, 2) stop/join AsyncWindowTracker,
         // 3) restore Windows taskbar synchronously so no worker can re-hide it during exit.
         win_hooks: Option<WinEventHookGuard>,
@@ -1930,6 +1935,17 @@ mod windows_app {
                         clipboard.clear();
                     }
                 }
+                TopBarEffect::WelcomeCompleted { open_settings } => {
+                    if let DockRole::Main(main) = &mut self.role
+                        && !main.onboarding_completed
+                    {
+                        main.onboarding_completed = true;
+                        let _ = self.write_config();
+                    }
+                    if open_settings {
+                        spawn_open_settings();
+                    }
+                }
                 TopBarEffect::QuitMako => {
                     self.shutdown_before_exit(window);
                 }
@@ -2499,6 +2515,7 @@ mod windows_app {
                 cfg.dynamic_wallpaper = main.dynamic_wallpaper;
                 cfg.light_wallpaper = main.light_wallpaper.clone();
                 cfg.dark_wallpaper = main.dark_wallpaper.clone();
+                cfg.onboarding_completed = main.onboarding_completed;
             }
             if let Err(err) = cfg.save(&self.config_path) {
                 diag_log(&format!("saving dock config failed: {err}"));
@@ -4653,6 +4670,31 @@ mod windows_app {
                         capture_source: self.capture_for(&monitor, window),
                     })
                 }
+                DeferredTopBarModal::Welcome => {
+                    let monitor = self
+                        .monitors
+                        .iter()
+                        .copied()
+                        .find(|m| m.is_primary)
+                        .or_else(|| self.monitors.first().copied())
+                        .unwrap_or(MonitorEntry {
+                            metrics: self.monitor,
+                            is_primary: true,
+                            hmon_raw: 0,
+                        });
+                    Some(TopBarModalJob::Welcome {
+                        monitor,
+                        theme: Box::new(self.theme.clone()),
+                        lang,
+                        spotlight_hotkey: self
+                            .menu_bar_cfg
+                            .spotlight_hotkey
+                            .label(shell_core::i18n::settings_strings(lang))
+                            .to_string(),
+                        dcomp_ctx,
+                        capture_source: self.capture_for(&monitor, window),
+                    })
+                }
                 DeferredTopBarModal::Item {
                     monitor_idx,
                     item_id,
@@ -4956,6 +4998,7 @@ mod windows_app {
             dynamic_wallpaper: config.dynamic_wallpaper,
             light_wallpaper: config.light_wallpaper.clone(),
             dark_wallpaper: config.dark_wallpaper.clone(),
+            onboarding_completed: config.onboarding_completed,
             win_hooks,
             window_sync,
             others: Vec::new(),
@@ -5035,6 +5078,10 @@ mod windows_app {
         app.update_visibility(&mut window);
         // `Show Dock on: All Displays`: a Dock on each of the other displays.
         app.reconcile_other_docks(&window);
+        if (!config.onboarding_completed || cli.show_welcome) && cli.smoke_test_ms.is_none() {
+            app.pending_modal = Some(DeferredTopBarModal::Welcome);
+            window.queue_top_bar_modal();
+        }
         diag_log(&format!(
             "started: monitor={:?} work_area={:?} dock_rect={:?} items={} dcomp={} gpu_glass={} gpu_icons={}",
             app.monitor.screen_rect,

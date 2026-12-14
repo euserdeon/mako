@@ -113,6 +113,10 @@ pub struct DockConfig {
     /// Wallpaper file path applied in Dark appearance when `dynamic_wallpaper` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dark_wallpaper: Option<String>,
+    /// Whether the first-run Liquid Glass Welcome dialog has been completed.
+    /// Legacy configs without this field default to `true` so existing users are not interrupted.
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
 }
 
 const fn default_true() -> bool {
@@ -216,6 +220,7 @@ impl DockConfig {
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
+            onboarding_completed: false,
         }
     }
 
@@ -1314,6 +1319,7 @@ impl DockModel {
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
+            onboarding_completed: false,
         }
     }
 }
@@ -2093,5 +2099,19 @@ mod tests {
         assert!(model.remove_recent("beta"));
         assert!(!model.recent_apps().iter().any(|r| r.id == "beta"));
         assert!(model.index_of("beta").is_none());
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_false_for_fresh_install_and_true_for_legacy_json() {
+        let fresh = DockConfig::default_windows_pins();
+        assert!(!fresh.onboarding_completed);
+
+        let json = serde_json::to_string(&fresh).expect("serialize");
+        let parsed: DockConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(!parsed.onboarding_completed);
+
+        // Legacy dock.json without `onboarding_completed` assumes an existing user (true).
+        let legacy: DockConfig = serde_json::from_str(r#"{"version":7}"#).expect("legacy");
+        assert!(legacy.onboarding_completed);
     }
 }
