@@ -300,6 +300,20 @@ pub struct PathSegment {
     pub is_drive: bool,
 }
 
+fn is_windows_style_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    raw.starts_with(r"\\")
+        || raw.contains('\\')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+}
+
+fn push_segment_with_sep(base: &mut String, sep: char, part: &str) {
+    if !base.is_empty() && !base.ends_with(sep) {
+        base.push(sep);
+    }
+    base.push_str(part);
+}
+
 /// Builds clickable breadcrumb segments for the active `FinderLocation`.
 pub fn path_breadcrumbs(location: &FinderLocation, drives: &[DriveVolume]) -> Vec<PathSegment> {
     let t = finder_strings();
@@ -318,12 +332,12 @@ pub fn path_breadcrumbs(location: &FinderLocation, drives: &[DriveVolume]) -> Ve
                         location: FinderLocation::Directory(PathBuf::from(&root)),
                         is_drive: true,
                     });
-                    let mut cur = PathBuf::from(&root);
+                    let mut cur = root;
                     for part in &parts[2..] {
-                        cur.push(part);
+                        push_segment_with_sep(&mut cur, '\\', part);
                         segments.push(PathSegment {
                             label: (*part).to_string(),
-                            location: FinderLocation::Directory(cur.clone()),
+                            location: FinderLocation::Directory(PathBuf::from(&cur)),
                             is_drive: false,
                         });
                     }
@@ -352,16 +366,16 @@ pub fn path_breadcrumbs(location: &FinderLocation, drives: &[DriveVolume]) -> Ve
                     .unwrap_or_else(|| crate::model::directory_display_title(&root_path));
                 segments.push(PathSegment {
                     label: drive_label,
-                    location: FinderLocation::Directory(root_path.clone()),
+                    location: FinderLocation::Directory(root_path),
                     is_drive: true,
                 });
                 let rest = raw[2..].trim_start_matches(['\\', '/']);
-                let mut cur = root_path;
+                let mut cur = root_str;
                 for part in rest.split(['\\', '/']).filter(|p| !p.is_empty()) {
-                    cur.push(part);
+                    push_segment_with_sep(&mut cur, '\\', part);
                     segments.push(PathSegment {
                         label: part.to_string(),
-                        location: FinderLocation::Directory(cur.clone()),
+                        location: FinderLocation::Directory(PathBuf::from(&cur)),
                         is_drive: false,
                     });
                 }
@@ -453,6 +467,14 @@ pub fn expand_folder_input(
         && let Some(home) = home_dir
     {
         let tail = expanded[1..].trim_start_matches(['/', '\\']);
+        let home_str = home.to_string_lossy();
+        if is_windows_style_path(&home_str) {
+            let mut out = home_str.into_owned();
+            for part in tail.split(['/', '\\']).filter(|p| !p.is_empty()) {
+                push_segment_with_sep(&mut out, '\\', part);
+            }
+            return Some(PathBuf::from(out));
+        }
         let mut out = home.to_path_buf();
         if !tail.is_empty() {
             for part in tail.split(['/', '\\']).filter(|p| !p.is_empty()) {
@@ -1592,6 +1614,10 @@ mod tests {
         assert_eq!(unc.len(), 2);
         assert_eq!(unc[0].label, r"\\nas\media");
         assert_eq!(unc[1].label, "movies");
+        assert_eq!(
+            unc[1].location,
+            FinderLocation::Directory(PathBuf::from(r"\\nas\media\movies"))
+        );
     }
 
     #[test]

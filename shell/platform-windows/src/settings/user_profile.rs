@@ -431,8 +431,10 @@ fn decode_square_avatar_wic(path: &Path, target_px: u32) -> Option<IconBitmap> {
         let mut bytes = vec![0u8; (stride * target_px) as usize];
         converter.CopyPixels(std::ptr::null(), stride, &mut bytes).ok()?;
         let pixels: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         Some(IconBitmap::new(target_px, target_px, pixels))
     }
