@@ -6898,7 +6898,8 @@ impl GlassPanelController for InfoCardPanel {
     }
 
     fn size_dip(&self) -> (f32, f32) {
-        (360.0, (118.0 + self.lines.len() as f32 * 24.0).clamp(180.0, 380.0))
+        let w = if self.lines.len() >= 6 { 456.0 } else { 360.0 };
+        (w, (118.0 + self.lines.len() as f32 * 26.0).clamp(180.0, 440.0))
     }
 
     fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
@@ -6921,7 +6922,7 @@ impl GlassPanelController for InfoCardPanel {
         for (left, right) in &self.lines {
             c.draw_text(
                 left,
-                UiRect::new(pad, y, inner_w * 0.62, 20.0 * s),
+                UiRect::new(pad, y, inner_w * 0.56, 20.0 * s),
                 FontRole::Regular,
                 TextAlign::Left,
                 c.text_rgb(),
@@ -6929,13 +6930,13 @@ impl GlassPanelController for InfoCardPanel {
             );
             c.draw_text(
                 right,
-                UiRect::new(pad + inner_w * 0.62, y, inner_w * 0.38, 20.0 * s),
+                UiRect::new(pad + inner_w * 0.56, y, inner_w * 0.44, 20.0 * s),
                 FontRole::Small,
                 TextAlign::Right,
                 c.muted_rgb(),
                 0.90,
             );
-            y += 24.0 * s;
+            y += 26.0 * s;
         }
 
         self.close_btn = UiRect::new(dw * s * 0.5 - 56.0 * s, dh * s - 46.0 * s, 112.0 * s, 30.0 * s);
@@ -6995,6 +6996,222 @@ pub fn show_info_card_dialog(
         &mut panel,
         None,
     );
+}
+
+// ===========================================================================
+// 7b. First-Run Welcome / Onboarding Liquid Glass Dialog
+// ===========================================================================
+
+/// Action chosen by the user when closing the Liquid Glass Welcome dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeOutcome {
+    Dismissed,
+    OpenSettings,
+}
+
+struct WelcomePanel {
+    lang: Language,
+    spotlight_hotkey: String,
+    open_settings_btn: UiRect,
+    start_btn: UiRect,
+    focus_idx: usize, // 0 = Get Started (primary), 1 = Open Settings
+    outcome: WelcomeOutcome,
+}
+
+impl GlassPanelController for WelcomePanel {
+    fn supports_scrub(&self) -> bool {
+        false
+    }
+
+    fn size_dip(&self) -> (f32, f32) {
+        (468.0, 386.0)
+    }
+
+    fn draw(&mut self, c: &mut PanelCanvas<'_>, hover_pt: Option<(f32, f32)>) {
+        let s = c.scale;
+        let (dw, dh) = self.size_dip();
+        let w = dw * s;
+        let h = dh * s;
+        let pad = 20.0 * s;
+        let inner_w = w - pad * 2.0;
+        let str_tbl = ui_strings(self.lang);
+
+        c.draw_text(
+            str_tbl.welcome_title,
+            UiRect::new(pad, pad, inner_w, 26.0 * s),
+            FontRole::Title,
+            TextAlign::Left,
+            c.text_rgb(),
+            0.98,
+        );
+        c.draw_text(
+            str_tbl.welcome_subtitle,
+            UiRect::new(pad, pad + 26.0 * s, inner_w, 18.0 * s),
+            FontRole::Small,
+            TextAlign::Left,
+            c.muted_rgb(),
+            0.90,
+        );
+        c.draw_divider(pad, pad + inner_w, pad + 52.0 * s);
+
+        let cards = [
+            (
+                str_tbl.welcome_spotlight_title,
+                str_tbl.welcome_spotlight_desc,
+                self.spotlight_hotkey.as_str(),
+            ),
+            (
+                str_tbl.welcome_windows_title,
+                str_tbl.welcome_windows_desc,
+                "Alt+Tab",
+            ),
+            (
+                str_tbl.welcome_apps_title,
+                str_tbl.welcome_apps_desc,
+                "Ctrl+Shift+P",
+            ),
+            (
+                str_tbl.welcome_recovery_title,
+                str_tbl.welcome_recovery_desc,
+                "Ctrl+Alt+Shift+F11",
+            ),
+        ];
+
+        let card_h = 54.0 * s;
+        let card_gap = 8.0 * s;
+        let mut y = pad + 64.0 * s;
+        for (title, desc, badge) in cards {
+            let r = UiRect::new(pad, y, inner_w, card_h);
+            c.draw_card(r, 11.0 * s, false);
+
+            let badge_w = ((badge.chars().count() as f32) * 6.4 + 18.0).clamp(58.0, 128.0) * s;
+            let badge_r = UiRect::new(r.right() - badge_w - 10.0 * s, r.y + 10.0 * s, badge_w, 20.0 * s);
+            c.fill_rounded_rect(badge_r, 6.0 * s, c.hover_rgb(), c.hover_alpha().max(0.14));
+            c.draw_text(
+                badge,
+                badge_r,
+                FontRole::Small,
+                TextAlign::Center,
+                c.text_rgb(),
+                0.88,
+            );
+
+            c.draw_text(
+                title,
+                UiRect::new(r.x + 12.0 * s, r.y + 8.0 * s, r.w - badge_w - 28.0 * s, 19.0 * s),
+                FontRole::Semibold,
+                TextAlign::Left,
+                c.text_rgb(),
+                0.96,
+            );
+            c.draw_text(
+                desc,
+                UiRect::new(r.x + 12.0 * s, r.y + 28.0 * s, r.w - 24.0 * s, 18.0 * s),
+                FontRole::Small,
+                TextAlign::Left,
+                c.muted_rgb(),
+                0.88,
+            );
+            y += card_h + card_gap;
+        }
+
+        let btn_h = 32.0 * s;
+        let btn_y = h - pad - btn_h;
+        let start_w = 128.0 * s;
+        let settings_w = 138.0 * s;
+        self.start_btn = UiRect::new(pad + inner_w - start_w, btn_y, start_w, btn_h);
+        self.open_settings_btn =
+            UiRect::new(self.start_btn.x - 10.0 * s - settings_w, btn_y, settings_w, btn_h);
+
+        let settings_hov = c.over(hover_pt, self.open_settings_btn) || self.focus_idx == 1;
+        c.draw_card(self.open_settings_btn, 9.0 * s, settings_hov);
+        c.draw_text(
+            str_tbl.welcome_open_settings,
+            self.open_settings_btn,
+            FontRole::Semibold,
+            TextAlign::Center,
+            c.text_rgb(),
+            0.95,
+        );
+
+        let start_hov = c.over(hover_pt, self.start_btn) || self.focus_idx == 0;
+        let start_alpha = if start_hov { 0.96 } else { 0.86 };
+        c.fill_rounded_rect(self.start_btn, 9.0 * s, c.accent_rgb(), start_alpha);
+        c.draw_text(
+            str_tbl.welcome_get_started,
+            self.start_btn,
+            FontRole::Semibold,
+            TextAlign::Center,
+            (255, 255, 255),
+            0.98,
+        );
+    }
+
+    fn on_click(&mut self, lx: f32, ly: f32) -> PanelAction {
+        if self.open_settings_btn.contains(lx, ly) {
+            self.outcome = WelcomeOutcome::OpenSettings;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        if self.start_btn.contains(lx, ly) {
+            self.outcome = WelcomeOutcome::Dismissed;
+            return PanelAction::Close(PanelOutcome::Closed);
+        }
+        PanelAction::None
+    }
+
+    fn on_key(&mut self, vk: u16) -> PanelAction {
+        const VK_TAB_CODE: u16 = 0x09;
+        const VK_SPACE_CODE: u16 = 0x20;
+        if vk == VK_ESCAPE.0 {
+            self.outcome = WelcomeOutcome::Dismissed;
+            PanelAction::Close(PanelOutcome::Closed)
+        } else if vk == VK_TAB_CODE {
+            self.focus_idx = 1 - self.focus_idx;
+            PanelAction::Redraw
+        } else if vk == VK_RETURN.0 || vk == VK_SPACE_CODE {
+            self.outcome = if self.focus_idx == 1 {
+                WelcomeOutcome::OpenSettings
+            } else {
+                WelcomeOutcome::Dismissed
+            };
+            PanelAction::Close(PanelOutcome::Closed)
+        } else {
+            PanelAction::None
+        }
+    }
+}
+
+/// Shows Mako's centered Liquid Glass first-run Welcome dialog.
+pub fn show_welcome_dialog(
+    monitor_rect: ScreenRect,
+    theme: &DockTheme,
+    dpi_scale: f32,
+    lang: Language,
+    spotlight_hotkey: String,
+    backdrop: GlassBackdropContext<'_>,
+) -> WelcomeOutcome {
+    let mut panel = WelcomePanel {
+        lang,
+        spotlight_hotkey,
+        open_settings_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+        start_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+        focus_idx: 0,
+        outcome: WelcomeOutcome::Dismissed,
+    };
+    let _ = run_glass_panel(
+        (monitor_rect.x, monitor_rect.y),
+        AnchorPlacement::Below,
+        true,
+        monitor_rect,
+        theme,
+        dpi_scale,
+        backdrop,
+        &[],
+        None,
+        &mut panel,
+        None,
+    );
+    panel.outcome
 }
 
 // ===========================================================================
