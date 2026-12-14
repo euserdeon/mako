@@ -108,6 +108,7 @@ pub(super) fn is_mako_class(class: &str) -> bool {
 /// it is on screen.
 pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRenderer) -> bool {
     let hwnd = HWND(raw as *mut c_void);
+    let asked_at = Instant::now();
     let monitor = monitor_bounds_for_hwnd(hwnd);
     let work = work_area_for_hwnd(hwnd);
     // A screen copy would have the overlay in: it must be off screen for the copy.
@@ -115,14 +116,15 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
         capture_log(&format!("launch: hwnd={raw:#x} not covered: another animation is on screen"));
         return false;
     }
+    // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
+    // would see the window at its final size, shown under the cover: what the glass saw there
+    // before fills that part, as when a window comes forward. It is cut while the screen copies.
+    let glass = super::ask_glass_patch(renderer, work);
     let Some(screen) = screen_crop_to_gpu(renderer.dcomp().device(), work) else {
         capture_log(&format!("launch: hwnd={raw:#x} not covered: no screen copy"));
         return false;
     };
-    // Under the Dock's glass the copy is left out (it has the Dock in it), and there the glass
-    // would see the window at its final size, shown under the cover: what the glass saw there
-    // before fills that part, as when a window comes forward.
-    let glass_patch = super::activation_glass_patch(renderer, work);
+    let glass_patch = glass.and_then(|asked| super::take_glass_patch(renderer, asked));
     let now = Instant::now();
     let presented = renderer.present_frame_zero_and_flush(ActiveAnimation {
         hwnd: raw,
@@ -158,9 +160,10 @@ pub(super) fn cover(raw: isize, launch: &PendingLaunch, renderer: &mut OverlayRe
     // SAFETY: Read-only visibility query.
     let late = unsafe { IsWindowVisible(hwnd) }.as_bool();
     capture_log(&format!(
-        "launch: app={} hwnd={raw:#x} asked before showing, covered{}{}",
+        "launch: app={} hwnd={raw:#x} asked before showing, covered{} in {} ms{}",
         launch.app_id,
         if presented.is_some() { "" } else { " NOT (frame zero failed)" },
+        asked_at.elapsed().as_millis(),
         if late { " (it was already showing)" } else { "" },
     ));
     presented.is_some()

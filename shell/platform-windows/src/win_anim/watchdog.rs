@@ -5,7 +5,8 @@
 //! The worker marks when it starts working on a wake-up and when it goes back to waiting.
 //! While it is working, a small thread checks on it. If one round of work runs past
 //! `STALL_AFTER`, that thread hides the overlay; the worker clears its animations if it ever
-//! comes back. While the worker waits, the thread is parked, so an idle desktop costs nothing.
+//! comes back. Once the worker has done nothing for a whole check, the thread is parked, so an
+//! idle desktop costs nothing; until then it looks on its own, and is not woken for every round.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -27,6 +28,10 @@ struct Shared {
     base: Instant,
     /// When the current round of work started (ms since `base`, plus one), or 0 while waiting.
     busy_since: AtomicU64,
+    /// Rounds started so far.
+    rounds: AtomicU64,
+    /// The watch thread is parked until a round starts.
+    parked: AtomicBool,
     overlay: AtomicIsize,
     fired: AtomicBool,
 }
@@ -41,6 +46,8 @@ impl Watchdog {
         let shared = Arc::new(Shared {
             base: Instant::now(),
             busy_since: AtomicU64::new(0),
+            rounds: AtomicU64::new(0),
+            parked: AtomicBool::new(false),
             overlay: AtomicIsize::new(overlay.0 as isize),
             fired: AtomicBool::new(false),
         });
@@ -57,7 +64,13 @@ impl Watchdog {
     pub(super) fn busy(&self) {
         let since = self.shared.base.elapsed().as_millis() as u64 + 1;
         self.shared.busy_since.store(since, Ordering::Release);
-        if let Some(t) = &self.thread {
+        // Before looking at `parked`, which the watch thread sets before it looks at `rounds`:
+        // one of the two sees the other.
+        self.shared.rounds.fetch_add(1, Ordering::SeqCst);
+        if self.shared.parked.load(Ordering::SeqCst)
+            && self.shared.parked.swap(false, Ordering::SeqCst)
+            && let Some(t) = &self.thread
+        {
             t.unpark();
         }
     }
@@ -85,24 +98,34 @@ impl Drop for Watchdog {
 
 fn watch(shared: &Shared) {
     let mut fired_for = 0u64;
+    let mut seen_rounds = None;
     loop {
         let overlay = shared.overlay.load(Ordering::Acquire);
         if overlay == 0 {
             return;
         }
         let since = shared.busy_since.load(Ordering::Acquire);
-        if since == 0 {
-            thread::park();
+        let rounds = shared.rounds.load(Ordering::SeqCst);
+        if since == 0 && seen_rounds == Some(rounds) {
+            // Nothing since the last check: parked until the worker's next round.
+            shared.parked.store(true, Ordering::SeqCst);
+            if shared.rounds.load(Ordering::SeqCst) == rounds {
+                thread::park();
+            }
+            shared.parked.store(false, Ordering::SeqCst);
             continue;
         }
+        seen_rounds = Some(rounds);
         let busy_for = (shared.base.elapsed().as_millis() as u64 + 1).saturating_sub(since);
-        if busy_for >= STALL_AFTER.as_millis() as u64 && since != fired_for {
+        if since != 0 && busy_for >= STALL_AFTER.as_millis() as u64 && since != fired_for {
             fired_for = since;
             // SAFETY: Posts a hide to the overlay window; does not wait for its (stuck) thread.
             let _ = unsafe { ShowWindowAsync(HWND(overlay as *mut c_void), SW_HIDE) };
             shared.fired.store(true, Ordering::Release);
             #[cfg(not(test))]
-            capture_log(&format!("genie: worker stuck for {busy_for} ms, overlay hidden"));
+            capture_log(&format!(
+                "genie: worker stuck for {busy_for} ms, overlay hidden"
+            ));
         }
         thread::park_timeout(CHECK_EVERY);
     }
@@ -127,5 +150,30 @@ mod tests {
         thread::sleep(CHECK_EVERY * 2);
         assert!(!dog.take_fired(), "the same stall is reported once");
         dog.idle();
+    }
+
+    #[test]
+    fn the_watch_sleeps_through_rounds_and_parks_once_they_stop() {
+        let dog = Watchdog::start(HWND(std::ptr::null_mut::<c_void>().wrapping_add(1)));
+        let parked = || dog.shared.parked.load(Ordering::SeqCst);
+        thread::sleep(CHECK_EVERY * 3);
+        assert!(parked(), "nothing to watch yet");
+
+        dog.busy();
+        dog.idle();
+        assert!(!parked(), "the first round wakes it");
+        let until = Instant::now() + CHECK_EVERY * 3;
+        while Instant::now() < until {
+            thread::sleep(Duration::from_millis(8));
+            assert!(
+                !parked(),
+                "between rounds it looks on its own: they need not wake it"
+            );
+            dog.busy();
+            dog.idle();
+        }
+        thread::sleep(CHECK_EVERY * 3);
+        assert!(parked(), "rounds stopped");
+        assert!(!dog.take_fired());
     }
 }

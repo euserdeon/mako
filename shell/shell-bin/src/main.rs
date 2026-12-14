@@ -449,6 +449,8 @@ mod windows_app {
             win: WindowId,
             icon: ScreenRect,
         },
+        /// The mouse went down on the icon `Activate` would be asked for.
+        PrepareActivate(WindowId),
         Activate {
             win: WindowId,
             trace: DockLaunchTrace,
@@ -833,6 +835,31 @@ mod windows_app {
             }
         }
 
+        /// The mouse went down on an icon: when its click would bring a window forward, what the
+        /// animation needs starts to arrive, and it starts right at the click.
+        fn prepare_click(&mut self, idx: usize) {
+            let Some(win) = self
+                .model
+                .items()
+                .get(idx)
+                .filter(|item| !Self::is_finder(item))
+                .and_then(|item| item.primary_window())
+            else {
+                return;
+            };
+            let win = self.window_here(idx, win);
+            if !self.tracker.is_window_minimized(win) && !is_active_window(win) {
+                self.prepare_activate(win);
+            }
+        }
+
+        fn prepare_activate(&mut self, win: WindowId) {
+            match &mut self.role {
+                DockRole::Main(main) => main.window_animator.prepare_dock_activate(win),
+                DockRole::Other(link) => link.ask(DockRequest::PrepareActivate(win)),
+            }
+        }
+
         fn close_window(&mut self, win: WindowId) {
             let tracker = self.tracker;
             match &mut self.role {
@@ -1040,6 +1067,7 @@ mod windows_app {
                         }
                     }
                     DockRequest::Minimize { win, icon } => self.minimize_into(win, icon),
+                    DockRequest::PrepareActivate(win) => self.prepare_activate(win),
                     DockRequest::Activate { win, trace } => {
                         if !self.try_activate(win, trace) {
                             tracker.focus_from_dock(win, trace);
@@ -2379,6 +2407,7 @@ mod windows_app {
                         self.ui.set_pressed(Some(idx));
                         self.wake_animation(window);
                         self.render_and_present(window);
+                        self.prepare_click(idx);
                     }
                 }
                 DockWindowEvent::LeftRelease => {

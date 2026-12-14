@@ -57,6 +57,8 @@ const SHADER_HLSL: &str = include_str!("shader.hlsl");
 const GRID_DIVS: usize = 64;
 const GRID_VERTS: usize = (GRID_DIVS + 1) * (GRID_DIVS + 1);
 const GRID_INDICES: usize = GRID_DIVS * GRID_DIVS * 6;
+/// Two triangles over the grid's corners, after the grid's own in the index buffer.
+const QUAD_INDICES: usize = 6;
 /// Keep swapchain warm for 60 s of active desktop usage so `Alt+F4` / `Win+Down` / Electron
 /// titlebars never hit cold-start flicker; disabling in Settings still frees VRAM immediately (B2).
 pub(crate) const IDLE_SURFACE_RELEASE_DELAY: Duration = Duration::from_secs(60);
@@ -517,7 +519,7 @@ impl GpuAnimPipeline {
                 verts.push([u, v]);
             }
         }
-        let mut indices = Vec::with_capacity(GRID_INDICES);
+        let mut indices = Vec::with_capacity(GRID_INDICES + QUAD_INDICES);
         let stride = (GRID_DIVS + 1) as u16;
         for iy in 0..GRID_DIVS as u16 {
             for ix in 0..GRID_DIVS as u16 {
@@ -528,6 +530,8 @@ impl GpuAnimPipeline {
                 indices.extend_from_slice(&[i0, i1, i2, i2, i1, i3]);
             }
         }
+        let (right, below) = (GRID_DIVS as u16, GRID_DIVS as u16 * stride);
+        indices.extend_from_slice(&[0, right, below, below, right, below + right]);
 
         let (mut mesh_vb, mut mesh_ib, mut cb) = (None, None, None);
         let (mut blend_premul, mut sampler, mut rasterizer) = (None, None, None);
@@ -764,7 +768,12 @@ impl GpuAnimPipeline {
                 context.Draw(4, 0);
             }
 
-            // Pass 2: 64x64 static mesh draw call for Apple Genie or Top-to-Bottom Scale.
+            if window_is_clear(anim.kind, progress) {
+                context.PSSetShaderResources(2, Some(&[None, None]));
+                context.OMSetRenderTargets(None, None);
+                return;
+            }
+            // Pass 2: the window. The Genie bends it on the 64x64 grid; the scales only place it.
             let stride = size_of::<[f32; 2]>() as u32;
             let offset = 0u32;
             context.IASetInputLayout(&self.input_layout);
@@ -788,12 +797,31 @@ impl GpuAnimPipeline {
                     anim.secondary_tex.as_ref().map(|t| t.srv.clone()),
                 ]),
             );
-            context.DrawIndexed(GRID_INDICES as u32, 0, 0);
+            let (count, first) = window_indices(anim.kind);
+            context.DrawIndexed(count as u32, first as u32, 0);
 
             context.PSSetShaderResources(0, Some(&[None, None, None, None]));
             context.OMSetRenderTargets(None, None);
         }
     }
+}
+
+/// The indices that draw the window of `kind`: how many, and the first one.
+fn window_indices(kind: AnimKind) -> (usize, usize) {
+    match kind {
+        AnimKind::GenieMinimize | AnimKind::GenieRestore => (GRID_INDICES, 0),
+        AnimKind::ScaleOpen
+        | AnimKind::ScaleClose
+        | AnimKind::ScaleMaximize
+        | AnimKind::ScaleUnmaximize
+        | AnimKind::ScaleActivate => (QUAD_INDICES, GRID_INDICES),
+    }
+}
+
+/// Whether the shader draws the window fully transparent at `progress`: the first frame of one
+/// that fades in, which is all there is while its overlay waits for it to show.
+fn window_is_clear(kind: AnimKind, progress: f32) -> bool {
+    matches!(kind, AnimKind::ScaleOpen | AnimKind::ScaleActivate) && progress <= 0.0
 }
 
 /// Manages the dedicated click-through DirectComposition overlay window and active animations.
@@ -2173,6 +2201,73 @@ mod tests {
             }
             context.Unmap(&staging, 0);
             out
+        }
+    }
+
+    /// A scale draws the window as one rectangle: where it is at its own size, at the start or
+    /// at the end, it is the capture pixel for pixel, and a window fading in starts with nothing.
+    #[test]
+    fn a_scale_shows_the_whole_window_pixel_for_pixel_at_its_own_size() {
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+
+        let overlay = ScreenRect::new(100, 200, 96, 80);
+        let window = ScreenRect::new(116, 220, 64, 40);
+        let pixel = |x: i32, y: i32| if (x + y) % 2 == 0 { 0xFFFF_FFFF } else { 0xFF10_2030 };
+        let pixels: Vec<u32> = (0..40).flat_map(|y| (0..64).map(move |x| pixel(x, y))).collect();
+        let now = Instant::now();
+        for (kind, progress, shown) in [
+            (AnimKind::ScaleOpen, 0.0, false),
+            (AnimKind::ScaleOpen, 1.0, true),
+            (AnimKind::ScaleClose, 0.0, true),
+            (AnimKind::ScaleActivate, 0.0, false),
+            (AnimKind::ScaleActivate, 1.0, true),
+            (AnimKind::ScaleMaximize, 0.0, true),
+        ] {
+            let anim = ActiveAnimation {
+                hwnd: 0x1234,
+                kind,
+                started: true,
+                started_at: now,
+                duration: kind.duration(),
+                monitor_bounds: overlay,
+                src_rect: window,
+                dst_rect: overlay,
+                primary_tex: test_texture(device, 64, 40, &pixels),
+                secondary_tex: None,
+                secondary_attached_at: None,
+                backdrop_tex: None,
+                backdrop_rect: ScreenRect::default(),
+                glass_patch: None,
+                activation: None,
+                on_restore: None,
+                restore_fired: true,
+                restore_signal: None,
+                restore_confirmed_at: None,
+                restore_confirmed_frames: 0,
+                restore_deadline: None,
+                provisional_close_until: None,
+                needs_close_cleanup: false,
+                hold: None,
+            };
+            let drawn = draw_offscreen(device, &context, &pipeline, overlay, &anim, progress, now);
+            for y in 0..overlay.height {
+                for x in 0..overlay.width {
+                    let (wx, wy) = (x + overlay.x - window.x, y + overlay.y - window.y);
+                    let inside = (0..64).contains(&wx) && (0..40).contains(&wy);
+                    let expected = if shown && inside { pixel(wx, wy) } else { 0 };
+                    assert_eq!(
+                        drawn[(y * overlay.width + x) as usize],
+                        expected,
+                        "{kind:?} at {progress}: pixel {wx},{wy} of the window"
+                    );
+                }
+            }
         }
     }
 

@@ -14,7 +14,7 @@ use windows::Graphics::SizeInt32;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_GENERATE_MIPS,
@@ -34,8 +34,8 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, ReleaseDC, SRCCOPY,
-    SelectObject,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -53,7 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
 
-use crate::dock_capture::{CaptureSource, CropLock};
+use crate::dock_capture::{CaptureSource, CropLock, DockCapture};
 use crate::dwm_capture::{
     WakeEvent, WallpaperCompositor, WallpaperGpuTexture, WallpaperLoader,
     create_immutable_bgra_srv,
@@ -219,6 +219,27 @@ impl PendingWgcSession {
         Self::start_for_item(winrt_device, &item, 2, wake)
     }
 
+    /// Follows the window, its newest frame there to take (`keep_newest`, `take_newest`).
+    pub(crate) fn follow_window(
+        winrt_device: &IDirect3DDevice,
+        hwnd: HWND,
+        wake: &Arc<WakeEvent>,
+    ) -> windows::core::Result<Self> {
+        Self::start_for_item(winrt_device, &create_capture_item_for_window(hwnd)?, 2, wake)
+    }
+
+    /// As `follow_window`, for all that the display `hwnd` is on shows.
+    pub(crate) fn follow_display_of(
+        winrt_device: &IDirect3DDevice,
+        hwnd: HWND,
+        wake: &Arc<WakeEvent>,
+    ) -> windows::core::Result<Self> {
+        // SAFETY: Read-only display lookup.
+        let display = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let item = create_capture_item(CREATE_FOR_MONITOR, display.0)?;
+        Self::start_for_item(winrt_device, &item, 2, wake)
+    }
+
     fn start_for_item(
         winrt_device: &IDirect3DDevice,
         item: &GraphicsCaptureItem,
@@ -276,16 +297,27 @@ impl PendingWgcSession {
     /// first frames after its window list changes show bare wallpaper where windows are. The
     /// newest early frame is kept, since a still screen sends no more.
     pub(crate) fn take_settled_frame(&self, settle: Duration) -> Option<Direct3D11CaptureFrame> {
+        self.keep_newest();
+        if self.started_at.elapsed() < settle {
+            return None;
+        }
+        self.held.borrow_mut().take()
+    }
+
+    /// Holds the newest frame and lets the ones before it go: their buffers are needed for the
+    /// next to arrive.
+    pub(crate) fn keep_newest(&self) {
         let mut held = self.held.borrow_mut();
         while let Some(frame) = self.try_take_frame() {
             if let Some(old) = held.replace(frame) {
                 let _ = old.Close();
             }
         }
-        if self.started_at.elapsed() < settle {
-            return None;
-        }
-        held.take()
+    }
+
+    /// The newest frame so far, if one came.
+    pub(crate) fn take_newest(&self) -> Option<Direct3D11CaptureFrame> {
+        self.take_settled_frame(Duration::ZERO)
     }
 }
 
@@ -588,14 +620,43 @@ pub(crate) fn rects_on_screen(hwnd: HWND) -> Option<(ScreenRect, ScreenRect)> {
 const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: GUID =
     GUID::from_u128(0x3628_e81b_3cac_4c60_b7f4_23ce_0e0c_3356);
 
-type CreateForWindowFn = unsafe extern "system" fn(
+/// Its methods that make an item, by vtable slot (`IUnknown` has slots 0..=2): of an `HWND` and
+/// of an `HMONITOR`.
+const CREATE_FOR_WINDOW: usize = 3;
+const CREATE_FOR_MONITOR: usize = 4;
+
+type CreateForHandleFn = unsafe extern "system" fn(
     this: *mut c_void,
-    window: HWND,
+    handle: *mut c_void,
     riid: *const GUID,
     result: *mut *mut c_void,
 ) -> HRESULT;
 
+/// Keeps the system's capture ready while it lives. Windows sets it up for the first window or
+/// display a process asks to capture and takes it down with the last, about 35 ms each time (2 ms
+/// while it is up). Nothing is captured through it, so holding it costs nothing; it holds even
+/// after its display goes.
+pub(crate) struct CaptureReady {
+    _item: GraphicsCaptureItem,
+}
+
+impl CaptureReady {
+    pub(crate) fn hold() -> windows::core::Result<Self> {
+        // SAFETY: The primary display, which is always there.
+        let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        create_capture_item(CREATE_FOR_MONITOR, primary.0).map(|item| Self { _item: item })
+    }
+}
+
 fn create_capture_item_for_window(hwnd: HWND) -> windows::core::Result<GraphicsCaptureItem> {
+    create_capture_item(CREATE_FOR_WINDOW, hwnd.0)
+}
+
+/// Calls the `IGraphicsCaptureItemInterop` method in vtable slot `create` for `handle`.
+fn create_capture_item(
+    create: usize,
+    handle: *mut c_void,
+) -> windows::core::Result<GraphicsCaptureItem> {
     let class_id = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureItem");
     // SAFETY: Standard WinRT activation factory query for `GraphicsCaptureItem`.
     let factory: IInspectable = unsafe { RoGetActivationFactory(&class_id)? };
@@ -605,12 +666,13 @@ fn create_capture_item_for_window(hwnd: HWND) -> windows::core::Result<GraphicsC
     if interop_raw.is_null() {
         return Err(E_FAIL.into());
     }
-    // SAFETY: `IGraphicsCaptureItemInterop` inherits `IUnknown` (slots 0..=2); slot 3 is `CreateForWindow`.
+    // SAFETY: Both creators have this signature (`create` is one of their slots), each with its own
+    // kind of handle, pointer-sized either way.
     let (hr, item_raw) = unsafe {
         let vtbl = *(interop_raw as *const *const *const c_void);
-        let create_fn: CreateForWindowFn = std::mem::transmute(*vtbl.add(3));
+        let create_fn: CreateForHandleFn = std::mem::transmute(*vtbl.add(create));
         let mut out: *mut c_void = std::ptr::null_mut();
-        let hr = create_fn(interop_raw, hwnd, &GraphicsCaptureItem::IID, &mut out);
+        let hr = create_fn(interop_raw, handle, &GraphicsCaptureItem::IID, &mut out);
         let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
             std::mem::transmute(*vtbl.add(2));
         release_fn(interop_raw);
@@ -800,7 +862,9 @@ pub(crate) fn copy_window_frame_to_gpu(
 }
 
 /// Copies what the screen shows in `rect` right now (as DWM composed it; windows excluded from
-/// capture, like the overlay, are left out) into an opaque texture.
+/// capture, like the overlay, are left out) into an opaque texture. Blocks for 15 to 25 ms, as
+/// GDI waits for DWM to compose the screen, and holds back other threads' window calls (and the
+/// start of a capture) meanwhile: start what else is to be waited for first, on this thread.
 pub(crate) fn screen_crop_to_gpu(device: &ID3D11Device, rect: ScreenRect) -> Option<GpuTexture> {
     if rect.width <= 0 || rect.height <= 0 {
         return None;
@@ -897,25 +961,108 @@ pub(crate) fn screen_crop_to_gpu(device: &ID3D11Device, rect: ScreenRect) -> Opt
     }
 }
 
-/// What the Dock's glass sees behind `rect` now (its capture, so without the Dock or the
-/// overlay), copied onto `device`. Subscribes to `source` for one crop and waits up to `wait`
-/// for it: a new crop is cut at once from the capture's last complete frame. `owner` receives
-/// the capture's frame message, which it ignores. `None` when it does not arrive in time or
-/// cannot be shared with `device`.
-pub(crate) fn glass_crop_to_gpu(
+/// The part of a display's frame (`PendingWgcSession::follow_display_of`) over `rect`, as
+/// `screen_crop_to_gpu` copies it, without leaving the GPU. `None` unless `rect` lies whole on
+/// the display, which is at `display` on screen.
+pub(crate) fn display_crop_to_gpu(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
+    frame: &Direct3D11CaptureFrame,
+    display: ScreenRect,
+    rect: ScreenRect,
+) -> Option<GpuTexture> {
+    let content = frame.ContentSize().ok()?;
+    if rect.is_empty()
+        || intersection(rect, display) != rect
+        || (content.Width, content.Height) != (display.width, display.height)
+    {
+        return None;
+    }
+    let access: IDirect3DDxgiInterfaceAccess = frame.Surface().ok()?.cast().ok()?;
+    // SAFETY: The frame's texture, alive as long as `frame`.
+    let source: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
+    let (w, h) = (rect.width as u32, rect.height as u32);
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let (left, top) = ((rect.x - display.x) as u32, (rect.y - display.y) as u32);
+    let part = D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right: left + w,
+        bottom: top + h,
+        back: 1,
+    };
+    let (mut tex, mut srv) = (None, None);
+    // SAFETY: Same-format copy of a part that lies inside the frame, into a texture of its size.
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+        let tex = tex?;
+        device.CreateShaderResourceView(&tex, None, Some(&mut srv)).ok()?;
+        context.CopySubresourceRegion(&tex, 0, 0, 0, 0, &source, 0, Some(&part));
+        Some(GpuTexture {
+            _texture: tex,
+            srv: srv?,
+            bytes: (w as usize) * (h as usize) * 4,
+        })
+    }
+}
+
+/// Whether the display at `display` is in HDR, where a capture in 8 bits has other colours than
+/// GDI's copy. `true` when Windows does not say.
+pub(crate) fn display_is_hdr(dxgi: &IDXGIDevice, display: ScreenRect) -> bool {
+    let colours = || {
+        // SAFETY: Read-only queries of the adapter's displays.
+        unsafe {
+            let adapter = dxgi.GetAdapter().ok()?;
+            (0..).map_while(|i| adapter.EnumOutputs(i).ok()).find_map(|output| {
+                let desc = output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()?;
+                let at = desc.DesktopCoordinates;
+                ((at.left, at.top) == (display.x, display.y)).then_some(desc.ColorSpace)
+            })
+        }
+    };
+    colours() != Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+}
+
+/// Asks for what the Dock's glass sees behind `rect` (its capture, so without the Dock or the
+/// overlay): a new crop is cut at once from the capture's last complete frame. `owner` receives
+/// the capture's frame message, which it ignores. `take_glass_crop` takes it.
+pub(crate) fn ask_glass_crop(
     source: &CaptureSource,
     owner: HWND,
     rect: ScreenRect,
-    wait: Duration,
-) -> Option<(GpuTexture, ScreenRect)> {
+) -> Option<DockCapture> {
     if rect.is_empty() {
         return None;
     }
     let client = source.subscribe(owner)?;
     client.set_suppress_notify(true);
     client.request(rect, (rect.width as u32, rect.height as u32));
+    Some(client)
+}
+
+/// The crop `client` asked for (`ask_glass_crop`), copied onto `device`, waiting up to `wait`
+/// for it. `None` when it does not arrive in time or cannot be shared with `device`.
+pub(crate) fn take_glass_crop(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    client: DockCapture,
+    wait: Duration,
+) -> Option<(GpuTexture, ScreenRect)> {
     let deadline = Instant::now() + wait;
     let frame = loop {
         if let Some(Some(frame)) = client.with_frame(false, |frame| frame.cloned()) {
@@ -1044,7 +1191,7 @@ pub(crate) fn monitor_bounds_for_hwnd(hwnd: HWND) -> ScreenRect {
 }
 
 /// Each display's bounds, as `monitor_bounds_for_hwnd` gives them.
-fn display_rects() -> Vec<ScreenRect> {
+pub(super) fn display_rects() -> Vec<ScreenRect> {
     crate::dpi::all_monitors_metrics()
         .iter()
         .map(|monitor| monitor.metrics.screen_rect)
