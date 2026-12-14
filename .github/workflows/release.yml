@@ -46,7 +46,7 @@ jobs:
           .\scripts\package-release.ps1 -Version $tag -StaticCrt
 
       - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mako-windows-x64
           path: |
