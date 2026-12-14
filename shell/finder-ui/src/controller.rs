@@ -312,6 +312,7 @@ pub struct FinderController {
     resize_drag: Option<ResizeDrag>,
     marquee_drag: Option<MarqueeDrag>,
     pending_scroll_restore: Option<f32>,
+    pending_selection_restore: Option<Vec<PathBuf>>,
     viewport_width: f32,
     viewport_height: f32,
     dpi_scale: f32,
@@ -342,6 +343,7 @@ impl FinderController {
             resize_drag: None,
             marquee_drag: None,
             pending_scroll_restore: None,
+            pending_selection_restore: None,
             viewport_width: width,
             viewport_height: height,
             dpi_scale,
@@ -1049,6 +1051,8 @@ impl FinderController {
                 if idx < self.model.tabs.len() && idx != self.model.active_tab =>
             {
                 self.model.active_tab = idx;
+                self.pending_scroll_restore = None;
+                self.pending_selection_restore = None;
                 self.content_scroll.jump_to(0.0);
                 self.recompute_layout();
                 self.snap_sidebar_physics();
@@ -1898,6 +1902,8 @@ impl FinderController {
                 KeyCode::Tab => {
                     if self.model.tabs.len() > 1 {
                         self.model.active_tab = (self.model.active_tab + 1) % self.model.tabs.len();
+                        self.pending_scroll_restore = None;
+                        self.pending_selection_restore = None;
                         self.recompute_layout();
                         self.mark_dirty(DirtyRegion::FULL);
                     }
@@ -2092,13 +2098,86 @@ impl FinderController {
         }
     }
 
-    /// Applies any scroll position saved in Back/Forward history once the target location finishes loading.
+    /// Applies any saved scroll position and selection once the active tab finishes loading.
     pub fn apply_pending_scroll_restore(&mut self) {
+        let active_id = self.model.active_tab().id;
+        self.apply_pending_restore_for_tab(active_id);
+    }
+
+    /// Applies any saved scroll position and path-based selection when `tab_id` finishes loading.
+    ///
+    /// Ignores background tab completions so they cannot consume the active tab's pending restore.
+    pub fn apply_pending_restore_for_tab(&mut self, tab_id: u64) {
+        if self.model.active_tab().id != tab_id {
+            return;
+        }
+        if let Some(saved_paths) = self.pending_selection_restore.take()
+            && self.model.rename.is_none()
+            && self.model.config.view_mode != ViewMode::Columns
+        {
+            let tab = self.model.active_tab_mut();
+            let indices: Vec<usize> = tab
+                .visible_indices
+                .iter()
+                .enumerate()
+                .filter_map(|(vis_i, &entry_i)| {
+                    saved_paths
+                        .contains(&tab.entries[entry_i].path)
+                        .then_some(vis_i)
+                })
+                .collect();
+            if !indices.is_empty() {
+                tab.selection.set_indices(indices);
+            } else {
+                tab.selection.clear();
+            }
+        }
         if let Some(scroll_y) = self.pending_scroll_restore.take() {
             self.recompute_layout();
             self.content_scroll.jump_to(scroll_y);
             self.recompute_layout();
         }
+    }
+
+    /// Remaps any pending selection paths after a rename/batch-rename mutation so the renamed
+    /// items remain selected once the in-place reload completes.
+    pub fn remap_pending_selection(&mut self, renamed_pairs: &[(PathBuf, PathBuf)]) {
+        if renamed_pairs.is_empty() {
+            return;
+        }
+        if let Some(ref mut saved) = self.pending_selection_restore {
+            for path in saved.iter_mut() {
+                if let Some((_, to)) = renamed_pairs.iter().find(|(from, _)| from == path) {
+                    *path = to.clone();
+                }
+            }
+        }
+    }
+
+    /// Scrolls the content viewport just enough to keep `vis_idx` visible (e.g. when starting
+    /// inline rename on a newly created folder), without jumping if it is already in view.
+    pub fn ensure_entry_visible(&mut self, vis_idx: usize) {
+        match self.model.config.view_mode {
+            ViewMode::List => {
+                let y0 = (vis_idx as f32) * self.layout.row_height;
+                self.content_scroll.ensure_visible(
+                    y0,
+                    y0 + self.layout.row_height + 4.0,
+                    self.layout.content_viewport.height,
+                );
+            }
+            ViewMode::Icons => {
+                let row = vis_idx / self.layout.icon_grid_cols.max(1);
+                let y0 = (row as f32) * self.layout.icon_cell_height;
+                self.content_scroll.ensure_visible(
+                    y0,
+                    y0 + self.layout.icon_cell_height + 12.0,
+                    self.layout.content_viewport.height,
+                );
+            }
+            ViewMode::Columns => return,
+        }
+        self.recompute_layout();
     }
 
     pub fn open_go_to_folder(&mut self, effects: &mut Vec<FinderEffect>) {
@@ -2250,6 +2329,7 @@ impl FinderController {
         let tab_id = tab.id;
         if changed || tab.is_loading {
             self.pending_scroll_restore = None;
+            self.pending_selection_restore = None;
             if is_network {
                 let target_name = net_label.unwrap_or_else(|| loc.title());
                 self.model.active_tab_mut().loading_message =
@@ -2278,6 +2358,7 @@ impl FinderController {
         let cur_scroll = self.content_scroll.offset();
         if let Some((prev, saved_scroll)) = self.model.active_tab_mut().go_back_with_scroll(cur_scroll) {
             self.pending_scroll_restore = Some(saved_scroll);
+            self.pending_selection_restore = None;
             self.content_scroll.jump_to(0.0);
             self.miller_scroll_x.jump_to(0.0);
             effects.push(FinderEffect::LoadLocation {
@@ -2294,6 +2375,7 @@ impl FinderController {
         let cur_scroll = self.content_scroll.offset();
         if let Some((next, saved_scroll)) = self.model.active_tab_mut().go_forward_with_scroll(cur_scroll) {
             self.pending_scroll_restore = Some(saved_scroll);
+            self.pending_selection_restore = None;
             self.content_scroll.jump_to(0.0);
             self.miller_scroll_x.jump_to(0.0);
             effects.push(FinderEffect::LoadLocation {
@@ -2330,29 +2412,49 @@ impl FinderController {
                 .drive_for_path(p)
                 .map(|d| d.display_name.clone())
         });
+        // Preserve scroll offset and selected paths across in-place reloads (Duplicate,
+        // CreateFolder, Rename, directory watcher updates, F5). Do not overwrite an already-
+        // pending restore when back-to-back reloads fire (e.g. MutationDone + DirectoryChanged).
+        if self.pending_scroll_restore.is_none() {
+            self.pending_scroll_restore = Some(self.content_scroll.target());
+        }
+        if self.pending_selection_restore.is_none()
+            && self.model.config.view_mode != ViewMode::Columns
+        {
+            let selected = self.selected_paths_for_active_view();
+            if !selected.is_empty() {
+                self.pending_selection_restore = Some(selected);
+            }
+        }
+        let in_place_refresh = !is_network
+            && !self.model.active_tab().entries.is_empty()
+            && self.model.active_tab().load_error.is_none();
+
         let tab = self.model.active_tab_mut();
         let tab_id = tab.id;
         let location = tab.location.clone();
-        tab.is_loading = true;
         tab.load_error = None;
-        tab.status_notice = None;
-        tab.entries.clear();
-        tab.visible_indices.clear();
-        tab.loading_message = Some(if is_network {
-            fill(
-                finder_strings().connecting_to,
-                &[&net_label.unwrap_or_else(|| loc.title())],
-            )
-        } else {
-            fill(finder_strings().loading_place, &[&loc.title()])
-        });
-        if is_network && let Some(dir) = location.as_dir_path() {
-            self.model
-                .set_drive_state(dir, DriveConnectionState::Connecting);
+        if !in_place_refresh {
+            tab.is_loading = true;
+            tab.status_notice = None;
+            tab.entries.clear();
+            tab.visible_indices.clear();
+            tab.loading_message = Some(if is_network {
+                fill(
+                    finder_strings().connecting_to,
+                    &[&net_label.unwrap_or_else(|| loc.title())],
+                )
+            } else {
+                fill(finder_strings().loading_place, &[&loc.title()])
+            });
+            if is_network && let Some(dir) = location.as_dir_path() {
+                self.model
+                    .set_drive_state(dir, DriveConnectionState::Connecting);
+            }
+            self.recompute_layout();
+            self.mark_dirty(DirtyRegion::FULL);
         }
         effects.push(FinderEffect::LoadLocation { tab_id, location });
-        self.recompute_layout();
-        self.mark_dirty(DirtyRegion::FULL);
     }
 
     pub fn switch_view_mode(&mut self, mode: ViewMode, effects: &mut Vec<FinderEffect>) {
@@ -3565,5 +3667,92 @@ mod tests {
         assert!(ctrl.model.is_pinned_favorite(std::path::Path::new(r"C:\Projects")));
         assert!(ctrl.model.unpin_favorite(std::path::Path::new(r"C:\Projects")));
         assert!(!ctrl.model.is_pinned_favorite(std::path::Path::new(r"C:\Projects")));
+    }
+
+    #[test]
+    fn in_place_reload_preserves_scroll_and_selection_without_jumping_to_top() {
+        let mut model = FinderModel::new(
+            FinderConfig::default(),
+            TagStore::new(),
+            FinderLocation::Directory(PathBuf::from(r"C:\Users\Deon\BigFolder")),
+            0,
+        );
+        let mut entries: Vec<FileEntry> = (0..60)
+            .map(|i| {
+                let name = format!("file_{i:02}.txt");
+                let path = PathBuf::from(format!(r"C:\Users\Deon\BigFolder\{name}"));
+                FileEntry::from_raw(
+                    FsEntryRaw {
+                        name,
+                        path,
+                        is_dir: false,
+                        is_hidden: false,
+                        is_system: false,
+                        is_symlink: false,
+                        size_bytes: 1024,
+                        modified_unix_secs: 1_700_000_000 + i as i64,
+                        created_unix_secs: 1_700_000_000,
+                        extension: "txt".to_string(),
+                    },
+                    Vec::new(),
+                )
+            })
+            .collect();
+        model
+            .active_tab_mut()
+            .set_entries(entries.clone(), SortColumn::Name, SortOrder::Asc, true, None);
+
+        let mut ctrl = FinderController::new(model, 960.0, 520.0, 1.0);
+        ctrl.content_scroll.jump_to(420.0);
+        ctrl.recompute_layout();
+        assert!((ctrl.content_scroll.offset() - 420.0).abs() < 0.5);
+
+        // Select file_35.txt
+        ctrl.model.active_tab_mut().selection.select_only(35);
+        let active_id = ctrl.model.active_tab().id;
+
+        // First reload (e.g. MutationDone after Duplicate) keeps entries on screen, stays idle,
+        // and does not clamp scroll to 0.
+        let mut eff1 = Vec::new();
+        ctrl.reload_active_tab(&mut eff1);
+        assert!(eff1.iter().any(|e| matches!(e, FinderEffect::LoadLocation { .. })));
+        assert!(!ctrl.model.active_tab().entries.is_empty());
+        assert!(!ctrl.is_animating(), "in-place refresh must keep 0% GPU at idle");
+        assert!((ctrl.content_scroll.offset() - 420.0).abs() < 0.5);
+
+        // Back-to-back reload (e.g. Win32DirWatcher DirectoryChanged) preserves the saved scroll.
+        let mut eff2 = Vec::new();
+        ctrl.reload_active_tab(&mut eff2);
+
+        // New item inserted BEFORE file_35.txt (shifting indices) and load completes.
+        entries.push(FileEntry::from_raw(
+            FsEntryRaw {
+                name: "file_00 copy.txt".to_string(),
+                path: PathBuf::from(r"C:\Users\Deon\BigFolder\file_00 copy.txt"),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+                is_symlink: false,
+                size_bytes: 1024,
+                modified_unix_secs: 1_700_000_999,
+                created_unix_secs: 1_700_000_999,
+                extension: "txt".to_string(),
+            },
+            Vec::new(),
+        ));
+        ctrl.model
+            .active_tab_mut()
+            .set_entries(entries, SortColumn::Name, SortOrder::Asc, true, None);
+        ctrl.recompute_layout();
+        ctrl.apply_pending_restore_for_tab(active_id);
+
+        // Scroll stays at 420.0 (never jumped to 0) and file_35.txt remains selected despite index shift.
+        assert!((ctrl.content_scroll.offset() - 420.0).abs() < 0.5);
+        assert!(!ctrl.is_animating());
+        let selected = ctrl.selected_paths_for_active_view();
+        assert_eq!(
+            selected,
+            vec![PathBuf::from(r"C:\Users\Deon\BigFolder\file_35.txt")]
+        );
     }
 }

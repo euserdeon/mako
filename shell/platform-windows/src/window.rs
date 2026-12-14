@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
     WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -1175,6 +1175,12 @@ impl LayeredDockWindow {
 
     pub fn queue_top_bar_modal(&mut self) {
         self.pending_top_bar_modal = true;
+        // Wake `GetMessageW` immediately when queued before or outside a user input event
+        // (for example `--welcome` / first-run onboarding at startup).
+        if !self.hwnd.is_invalid() {
+            // SAFETY: Thread-safe no-op wakeup posted to our own Dock HWND.
+            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+        }
     }
 
     /// Closes the top-bar panel or menu open now, if there is one, as a click anywhere else

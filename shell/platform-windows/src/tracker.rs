@@ -1004,6 +1004,11 @@ fn window_sync_loop(
         if flags == 0 {
             continue;
         }
+        // Re-hide a re-shown Windows taskbar immediately before the 16 ms structural debounce so
+        // it never flashes or lingers above the Mako Dock.
+        if (flags & FLAG_TASKBAR) != 0 {
+            taskbar_enforce.enforce_hidden_if_unfocused();
+        }
 
         // Interruptible debounce coalescing heavy window-open/move/title-churn bursts.
         let mut deadline = Instant::now()
@@ -1190,6 +1195,9 @@ unsafe extern "system" fn win_event_proc(
     // Ignore floating toolwindows/popups on CREATE/DESTROY/SHOW/HIDE/NAMECHANGE.
     // NEVER filter `is_system_ev` because Desktop (`WorkerW`) carries `WS_EX_TOOLWINDOW` on Win11.
     let mut flag = event_flags(event);
+    if event == EVENT_SYSTEM_FOREGROUND && is_taskbar(hwnd) {
+        flag |= FLAG_TASKBAR;
+    }
     if !is_system_ev && !hwnd.is_invalid() {
         // SAFETY: Read-only extended style query on a WinEvent HWND.
         let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;

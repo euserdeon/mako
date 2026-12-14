@@ -366,6 +366,8 @@ catalog! {
         wallpaper_light_row,
         wallpaper_dark_row,
         wallpaper_not_set,
+        // Sidebar user profile card.
+        local_account,
     }
 }
 

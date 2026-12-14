@@ -304,6 +304,7 @@ mod windows_finder {
             tab_id: u64,
             generation: u64,
             location: FinderLocation,
+            had_entries: bool,
             free_bytes: Option<u64>,
             error: Option<String>,
         },
@@ -636,6 +637,7 @@ mod windows_finder {
                                             tab_id,
                                             generation,
                                             location,
+                                            had_entries: !is_first,
                                             free_bytes,
                                             error,
                                         });
@@ -2165,6 +2167,7 @@ mod windows_finder {
                         tab_id,
                         generation,
                         location,
+                        had_entries,
                         free_bytes,
                         error,
                     } => {
@@ -2187,6 +2190,7 @@ mod windows_finder {
                         let sc = self.controller.model.config.sort_column;
                         let so = self.controller.model.config.sort_order;
                         let ff = self.controller.model.config.folders_first;
+                        let mut renamed_vis_idx = None;
                         if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
                             && tab.location == location
                         {
@@ -2197,7 +2201,12 @@ mod windows_finder {
                                 tab.visible_indices.clear();
                                 tab.load_error = Some(friendly_location_error(&location, &err_msg));
                             } else {
-                                if streamed_tab_needs_sort.is_some_and(|(id, _)| id == tab_id) {
+                                if !had_entries {
+                                    tab.entries.clear();
+                                    tab.visible_indices.clear();
+                                    tab.selection.clear();
+                                    streamed_tab_needs_sort = None;
+                                } else if streamed_tab_needs_sort.is_some_and(|(id, _)| id == tab_id) {
                                     tab.append_entries_chunk(Vec::new(), sc, so, ff, false);
                                     streamed_tab_needs_sort = None;
                                 }
@@ -2210,11 +2219,17 @@ mod windows_finder {
                                 {
                                     tab.selection.select_only(vis_idx);
                                     self.controller.start_inline_rename();
+                                    renamed_vis_idx = Some(vis_idx);
                                 }
                             }
                         }
                         self.controller.recompute_layout();
-                        self.controller.apply_pending_scroll_restore();
+                        self.controller.apply_pending_restore_for_tab(tab_id);
+                        if let Some(vis_idx) = renamed_vis_idx
+                            && self.controller.model.active_tab().id == tab_id
+                        {
+                            self.controller.ensure_entry_visible(vis_idx);
+                        }
                         self.controller.mark_dirty(DirtyRegion::FULL);
                         self.sync_watcher();
                         self.ensure_animation_timer(window);
@@ -2263,6 +2278,7 @@ mod windows_finder {
                                 })
                                 .collect()
                         };
+                        let mut renamed_vis_idx = None;
                         if let Some(tab) = self.controller.model.tabs.iter_mut().find(|t| t.id == tab_id)
                             && tab.location == location
                         {
@@ -2282,11 +2298,17 @@ mod windows_finder {
                                 {
                                     tab.selection.select_only(vis_idx);
                                     self.controller.start_inline_rename();
+                                    renamed_vis_idx = Some(vis_idx);
                                 }
                             }
                         }
                         self.controller.recompute_layout();
-                        self.controller.apply_pending_scroll_restore();
+                        self.controller.apply_pending_restore_for_tab(tab_id);
+                        if let Some(vis_idx) = renamed_vis_idx
+                            && self.controller.model.active_tab().id == tab_id
+                        {
+                            self.controller.ensure_entry_visible(vis_idx);
+                        }
                         self.controller.mark_dirty(DirtyRegion::FULL);
                         self.sync_watcher();
                         self.ensure_animation_timer(window);
@@ -2352,6 +2374,7 @@ mod windows_finder {
                             self.controller.mark_dirty(DirtyRegion::STATUS);
                         } else {
                             self.controller.reload_active_tab(&mut reload_effects);
+                            self.controller.remap_pending_selection(&renamed_pairs);
                             if let Some(msg) = status_notice {
                                 self.controller.model.active_tab_mut().status_notice = Some(msg);
                                 self.controller.mark_dirty(DirtyRegion::STATUS);

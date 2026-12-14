@@ -58,8 +58,9 @@ pub use menu_bar::{
     MenuBarConfig, MenuBarEventMode, NetworkKind, NetworkStatus, NowPlayingPill, PowerMode,
     SpotlightHotkey, SpotlightItem, SpotlightItemKind, TopBarItemId, TopBarMenuKind,
     TopBarSystemItem,
-    TrayDisplayMode, TrayIconEntry, WifiNetwork, evaluate_calculator_expr, format_calendar_heading,
-    format_menu_bar_clock, format_now_playing_pill, format_remaining_time, fuzzy_score,
+    TrayDisplayMode, TrayIconEntry, WifiNetwork, evaluate_calculator_expr, fold_latin_lower,
+    format_calendar_heading, format_menu_bar_clock, format_now_playing_pill, format_remaining_time,
+    fuzzy_score,
     is_builtin_windows_tray_exe, is_builtin_windows_tray_item, normalize_tray_pin_key,
     sanitize_tray_tooltip, select_pinned_tray_items,
 };

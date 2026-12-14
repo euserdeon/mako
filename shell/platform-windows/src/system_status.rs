@@ -18,11 +18,12 @@ use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use shell_core::calendar::calendar_strings;
 use shell_core::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryStatus, ControlCenterState, IconBitmap,
     Language, MediaPlaybackState, NetworkKind, NetworkStatus, PinnedApp, PowerMode, ScreenRect,
     SpotlightItem, SpotlightItemKind, WifiNetwork, WindowId, WindowInfo, display_name_from_exe,
-    normalize_app_id, should_show_in_dock, ui_strings,
+    fold_latin_lower, normalize_app_id, should_show_in_dock, ui_strings,
 };
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Foundation::TypedEventHandler;
@@ -91,7 +92,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
     VK_MEDIA_PREV_TRACK, VK_MENU, VK_N, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
+    KNOWN_FOLDER_FLAG, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
@@ -99,7 +103,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
     WS_CAPTION, WS_THICKFRAME,
 };
-use windows::core::{BOOL, GUID, PCWSTR, w};
+use windows::core::{BOOL, GUID, Interface, PCWSTR, w};
 
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::tracker::to_wide_null;
@@ -2310,18 +2314,53 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
 // Spotlight Universal Search Index (Apps, User Folders, Recent Files)
 // ---------------------------------------------------------------------------
 
+/// `PKEY_AppUserModel_ID` (`{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5`) for `FOLDERID_AppsFolder`.
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C_2855_9F79_4B39_A8D0_E1D4_2DE1_D5F3),
+    pid: 5,
+};
+
+fn localized_pinned_title(pin: &PinnedApp, lang: Language) -> String {
+    let lower_exec = pin.exec.to_ascii_lowercase();
+    if lower_exec.ends_with("mako-calendar.exe") {
+        calendar_strings(lang).calendar.to_string()
+    } else if lower_exec.ends_with("mako-settings.exe") {
+        ui_strings(lang).search_settings_category.to_string()
+    } else {
+        pin.name.clone()
+    }
+}
+
+fn normalized_app_title_key(title: &str) -> String {
+    fold_latin_lower(title.trim())
+}
+
 pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<SpotlightItem> {
     let s = ui_strings(lang);
-    let mut items: Vec<SpotlightItem> = Vec::with_capacity(128);
+    let mut items: Vec<SpotlightItem> = Vec::with_capacity(256);
     let mut seen_titles: HashSet<String> = HashSet::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
 
-    // 1. Pinned Dock apps first (fast & always relevant).
+    // 1. Pinned Dock apps first (fast & always relevant, with localized Mako companion names).
     for pin in pinned {
-        let key = pin.name.to_ascii_lowercase();
-        if seen_titles.insert(key) {
+        let title = localized_pinned_title(pin, lang);
+        let key = normalized_app_title_key(&title);
+        let raw_key = normalized_app_title_key(&pin.name);
+        let target_key = pin
+            .exec
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&pin.exec)
+            .to_ascii_lowercase();
+        let inserted = seen_titles.insert(key);
+        if raw_key != normalized_app_title_key(&title) {
+            seen_titles.insert(raw_key);
+        }
+        seen_targets.insert(target_key);
+        if inserted {
             items.push(SpotlightItem {
                 kind: SpotlightItemKind::App,
-                title: pin.name.clone(),
+                title,
                 subtitle: s.search_apps.to_string(),
                 target: pin.exec.clone(),
             });
@@ -2363,6 +2402,22 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
         collect_shortcuts(&root, 0, &mut seen_titles, &mut items, s.search_apps, 260);
     }
 
+    // 3b. Installed Windows 11 MSIX / UWP & system apps from `shell:AppsFolder` (Calculator,
+    //     Paint, Notepad, Photos, Snipping Tool, Microsoft Store, Terminal, Settings, etc.).
+    collect_apps_folder_entries(&mut seen_titles, &mut seen_targets, &mut items, s.search_apps, 460);
+
+    // 3c. Guarantee Windows Calculator is always searchable even if AppsFolder was unavailable.
+    let calc_key = normalized_app_title_key(s.search_calculator);
+    if !seen_titles.contains(&calc_key) && !seen_titles.contains("calculator") {
+        seen_titles.insert(calc_key);
+        items.push(SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: s.search_calculator.to_string(),
+            subtitle: s.search_apps.to_string(),
+            target: "calc.exe".to_string(),
+        });
+    }
+
     // 4. Recent files (`%APPDATA%\Microsoft\Windows\Recent`).
     if let Ok(ad) = std::env::var("APPDATA") {
         let recent_dir = PathBuf::from(ad).join(r"Microsoft\Windows\Recent");
@@ -2398,6 +2453,96 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
     items
 }
 
+/// Enumerates Windows' virtual `FOLDERID_AppsFolder` (`shell:AppsFolder`) to index modern
+/// UWP/MSIX apps (Calculator, Paint, Photos, Store, etc.) with their localized display names.
+fn collect_apps_folder_entries(
+    seen_titles: &mut HashSet<String>,
+    seen_targets: &mut HashSet<String>,
+    out: &mut Vec<SpotlightItem>,
+    subtitle: &str,
+    max_total: usize,
+) {
+    if out.len() >= max_total {
+        return;
+    }
+    // SAFETY: Standard read-only Shell Item enumeration of `FOLDERID_AppsFolder` on the background
+    // worker thread (COM is already initialized via `CoInitializeEx`).
+    let folder: IShellItem = match unsafe {
+        SHGetKnownFolderItem(&FOLDERID_AppsFolder, KNOWN_FOLDER_FLAG(0), None)
+    } {
+        Ok(item) => item,
+        Err(_) => return,
+    };
+    let enumerator: IEnumShellItems = match unsafe { folder.BindToHandler(None, &BHID_EnumItems) } {
+        Ok(en) => en,
+        Err(_) => return,
+    };
+
+    loop {
+        if out.len() >= max_total {
+            break;
+        }
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        // SAFETY: `batch` has capacity 1 and `fetched` receives the actual count (0 or 1).
+        let hr = unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = batch[0].take() else {
+            break;
+        };
+        let Ok(item2) = item.cast::<IShellItem2>() else {
+            continue;
+        };
+        // SAFETY: `GetDisplayName` returns a `CoTaskMem`-allocated `PWSTR` freed via `CoTaskMemFree`.
+        let name = match unsafe { item2.GetDisplayName(SIGDN_NORMALDISPLAY) } {
+            Ok(pwstr) => {
+                let text = unsafe { pwstr.to_string() }.unwrap_or_default();
+                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0.cast())) };
+                text
+            }
+            Err(_) => continue,
+        };
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = normalized_app_title_key(trimmed);
+        if lower.contains("uninstall") || lower.contains("desinstalar") || lower.contains("readme") {
+            continue;
+        }
+        // SAFETY: `GetString` returns a `CoTaskMem`-allocated AUMID `PWSTR`.
+        let aumid = match unsafe { item2.GetString(&PKEY_APP_USER_MODEL_ID) } {
+            Ok(pwstr) => {
+                let text = unsafe { pwstr.to_string() }.unwrap_or_default();
+                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0.cast())) };
+                text
+            }
+            Err(_) => continue,
+        };
+        let aumid_trimmed = aumid.trim();
+        if aumid_trimmed.is_empty() {
+            continue;
+        }
+        let target_key = aumid_trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(aumid_trimmed)
+            .to_ascii_lowercase();
+        if seen_targets.contains(&target_key) || !seen_titles.insert(lower) {
+            continue;
+        }
+        seen_targets.insert(target_key);
+        out.push(SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: trimmed.to_string(),
+            subtitle: subtitle.to_string(),
+            target: format!(r"shell:AppsFolder\{aumid_trimmed}"),
+        });
+    }
+}
+
 fn collect_shortcuts(
     dir: &Path,
     depth: u32,
@@ -2425,7 +2570,7 @@ fn collect_shortcuts(
             .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
             && let Some(stem) = path.file_stem().and_then(|n| n.to_str())
         {
-            let lower = stem.to_ascii_lowercase();
+            let lower = normalized_app_title_key(stem);
             if lower.contains("uninstall") || lower.contains("desinstalar") || lower.contains("readme")
             {
                 continue;

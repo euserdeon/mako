@@ -29,6 +29,7 @@ use super::layout::{
     PopupRow, SidebarRow, SliderId, SliderRow, StatusRow, TileChoice, ToggleRow,
 };
 use super::search::SearchEntry;
+use super::user_profile::UserProfileView;
 
 /// Live state of the sidebar search capsule and filtered result list.
 #[derive(Default)]
@@ -76,6 +77,8 @@ pub(super) struct View {
     pub general: GeneralState,
     /// Desktop wallpaper preview thumbnail & chosen filenames (Settings → Wallpaper).
     pub wallpaper: WallpaperView,
+    /// Signed-in Windows user name, optional email, and circular account picture.
+    pub user_profile: UserProfileView,
     /// How bright the wallpaper behind the sidebar is (0..=1), once known.
     pub backdrop_luma: Option<f32>,
 }
@@ -288,7 +291,7 @@ impl Scene {
             self.draw_search_results(canvas, layout, view, palette, s);
             return;
         }
-        self.draw_profile(canvas, layout, palette, s);
+        self.draw_profile(canvas, layout, view, palette, s);
         let visible = |row: &&SidebarRow| row.rect.bottom() <= layout.sidebar.bottom() - 4.0 * s;
         let motion = view.sidebar;
         let selection_y = motion.selection_y.or_else(|| {
@@ -538,16 +541,28 @@ impl Scene {
         &mut self,
         canvas: &mut Canvas<'_>,
         layout: &Layout,
+        view: &View,
         palette: &Palette,
         s: f32,
     ) {
-        self.draw_avatar(canvas, layout.avatar, s);
+        self.draw_avatar(canvas, layout.avatar, &view.user_profile, palette, s);
         if layout.compact {
             return;
         }
+        let display_name = if view.user_profile.name.is_empty() {
+            "Mako"
+        } else {
+            view.user_profile.name.as_str()
+        };
+        let subtitle = view
+            .user_profile
+            .email
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .unwrap_or(self.strings.local_account);
         self.text.draw_text_in_rect(
             canvas,
-            "Mako",
+            display_name,
             layout.profile_name,
             FontFace::Semibold,
             (14.0 * s).round(),
@@ -555,7 +570,7 @@ impl Scene {
         );
         self.text.draw_text_in_rect(
             canvas,
-            "Mako Shell",
+            subtitle,
             layout.profile_subtitle,
             FontFace::Regular,
             (12.0 * s).round(),
@@ -563,9 +578,27 @@ impl Scene {
         );
     }
 
-    fn draw_avatar(&mut self, canvas: &mut Canvas<'_>, rect: RectF, s: f32) {
+    fn draw_avatar(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: RectF,
+        profile: &UserProfileView,
+        palette: &Palette,
+        s: f32,
+    ) {
         let (cx, cy) = (rect.center_x(), rect.center_y());
         let radius = rect.width * 0.5;
+        if let Some(photo) = profile.avatar.as_ref().filter(|b| !b.bgra_premul.is_empty()) {
+            blit_circular_avatar(canvas, photo, rect);
+            // Crisp 1px Liquid Glass rim around the circular account picture.
+            canvas.stroke_rounded_rect_specular(
+                rect,
+                radius,
+                palette.search_rim,
+                palette.search_rim_low,
+            );
+            return;
+        }
         canvas.fill_circle(cx, cy, radius, 0xFF_13243C);
         canvas.fill_circle(cx - 1.6 * s, cy - 1.8 * s, radius * 0.82, 0xFF_294A73);
         canvas.fill_circle(cx - 3.0 * s, cy - 3.3 * s, radius * 0.58, 0xFF_4D7DB4);
@@ -576,9 +609,10 @@ impl Scene {
             radius * 0.14,
             0x44_FFFFFF,
         );
+        let initial = profile.initial();
         self.text.draw_text_centered(
             canvas,
-            "M",
+            &initial,
             RectF::new(rect.x, rect.y - 0.5 * s, rect.width, rect.height),
             FontFace::Semibold,
             (15.0 * s).round(),
@@ -1920,6 +1954,99 @@ fn draw_desktop(canvas: &mut Canvas<'_>, rect: RectF, dark: bool, s: f32) {
     }
 }
 
+fn blit_circular_avatar(canvas: &mut Canvas<'_>, bmp: &IconBitmap, dst_rect: RectF) {
+    let sw = bmp.width as usize;
+    let sh = bmp.height as usize;
+    if sw == 0 || sh == 0 || dst_rect.width <= 0.0 || dst_rect.height <= 0.0 {
+        return;
+    }
+    let bounds = RenderClip::from_rect_f(RectF::new(
+        dst_rect.x - 1.0,
+        dst_rect.y - 1.0,
+        dst_rect.width + 2.0,
+        dst_rect.height + 2.0,
+    ))
+    .intersect(canvas.clip);
+    if bounds.is_empty() {
+        return;
+    }
+    let cx = dst_rect.center_x();
+    let cy = dst_rect.center_y();
+    let radius = dst_rect.width.min(dst_rect.height) * 0.5;
+    let scale_x = sw as f32 / dst_rect.width;
+    let scale_y = sh as f32 / dst_rect.height;
+    let max_sx = (sw - 1) as f32;
+    let max_sy = (sh - 1) as f32;
+
+    for y in bounds.y0..bounds.y1 {
+        let fy = y as f32 + 0.5;
+        let dy = fy - cy;
+        let sy = ((fy - dst_rect.y) * scale_y - 0.5).clamp(0.0, max_sy);
+        let iy0 = sy as usize;
+        let iy1 = (iy0 + 1).min(sh - 1);
+        let ty = sy - iy0 as f32;
+        let ity = 1.0 - ty;
+        let srow0 = &bmp.bgra_premul[iy0 * sw..(iy0 + 1) * sw];
+        let srow1 = &bmp.bgra_premul[iy1 * sw..(iy1 + 1) * sw];
+
+        for x in bounds.x0..bounds.x1 {
+            let fx = x as f32 + 0.5;
+            let dx = fx - cx;
+            let dist = dx.hypot(dy);
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 1e-3 {
+                continue;
+            }
+            let sx = ((fx - dst_rect.x) * scale_x - 0.5).clamp(0.0, max_sx);
+            let ix0 = sx as usize;
+            let ix1 = (ix0 + 1).min(sw - 1);
+            let tx = sx - ix0 as f32;
+            let itx = 1.0 - tx;
+
+            let p00 = srow0[ix0];
+            let p10 = srow0[ix1];
+            let p01 = srow1[ix0];
+            let p11 = srow1[ix1];
+            if (p00 | p10 | p01 | p11) == 0 {
+                continue;
+            }
+
+            let w00 = itx * ity * cov;
+            let w10 = tx * ity * cov;
+            let w01 = itx * ty * cov;
+            let w11 = tx * ty * cov;
+
+            let a = (((p00 >> 24) & 0xFF) as f32 * w00
+                + ((p10 >> 24) & 0xFF) as f32 * w10
+                + ((p01 >> 24) & 0xFF) as f32 * w01
+                + ((p11 >> 24) & 0xFF) as f32 * w11
+                + 0.5) as u32;
+            if a == 0 {
+                continue;
+            }
+            let a = a.min(255);
+            let r = (((p00 >> 16) & 0xFF) as f32 * w00
+                + ((p10 >> 16) & 0xFF) as f32 * w10
+                + ((p01 >> 16) & 0xFF) as f32 * w01
+                + ((p11 >> 16) & 0xFF) as f32 * w11
+                + 0.5) as u32;
+            let g = (((p00 >> 8) & 0xFF) as f32 * w00
+                + ((p10 >> 8) & 0xFF) as f32 * w10
+                + ((p01 >> 8) & 0xFF) as f32 * w01
+                + ((p11 >> 8) & 0xFF) as f32 * w11
+                + 0.5) as u32;
+            let b = ((p00 & 0xFF) as f32 * w00
+                + (p10 & 0xFF) as f32 * w10
+                + (p01 & 0xFF) as f32 * w01
+                + (p11 & 0xFF) as f32 * w11
+                + 0.5) as u32;
+
+            let premul = (a << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
+            canvas.blend_pixel(x, y, premul);
+        }
+    }
+}
+
 fn lake_preview() -> IconBitmap {
     // Emerald Bay, Lake Tahoe, California. 2015 — Eric Philbin, CC0 1.0.
     // https://commons.wikimedia.org/wiki/File:Emerald_Bay,_Lake_Tahoe,_California._2015.jpg
@@ -2257,6 +2384,60 @@ mod tests {
                         .iter()
                         .all(|p| [0, 8, 16].into_iter().all(|i| ((p >> i) & 255) <= p >> 24))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_profile_draws_windows_user_photo_and_fallback_cleanly() {
+        let mut scene = Scene::new(&Win32FontSource.load_ui_fonts());
+        let photo = IconBitmap::new(32, 32, vec![0xFF_22AA66; 32 * 32]);
+        let profiles = [
+            UserProfileView::default(),
+            UserProfileView {
+                name: "Daniel Senzaki".to_string(),
+                email: Some("daniel@example.com".to_string()),
+                avatar: Some(photo),
+            },
+        ];
+
+        for dpi in [1.0f32, 2.0] {
+            let (w, h) = ((782.0 * dpi) as u32, (720.0 * dpi) as u32);
+            let layout = Layout::new(w, h, dpi, 0.0, Page::Appearance, ENGLISH);
+            for dark in [false, true] {
+                let palette = Palette::new(dark);
+                for (idx, profile) in profiles.iter().enumerate() {
+                    let view = View {
+                        user_profile: profile.clone(),
+                        ..View::default()
+                    };
+                    let mut frame = vec![0xFF_202024; (w * h) as usize];
+                    scene.draw_profile(
+                        &mut Canvas::new(&mut frame, w as usize, h as usize),
+                        &layout,
+                        &view,
+                        &palette,
+                        dpi,
+                    );
+                    let cx = layout.avatar.center_x() as usize;
+                    let cy = layout.avatar.center_y() as usize;
+                    let center_px = frame[cy * w as usize + cx];
+                    if idx == 1 {
+                        // Green account photo rendered at the avatar center.
+                        let g = (center_px >> 8) & 0xFF;
+                        let r = (center_px >> 16) & 0xFF;
+                        assert!(g > r + 40, "expected photo pixels inside circular avatar, got {center_px:#010x}");
+                        // Outside the circle corner remains background.
+                        let corner = frame[(layout.avatar.y as usize) * w as usize + layout.avatar.x as usize];
+                        assert_eq!(corner, 0xFF_202024, "circular mask must leave corners untouched");
+                    }
+                    assert!(
+                        frame
+                            .iter()
+                            .all(|p| [0, 8, 16].into_iter().all(|i| ((p >> i) & 255) <= p >> 24)),
+                        "all pixels must keep valid premultiplied alpha"
+                    );
+                }
             }
         }
     }

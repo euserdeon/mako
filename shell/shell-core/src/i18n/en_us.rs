@@ -598,6 +598,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     wallpaper_light_row: "Light appearance picture",
     wallpaper_dark_row: "Dark appearance picture",
     wallpaper_not_set: "Not set",
+    // Sidebar user profile card.
+    local_account: "Local Account",
 };
 
 /// Finder.

@@ -7,6 +7,7 @@ mod layout;
 mod profile_io;
 mod scene;
 mod search;
+mod user_profile;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -256,6 +257,7 @@ pub fn run_settings_app() -> Result<(), PortError> {
         os_dark,
     );
     app.view.general = initial_general;
+    app.view.user_profile = user_profile::load_windows_user_profile();
     app.light_wallpaper = loaded_config.light_wallpaper;
     app.dark_wallpaper = loaded_config.dark_wallpaper;
     app.view.wallpaper.current_name = wallpaper_display_name(current_wp_path.as_deref());

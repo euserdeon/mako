@@ -598,6 +598,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     wallpaper_light_row: "Imagem do tema Claro",
     wallpaper_dark_row: "Imagem do tema Escuro",
     wallpaper_not_set: "Não definida",
+    // Sidebar user profile card.
+    local_account: "Conta Local",
 };
 
 /// Finder.

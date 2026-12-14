@@ -186,19 +186,16 @@ impl TaskbarEnforceHandle {
         if !*active {
             return;
         }
-        // SAFETY: Read-only foreground class check to avoid interfering with Start Menu.
+        // SAFETY: Read-only foreground class check to avoid interfering with Start Menu or
+        // explicitly opened native tray overflow, while STILL re-hiding `Shell_TrayWnd` /
+        // `Shell_SecondaryTrayWnd` whenever Explorer pops them back up over the Mako Dock.
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_invalid() {
             let mut cls_buf = [0u16; 96];
             // SAFETY: Fixed stack buffer passed with exact length.
             let len = unsafe { GetClassNameW(fg, &mut cls_buf) }.max(0) as usize;
             let cls = String::from_utf16_lossy(&cls_buf[..len]);
-            if cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
-                || cls.eq_ignore_ascii_case("Shell_TrayWnd")
-                || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
-                || cls.eq_ignore_ascii_case("NotifyIconOverflowWindow")
-                || cls.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
-            {
+            if should_defer_taskbar_hide_for_foreground(&cls) {
                 return;
             }
         }
@@ -487,6 +484,18 @@ fn ensure_autohide() {
 pub(crate) fn is_taskbar_class(class: &str) -> bool {
     class.eq_ignore_ascii_case("Shell_TrayWnd")
         || class.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+}
+
+/// Foreground shell flyouts (Start Menu, Search, Notification Center, or an explicitly opened
+/// native tray overflow) that should not be disrupted while open.
+///
+/// Crucially, `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` are NOT exempted: when Windows 11
+/// Explorer pops the taskbar back up and hands it focus, Mako must hide it immediately so it
+/// never covers the Dock until the user clicks away.
+pub(crate) fn should_defer_taskbar_hide_for_foreground(class: &str) -> bool {
+    class.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+        || class.eq_ignore_ascii_case("NotifyIconOverflowWindow")
+        || class.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
 }
 
 fn any_taskbar_visible() -> bool {
@@ -844,5 +853,15 @@ mod tests {
         assert_eq!(resolve_autostart_exe_path(&shell_exe), shell_exe);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn taskbar_rehide_defers_only_for_start_and_tray_overflow_not_taskbar_itself() {
+        assert!(should_defer_taskbar_hide_for_foreground("Windows.UI.Core.CoreWindow"));
+        assert!(should_defer_taskbar_hide_for_foreground("NotifyIconOverflowWindow"));
+        assert!(should_defer_taskbar_hide_for_foreground("TopLevelWindowForOverflowXamlIsland"));
+        assert!(!should_defer_taskbar_hide_for_foreground("Shell_TrayWnd"));
+        assert!(!should_defer_taskbar_hide_for_foreground("Shell_SecondaryTrayWnd"));
+        assert!(!should_defer_taskbar_hide_for_foreground("Chrome_WidgetWin_1"));
     }
 }

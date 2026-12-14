@@ -2259,6 +2259,9 @@ fn run_glass_panel<'a>(
             let _ = SetTimer(Some(hwnd), PANEL_TIMER_ID, ms, None);
         }
     }
+    // Start the activation grace window only after first render + ShowWindow so GPU shader
+    // initialization cannot eat into the grace period and cause premature focus-loss dismissal.
+    runtime.opened_at = Instant::now();
 
     let mut msg = MSG::default();
     if fades_in {
@@ -10382,5 +10385,39 @@ mod tests {
                 SpotlightAction::OpenCalendarEvent { event_id: id, .. }
             )) if id == event_id
         ));
+    }
+
+    #[test]
+    fn welcome_panel_renders_supports_keyboard_and_clicks_at_zero_idle() {
+        let mut panel = WelcomePanel {
+            lang: Language::PtBr,
+            spotlight_hotkey: "Alt + Espaço".to_string(),
+            open_settings_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+            start_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+            focus_idx: 0,
+            outcome: WelcomeOutcome::Dismissed,
+        };
+        assert!(!panel.is_animating());
+        assert_eq!(panel.wants_timer_ms(), None);
+
+        let (pixels, _) = drawn_with_pointer(&mut panel, None);
+        assert!(pixels.iter().any(|&p| p != 0));
+        assert!(panel.open_settings_btn.w > 80.0 && panel.start_btn.w > 80.0);
+
+        // Tab switches focus to Open Settings, Enter activates it.
+        assert!(matches!(panel.on_key(VK_TAB.0), PanelAction::Redraw));
+        assert_eq!(panel.focus_idx, 1);
+        assert!(matches!(
+            panel.on_key(VK_RETURN.0),
+            PanelAction::Close(PanelOutcome::Closed)
+        ));
+        assert_eq!(panel.outcome, WelcomeOutcome::OpenSettings);
+
+        // Clicking Get Started dismisses cleanly.
+        assert!(matches!(
+            panel.on_click(panel.start_btn.cx(), panel.start_btn.cy()),
+            PanelAction::Close(PanelOutcome::Closed)
+        ));
+        assert_eq!(panel.outcome, WelcomeOutcome::Dismissed);
     }
 }

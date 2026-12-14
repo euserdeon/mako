@@ -324,6 +324,10 @@ pub fn build_spotlight_results(
     // 4. Non-empty query: score active timers, calendar events, quick actions, Settings pages,
     //    and catalog items together.
     let mut scored: Vec<(i32, SpotlightEntry)> = Vec::new();
+    let catalog_has_mako_calendar = catalog.iter().any(|item| {
+        item.kind == SpotlightItemKind::App
+            && item.target.to_ascii_lowercase().ends_with("mako-calendar.exe")
+    });
 
     if quick_actions {
         for timer in &timers {
@@ -358,6 +362,13 @@ pub fn build_spotlight_results(
         }
 
         for (entry, keywords) in builtin_ecosystem_entries(lang) {
+            // Avoid duplicating Calendar across Quick Actions and the catalog when Mako Calendar
+            // is already listed as an app (keep the sub-section deep links: Timers, Alarms, etc.).
+            if catalog_has_mako_calendar
+                && entry.action == SpotlightAction::OpenCalendarSection(Section::Calendar)
+            {
+                continue;
+            }
             let best = [
                 fuzzy_score(trimmed, &entry.title),
                 fuzzy_score(trimmed, &entry.subtitle).map(|s| s - 350),
@@ -379,10 +390,22 @@ pub fn build_spotlight_results(
 
     for item in catalog {
         let s1 = fuzzy_score(trimmed, &item.title);
-        let s2 = if item.kind == SpotlightItemKind::Clipboard {
-            fuzzy_score(trimmed, &item.target).map(|v| v - 150)
-        } else {
-            fuzzy_score(trimmed, &item.subtitle).map(|v| v - 400)
+        let s2 = match item.kind {
+            SpotlightItemKind::Clipboard => fuzzy_score(trimmed, &item.target).map(|v| v - 150),
+            SpotlightItemKind::OpenWindow => {
+                // Match against the running app's name (the prefix before ` · `) at full weight
+                // so typing an app's name (e.g. `discord`, `chrome`, `spotify`) ranks the already-
+                // open window ahead of launching a new instance.
+                let app_name = item
+                    .subtitle
+                    .split(" · ")
+                    .next()
+                    .unwrap_or(&item.subtitle);
+                let app_score = fuzzy_score(trimmed, app_name);
+                let sub_score = fuzzy_score(trimmed, &item.subtitle).map(|v| v - 250);
+                app_score.into_iter().chain(sub_score).max()
+            }
+            _ => fuzzy_score(trimmed, &item.subtitle).map(|v| v - 400),
         };
         let best = match (s1, s2) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -392,7 +415,10 @@ pub fn build_spotlight_results(
         };
         if let Some(score) = best {
             let bonus = match item.kind {
-                SpotlightItemKind::OpenWindow => 155,
+                // Any solid title/app-name match on an already-open window takes priority over
+                // launching a brand-new application instance (`fuzzy_score` max is 10_000).
+                SpotlightItemKind::OpenWindow if score >= 2_500 => 12_000,
+                SpotlightItemKind::OpenWindow => 320,
                 SpotlightItemKind::App => 120,
                 SpotlightItemKind::Folder => 80,
                 SpotlightItemKind::Clipboard => 60,
@@ -403,8 +429,15 @@ pub fn build_spotlight_results(
     }
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
-    let remaining = limit.saturating_sub(top.len());
-    for (_, entry) in scored.into_iter().take(remaining) {
+    let mut seen_actions: Vec<SpotlightAction> = top.iter().map(|e| e.action.clone()).collect();
+    for (_, entry) in scored {
+        if top.len() >= limit {
+            break;
+        }
+        if seen_actions.contains(&entry.action) {
+            continue;
+        }
+        seen_actions.push(entry.action.clone());
         top.push(entry);
     }
     top.truncate(limit);
@@ -481,6 +514,11 @@ fn entry_for_catalog_item(item: &SpotlightItem) -> SpotlightEntry {
             } else {
                 SpotlightAction::LaunchTarget(item.target.clone())
             }
+        }
+        SpotlightItemKind::App
+            if item.target.to_ascii_lowercase().ends_with("mako-calendar.exe") =>
+        {
+            SpotlightAction::OpenCalendarSection(Section::Calendar)
         }
         _ => SpotlightAction::LaunchTarget(item.target.clone()),
     };
@@ -1391,5 +1429,89 @@ mod tests {
             fuzzy[0].action,
             SpotlightAction::CopyText("https://mako.shell/docs".into())
         );
+    }
+
+    #[test]
+    fn open_window_ranks_above_launching_new_app_and_calendar_is_not_duplicated() {
+        let cal = CalendarData::default();
+        let runtime = Runtime::default();
+        let now = now();
+        let windows = vec![WindowInfo {
+            id: WindowId(42),
+            app_id: "spotify".into(),
+            exe_path: r"C:\Apps\Spotify\Spotify.exe".into(),
+            title: "Bohemian Rhapsody - Queen".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            pid: 2001,
+            is_visible: true,
+            is_minimized: false,
+            is_focused: false,
+            is_tool_window: false,
+            is_app_window: false,
+            is_cloaked: false,
+            has_owner: false,
+            is_no_activate: false,
+            is_bare_popup: false,
+        }];
+        let mut catalog = build_open_window_spotlight_items(&windows, 9999, Language::PtBr);
+        catalog.push(SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: "Spotify".into(),
+            subtitle: "Aplicativos".into(),
+            target: "spotify.exe".into(),
+        });
+        catalog.push(SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: "Calendário".into(),
+            subtitle: "Aplicativos".into(),
+            target: "mako-calendar.exe".into(),
+        });
+
+        // Typing "spotify" must prioritize the already-open Spotify window over launching a new app.
+        let res = build_spotlight_results("spotify", &catalog, &cal, &runtime, now, 0, Language::PtBr, true, true, 7);
+        assert_eq!(res[0].kind, SpotlightItemKind::OpenWindow);
+        assert_eq!(res[0].action, SpotlightAction::FocusWindow(WindowId(42)));
+        assert!(res.iter().skip(1).any(|e| e.kind == SpotlightItemKind::App && e.title == "Spotify"));
+
+        // Even when the app's exact title ("Chrome") beats the open window's substring ("Google Chrome"),
+        // the already-open window still ranks #1.
+        let mut chrome_catalog = build_open_window_spotlight_items(
+            &[WindowInfo {
+                id: WindowId(99),
+                app_id: "chrome".into(),
+                exe_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                title: "Pull Requests — GitHub".into(),
+                class_name: "Chrome_WidgetWin_1".into(),
+                pid: 3001,
+                is_visible: true,
+                is_minimized: false,
+                is_focused: false,
+                is_tool_window: false,
+                is_app_window: false,
+                is_cloaked: false,
+                has_owner: false,
+                is_no_activate: false,
+                is_bare_popup: false,
+            }],
+            9999,
+            Language::PtBr,
+        );
+        chrome_catalog.push(SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: "Chrome".into(),
+            subtitle: "Aplicativos".into(),
+            target: "chrome.exe".into(),
+        });
+        let chrome_res = build_spotlight_results("chrome", &chrome_catalog, &cal, &runtime, now, 0, Language::PtBr, true, true, 7);
+        assert_eq!(chrome_res[0].kind, SpotlightItemKind::OpenWindow);
+        assert_eq!(chrome_res[0].action, SpotlightAction::FocusWindow(WindowId(99)));
+
+        // Typing "calendario" (without accent) matches "Calendário" and shows it only once.
+        let cal_res = build_spotlight_results("calendario", &catalog, &cal, &runtime, now, 0, Language::PtBr, true, true, 7);
+        let cal_open_count = cal_res
+            .iter()
+            .filter(|e| e.action == SpotlightAction::OpenCalendarSection(Section::Calendar))
+            .count();
+        assert_eq!(cal_open_count, 1, "Calendar must not be duplicated: {cal_res:?}");
     }
 }

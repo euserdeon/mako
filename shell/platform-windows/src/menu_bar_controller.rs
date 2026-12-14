@@ -1240,21 +1240,27 @@ fn build_left_menu_entries(kind: TopBarMenuKind, ctx: &TopBarSessionContext<'_>)
             }
             entries
         }
-        TopBarMenuKind::Help => vec![
-            item(
-                CMD_HELP_SEARCH,
-                s.mako_search,
-                GlassMenuIcon::Search,
-                Some("Alt+Space"),
-                false,
-                false,
-            ),
-            item(CMD_HELP_SHORTCUTS, s.mako_shortcuts, GlassMenuIcon::Help, None, false, false),
-            item(CMD_HELP_WELCOME, s.welcome_menu, GlassMenuIcon::Info, None, false, false),
-            GlassMenuEntry::Separator,
-            item(CMD_HELP_APP, s.app_help, GlassMenuIcon::Help, Some("F1"), false, false),
-            item(CMD_HELP_ABOUT, s.about_mako, GlassMenuIcon::Info, None, false, false),
-        ],
+        TopBarMenuKind::Help => {
+            let spotlight_key = ctx
+                .menu_bar_cfg
+                .spotlight_hotkey
+                .label(settings_strings(ctx.lang));
+            vec![
+                item(
+                    CMD_HELP_SEARCH,
+                    s.mako_search,
+                    GlassMenuIcon::Search,
+                    Some(spotlight_key),
+                    false,
+                    false,
+                ),
+                item(CMD_HELP_SHORTCUTS, s.mako_shortcuts, GlassMenuIcon::Help, None, false, false),
+                item(CMD_HELP_WELCOME, s.welcome_menu, GlassMenuIcon::Info, None, false, false),
+                GlassMenuEntry::Separator,
+                item(CMD_HELP_APP, s.app_help, GlassMenuIcon::Help, Some("F1"), false, false),
+                item(CMD_HELP_ABOUT, s.about_mako, GlassMenuIcon::Info, None, false, false),
+            ]
+        }
     }
 }
 
@@ -1596,7 +1602,7 @@ fn execute_left_command(cmd: u32, ctx: &TopBarSessionContext<'_>) -> TopBarEffec
             bring_app_windows_to_front(&ids);
             TopBarEffect::None
         }
-        id if id >= CMD_WIN_FOCUS_BASE => {
+        id if (CMD_WIN_FOCUS_BASE..CMD_HELP_APP).contains(&id) => {
             let idx = (id - CMD_WIN_FOCUS_BASE) as usize;
             if let Some(win) = ctx.active_app.windows.get(idx) {
                 focus_window_id(win.id);
@@ -1755,5 +1761,26 @@ mod tests {
                 spotlight: true,
             }
         );
+    }
+
+    #[test]
+    fn help_menu_commands_are_not_shadowed_by_window_focus_range() {
+        let win_range = CMD_WIN_FOCUS_BASE..CMD_HELP_APP;
+        for cmd in [
+            CMD_HELP_APP,
+            CMD_HELP_SEARCH,
+            CMD_HELP_SHORTCUTS,
+            CMD_HELP_ABOUT,
+            CMD_HELP_WELCOME,
+        ] {
+            assert!(
+                !win_range.contains(&cmd),
+                "Help command {cmd} must not fall inside Window focus range {win_range:?}"
+            );
+        }
+        // Up to 10 active windows fit cleanly inside the Window focus range.
+        for idx in 0..10u32 {
+            assert!(win_range.contains(&(CMD_WIN_FOCUS_BASE + idx)));
+        }
     }
 }

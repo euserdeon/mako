@@ -730,27 +730,44 @@ pub struct SpotlightItem {
     pub target: String,
 }
 
-/// Case-insensitive fuzzy match scorer for Spotlight search (`None` = no match).
+/// Folds common Latin diacritics to ASCII lowercase so queries like `"calendario"` or
+/// `"configuracoes"` match `"Calendário"` and `"Configurações"` naturally.
+pub fn fold_latin_lower(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Case- and diacritic-insensitive fuzzy match scorer for Spotlight search (`None` = no match).
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
-    let q: Vec<char> = query
-        .trim()
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
+    let q_norm = fold_latin_lower(query.trim());
+    let q: Vec<char> = q_norm.chars().filter(|c| !c.is_whitespace()).collect();
     if q.is_empty() {
         return Some(0);
     }
-    let cand_lower = candidate.to_lowercase();
+    let cand_lower = fold_latin_lower(candidate);
     let cand_chars: Vec<char> = cand_lower.chars().collect();
 
-    if cand_lower == query.trim().to_lowercase() {
+    if cand_lower == q_norm {
         return Some(10_000);
     }
-    if cand_lower.starts_with(&query.trim().to_lowercase()) {
+    if cand_lower.starts_with(&q_norm) {
         return Some(6_000 - cand_chars.len() as i32);
     }
-    if let Some(pos) = cand_lower.find(&query.trim().to_lowercase()) {
+    if let Some(pos) = cand_lower.find(&q_norm) {
         let word_bonus = if pos == 0
             || matches!(
                 cand_lower.as_bytes().get(pos.saturating_sub(1)),
