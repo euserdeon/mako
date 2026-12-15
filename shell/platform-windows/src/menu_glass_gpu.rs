@@ -368,11 +368,25 @@ impl MenuMaterial {
     pub(crate) fn with_text(mut self, text: GlassText, theme: &DockTheme) -> Self {
         self.material[3] = f32::from(u8::from(text.light));
         let in_pieces = self.tiles_info[0] > 0.0;
-        let (reach, least) = if in_pieces { (TILES, 0.0) } else { (MENU, 0.55) };
+        let (reach, least) = if self.turn_fx[1] > 0.0 {
+            // A little more than the Dock's: lines of small text lie on it.
+            (SHEET, 0.25)
+        } else if in_pieces {
+            (TILES, 0.0)
+        } else {
+            (MENU, 0.55)
+        };
         self.dock_light[3] = reach.kept(theme);
         let blur = theme.sheet_blur_dips(least + (1.0 - least) * text.busy);
         self.material[2] = self.material[2].max(DockTheme::frost_of(blur));
         self.page_fx[3] = self.page_fx[3].max(blur * self.geometry[0]);
+        self
+    }
+
+    /// It is the Dock's own glass (`as_dock`), as the launcher's is: its tint, and its blur until
+    /// there is much to see behind. Goes before `with_text`.
+    pub(crate) fn with_docks_glass(mut self, as_dock: bool) -> Self {
+        self.turn_fx[1] = f32::from(u8::from(as_dock));
         self
     }
 
@@ -429,7 +443,6 @@ impl MenuMaterial {
     pub(crate) fn with_face(mut self, face: &GlassFace, scale: f32, theme: &DockTheme) -> Self {
         self = self.with_drop(face.drop, scale, theme);
         [self.fuse_lens_fx[3], self.drop_optics[3]] = face.fades;
-        self.dock_light[3] = SHEET.kept(theme);
         self.frost = [face.frost.clamp(0.0, 1.0), face.around.clamp(0.0, 1.0), 0.0, 0.0];
         let [r, g, b, _] = face.dye;
         self.aside = [0.0, r, g, b];
@@ -1523,61 +1536,63 @@ pub(crate) mod tests {
         }
     }
 
-    /// How much lighter than the same glass with nothing on it the launcher's is right beside a
-    /// black square, over `behind`: a letter (`picture` off) or an icon. `clear`: with hardly any tone.
-    fn light_beside_a_square(gpu: &HeadlessMenuGpu, behind: u32, clear: bool, picture: bool) -> i32 {
+    /// How light the launcher's clear glass is beside a square of its text's colour (a `picture`,
+    /// marked as one, or a letter; or with nothing there), in each of some rows over `desktop`.
+    fn beside_a_square(gpu: &HeadlessMenuGpu, desktop: &[u32], light: bool, square: Option<bool>) -> Vec<i32> {
         let size = (240u32, 200u32);
         let body = GlassShape::rounded(Vec2::new(120.0, 100.0), Vec2::new(100.0, 80.0), 20.0, 4.0);
-        let glass = shell_core::GlassProfile {
-            style: shell_core::GlassMode::fixed(DockThemeMode::Light),
-            tint_level: clear.then_some(0.01),
-            ..shell_core::GlassProfile::default()
-        };
-        let theme = DockTheme::from_mode(DockThemeMode::Light)
-            .with_appearance(Appearance { glass, ..Appearance::default() }, false);
+        let theme = DockTheme::light();
         let palette = MenuPalette::for_dock_theme(&theme);
         let tile = |center, half_size| GlassTile { center, half_size, radius: 8.0, lift: 0.0 };
         let fuse = GlassFuse {
             dock: tile([120.0, 600.0], [80.0, 30.0]),
             neck: tile([120.0, 600.0], [0.0, 0.0]),
             blend: 0.1,
-            // Its text is light but on clear glass over the light.
-            light_text: !clear,
+            light_text: light,
             ..GlassFuse::default()
         };
-        let letter = if clear { 0xFF11_1111 } else { 0xFFEF_EFEF };
         let material = MenuMaterial::new(
             body, [0.0; 4], [1.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 2], 1.0, &theme, &palette,
         )
         .with_dock_pill(&theme, 1.0)
         .with_fuse(fuse)
         .with_face(&GlassFace::default(), 1.0, &theme);
-        let desktop = vec![behind; (size.0 * size.1) as usize];
-        let empty = vec![0u32; desktop.len()];
-        let mut square = empty.clone();
-        for y in 80..120 {
-            for pixel in &mut square[y * size.0 as usize + 100..][..40] {
-                *pixel = if picture { as_picture(letter) } else { letter };
+        let mut content = vec![0u32; desktop.len()];
+        if let Some(picture) = square {
+            let letter = if light { 0xFFEF_EFEF } else { 0xFF11_1111 };
+            for y in 80..120 {
+                content[y * size.0 as usize + 100..][..40].fill(if picture { as_picture(letter) } else { letter });
             }
         }
-        let bare = gpu.render(size, &desktop, &empty, material).unwrap();
-        let beside = gpu.render(size, &desktop, &square, material).unwrap();
-        let at = 100 * size.0 as usize + 97;
-        i32::from(unpack(beside[at]).1) - i32::from(unpack(bare[at]).1)
+        let out = gpu.render(size, desktop, &content, material).unwrap();
+        (90..110).map(|y| i32::from(unpack(out[y * size.0 as usize + 97]).1)).collect()
     }
 
-    /// Dark letters are lit around only where the glass is too dark for them, light ones on the
-    /// launcher's own dark glass need nothing, and icons never do, however black or white: it looked
-    /// like a blur around them.
+    /// Around letters on clear glass the lines of what is behind are smoothed out, and over something
+    /// even nothing is changed. Around icons, however black or white, nothing ever is: it looked like
+    /// a blur around them.
     #[test]
-    fn only_letters_are_lit_around_and_only_where_they_need_it() {
+    fn only_around_letters_is_what_is_behind_smoothed_out() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
-        let (grey, black, white) = (0xFF80_8080, 0xFF00_0000, 0xFFFF_FFFF);
-        let lit = light_beside_a_square(&gpu, black, true, false);
-        assert!(lit > 12, "a letter on clear glass over black: {lit} lighter");
-        for (behind, clear, picture) in [(black, true, true), (black, false, false), (grey, false, false), (grey, false, true), (white, false, false), (white, false, true)] {
-            let lit = light_beside_a_square(&gpu, behind, clear, picture);
-            assert!(lit.abs() <= 2, "over {behind:08X}, clear {clear}, picture {picture}: {lit} lighter");
+        for light in [false, true] {
+            for shade in [0xFF00_0000u32, 0xFF80_8080, 0xFFFF_FFFF] {
+                let even = vec![shade; 240 * 200];
+                let bare = beside_a_square(&gpu, &even, light, None);
+                for picture in [false, true] {
+                    let beside = beside_a_square(&gpu, &even, light, Some(picture));
+                    let most = bare.iter().zip(&beside).map(|(a, b)| (a - b).abs()).max().unwrap();
+                    assert!(most <= 2, "over {shade:08X}, light {light}, picture {picture}: {most}");
+                }
+            }
+            let lines: Vec<u32> =
+                (0..240 * 200).map(|i| if i / 240 % 12 < 6 { 0xFF20_2020 } else { 0xFFC0_C0C0 }).collect();
+            let rough = |square| {
+                let rows = beside_a_square(&gpu, &lines, light, square);
+                rows.iter().max().unwrap() - rows.iter().min().unwrap()
+            };
+            let (bare, letter, picture) = (rough(None), rough(Some(false)), rough(Some(true)));
+            assert!(letter * 10 < bare * 8, "light {light}: {letter} beside a letter, {bare} without");
+            assert!((picture - bare).abs() <= 2, "light {light}: {picture} beside an icon, {bare} without");
         }
     }
 

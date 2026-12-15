@@ -77,18 +77,22 @@ pub(crate) struct Reach {
     /// Thick glass: a tone a little under the theme's own leaves it nearly as it is, and only the
     /// start of the slider clears it.
     thick: bool,
-    /// Dark glass under light text in the light theme too, as macOS's launcher is.
-    night: bool,
+    /// The Dock's own glass at any tone, not brought within reach of the theme's text: the text
+    /// follows what is behind it.
+    as_dock: bool,
 }
 
-/// A menu's or a panel's, Control Center's pieces', and the launcher's.
-pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, night: false };
-pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, night: false };
-pub(crate) const SHEET: Reach = Reach { floor: [0.75, 0.23], thick: true, night: true };
+/// A menu's or a panel's, Control Center's pieces', and the launcher's and Spotlight's.
+pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, as_dock: false };
+pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, as_dock: false };
+pub(crate) const SHEET: Reach = Reach { floor: [0.58, 0.28], thick: false, as_dock: true };
 
 impl Reach {
     /// How much of that light is left at the tone of `theme`, `0..=1`.
     pub(crate) fn kept(self, theme: &DockTheme) -> f32 {
+        if self.as_dock {
+            return 0.0;
+        }
         let kept = theme.tone_kept();
         if self.thick { 1.0 - (1.0 - kept) * (1.0 - kept) } else { kept }
     }
@@ -123,13 +127,8 @@ pub(crate) struct GlassInk {
 impl GlassInk {
     /// Before anything behind is known: as the theme has it.
     pub(crate) fn of_theme(theme: &DockTheme) -> Self {
-        Self::first(theme, MENU)
-    }
-
-    /// The same, on glass of that `reach`.
-    pub(crate) fn first(theme: &DockTheme, reach: Reach) -> Self {
         Self {
-            light_text: theme.mode.is_dark() || reach.night,
+            light_text: theme.mode.is_dark(),
             ambient: 0.0,
         }
     }
@@ -140,13 +139,7 @@ impl GlassInk {
     /// is clear, and its text is light over the dark and dark over the light.
     pub(crate) fn following(self, behind: &Behind, theme: &DockTheme, reach: Reach) -> Self {
         let kept = reach.kept(theme);
-        let night = reach.night && !theme.mode.is_dark();
         let mut seen = behind.colors.map(|color| {
-            if night {
-                // `menu_glass.hlsl`'s `sheet_face`, half way down.
-                let luma = luma(color);
-                return luma + (0.076 + 0.625 * luma - luma) * kept;
-            }
             let own = luma(through_glass(color, theme));
             own + (within_reach(own, theme.mode.is_dark(), reach.floor) - own) * kept
         });
@@ -157,8 +150,6 @@ impl GlassInk {
             (true, true) => 0.54,
             (true, false) => 0.45,
         };
-        // The launcher's own glass keeps its light text over anything: only cleared does it follow.
-        let most = if night { most + (1.0 - most) * kept } else { most };
         let light_text = middle_of(&mut seen) < most;
         let colors = &behind.colors;
         let squares = colors.iter().map(|&[r, g, b]| luma([r * r, g * g, b * b]));
@@ -426,14 +417,13 @@ mod tests {
     #[test]
     fn text_is_the_themes_at_its_own_tone() {
         for theme in [DockTheme::light(), DockTheme::dark()] {
-            for reach in [MENU, TILES, SHEET] {
+            for reach in [MENU, TILES] {
                 for shade in [0.0, 0.2, 0.5, 0.8, 1.0] {
                     for kept in [1.0, 3.0] {
                         let theme = toned(&theme, kept);
-                        let ink = GlassInk::first(&theme, reach);
+                        let ink = GlassInk::of_theme(&theme);
                         let ink = ink.following(&all(shade), &theme, reach);
-                        let light = theme.mode.is_dark() || reach.night;
-                        assert_eq!(ink.light_text, light, "{shade} {kept}");
+                        assert_eq!(ink.light_text, theme.mode.is_dark(), "{shade} {kept}");
                     }
                 }
             }
@@ -449,16 +439,17 @@ mod tests {
         }
     }
 
-    /// The launcher is dark glass in both themes, and only cleared does its text follow.
+    /// The launcher and Spotlight are the Dock's own glass: at any tone, and in either theme, their
+    /// text is light over the dark and dark over the light.
     #[test]
-    fn the_launchers_text_is_light_until_its_glass_is_cleared() {
-        for kept in [1.0, 0.83, 0.5] {
-            let theme = toned(&DockTheme::light(), kept);
-            let first = GlassInk::first(&theme, SHEET);
-            assert!(first.light_text && first.following(&all(1.0), &theme, SHEET).light_text, "{kept}");
+    fn text_on_the_docks_own_glass_follows_what_is_behind() {
+        for theme in [DockTheme::light(), DockTheme::dark()] {
+            for kept in [0.0, 1.0] {
+                let theme = toned(&theme, kept);
+                let over = |shade| GlassInk::of_theme(&theme).following(&all(shade), &theme, SHEET).light_text;
+                assert!(over(0.1) && !over(1.0), "{:?} {kept}", theme.mode);
+            }
         }
-        let clear = toned(&DockTheme::light(), 0.0);
-        assert!(!GlassInk::first(&clear, SHEET).following(&all(1.0), &clear, SHEET).light_text);
     }
 
     #[test]

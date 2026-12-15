@@ -64,7 +64,7 @@ use crate::app_kit::input::to_ui_key;
 use crate::dock_capture::CaptureSource;
 use crate::gdi_dib::DibSurface;
 use self::page_turn::{PageLeft, PagePicture, picture_of};
-use crate::glass_ink::{Behind, GlassInk, MENU, SHEET, TILES};
+use crate::glass_ink::{Behind, GlassInk, MENU, Reach, SHEET, TILES};
 use crate::glass_menu::gpu::{
     Easing, GlassDrop, GlassFace, GlassFuse, GlassText, GlassTile, MAX_GLASS_TILES, MenuMaterial, MenuShader, TileFlow,
     as_picture,
@@ -1070,6 +1070,10 @@ trait GlassPanelController {
     fn glass_face(&self) -> Option<GlassFace> {
         None
     }
+    /// Whether it is the Dock's own glass, as the launcher's is, and not a menu's.
+    fn docks_glass(&self) -> bool {
+        false
+    }
     /// There is no GPU glass to draw it on: what the glass was to show, the panel draws.
     fn without_gpu(&mut self) {}
     /// Whether the content is drawn only inside `glass_body`. A panel whose glass moves it along
@@ -1157,6 +1161,17 @@ enum PanelPresenter {
         dib: DibSurface,
         pixels: Vec<u32>,
     },
+}
+
+/// How the glass of a panel takes on light for its text.
+fn reach_of(panel: &dyn GlassPanelController) -> Reach {
+    if panel.glass_fuse().is_some() || panel.docks_glass() {
+        SHEET
+    } else if panel.glass_tiles(&mut [GlassTile::default(); MAX_GLASS_TILES]) > 0 {
+        TILES
+    } else {
+        MENU
+    }
 }
 
 struct PanelRuntime<'a> {
@@ -1324,8 +1339,7 @@ impl PanelRuntime<'_> {
     fn set_theme(&mut self, mode: DockThemeMode) {
         self.theme = self.theme.with_mode(mode);
         self.palette = MenuPalette::for_dock_theme(&self.theme);
-        let reach = if self.controller.glass_fuse().is_some() { SHEET } else { MENU };
-        self.ink = GlassInk::first(&self.theme, reach);
+        self.ink = GlassInk::of_theme(&self.theme);
         if let Some(on_theme) = self.on_theme {
             on_theme(mode);
         }
@@ -1428,7 +1442,7 @@ impl PanelRuntime<'_> {
                     }
                     None => {
                         let text = GlassText { light: self.ink.light_text, busy: self.busy, moving: false };
-                        material.with_text(text, &self.theme)
+                        material.with_docks_glass(self.controller.docks_glass()).with_text(text, &self.theme)
                     }
                 };
                 let _ = shader.present_region(
@@ -1508,8 +1522,7 @@ impl PanelRuntime<'_> {
         if let Some(behind) = behind {
             self.controller.on_behind(&behind, &self.theme);
             let was = self.ink;
-            let in_pieces = self.controller.glass_tiles(&mut [GlassTile::default(); MAX_GLASS_TILES]) > 0;
-            let reach = if fused { SHEET } else if in_pieces { TILES } else { MENU };
+            let reach = reach_of(&*self.controller);
             self.ink = was.following(&behind, &self.theme, reach);
             let busy = std::mem::replace(&mut self.busy, busy);
             let dynamic = self.theme.mode.is_dynamic() && was != self.ink;
@@ -2422,7 +2435,6 @@ fn run_glass_panel<'a>(
     // A panel whose glass grows in by itself needs no fade in on top.
     let fades_in = !backdrop.instant_open && !controller.morphs_open();
 
-    let reach = if controller.glass_fuse().is_some() { SHEET } else { MENU };
     let mut runtime = PanelRuntime {
         hwnd,
         win_rect,
@@ -2440,7 +2452,7 @@ fn run_glass_panel<'a>(
         on_theme,
         scrub_targets,
         scrub_current,
-        ink: GlassInk::first(theme, reach),
+        ink: GlassInk::of_theme(theme),
         busy: 0.0,
         busy_easing: Easing::default(),
         page_gone: PagePicture::default(),
@@ -6648,7 +6660,10 @@ fn draw_result_badge(
         match item.kind {
             SpotlightItemKind::Timer => ((255, 159, 10), 0.20, (255, 159, 10)),
             SpotlightItemKind::Alarm => ((255, 105, 97), 0.20, (255, 105, 97)),
-            SpotlightItemKind::Action => (c.accent_rgb(), 0.18, c.accent_rgb()),
+            SpotlightItemKind::Action => {
+                let glyph = if c.dark { mix_rgb(c.accent_rgb(), (255, 255, 255), 0.45) } else { c.accent_rgb() };
+                (c.accent_rgb(), 0.18, glyph)
+            }
             SpotlightItemKind::Calculator | SpotlightItemKind::Converter => {
                 ((48, 209, 88), 0.18, (48, 209, 88))
             }
@@ -6771,6 +6786,10 @@ impl SpotlightPanel {
 }
 
 impl GlassPanelController for SpotlightPanel {
+    fn docks_glass(&self) -> bool {
+        true
+    }
+
     fn supports_scrub(&self) -> bool {
         false
     }
@@ -6884,7 +6903,8 @@ impl GlassPanelController for SpotlightPanel {
                 draw_result_badge(c, item, row.x + 22.0 * s, row.cy(), is_sel);
 
                 let fg = if is_sel { (255, 255, 255) } else { c.text_rgb() };
-                let sub_fg = if is_sel { (235, 244, 255) } else { c.muted_rgb() };
+                // Nearer to the text than elsewhere: clear glass may be of any tone under it.
+                let sub_fg = if is_sel { (235, 244, 255) } else { mix_rgb(c.muted_rgb(), c.text_rgb(), 0.5) };
                 c.draw_text(
                     &item.title,
                     UiRect::new(row.x + 44.0 * s, row.y + 4.0 * s, row.w - 56.0 * s, 20.0 * s),
@@ -9657,8 +9677,7 @@ mod tests {
             },
         };
         let area = [margin, margin, cw, ch];
-        let in_pieces = panel.glass_tiles(&mut [GlassTile::default(); MAX_GLASS_TILES]) > 0;
-        let reach = if in_pieces { TILES } else { MENU };
+        let reach = reach_of(panel);
         let (ink, behind) = crate::launcher::snapshots::behind_in(backdrop, (w, h), area, theme, reach);
         let mut foreground = vec![0u32; (w * h) as usize];
         let mut fonts = PanelFonts::new(scale);
@@ -9711,7 +9730,7 @@ mod tests {
         .with_tiles(&tiles[..count])
         .with_tile_flow(panel.glass_flow());
         let text = GlassText { light: ink.light_text, busy: behind.busy(), moving: false };
-        let material = material.with_text(text, theme);
+        let material = material.with_docks_glass(panel.docks_glass()).with_text(text, theme);
         let material = match panel.glass_dye() {
             Some((index, dye)) => material.with_dye(index, dye),
             None => material,

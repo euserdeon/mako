@@ -144,7 +144,7 @@ pub(crate) fn behind_in(
         }
         behind.detail += (squares - sum * sum).max(0.0f32).sqrt() / 32.0;
     }
-    (GlassInk::first(theme, reach).following(&behind, theme, reach), behind)
+    (GlassInk::of_theme(theme).following(&behind, theme, reach), behind)
 }
 
 #[allow(clippy::too_many_arguments)]

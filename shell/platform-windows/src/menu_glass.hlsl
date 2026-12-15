@@ -36,7 +36,7 @@ cbuffer MenuGlass : register(b0) {
     float4 going;       // the page turned away from: how far right of its place, its opacity (0: gone), how far what is scrolled fades at the top and the bottom of it
     float4 tip;         // a name shown over the page, which does not turn with it: left, top, right, bottom
     float4 aside;       // unused, the colour of the dyed cards
-    float4 turn_fx;     // how far pages fade out at the sides of their place as they slide past them (px), unused
+    float4 turn_fx;     // how far pages fade out at the sides of their place as they slide past them (px), 1: the Dock's own glass
     float4 cards[32];   // per raised card: centre.xy, half-size.xy
     float4 card_fx[32]; // its corner radius, lift (0..1), whether it stays (0), turns with the page (1) or is cut where its view ends too (2), or goes with the page turned away from (3, 4); how much of the dye it has (0..1)
 };
@@ -349,32 +349,8 @@ float3 softened(float2 center, float spread, float2 along, float2 split) {
 }
 
 // What the glass lets through, tinted at `level`.
-// How much of the light theme's launcher there is here, and how far down it (0..1).
-static float sheet = 0.0;
-static float sheet_down = 0.0;
-
-// The glass of macOS's launcher in the light appearance, as measured on it: a dark pane under light
-// text, which dims more at its top than at its foot. What is very light behind it is held a little
-// under where that text would be lost.
-float3 sheet_face(float3 c, float level) {
-    const float3 weights = float3(0.2126, 0.7152, 0.0722);
-    float own = 0.12;
-    float much = 1.0 - pow(1.0 - saturate(level / own), 2.0);
-    float over = saturate((level - own) / (1.0 - own));
-    float luma = dot(c, weights);
-    float seen = 0.11 - 0.067 * sheet_down + (0.40 + 0.45 * sheet_down) * luma;
-    float3 colour = dock_tint.rgb / max(dot(dock_tint.rgb, weights), 0.01);
-    float3 face = (seen + (c - luma) * 0.72) * lerp(1.0, colour, 0.35);
-    face = lerp(face, colour * 0.16, over);
-    float light = dot(face, weights);
-    const float most = 0.54;
-    face += 0.5 * (light + most - sqrt((light - most) * (light - most) + 0.004)) - light;
-    return saturate(lerp(c, face, much));
-}
-
 float3 dock_tinted(float3 refracted, bool dark, float level) {
-    float3 face = glass_face(refracted, dark, level, dock_tint);
-    return sheet > 0.0 ? lerp(face, sheet_face(refracted, level), sheet) : face;
+    return glass_face(refracted, dark, level, dock_tint);
 }
 
 // The Dock's outline: straight sides and round corners.
@@ -417,8 +393,7 @@ float4 dock_pill_pixel(float2 p, float d, float2 normal, bool dark, float2 shift
     float depth = max(-d, 0.0) / dpi;
     float edge = saturate(1.0 - depth / (dock_optics.z * lens_size));
     float prism_width = 5.88 * lens_size;
-    // With nothing to see through it, the launcher is as dark as it is over the middle of the greys.
-    float3 base = lerp(dock_tint.rgb, 0.28, sheet);
+    float3 base = dock_tint.rgb;
     float opacity = dock_light.z;
     if (sampling.w > 0.0) {
         opacity = 1.0;
@@ -628,14 +603,16 @@ float3 for_text(float3 color, bool dark, bool light_text, float3 floor_of) {
     return lerp(color, within_reach(color, light_text, floor_of), help);
 }
 
-// The launcher's, which is dark in both themes: in the light one `sheet_face` has it within reach of
-// its text already, and only what is left clear of it is helped.
-float3 for_sheet(float3 color, bool dark, bool light_text) {
-    if (dark) {
-        return for_text(color, true, light_text, MENU_FLOOR);
-    }
-    float help = lerp(0.35, 0.72, smoothstep(0.15, 0.50, dock_light.w)) * (1.0 - dock_light.w);
-    return lerp(color, within_reach(color, light_text, MENU_FLOOR), help);
+// The launcher's and Spotlight's, which are the Dock's own glass: their text follows what is behind
+// (`glass_ink.rs`), and only where that goes against it, and by so much, is the glass brought nearer.
+float3 for_ink(float3 color, bool light_text) {
+    // What is lighter behind stays lighter: a help that came and went would leave rings around it.
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float edge = light_text ? 0.47 : 0.47 + 0.22 * luma;
+    float off = luma - edge;
+    float bend = sqrt(off * off + 0.003);
+    float held = 0.5 * (luma + edge + (light_text ? -bend : bend));
+    return saturate(color + (held - luma) * 0.85);
 }
 
 // How light what is behind is around `p`: far and wide, so that no shape of it is left.
@@ -691,7 +668,7 @@ float4 launcher_pixel(float2 p) {
     if (frost.y > 0.0 && coverage < 1.0) {
         around = float4(sample_blurred(p), 1.0) * frost.y;
     }
-    if (coverage <= 0.0 && d > 60.0 * dpi) {
+    if (coverage <= 0.0 && d > 62.0 * dpi) {
         return around;
     }
 
@@ -856,15 +833,13 @@ float4 launcher_pixel(float2 p) {
     lens_size = lerp(1.0, 3.2, own);
     edge_clear = own;
     lit_here = false;
-    sheet = dark ? 0.0 : own;
-    sheet_down = saturate((p.y - body.y) / max(body.w * 2.0, 1.0) + 0.5);
     float4 glass = dock_pill_pixel(p, d, normal, dark, shift);
     if (coverage < 1.0) {
         // One piece of glass casts no shadow on itself.
         float body_a = coverage * (sampling.w > 0.0 ? 1.0 : dock_light.z);
-        // The Dock casts none, and so large a pane a soft one.
-        float fall = saturate(1.0 - max(0.0, d / dpi - normal.y * 6.0) / 22.0);
-        float cast_on = glass.a - body_a + 0.22 * fall * fall * material.x * own * (1.0 - coverage);
+        // The Dock casts none, and so large a pane a wide soft one, as macOS's: most of it below.
+        float fall = clamp(1.0 - (d / dpi - normal.y * 19.0) / 42.0, 0.0, 1.45);
+        float cast_on = glass.a - body_a + 0.18 * fall * fall * material.x * own * (1.0 - coverage);
         glass.a = body_a + cast_on * smoothstep(0.0, 20.0 * dpi, dock_d);
     }
     if (coverage > 0.0) {
@@ -876,8 +851,10 @@ float4 launcher_pixel(float2 p) {
             light = glow.w * exp(-3.2 * away * away);
         }
         float3 lit = glass.rgb / max(glass.a, 0.001);
+        // What is seen through it, before anything is done for the text.
+        float3 clear_here = lit;
         if (own > 0.0) {
-            lit = lerp(lit, for_sheet(lit, dark, light_text), own);
+            lit = lerp(lit, for_ink(lit, light_text), own);
         }
         glass.rgb = edge_light(lit, normal, depth, dock_light.x, 0.0) * glass.a;
         // Its edge splits the light: cool where it comes from, warm across.
@@ -920,8 +897,7 @@ float4 launcher_pixel(float2 p) {
         glass.rgb = lerp(glass.rgb, glass.aaa, saturate(light));
 
         // Clear glass shows what is behind as it is. Right around the letters, and only there, it
-        // is smoothed out, and then lit (or, under light ones, dimmed) where they need it: over
-        // something even and bright enough nothing of it is seen. Frosted glass needs none of it.
+        // is smoothed out: over something even nothing of it is seen. Frosted glass needs none of it.
         [branch] if (sampling.w > 0.0 && frost_here < 0.95) {
             float ink = 0.0;
             float weights = 0.0;
@@ -947,22 +923,14 @@ float4 launcher_pixel(float2 p) {
             float near_ink = saturate(ink / weights * 6.5);
             near_ink *= near_ink * (3.0 - 2.0 * near_ink) * shown;
             if (near_ink > 0.0) {
-                float3 even = dock_tinted(soft / 56.0, dark, dock_pill.w);
+                soft /= 56.0;
+                float soft_luma = dot(soft, float3(0.2126, 0.7152, 0.0722));
+                soft = saturate(lerp(soft_luma, soft, 1.25 * dock_optics.w));
+                float3 even = dock_tinted(soft, dark, dock_pill.w);
                 float much = near_ink * 0.80 * (1.0 - 0.35 * max(lens, tab)) * (1.0 - frost_here) * (1.0 - dyed);
-                if (!light_text) {
-                    // Only what differs from its surroundings goes, so even glass stays as it is.
-                    float3 here = dock_tinted(sample_desktop(p + shift), dark, dock_pill.w);
-                    glass.rgb = saturate(glass.rgb + much * glass.a
-                        * (for_sheet(even, dark, light_text) - for_sheet(here, dark, light_text)));
-                }
-                even = within_reach(even, light_text, TILES_FLOOR);
-                even = lerp(even, light_text ? 0.0 : 1.0, 0.18);
-                // Over the dark light text needs no shade of its own, nor dark text a light over the
-                // light: it would only be a stain.
-                float own_luma = dot(glass.rgb / max(glass.a, 0.001), float3(0.2126, 0.7152, 0.0722));
-                float need = light_text ? smoothstep(0.52, 0.70, own_luma)
-                                        : 1.0 - smoothstep(0.30, 0.40, own_luma);
-                glass.rgb = lerp(glass.rgb, even * glass.a, need * much);
+                // Only what differs from its surroundings goes, so even glass stays as it is.
+                glass.rgb = saturate(glass.rgb + much * glass.a
+                    * (for_ink(even, light_text) - for_ink(clear_here, light_text)));
             }
         }
         if (frost_here > 0.0) {
@@ -1063,6 +1031,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float3 color = lerp(tint.rgb, fallback_card, standard_menu);
         float tint_delta = tint.a - (dark ? 0.07 : 0.08);
         float opacity = saturate(lerp(dark ? 0.67 : 0.58, dark ? 0.88 : 0.92, standard_menu) + tint_delta * 0.55);
+        // Spotlight's is the Dock's own glass, as the launcher's is.
+        bool as_dock = turn_fx.y > 0.5;
         if (sampling.w > 0.0) {
             opacity = 1.0;
             // Smoothly scale optical ray travel with local droplet thickness so small pearls and
@@ -1076,7 +1046,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // Gaussian-weighted frosted blur (a spiral of taps, so nothing behind lines up with
             // them), as wide at its edge as anywhere, tightening smoothly toward the Dock's crystal clarity as the droplet emerges or re-absorbs.
             float base_blur = lerp(dark ? 2.8 : 3.8, dark ? 3.8 : 4.6, standard_menu);
-            float blur = base_blur * dpi * lerp(0.45, 1.0, frost_mix) * geometry.z;
+            float blur = as_dock ? dock_pill.z : base_blur * dpi * lerp(0.45, 1.0, frost_mix) * geometry.z;
             // Control Center's modules are thicker glass than a menu: more frost behind their
             // labels, as macOS draws them.
             blur *= tiles_info.x > 0.5 ? 1.7 : 1.0;
@@ -1130,7 +1100,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // leaves the Dock, evenly to its edge: left darker there, the glass would have a dark
             // frame.
             float3 floor_of = tiles_info.x > 0.5 ? TILES_FLOOR : MENU_FLOOR;
-            color = lerp(color, for_text(color, dark, material.w > 0.5, floor_of), frost_mix);
+            color = as_dock ? for_ink(color, material.w > 0.5)
+                            : lerp(color, for_text(color, dark, material.w > 0.5, floor_of), frost_mix);
         }
 
         if (tile_dye > 0.0) {
