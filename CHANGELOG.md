@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **Apps left behind for long come forward with their motion:** picked in the launcher or Spotlight too, where a running app is brought forward rather than started again; and the Dock's glass shows them at once when they come forward by themselves.
 - **The Dock's glass follows a window dragged under it** while it is dragged, not only once it is let go, and shows what is there when the Dock comes back from hiding.
 - **Behind the glass:** what is there is looked at once more after switching apps, so the Dock does not go on showing the app before; light text has no dark halo over dark glass.
 - **The Dock can float further from its edge:** *Settings → Desktop & Dock → Distance from Edge*, on any side, live; maximized windows, the launcher and the volume HUD keep clear of it.

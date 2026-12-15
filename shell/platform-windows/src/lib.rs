@@ -87,6 +87,7 @@ pub mod single_instance;
 #[cfg(windows)]
 pub mod stack_fs;
 #[cfg(windows)]
+mod started_app;
 mod switcher;
 #[cfg(windows)]
 pub mod system_status;
@@ -221,6 +222,7 @@ pub use stack_fs::{
     spawn_pick_stack_folder,
 };
 #[cfg(windows)]
+pub use started_app::started_app;
 pub use switcher::{SwitcherAction, WindowSwitcherService};
 #[cfg(windows)]
 pub use system_status::{

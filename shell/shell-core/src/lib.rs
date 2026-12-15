@@ -12,6 +12,7 @@ pub mod i18n;
 pub mod menu_bar;
 pub mod policy;
 pub mod spotlight;
+pub mod started_app;
 pub mod stack;
 pub mod switcher;
 pub mod theme;
@@ -65,6 +66,7 @@ pub use menu_bar::{
     sanitize_tray_tooltip, select_pinned_tray_items,
 };
 pub use policy::should_show_in_dock;
+pub use started_app::StartedApp;
 pub use spotlight::{
     SpotlightAction, SpotlightCommand, SpotlightEntry, build_open_window_spotlight_items,
     build_spotlight_results, format_event_when, format_wall_time, parse_colon_duration_prefix,

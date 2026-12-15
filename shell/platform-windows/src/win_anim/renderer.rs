@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
+    D3D11_TEXTURE2D_DESC, D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
     D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
     D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CULL_NONE,
     D3D11_FILL_SOLID, D3D11_FILTER_ANISOTROPIC, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -969,6 +969,10 @@ impl GpuAnimPipeline {
     }
 }
 
+/// How long the glass is shown a window still: past the rebuild of its capture's visual, which the
+/// switch asks for and takes some 120 ms; the feed's end waits for that where it takes longer.
+const STILL_FOR: Duration = Duration::from_millis(160);
+
 /// Manages the dedicated click-through DirectComposition overlay window and active animations.
 pub(crate) struct OverlayRenderer {
     dcomp: DCompContext,
@@ -994,6 +998,8 @@ pub(crate) struct OverlayRenderer {
     glass_captures: Vec<CaptureSource>,
     /// Hands each frame to that capture instead, as it is drawn.
     glass_feed: GlassFeed,
+    /// Until when the glass is shown a still window instead (`show_still_to_glass`).
+    still_until: Option<Instant>,
 }
 
 /// The screen copy held for an app opening from the Dock (`take_launch_cover`).
@@ -1035,6 +1041,7 @@ impl OverlayRenderer {
             anims: std::array::from_fn(|_| None),
             glass_captures: Vec::new(),
             glass_feed: GlassFeed::new(),
+            still_until: None,
         })
     }
 
@@ -1382,8 +1389,50 @@ impl OverlayRenderer {
         }
     }
 
+    /// A window came forward with no animation, which the glass's own capture takes in only some
+    /// frames later: until then the glass sees `picture` of it, where it is (`rect`).
+    pub(crate) fn show_still_to_glass(&mut self, picture: &GpuTexture, rect: ScreenRect) {
+        if self.has_active() {
+            return;
+        }
+        let texture = &picture._texture;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Plain query of a live texture.
+        unsafe { texture.GetDesc(&raw mut desc) };
+        if (desc.Width, desc.Height) != (rect.width as u32, rect.height as u32) {
+            return;
+        }
+        self.glass_feed.copy(
+            (self.dcomp.device(), self.dcomp.immediate_context()),
+            || Some(texture.clone()),
+            rect,
+            None,
+            &self.glass_captures,
+            true,
+        );
+        self.glass_feed.publish();
+        self.still_until = Some(Instant::now() + STILL_FOR);
+    }
+
+    /// When the still window leaves the glass; asked for again after `end_still`.
+    pub(crate) fn still_deadline(&self) -> Option<Instant> {
+        self.still_until
+    }
+
+    /// Takes the still window off the glass when its time is over.
+    pub(crate) fn end_still(&mut self, now: Instant) {
+        if self.still_until.is_some_and(|until| now >= until) {
+            self.still_until = None;
+            if !self.has_active() {
+                self.glass_feed.end();
+            }
+        }
+    }
+
     /// Copies what is on the back buffer, inside `painted`, for the Dock's glass (`GlassFeed`).
     fn copy_to_glass(&mut self, painted: Option<ScreenRect>, shown: bool) -> bool {
+        // The overlay's frames take over from a window shown still, and end by themselves.
+        self.still_until = None;
         let Some(surface) = &self.surface else {
             return false;
         };
@@ -1850,6 +1899,7 @@ impl OverlayRenderer {
         self.last_present_static = false;
         // The glass keeps the last frame until its capture has the desktop as it is after it.
         self.glass_feed.end();
+        self.still_until = None;
         if self.visible {
             if let (Some(surface), Some(rtv)) = (&self.surface, &self.surface_rtv) {
                 let clear = [0.0f32, 0.0, 0.0, 0.0];

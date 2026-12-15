@@ -49,7 +49,7 @@ mod windows_app {
         restore_leftover_taskbar_state, run_probe_dwm_visual,
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
-        spawn_move_paths_to_trash, spawn_notify_calendar, spawn_notify_finder_language,
+        spawn_move_paths_to_trash, started_app, spawn_notify_calendar, spawn_notify_finder_language,
         spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_recycle_bin,
         spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
         system_prefers_24h_clock, system_ui_language,
@@ -1938,10 +1938,13 @@ mod windows_app {
                             .map(PathBuf::from)
                             .unwrap_or_else(|| PathBuf::from(r"C:\"));
                         self.open_finder_at(home);
+                    } else if let Some(win) = self.window_of_target(&target) {
+                        self.bring_forward(win);
                     } else {
                         open_shell_target(&target);
                     }
                 }
+                TopBarEffect::FocusWindow(win) => self.bring_forward(win),
                 TopBarEffect::EmptyTrash => {
                     self.empty_trash(window);
                 }
@@ -1966,6 +1969,42 @@ mod windows_app {
                 TopBarEffect::QuitMako => {
                     self.shutdown_before_exit(window);
                 }
+            }
+        }
+
+        /// The window to bring forward for `target`, picked in the launcher or Spotlight, when the
+        /// app it starts is running.
+        fn window_of_target(&self, target: &str) -> Option<WindowId> {
+            let app = started_app(target)?;
+            let its: Vec<WindowId> = self
+                .windows
+                .iter()
+                .filter(|window| app.is(&window.exe_path))
+                .map(|window| window.id)
+                .collect();
+            let mut items = self.model.items().iter();
+            items
+                .find(|item| item.windows.iter().any(|win| its.contains(win)))
+                .and_then(|item| item.primary_window())
+        }
+
+        /// Brings `win` forward with the motion it has from the Dock: out of its icon when it is
+        /// minimized, or over what covers it.
+        fn bring_forward(&mut self, win: WindowId) {
+            let icon = self
+                .model
+                .items()
+                .iter()
+                .position(|item| item.windows.contains(&win))
+                .map_or_else(|| self.glass_screen_rect(), |idx| self.icon_screen_rect(idx));
+            let trace = DockLaunchTrace::begin();
+            let animated = if self.tracker.is_window_minimized(win) {
+                self.try_restore(win, icon, trace)
+            } else {
+                self.try_activate(win, trace)
+            };
+            if !animated {
+                self.tracker.activate_from_switcher(win, trace);
             }
         }
 

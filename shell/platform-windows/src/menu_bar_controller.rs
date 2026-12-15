@@ -51,7 +51,7 @@ use crate::system_status::{
     restart_system, send_media_command, send_shortcut_to_window, set_dnd_enabled,
     show_all_windows, shutdown_system, sleep_system, snap_window_id, toggle_maximize_window_id,
 };
-use crate::tracker::{activate_window, spawn_open_calendar};
+use crate::tracker::spawn_open_calendar;
 
 /// Message posted by an out-of-borrow `TopBarModalJob` to update the active highlight pill
 /// on a monitor's top menu bar during seamless horizontal menu scrubbing.
@@ -211,6 +211,8 @@ pub enum TopBarEffect {
     OpenSettingsPage(SettingsPage),
     OpenFinderAt(PathBuf),
     LaunchTarget(String),
+    /// A window picked by itself: it comes forward as from the Dock.
+    FocusWindow(WindowId),
     EmptyTrash,
     ClearClipboardHistory,
     /// First-run Welcome dialog finished (optionally opening Mako Settings).
@@ -892,10 +894,7 @@ fn execute_spotlight_action(action: SpotlightAction, lang: Language) -> TopBarEf
     match action {
         SpotlightAction::CopyText(_) => TopBarEffect::None,
         SpotlightAction::LaunchTarget(target) => TopBarEffect::LaunchTarget(target),
-        SpotlightAction::FocusWindow(wid) => {
-            activate_window(wid, None);
-            TopBarEffect::ActivatedExternal
-        }
+        SpotlightAction::FocusWindow(wid) => TopBarEffect::FocusWindow(wid),
         SpotlightAction::OpenFinderPath(path) => TopBarEffect::OpenFinderAt(PathBuf::from(path)),
         SpotlightAction::StartTimer { duration_ms, label } => {
             spawn_calendar_command(CalendarCommand::StartTimer { duration_ms, label }, lang);

@@ -67,9 +67,11 @@ use crate::wallpaper::current_desktop_bg_bgra;
 
 /// Hard VRAM cap for the cached window snapshots (~64 MB).
 const SNAPSHOT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Background non-minimized snapshots expire after 120 seconds (active foreground and minimized
-/// windows are never expired by TTL so minimize/maximize/close always have a crisp texture).
-const NON_MINIMIZED_TTL: Duration = Duration::from_secs(120);
+/// Background non-minimized snapshots expire after this long (active foreground and minimized
+/// windows are never expired by TTL so minimize/maximize/close always have a crisp texture). Long,
+/// as it is the window left behind for hours that has none to show in time when it comes forward:
+/// the cap above is what bounds them.
+const NON_MINIMIZED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone)]
 pub(crate) struct GpuTexture {
