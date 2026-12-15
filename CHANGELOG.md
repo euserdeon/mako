@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 - **No more glow around icons and text in the launcher:** black icons were taken for letters and lit around, and so was text on glass light enough for it. Only text on glass too dark for it is, now.
 - **Menus are panes of glass in light mode:** light over the darkest wallpaper and still of its colours, with the round corners of the lists in Settings and a deeper shadow.
 - **The edge of the glass** of the launcher, menus and Control Center is a fine glint above and below, of the colour of what is behind, instead of a white outline.
+- **Text on glass no longer jumps between light and dark** as a live wallpaper changes behind it: it melts from the one into the other, and the glass with it, in the launcher, Spotlight, Control Center, the menu bar's panels and menus.
 - **Spotlight is the Dock's own glass too**, with its tint, tone and blur, and text that turns light or dark with what is behind.
 - **Every menu blurs as the launcher does:** Spotlight, context menus, the menu bar's panels, HUD and alerts blur what is behind the more the more there is to see there, and follow it as it changes. Finder's menus are of that glass too, no longer the system's plain blur, and the lists inside the windows follow the tone. The corners of the glass have no crease.
 - **The player:** it shows the cover of the song that plays, not of the one before, and in Control Center and Now Playing its glass is of the cover's colour as in the launcher.

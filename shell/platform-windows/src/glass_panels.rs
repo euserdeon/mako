@@ -1163,6 +1163,38 @@ enum PanelPresenter {
     },
 }
 
+/// The text of a panel turning from dark to light or back as what is behind it changes: what the
+/// panel looked like until then melts into what it looks like now.
+struct InkTurn {
+    from: Vec<u32>,
+    since: Instant,
+}
+
+impl InkTurn {
+    const SECONDS: f32 = 0.38;
+
+    /// How far it is at `now`, `0..=1`.
+    fn at(&self, now: Instant) -> f32 {
+        smoothstep(0.0, Self::SECONDS, now.duration_since(self.since).as_secs_f32())
+    }
+
+    /// The pixels `t` of the way to `to` (both premultiplied), into `out`. What is the same in both
+    /// stays as it is to the bit: icons are marked in theirs (`as_picture`).
+    fn melt(&self, to: &[u32], t: f32, out: &mut Vec<u32>) {
+        let t = (t * 256.0).round() as u32;
+        out.clear();
+        out.extend(self.from.iter().zip(to).map(|(&a, &b)| {
+            if a == b {
+                return a;
+            }
+            // Two channels at a time, eight bits apart.
+            const TWO: u32 = 0x00FF_00FF;
+            let mix = |a: u32, b: u32| (a & TWO) * (256 - t) + (b & TWO) * t;
+            (mix(a >> 8, b >> 8) & !TWO) | ((mix(a, b) >> 8) & TWO)
+        }));
+    }
+}
+
 /// How the glass of a panel takes on light for its text.
 fn reach_of(panel: &dyn GlassPanelController) -> Reach {
     if panel.glass_fuse().is_some() || panel.docks_glass() {
@@ -1197,6 +1229,12 @@ struct PanelRuntime<'a> {
     /// How much there is to see behind it (`Behind::busy`), and how that is on its way there.
     busy: f32,
     busy_easing: Easing,
+    /// How bright it is behind (`GlassInk::ambient`), on its way there too.
+    ambient: f32,
+    ambient_easing: Easing,
+    /// Its text on its way from dark to light or back, and the pixels shown in between.
+    turn: Option<InkTurn>,
+    turning: Vec<u32>,
     hover_pt: Option<(f32, f32)>,
     /// The boxes the last drawing asked about the pointer being over (`PanelCanvas::over`).
     hover_zones: Vec<UiRect>,
@@ -1340,6 +1378,7 @@ impl PanelRuntime<'_> {
         self.theme = self.theme.with_mode(mode);
         self.palette = MenuPalette::for_dock_theme(&self.theme);
         self.ink = GlassInk::of_theme(&self.theme);
+        self.turn = None;
         if let Some(on_theme) = self.on_theme {
             on_theme(mode);
         }
@@ -1403,8 +1442,22 @@ impl PanelRuntime<'_> {
 
         let mut tiles = [GlassTile::default(); MAX_GLASS_TILES];
         let tile_count = self.window_tiles(&mut tiles);
+        let turned = self.turn.as_ref().map(|turn| turn.at(Instant::now()));
+        let shade = match (self.ink.light_text, turned.unwrap_or(1.0)) {
+            (true, t) => t,
+            (false, t) => 1.0 - t,
+        };
         match &mut self.presenter {
             PanelPresenter::Shader { shader, pixels } => {
+                // All of it changes with each frame of a turn, and with the one that ends it.
+                let (pixels, upload, dirty_rect) = match (&self.turn, turned) {
+                    (Some(turn), Some(t)) if t < 1.0 => {
+                        turn.melt(pixels, t, &mut self.turning);
+                        (&self.turning, true, None)
+                    }
+                    (Some(_), _) => (&*pixels, true, None),
+                    (None, _) => (&*pixels, upload, dirty_rect),
+                };
                 let mut morph_fx = frame.morph_fx;
                 morph_fx[3] = if self.dock_material { 0.0 } else { 1.0 };
                 let material = MenuMaterial::new(
@@ -1430,7 +1483,7 @@ impl PanelRuntime<'_> {
                         fuse.light_text = self.ink.light_text;
                         let fused = material
                             .with_dock_pill(&self.theme, self.scale)
-                            .with_ambient(self.ink.ambient)
+                            .with_ambient(self.ambient)
                             .with_fuse(fuse);
                         match self.controller.glass_face() {
                             Some(face) => {
@@ -1441,15 +1494,18 @@ impl PanelRuntime<'_> {
                         }
                     }
                     None => {
-                        let text = GlassText { light: self.ink.light_text, busy: self.busy, moving: false };
+                        let text = GlassText { light: self.ink.light_text, shade, busy: self.busy, moving: false };
                         material.with_docks_glass(self.controller.docks_glass()).with_text(text, &self.theme)
                     }
                 };
                 let _ = shader.present_region(
                     upload.then_some((pixels.as_slice(), dirty_rect)),
-                    material,
+                    material.with_shade(shade),
                     vsync,
                 );
+                if turned.is_some_and(|t| t >= 1.0) {
+                    self.turn = None;
+                }
             }
             PanelPresenter::Layered { dib, pixels } => {
                 let len = w * h;
@@ -1502,7 +1558,7 @@ impl PanelRuntime<'_> {
     /// little after it is asked for: from the next frame, or from a timer with none to come.
     fn follow_ink(&mut self) {
         let fused = self.controller.glass_fuse().is_some();
-        let PanelPresenter::Shader { shader, .. } = &mut self.presenter else {
+        let PanelPresenter::Shader { shader, pixels } = &mut self.presenter else {
             return;
         };
         let card = [
@@ -1515,7 +1571,9 @@ impl PanelRuntime<'_> {
         let (busy, moving) = behind.map_or((0.0, false), |behind| {
             self.busy_easing.toward(behind.busy(), Instant::now())
         });
-        if (more || (moving && !fused)) && !self.in_frames {
+        let dynamic = self.theme.mode.is_dynamic();
+        let dimming = dynamic && (self.ambient - self.ink.ambient).abs() > 0.01;
+        if (more || (moving && !fused) || dimming) && !self.in_frames {
             // SAFETY: This thread's own window; the timer ends with it.
             let _ = unsafe { SetTimer(Some(self.hwnd), INK_TIMER_ID, INK_TIMER_MS, None) };
         }
@@ -1524,9 +1582,18 @@ impl PanelRuntime<'_> {
             let was = self.ink;
             let reach = reach_of(&*self.controller);
             self.ink = was.following(&behind, &self.theme, reach);
+            if self.turn.is_some() {
+                // One turn at a time: a backdrop that flashes does not have it flicker.
+                self.ink.light_text = was.light_text;
+            }
             let busy = std::mem::replace(&mut self.busy, busy);
-            let dynamic = self.theme.mode.is_dynamic() && was != self.ink;
+            let ambient = self.ambient_easing.toward(self.ink.ambient, Instant::now()).0;
+            let dynamic = dynamic && std::mem::replace(&mut self.ambient, ambient) != ambient;
             if was.light_text != self.ink.light_text {
+                // With the first colours read as it opens there is nothing to turn from yet.
+                if was.ambient > 0.0 {
+                    self.turn = Some(InkTurn { from: pixels.clone(), since: Instant::now() });
+                }
                 self.redraw();
             } else if (dynamic || (!fused && busy != self.busy)) && !self.in_frames {
                 self.present_dirty(false, None, false);
@@ -2254,7 +2321,10 @@ fn run_frames(
         frames += 1;
         runtime.follow_ink();
         let settled = if open_done.is_some() {
-            !fading && !runtime.controller.is_animating() && !runtime.dirty.is_dirty()
+            !fading
+                && !runtime.controller.is_animating()
+                && !runtime.dirty.is_dirty()
+                && runtime.turn.is_none()
         } else {
             !fading
         };
@@ -2455,6 +2525,10 @@ fn run_glass_panel<'a>(
         ink: GlassInk::of_theme(theme),
         busy: 0.0,
         busy_easing: Easing::default(),
+        ambient: 0.0,
+        ambient_easing: Easing::default(),
+        turn: None,
+        turning: Vec::new(),
         page_gone: PagePicture::default(),
         hover_pt: None,
         hover_zones: Vec::new(),
@@ -2510,8 +2584,12 @@ fn run_glass_panel<'a>(
     }
     while !done.load(Ordering::Acquire) {
         // SAFETY: No `DispatchMessageW` is active here, so this is the runtime's only borrow.
-        if unsafe { (*rt_ptr).controller.is_animating() || (*rt_ptr).dirty.is_dirty() } {
-            // A hover, a press or a toggle set the panel moving: play it, then idle again.
+        if unsafe {
+            (*rt_ptr).controller.is_animating()
+                || (*rt_ptr).dirty.is_dirty()
+                || (*rt_ptr).turn.is_some()
+        } {
+            // A hover, a press, a toggle or what is behind set the panel moving: play it, then idle again.
             run_frames(rt_ptr, waitable, clock.as_ref(), Some(&done));
             continue;
         }
@@ -9729,7 +9807,8 @@ mod tests {
         )
         .with_tiles(&tiles[..count])
         .with_tile_flow(panel.glass_flow());
-        let text = GlassText { light: ink.light_text, busy: behind.busy(), moving: false };
+        let shade = f32::from(u8::from(ink.light_text));
+        let text = GlassText { light: ink.light_text, shade, busy: behind.busy(), moving: false };
         let material = material.with_docks_glass(panel.docks_glass()).with_text(text, theme);
         let material = match panel.glass_dye() {
             Some((index, dye)) => material.with_dye(index, dye),
@@ -10445,6 +10524,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Text turning from dark to light goes evenly through every shade between, opaque all along,
+    /// and what does not change (an icon, marked in its lowest bits) is left as it is to the bit.
+    #[test]
+    fn text_melts_from_one_colour_into_the_other() {
+        let since = Instant::now();
+        let turn = InkTurn { from: vec![0xFF10_1214, 0x0000_0000, 0xFF33_2211, 0x8010_1010], since };
+        let to = [0xFFF0_F2F4u32, 0x80FF_0000 & 0x8080_0000, 0xFF33_2211, 0x8080_8080];
+        assert_eq!(turn.at(since), 0.0);
+        assert_eq!(turn.at(since + Duration::from_secs_f32(InkTurn::SECONDS)), 1.0);
+        let (mut out, mut last) = (Vec::new(), 0);
+        for step in 0..=16 {
+            turn.melt(&to, step as f32 / 16.0, &mut out);
+            let red = (out[0] >> 16) & 0xFF;
+            assert!(out[0] >> 24 == 0xFF && (step == 0 || (10..=18).contains(&(red - last))), "{step}: {:08X}", out[0]);
+            assert_eq!(out[2], 0xFF33_2211);
+            assert_eq!(out[3] >> 24, 0x80);
+            last = red;
+        }
+        assert_eq!(out, to);
+        turn.melt(&to, 0.0, &mut out);
+        assert_eq!(out, turn.from);
     }
 
     /// Helper that draws a panel offscreen into a `w x h` buffer with optional card-local partial

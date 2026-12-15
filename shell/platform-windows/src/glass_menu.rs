@@ -544,7 +544,7 @@ impl GlassMenuRuntime {
     fn update_theme(&mut self, theme: &DockTheme) {
         self.theme = theme.clone();
         self.palette = MenuPalette::for_dock_theme(theme);
-        self.text.light = theme.mode.is_dark();
+        self.text = gpu::GlassText { busy: self.text.busy, ..gpu::GlassText::of_theme(theme) };
         self.base_glass.clear();
         self.overlay_dirty = true;
         self.animating = true;
@@ -936,8 +936,8 @@ impl GlassMenuRuntime {
             let area = [self.capsule_x + half[0], self.capsule_y + half[1], half[0], half[1]];
             let text = shader.text_over(area, &self.theme);
             let was = std::mem::replace(&mut self.text, text);
-            if was.light != text.light {
-                self.palette.set_light_text(text.light);
+            if was.shade != text.shade {
+                self.palette.set_light_text(text.shade);
                 self.base_glass.clear();
                 self.overlay_dirty = true;
             }
@@ -4126,7 +4126,8 @@ mod tests {
             area[2] * 0.5 - inset,
             MENU_ITEM_HEIGHT_DIPS * 0.5,
         ];
-        let text = gpu::GlassText { light: ink.light_text, busy: behind.busy(), moving: false };
+        let shade = f32::from(u8::from(ink.light_text));
+        let text = gpu::GlassText { light: ink.light_text, shade, busy: behind.busy(), moving: false };
         let material = MenuMaterial::new(
             body,
             [0.0; 4],

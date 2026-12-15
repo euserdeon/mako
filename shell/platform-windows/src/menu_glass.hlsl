@@ -597,22 +597,24 @@ float3 within_reach(float3 color, bool light_text, float3 floor_of) {
 // tone asks for (`dock_light.w`). With less of it the glass is clear, its text follows what is
 // behind (`glass_ink.rs`), and only where that goes against the text is it helped: a little on clear
 // glass, more on glass half way, which is neither dark nor light of itself.
-float3 for_text(float3 color, bool dark, bool light_text, float3 floor_of) {
+float3 for_text(float3 color, bool dark, float light_text, float3 floor_of) {
     color = lerp(color, within_reach(color, dark, floor_of), dock_light.w);
     float help = lerp(0.35, 0.72, smoothstep(0.15, 0.50, dock_light.w)) * (1.0 - dock_light.w);
-    return lerp(color, within_reach(color, light_text, floor_of), help);
+    float3 helped = lerp(within_reach(color, false, floor_of), within_reach(color, true, floor_of), light_text);
+    return lerp(color, helped, help);
 }
 
 // The launcher's and Spotlight's, which are the Dock's own glass: their text follows what is behind
 // (`glass_ink.rs`), and only where that goes against it, and by so much, is the glass brought nearer.
-float3 for_ink(float3 color, bool light_text) {
+// `light_text`: 1 under light text, 0 under dark, and between the two as one turns into the other.
+float3 for_ink(float3 color, float light_text) {
     // What is lighter behind stays lighter: a help that came and went would leave rings around it.
     float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
-    float edge = light_text ? 0.47 : 0.47 + 0.22 * luma;
-    float off = luma - edge;
-    float bend = sqrt(off * off + 0.003);
-    float held = 0.5 * (luma + edge + (light_text ? -bend : bend));
-    return saturate(color + (held - luma) * 0.85);
+    float2 edge = float2(0.47 + 0.22 * luma, 0.47);
+    float2 off = luma - edge;
+    float2 bend = sqrt(off * off + 0.003) * float2(1.0, -1.0);
+    float2 held = 0.5 * (luma + edge + bend);
+    return saturate(color + (lerp(held.x, held.y, light_text) - luma) * 0.85);
 }
 
 // How light what is behind is around `p`: far and wide, so that no shape of it is left.
@@ -645,7 +647,7 @@ float3 dyed_glass(float3 color, float light, float depth, float2 normal, float d
 float4 launcher_pixel(float2 p) {
     float dpi = geometry.x;
     bool dark = geometry.w > 0.5;
-    bool light_text = fuse_fx.w > 0.5;
+    float light_text = fuse_fx.w;
     float open_alpha = morph_fx.x > 0.0 ? saturate(morph_fx.x) : 1.0;
 
     // Round while it is a drop, with the Dock's corners once it is big enough for them.
@@ -864,7 +866,7 @@ float4 launcher_pixel(float2 p) {
         glass.rgb += fringe * abs(side) * glass.a
             * (side > 0.0 ? float3(-0.03, 0.01, 0.10) : float3(0.09, 0.01, -0.04));
 
-        glass.rgb *= 1.0 - (light_text ? 0.20 : 0.085) * cast * (1.0 - raised);
+        glass.rgb *= 1.0 - lerp(0.085, 0.20, light_text) * cast * (1.0 - raised);
         float dyed = raised * raised_dyed;
         if (dyed > 0.0) {
             float light_there = sampling.w > 0.0 ? light_around(p) : 0.5;
@@ -872,8 +874,8 @@ float4 launcher_pixel(float2 p) {
                 raised_n, raised_down, dyed) * glass.a;
         }
         if (raised > 0.0) {
-            float fill = (light_text ? 0.06 : 0.10) * (1.5 - 1.0 * raised_down) * (1.0 - 0.55 * raised_dyed);
-            fill = lerp(fill, (light_text ? 0.34 : 0.58) * (1.12 - 0.26 * raised_down), raised_lift);
+            float fill = lerp(0.10, 0.06, light_text) * (1.5 - 1.0 * raised_down) * (1.0 - 0.55 * raised_dyed);
+            fill = lerp(fill, lerp(0.58, 0.34, light_text) * (1.12 - 0.26 * raised_down), raised_lift);
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * fill);
             glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), raised_n,
                 raised_depth, 0.85 * dock_light.x, 0.12) * glass.a, raised);
@@ -881,19 +883,19 @@ float4 launcher_pixel(float2 p) {
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * saturate(rim));
         }
         if (tab > 0.0) {
-            float fill = (light_text ? 0.18 : 0.46) * (1.12 - 0.26 * tab_down);
+            float fill = lerp(0.46, 0.18, light_text) * (1.12 - 0.26 * tab_down);
             glass.rgb = lerp(glass.rgb, glass.aaa, tab * fill);
             glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), tab_n,
                 tab_depth, 0.85 * dock_light.x, 0.12) * glass.a, tab);
         }
         if (lens > 0.0) {
             float down = saturate((p.y - fuse_lens.y) / max(fuse_lens.w * 2.0, 1.0) + 0.5);
-            float fill = (light_text ? 0.15 : 0.32) * (1.14 - 0.28 * down);
+            float fill = lerp(0.32, 0.15, light_text) * (1.14 - 0.28 * down);
             glass.rgb = lerp(glass.rgb, glass.aaa, lens * fill);
             glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), lens_n,
                 lens_depth, 0.85 * dock_light.x, 0.12) * glass.a, lens);
         }
-        light *= (light_text ? 0.035 : 0.06) * (1.0 + 3.0 * saturate(1.0 - depth / 1.8));
+        light *= lerp(0.06, 0.035, light_text) * (1.0 + 3.0 * saturate(1.0 - depth / 1.8));
         glass.rgb = lerp(glass.rgb, glass.aaa, saturate(light));
 
         // Clear glass shows what is behind as it is. Right around the letters, and only there, it
@@ -910,12 +912,12 @@ float4 launcher_pixel(float2 p) {
                 float2 tap = way * far * 9.5 * dpi;
                 if (of_page > 0.0) {
                     ink += weight * of_page
-                        * text_ink(foreground, q + tap, light_text);
+                        * text_ink(foreground, q + tap, light_text > 0.5);
                 }
                 if (of_gone > 0.0) {
                     float2 from = still - float2(going.x, 0.0) + tap;
                     ink += weight * of_gone
-                        * text_ink(gone, from, light_text);
+                        * text_ink(gone, from, light_text > 0.5);
                 }
                 weights += weight;
                 soft += sample_desktop(p + shift + way * far * 18.0 * dpi);
@@ -1100,8 +1102,8 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // leaves the Dock, evenly to its edge: left darker there, the glass would have a dark
             // frame.
             float3 floor_of = tiles_info.x > 0.5 ? TILES_FLOOR : MENU_FLOOR;
-            color = as_dock ? for_ink(color, material.w > 0.5)
-                            : lerp(color, for_text(color, dark, material.w > 0.5, floor_of), frost_mix);
+            color = as_dock ? for_ink(color, material.w)
+                            : lerp(color, for_text(color, dark, material.w, floor_of), frost_mix);
         }
 
         if (tile_dye > 0.0) {

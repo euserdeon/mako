@@ -83,9 +83,13 @@ impl MenuPalette {
     }
 
     /// The same glass with its labels light or dark.
-    pub(crate) fn set_light_text(&mut self, light: bool) {
-        let of = Self::for_theme(if light { DockThemeMode::Dark } else { DockThemeMode::Light });
-        (self.text, self.destructive_icon) = (of.text, of.destructive_icon);
+    /// `light`: `0..=1`, between the two while the one turns into the other.
+    pub(crate) fn set_light_text(&mut self, light: f32) {
+        let (from, to) = (Self::for_theme(DockThemeMode::Light), Self::for_theme(DockThemeMode::Dark));
+        let mix = |a: f32, b: f32| a + (b - a) * light;
+        let between = |a: ColorRgb, b: ColorRgb| ColorRgb { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b) };
+        self.text = between(from.text, to.text);
+        self.destructive_icon = between(from.destructive_icon, to.destructive_icon);
     }
 
     pub(crate) fn for_dock_theme(theme: &DockTheme) -> Self {

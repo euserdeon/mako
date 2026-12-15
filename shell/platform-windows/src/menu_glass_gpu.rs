@@ -225,6 +225,8 @@ pub(crate) const MAX_GLASS_TILES: usize = 12;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GlassText {
     pub(crate) light: bool,
+    /// How light it is, `0..=1`, on its way from the one to the other.
+    pub(crate) shade: f32,
     pub(crate) busy: f32,
     /// Still on its way to what is behind now: to be asked for again with the next frame.
     pub(crate) moving: bool,
@@ -257,6 +259,7 @@ impl GlassText {
     pub(crate) fn of_theme(theme: &DockTheme) -> Self {
         Self {
             light: theme.mode.is_dark(),
+            shade: f32::from(u8::from(theme.mode.is_dark())),
             busy: 0.0,
             moving: false,
         }
@@ -366,7 +369,7 @@ impl MenuMaterial {
     /// menu is thicker than the pieces of `with_tiles` (which come first): even the little there is
     /// in an open sky, stars and all, is only a glow in it.
     pub(crate) fn with_text(mut self, text: GlassText, theme: &DockTheme) -> Self {
-        self.material[3] = f32::from(u8::from(text.light));
+        self.material[3] = text.shade;
         let in_pieces = self.tiles_info[0] > 0.0;
         let (reach, least) = if self.turn_fx[1] > 0.0 {
             // A little more than the Dock's: lines of small text lie on it.
@@ -380,6 +383,14 @@ impl MenuMaterial {
         let blur = theme.sheet_blur_dips(least + (1.0 - least) * text.busy);
         self.material[2] = self.material[2].max(DockTheme::frost_of(blur));
         self.page_fx[3] = self.page_fx[3].max(blur * self.geometry[0]);
+        self
+    }
+
+    /// Its text is this light, `0..=1`: between the two of `with_text` and `with_fuse` while the
+    /// one turns into the other. Goes after them.
+    pub(crate) fn with_shade(mut self, shade: f32) -> Self {
+        self.material[3] = shade;
+        self.fuse_fx[3] = shade;
         self
     }
 
@@ -584,6 +595,7 @@ pub(crate) struct MenuShader {
     /// The text as `light_text` had it last.
     text: Option<GlassInk>,
     busy: Easing,
+    shade: Easing,
     /// Blurs what is behind, for surfaces more frosted than the Dock.
     blur: Option<GlassBlur>,
     /// Goes up with each backdrop that comes.
@@ -662,6 +674,7 @@ impl MenuShader {
             ink: None,
             text: None,
             busy: Easing::default(),
+            shade: Easing::default(),
             blur: None,
             backdrops: 0,
         })
@@ -803,10 +816,12 @@ impl MenuShader {
         });
         let ink = behind.map_or(ink, |behind| ink.following(&behind, theme, MENU));
         self.text = Some(ink);
+        let (shade, turning) = self.shade.toward(f32::from(u8::from(ink.light_text)), Instant::now());
         GlassText {
             light: ink.light_text,
+            shade,
             busy,
-            moving: moving || more,
+            moving: moving || more || turning,
         }
     }
 
@@ -1445,7 +1460,7 @@ pub(crate) mod tests {
         for theme in [DockTheme::light(), DockTheme::dark()] {
             let theme = theme.clone().with_tint_level(Some(0.01));
             let seen = [0.0, 0.35, 1.0].map(|busy| {
-                let text = GlassText { light: theme.mode.is_dark(), busy, moving: false };
+                let text = GlassText { busy, ..GlassText::of_theme(&theme) };
                 let menu = MenuMaterial::new(
                     body,
                     [0.0; 4],
@@ -1593,6 +1608,36 @@ pub(crate) mod tests {
             let (bare, letter, picture) = (rough(None), rough(Some(false)), rough(Some(true)));
             assert!(letter * 10 < bare * 8, "light {light}: {letter} beside a letter, {bare} without");
             assert!((picture - bare).abs() <= 2, "light {light}: {picture} beside an icon, {bare} without");
+        }
+    }
+
+    /// As its text turns from dark to light the glass goes with it, a little with each frame.
+    #[test]
+    fn the_glass_turns_with_its_text_and_never_jumps() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let size = (240u32, 200u32);
+        let body = GlassShape::rounded(Vec2::new(120.0, 100.0), Vec2::new(100.0, 80.0), 20.0, 4.0);
+        let empty = vec![0u32; (size.0 * size.1) as usize];
+        let theme = DockTheme::light();
+        for shade in [0xFF40_4040u32, 0xFF80_8080, 0xFFE0_E0E0] {
+            let desktop = vec![shade; empty.len()];
+            let steps: Vec<i32> = (0..=10)
+                .map(|step| {
+                    let material = MenuMaterial::new(
+                        body, [0.0; 4], [1.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 2], 1.0, &theme,
+                        &MenuPalette::for_dock_theme(&theme),
+                    )
+                    .with_docks_glass(true)
+                    .with_text(GlassText::of_theme(&theme), &theme)
+                    .with_shade(step as f32 / 10.0);
+                    let out = gpu.render(size, &desktop, &empty, material).unwrap();
+                    i32::from(unpack(out[(100 * size.0 + 120) as usize]).1)
+                })
+                .collect();
+            let whole = steps[0] - steps[10];
+            assert!(whole > 5, "{shade:08X}: {steps:?}");
+            let even = steps.windows(2).all(|two| (two[0] - two[1] - whole / 10).abs() <= 2);
+            assert!(even, "{shade:08X}: {steps:?}");
         }
     }
 
