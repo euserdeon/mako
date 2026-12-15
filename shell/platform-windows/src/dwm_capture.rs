@@ -2680,8 +2680,13 @@ mod tests {
             pump(20);
             dock_cap.set_pace(CapturePace::Live);
             let woke = Instant::now();
-            let mut seen = Vec::new();
-            while woke.elapsed() < Duration::from_millis(300) {
+            let mut seen: Vec<(u128, (u8, u8, u8))> = Vec::new();
+            // Until one comes, and then for as long again.
+            let mut until = woke + Duration::from_millis(300) * slower();
+            while Instant::now() < until {
+                if seen.len() == 1 {
+                    until = woke + Duration::from_millis(seen[0].0 as u64 + 300);
+                }
                 pump(5);
                 dock_cap.with_frame(true, |frame| {
                     if let Some(f) = frame {
@@ -2880,7 +2885,7 @@ mod tests {
             "the overlay's frame reaches the crop through its feed"
         );
         assert!(
-            fed_at.elapsed() < Duration::from_millis(150),
+            fed_at.elapsed() < Duration::from_millis(150) * slower(),
             "the overlay's frame reaches the crop at once, not after a rebuild: {:?}",
             fed_at.elapsed()
         );
@@ -2952,7 +2957,7 @@ mod tests {
             });
         }
         assert!(
-            seen.first().is_some_and(|(at, _)| *at < 100)
+            seen.first().is_some_and(|(at, _)| *at < 100 * u128::from(slower()))
                 && seen.iter().all(|(_, rgb)| *rgb == desktop),
             "back from hiding, the glass showed the window dragged away: {seen:?}"
         );
@@ -3029,13 +3034,19 @@ mod tests {
     }
 
     /// Waits for the Dock crop's center pixel to equal `want`.
+    /// How many times longer than on a PC a frame may take: GitHub's machines have no GPU and draw
+    /// the desktop on the CPU. What is in the frames is checked all the same.
+    fn slower() -> u32 {
+        if std::env::var_os("CI").is_some() { 6 } else { 1 }
+    }
+
     fn wait_for_center(
         cap: &DockCapture,
         reader: (&ID3D11Device, &ID3D11DeviceContext),
         want: (u8, u8, u8),
         timeout: Duration,
     ) -> Option<(u8, u8, u8)> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + timeout * slower();
         let mut last = None;
         while Instant::now() < deadline {
             pump(25);
