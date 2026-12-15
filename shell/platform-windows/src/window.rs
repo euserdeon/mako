@@ -702,7 +702,6 @@ impl DockHitRegion {
         let cx = px + hx;
         let cy = py + hy;
         let r = radius.clamp(0.0, hx.min(hy));
-        let r3 = r * r * r;
 
         let mut spans: Vec<(i32, i32)> = Vec::with_capacity(extra_rects.len() + 2);
         let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
@@ -716,7 +715,7 @@ impl DockHitRegion {
                 let half_span = if qy <= 0.0 {
                     hx
                 } else {
-                    (hx - r) + (r3 - qy * qy * qy).max(0.0).cbrt()
+                    (hx - r) + (r * r - qy * qy).max(0.0).sqrt()
                 };
                 let x0 = (cx - half_span).floor().clamp(0.0, w as f32) as i32;
                 let x1 = (cx + half_span).ceil().clamp(0.0, w as f32) as i32;

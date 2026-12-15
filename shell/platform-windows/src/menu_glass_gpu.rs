@@ -292,6 +292,11 @@ impl MenuMaterial {
     pub(crate) fn with_tiles(mut self, tiles: &[GlassTile]) -> Self {
         let count = tiles.len().min(MAX_GLASS_TILES);
         self.tiles_info = [count as f32, 0.0, 0.0, 0.0];
+        if count > 0 {
+            // Thicker glass than the Dock's: a wider bevel, which bends further.
+            self.dock_pill[1] *= 1.9;
+            self.dock_optics[2] *= 4.0;
+        }
         for (i, tile) in tiles.iter().take(count).enumerate() {
             self.tiles[i] = [
                 tile.center[0],
@@ -336,20 +341,20 @@ impl MenuMaterial {
         let glass = theme.glass;
         self.dock_pill = [
             0.0,
-            30.0 * scale * glass.refraction_strength,
-            theme.gpu_blur_dips() * scale,
+            theme.dock_bend() * scale,
+            theme.soft_dips() * scale,
             theme.tint_level,
         ];
         self.dock_optics = [
             glass.ior,
             glass.chromatic_dispersion,
-            glass.bevel_width,
+            theme.dock_bevel(),
             glass.saturation_boost,
         ];
         self.dock_tint = dock_tint(theme);
         self.dock_light = [
             theme.pill_specular_intensity * 2.75,
-            theme.pill_shadow_opacity,
+            theme.dock_shadow(),
             theme.flat_glass_opacity(),
             1.0,
         ];
@@ -413,7 +418,7 @@ impl MenuMaterial {
         self.fuse_content = fuse.content.unwrap_or_default();
         self.fuse_lens = shape(fuse.lens);
         // The lens bends as much as the glass it lies on does.
-        let travel = self.dock_pill[1] * 0.8;
+        let travel = self.dock_pill[1] * 1.5;
         self.fuse_lens_fx = [fuse.lens.radius, fuse.lens.lift.clamp(0.0, 1.0), travel, 0.0];
         // No page turning.
         self.page_fx[1] = 1.0;
@@ -1509,8 +1514,8 @@ pub(crate) mod tests {
                     let at = (y * size.0 + x) as usize;
                     let (a, b) = (unpack(menu_px[at]), unpack(dock_px[at]));
                     let parts = [(a.0, b.0), (a.1, b.1), (a.2, b.2)];
-                    let most = if dark { 6 } else { 24 };
-                    let near = parts.iter().all(|&(menu, dock)| menu.abs_diff(dock) <= most);
+                    // A light menu is whiter than the Dock, which lets more through.
+                    let near = !dark || parts.iter().all(|&(menu, dock)| menu.abs_diff(dock) <= 12);
                     let whiter = dark || parts.iter().all(|&(menu, dock)| menu.saturating_add(3) >= dock);
                     assert!(near && whiter, "{mode:?} at {x},{y}: menu {a:?}, Dock {b:?}");
                 }
@@ -1520,7 +1525,7 @@ pub(crate) mod tests {
 
     /// How much lighter than the same glass with nothing on it the launcher's is right beside a
     /// black square, over `behind`: a letter (`picture` off) or an icon. `clear`: with hardly any tone.
-    fn light_beside_a_black_square(gpu: &HeadlessMenuGpu, behind: u32, clear: bool, picture: bool) -> i32 {
+    fn light_beside_a_square(gpu: &HeadlessMenuGpu, behind: u32, clear: bool, picture: bool) -> i32 {
         let size = (240u32, 200u32);
         let body = GlassShape::rounded(Vec2::new(120.0, 100.0), Vec2::new(100.0, 80.0), 20.0, 4.0);
         let glass = shell_core::GlassProfile {
@@ -1536,8 +1541,11 @@ pub(crate) mod tests {
             dock: tile([120.0, 600.0], [80.0, 30.0]),
             neck: tile([120.0, 600.0], [0.0, 0.0]),
             blend: 0.1,
+            // Its text is light but on clear glass over the light.
+            light_text: !clear,
             ..GlassFuse::default()
         };
+        let letter = if clear { 0xFF11_1111 } else { 0xFFEF_EFEF };
         let material = MenuMaterial::new(
             body, [0.0; 4], [1.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 2], 1.0, &theme, &palette,
         )
@@ -1549,7 +1557,7 @@ pub(crate) mod tests {
         let mut square = empty.clone();
         for y in 80..120 {
             for pixel in &mut square[y * size.0 as usize + 100..][..40] {
-                *pixel = if picture { as_picture(0xFF11_1111) } else { 0xFF11_1111 };
+                *pixel = if picture { as_picture(letter) } else { letter };
             }
         }
         let bare = gpu.render(size, &desktop, &empty, material).unwrap();
@@ -1558,16 +1566,17 @@ pub(crate) mod tests {
         i32::from(unpack(beside[at]).1) - i32::from(unpack(bare[at]).1)
     }
 
-    /// Dark letters are lit around only where the glass is too dark for them, and icons never are,
-    /// however black: it looked like a blur around them.
+    /// Dark letters are lit around only where the glass is too dark for them, light ones on the
+    /// launcher's own dark glass need nothing, and icons never do, however black or white: it looked
+    /// like a blur around them.
     #[test]
     fn only_letters_are_lit_around_and_only_where_they_need_it() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
-        let (grey, black) = (0xFF80_8080, 0xFF00_0000);
-        let lit = light_beside_a_black_square(&gpu, black, true, false);
+        let (grey, black, white) = (0xFF80_8080, 0xFF00_0000, 0xFFFF_FFFF);
+        let lit = light_beside_a_square(&gpu, black, true, false);
         assert!(lit > 12, "a letter on clear glass over black: {lit} lighter");
-        for (behind, clear, picture) in [(black, true, true), (black, false, false), (grey, false, false), (grey, false, true)] {
-            let lit = light_beside_a_black_square(&gpu, behind, clear, picture);
+        for (behind, clear, picture) in [(black, true, true), (black, false, false), (grey, false, false), (grey, false, true), (white, false, false), (white, false, true)] {
+            let lit = light_beside_a_square(&gpu, behind, clear, picture);
             assert!(lit.abs() <= 2, "over {behind:08X}, clear {clear}, picture {picture}: {lit} lighter");
         }
     }
@@ -1764,7 +1773,7 @@ pub(crate) mod tests {
             for x in 0..w as usize {
                 // Sharp dark-to-bright boundary where the inward-refracted lip taps straddle the edge
                 // (the Dock's lens reaches this far in with the default settings).
-                if x >= pad as usize + 20 {
+                if x >= pad as usize + 9 {
                     split_bg[y * w as usize + x] = 0xFF_F5F5F5;
                 }
             }

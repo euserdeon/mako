@@ -26,7 +26,7 @@ fn dock_on(display: ScreenRect, side: DockSide, scale: f32) -> DockGlass {
     DockGlass {
         now,
         rest: now,
-        corner_radius: 29.0 * scale,
+        corner_radius: 18.6 * scale,
         side,
     }
 }
@@ -926,10 +926,11 @@ fn the_playing_card_takes_the_colour_of_its_cover() {
     assert_eq!(cards, 1);
 }
 
-/// The launcher is light glass in the light theme and dark in the dark one over anything, as a menu
-/// is, so its text never changes colour; and what is behind it still shows.
+/// The launcher is macOS's in the light theme: a dark pane, as light as measured on that over known
+/// greys. It is darker still in the dark one, never too light for its light text in either, and what
+/// is behind it still shows.
 #[test]
-fn light_glass_is_never_dark_nor_dark_glass_light() {
+fn the_launcher_is_as_dark_as_the_macs() {
     let Ok(gpu) = HeadlessMenuGpu::new() else { return };
     let size = (900, 700);
     let blank = vec![0u32; (size.0 * size.1) as usize];
@@ -937,12 +938,12 @@ fn light_glass_is_never_dark_nor_dark_glass_light() {
     let dock = DockGlass {
         now,
         rest: now,
-        corner_radius: 29.0,
+        corner_radius: 18.6,
         side: DockSide::Bottom,
     };
     let mut glass = super::pour([60.0, 40.0, 780.0, 560.0], dock, 1.0, 1.0);
-    for (theme, light_text) in [(DockTheme::light(), false), (DockTheme::dark(), true)] {
-        glass.fuse.light_text = light_text;
+    glass.fuse.light_text = true;
+    for (theme, most) in [(DockTheme::light(), 0.54), (DockTheme::dark(), 0.48)] {
         for blur in [0.0, 1.0] {
             let face = GlassFace {
                 frost: blur,
@@ -960,10 +961,13 @@ fn light_glass_is_never_dark_nor_dark_glass_light() {
                 let [r, g, b] = [16, 8, 0].map(|shift| ((px >> shift) & 255) as f32 / 255.0);
                 0.2126 * r + 0.7152 * g + 0.0722 * b
             });
-            let within = if light_text { 0.0..=0.48 } else { 0.60..=1.0 };
-            assert!(looks.iter().all(|luma| within.contains(luma)), "{light_text} {blur}: {looks:?}");
-            let least = if light_text { 0.2 } else { 0.15 };
-            assert!(looks[4] - looks[0] > least, "as good as opaque: {looks:?}");
+            let told = format!("{:?} {blur}: {looks:?}", theme.mode);
+            assert!(looks.iter().all(|&luma| luma <= most), "{told}");
+            assert!(looks[4] - looks[0] > 0.2, "as good as opaque: {told}");
+            if !theme.mode.is_dark() {
+                // 0.50 behind, at its middle: 0.39 there.
+                assert!((looks[2] - 0.39).abs() < 0.02, "{told}");
+            }
         }
     }
 }
@@ -1223,25 +1227,25 @@ fn shoot_turning(
     (size, out)
 }
 
-/// The tone reaches the launcher: next to none of it, and over a dark app the glass is nearly as
-/// dark as that; from the middle of the slider's first part on it is light.
+/// The tone reaches the launcher: next to none of it, and over a light page the glass is nearly as
+/// light as that; from the middle of the slider's first part on it is dark, in both themes.
 #[test]
 fn the_tone_goes_from_clear_glass_to_thick() {
     let Ok(gpu) = HeadlessMenuGpu::new() else { return };
-    for (theme, color) in [(DockTheme::light(), 0xFF14_161A), (DockTheme::dark(), 0xFFF0_F0F0)] {
+    for theme in [DockTheme::light(), DockTheme::dark()] {
         let dark = theme.mode.is_dark();
         let looks = [0.01, 0.06, 0.12, 0.60].map(|tone| {
             let theme = theme.clone().with_tint_level(Some(tone));
             let mut p = panel();
             p.side.mode = theme.mode;
             settle(&mut p);
-            let (size, out) = shoot_over(&gpu, &mut p, &theme, &|size| vec![color; (size.0 * size.1) as usize]);
+            let (size, out) = shoot_over(&gpu, &mut p, &theme, &|size| vec![0xFFF0_F0F0; (size.0 * size.1) as usize]);
             // Between the column and the page, where nothing is drawn.
             let at = (size.1 / 2 * size.0 + 52) as usize;
             let [r, g, b] = [16, 8, 0].map(|shift| ((out[at] >> shift) & 255) as f32 / 255.0);
             0.2126 * r + 0.7152 * g + 0.0722 * b
         });
-        let steps = looks.map(|look| if dark { 1.0 - look } else { look });
+        let steps = looks.map(|look| 1.0 - look);
         assert!(steps[0] < 0.30, "dark {dark}, next to no tone: {looks:?}");
         assert!(steps.windows(2).all(|two| two[1] > two[0] - 0.01), "dark {dark}: {looks:?}");
         assert!(steps[2] > steps[0] + 0.15, "dark {dark}: {looks:?}");

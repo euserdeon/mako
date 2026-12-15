@@ -144,7 +144,7 @@ pub(crate) fn behind_in(
         }
         behind.detail += (squares - sum * sum).max(0.0f32).sqrt() / 32.0;
     }
-    (GlassInk::of_theme(theme).following(&behind, theme, reach), behind)
+    (GlassInk::first(theme, reach).following(&behind, theme, reach), behind)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,7 +233,7 @@ mod tests {
         let dock = DockGlass {
             now,
             rest: now,
-            corner_radius: 29.0,
+            corner_radius: 18.6,
             side: DockSide::Bottom,
         };
         let panel = [160.0, 92.0, 680.0, 580.0];

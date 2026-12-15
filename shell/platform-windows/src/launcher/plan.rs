@@ -344,7 +344,7 @@ pub(super) fn dock_below(display: ScreenRect, scale: f32) -> DockGlass {
     DockGlass {
         now,
         rest: now,
-        corner_radius: h * 0.47,
+        corner_radius: h * 0.30,
         side: DockSide::Bottom,
     }
 }

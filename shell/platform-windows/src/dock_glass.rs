@@ -132,14 +132,14 @@ impl Constants {
         position: DockPosition,
     ) {
         let glass = theme.glass;
-        let blur = theme.gpu_blur_dips() * scale;
-        self.geometry = [radius, 1.0, scale, 30.0 * scale * glass.refraction_strength];
+        let blur = theme.soft_dips() * scale;
+        self.geometry = [radius, 0.0, scale, theme.dock_bend() * scale];
         self.optics = [glass.ior, glass.chromatic_dispersion, blur, theme.tint_level];
         self.lighting = [
             -0.60,
             -0.80,
             theme.pill_specular_intensity * 2.75,
-            theme.pill_shadow_opacity,
+            theme.dock_shadow(),
         ];
         self.tint = dock_tint(theme);
         self.appearance = [
@@ -153,7 +153,7 @@ impl Constants {
             DockPosition::Left => 1.0,
             DockPosition::Right => 2.0,
         };
-        self.material = [glass.bevel_width, glass.saturation_boost, edge_code, 0.0];
+        self.material = [theme.dock_bevel(), glass.saturation_boost, edge_code, 0.0];
     }
 
     /// One piece of glass with the launcher pouring out of it, on a canvas at `origin`.
@@ -1056,7 +1056,7 @@ impl GpuDockGlass {
         if adaptive && self.luminance.is_none() {
             self.luminance = Some(LuminanceMeter::new(&self.device));
         }
-        let blur = theme.gpu_blur_dips() * scale;
+        let blur = theme.soft_dips() * scale;
         self.frost = (theme.frost(), theme.frost_dips() * scale);
         if let Some(capture) = &self.capture {
             let max_blur = if adaptive {
@@ -1365,6 +1365,49 @@ mod tests {
 
     use super::*;
     use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+
+    /// What macOS 27's Dock makes of what is behind it, measured on captures of its whole screen in
+    /// the light and in the dark appearance (how light, `0..=1`, behind the glass and through it), and
+    /// the same for its edge: a line of light above and below, a dark one at the sides, no shadow.
+    #[test]
+    fn the_dock_is_as_light_as_the_macs() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else { return };
+        let size = (400u32, 160u32);
+        let now = [60.0, 50.0, 280.0, 60.0];
+        let dock = crate::launcher::docks::DockGlass {
+            now,
+            rest: now,
+            corner_radius: 18.0,
+            side: crate::launcher::docks::DockSide::Bottom,
+        };
+        let shade = |luma: f32| ((luma * 255.0).round() as u32 * 0x01_0101) | 0xFF00_0000;
+        for (theme, measured) in [
+            (DockTheme::light(), [(0.19, 0.30), (0.195, 0.302), (0.66, 0.64), (1.0, 0.898)]),
+            (DockTheme::dark(), [(0.206, 0.222), (0.206, 0.216), (0.556, 0.456), (0.556, 0.457)]),
+        ] {
+            for (behind, through) in measured {
+                let desktop = vec![shade(behind); (size.0 * size.1) as usize];
+                let none = Pouring::default();
+                let glass = dock_in_picture(&gpu, size, &desktop, &theme, dock, &none, 1.0);
+                let at = |x: u32, y: u32| {
+                    let px = glass[(y * size.0 + x) as usize];
+                    let a = (px >> 24) as f32 / 255.0;
+                    ((px >> 8) & 0xFF) as f32 / 255.0 + behind * (1.0 - a)
+                };
+                let pane = at(200, 80);
+                let told = format!("{:?} over {behind}", theme.mode);
+                assert!((pane - through).abs() < 0.02, "{told}: {pane}, the Mac's {through}");
+                let (above, below) = (at(200, 50), at(200, 109));
+                assert!((above - below).abs() < 0.02 && above > pane + 0.06, "{told}: {above} {below} {pane}");
+                let (beside, inside) = (at(59, 80), at(61, 80));
+                assert!(beside < behind * 0.85, "{told}: no dark line beside it ({beside})");
+                assert!((inside - pane).abs() < 0.03, "{told}: light at its side ({inside})");
+                for (x, y) in [(200, 46), (200, 113), (54, 80)] {
+                    assert!((at(x, y) - behind).abs() < 0.01, "{told}: a shadow at {x},{y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn settings_aware_dock_shader_compiles_without_a_window() {

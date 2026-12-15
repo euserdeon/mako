@@ -1324,7 +1324,8 @@ impl PanelRuntime<'_> {
     fn set_theme(&mut self, mode: DockThemeMode) {
         self.theme = self.theme.with_mode(mode);
         self.palette = MenuPalette::for_dock_theme(&self.theme);
-        self.ink = GlassInk::of_theme(&self.theme);
+        let reach = if self.controller.glass_fuse().is_some() { SHEET } else { MENU };
+        self.ink = GlassInk::first(&self.theme, reach);
         if let Some(on_theme) = self.on_theme {
             on_theme(mode);
         }
@@ -2421,6 +2422,7 @@ fn run_glass_panel<'a>(
     // A panel whose glass grows in by itself needs no fade in on top.
     let fades_in = !backdrop.instant_open && !controller.morphs_open();
 
+    let reach = if controller.glass_fuse().is_some() { SHEET } else { MENU };
     let mut runtime = PanelRuntime {
         hwnd,
         win_rect,
@@ -2438,7 +2440,7 @@ fn run_glass_panel<'a>(
         on_theme,
         scrub_targets,
         scrub_current,
-        ink: GlassInk::of_theme(theme),
+        ink: GlassInk::first(theme, reach),
         busy: 0.0,
         busy_easing: Easing::default(),
         page_gone: PagePicture::default(),

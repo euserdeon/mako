@@ -217,6 +217,33 @@ impl DockTheme {
             .unwrap_or_else(|| self.tint_ramp(nominal_blur, 3.0).max(nominal_blur))
     }
 
+    /// How far what is seen through the Dock's glass is blurred, at least: a Gaussian's deviation in
+    /// DIPs, as macOS's at the theme's own blur.
+    pub fn soft_dips(&self) -> f32 {
+        let nominal = if self.mode.is_dark() { 0.78 } else { 1.20 };
+        2.2 * self.gpu_blur_dips() / nominal
+    }
+
+    /// How dark the Dock's own shadow is. macOS's casts none, and neither does this one at the
+    /// setting's default; more of it is there for who asks for it.
+    pub fn dock_shadow(&self) -> f32 {
+        let own = if self.mode.is_dark() { 0.42 } else { 0.30 };
+        own * 3.0 * (self.glass.shadow_strength - 1.0).max(0.0)
+    }
+
+    /// How wide the Dock's bevel is, in DIPs: macOS's bends what is behind it in a band this narrow
+    /// (six at the setting's default), and past that the setting widens it faster and faster.
+    pub fn dock_bevel(&self) -> f32 {
+        let asked = self.glass.bevel_width / 24.0;
+        6.0 * asked * asked.max(1.0).powi(2)
+    }
+
+    /// How far the Dock's bevel bends it at the very edge, in DIPs: the further the wider it is.
+    pub fn dock_bend(&self) -> f32 {
+        let wide = (self.glass.bevel_width / 24.0).max(1.0);
+        16.0 * wide * self.glass.refraction_strength
+    }
+
     /// How much of the light (or the shade) glass takes on for its text is left at this tone, over
     /// `0..=1`: all of it from the default up, none at the start of the slider, where the glass is
     /// clear and its text follows what is behind instead.
