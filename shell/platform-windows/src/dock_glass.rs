@@ -829,6 +829,18 @@ impl GpuForeground {
     }
 }
 
+/// The Dock glass's tint for `theme`: its colour (with the theme's accent) and how much of it.
+pub(crate) fn dock_tint(theme: &DockTheme) -> [f32; 4] {
+    let (neutral, mix) = if theme.mode.is_dark() {
+        (0.055, 0.0)
+    } else {
+        let level = theme.tint_level / theme.mode.default_tint_level();
+        (0.97, 0.045 * level.min(1.0))
+    };
+    let [r, g, b] = theme.glass.colorize([neutral; 3], 0.42);
+    [r, g, b, mix]
+}
+
 pub(crate) struct GpuDockGlass {
     // The worker must stop before the window and its device are released.
     capture: Option<DockCapture>,
@@ -969,16 +981,6 @@ impl GpuDockGlass {
         let level = theme.tint_level;
         let glass = theme.glass;
         let dark = theme.mode.is_dark();
-        let tint = if dark {
-            [0.055, 0.055, 0.055, 0.0]
-        } else {
-            [
-                0.97,
-                0.97,
-                0.97,
-                0.045 * (level / theme.mode.default_tint_level()).min(1.0),
-            ]
-        };
         let adaptive = theme.mode.is_dynamic() && level > 0.0 && self.capture.is_some();
         if adaptive && self.luminance.is_none() {
             self.luminance = Some(LuminanceMeter::new(&self.device));
@@ -1009,8 +1011,7 @@ impl GpuDockGlass {
             theme.pill_specular_intensity * 2.75,
             theme.pill_shadow_opacity,
         ];
-        let [r, g, b] = glass.colorize([tint[0], tint[1], tint[2]], 0.42);
-        self.constants.tint = [r, g, b, tint[3]];
+        self.constants.tint = dock_tint(theme);
         self.constants.appearance = [
             u8::from(dark).into(),
             u8::from(adaptive).into(),

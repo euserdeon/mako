@@ -14,7 +14,7 @@ use windows::core::{Error, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
-use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source};
+use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source, dock_tint};
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 
 #[repr(C, align(16))]
@@ -31,11 +31,33 @@ pub(crate) struct MenuMaterial {
     sampling: [f32; 4],
     morph_fx: [f32; 4],
     bead: [f32; 4],
-    optics: [f32; 4],
     material: [f32; 4],
     tiles_info: [f32; 4],
     tiles: [[f32; 4]; MAX_GLASS_TILES],
     tile_fx: [[f32; 4]; MAX_GLASS_TILES],
+    dock_pill: [f32; 4],
+    dock_optics: [f32; 4],
+    dock_tint: [f32; 4],
+    dock_light: [f32; 4],
+    drop_lead: [f32; 4],
+    drop_tail: [f32; 4],
+    drop_neck: [f32; 4],
+    drop_optics: [f32; 4],
+}
+
+/// A drop of glass lying on the surface (the switcher's selection), in the surface's pixels: one
+/// piece of liquid from its back to its front (each end's centre and half size), pinched to a
+/// waist half way between them. At rest both ends are the same rounded square.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GlassDrop {
+    pub(crate) lead: [f32; 4],
+    pub(crate) tail: [f32; 4],
+    pub(crate) lead_radius: f32,
+    pub(crate) tail_radius: f32,
+    /// Half the height of its waist, half way between the ends (as tall as they are: none).
+    pub(crate) waist: f32,
+    /// `0..=1`: how much of it is there.
+    pub(crate) alpha: f32,
 }
 
 /// The most separate glass pieces one surface draws (`menu_glass.hlsl`'s `tiles`).
@@ -92,6 +114,67 @@ impl MenuMaterial {
         self
     }
 
+    /// Drawn just as the Dock is (outline, blur and shadow too), with no more frost behind text:
+    /// for a surface of icons.
+    pub(crate) fn with_dock_pill(self, theme: &DockTheme, scale: f32) -> Self {
+        let mut pill = self.with_dock_glass(theme, scale);
+        pill.dock_pill[0] = 1.0;
+        pill
+    }
+
+    /// The lens, tint and rim light the Dock draws with `theme` (`dock_glass.hlsl`), at `scale`:
+    /// every surface's glass, so the glass settings look the same on all of them.
+    fn with_dock_glass(mut self, theme: &DockTheme, scale: f32) -> Self {
+        let glass = theme.glass;
+        self.dock_pill = [
+            0.0,
+            30.0 * scale * glass.refraction_strength,
+            theme.gpu_blur_dips() * scale,
+            theme.tint_level,
+        ];
+        self.dock_optics = [
+            glass.ior,
+            glass.chromatic_dispersion,
+            glass.bevel_width,
+            glass.saturation_boost,
+        ];
+        self.dock_tint = dock_tint(theme);
+        self.dock_light = [
+            theme.pill_specular_intensity * 2.75,
+            theme.pill_shadow_opacity,
+            theme.flat_glass_opacity(),
+            0.0,
+        ];
+        self
+    }
+
+    /// The foreground from `y` down is drawn without any glass under it (the name below the
+    /// switcher's panel); above it, only on the glass.
+    pub(crate) fn with_bare_foreground_below(mut self, y: f32) -> Self {
+        self.drop_neck[1] = y;
+        self
+    }
+
+    /// `drop` lying on the Dock glass (`with_dock_pill`): raised glass that bends what is
+    /// behind it at its edge, lit along its top and casting a soft shadow, at `scale`.
+    pub(crate) fn with_drop(mut self, drop: GlassDrop, scale: f32, theme: &DockTheme) -> Self {
+        self.drop_lead = drop.lead;
+        self.drop_tail = drop.tail;
+        self.drop_neck = [
+            drop.waist.max(0.0),
+            self.drop_neck[1],
+            drop.lead_radius,
+            drop.alpha.clamp(0.0, 1.0),
+        ];
+        self.drop_optics = [
+            16.0 * scale * theme.glass.refraction_strength,
+            8.0,
+            drop.tail_radius,
+            0.0,
+        ];
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         body: GlassShape,
@@ -124,20 +207,15 @@ impl MenuMaterial {
             selection: [accent.r, accent.g, accent.b, SELECTION_OPACITY],
             morph_fx,
             bead,
-            optics: [
-                profile.ior + 0.02,
-                profile.refraction_strength,
-                profile.bevel_width * (28.0 / 24.0),
-                profile.chromatic_dispersion * (0.28 / 0.18),
-            ],
             material: [
-                profile.saturation_boost,
-                profile.rim_light_intensity,
                 profile.shadow_strength,
                 u8::from(theme.mode.is_dynamic()).into(),
+                0.0,
+                0.0,
             ],
             ..Self::default()
         }
+        .with_dock_glass(theme, scale)
     }
 }
 
@@ -841,6 +919,62 @@ pub(crate) mod tests {
         );
     }
 
+    /// Wherever its labels can be read without help, a menu is the Dock's glass to the pixel: the
+    /// same tint, colour and rim, at any glass setting.
+    #[test]
+    fn a_menu_is_the_docks_own_glass_with_every_setting() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let size = (240u32, 200u32);
+        let body = GlassShape::rounded(Vec2::new(120.0, 100.0), Vec2::new(88.0, 68.0), 20.0, 4.0);
+        let empty = vec![0u32; (size.0 * size.1) as usize];
+        let strong = shell_core::GlassProfile {
+            tint_level: Some(0.35),
+            tint_color: AccentColor::Blue,
+            refraction_strength: 1.6,
+            saturation_boost: 1.4,
+            rim_light_intensity: 1.59,
+            bevel_width: 8.0,
+            ..shell_core::GlassProfile::default()
+        };
+        for glass in [shell_core::GlassProfile::default(), strong] {
+            for (dark, backdrop) in [(false, 0xFF_F4F0EC), (true, 0xFF_161A20)] {
+                let mode = if dark { DockThemeMode::Dark } else { DockThemeMode::Light };
+                let theme = DockTheme::from_mode(mode).with_appearance(
+                    Appearance {
+                        glass: shell_core::GlassProfile {
+                            style: shell_core::GlassMode::fixed(mode),
+                            ..glass
+                        },
+                        ..Appearance::default()
+                    },
+                    dark,
+                );
+                let menu = MenuMaterial::new(
+                    body,
+                    [0.0; 4],
+                    [1.0, 1.0, 0.0, 1.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [8.0, 0.0],
+                    1.0,
+                    &theme,
+                    &MenuPalette::for_dock_theme(&theme),
+                );
+                let desktop = vec![backdrop; empty.len()];
+                let menu_px = gpu.render(size, &desktop, &empty, menu).unwrap();
+                let dock = menu.with_dock_pill(&theme, 1.0);
+                let dock_px = gpu.render(size, &desktop, &empty, dock).unwrap();
+                // The middle, inside the bevel, and the lit edge itself.
+                for (x, y) in [(120, 100), (120, 36), (120, 32), (32, 100), (207, 100)] {
+                    let at = (y * size.0 + x) as usize;
+                    let (a, b) = (unpack(menu_px[at]), unpack(dock_px[at]));
+                    let apart = a.0.abs_diff(b.0).max(a.1.abs_diff(b.1)).max(a.2.abs_diff(b.2));
+                    assert!(apart <= 6, "{mode:?} at {x},{y}: menu {a:?}, Dock {b:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn offscreen_light_menu_shader_avoids_flat_gray_and_renders_glass_optics() {
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
@@ -920,42 +1054,17 @@ pub(crate) mod tests {
                     .unwrap();
                 let inner_bevel =
                     unpack(pixels[(pad as usize + 12) * w as usize + (w as usize / 2)]);
-                let upper_left =
-                    unpack(pixels[(pad as usize + 34) * w as usize + (pad as usize + 38)]);
-                let lower_right = unpack(
-                    pixels[(h as usize - pad as usize - 34) * w as usize
-                        + (w as usize - pad as usize - 38)],
-                );
-                let corner_caustic =
-                    unpack(pixels[(pad as usize + 7) * w as usize + (pad as usize + 7)]);
-                assert!(
-                    upper_left.0 >= lower_right.0 + 10,
-                    "curved studio sheen should brighten upper-left ({}) over lower-right ({})",
-                    upper_left.0,
-                    lower_right.0
-                );
-                assert!(
-                    b > r && b - r <= 18,
-                    "light glass should carry a subtle optical ice-crystal tint (got #{r:02X}{g:02X}{b:02X})"
-                );
-                assert!(
-                    corner_caustic.0 > upper_left.0 + 10,
-                    "inner corner caustic ({}) should glow brightly above upper-left interior ({})",
-                    corner_caustic.0,
-                    upper_left.0
-                );
-                // The interior is near-white paper (macOS's light menu material), so the rim and
-                // corner peaks have less room above it: the same order, with smaller margins.
+                // The Dock's rim light: along the edge, strongest at the two lit corners.
                 assert!(
                     top_rim > r + 15,
                     "outer rim ({top_rim}) should gleam brighter than interior ({r})"
                 );
                 assert!(
-                    top_left_corner > top_rim + 10 && top_left_corner >= 245,
+                    top_left_corner > top_rim + 10,
                     "top-left corner ({top_left_corner}) should peak crisply above straight rim ({top_rim})"
                 );
                 assert!(
-                    bottom_right_corner > top_rim + 8 && bottom_right_corner >= 240,
+                    bottom_right_corner > top_rim + 8,
                     "bottom-right opposite corner ({bottom_right_corner}) should also peak crisply above straight rim ({top_rim})"
                 );
                 assert!(
@@ -998,10 +1107,10 @@ pub(crate) mod tests {
             c20.1,
             c20.2
         );
-        // macOS's light menu stays light paper over dark content, yet still lets the backdrop
-        // through: the card follows it, by a little.
+        // Light enough for black labels over dark content, and still glass: it follows what is
+        // behind it.
         assert!(
-            c20.0 >= 0xC0 && c60.0 >= c20.0 + 8 && c40.0 > c20.0 + 3,
+            c20.0 >= 0xA8 && c60.0 >= c20.0 + 4 && c40.0 > c20.0 + 1,
             "light glass must stay light and still follow #20->#40->#60 (got #20->{:02X}, #40->{:02X}, #60->{:02X})",
             c20.0,
             c40.0,
@@ -1015,7 +1124,7 @@ pub(crate) mod tests {
             .expect("blue render");
         let (br, _, bb, _) = unpack(blue_px[(h as usize / 2) * w as usize + (w as usize / 2)]);
         assert!(
-            bb > br + 55,
+            bb > br + 45,
             "rich blue backdrop should keep vivid tint through light glass (got #{br:02X}..{bb:02X})"
         );
 
@@ -1023,8 +1132,9 @@ pub(crate) mod tests {
         let mut split_bg = vec![0xFF_181818; (w * h) as usize];
         for y in 0..h as usize {
             for x in 0..w as usize {
-                // Sharp dark-to-bright boundary where the inward-refracted lip taps straddle the edge.
-                if x >= pad as usize + 26 {
+                // Sharp dark-to-bright boundary where the inward-refracted lip taps straddle the edge
+                // (the Dock's lens reaches this far in with the default settings).
+                if x >= pad as usize + 20 {
                     split_bg[y * w as usize + x] = 0xFF_F5F5F5;
                 }
             }
@@ -1425,9 +1535,29 @@ pub(crate) mod tests {
             .collect();
         let foreground = vec![0; backdrop.len()];
         let body = GlassShape::rounded(Vec2::new(280.0, 172.0), Vec2::new(150.0, 118.0), 12.0, 4.0);
-        for (theme_name, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+        // A glass set far from the defaults in Settings, which every surface has to follow.
+        let strong = shell_core::GlassProfile {
+            tint_level: Some(0.18),
+            refraction_strength: 1.6,
+            saturation_boost: 1.0,
+            rim_light_intensity: 1.59,
+            bevel_width: 8.0,
+            ..shell_core::GlassProfile::default()
+        };
+        let strong = DockTheme::light().with_appearance(
+            Appearance {
+                glass: strong,
+                ..Appearance::default()
+            },
+            false,
+        );
+        for (theme_name, theme) in [
+            ("light", DockTheme::light()),
+            ("dark", DockTheme::dark()),
+            ("strong", strong),
+        ] {
             let palette = MenuPalette::for_dock_theme(&theme);
-            for (material_name, standard) in [("standard", 1.0), ("dock", 0.0)] {
+            for (material_name, standard) in [("standard", 1.0), ("dock", 0.0), ("pill", 0.0)] {
                 let material = MenuMaterial::new(
                     body,
                     [0.0; 4],
@@ -1439,6 +1569,12 @@ pub(crate) mod tests {
                     &theme,
                     &palette,
                 );
+                // `pill`: the Dock itself, to compare the menus with.
+                let material = if material_name == "pill" {
+                    material.with_dock_pill(&theme, 1.0)
+                } else {
+                    material
+                };
                 let out = gpu
                     .render((w, h), &backdrop, &foreground, material)
                     .unwrap();

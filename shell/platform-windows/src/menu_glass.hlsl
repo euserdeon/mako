@@ -10,11 +10,18 @@ cbuffer MenuGlass : register(b0) {
     float4 sampling;   // reciprocal texture size, rotation, has desktop
     float4 morph_fx;   // open_alpha (0..1), mat_t (0..1), meniscus_active (0..1), standard_menu (0..1)
     float4 bead;       // unified liquid pearl inside/detaching from neck: center.xy, radius, unused
-    float4 optics;     // IOR, refraction multiplier, bevel width (DIPs), dispersion
-    float4 material;   // saturation, rim, shadow, adaptive mode
+    float4 material;   // shadow, adaptive mode, unused, unused
     float4 tiles_info; // tile count (0: the single `body`), blend radius (px), one sheet (0..1), sheet radius (px)
     float4 tiles[12];  // per tile: center.xy, half-size.xy
     float4 tile_fx[12]; // per tile: corner radius, lift (0..1), unused, unused
+    float4 dock_pill;   // drawn just as the Dock (0/1), the Dock's lens travel (px), blur spread (px), tint level
+    float4 dock_optics; // the Dock's IOR, dispersion, bevel width (DIPs), saturation
+    float4 dock_tint;   // the Dock's tint sRGB, mix
+    float4 dock_light;  // the Dock's specular, shadow opacity, opacity without a backdrop, unused
+    float4 drop_lead;   // a drop of glass on it (`GlassDrop`): its front's centre.xy, half-size.xy
+    float4 drop_tail;   // its back's centre.xy, half-size.xy
+    float4 drop_neck;   // its waist's half height, y the foreground shows without glass from (0: none), front corner radius, alpha (0: none)
+    float4 drop_optics; // lens travel (px), bevel (DIPs), back corner radius, unused
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -194,6 +201,171 @@ float3 to_srgb(float3 rgb) {
     return lerp(rgb * 12.92, 1.055 * pow(abs(rgb), 1.0 / 2.4) - 0.055, step(0.0031308, rgb));
 }
 
+// The Dock's glass (`dock_glass.hlsl`'s `dock_pixel`), in the parts every surface shares, so the
+// glass settings mean the same everywhere.
+
+// How far a ray is bent `edge` (0 inside, 1 at the lip) into the bevel: tan(thetaI - thetaT) from
+// Snell's law.
+float dock_bend(float edge) {
+    float sin_i = min(edge * (1.18 - 0.18 * edge), 0.985);
+    float sin_t = sin_i / dock_optics.x;
+    float cos_i = sqrt(1.0 - sin_i * sin_i);
+    float cos_t = sqrt(1.0 - sin_t * sin_t);
+    return (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
+}
+
+// What the glass lets through, tinted at `level`.
+float3 dock_tinted(float3 refracted, bool dark, float level) {
+    float tint_strength = level * lerp(dark ? 0.60 : 0.52, 1.0, level);
+    float3 base = lerp(refracted, dock_tint.rgb, dark ? tint_strength : 0.42 * dock_tint.a);
+    if (!dark) {
+        float3 screen_tint = saturate(dock_tint.rgb / 0.97);
+        base = sqrt(lerp(base * base, screen_tint * screen_tint, tint_strength));
+    }
+    return base;
+}
+
+// The light along the edge, `depth` DIPs in.
+float dock_rim(float2 normal, float depth) {
+    float alignment = dot(normal, float2(-0.60, -0.80));
+    float diagonal = alignment * alignment;
+    float corner = saturate(2.0 * abs(normal.x * normal.y));
+    float directional = diagonal * diagonal;
+    directional *= (0.49 + 0.51 * corner) * (alignment >= 0.0 ? 1.0 : 0.88);
+    float rim = saturate(1.0 - depth / 1.55);
+    return dock_light.x * rim * (0.22 + 1.15 * directional);
+}
+
+// The Dock's outline (`pill_distance` there): straight sides and exponent-three corners.
+float dock_outline(float2 p, float2 half_size, float radius, out float2 normal) {
+    float2 q = abs(p) - half_size + radius;
+    float2 sign_p = step(0.0, p) * 2.0 - 1.0;
+    if (min(q.x, q.y) <= 0.0) {
+        normal = (q.x >= q.y ? float2(1.0, 0.0) : float2(0.0, 1.0)) * sign_p;
+        return max(q.x, q.y) - radius;
+    }
+    float len = pow(dot(q * q, q), 1.0 / 3.0);
+    float2 gradient = q * q / (len * len);
+    float slope = length(gradient);
+    normal = gradient / slope * sign_p;
+    return (len - radius) / slope;
+}
+
+// A surface drawn just as the Dock is: its lens, blur, tint, rim light and shadow. `shift` moves
+// where it looks through (a drop lying on it).
+float4 dock_pill_pixel(float2 p, float d, float2 normal, bool dark, float2 shift) {
+    float coverage = saturate(0.5 - d);
+    float dpi = geometry.x;
+    float shadow = saturate(1.0 - max(0.0, d / dpi - normal.y * 4.0) / 24.0);
+    shadow = 0.34 * dock_light.y * shadow * shadow * shadow * (1.0 - coverage);
+    float4 glass = float4(0.0, 0.0, 0.0, shadow);
+    if (coverage <= 0.0) {
+        return glass;
+    }
+    float depth = max(-d, 0.0) / dpi;
+    float edge = saturate(1.0 - depth / dock_optics.z);
+    const float prism_width = 5.88;
+    float3 base = dock_tint.rgb;
+    float opacity = dock_light.z;
+    if (sampling.w > 0.0) {
+        opacity = 1.0;
+        float bend = dock_bend(edge);
+        float2 offset = -normal * bend * dock_pill.y;
+        float2 center = p + offset + shift;
+        float2 blur = dock_pill.z * lerp(1.32, 0.83, edge) * float2(1.0, 0.62);
+        float3 middle = sample_desktop(center);
+        float3 soft = sample_desktop(center + blur) + sample_desktop(center - blur);
+        if (depth < prism_width) {
+            float u = depth / prism_width;
+            float2 split = offset * (dock_optics.y * (1.0 - u * u));
+            middle.r = sample_desktop(center + split).r;
+            middle.b = sample_desktop(center - split).b;
+        }
+        float sharpness = lerp(0.59, 0.86, edge);
+        float3 refracted = middle * sharpness + soft * ((1.0 - sharpness) * 0.5);
+        float luminance = dot(refracted, float3(0.2126, 0.7152, 0.0722));
+        refracted = saturate(lerp(luminance, refracted, 1.19 * dock_optics.w));
+        base = dock_tinted(refracted, dark, dock_pill.w);
+    }
+    base = lerp(base, 1.0, saturate(dock_rim(normal, depth)));
+    glass.rgb = base * (coverage * opacity);
+    glass.a += coverage * opacity;
+    return glass;
+}
+
+// The drop: one piece of liquid from its back to its front, as tall as each end at that end and
+// pinched to its waist half way between them (`sin^2`), its ends rounded. At rest both ends are
+// the same rounded square. Not quite a distance where its height changes: `with_drop` divides it
+// by its slope where that matters, at its edge.
+float drop_distance(float2 p) {
+    bool lead_right = drop_lead.x >= drop_tail.x;
+    float4 left = lead_right ? drop_tail : drop_lead;
+    float4 right = lead_right ? drop_lead : drop_tail;
+    float left_r = lead_right ? drop_optics.z : drop_neck.z;
+    float right_r = lead_right ? drop_neck.z : drop_optics.z;
+    float span = right.x - left.x;
+    float t = span > 0.5 ? saturate((p.x - left.x) / span) : 0.5;
+    float h = lerp(left.w, right.w, t);
+    float pinch = sin(3.14159265 * t);
+    h -= max(h - drop_neck.x, 0.0) * pinch * pinch;
+    float x0 = left.x - left.z;
+    float x1 = right.x + right.z;
+    float2 c = float2((x0 + x1) * 0.5, lerp(left.y, right.y, t));
+    float2 half_size = float2((x1 - x0) * 0.5, h);
+    float r = min(lerp(left_r, right_r, t), min(half_size.x, half_size.y));
+    float2 q = abs(p - c) - half_size + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// `under`, the glass at `p`, with the drop lying on it: the glass seen through the drop (bent at
+// its edge, as through a lens), whiter, lit along its top, and the drop's shadow around it.
+float4 with_drop(float2 p, float d, float2 normal, bool dark, float4 under) {
+    float dpi = geometry.x;
+    float dd = drop_distance(p);
+    // Its slope at its edge: there it is made a distance (for an even edge) and gives the normal
+    // the lens bends along. Deeper in, neither is needed.
+    float2 n = float2(0.0, 1.0);
+    if (dd > -drop_optics.y * dpi && dd < 2.0) {
+        float2 e = float2(1.0, 0.0);
+        float2 g = float2(
+            drop_distance(p + e.xy) - drop_distance(p - e.xy),
+            drop_distance(p + e.yx) - drop_distance(p - e.yx)) * 0.5;
+        float slope = length(g);
+        if (slope > 1e-4) {
+            n = g / slope;
+            dd /= max(slope, 1.0);
+        }
+    }
+    // On the glass only, and only as much as the drop is there.
+    float a = drop_neck.w * saturate(0.5 - d);
+    float cov = saturate(0.5 - dd);
+    float reach = 9.0 * dpi;
+    float far = saturate(drop_distance(p - float2(0.0, 2.5 * dpi)) / reach);
+    float soft = (1.0 - far) * (1.0 - far);
+    float4 color = under;
+    color.rgb *= 1.0 - (dark ? 0.30 : 0.13) * soft * (1.0 - cov) * a;
+    if (cov <= 0.0) {
+        return color;
+    }
+    float depth = max(-dd, 0.0) / dpi;
+    float edge = saturate(1.0 - depth / drop_optics.y);
+    float2 shift = float2(0.0, 0.0);
+    if (edge > 0.0) {
+        float bend = dock_bend(edge);
+        shift = -n * bend * drop_optics.x;
+    }
+    float4 through = dock_pill_pixel(p, d, normal, dark, shift);
+    float top_y = min(drop_lead.y - drop_lead.w, drop_tail.y - drop_tail.w);
+    float height = max(max(drop_lead.w, drop_tail.w) * 2.0, 1.0);
+    float down = saturate((p.y - top_y) / height);
+    float fill = (dark ? 0.16 : 0.44) * (1.16 - 0.36 * down);
+    through.rgb = lerp(through.rgb, through.aaa, fill);
+    float band = saturate(1.0 - depth / 1.2);
+    float lit = lerp(dark ? 0.07 : 0.22, dark ? 0.46 : 0.92, (1.0 - down) * (1.0 - down));
+    through.rgb = lerp(through.rgb, through.aaa, band * lit);
+    return lerp(color, through, cov * a);
+}
+
 float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     float2 p = position.xy;
     float4 top = foreground.Load(int3(int2(p), 0));
@@ -221,6 +393,26 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     } else {
         d = menu_distance(p, normal);
     }
+    if (dock_pill.x > 0.5) {
+        // Grown out of its droplet it has the Dock's corners, not a menu's.
+        float round_ratio = geometry.y / max(min(body.z, body.w), 1.0);
+        float square = 1.0 - smoothstep(0.62, 0.95, round_ratio);
+        float2 outline_n;
+        float outline = dock_outline(p - body.xy, body.zw, geometry.y, outline_n);
+        d = lerp(d, outline, square);
+        normal = normalize(lerp(normal, outline_n, square));
+        float4 pill_glass = dock_pill_pixel(p, d, normal, dark, float2(0.0, 0.0));
+        // Only near the drop: everywhere else the glass costs what it did without one.
+        float2 lo = min(drop_lead.xy - drop_lead.zw, drop_tail.xy - drop_tail.zw) - 12.0 * dpi;
+        float2 hi = max(drop_lead.xy + drop_lead.zw, drop_tail.xy + drop_tail.zw) + 12.0 * dpi;
+        if (drop_neck.w > 0.001 && all(p >= lo) && all(p <= hi)) {
+            pill_glass = with_drop(p, d, normal, dark, pill_glass);
+        }
+        // What is drawn below `drop_neck.y` (the name under the panel) stands on no glass.
+        bool bare = drop_neck.y > 0.0 && p.y >= drop_neck.y;
+        top *= (bare ? 1.0 : saturate(0.5 - d)) * open_alpha;
+        return top + pill_glass * open_alpha * (1.0 - top.a);
+    }
 
     // One continuous, spatially and temporally smooth optical material field across the entire
     // unified liquid mass (body, neck, capillary meniscus, and pearl) — zero material jumps!
@@ -239,13 +431,12 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         ? lerp(1.0, smoothstep(dock_lip_y + 1.0 * dpi, dock_lip_y - 10.0 * dpi, p.y), meniscus_active)
         : 1.0;
     float shadow_alpha = ((dark ? 0.24 : 0.26) * wide_sh * wide_sh * wide_sh
-        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh) * (1.0 - coverage) * lip_shadow_mask * material.z;
+        + (dark ? 0.14 : 0.12) * tight_sh * tight_sh) * (1.0 - coverage) * lip_shadow_mask * material.x;
     float4 glass = float4(0.0, 0.0, 0.0, shadow_alpha);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
-        float bevel = optics.z;
-        const float prism_width = 6.4;
-        float edge = saturate(1.0 - depth / bevel);
+        const float prism_width = 5.88;
+        float edge = saturate(1.0 - depth / dock_optics.z);
         float edge2 = edge * edge;
 
         float3 fallback_card = dark ? float3(0.135, 0.140, 0.158) : float3(0.968, 0.974, 0.988);
@@ -254,17 +445,11 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float opacity = saturate(lerp(dark ? 0.67 : 0.58, dark ? 0.88 : 0.92, standard_menu) + tint_delta * 0.55);
         if (sampling.w > 0.0) {
             opacity = 1.0;
-            // Snell's law, reduced to the tangent of the difference between the two rays.
-            float sin_i = min(edge * (1.20 - 0.20 * edge), 0.985);
-            float sin_t = sin_i / optics.x;
-            float cos_i = sqrt(1.0 - sin_i * sin_i);
-            float cos_t = sqrt(1.0 - sin_t * sin_t);
-            float bend = (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
             // Smoothly scale optical ray travel with local droplet thickness so small pearls and
             // narrow necks refract proportionally with clean, jewel-like clarity (no dark core).
             float size_scale = saturate(min(shape.z, shape.w) / (34.0 * dpi));
             float ray_scale = lerp(0.58, 1.0, lerp(size_scale, 1.0, y_cont));
-            float2 offset = -normal * bend * (38.0 * dpi * ray_scale * optics.y);
+            float2 offset = -normal * dock_bend(edge) * (dock_pill.y * ray_scale);
             float2 center = p + offset;
 
             // 9-tap Gaussian-weighted frosted blur in the readable interior, tightening smoothly
@@ -288,7 +473,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // Subtle RGB chromatic dispersion confined to the outer curved squircle lip.
             if (depth < prism_width) {
                 float u = depth / prism_width;
-                float2 split = offset * (optics.w * (1.0 - u * u));
+                float2 split = offset * (dock_optics.y * (1.0 - u * u));
                 middle.r = sample_desktop(center + split).r;
                 middle.b = sample_desktop(center - split).b;
                 float2 split_soft = split * 0.65;
@@ -308,138 +493,47 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
                 + ring_in * (w_rem * 0.145)
                 + ring_out * (w_rem * 0.105);
             float3 weights = float3(0.2126, 0.7152, 0.0722);
-            float adaptive = material.w * smoothstep(0.20, 0.80, dot(through, weights));
+            through = saturate(lerp(dot(through, weights), through, 1.19 * dock_optics.w));
+            float level = dock_pill.w;
+            if (material.y > 0.5) {
+                // The dynamic styles: the tint follows what is behind, as the Dock's does.
+                float ambient = dot((ring_in + ring_out) * 0.125, weights);
+                float brightness = smoothstep(0.16, 0.84, ambient);
+                float bias = dark ? lerp(-0.30, 2.0, brightness) : lerp(0.80, -0.35, brightness);
+                level = saturate(level + level * (1.0 - level) * bias);
+                float compression = dark ? lerp(0.22, 0.60, brightness) : lerp(0.36, 0.14, brightness);
+                through = lerp(ambient, through, 1.0 - min(level, 0.55) * compression);
+            }
+            color = dock_tinted(through, dark, level);
+
+            // The one thing a menu's glass does that the Dock's does not: it carries text. Where
+            // what is behind would swallow the labels, and only there, it is lit (or, dark,
+            // dimmed) just far enough for them; elsewhere it is the Dock's glass as it is. It
+            // comes in as the surface leaves the Dock, evenly to its edge: left darker there, the
+            // glass would have a dark frame.
+            float readable = frost_mix;
+            float luma = dot(color, weights);
             if (dark) {
-                through = saturate(lerp(dot(through, weights), through, 1.20 * material.x));
-                float3 linear_rgb = lerp(
-                    to_linear(through),
-                    to_linear(tint.rgb),
-                    (tint.a * 0.24 + adaptive * tint.a * 0.3) * lerp(0.35, 1.0, frost_mix)
-                );
-                float luma = dot(linear_rgb, weights);
-                // Keep deep colors and limit bright backgrounds behind the white labels.
-                float highlights = max(0.0, luma - 0.060);
-                float compressed = luma - highlights + 0.11 * highlights / (0.11 + highlights);
-                float comp_luma = lerp(luma, compressed, frost_mix);
-                linear_rgb *= comp_luma / max(luma, 0.0001);
-                color = to_srgb(saturate(linear_rgb));
-                if (standard_menu > 0.001) {
-                    // Subtle dark frosted lift so Liquid Glass context menus stay legible over
-                    // bright/high-contrast app content while keeping the Dock's dark glass look.
-                    float3 dark_card = float3(0.115, 0.120, 0.138);
-                    color = lerp(color, dark_card, 0.34 * standard_menu * frost_mix);
-                }
-                if (tiles_info.x > 0.5) {
-                    // Control Center's white labels stay legible over a bright backdrop: the
-                    // brighter the glass would be, the more it settles toward deep frosted gray.
-                    float bright = smoothstep(0.16, 0.72, dot(color, weights));
-                    color = lerp(color, float3(0.10, 0.105, 0.12), 0.58 * bright * frost_mix);
-                }
+                const float ceiling = 0.34;
+                float kept = 0.5 * (luma + ceiling
+                    - sqrt((luma - ceiling) * (luma - ceiling) + 0.006));
+                color *= lerp(1.0, max(kept, 0.0) / max(luma, 0.001), readable);
             } else {
-                // Boost vibrancy and apply a clean optical transmission lift so dark/mid
-                // backdrops stay responsive and translucent instead of flattening into gray.
-                float luma_srgb = dot(through, weights);
-                float3 vivid = saturate(lerp(luma_srgb, through, lerp(1.24, 1.34, frost_mix) * material.x));
-                float3 lifted = lerp(vivid, sqrt(max(vivid, 0.0)), lerp(0.20, 0.44, frost_mix));
-
-                // One continuous frost gradient from crystal-clear Dock glass (`0.12`) up into
-                // the luminous ice-crystal menu card — richer frosted white on standard Finder
-                // menus so Light Mode never looks washed-out or raw transparent over white lists.
-                // macOS's light menu material reads as near-white paper over any backdrop: the
-                // readable interior is densely frosted, while the curved bevel stays clearer so
-                // the refraction and the glass's thickness still show at the edge.
-                float3 ice_frost = tint.rgb * float3(0.988, 0.996, 1.0);
-                float dock_frost = lerp(0.64, 0.50, edge2 * edge);
-                float finder_frost = lerp(0.72, 0.58, edge2 * edge);
-                // Dark backdrops (a dark app, a dark wallpaper) get extra frost so the card stays
-                // light instead of dimming to gray behind the black labels.
-                // Colorful backdrops keep their vibrancy: only neutral ones are lifted.
-                float chroma = max(vivid.r, max(vivid.g, vivid.b)) - min(vivid.r, min(vivid.g, vivid.b));
-                float dark_backdrop = (1.0 - smoothstep(0.35, 0.85, luma_srgb))
-                    * (1.0 - smoothstep(0.08, 0.30, chroma));
-                float frost = saturate(lerp(0.12, lerp(dock_frost, finder_frost, standard_menu), frost_mix)
-                    + 0.13 * dark_backdrop * (1.0 - 0.5 * edge2) * frost_mix
-                    + (tint_delta * 0.86 - adaptive * tint.a * 0.45) * frost_mix);
-                bool tiled = tiles_info.x > 0.5;
-                if (tiled) {
-                    // Control Center's modules are the Dock's clear glass, not a menu's paper:
-                    // the backdrop's colour shows through with only a light frost, clearer still
-                    // toward the curved rim, so the pieces read as thick lenses with depth.
-                    float clear_frost = lerp(0.24, 0.10, edge2 * edge);
-                    frost = saturate(lerp(0.10, clear_frost, frost_mix)
-                        + 0.18 * dark_backdrop * (1.0 - 0.5 * edge2) * frost_mix
-                        + tint_delta * 0.86 * frost_mix);
-                    lifted = lerp(vivid, sqrt(max(vivid, 0.0)), 0.12);
-                }
-                color = lerp(lifted, ice_frost, frost);
-
-                // Curved studio softbox reflection computed smoothly over the unified liquid mass
-                // so illumination flows continuously across body, neck, meniscus, and pearl.
-                float2 u_cap = clamp((p - shape.xy) / max(shape.zw, 22.0 * dpi), -1.15, 1.15);
-                float diag_tl = u_cap.x * 0.56 + u_cap.y * 0.83;
-                float curved_arc = diag_tl + 0.28 * (u_cap.x * u_cap.x - 0.35)
-                    + 0.14 * (u_cap.y * u_cap.y);
-                float studio_sweep = smoothstep(0.65, -1.15, curved_arc);
-                studio_sweep *= studio_sweep;
-                float crescent = smoothstep(0.60, 0.0, abs(curved_arc + 0.56));
-                crescent = crescent * crescent * smoothstep(0.40, -0.68, u_cap.y);
-                float counter_bounce = 0.045 * smoothstep(0.10, 1.25, diag_tl) * edge;
-
-                // Grazing Fresnel bevel luminosity (strictly bright — zero dark inner pillow)
-                // with a subtle cool ice-crystal tint along the thick curved glass edge.
-                float fresnel_bevel = 0.14 * edge2
-                    * (0.50 + 0.50 * saturate(-normal.y * 0.65 - normal.x * 0.35 + 0.35));
-                float3 studio_tint = float3(0.975, 0.992, 1.0);
-                float3 ice_edge_tint = float3(0.91, 0.968, 1.0);
-                // The denser frost leaves less room above it, so the softbox sweep is stronger to
-                // keep the same top-left-to-bottom-right depth cue.
-                float studio_light = (0.05 + 0.27 * studio_sweep + 0.14 * crescent + counter_bounce)
-                    * lerp(0.35, 1.0, frost_mix);
-                color = lerp(color, studio_tint, saturate(studio_light * material.y));
-                color = lerp(color, ice_edge_tint, saturate(fresnel_bevel * lerp(0.65, 1.0, frost_mix) * material.y));
-                if (tiled) {
-                    // Only where the backdrop is too dark for black labels does the clear glass
-                    // frost up, as macOS's adaptive glass does: bright backdrops stay untouched.
-                    float dim = 1.0 - smoothstep(0.40, 0.74, dot(color, weights));
-                    color = lerp(color, ice_frost, 0.62 * dim * frost_mix);
-                }
+                // Colour is readable darker than gray is: it keeps more of itself.
+                float chroma = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
+                // It rises with what is behind, so that still shows through instead of going flat.
+                float floor_luma = 0.66 + 0.20 * luma - 0.12 * smoothstep(0.08, 0.35, chroma);
+                float kept = 0.5 * (luma + floor_luma
+                    + sqrt((luma - floor_luma) * (luma - floor_luma) + 0.006));
+                float lit = saturate((kept - luma) / max(1.0 - luma, 0.001));
+                color = lerp(color, lerp(saturate(dock_tint.rgb / 0.97), 1.0, 0.5), lit * readable);
             }
         }
 
         // A lifted piece (hovered or pressed) catches more light, as glass raised toward the eye.
         color = lerp(color, float3(1.0, 1.0, 1.0), lift * (dark ? 0.10 : 0.22));
 
-        // Two-layer thick-glass edge optics unified across the entire liquid surface.
-        float across = dot(normal, lighting.xy);
-        float diagonal = abs(across);
-        float diag2 = diagonal * diagonal;
-        float diag4 = diag2 * diag2;
-        float corner = saturate(2.0 * abs(normal.x * normal.y));
-        float opp_balance = across >= 0.0 ? 1.0 : 0.90;
-
-        float rim_t = saturate(1.0 - depth / (dark ? 1.50 : 1.55));
-        float rim_wire = pow(rim_t, 0.78);
-        float corner_peak = diag4 * (0.50 + 0.50 * corner) * opp_balance;
-        float outer_gloss = (dark ? 1.0 : 1.32) * ((dark ? 0.26 : 0.46) + corner_peak) * rim_wire
-            * (1.0 + 0.8 * lift);
-
-        float caustic_t = saturate(1.0 - abs(depth - 5.6) / 4.4);
-        float caustic_bell = caustic_t * caustic_t * (3.0 - 2.0 * caustic_t);
-        float caustic_focus = (0.16 + 0.84 * diag2) * (0.34 + 0.66 * corner) * opp_balance;
-        // Fade inner caustic smoothly with `frost_mix` so narrow necks/pearls stay clean crystal.
-        float inner_caustic = (dark ? 0.16 : 0.56) * caustic_bell * caustic_focus
-            * smoothstep(0.35, 0.90, frost_mix);
-
-        float3 caustic_tint = dark ? float3(0.94, 0.97, 1.0) : float3(0.985, 0.994, 1.0);
-        float3 rim_tint = dark ? float3(1.0, 1.0, 1.0) : float3(0.985, 0.996, 1.0);
-        color = lerp(color, caustic_tint, saturate(inner_caustic * material.y));
-        color = lerp(color, rim_tint, saturate(outer_gloss * material.y));
-        if (standard_menu > 0.001 && !dark) {
-            // Subtle macOS Light Mode outer hairline so white frosted menus separate cleanly
-            // from Finder's pure white content pane.
-            float hairline = saturate(1.0 - depth / 1.15) * standard_menu;
-            color = lerp(color, float3(0.76, 0.78, 0.83), hairline * 0.42);
-        }
+        color = lerp(color, 1.0, saturate(dock_rim(normal, depth) * (1.0 + 0.8 * lift)));
         glass.rgb = color * (coverage * opacity);
         glass.a += coverage * opacity;
         float accent = highlight * selection.a * coverage;

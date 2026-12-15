@@ -1137,6 +1137,29 @@ mod windows_app {
                     .chain(bars)
                     .collect(),
             );
+            if let Some(switcher) = &main.switcher {
+                let by_display = displays
+                    .iter()
+                    .filter_map(|display| {
+                        let screen = display.metrics.screen_rect;
+                        let bar = self
+                            .top_bar
+                            .bars
+                            .iter()
+                            .find(|bar| bar.monitor.metrics.screen_rect == screen)
+                            .and_then(|bar| bar.capture_source());
+                        let capture = bar.or_else(|| {
+                            if display.primary {
+                                window.capture_source()
+                            } else {
+                                main.other_dock_at(&displays, screen)?.capture.clone()
+                            }
+                        })?;
+                        Some((screen, capture))
+                    })
+                    .collect();
+                switcher.set_display_captures(by_display);
+            }
         }
 
         /// The capture for the glass of a menu or panel opening on `monitor`: the one that display

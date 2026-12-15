@@ -5,6 +5,9 @@
 //!   `Ctrl+Alt+Shift+F11` emergency exit, `Ctrl+Alt+Tab`, and `Win+Tab` untouched).
 //! - Always passes `Alt` key-up through to the OS so modifier state can NEVER get stuck.
 //! - Self-heals if `Alt` is physically released out-of-band (e.g. UAC elevation screen).
+//! - Masks the held `Alt` when the switcher opens (an unassigned key, injected), so its release
+//!   is not a lone `Alt` tap: that opens the window menu, or Firefox's hidden menu bar, which
+//!   slides its page down and back up.
 //! - Never blocks inside the hook callback — performs only atomic loads/stores and non-blocking
 //!   `PostMessageW`.
 
@@ -14,7 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_H, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_H, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU,
     VK_Q, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -26,6 +30,35 @@ use super::WM_SWITCHER_KEY;
 
 const LLKHF_INJECTED_MASK: u32 = 0x10;
 const LLKHF_ALTDOWN_MASK: u32 = 0x20;
+/// An unassigned virtual key: pressed between `Alt`'s down and up, it makes `Alt` no lone tap
+/// while meaning nothing to any app.
+const ALT_MASK_VK: u16 = 0xE8;
+
+/// Whether consuming `action` should mask the held `Alt` (`ALT_MASK_VK`): when the switcher
+/// opens, the first key `Alt+Tab` swallows from the app in front.
+pub(crate) fn masks_held_alt(action: SwitcherKeyAction) -> bool {
+    matches!(
+        action,
+        SwitcherKeyAction::OpenForward | SwitcherKeyAction::OpenReverse
+    )
+}
+
+/// Presses and releases `ALT_MASK_VK` (injected, so this hook passes it on).
+fn inject_alt_mask() {
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(ALT_MASK_VK),
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
+    // SAFETY: Two well-formed keyboard inputs; queued, never blocking the hook.
+    let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+}
 
 /// Encoded `WPARAM` actions posted from the low-level hook to the switcher service thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +267,9 @@ unsafe extern "system" fn switcher_keyboard_proc(
                     next_active,
                 } => {
                     SWITCHER_ACTIVE.store(next_active, Ordering::Release);
+                    if masks_held_alt(action) {
+                        inject_alt_mask();
+                    }
                     let target = HWND(target_raw as *mut c_void);
                     let _ = unsafe {
                         PostMessageW(
@@ -396,6 +432,15 @@ mod tests {
                 next_active: false,
             }
         );
+        // Only opening masks the held Alt; later keys come after it.
+        assert!(masks_held_alt(SwitcherKeyAction::OpenForward));
+        assert!(masks_held_alt(SwitcherKeyAction::OpenReverse));
+        assert!(!masks_held_alt(SwitcherKeyAction::Next));
+        assert!(!masks_held_alt(SwitcherKeyAction::Commit));
+        // The mask key is injected, so the hook lets it through even while active.
+        let mut mask = key(ALT_MASK_VK, WM_SYSKEYDOWN, true, true);
+        mask.injected = true;
+        assert_eq!(classify_switcher_key(mask), HookDecision::PassThrough);
         // Self-heal when Alt was lost out-of-band.
         assert_eq!(
             classify_switcher_key(key(0x41, WM_KEYDOWN, true, false)),

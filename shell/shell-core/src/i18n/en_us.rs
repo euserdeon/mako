@@ -263,9 +263,7 @@ pub const SHELL: UiStrings = UiStrings {
     hud_muted: "Muted",
     hud_brightness: "Brightness",
 
-    switcher_hint: "Q Close · H Hide · Esc Cancel",
     switcher_minimized: "Minimized",
-    switcher_windows_count: "{0} windows",
 
     tray_title: "System Tray",
     tray_empty: "No active tray icons",

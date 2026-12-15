@@ -8,6 +8,7 @@ mod key_hook;
 mod render;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
@@ -15,19 +16,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use shell_core::{
-    Language, MruWindowOrder, SwitcherAppEntry, SwitcherPhase, WindowId, WindowInfo,
-    WindowSwitcherState,
+    IconBitmap, MonitorMetrics, MruWindowOrder, ScreenRect, SwitcherAppEntry, SwitcherPhase, WindowId,
+    WindowInfo, WindowSwitcherState,
 };
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
     RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, WDA_NONE, WM_APP,
@@ -41,22 +42,26 @@ use crate::alerts::AlertLook;
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
-use crate::glass_menu::gpu::{MenuMaterial, MenuShader};
-use crate::glass_menu::{HighResTimer, primary_refresh_period};
-use crate::icons::{WM_APP_ICON_READY, Win32IconProvider};
+use crate::glass_menu::gpu::MenuShader;
+use crate::glass_menu::HighResTimer;
+use crate::icons::{WM_APP_ICON_READY, Win32IconProvider, downscale_area_premul};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
 use crate::tracker::ComStaGuard;
 use crate::window::DockWakeHandle;
-use crate::{primary_monitor_metrics, system_ui_language};
+use crate::display_clock::{DisplayClock, display_period};
+use crate::dpi::pointer_monitor_metrics;
+use crate::primary_monitor_metrics;
 
 use self::key_hook::{SwitcherKeyAction, SwitcherKeyHook, set_hook_active};
-use self::render::{SwitcherLayout, paint_switcher_overlay, switcher_morph_frame};
+use self::render::{
+    SwitcherLayout, caption_bitmap, paint_switcher_overlay, switcher_drop, switcher_material,
+    switcher_morph_frame,
+};
 
 const WM_SWITCHER_COMMAND: u32 = WM_APP + 70;
 pub(crate) const WM_SWITCHER_KEY: u32 = WM_APP + 71;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const SPI_SETWORKAREA: usize = 0x2F;
 const SWITCHER_PLAIN_BLUR: f32 = 10.0;
 
@@ -81,6 +86,8 @@ enum Command {
     Windows(Arc<Vec<WindowInfo>>),
     Look(Box<AlertLook>),
     Enabled(bool),
+    /// The capture behind the glass of each display, by where the display is.
+    Captures(Vec<(ScreenRect, CaptureSource)>),
     Quit,
 }
 
@@ -152,6 +159,12 @@ impl WindowSwitcherService {
         self.send(Command::Look(Box::new(look)));
     }
 
+    /// The capture behind the glass of each display, by where the display is: the switcher
+    /// opens on the pointer's display, carved from that display's glass.
+    pub fn set_display_captures(&self, captures: Vec<(ScreenRect, CaptureSource)>) {
+        self.send(Command::Captures(captures));
+    }
+
     /// Enables or disables the `Alt+Tab` hook live.
     pub fn set_enabled(&self, enabled: bool) {
         self.send(Command::Enabled(enabled));
@@ -175,21 +188,75 @@ impl Drop for WindowSwitcherService {
 #[derive(Debug, Clone, Copy)]
 enum PointerEvent {
     Move(f32, f32),
-    Leave,
     LeftClick(f32, f32),
     RightClick,
     Wheel(i32),
+}
+
+/// How far (DIPs) the pointer has to go before it means something: more than a mouse that is only
+/// nudged, or touched to be held.
+const POINTER_REACH_DIP: f32 = 4.0;
+
+/// Where the pointer was left, while it is only lying there. The switcher opens under it, and its
+/// icons move under it, and Windows reports both as the pointer moving: an app would be chosen
+/// that nobody pointed at. It counts again once it has really been moved.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct PointerRest {
+    at: Option<(i32, i32)>,
+    /// Moved since the switcher opened: until then its buttons and wheel do nothing either.
+    used: bool,
+}
+
+impl PointerRest {
+    fn opened(at: (i32, i32)) -> Self {
+        Self {
+            at: Some(at),
+            used: false,
+        }
+    }
+
+    /// A key chose the app: the pointer, wherever it lies, does not take that back.
+    fn rest(&mut self, at: (i32, i32)) {
+        self.at = Some(at);
+    }
+
+    /// Whether `ev` is the user's doing, with the pointer at `at` (screen pixels).
+    fn counts(&mut self, ev: &PointerEvent, at: (i32, i32), reach: f32) -> bool {
+        if let Some((x, y)) = self.at {
+            let far = ((at.0 - x) as f32).hypot((at.1 - y) as f32);
+            if far >= reach {
+                *self = Self {
+                    at: None,
+                    used: true,
+                };
+            }
+        }
+        match ev {
+            PointerEvent::Move(..) => self.at.is_none(),
+            _ => self.used,
+        }
+    }
+}
+
+/// The pointer's place on the screen.
+fn pointer_at() -> (i32, i32) {
+    let mut at = POINT::default();
+    // SAFETY: Read-only cursor query into a local.
+    let _ = unsafe { GetCursorPos(&mut at) };
+    (at.x, at.y)
 }
 
 const WAKE_DISPLAY: u32 = 1;
 const WAKE_ICONS: u32 = 2;
 const WAKE_LIVE_FRAME: u32 = 4;
 
+/// The longest the switcher goes without a frame while it moves, whatever paces it.
+const FRAME_STALL: Duration = Duration::from_millis(50);
+
 thread_local! {
     static WAKE_FLAGS: Cell<u32> = const { Cell::new(0) };
     static KEY_QUEUE: RefCell<Vec<SwitcherKeyAction>> = const { RefCell::new(Vec::new()) };
     static POINTER_QUEUE: RefCell<Vec<PointerEvent>> = const { RefCell::new(Vec::new()) };
-    static TRACKING_LEAVE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn set_wake(flag: u32) {
@@ -248,23 +315,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            if !TRACKING_LEAVE.with(Cell::get) {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                    TRACKING_LEAVE.with(|t| t.set(true));
-                }
-            }
             POINTER_QUEUE.with(|q| q.borrow_mut().push(PointerEvent::Move(x, y)));
-            return LRESULT(0);
-        }
-        WM_MOUSELEAVE => {
-            TRACKING_LEAVE.with(|t| t.set(false));
-            POINTER_QUEUE.with(|q| q.borrow_mut().push(PointerEvent::Leave));
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -359,6 +410,13 @@ struct SwitcherWindow {
     layout: SwitcherLayout,
     overlay: Vec<u32>,
     mask: Vec<u32>,
+    /// Each app's icon at the exact size it is drawn at, area-filtered once (with the
+    /// generation of the cached icon it was made from): drawn 1:1 at rest, so it stays crisp.
+    crisp_icons: HashMap<String, (u64, IconBitmap)>,
+    /// The name under the panel, drawn once when it changes (with the text it was drawn from).
+    caption: Option<(String, IconBitmap)>,
+    /// This display's own refresh, where DWM's clock is another display's (`DisplayClock`).
+    clock: Option<DisplayClock>,
     shown: bool,
     // Dropped LAST so `SwitcherGlass` releases its DirectComposition target before `DestroyWindow`.
     _owned_hwnd: OwnedSwitcherHwnd,
@@ -407,11 +465,19 @@ impl SwitcherWindow {
                     }
                     Some(SwitcherGlass::Shader(Box::new(shader)))
                 }
-                Err(_) => {
+                Err(err) => {
+                    crate::shell_diag(&format!("switcher: glass shader: {err}"));
                     set_excluded_from_live_preview(hwnd, false);
                     None
                 }
             });
+        crate::shell_diag(&format!(
+            "switcher: glass at {r:?}: shader={} dcomp={} capture={} dwm_visual={}",
+            shader_glass.is_some(),
+            dcomp.is_some(),
+            capture.is_some(),
+            capture.is_some_and(CaptureSource::uses_dwm_visual),
+        ));
 
         let glass = shader_glass.or_else(|| {
             let ctx = dcomp?;
@@ -452,9 +518,29 @@ impl SwitcherWindow {
             layout,
             overlay: vec![0u32; len],
             mask,
+            crisp_icons: HashMap::new(),
+            caption: None,
+            clock: DisplayClock::of(r),
             shown: false,
             _owned_hwnd: OwnedSwitcherHwnd(hwnd),
         })
+    }
+
+    /// What a frame waits for while the switcher moves, as the panels' frames do: this display's
+    /// next refresh where it has a clock of its own, else the swap chain taking a frame. A timer
+    /// is not in step with either, and a motion drawn on one goes in fits and starts.
+    fn frame_handle(&self) -> Option<HANDLE> {
+        if !self.shown {
+            return None;
+        }
+        if let Some(clock) = &self.clock {
+            clock.arm();
+            return Some(clock.handle());
+        }
+        match &self.glass {
+            SwitcherGlass::Shader(shader) => shader.waitable_handle(),
+            SwitcherGlass::Plain(_) => None,
+        }
     }
 
     fn show(&mut self) {
@@ -477,7 +563,6 @@ impl SwitcherWindow {
 
     fn hide(&mut self) {
         if self.shown {
-            TRACKING_LEAVE.with(|t| t.set(false));
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -490,39 +575,42 @@ impl SwitcherWindow {
         state: &WindowSwitcherState,
         icons: &Win32IconProvider,
         look: &AlertLook,
-        lang: Language,
         vsync: bool,
     ) {
         let opacity = state.opacity();
-        let morph = switcher_morph_frame(&self.layout, state.morph_progress(), opacity);
+        let morph = switcher_morph_frame(&self.layout, state.pour(), opacity);
         let dark = look.theme.mode.is_dark();
-        let accent = xrgb_to_rgb(look.appearance.accent.rgb());
+        // Resized only when an app's icon arrives or changes, never per frame.
+        let side = self.layout.icon_size.round().max(1.0) as u32;
+        for entry in state.entries() {
+            if let Some((icon, generation)) = icons.get_cached_with_gen(&entry.app_id)
+                && self.crisp_icons.get(&entry.app_id).map(|(made, _)| *made) != Some(generation)
+            {
+                self.crisp_icons.insert(
+                    entry.app_id.clone(),
+                    (generation, downscale_area_premul(icon.clone(), side)),
+                );
+            }
+        }
+        let (name, name_alpha) = state.caption();
+        if name_alpha > 0.0 && self.caption.as_ref().is_none_or(|(drawn, _)| drawn != name) {
+            self.caption = Some((name.to_owned(), caption_bitmap(&self.layout, name)));
+        }
+        let crisp = &self.crisp_icons;
         paint_switcher_overlay(
             &mut self.overlay,
             &self.layout,
             state,
-            |entry| icons.get_cached(&entry.app_id),
+            |entry| crisp.get(&entry.app_id).map(|(_, icon)| icon),
+            self.caption.as_ref().map(|(_, drawn)| drawn),
             dark,
-            accent,
-            lang,
+            matches!(self.glass, SwitcherGlass::Plain(_)),
         );
 
-        let palette = MenuPalette::for_dock_theme(&look.theme);
         match &mut self.glass {
             SwitcherGlass::Shader(shader) => {
-                let mut morph_fx = morph.morph_fx;
-                morph_fx[3] = 0.0; // Dock clear Liquid Glass material.
-                let material = MenuMaterial::new(
-                    morph.body,
-                    morph.meniscus,
-                    morph_fx,
-                    morph.bead,
-                    [0.0; 4],
-                    [0.0, 0.0],
-                    self.layout.scale,
-                    &look.theme,
-                    &palette,
-                );
+                let drop = switcher_drop(&self.layout, state);
+                let material = switcher_material(&morph, drop, &self.layout, &look.theme);
                 let _ = shader.present(Some(&self.overlay), material, vsync);
             }
             SwitcherGlass::Plain(plain) => {
@@ -574,22 +662,18 @@ impl Drop for SwitcherWindow {
     }
 }
 
-#[inline]
-fn xrgb_to_rgb(xrgb: u32) -> (u8, u8, u8) {
-    (
-        ((xrgb >> 16) & 0xFF) as u8,
-        ((xrgb >> 8) & 0xFF) as u8,
-        (xrgb & 0xFF) as u8,
-    )
-}
-
 struct SwitcherRuntime {
     service_hwnd: HWND,
     shell_pid: u32,
     look: AlertLook,
-    system_lang: Language,
     enabled: bool,
     capture: Option<CaptureSource>,
+    /// The capture of each display (`WindowSwitcherService::set_display_captures`).
+    display_captures: Vec<(ScreenRect, CaptureSource)>,
+    /// The display the switcher opens on: the pointer's when it opened.
+    monitor: MonitorMetrics,
+    /// That display's refresh period, which paces the switcher's frames.
+    period: Duration,
     dcomp: Option<DCompContext>,
     key_hook: Option<SwitcherKeyHook>,
     icons: Win32IconProvider,
@@ -600,6 +684,9 @@ struct SwitcherRuntime {
     action_tx: Sender<SwitcherAction>,
     dock_wake: DockWakeHandle,
     dirty: bool,
+    pointer: PointerRest,
+    /// The last `tick` put the window on screen: its motion starts counting from there.
+    opened: bool,
 }
 
 impl SwitcherRuntime {
@@ -626,9 +713,11 @@ impl SwitcherRuntime {
             service_hwnd,
             shell_pid,
             look,
-            system_lang: system_ui_language(),
             enabled,
             capture,
+            display_captures: Vec::new(),
+            monitor: primary_monitor_metrics(),
+            period: display_period(primary_monitor_metrics().screen_rect),
             dcomp,
             key_hook,
             icons,
@@ -639,13 +728,11 @@ impl SwitcherRuntime {
             action_tx,
             dock_wake,
             dirty: false,
+            pointer: PointerRest::default(),
+            opened: false,
         };
         rt.update_windows(&initial_windows);
         rt
-    }
-
-    fn resolved_lang(&self) -> Language {
-        self.look.appearance.menu_bar.language.resolve(self.system_lang)
     }
 
     fn emit_action(&self, action: SwitcherAction) {
@@ -715,6 +802,7 @@ impl SwitcherRuntime {
             set_hook_active(false);
             return;
         }
+        self.pointer.rest(pointer_at());
         match action {
             SwitcherKeyAction::OpenForward | SwitcherKeyAction::OpenReverse => {
                 self.promote_live_foreground();
@@ -723,10 +811,13 @@ impl SwitcherRuntime {
                     return;
                 }
                 let reverse = action == SwitcherKeyAction::OpenReverse;
-                let layout =
-                    SwitcherLayout::for_monitor(primary_monitor_metrics(), self.cached_entries.len());
+                // On the display the pointer is on, wherever the window in front is.
+                self.monitor = pointer_monitor_metrics();
+                self.period = display_period(self.monitor.screen_rect);
+                let layout = SwitcherLayout::for_monitor(self.monitor, self.cached_entries.len());
                 self.state.set_visible_slots(layout.visible_slots);
                 if self.state.open(self.cached_entries.clone(), reverse) {
+                    self.pointer = PointerRest::opened(pointer_at());
                     set_hook_active(true);
                     self.dirty = true;
                 } else {
@@ -764,6 +855,13 @@ impl SwitcherRuntime {
             SwitcherKeyAction::Commit => {
                 set_hook_active(false);
                 if let Some(chosen) = self.state.commit() {
+                    // Off the screen before the window comes forward: its animation starts from
+                    // a picture of the screen, which must not have the switcher in it.
+                    if let Some(win) = &mut self.window {
+                        win.hide();
+                        // SAFETY: Waits for the compositor to show the screen without it.
+                        let _ = unsafe { DwmFlush() };
+                    }
                     self.emit_action(SwitcherAction::Activate {
                         app_id: chosen.app_id,
                         window_id: chosen.primary_window,
@@ -786,22 +884,21 @@ impl SwitcherRuntime {
         let Some(layout) = self.window.as_ref().map(|w| w.layout) else {
             return;
         };
+        let reach = POINTER_REACH_DIP * layout.scale;
+        if !self.pointer.counts(&ev, pointer_at(), reach) {
+            return;
+        }
         match ev {
             PointerEvent::Move(lx, ly) => {
-                let hit = layout.hit_test_slot(
+                // The drop goes with the pointer: letting go of Alt opens the app it is over.
+                if let Some(idx) = layout.hit_test_slot(
                     lx,
                     ly,
                     self.state.entries().len(),
                     self.state.scroll_slot(),
-                );
-                if hit != self.state.hovered_index() {
-                    self.state.set_hover(hit);
-                    self.dirty = true;
-                }
-            }
-            PointerEvent::Leave => {
-                if self.state.hovered_index().is_some() {
-                    self.state.set_hover(None);
+                ) && idx != self.state.selected_index()
+                {
+                    self.state.select_index(idx);
                     self.dirty = true;
                 }
             }
@@ -830,16 +927,21 @@ impl SwitcherRuntime {
 
     fn ensure_window(&mut self) -> Option<&mut SwitcherWindow> {
         let count = self.state.entries().len().max(1);
-        let layout = SwitcherLayout::for_monitor(primary_monitor_metrics(), count);
+        let layout = SwitcherLayout::for_monitor(self.monitor, count);
         self.state.set_visible_slots(layout.visible_slots);
         let needs_new = self.window.as_ref().is_none_or(|w| w.layout != layout);
         if needs_new {
-            self.window = SwitcherWindow::create(
-                layout,
-                self.dcomp.as_ref(),
-                self.capture.as_ref(),
-                &self.look,
-            );
+            // The old window goes first: its glass lets go of the capture it was carved from.
+            self.window = None;
+            let screen = self.monitor.screen_rect;
+            let capture = self
+                .display_captures
+                .iter()
+                .find(|(at, _)| *at == screen)
+                .map(|(_, capture)| capture)
+                .or(self.capture.as_ref());
+            self.window =
+                SwitcherWindow::create(layout, self.dcomp.as_ref(), capture, &self.look);
         }
         self.window.as_mut()
     }
@@ -863,14 +965,17 @@ impl SwitcherRuntime {
             return;
         }
 
-        let lang = self.resolved_lang();
         let look = self.look.clone();
         let vsync = self.state.is_animating();
         // Rebuild/resize window if entry count changed (e.g. pressing Q to close an app).
         let _ = self.ensure_window();
         if let Some(win) = &mut self.window {
+            // Drawn before it is shown: the window never appears with the frame it was hidden
+            // with (the whole pill it last closed as) under the droplet it opens as.
+            let opening = !win.shown;
+            win.present(&self.state, &self.icons, &look, vsync);
             win.show();
-            win.present(&self.state, &self.icons, &look, lang, vsync);
+            self.opened = opening;
         }
     }
 
@@ -879,6 +984,17 @@ impl SwitcherRuntime {
         self.key_hook = None;
         self.window = None;
     }
+}
+
+/// How long a frame of motion lasts: whole refreshes, not the time since the last one was drawn.
+/// The thread wakes a little early or late for each refresh, and a motion stepped by that uneven
+/// time moves unevenly on a screen that shows its frames evenly. `carry` keeps what was rounded
+/// off, so a missed refresh is made up for and the motion keeps its length.
+fn refresh_dt(elapsed: f32, period: f32, carry: &mut f32) -> f32 {
+    let due = elapsed + *carry;
+    let dt = (due / period).round().max(1.0) * period;
+    *carry = (due - dt).clamp(-0.5 * period, 0.5 * period);
+    dt.min(0.05)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -911,25 +1027,40 @@ fn run_switcher_thread(
         dock_wake,
     );
     let frames = HighResTimer::new();
-    let period = primary_refresh_period();
     let mut last = Instant::now();
+    let mut carry = 0.0;
 
     loop {
         let animating = rt.state.is_animating() || rt.dirty;
-        let frame = if animating {
-            frames.as_ref().and_then(|timer| timer.arm(period))
+        // A frame for each refresh of the display it is on; a timer only where there is neither
+        // a swap chain nor a clock to wait for.
+        let paced = if animating {
+            rt.window.as_ref().and_then(SwitcherWindow::frame_handle)
         } else {
             None
         };
+        let frame = paced.or_else(|| {
+            animating
+                .then(|| frames.as_ref().and_then(|timer| timer.arm(rt.period)))
+                .flatten()
+        });
         let handles: Vec<HANDLE> = frame.into_iter().collect();
         let timeout = match (animating, handles.is_empty()) {
-            (true, true) => period.as_millis().max(1) as u32,
-            _ => INFINITE,
+            (false, _) => INFINITE,
+            (true, true) => rt.period.as_millis().max(1) as u32,
+            (true, false) => FRAME_STALL.as_millis() as u32,
         };
         // SAFETY: Parks at 0.00% CPU when hidden or settled; wakes immediately on Alt+Tab or mouse.
-        unsafe {
+        let woke = unsafe {
             MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
+        // Input alone wakes the loop without drawing: a frame drawn between two refreshes takes
+        // the next one's place, and the motion skips. Never longer than `FRAME_STALL` without one.
+        let frame_due = !animating
+            || handles.is_empty()
+            || woke == WAIT_OBJECT_0
+            || woke == WAIT_TIMEOUT
+            || last.elapsed() >= FRAME_STALL;
 
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -954,6 +1085,13 @@ fn run_switcher_thread(
                     }
                 }
                 Command::Enabled(on) => rt.set_enabled(on),
+                Command::Captures(captures) => {
+                    rt.display_captures = captures;
+                    // Carved again from the new captures the next time it opens.
+                    if !rt.state.is_visible() {
+                        rt.window = None;
+                    }
+                }
                 Command::Quit => {
                     rt.shut_down();
                     let _ = unsafe { DestroyWindow(service_hwnd) };
@@ -962,14 +1100,15 @@ fn run_switcher_thread(
             }
         }
 
-        let keys = KEY_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
-        for action in keys {
-            rt.handle_key(action);
-        }
-
+        // The pointer first: letting go of Alt opens the app it has just reached.
         let pointers = POINTER_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
         for ev in pointers {
             rt.handle_pointer(ev);
+        }
+
+        let keys = KEY_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for action in keys {
+            rt.handle_key(action);
         }
 
         let woken = WAKE_FLAGS.with(|f| f.replace(0));
@@ -989,19 +1128,79 @@ fn run_switcher_thread(
                 rt.dirty = true;
             }
         }
+        // While it moves, each of its frames already shows what is behind it now: one more
+        // present for that alone would take a frame's place.
         if woken & WAKE_LIVE_FRAME != 0
+            && !rt.state.is_animating()
+            && !rt.dirty
             && let Some(win) = &mut rt.window
         {
             win.present_live_backdrop();
         }
+        if !frame_due {
+            continue;
+        }
 
         let now = Instant::now();
         let dt = if animating {
-            now.duration_since(last).as_secs_f32().min(0.05)
+            let period = rt.period.as_secs_f32().max(0.001);
+            refresh_dt(now.duration_since(last).as_secs_f32(), period, &mut carry)
         } else {
-            period.as_secs_f32()
+            carry = 0.0;
+            rt.period.as_secs_f32()
         };
         last = now;
         rt.tick(dt);
+        if std::mem::take(&mut rt.opened) {
+            // Making and showing the window is not part of its motion, which starts now.
+            last = Instant::now();
+            carry = 0.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PointerEvent, PointerRest, refresh_dt};
+
+    #[test]
+    fn the_pointer_does_nothing_until_it_is_moved_and_leaves_the_keys_choice_alone() {
+        let moved = PointerEvent::Move(0.0, 0.0);
+        let click = PointerEvent::LeftClick(0.0, 0.0);
+        let wheel = PointerEvent::Wheel(1);
+        let mut pointer = PointerRest::opened((500, 400));
+        // Opened under it: reported as moving without moving, or only nudged.
+        for at in [(500, 400), (502, 401), (498, 399)] {
+            for ev in [&moved, &click, &wheel] {
+                assert!(!pointer.counts(ev, at, 4.0));
+            }
+        }
+        // Moved for real: it points, clicks and scrolls, by however little it goes on.
+        assert!(pointer.counts(&moved, (505, 400), 4.0));
+        assert!(pointer.counts(&moved, (504, 400), 4.0));
+        assert!(pointer.counts(&click, (504, 400), 4.0));
+        // Tab chose another app: icons moving under it change nothing, but a click still counts.
+        pointer.rest((504, 400));
+        assert!(!pointer.counts(&moved, (504, 400), 4.0));
+        assert!(pointer.counts(&click, (504, 400), 4.0));
+        assert!(pointer.counts(&moved, (512, 400), 4.0));
+        // Opened again, it waits again.
+        pointer = PointerRest::opened((512, 400));
+        assert!(!pointer.counts(&click, (512, 400), 4.0));
+    }
+
+    #[test]
+    fn a_motion_steps_by_whole_refreshes_however_unevenly_its_thread_wakes() {
+        let period = 1.0 / 120.0;
+        let mut carry = 0.0;
+        // Awake up to 3 ms early or late, as one evenly spaced frame follows another.
+        let wakes = [0.0, 2.1, -1.4, 3.0, -0.6, 1.2, -2.8, 0.3, 0.0];
+        for pair in wakes.windows(2) {
+            let elapsed = period + (pair[1] - pair[0]) * 0.001;
+            assert!((refresh_dt(elapsed, period, &mut carry) - period).abs() < 1e-6);
+        }
+        // A refresh missed is made up for at once, and a long stall is never a jump.
+        assert!((refresh_dt(2.0 * period, period, &mut carry) - 2.0 * period).abs() < 1e-6);
+        assert_eq!(refresh_dt(1.0, period, &mut carry), 0.05);
     }
 }

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **`Alt+Tab`:** drawn with the Dock's own glass and border, larger icons, the app's name under the panel, and a drop of glass that follows the choice. The pointer picks too, once it moves.
+- **Menus, Control Center and Spotlight** are the Dock's glass at any setting.
 - **Menu bar:** each display shows the app in front on it, not the one in focus on another, and its text stays readable over the bar's own frost.
 - **Genie:** the window fades into the Dock's glass as it opens and out of it as it minimizes, instead of cutting in at the end.
 - **Finder:** new line icons in the sidebar, in the accent colour.
