@@ -157,7 +157,7 @@ impl Constants {
     }
 
     /// One piece of glass with the launcher pouring out of it, on a canvas at `origin`.
-    fn join(&mut self, pouring: &Pouring, origin: [f32; 2], tone_kept: f32) {
+    fn join(&mut self, pouring: &Pouring, origin: [f32; 2]) {
         let shape = |tile: GlassTile| {
             let [x, y] = tile.center;
             [x - origin[0], y - origin[1], tile.half_size[0], tile.half_size[1]]
@@ -168,7 +168,7 @@ impl Constants {
             pouring.body.radius,
             pouring.neck.radius,
             pouring.blend,
-            pouring.lit * tone_kept,
+            0.0,
         ];
     }
 }
@@ -919,8 +919,6 @@ pub(crate) struct GpuDockGlass {
     crops: [Option<RenderCrop>; CROP_SLOTS],
     canvas: ScreenRect,
     constants: Constants,
-    /// `DockTheme::tone_kept` of the theme it wears.
-    tone_kept: f32,
     uploaded: Option<Constants>,
     hover: HoverMotion,
     retry_present: bool,
@@ -1005,7 +1003,6 @@ impl GpuDockGlass {
             crops: std::array::from_fn(|_| None),
             canvas,
             constants: Constants::default(),
-            tone_kept: 1.0,
             uploaded: None,
             hover: HoverMotion::new(),
             retry_present: false,
@@ -1080,7 +1077,6 @@ impl GpuDockGlass {
         self.constants.pill = [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5];
         self.constants.hover = self.hover.uniform(self.constants.pill);
         self.constants.wear(theme, radius, scale, adaptive, position);
-        self.tone_kept = theme.tone_kept();
         self.foreground
             .update_scene(&self.device, &self.context, overlay);
         self.present_latest(false)
@@ -1218,7 +1214,7 @@ impl GpuDockGlass {
         };
         let (width, height) = self.canvas_size;
         let mut constants = self.constants;
-        constants.join(&self.pouring, [self.canvas.x as f32, self.canvas.y as f32], self.tone_kept);
+        constants.join(&self.pouring, [self.canvas.x as f32, self.canvas.y as f32]);
         let _lock = if let Some((frame, crop)) = desktop {
             let Some(lock) = CropLock::acquire(&crop.mutex)? else {
                 return Ok(false);
@@ -1347,7 +1343,7 @@ pub(crate) fn dock_in_picture(
         ..Constants::default()
     };
     constants.wear(theme, dock.corner_radius, scale, false, DockPosition::Bottom);
-    constants.join(pouring, [0.0, 0.0], theme.tone_kept());
+    constants.join(pouring, [0.0, 0.0]);
     let much = theme.frost().max(pouring.blurred);
     let deviation = (theme.frost_dips() * scale).max(pouring.blur);
     let wanted = (much > 0.0).then_some(deviation);

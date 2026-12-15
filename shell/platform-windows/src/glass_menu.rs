@@ -4087,9 +4087,61 @@ fn blit_text_mask(
 }
 
 #[cfg(test)]
+pub(crate) use tests::menu_picture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::menu_styler::SELECTION_BLUE;
+
+    /// A context menu at rest over `desktop`, with one row chosen, drawn offscreen to look at.
+    pub(crate) fn menu_picture(
+        gpu: &gpu::tests::HeadlessMenuGpu,
+        theme: &DockTheme,
+        desktop: &dyn Fn((u32, u32)) -> Vec<u32>,
+    ) -> ((u32, u32), Vec<u32>) {
+        let size = (340u32, 330u32);
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let desktop = desktop(size);
+        let (radius, inset, pill_radius) = concentric_menu_radii(1.0);
+        let area = [50.0, 36.0, 240.0, 9.0 * MENU_ITEM_HEIGHT_DIPS + 2.0 * inset];
+        let (ink, behind) =
+            crate::launcher::snapshots::behind_in(&desktop, size, area, theme, crate::glass_ink::MENU);
+        let center = Vec2::new(area[0] + area[2] * 0.5, area[1] + area[3] * 0.5);
+        let body = GlassShape::rounded(center, Vec2::new(area[2] * 0.5, area[3] * 0.5), radius, 4.0);
+        let chosen = 2;
+        let row_y = |row: usize| area[1] + inset + row as f32 * MENU_ITEM_HEIGHT_DIPS;
+        let mut over = vec![0u32; w * h];
+        let font = OwnedFont::create_ui_font(13).unwrap();
+        for (row, letters) in [9, 14, 7, 12, 17, 8, 11, 15, 6].into_iter().enumerate() {
+            let name = "Abrir pasta nova no Mako".chars().take(letters).collect::<String>();
+            let label = rasterize_label(&font, &name, MENU_ITEM_HEIGHT_DIPS as i32).unwrap();
+            let shade = if ink.light_text || row == chosen { 1.0 } else { 0.08 };
+            let color = ColorRgb { r: shade, g: shade, b: shade };
+            blit_text_mask(&mut over, w, h, &label, 72, row_y(row) as usize, color, 0.95, None);
+        }
+        let hover = [
+            center.x,
+            row_y(chosen) + MENU_ITEM_HEIGHT_DIPS * 0.5,
+            area[2] * 0.5 - inset,
+            MENU_ITEM_HEIGHT_DIPS * 0.5,
+        ];
+        let text = gpu::GlassText { light: ink.light_text, busy: behind.busy(), moving: false };
+        let material = MenuMaterial::new(
+            body,
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0; 4],
+            hover,
+            [pill_radius, 1.0],
+            1.0,
+            theme,
+            &MenuPalette::for_dock_theme(theme),
+        )
+        .with_text(text, theme);
+        let glass = gpu.render(size, &desktop, &over, material).unwrap();
+        (size, crate::launcher::snapshots::over(&desktop, &glass))
+    }
 
     #[test]
     fn selection_blends_blue_and_respects_the_morph_mask() {

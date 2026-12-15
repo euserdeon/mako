@@ -1317,11 +1317,6 @@ impl LauncherPanel {
         (most * open, smoothstep(0.0, 0.08, open))
     }
 
-    /// How far the Dock has taken its light.
-    fn lit(&self) -> f32 {
-        smoothstep(0.0, 0.92, self.open.value)
-    }
-
     /// What the Dock draws of this moment.
     fn pour_now(&self) -> Pouring {
         let glass = self.glass();
@@ -1334,7 +1329,6 @@ impl LauncherPanel {
         Pouring {
             blur: if blurred > 0.0 { blur } else { 0.0 },
             blurred,
-            lit: self.lit(),
             body: on_screen(glass.body),
             neck: on_screen(glass.fuse.neck),
             blend: if glass.fuse.blend > 0.5 { glass.fuse.blend } else { 0.0 },
@@ -1356,7 +1350,6 @@ impl LauncherPanel {
             },
             blur,
             around,
-            lit: self.lit(),
             tip: self.tip_room().map_or([0.0; 4], |r| [r.x, r.y, r.right(), r.bottom()]),
             glow: [x, y, GLOW_RADIUS * s, light.clamp(0.0, 1.0)],
             page: [page.x, page.y, page.right(), page.bottom()],

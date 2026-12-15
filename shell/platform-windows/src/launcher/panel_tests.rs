@@ -926,7 +926,8 @@ fn the_playing_card_takes_the_colour_of_its_cover() {
     assert_eq!(cards, 1);
 }
 
-/// Light glass stays light and dark glass dark over whatever is behind, which still shows in it.
+/// The launcher is light glass in the light theme and dark in the dark one over anything, as a menu
+/// is, so its text never changes colour; and what is behind it still shows.
 #[test]
 fn light_glass_is_never_dark_nor_dark_glass_light() {
     let Ok(gpu) = HeadlessMenuGpu::new() else { return };
@@ -959,9 +960,10 @@ fn light_glass_is_never_dark_nor_dark_glass_light() {
                 let [r, g, b] = [16, 8, 0].map(|shift| ((px >> shift) & 255) as f32 / 255.0);
                 0.2126 * r + 0.7152 * g + 0.0722 * b
             });
-            let within = if light_text { 0.0..=0.48 } else { 0.46..=1.0 };
+            let within = if light_text { 0.0..=0.48 } else { 0.60..=1.0 };
             assert!(looks.iter().all(|luma| within.contains(luma)), "{light_text} {blur}: {looks:?}");
-            assert!(looks[4] - looks[0] > 0.2, "as good as opaque: {looks:?}");
+            let least = if light_text { 0.2 } else { 0.15 };
+            assert!(looks[4] - looks[0] > least, "as good as opaque: {looks:?}");
         }
     }
 }
@@ -1222,7 +1224,7 @@ fn shoot_turning(
 }
 
 /// The tone reaches the launcher: next to none of it, and over a dark app the glass is nearly as
-/// dark as that; at the default, and thicker, it is lighter and lighter.
+/// dark as that; from the middle of the slider's first part on it is light.
 #[test]
 fn the_tone_goes_from_clear_glass_to_thick() {
     let Ok(gpu) = HeadlessMenuGpu::new() else { return };
@@ -1272,6 +1274,34 @@ fn launcher_tone_snapshot() {
                 });
                 write_png(&dir.join(format!("tone-{look}-{page}-{tone:02}.png")), size, &out);
             }
+        }
+    }
+}
+
+/// The launcher, its Dock and a context menu side by side, as the settings in `MAKO_DOCK_CONFIG` have
+/// them: `MAKO_LAUNCHER_SNAPSHOT_DIR=<dir> cargo test -p platform-windows glass_family_snapshot -- --ignored`
+#[test]
+#[ignore = "writes PNG snapshots for manual review"]
+fn glass_family_snapshot() {
+    let Some(dir) = snapshot_dir() else { return };
+    let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+    let text = std::fs::read_to_string(crate::settings::dock_config_path()).unwrap_or_default();
+    let config = shell_core::DockConfig::from_json_str(&text).unwrap_or_default();
+    for (look, dark) in [("light", false), ("dark", true)] {
+        let mut appearance = config.appearance();
+        if dark {
+            appearance.glass.style = shell_core::GlassMode::fixed(shell_core::DockThemeMode::Dark);
+        }
+        let theme = DockTheme::from_mode(appearance.glass_mode(dark)).with_appearance(appearance, dark);
+        for kind in 0..4 {
+            let mut p = panel_with(LauncherPreferences::default());
+            p.side.mode = theme.mode;
+            p.side.play(side::playing(Some(photo(300, 300, 0))));
+            settle(&mut p);
+            let (size, out) = shoot(&gpu, &mut p, &theme, kind);
+            write_png(&dir.join(format!("family-{look}-{kind}.png")), size, &out);
+            let (size, out) = crate::glass_menu::menu_picture(&gpu, &theme, &|size| desktop(kind, size));
+            write_png(&dir.join(format!("family-menu-{look}-{kind}.png")), size, &out);
         }
     }
 }

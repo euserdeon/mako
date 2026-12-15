@@ -17,7 +17,7 @@ use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
 use crate::dock_glass::{Program, RenderCrop, Texture, compile, compile_source, dock_tint};
 use crate::glass_blur::{Backdrop, GlassBlur};
-use crate::glass_ink::{Behind, GlassInk, InkMeter, MENU, TILES};
+use crate::glass_ink::{Behind, GlassInk, InkMeter, MENU, SHEET, TILES};
 use crate::menu_styler::{MenuPalette, SELECTION_OPACITY};
 
 #[repr(C, align(16))]
@@ -94,8 +94,6 @@ pub(crate) struct GlassFace {
     pub(crate) blur: f32,
     /// How much of the display around the surface is blurred too, as far as its window goes.
     pub(crate) around: f32,
-    /// How much of its light the Dock beside it has too.
-    pub(crate) lit: f32,
     /// The light under the pointer: its centre, its radius and how much of it is there.
     pub(crate) glow: [f32; 4],
     /// The part of the foreground that turns as a page (left, top, right, bottom), how far right
@@ -426,10 +424,10 @@ impl MenuMaterial {
     pub(crate) fn with_face(mut self, face: &GlassFace, scale: f32, theme: &DockTheme) -> Self {
         self = self.with_drop(face.drop, scale, theme);
         [self.fuse_lens_fx[3], self.drop_optics[3]] = face.fades;
-        self.dock_light[3] = theme.tone_kept();
+        self.dock_light[3] = SHEET.kept(theme);
         self.frost = [face.frost.clamp(0.0, 1.0), face.around.clamp(0.0, 1.0), 0.0, 0.0];
         let [r, g, b, _] = face.dye;
-        self.aside = [face.lit.clamp(0.0, 1.0), r, g, b];
+        self.aside = [0.0, r, g, b];
         self.views = [face.view[0], face.view[1], face.going_view[0], face.going_view[1]];
         self.going = [face.going[0], face.going[1], face.going_fades[0], face.going_fades[1]];
         self.turn_fx = [face.edge, 0.0, 0.0, 0.0];
@@ -1506,8 +1504,8 @@ pub(crate) mod tests {
                 let menu_px = gpu.render(size, &desktop, &empty, menu).unwrap();
                 let dock = menu.with_dock_pill(&theme, 1.0);
                 let dock_px = gpu.render(size, &desktop, &empty, dock).unwrap();
-                // The middle, inside the bevel, and the lit edge itself.
-                for (x, y) in [(120, 100), (120, 36), (120, 32), (32, 100), (207, 100)] {
+                // Well inside: its edge is a thicker one than the Dock's (`thick_edge`).
+                for (x, y) in [(120, 100), (120, 60), (60, 100), (180, 130)] {
                     let at = (y * size.0 + x) as usize;
                     let (a, b) = (unpack(menu_px[at]), unpack(dock_px[at]));
                     let parts = [(a.0, b.0), (a.1, b.1), (a.2, b.2)];
@@ -1545,7 +1543,7 @@ pub(crate) mod tests {
         )
         .with_dock_pill(&theme, 1.0)
         .with_fuse(fuse)
-        .with_face(&GlassFace { lit: 1.0, ..GlassFace::default() }, 1.0, &theme);
+        .with_face(&GlassFace::default(), 1.0, &theme);
         let desktop = vec![behind; (size.0 * size.1) as usize];
         let empty = vec![0u32; desktop.len()];
         let mut square = empty.clone();
@@ -1571,6 +1569,36 @@ pub(crate) mod tests {
         for (behind, clear, picture) in [(black, true, true), (black, false, false), (grey, false, false), (grey, false, true)] {
             let lit = light_beside_a_black_square(&gpu, behind, clear, picture);
             assert!(lit.abs() <= 2, "over {behind:08X}, clear {clear}, picture {picture}: {lit} lighter");
+        }
+    }
+
+    /// Light falls on a menu from above and leaves below: there its edge has a fine line of what is
+    /// seen through it, lighter. Not at its sides, nor further in, and never plain white over the
+    /// dark: that is an outline, not glass.
+    #[test]
+    fn a_menus_edge_glints_above_and_below_and_is_no_outline() {
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let size = (240u32, 200u32);
+        let body = GlassShape::rounded(Vec2::new(120.0, 100.0), Vec2::new(88.0, 68.0), 20.0, 4.0);
+        let empty = vec![0u32; (size.0 * size.1) as usize];
+        for theme in [DockTheme::light(), DockTheme::dark()] {
+            let menu = MenuMaterial::new(
+                body, [0.0; 4], [1.0, 1.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [8.0, 0.0], 1.0, &theme,
+                &MenuPalette::for_dock_theme(&theme),
+            );
+            for backdrop in [0xFF10_1216, 0xFF60_6468, 0xFFF4_F4F4] {
+                let out = gpu.render(size, &vec![backdrop; empty.len()], &empty, menu).unwrap();
+                let at = |x: u32, y: u32| i32::from(unpack(out[(y * size.0 + x) as usize]).1);
+                let pane = at(120, 100);
+                let (above, below, side, inside) = (at(120, 32), at(120, 167), at(207, 100), at(120, 42));
+                let told = format!("{:?} {backdrop:08X}: {above} {below} {side} {inside} {pane}", theme.mode);
+                // There is no lighter than nearly white.
+                assert!(above > pane + 4 || pane > 235, "{told}");
+                assert!(above >= below && below >= pane - 1, "{told}");
+                assert!(side - pane <= (above - pane) / 2 + 2, "an outline: {told}");
+                assert!((inside - pane).abs() <= 6, "a frame inside it: {told}");
+                assert!(theme.mode.is_dark() == (pane < 128) && above < pane + 110, "{told}");
+            }
         }
     }
 
@@ -1653,20 +1681,21 @@ pub(crate) mod tests {
                     .unwrap();
                 let inner_bevel =
                     unpack(pixels[(pad as usize + 12) * w as usize + (w as usize / 2)]);
-                // The Dock's rim light: along the edge, strongest at the two lit corners. How much it
+                // Light from above catches the edge there. How much it
                 // can gleam is what is left up to white, which is little on a menu so light.
                 let part_of = |from: u8, part: f32| (f32::from(255 - from) * part) as u8;
                 assert!(
                     top_rim > r + part_of(r, 0.25),
                     "outer rim ({top_rim}) should gleam brighter than interior ({r})"
                 );
+                // It dies away around the corners: the light is above, not all around.
                 assert!(
-                    top_left_corner > top_rim + part_of(top_rim, 0.35),
-                    "top-left corner ({top_left_corner}) should peak crisply above straight rim ({top_rim})"
+                    top_left_corner > r && top_left_corner <= top_rim,
+                    "top-left corner ({top_left_corner}) between the interior ({r}) and the top ({top_rim})"
                 );
                 assert!(
-                    bottom_right_corner > top_rim + part_of(top_rim, 0.30),
-                    "bottom-right opposite corner ({bottom_right_corner}) should also peak crisply above straight rim ({top_rim})"
+                    bottom_right_corner > r && bottom_right_corner <= top_rim,
+                    "bottom-right corner ({bottom_right_corner}) between the interior ({r}) and the top ({top_rim})"
                 );
                 assert!(
                     inner_bevel.0 >= r,

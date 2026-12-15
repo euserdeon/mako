@@ -45,9 +45,6 @@ pub(crate) struct Pouring {
     /// is drawn so.
     pub(crate) blur: f32,
     pub(crate) blurred: f32,
-    /// How much of the launcher's own light the Dock has too, so both are of one colour over
-    /// whatever is behind.
-    pub(crate) lit: f32,
     /// The launcher's glass and the neck it hangs on, in screen pixels, and how far from each
     /// other they and the Dock run into one (`0`: they lie apart).
     pub(crate) body: GlassTile,

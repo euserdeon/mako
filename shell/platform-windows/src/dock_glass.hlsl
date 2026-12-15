@@ -15,7 +15,7 @@ cbuffer Glass : register(b0) {
     float4 frost;      // how much of what is behind is blurred, how far (a deviation, px), from its pixels to `blurred`'s place
     float4 pour_body;  // the launcher pouring out of it: center.xy, half-size.xy in the Dock canvas
     float4 pour_neck;  // the neck it hangs on, the same
-    float4 pour_fx;    // their corners, how far they and the Dock run into one (0: apart), how lit it is with them
+    float4 pour_fx;    // their corners, how far they and the Dock run into one (0: apart), unused
 };
 
 Texture2D<float4> desktop : register(t0);
@@ -347,24 +347,6 @@ float2 glass_light(float2 normal, float depth, float reach) {
     return float2(glow, shade);
 }
 
-// The launcher's light (`menu_glass.hlsl`'s `within_reach` with `SHEET_FLOOR`): beside it the Dock
-// is the same glass, light over anything, or dark.
-float3 beside_launcher(float3 color, bool light) {
-    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
-    float3 hue = color - luma;
-    float kept;
-    if (light) {
-        float least = 0.48 + 0.40 * luma;
-        kept = 0.5 * (luma + least + sqrt((luma - least) * (luma - least) + 0.004));
-        hue *= lerp(1.60, 1.0, saturate(luma * 1.6));
-    } else {
-        const float most = 0.39;
-        kept = max(0.5 * (luma + most - sqrt((luma - most) * (luma - most) + 0.012)), 0.0);
-        hue *= lerp(1.10, 0.62, saturate(luma * 1.6));
-    }
-    return saturate(kept + hue);
-}
-
 float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float2 normal;
     float d = liquid_distance(position.xy - pill.xy, normal);
@@ -442,9 +424,6 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
                 float3 screen_tint = saturate(tint.rgb / 0.97);
                 base = sqrt(lerp(base * base, screen_tint * screen_tint, tint_strength));
             }
-        }
-        if (pour_fx.w > 0.0) {
-            base = lerp(base, beside_launcher(base, light), pour_fx.w);
         }
         float2 inner = saturate(glass_light(normal, depth, 11.0) * lighting.z);
         base = lerp(base * (1.0 - inner.y), 1.0, inner.x);

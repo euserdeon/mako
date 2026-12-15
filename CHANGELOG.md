@@ -14,14 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
   - Tabs along its bottom: *Home* (most used apps and recent files with their thumbnails), *Apps* (all of them, by kind), *Files* and *Actions*, a board of live tiles (a timer dial, the wallpaper, screen capture, the appearance, Do Not Disturb, downloads, the Dock, the Trash); *Clipboard* can be added in Settings. Typing searches at once, as in Spotlight.
   - A side column with the clock and the week, what is playing, Wi-Fi, Bluetooth, Focus and the appearance, and, if wanted, what comes next and the volume and brightness.
   - *Settings → Launcher* chooses its size, how blurred its glass is, which tabs and cards it has and in what order, and can leave out the column, the power button or either half of *Home*.
-  - Its cards, buttons and filters are Liquid Glass of their own, and text on it stays readable over any desktop without the glass turning opaque: light glass takes the colours behind it and stays light, dark glass stays dark. With the rest of the display blurred, all of it blurs in one motion, behind the glass of the launcher and the Dock too.
+  - Its cards, buttons and filters are Liquid Glass of their own. Its glass is a menu's, a little clearer: light in the light theme and dark in the dark one over any desktop, with the colours behind it showing through. With the rest of the display blurred, all of it blurs in one motion, behind the glass of the launcher and the Dock too.
   - Its blur is *Dynamic*: the Dock's own over something calm, and more over a page of text. Switched off, a slider sets it.
   - What is playing is on glass of its cover's colour.
   - Its tabs slide as one strip, the page that comes pushing out the one that goes, and what is scrolled fades at the ends of its view all the while.
   - It lies behind the Dock and the menu bar, so a magnified Dock is never covered.
   - Opens on the display the pointer is on, over borderless full-screen apps too, bringing a hidden Dock up with it. `Win+…` shortcuts are unchanged.
   - Also in the Dock's right-click menu, with a switch (`launcher_key`) to give the key back to Start.
-- **Liquid Glass:** light now comes into the glass of the Dock, menus, Control Center and launcher at the top left and leaves at the bottom right, with a shade just inside the edge, for thickness. *Rim Light* sets how much. Context menus and Control Center keep more of what is behind them.
+- **Liquid Glass:** light now comes into the glass of the Dock at the top left and leaves at the bottom right, with a shade just inside the edge, for thickness. *Rim Light* sets how much. Context menus and Control Center keep more of what is behind them.
 - **Settings → Appearance:** *Blur* really blurs what is behind the Dock (the few taps it had hardly showed), a glass colour shows on dark glass, *Dispersion* past its default is more than a hairline, and a wide *Bevel* no longer leaves a crease at the Dock's ends.
 - **One *Blur* for everything:** it reaches the very edge of the glass instead of giving way to a sharp, coloured outline, and the windows of Settings, Finder and Calendar follow it too, as it is changed.
 - **Apps that run as administrator** (WizTree, say) come up from the Dock, the launcher, Spotlight, `Alt+Tab` and the menu bar when minimized, and can be minimized and closed. A click that does nothing says why in `capture.log`.
@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 - **Tone for everything:** less of it now clears the glass of the launcher, Control Center, menus, HUD and alerts too, not only the Dock's, and their text turns light or dark with what is behind. It no longer takes the blur away with it.
 - **The Dock's glass follows a window dragged under it** while it is dragged, not only once it is let go, and shows what is there when the Dock comes back from hiding.
 - **No more glow around icons and text in the launcher:** black icons were taken for letters and lit around, and so was text on glass light enough for it. Only text on glass too dark for it is, now.
-- **Menus are whiter in light mode:** nearly white over the darkest wallpaper, as on the Mac, where they were grey; what is behind only tints them, softer, and their shadow is a little deeper. Control Center, the launcher and the Dock keep their glass.
+- **Menus are panes of glass in light mode:** light over the darkest wallpaper and still of its colours, with the round corners of the lists in Settings and a deeper shadow.
+- **The edge of the glass** of the launcher, menus and Control Center is a fine glint above and below, of the colour of what is behind, instead of a white outline.
 - **Every menu blurs as the launcher does:** Spotlight, context menus, the menu bar's panels, HUD and alerts blur what is behind the more the more there is to see there, and follow it as it changes. Finder's menus are of that glass too, no longer the system's plain blur, and the lists inside the windows follow the tone. The corners of the glass have no crease.
 - **The player:** it shows the cover of the song that plays, not of the one before, and in Control Center and Now Playing its glass is of the cover's colour as in the launcher.
 - **Focus has an icon of its own:** a bell struck through; the moon is only the dark appearance's.

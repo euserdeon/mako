@@ -15,7 +15,7 @@ use crate::menu_styler::MenuPalette;
 
 pub(crate) const SIZE: (u32, u32) = (1000, 760);
 
-fn over(under: &[u32], top: &[u32]) -> Vec<u32> {
+pub(crate) fn over(under: &[u32], top: &[u32]) -> Vec<u32> {
     under
         .iter()
         .zip(top)
