@@ -41,7 +41,7 @@ fn data_has_files(data: &IDataObject) -> bool {
     unsafe { data.QueryGetData(&fmt) }.is_ok()
 }
 
-fn extract_hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
+pub(crate) fn extract_hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
     let fmt = hdrop_format();
     // SAFETY: `GetData` returns a `STGMEDIUM` released unconditionally via `ReleaseStgMedium`.
     let Ok(mut medium) = (unsafe { data.GetData(&fmt) }) else {

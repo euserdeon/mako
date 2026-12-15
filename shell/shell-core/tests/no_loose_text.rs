@@ -4,7 +4,12 @@
 use std::path::{Path, PathBuf};
 
 /// What draws text, under `shell/`. A folder stands for every file in it.
-const SOURCES: [&str; 17] = [
+const SOURCES: [&str; 26] = [
+    "desktop-ui/src/labels.rs",
+    "desktop-ui/src/menu.rs",
+    "desktop-ui/src/scene.rs",
+    "desktop-ui/src/stacks.rs",
+    "desktop-ui/src/ui.rs",
     "finder-core/src/format.rs",
     "finder-core/src/model.rs",
     "finder-core/src/state.rs",
@@ -12,6 +17,10 @@ const SOURCES: [&str; 17] = [
     "finder-render/src/finder_renderer.rs",
     "finder-ui/src/controller.rs",
     "platform-windows/src/calendar",
+    "platform-windows/src/desktop/app.rs",
+    "platform-windows/src/desktop/files.rs",
+    "platform-windows/src/desktop/quick_look.rs",
+    "platform-windows/src/desktop/shell_open.rs",
     "platform-windows/src/finder_window.rs",
     "platform-windows/src/glass_menu.rs",
     "platform-windows/src/glass_panels.rs",
@@ -25,7 +34,7 @@ const SOURCES: [&str; 17] = [
 ];
 
 /// What reads the same in every language: names, formats and units.
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 29] = [
     "Mako",
     "Mako Shell",
     "Mako Finder",
@@ -51,6 +60,11 @@ const NAMES: [&str; 25] = [
     // Folders on disk.
     "program files",
     "program files (x86)",
+    // What tools call a file with a picture of the screen.
+    "screen shot",
+    "captura de tela",
+    "captura da tela",
+    "captura de ecr\u{e3}",
     // In a frame log.
     "fade out",
 ];

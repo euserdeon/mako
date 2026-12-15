@@ -88,7 +88,7 @@ fn normalize_shell_path(path: &Path) -> String {
 
 /// Builds the Windows Shell's own `IDataObject` for `paths` via `IShellItemArray`, identical to
 /// dragging the same files from Windows Explorer.
-fn build_shell_data_object(paths: &[PathBuf]) -> WinResult<IDataObject> {
+pub(crate) fn build_shell_data_object(paths: &[PathBuf]) -> WinResult<IDataObject> {
     let mut owned_pidls = Vec::with_capacity(paths.len());
     for path in paths {
         let mut wide: Vec<u16> = normalize_shell_path(path).encode_utf16().collect();
@@ -258,7 +258,10 @@ impl MakoDataObject {
     }
 
     fn all_format_ids(&self) -> Vec<u16> {
-        let mut ids = vec![CF_HDROP_ID];
+        let mut ids = Vec::new();
+        if !self.paths.is_empty() {
+            ids.push(CF_HDROP_ID);
+        }
         if self.copy_mode && self.cf_preferred_drop_effect != 0 {
             ids.push(self.cf_preferred_drop_effect);
         }
@@ -282,7 +285,7 @@ impl MakoDataObject {
         if fmt.dwAspect != DVASPECT_CONTENT.0 {
             return false;
         }
-        if fmt.cfFormat == CF_HDROP_ID
+        if (fmt.cfFormat == CF_HDROP_ID && !self.paths.is_empty())
             || (self.copy_mode
                 && self.cf_preferred_drop_effect != 0
                 && fmt.cfFormat == self.cf_preferred_drop_effect)
@@ -548,6 +551,16 @@ pub fn start_ole_file_drag(paths: &[PathBuf], copy_mode: bool) -> Result<u32, Po
     if paths.is_empty() {
         return Ok(DROPEFFECT_NONE.0);
     }
+    start_ole_drag_dressed(paths, copy_mode, |_| {})
+}
+
+/// `start_ole_file_drag`, with `dress` given the data before the drag starts, to put a picture
+/// on it. With no paths, nothing but the window it started from can take it.
+pub(crate) fn start_ole_drag_dressed(
+    paths: &[PathBuf],
+    copy_mode: bool,
+    dress: impl FnOnce(&IDataObject),
+) -> Result<u32, PortError> {
 
     let drop_src: IDropSource = MakoDropSource.into();
     let allowed = if copy_mode {
@@ -557,7 +570,10 @@ pub fn start_ole_file_drag(paths: &[PathBuf], copy_mode: bool) -> Result<u32, Po
     };
     let mut performed = DROPEFFECT_NONE;
 
-    if let Ok(shell_data) = build_shell_data_object(paths) {
+    if !paths.is_empty()
+        && let Ok(shell_data) = build_shell_data_object(paths)
+    {
+        dress(&shell_data);
         if copy_mode {
             set_preferred_drop_effect(&shell_data, DROPEFFECT_COPY.0);
         }
@@ -576,6 +592,7 @@ pub fn start_ole_file_drag(paths: &[PathBuf], copy_mode: bool) -> Result<u32, Po
     }
 
     let data_obj: IDataObject = MakoDataObject::new(paths, copy_mode).into();
+    dress(&data_obj);
     // SAFETY: Valid COM `IDataObject` and `IDropSource` instances on an OLE-initialized STA thread.
     let hr = unsafe { DoDragDrop(&data_obj, &drop_src, allowed, &mut performed) };
     if hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL || hr == S_OK {

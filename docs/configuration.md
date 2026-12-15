@@ -57,6 +57,7 @@ shell-recovery.exe --watch-pid <PID> [--restore-workarea <left>,<top>,<right>,<b
 | --- | --- |
 | `--watch-pid <pid>` | Block in `WaitForSingleObject` until `<pid>` exits, then immediately restore all taskbars and work area. |
 | `--restore-workarea <l,t,r,b>` | Explicit `RECT` (comma-separated screen coordinates) to pass to `SPI_SETWORKAREA` on restore. If omitted, derived automatically from `Shell_TrayWnd`. |
+| `--restore-desktop-icons` | Show Explorer's desktop icons again (hidden while `mako-desktop.exe` runs), unless the user hid them in Explorer itself. |
 
 ---
 
@@ -83,6 +84,7 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `edge_gap` | `f32` | `8.0` | How far from its edge of the screen the Dock floats, `0` to `72` points. |
 | `replace_taskbar` | `bool` | `true` | Hide the native Windows taskbar while Mako Dock is running. |
 | `menu_bar` | `MenuBarConfig` | enabled | Top menu bar visibility, language (`en_us`/`pt_br`/`auto`), live pill, Now Playing pill, tray display mode, Spotlight hotkey & categories (`quick_actions`, `open_windows`, `clipboard_history`). |
+| `desktop` | `object` | off | The macOS-style desktop (*Settings → Desktop*): `enabled`, `use_stacks`, `stack_by`, `sort_by`, `icon_size` (16 to 128), `grid_spacing` (0 to 1), `text_size` (10 to 16), `label_right`, `item_info`, `icon_preview`, `show_hard_disks`, `show_external_disks`, `show_optical_disks`, `show_servers`, `click_reveals`. |
 | `pinned_tray_items` | `string[]` | `[]` | Normalized tray app keys pinned directly onto the Menu Bar. |
 | `show_system_hud` | `bool` | `true` | Floating Liquid Glass Volume/Mute/Brightness HUD. |
 | `show_media_hud` | `bool` | `true` | Floating Liquid Glass Media Track change HUD. |
@@ -161,6 +163,10 @@ Persists Mako Finder preferences and window geometry (current schema version: `1
 Stores macOS-style color tags assigned to files and folders (current schema version: `1`). Supported tag colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`.
 
 ---
+
+### `%APPDATA%\MakoShell\desktop.json`
+
+Where each item of the desktop was put, by its path: the display, and how far it is from the top right corner of what the display leaves free. Explorer's own icon positions are never read or changed.
 
 ## Environment Variables
 

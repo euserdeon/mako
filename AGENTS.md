@@ -23,6 +23,9 @@ left out or not verified; never drop it silently.
   - `settings/` is the Settings app, split into `layout.rs` (geometry, hit list), `scene.rs`
     (drawing) and `mod.rs` (state, input, physics).
   - `win_anim/` is the window animations.
+  - `desktop/` is the Windows side of `mako-desktop.exe`, the desktop in place of Explorer's.
+- `shell/desktop-ui`: that desktop's grid, stacks, selection, menus and drawing, with no window
+  or system call.
 - `crates/`: shared crates (`tidal-glass`, Finder, chrome).
 
 ## Hard constraints

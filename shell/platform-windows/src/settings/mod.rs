@@ -2,6 +2,7 @@
 //! compositor. Edits stream live to the Dock over `\\.\pipe\mako-dock-<user>`; the Dock
 //! applies and persists them. When the Dock is not running, Settings saves `dock.json`.
 
+mod desktop_page;
 mod glyphs;
 mod layout;
 mod profile_io;
@@ -1206,6 +1207,7 @@ impl SettingsApp {
                 appearance.menu_bar.show_now_playing = !appearance.menu_bar.show_now_playing;
             }
             Control::Language(language) => appearance.menu_bar.language = language,
+            Control::Desktop(control) => control.activate(&mut appearance.desktop),
             Control::SpotlightHotkey => {
                 appearance.menu_bar.search_hotkey_enabled =
                     !appearance.menu_bar.search_hotkey_enabled;
@@ -2391,6 +2393,38 @@ mod tests {
             ("launcher-light-mid", shell_core::InterfaceTheme::Light, 1.0, 560.0, false, Page::Launcher),
             ("launcher-dark-end", shell_core::InterfaceTheme::Dark, 1.0, 9999.0, false, Page::Launcher),
             ("launcher-list-light", shell_core::InterfaceTheme::Light, 1.0, 200.0, false, Page::Launcher),
+            (
+                "desktop-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::Desktop,
+            ),
+            (
+                "desktop-dark-end",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                9999.0,
+                false,
+                Page::Desktop,
+            ),
+            (
+                "desktop-off-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::Desktop,
+            ),
+            (
+                "desktop-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::Desktop,
+            ),
         ] {
             let (w, h) = if name.ends_with("maximized") {
                 (1920, 1052)
@@ -2404,6 +2438,7 @@ mod tests {
                 ..Appearance::default()
             };
             appearance.menu_bar.language = lang.into();
+            appearance.desktop.enabled = !name.starts_with("desktop-off");
             // The dock "sliding" shots also catch a switch mid-flip (glass), a hovered off
             // switch and live history on the toolbar pill.
             let dock_motion = sliding && page == Page::DesktopDock;

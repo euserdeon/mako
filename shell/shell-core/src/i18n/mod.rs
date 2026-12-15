@@ -418,6 +418,31 @@ catalog! {
         wallpaper_not_set,
         // Sidebar user profile card.
         local_account,
+        // Desktop pane.
+        desktop,
+        desktop_draw,
+        desktop_draw_hint,
+        desktop_stacks,
+        desktop_view,
+        desktop_icon_size,
+        desktop_grid,
+        desktop_grid_tight,
+        desktop_grid_wide,
+        desktop_text_size,
+        desktop_label,
+        desktop_label_bottom,
+        desktop_label_right,
+        desktop_info,
+        desktop_info_hint,
+        desktop_preview,
+        desktop_preview_hint,
+        desktop_shown,
+        desktop_hard_disks,
+        desktop_external_disks,
+        desktop_optical_disks,
+        desktop_servers,
+        desktop_reveal,
+        desktop_reveal_hint,
     }
 }
 
@@ -609,6 +634,75 @@ catalog! {
         inspector_copy_path,
         inspector_terminal,
         inspector_reveal,
+    }
+}
+
+catalog! {
+    /// What the desktop says: its menus, its stacks and what goes wrong there. The names are
+    /// those of the macOS Finder.
+    pub struct DesktopStrings {
+        new_folder,
+        new_folder_with,
+        new_folder_with_items,
+        untitled_folder,
+        paste_item,
+        paste_items,
+        get_info,
+        change_wallpaper,
+        use_stacks,
+        group_stacks_by,
+        sort_by,
+        clean_up,
+        clean_up_by,
+        clean_up_selection,
+        view_options,
+        sort_none,
+        snap_to_grid,
+        by_name,
+        by_kind,
+        by_last_opened,
+        by_added,
+        by_modified,
+        by_created,
+        by_size,
+        by_tags,
+        open_with,
+        usual_program,
+        other_program,
+        open_with_program,
+        move_to_trash,
+        compress_one,
+        compress,
+        archive_name,
+        make_alias,
+        alias_name,
+        tags,
+        eject,
+        eject_one,
+        more_options,
+        stack_applications,
+        stack_screenshots,
+        stack_images,
+        stack_movies,
+        stack_music,
+        stack_pdf,
+        stack_documents,
+        stack_spreadsheets,
+        stack_presentations,
+        stack_source_code,
+        stack_other,
+        today,
+        yesterday,
+        previous_days,
+        no_tags,
+        one_item,
+        items,
+        picture_size,
+        disk_free,
+        name_taken,
+        folder_in_use,
+        could_not,
+        could_not_eject,
     }
 }
 
@@ -980,6 +1074,18 @@ pub fn finder_strings() -> &'static FinderStrings {
     }
 }
 
+/// The desktop's texts in the language this process speaks.
+pub fn desktop_strings() -> &'static DesktopStrings {
+    desktop_strings_in(active_language())
+}
+
+pub const fn desktop_strings_in(lang: Language) -> &'static DesktopStrings {
+    match lang {
+        Language::PtBr => &pt_br::DESKTOP,
+        Language::EnUs => &en_us::DESKTOP,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,6 +1147,7 @@ mod tests {
         let texts = |lang| {
             let mut all = settings_strings(lang).entries();
             all.extend(with_language(lang, || finder_strings().entries()));
+            all.extend(with_language(lang, || desktop_strings().entries()));
             all
         };
         let english = texts(Language::EnUs);

@@ -92,6 +92,7 @@ const IGNORED_CLASS_NAMES: &[&str] = &[
     "Shell_SecondaryTrayWnd",
     "Progman",
     "WorkerW",
+    "MakoDesktopWindow",
     "Windows.UI.Core.CoreWindow",
     "ApplicationManager_DesktopShellWindow",
     "XamlExplorerHostIslandWindow",

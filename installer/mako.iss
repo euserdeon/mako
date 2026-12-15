@@ -47,6 +47,7 @@ Source: "{#StageDir}\mako-shell.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-finder.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\mako-calendar.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\mako-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\shell-recovery.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -68,5 +69,5 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; Always restore the Windows taskbar and cleanly stop Mako before removing binaries.
+; Always restore the Windows taskbar and desktop icons and cleanly stop Mako before removing binaries.
 Filename: "{app}\shell-recovery.exe"; RunOnceId: "MakoRestoreTaskbar"; Flags: runhidden waituntilterminated

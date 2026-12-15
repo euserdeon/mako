@@ -54,7 +54,10 @@ mod windows_finder {
         Appearance, DockConfig, GlassProfile, IconBitmap, Language, LanguagePreference, ScreenRect,
         set_active_language,
     };
-    use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
+    use shell_ipc::{
+        DesktopMessage, DockMessage, IpcThemeMode, default_desktop_pipe_name, default_pipe_name,
+        send_desktop_message, send_dock_message,
+    };
     use shell_ports::{FileIconPort, FilesystemPort, FontSourcePort, FsEntryRaw, KnownFolderKind, PortError};
 
     use crate::perf;
@@ -1332,7 +1335,17 @@ mod windows_finder {
         }
 
         fn save_tags(&self) {
-            let _ = self.controller.model.tag_store.save(&self.tags_path);
+            if self.controller.model.tag_store.save(&self.tags_path).is_ok() {
+                // The desktop shows the same tags.
+                let _ = std::thread::Builder::new()
+                    .name("mako-finder-tags".to_string())
+                    .spawn(|| {
+                        let _ = send_desktop_message(
+                            &default_desktop_pipe_name(),
+                            &DesktopMessage::TagsChanged,
+                        );
+                    });
+            }
         }
 
         fn next_generation_for_tab(&mut self, tab_id: u64) -> u64 {
@@ -2493,6 +2506,9 @@ mod windows_finder {
                         window.focus_and_restore();
                     }
                     DockMessage::Refresh => {
+                        // The desktop may have changed the tags.
+                        self.controller.model.tag_store = TagStore::load_or_default(&self.tags_path);
+                        self.controller.model.refresh_entry_tags();
                         self.controller.reload_active_tab(&mut ipc_effects);
                     }
                     DockMessage::OpenThisPc => {

@@ -3,6 +3,7 @@
 //!
 //! Zero OS, zero windowing, and zero GPU dependencies (enforced by CI tree gate).
 
+pub mod desktop;
 pub mod display;
 pub mod dock;
 pub mod dock_visibility;
@@ -38,6 +39,7 @@ pub use clipboard::{
     ClipboardEntry, ClipboardHistory, MAX_CLIPBOARD_ENTRY_BYTES, MAX_CLIPBOARD_HISTORY,
 };
 pub use converter::{ConversionResult, evaluate_conversion};
+pub use desktop::{DesktopPreferences, DesktopSort, DesktopStackBy};
 pub use display::{DockAppsScope, DockDisplays, DockPosition, dock_anchor, dock_anchor_for};
 pub use dock::{
     DockCommand, DockConfig, DockItem, DockModel, DockUtilityItem, DockUtilityKind,

@@ -33,6 +33,7 @@ const CAPTURESTART_COOLDOWN: Duration = Duration::from_millis(300);
 const IGNORED_CLASSES: &[&str] = &[
     "Progman",
     "WorkerW",
+    "MakoDesktopWindow",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
     "Windows.UI.Core.CoreWindow",

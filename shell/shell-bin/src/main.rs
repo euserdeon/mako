@@ -36,7 +36,7 @@ mod windows_app {
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
         AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, CatalogUpdates, ClipboardHistoryService,
-        ContextMenuAction,
+        ContextMenuAction, DesktopService,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
@@ -571,6 +571,8 @@ mod windows_app {
         smoke_test_ms: Option<u64>,
         /// Window shadows are off while the shell runs; dropping this puts them back.
         window_shadows: Option<WindowShadowGuard>,
+        /// Runs `mako-desktop.exe` while Settings -> Desktop is on.
+        desktop: Option<DesktopService>,
     }
 
     /// A Dock on another display, as the main Dock knows it.
@@ -2086,6 +2088,8 @@ mod windows_app {
             };
             // Whatever it ends up waiting on, the shell is gone in a few seconds.
             end_process_after(EXIT_DEADLINE);
+            // Explorer has its desktop back.
+            main.desktop = None;
             // The other Docks leave the screen while this one stops its services.
             for other in &main.others {
                 other.tell(DockNote::Quit);
@@ -2661,6 +2665,9 @@ mod windows_app {
                     // Whoever changed it (Settings, the Dock's menu, the top bar), an open
                     // Calendar follows: theme, accent, glass and language.
                     spawn_notify_calendar(appearance);
+                    if let Some(desktop) = &main.desktop {
+                        desktop.apply(appearance);
+                    }
                     if language_changed {
                         spawn_notify_finder_language(language);
                     }
@@ -4542,6 +4549,7 @@ mod windows_app {
                     let mut preview = None;
                     let mut set_replace_taskbar = None;
                     let mut set_dynamic_wallpaper = None;
+                    let mut set_desktop = None;
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
@@ -4562,6 +4570,7 @@ mod windows_app {
                                 set_dynamic_wallpaper = Some((enabled, light_path, dark_path));
                             }
                             FinderMessage::CalendarChanged => calendar = true,
+                            FinderMessage::SetDesktop { desktop } => set_desktop = Some(desktop),
                             _ => {}
                         }
                     }
@@ -4613,6 +4622,16 @@ mod windows_app {
                     if let Some(mut appearance) = preview {
                         appearance.glass = appearance.glass.sanitize();
                         self.apply_appearance(appearance, window);
+                    }
+                    // View options chosen in the desktop's own menus. Whether it is on at all
+                    // is for Settings to say.
+                    if let Some(desktop) = set_desktop {
+                        let mut appearance = self.appearance;
+                        let enabled = appearance.desktop.enabled;
+                        appearance.desktop = desktop.sanitize();
+                        appearance.desktop.enabled = enabled;
+                        self.apply_appearance(appearance, window);
+                        spawn_notify_settings(appearance);
                     }
                     if let Some(enabled) = set_replace_taskbar
                         && enabled != self.replace_taskbar
@@ -5209,6 +5228,10 @@ mod windows_app {
             sentinel: SentinelGuard::spawn(),
             smoke_test_ms: cli.smoke_test_ms,
             window_shadows: Some(window_shadows),
+            desktop: cli
+                .smoke_test_ms
+                .is_none()
+                .then(|| DesktopService::start(config_path.clone(), appearance)),
         };
         let mut app = DockApp::new(
             &window,

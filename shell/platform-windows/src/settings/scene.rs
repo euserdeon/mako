@@ -2105,6 +2105,7 @@ mod tests {
                 Page::General,
                 Page::Appearance,
                 Page::DesktopDock,
+                Page::Desktop,
                 Page::MenuBar,
             ] {
                 let mut layout =
@@ -2117,6 +2118,7 @@ mod tests {
                     for row in &layout.popups {
                         match row.choices[choice.min(row.choices.len() - 1)].0 {
                             Control::Language(v) => appearance.menu_bar.language = v,
+                            Control::Desktop(v) => v.activate(&mut appearance.desktop),
                             Control::DockHide(v) => appearance.dock.hide_mode = v,
                             Control::DockDisplays(v) => appearance.dock.displays = v,
                             Control::DockApps(v) => appearance.dock.apps_scope = v,

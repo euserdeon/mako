@@ -447,7 +447,11 @@ pub fn windows_cover(area: ScreenRect) -> bool {
 fn is_desktop(hwnd: HWND) -> bool {
     matches!(
         window_query::class_name(hwnd).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman"
+            | "WorkerW"
+            | "MakoDesktopWindow"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
     )
 }
 

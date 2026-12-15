@@ -12,17 +12,20 @@ pub enum SettingsPage {
     Appearance,
     DesktopDock,
     Launcher,
+    /// The desktop Mako draws in place of Explorer's.
+    Desktop,
     MenuBar,
     Spotlight,
     Wallpaper,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::DesktopDock,
         Self::Launcher,
+        Self::Desktop,
         Self::MenuBar,
         Self::Spotlight,
         Self::Wallpaper,
@@ -34,6 +37,7 @@ impl SettingsPage {
             Self::Appearance => t.appearance,
             Self::DesktopDock => t.desktop_dock,
             Self::Launcher => t.launcher,
+            Self::Desktop => t.desktop,
             Self::MenuBar => t.menu_bar,
             Self::Spotlight => t.spotlight,
             Self::Wallpaper => t.wallpaper,
@@ -673,6 +677,9 @@ pub struct Appearance {
     /// Settings → Launcher.
     #[serde(default)]
     pub launcher: crate::launcher::LauncherPreferences,
+    /// Settings → Desktop.
+    #[serde(default)]
+    pub desktop: crate::desktop::DesktopPreferences,
 }
 
 impl Appearance {
@@ -699,12 +706,14 @@ impl Appearance {
             app.glass = app.glass.sanitize();
             app.dock = app.dock.sanitize();
             app.launcher = app.launcher.sanitize();
+            app.desktop = app.desktop.sanitize();
             return Ok(app);
         }
         let mut app: Self = serde_json::from_str(raw)?;
         app.glass = app.glass.sanitize();
         app.dock = app.dock.sanitize();
         app.launcher = app.launcher.sanitize();
+        app.desktop = app.desktop.sanitize();
         Ok(app)
     }
 }
@@ -736,6 +745,7 @@ mod tests {
         custom.menu_bar.show_now_playing = false;
         custom.launcher.put_tab(0, None);
         custom.launcher.blur_around = true;
+        custom.desktop.use_stacks = true;
 
         let json = custom.to_profile_json().unwrap();
         let imported = Appearance::from_profile_json(&json).unwrap();

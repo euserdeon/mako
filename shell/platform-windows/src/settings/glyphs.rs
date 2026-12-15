@@ -13,6 +13,7 @@ pub(super) enum SidebarGlyph {
     Accessibility,
     Appearance,
     DesktopDock,
+    Desktop,
     Displays,
     MenuBar,
     Launcher,
@@ -106,6 +107,13 @@ fn glyph_distance(kind: SidebarGlyph, x: f32, y: f32, stroke: f32) -> f32 {
             let base = segment(x, y, -0.25, 0.60, 0.25, 0.60) - stroke;
             screen.min(dock).min(stem).min(base)
         }
+        SidebarGlyph::Desktop => {
+            // A screen with icons down its right side.
+            let screen = rounded_box_outline(x, y, 0.64, 0.48, 0.10, stroke);
+            let icons = circle(x - 0.36, y + 0.20, 0.09).min(circle(x - 0.36, y - 0.14, 0.09));
+            let more = circle(x - 0.08, y + 0.20, 0.09);
+            screen.min(icons).min(more)
+        }
         SidebarGlyph::Displays => {
             let screen = rounded_box_outline(x, y + 0.08, 0.59, 0.39, 0.09, stroke);
             let stem = segment(x, y, 0.0, 0.47, 0.0, 0.61) - stroke;
@@ -191,6 +199,7 @@ mod tests {
             SidebarGlyph::Accessibility,
             SidebarGlyph::Appearance,
             SidebarGlyph::DesktopDock,
+            SidebarGlyph::Desktop,
             SidebarGlyph::Displays,
             SidebarGlyph::MenuBar,
             SidebarGlyph::Launcher,

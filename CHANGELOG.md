@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 - **Genie:** the window fades into the Dock's glass as it opens and out of it as it minimizes, instead of cutting in at the end.
 - **Finder:** new line icons in the sidebar, in the accent colour. A folder where many files come at once lists them all.
 - **Screen capture:** restarting it (a display change, a lost device) no longer crashes the shell.
+- **A macOS-style desktop (`mako-desktop.exe`, *Settings → Desktop*, off by default):**
+  - The files of the Desktop folder and the disks on a grid from the top right, with Finder's icons and previews, names in two lines cut in the middle, tags, item info, and the Finder's sizes and colours for what is chosen.
+  - Stacks, Sort By, Snap to Grid, Clean Up (By), rename in place, rubber band, arrows and type to select, Quick Look, undo, and drag and drop with any app, over every display at its own scale.
+  - The Finder's menus on Mako's glass, with *Open With*, *Compress*, *Make Alias*, tags, *Eject*, and *Show More Options* for Windows' own menu, which runs in a process of its own.
+  - Explorer's icons are only hidden while it runs: they come back when it is turned off, on exit and after a crash (`shell-recovery.exe --restore-desktop-icons`), and where they lie is never changed.
 - **Onboarding, Shortcuts & Distribution (Phase F):**
   - First-run Liquid Glass Welcome dialog (`show_welcome_dialog`, `DockConfig::onboarding_completed`, `--welcome` CLI flag, Help → *Welcome to Mako…*) with zero interruption to legacy configs and 0% GPU at idle.
   - Updated *Mako Keyboard Shortcuts* guide displaying live Spotlight hotkey, Window Switcher, Window Tiling, Finder Pro, and Emergency Recovery shortcuts.

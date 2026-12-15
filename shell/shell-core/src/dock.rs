@@ -10,6 +10,7 @@ use crate::appearance::{
     AccentColor, Appearance, DockPreferences, GlassMode, GlassProfile, InterfaceTheme,
     WindowAnimationSettings,
 };
+use crate::desktop::DesktopPreferences;
 use crate::display::{DockAppsScope, DockDisplays, DockPosition};
 use crate::dock_visibility::DockHideMode;
 use crate::error::CoreError;
@@ -87,6 +88,9 @@ pub struct DockConfig {
     pub reveal_delay_ms: u32,
     #[serde(default)]
     pub menu_bar: MenuBarConfig,
+    /// `Settings → Desktop`.
+    #[serde(default)]
+    pub desktop: DesktopPreferences,
     /// Normalized keys of System Tray apps pinned directly onto the top menu bar.
     #[serde(default)]
     pub pinned_tray_items: Vec<String>,
@@ -221,6 +225,7 @@ impl DockConfig {
             apps_scope: DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
             menu_bar: MenuBarConfig::default(),
+            desktop: DesktopPreferences::default(),
             pinned_tray_items: Vec::new(),
             show_trash: true,
             stacks: Vec::new(),
@@ -351,6 +356,7 @@ impl DockConfig {
             .sanitize(),
             menu_bar: self.menu_bar,
             launcher: self.launcher.sanitize(),
+            desktop: self.desktop.sanitize(),
         }
     }
 
@@ -378,6 +384,7 @@ impl DockConfig {
         self.launcher_key = dock.launcher_key;
         self.menu_bar = appearance.menu_bar;
         self.launcher = appearance.launcher.sanitize();
+        self.desktop = appearance.desktop.sanitize();
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
     }
@@ -1329,6 +1336,7 @@ impl DockModel {
             apps_scope: DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
             menu_bar: MenuBarConfig::default(),
+            desktop: DesktopPreferences::default(),
             pinned_tray_items: Vec::new(),
             show_trash: self.show_trash,
             stacks: self.stacks.clone(),

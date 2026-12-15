@@ -8,6 +8,8 @@
 //!   only the requested system state the moment `mako-shell.exe` exits — even on a forced crash or
 //!   Task Manager termination.
 //!   `--restore-shadows` turns Windows' window shadows back on (Mako Shell switches them off).
+//!   `--restore-desktop-icons` shows Explorer's desktop icons again (`mako-desktop.exe` hides
+//!   them while it draws the desktop), unless the user hid them in Explorer itself.
 //!   `--restore-taskbar-state N` puts the taskbar's "automatically hide" back (`ABM_SETSTATE`):
 //!   Mako switches it on so Explorer reserves no strip. The state Mako saved before changing
 //!   it (`%APPDATA%\MakoShell\taskbar-restore.txt`) is put back in interactive mode too.
@@ -28,6 +30,7 @@ fn main() {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::Win32::System::Threading::{
         GetCurrentProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
@@ -35,8 +38,8 @@ fn main() {
     use windows::Win32::UI::Shell::{ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
     use windows::Win32::UI::WindowsAndMessaging::{
         ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, HWND_MESSAGE, PostMessageW,
-        SPI_SETANIMATION, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, ShowWindow,
-        SystemParametersInfoW, WM_CLOSE,
+        SPI_SETANIMATION, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, SW_SHOWNA,
+        ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -179,6 +182,51 @@ fn main() {
         };
     }
 
+    /// Shows the list of Explorer's desktop icons, which `mako-desktop.exe` hides. Nothing else
+    /// about them was changed. The same as `restore_explorer_icons` of `platform-windows`.
+    fn restore_desktop_icons() {
+        fn child(parent: Option<HWND>, after: Option<HWND>, class: PCWSTR) -> Option<HWND> {
+            // SAFETY: Read-only window lookup.
+            unsafe { FindWindowExW(parent, after, class, PCWSTR::null()) }
+                .ok()
+                .filter(|hwnd| !hwnd.is_invalid())
+        }
+        let mut hidden = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `hidden` and `size` are locals of the size a DWORD needs.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+                w!("HideIcons"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut hidden as *mut u32).cast::<c_void>()),
+                Some(&mut size),
+            )
+        };
+        if read.is_ok() && hidden != 0 {
+            return;
+        }
+        let view_of = |parent| child(Some(parent), None, w!("SHELLDLL_DefView"));
+        let mut view = child(None, None, w!("Progman")).and_then(view_of);
+        let mut worker = None;
+        for _ in 0..64 {
+            if view.is_some() {
+                break;
+            }
+            worker = child(None, worker, w!("WorkerW"));
+            let Some(worker) = worker else {
+                break;
+            };
+            view = view_of(worker);
+        }
+        if let Some(list) = view.and_then(|view| child(Some(view), None, w!("SysListView32"))) {
+            // SAFETY: Shows a window of Explorer's without waiting for it.
+            let _ = unsafe { ShowWindowAsync(list, SW_SHOWNA) };
+        }
+    }
+
     fn restore_min_animate(min_animate: i32) {
         let mut info = ANIMATIONINFO {
             cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
@@ -220,6 +268,7 @@ fn main() {
     let mut restore_taskbar_flag = false;
     let mut workarea_rects: Vec<RECT> = Vec::new();
     let mut restore_shadows = false;
+    let mut restore_icons = false;
     let mut restore_min_animate_val: Option<i32> = None;
     let mut taskbar_state: Option<u32> = None;
     let mut args = std::env::args().skip(1);
@@ -229,6 +278,7 @@ fn main() {
                 watch_pid = args.next().and_then(|v| v.parse::<u32>().ok());
             }
             "--restore-shadows" => restore_shadows = true,
+            "--restore-desktop-icons" => restore_icons = true,
             "--restore-taskbar" => {
                 restore_taskbar_flag = true;
             }
@@ -277,6 +327,9 @@ fn main() {
         }
         if restore_shadows {
             restore_window_shadows();
+        }
+        if restore_icons {
+            restore_desktop_icons();
         }
         return;
     }
@@ -336,7 +389,7 @@ fn main() {
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    // 2. Terminate any remaining `mako-shell.exe` or `mako-decorator.exe` processes.
+    // 2. Terminate any remaining `mako-shell.exe`, `mako-decorator.exe` or `mako-desktop.exe`.
     // (Terminating `mako-decorator.exe` triggers the DLL's host-exit watchdog to auto-detach!)
     let remaining = find_pids_by_name("mako-shell.exe");
     for pid in &remaining {
@@ -347,8 +400,9 @@ fn main() {
             let _ = unsafe { TerminateProcess(proc_h.0, 0) };
         }
     }
-    let remaining_dec = find_pids_by_name("mako-decorator.exe");
-    for pid in &remaining_dec {
+    let mut others = find_pids_by_name("mako-decorator.exe");
+    others.extend(find_pids_by_name("mako-desktop.exe"));
+    for pid in &others {
         if let Ok(proc_h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
             let proc_h = OwnedHandle(proc_h);
             let _ = unsafe { TerminateProcess(proc_h.0, 0) };
@@ -363,6 +417,7 @@ fn main() {
     restore_work_areas(&workarea_rects);
     restore_window_shadows();
     restore_min_animate(restore_min_animate_val.unwrap_or(1));
+    restore_desktop_icons();
 
     // 4. Relaunch `explorer.exe` if it is not currently running.
     let explorer_pids = find_pids_by_name("explorer.exe");

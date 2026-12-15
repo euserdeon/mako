@@ -19,6 +19,8 @@ mod comp_backdrop;
 #[cfg(windows)]
 pub mod dcomp;
 #[cfg(windows)]
+pub mod desktop;
+#[cfg(windows)]
 mod display_clock;
 #[cfg(windows)]
 mod dock_capture;
@@ -144,6 +146,8 @@ pub use calendar::{default_calendar_data_path, run_calendar_app};
 pub use comp_backdrop::HostBackdrop;
 #[cfg(windows)]
 pub use dcomp::DCompContext;
+#[cfg(windows)]
+pub use desktop::{DesktopService, restore_explorer_icons, run_desktop_app};
 #[cfg(windows)]
 pub use dock_capture::{CaptureSource, GlassCaptures};
 #[cfg(windows)]

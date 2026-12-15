@@ -52,6 +52,11 @@ impl DCompContext {
         &self._device
     }
 
+    /// The composition device, for a surface of one's own.
+    pub(crate) fn composition(&self) -> &IDCompositionDevice {
+        &self.dcomp
+    }
+
     pub(crate) fn immediate_context(&self) -> &ID3D11DeviceContext {
         &self.context
     }

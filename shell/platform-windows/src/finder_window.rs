@@ -186,10 +186,10 @@ struct PendingFinderMenu {
 
 /// What the menus' glass sees what is behind through, started once for the process
 /// (`CaptureSource::for_menus`): empty until it is there.
-type MenuCapture = Arc<OnceLock<Option<CaptureSource>>>;
+pub(crate) type MenuCapture = Arc<OnceLock<Option<CaptureSource>>>;
 
 /// Starts it on a thread of its own, as that takes longer than a frame.
-fn start_menu_capture(ctx: &DCompContext) -> MenuCapture {
+pub(crate) fn start_menu_capture(ctx: &DCompContext) -> MenuCapture {
     let capture = MenuCapture::default();
     if let Some(adapter) = menu_adapter(ctx) {
         let into = Arc::clone(&capture);

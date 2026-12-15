@@ -202,6 +202,7 @@ fn is_tileable_window(hwnd: HWND, shell_pid: u32) -> bool {
                 class_name.as_str(),
                 "Progman"
                     | "WorkerW"
+                    | "MakoDesktopWindow"
                     | "Shell_TrayWnd"
                     | "Shell_SecondaryTrayWnd"
                     | "Windows.UI.Core.CoreWindow"

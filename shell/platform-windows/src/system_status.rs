@@ -1686,10 +1686,12 @@ pub struct MonitorWindowContext {
     pub has_focused_window: bool,
 }
 
-/// The window classes of Windows' own desktop and taskbars, which are no app's window.
-const DESKTOP_SHELL_CLASSES: [&str; 7] = [
+/// The window classes of the desktop (Windows' own and Mako's) and of the taskbars, which are
+/// no app's window.
+const DESKTOP_SHELL_CLASSES: [&str; 8] = [
     "Progman",
     "WorkerW",
+    "MakoDesktopWindow",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
     "Windows.UI.Core.CoreWindow",
@@ -1839,7 +1841,10 @@ fn desktop_is_focused() -> bool {
         }
         let mut class = [0u16; 64];
         let len = GetClassNameW(fg, &mut class).max(0) as usize;
-        matches!(String::from_utf16_lossy(&class[..len]).as_str(), "Progman" | "WorkerW")
+        matches!(
+            String::from_utf16_lossy(&class[..len]).as_str(),
+            "Progman" | "WorkerW" | "MakoDesktopWindow"
+        )
     }
 }
 
@@ -2223,6 +2228,7 @@ impl WindowTopSettleAnimator {
                 cls.as_str(),
                 "Progman"
                     | "WorkerW"
+                    | "MakoDesktopWindow"
                     | "Shell_TrayWnd"
                     | "Shell_SecondaryTrayWnd"
                     | "Windows.UI.Core.CoreWindow"
