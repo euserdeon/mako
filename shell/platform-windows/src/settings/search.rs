@@ -149,6 +149,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::DockEdgeGap)),
+        title: |t| t.edge_gap,
+        extras: &[|t| t.dock, |t| t.position, |t| t.near, |t| t.far],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
         control: Some(Control::Popup(Popup::DockPosition)),
         title: |t| t.position,
         extras: &[|t| t.dock, |t| t.left, |t| t.bottom, |t| t.right],

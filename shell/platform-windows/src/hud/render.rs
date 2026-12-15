@@ -30,7 +30,8 @@ pub(crate) struct HudLayout {
 
 impl HudLayout {
     /// Computes the centered HUD window rect above the Dock on `monitor` for the given HUD kind.
-    pub(crate) fn for_monitor_kind(monitor: MonitorMetrics, kind: SystemHudKind) -> Self {
+    /// `lift` is how much higher than usual that has the Dock (`above_dock`), in points.
+    pub(crate) fn for_monitor_kind(monitor: MonitorMetrics, kind: SystemHudKind, lift: f32) -> Self {
         let s = monitor.dpi_scale.clamp(1.0, 2.5);
         let (base_w, base_h) = match kind {
             SystemHudKind::MediaTrack => (MEDIA_PILL_W_DIP, MEDIA_PILL_H_DIP),
@@ -49,7 +50,7 @@ impl HudLayout {
             screen.x + (12.0 * s).round() as i32,
             screen.right() - pill_w as i32 - (12.0 * s).round() as i32,
         );
-        let desired_bottom = work.bottom() - (BOTTOM_CLEARANCE_DIP * s).round() as i32;
+        let desired_bottom = work.bottom() - ((BOTTOM_CLEARANCE_DIP + lift) * s).round() as i32;
         let min_y = work.y + (16.0 * s).round() as i32;
         let max_y = (screen.bottom() - pill_h as i32 - (16.0 * s).round() as i32).max(min_y);
         let pill_y = (desired_bottom - pill_h as i32).clamp(min_y, max_y);
@@ -64,7 +65,17 @@ impl HudLayout {
 
     #[cfg(test)]
     pub(crate) fn for_monitor(monitor: MonitorMetrics) -> Self {
-        Self::for_monitor_kind(monitor, SystemHudKind::Volume)
+        Self::for_monitor_kind(monitor, SystemHudKind::Volume, 0.0)
+    }
+}
+
+/// How much higher a HUD goes for a Dock at the bottom set further from its edge than usual. One
+/// that keeps its strip of the screen has moved the work area up itself.
+pub(crate) fn above_dock(dock: shell_core::DockPreferences) -> f32 {
+    if dock.position == shell_core::DockPosition::Bottom && !dock.hide_mode.reserves() {
+        (dock.edge_gap - shell_core::DockPreferences::EDGE_GAP).max(0.0)
+    } else {
+        0.0
     }
 }
 
@@ -874,7 +885,7 @@ mod tests {
         let art = IconBitmap::new(4, 4, vec![0xFF3388FF; 16]);
         for &dpi in &[1.0_f32, 1.5, 2.0] {
             let layout =
-                HudLayout::for_monitor_kind(test_monitor(1920, 1080, dpi), SystemHudKind::MediaTrack);
+                HudLayout::for_monitor_kind(test_monitor(1920, 1080, dpi), SystemHudKind::MediaTrack, 0.0);
             let len = (layout.win_rect.width * layout.win_rect.height) as usize;
             let mut light_art = vec![0u32; len];
             let mut dark_fallback = vec![0u32; len];

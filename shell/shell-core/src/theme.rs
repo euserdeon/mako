@@ -40,7 +40,8 @@ pub struct DockTheme {
     pub icon_gap: f32,
     pub pill_padding_x: f32,
     pub pill_padding_y: f32,
-    pub bottom_margin: f32,
+    /// How far from its edge of the screen it floats (`DockPreferences::edge_gap`).
+    pub edge_gap: f32,
     pub separator_width: f32,
     pub dot_radius: f32,
     /// Dots under the icons of running apps (`Settings -> Desktop & Dock`).
@@ -83,7 +84,7 @@ impl DockTheme {
             icon_gap: 6.5,
             pill_padding_x: 15.0,
             pill_padding_y: 6.5,
-            bottom_margin: 8.0,
+            edge_gap: DockPreferences::EDGE_GAP,
             separator_width: 14.0,
             dot_radius: 1.9,
             show_indicators: true,
@@ -116,7 +117,7 @@ impl DockTheme {
             icon_gap: 6.5,
             pill_padding_x: 15.0,
             pill_padding_y: 6.5,
-            bottom_margin: 8.0,
+            edge_gap: DockPreferences::EDGE_GAP,
             separator_width: 14.0,
             dot_radius: 1.9,
             show_indicators: true,
@@ -143,6 +144,11 @@ impl DockTheme {
         self
     }
 
+    /// How much further from its edge than it is by default the Dock floats (less: nearer).
+    pub fn raised(&self) -> f32 {
+        self.edge_gap - DockPreferences::EDGE_GAP
+    }
+
     pub fn with_tint_level(mut self, level: Option<f32>) -> Self {
         if let Some(level) = level.filter(|level| level.is_finite()) {
             self.tint_level = level.clamp(0.0, 1.0);
@@ -162,6 +168,7 @@ impl DockTheme {
         self.mode = appearance.glass_mode(os_dark);
         self.accent = appearance.accent;
         self.show_indicators = appearance.dock.show_indicators;
+        self.edge_gap = DockPreferences::clamp_edge_gap(appearance.dock.edge_gap);
         self = self.with_glass(appearance.glass.sanitize());
         let chrome = Self::from_mode(if dark { DockThemeMode::Dark } else { DockThemeMode::Light });
         self.tooltip_bg_argb = chrome.tooltip_bg_argb;
@@ -182,6 +189,7 @@ impl DockTheme {
             });
         next.accent = self.accent;
         next.show_indicators = self.show_indicators;
+        next.edge_gap = self.edge_gap;
         next.tooltip_bg_argb = self.tooltip_bg_argb;
         next.tooltip_border_argb = self.tooltip_border_argb;
         next.tooltip_text_argb = self.tooltip_text_argb;

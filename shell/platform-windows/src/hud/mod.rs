@@ -60,7 +60,7 @@ use crate::{primary_monitor_metrics, system_ui_language};
 
 use self::audio_watch::AudioWatcher;
 use self::key_hook::{HudKeyAction, VolumeKeyHook};
-use self::render::{HudLayout, hud_morph_frame, paint_hud_overlay, paint_media_hud_overlay};
+use self::render::{HudLayout, above_dock, hud_morph_frame, paint_hud_overlay, paint_media_hud_overlay};
 
 const HOLD_TIMER_ID: usize = 1;
 const WM_HUD_COMMAND: u32 = WM_APP + 60;
@@ -829,7 +829,8 @@ impl HudRuntime {
     }
 
     fn ensure_window(&mut self) -> Option<&mut HudWindow> {
-        let layout = HudLayout::for_monitor_kind(primary_monitor_metrics(), self.state.kind());
+        let lift = above_dock(self.look.appearance.dock);
+        let layout = HudLayout::for_monitor_kind(primary_monitor_metrics(), self.state.kind(), lift);
         let needs_new = self
             .hud_window
             .as_ref()

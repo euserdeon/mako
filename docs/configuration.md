@@ -80,6 +80,7 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `liquid_glass` | `GlassProfile \| null` | Tahoe preset | Live optical parameters (tint, blur, saturation, refraction, bevel, dispersion, rim, shadow). |
 | `icon_size` | `f32` | `48.0` | Base Dock icon size in DIPs. |
 | `max_magnification` | `f32` | `1.75` | Peak hover magnification multiplier. |
+| `edge_gap` | `f32` | `8.0` | How far from its edge of the screen the Dock floats, `0` to `72` points. |
 | `replace_taskbar` | `bool` | `true` | Hide the native Windows taskbar while Mako Dock is running. |
 | `menu_bar` | `MenuBarConfig` | enabled | Top menu bar visibility, language (`en_us`/`pt_br`/`auto`), live pill, Now Playing pill, tray display mode, Spotlight hotkey & categories (`quick_actions`, `open_windows`, `clipboard_history`). |
 | `pinned_tray_items` | `string[]` | `[]` | Normalized tray app keys pinned directly onto the Menu Bar. |

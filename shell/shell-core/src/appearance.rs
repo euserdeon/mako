@@ -503,6 +503,9 @@ pub struct DockPreferences {
     /// How much the icon under the pointer grows (`1.0` = magnification off).
     #[serde(default = "DockPreferences::default_magnification")]
     pub magnification: f32,
+    /// How far from its edge of the screen the Dock floats, in points.
+    #[serde(default = "DockPreferences::default_edge_gap")]
+    pub edge_gap: f32,
     /// Bounce the icon of an app while it launches.
     #[serde(default = "default_true")]
     pub animate_launch: bool,
@@ -547,6 +550,9 @@ impl DockPreferences {
     pub const MAX_ICON_SIZE: f32 = 72.0;
     pub const MIN_MAGNIFICATION: f32 = 1.0;
     pub const MAX_MAGNIFICATION: f32 = 2.25;
+    /// How far from its edge the Dock floats unless it is moved, and the furthest it goes.
+    pub const EDGE_GAP: f32 = 8.0;
+    pub const MAX_EDGE_GAP: f32 = 72.0;
     /// The longest `reveal_delay_ms` Settings offers.
     pub const MAX_REVEAL_DELAY_MS: u32 = 1_000;
 
@@ -556,6 +562,19 @@ impl DockPreferences {
 
     const fn default_magnification() -> f32 {
         1.75
+    }
+
+    pub(crate) const fn default_edge_gap() -> f32 {
+        Self::EDGE_GAP
+    }
+
+    /// In whole points, so the Dock is as sharp wherever it floats.
+    pub fn clamp_edge_gap(gap: f32) -> f32 {
+        if gap.is_finite() {
+            gap.clamp(0.0, Self::MAX_EDGE_GAP).round()
+        } else {
+            Self::EDGE_GAP
+        }
     }
 
     pub fn clamp_icon_size(size: f32) -> f32 {
@@ -579,6 +598,7 @@ impl DockPreferences {
         Self {
             icon_size: Self::clamp_icon_size(self.icon_size),
             magnification: Self::clamp_magnification(self.magnification),
+            edge_gap: Self::clamp_edge_gap(self.edge_gap),
             reveal_delay_ms: self.reveal_delay_ms.min(Self::MAX_REVEAL_DELAY_MS),
             ..self
         }
@@ -601,6 +621,7 @@ impl Default for DockPreferences {
         Self {
             icon_size: Self::default_icon_size(),
             magnification: Self::default_magnification(),
+            edge_gap: Self::EDGE_GAP,
             animate_launch: true,
             show_indicators: true,
             show_recents: false,

@@ -212,6 +212,9 @@ catalog! {
         // Sliders: their names, the ends of their tracks and their values.
         size,
         magnification,
+        edge_gap,
+        near,
+        far,
         reveal_delay,
         tint,
         blur,

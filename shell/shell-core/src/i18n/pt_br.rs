@@ -442,6 +442,9 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     // Sliders: their names, the ends of their tracks and their values.
     size: "Tamanho",
     magnification: "Ampliação",
+    edge_gap: "Distância da borda",
+    near: "Perto",
+    far: "Longe",
     reveal_delay: "Atraso para aparecer",
     tint: "Nível de Tom",
     blur: "Intensidade do Desfoque",

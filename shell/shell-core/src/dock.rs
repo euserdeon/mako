@@ -52,6 +52,9 @@ pub struct DockConfig {
     pub icon_size: f32,
     #[serde(default = "default_max_magnification")]
     pub max_magnification: f32,
+    /// How far from its edge of the screen the Dock floats, in points.
+    #[serde(default = "DockPreferences::default_edge_gap")]
+    pub edge_gap: f32,
     #[serde(default)]
     pub reserve_appbar: bool,
     #[serde(default = "default_replace_taskbar")]
@@ -198,6 +201,7 @@ impl DockConfig {
             window_animations: WindowAnimationSettings::default(),
             icon_size: default_icon_size(),
             max_magnification: default_max_magnification(),
+            edge_gap: DockPreferences::EDGE_GAP,
             reserve_appbar: false,
             replace_taskbar: default_replace_taskbar(),
             animate_launch: true,
@@ -320,6 +324,7 @@ impl DockConfig {
             dock: DockPreferences {
                 icon_size: self.icon_size,
                 magnification: self.max_magnification,
+                edge_gap: self.edge_gap,
                 animate_launch: self.animate_launch,
                 show_indicators: self.show_indicators,
                 show_recents: self.show_recents,
@@ -346,6 +351,7 @@ impl DockConfig {
         let dock = appearance.dock.sanitize();
         self.icon_size = dock.icon_size;
         self.max_magnification = dock.magnification;
+        self.edge_gap = dock.edge_gap;
         self.animate_launch = dock.animate_launch;
         self.show_indicators = dock.show_indicators;
         self.show_recents = dock.show_recents;
@@ -1297,6 +1303,7 @@ impl DockModel {
             window_animations: WindowAnimationSettings::default(),
             icon_size,
             max_magnification,
+            edge_gap: DockPreferences::EDGE_GAP,
             reserve_appbar,
             replace_taskbar,
             animate_launch: true,
@@ -1335,6 +1342,7 @@ mod tests {
         appearance.dock = DockPreferences {
             icon_size: 64.0,
             magnification: 1.0,
+            edge_gap: 40.0,
             animate_launch: false,
             show_indicators: false,
             show_recents: true,
@@ -1361,6 +1369,7 @@ mod tests {
                 .appearance()
                 .dock;
         assert_eq!((old.icon_size, old.magnification), (40.0, 2.0));
+        assert_eq!(old.edge_gap, DockPreferences::EDGE_GAP, "as near its edge as ever");
         assert!(
             old.animate_launch
                 && old.show_indicators
@@ -1392,11 +1401,13 @@ mod tests {
         // Out-of-range values are brought back to what the Dock draws.
         appearance.dock.icon_size = 500.0;
         appearance.dock.magnification = f32::NAN;
+        appearance.dock.edge_gap = 900.0;
         appearance.dock.reveal_delay_ms = 60_000;
         config.set_appearance(appearance, config.theme);
         let dock = config.appearance().dock;
         assert_eq!(dock.icon_size, DockPreferences::MAX_ICON_SIZE);
         assert!(dock.magnification.is_finite());
+        assert_eq!(dock.edge_gap, DockPreferences::MAX_EDGE_GAP);
         assert_eq!(dock.reveal_delay_ms, DockPreferences::MAX_REVEAL_DELAY_MS);
     }
 

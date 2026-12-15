@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **The Dock can float further from its edge:** *Settings → Desktop & Dock → Distance from Edge*, on any side, live; maximized windows, the launcher and the volume HUD keep clear of it.
 - **`Alt+Tab`:** drawn with the Dock's own glass and border, larger icons, the app's name under the panel, and a drop of glass that follows the choice. The pointer picks too, once it moves.
 - **Menus, Control Center and Spotlight** are the Dock's glass at any setting.
 - **Menu bar:** each display shows the app in front on it, not the one in focus on another, and its text stays readable over the bar's own frost.

@@ -645,7 +645,8 @@ impl DockUiState {
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 8.0;
         let rise_h = (theme.max_magnification - 1.0) * theme.base_icon_size * 1.65;
         let tooltip_and_bounce = 64.0;
-        let canvas_h = (DOCK_SHADOW_PAD_BOTTOM as f32 + pill_h + rise_h + tooltip_and_bounce)
+        let below = DOCK_SHADOW_PAD_BOTTOM as f32 + theme.raised().max(0.0);
+        let canvas_h = (below + pill_h + rise_h + tooltip_and_bounce)
             .ceil() as u32;
 
         (canvas_w, canvas_h.max(176))
@@ -1167,7 +1168,7 @@ impl DockUiState {
         self.reconcile(items);
 
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 8.0;
-        let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32;
+        let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32 - theme.raised();
         let pill_top = pill_bottom - pill_h;
 
         let sep_w = if has_separator {
@@ -1942,7 +1943,7 @@ impl DockUiState {
     ) {
         let (canvas_width, canvas_height) = canvas_size;
         let pill_h = theme.base_icon_size + theme.pill_padding_y * 2.0 + 5.0;
-        let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32;
+        let pill_bottom = canvas_height as f32 - DOCK_SHADOW_PAD_BOTTOM as f32 - theme.raised();
         let pill_top = pill_bottom - pill_h;
         // Row order: items as they are, with each leaving app still next to the item it used to
         // follow; the separator sits before the first unpinned entry.
@@ -2528,7 +2529,39 @@ impl DockRenderScene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell_core::{DockConfig, DockModel};
+    use shell_core::{DockConfig, DockModel, DockPreferences};
+
+    /// Further from its edge the whole Dock is that much higher in a window that stays where it
+    /// is, sized for the furthest, and still reached from the very edge.
+    #[test]
+    fn a_raised_dock_moves_whole_in_its_canvas() {
+        let mut model = DockModel::from_config(&DockConfig::default_windows_pins());
+        model.sync_windows(&[], 0);
+        let most = DockTheme { edge_gap: DockPreferences::MAX_EDGE_GAP, ..DockTheme::light() };
+        let canvas = DockUiState::required_canvas_size(model.items().len(), true, &most, 1920);
+        let scene = |edge_gap: f32| {
+            let theme = DockTheme { edge_gap, ..DockTheme::light() };
+            let mut ui = DockUiState::new();
+            let (items, pins, separator) = (model.items(), model.pinned_count(), model.has_separator());
+            for _ in 0..90 {
+                ui.step(1.0 / 60.0, items, pins, separator, &theme, canvas);
+            }
+            ui.build_scene(items, pins, separator, &theme, canvas)
+        };
+        let rest = scene(DockPreferences::EDGE_GAP);
+        for gap in [0.0, 24.0, DockPreferences::MAX_EDGE_GAP] {
+            let up = gap - DockPreferences::EDGE_GAP;
+            let scene = scene(gap);
+            assert!((rest.pill_rect.y - scene.pill_rect.y - up).abs() < 0.01, "{gap}");
+            for (a, b) in rest.icons.iter().zip(&scene.icons) {
+                assert!((a.rect.y - b.rect.y - up).abs() < 0.01 && a.rect.x == b.rect.x);
+            }
+            assert!(scene.pill_rect.bottom() <= canvas.1 as f32);
+            let icon = scene.icons[0].rect;
+            let edge = canvas.1 as f32 - 0.5;
+            assert_eq!(DockUiState::hit_test(&scene, icon.center_x(), edge), HitResult::Item(0));
+        }
+    }
 
     #[test]
     fn a_sliding_dock_moves_as_one_piece_and_leaves_its_canvas_whole() {

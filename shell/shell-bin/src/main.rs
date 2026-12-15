@@ -681,13 +681,22 @@ mod windows_app {
             items + DockApp::CANVAS_HEADROOM_ITEMS,
             utilities,
             2,
-            &theme.clone().with_overrides(
-                shell_core::DockPreferences::MAX_ICON_SIZE,
-                shell_core::DockPreferences::MAX_MAGNIFICATION,
-            ),
+            &largest(theme),
             max_extent,
             position,
         )
+    }
+
+    /// `theme` with the largest icons and magnification Settings offers, as far from its edge as it
+    /// can be set.
+    fn largest(theme: &DockTheme) -> DockTheme {
+        DockTheme {
+            edge_gap: shell_core::DockPreferences::MAX_EDGE_GAP,
+            ..theme.clone().with_overrides(
+                shell_core::DockPreferences::MAX_ICON_SIZE,
+                shell_core::DockPreferences::MAX_MAGNIFICATION,
+            )
+        }
     }
 
     impl DockApp {
@@ -1349,11 +1358,14 @@ mod windows_app {
                 || item.exec.eq_ignore_ascii_case("mako-finder.exe")
         }
 
+        /// How far from its edge the window has the Dock at its default distance. It stays put
+        /// however far that is set: the Dock moves in it (`DockTheme::raised`).
+        const WINDOW_MARGIN: i32 = shell_core::DockPreferences::EDGE_GAP as i32;
+
         fn compute_window_rect(
             anchor: ScreenRect,
             canvas_w: u32,
             canvas_h: u32,
-            theme: &DockTheme,
             position: DockPosition,
         ) -> ScreenRect {
             match position {
@@ -1362,13 +1374,13 @@ mod windows_app {
                     let h = canvas_h as i32;
                     let x = anchor.x + (anchor.width - w) / 2;
                     let y = anchor.bottom() - h + DOCK_SHADOW_PAD_BOTTOM as i32
-                        - theme.bottom_margin as i32;
+                        - Self::WINDOW_MARGIN;
                     ScreenRect::new(x, y.max(anchor.y), w, h)
                 }
                 DockPosition::Left => {
                     let w = (canvas_w as i32).min(anchor.width.max(176));
                     let h = (canvas_h as i32).min(anchor.height.max(220));
-                    let x = anchor.x - DOCK_SHADOW_PAD_BOTTOM as i32 + theme.bottom_margin as i32;
+                    let x = anchor.x - DOCK_SHADOW_PAD_BOTTOM as i32 + Self::WINDOW_MARGIN;
                     let y = anchor.y + (anchor.height - h) / 2;
                     ScreenRect::new(x.max(anchor.x - DOCK_SHADOW_PAD_BOTTOM as i32), y.max(anchor.y), w, h)
                 }
@@ -1376,7 +1388,7 @@ mod windows_app {
                     let w = (canvas_w as i32).min(anchor.width.max(176));
                     let h = (canvas_h as i32).min(anchor.height.max(220));
                     let x = anchor.right() - w + DOCK_SHADOW_PAD_BOTTOM as i32
-                        - theme.bottom_margin as i32;
+                        - Self::WINDOW_MARGIN;
                     let y = anchor.y + (anchor.height - h) / 2;
                     ScreenRect::new(x, y.max(anchor.y), w, h)
                 }
@@ -1392,10 +1404,7 @@ mod windows_app {
         /// offers, so changing either there redraws the Dock in place instead of resizing and
         /// re-centring its window (which flashed it and moved it around).
         fn canvas_theme(&self) -> DockTheme {
-            self.theme.clone().with_overrides(
-                shell_core::DockPreferences::MAX_ICON_SIZE,
-                shell_core::DockPreferences::MAX_MAGNIFICATION,
-            )
+            largest(&self.theme)
         }
 
         fn dock_position(&self) -> DockPosition {
@@ -1468,7 +1477,7 @@ mod windows_app {
 
         fn apply_canvas(&mut self, cw: u32, ch: u32) {
             self.window_rect =
-                Self::compute_window_rect(self.anchor(), cw, ch, &self.theme, self.dock_position());
+                Self::compute_window_rect(self.anchor(), cw, ch, self.dock_position());
             self.hit_region_mode = HitRegionMode::Unset;
             if !self.frame_buf.is_empty() {
                 let pixels = (self.window_rect.width as usize) * (self.window_rect.height as usize);
@@ -2625,7 +2634,8 @@ mod windows_app {
             if self.theme != theme {
                 // Settings -> Desktop & Dock: the window is already sized for any icon size and
                 // magnification (`canvas_theme`), so only the reserved screen strip follows.
-                let resized = self.theme.base_icon_size != theme.base_icon_size;
+                let resized = self.theme.base_icon_size != theme.base_icon_size
+                    || self.theme.edge_gap != theme.edge_gap;
                 self.theme = theme;
                 if resized {
                     self.apply_appbar_if_enabled();
@@ -2700,7 +2710,7 @@ mod windows_app {
 
         /// How tall a strip the Dock reserves at the bottom of its monitor.
         fn reserved_height(theme: &DockTheme) -> i32 {
-            (theme.base_icon_size + theme.pill_padding_y * 2.0 + 18.0).ceil() as i32
+            (theme.base_icon_size + theme.pill_padding_y * 2.0 + 18.0 + theme.raised()).ceil() as i32
         }
 
         /// Only a Dock that never hides keeps its strip of the screen (maximized windows stop
@@ -4884,7 +4894,6 @@ mod windows_app {
             dock_anchor_for(monitor, replace_taskbar, None, dock_pos),
             cw,
             ch,
-            &theme,
             dock_pos,
         );
 
@@ -4928,7 +4937,6 @@ mod windows_app {
             dock_anchor_for(monitor, replace_taskbar, appbar.reserved(), dock_pos),
             cw,
             ch,
-            &theme,
             dock_pos,
         );
 
@@ -5147,7 +5155,6 @@ mod windows_app {
             dock_anchor_for(monitor, replace_taskbar, None, dock_pos),
             cw,
             ch,
-            &theme,
             dock_pos,
         );
         let mut window = match LayeredDockWindow::create(initial_rect) {
@@ -5166,7 +5173,6 @@ mod windows_app {
             dock_anchor_for(monitor, replace_taskbar, appbar.reserved(), dock_pos),
             cw,
             ch,
-            &theme,
             dock_pos,
         );
         let device = link.device.clone();

@@ -19,6 +19,7 @@ pub(super) enum SliderId {
     Glass(GlassParameter),
     DockSize,
     DockMagnification,
+    DockEdgeGap,
     DockRevealDelay,
 }
 
@@ -31,6 +32,7 @@ impl SliderId {
             Self::Glass(parameter) => parameter.label(t),
             Self::DockSize => t.size,
             Self::DockMagnification => t.magnification,
+            Self::DockEdgeGap => t.edge_gap,
             Self::DockRevealDelay => t.reveal_delay,
         }
     }
@@ -60,6 +62,7 @@ impl SliderId {
                 (dock.magnification - DockPreferences::MIN_MAGNIFICATION)
                     / (DockPreferences::MAX_MAGNIFICATION - DockPreferences::MIN_MAGNIFICATION)
             }
+            Self::DockEdgeGap => dock.edge_gap / DockPreferences::MAX_EDGE_GAP,
             Self::DockRevealDelay => {
                 dock.reveal_delay_ms as f32 / DockPreferences::MAX_REVEAL_DELAY_MS as f32
             }
@@ -84,6 +87,9 @@ impl SliderId {
                     ((DockPreferences::MIN_MAGNIFICATION + fraction * range) * 100.0).round()
                         / 100.0;
             }
+            Self::DockEdgeGap => {
+                dock.edge_gap = (fraction * DockPreferences::MAX_EDGE_GAP).round();
+            }
             Self::DockRevealDelay => {
                 let ms = fraction * DockPreferences::MAX_REVEAL_DELAY_MS as f32;
                 dock.reveal_delay_ms =
@@ -105,6 +111,7 @@ impl SliderId {
             Self::Glass(GlassParameter::Shadow) => (t.low_shadow, t.high_shadow),
             Self::DockSize => (t.small, t.large),
             Self::DockMagnification => (t.off, t.large),
+            Self::DockEdgeGap => (t.near, t.far),
             Self::DockRevealDelay => (t.instant, "1 s"),
         }
     }
@@ -123,6 +130,7 @@ impl SliderId {
             Self::DockSize => format!("{:.0} pt", appearance.dock.icon_size),
             Self::DockMagnification if !appearance.dock.magnifies() => t.off.to_string(),
             Self::DockMagnification => format!("{:.2}\u{d7}", appearance.dock.magnification),
+            Self::DockEdgeGap => format!("{:.0} pt", appearance.dock.edge_gap),
             Self::DockRevealDelay if appearance.dock.reveal_delay_ms == 0 => t.instant.to_string(),
             Self::DockRevealDelay => format!("{} ms", appearance.dock.reveal_delay_ms),
         }
@@ -926,10 +934,8 @@ impl Layout {
             y += 24.0;
             let dock_top = y;
             y += 4.0;
-            for (index, id) in [SliderId::DockSize, SliderId::DockMagnification]
-                .into_iter()
-                .enumerate()
-            {
+            let ids = [SliderId::DockSize, SliderId::DockMagnification, SliderId::DockEdgeGap];
+            for (index, id) in ids.into_iter().enumerate() {
                 sliders.push(SliderRow {
                     id,
                     rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
@@ -2113,6 +2119,7 @@ mod tests {
                 vec![
                     SliderId::DockSize,
                     SliderId::DockMagnification,
+                    SliderId::DockEdgeGap,
                     SliderId::DockRevealDelay
                 ]
             );
@@ -2120,6 +2127,7 @@ mod tests {
             for wanted in [
                 Control::Slider(SliderId::DockSize),
                 Control::Slider(SliderId::DockMagnification),
+                Control::Slider(SliderId::DockEdgeGap),
                 Control::Slider(SliderId::DockRevealDelay),
                 Control::Popup(Popup::DockPosition),
                 Control::Popup(Popup::Minimize),
