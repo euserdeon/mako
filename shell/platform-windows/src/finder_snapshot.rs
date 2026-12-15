@@ -10,10 +10,10 @@ use finder_core::{
     SortOrder, TagColor, TagStore, ViewMode,
 };
 use finder_render::{FinderRenderContext, FinderRenderer};
-use finder_ui::{DirtyRegion, FinderController};
-use shell_core::Language;
+use finder_ui::{DirtyRegion, FinderController, Modifiers, UiInput};
+use shell_core::{AccentColor, Appearance, Language};
 use shell_core::i18n::{finder_strings, with_language};
-use shell_ports::{FontSourcePort, FsEntryRaw, KnownFolderKind};
+use shell_ports::{DriveVolume, FontSourcePort, FsEntryRaw, KnownFolderKind};
 
 use crate::finder_fonts::Win32FontSource;
 
@@ -144,6 +144,93 @@ fn finder_snapshot() {
             let ctrl_ql = FinderController::new(m_ql, w2 as f32, h2 as f32, 2.0);
             write_snap(&mut renderer, &ctrl_ql, &icons, now_local, w2, h2, &dir.join(format!("finder-pro-quicklook-code-{theme_name}-2x.png")));
         });
+    }
+}
+
+/// The whole sidebar, every icon of the set in it, at each scale in both themes. Columns, left to
+/// right: at rest with the home folder selected, the pointer on Downloads, a drive selected, and
+/// three more accent colours.
+#[test]
+#[ignore = "writes PNG snapshots for manual review"]
+fn finder_sidebar_snapshot() {
+    let Some(dir) = std::env::var_os("MAKO_FINDER_SNAPSHOT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let fonts = Win32FontSource.load_ui_fonts();
+    let mut renderer = FinderRenderer::new(&fonts);
+    let home = PathBuf::from(r"C:\Users\Someone");
+    let now_local = LocalDateTime { year: 2026, month: 12, day: 4, hour: 18, minute: 0, second: 0 };
+    for (theme_name, theme) in [("dark", FinderThemeMode::Dark), ("light", FinderThemeMode::Light)] {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let (w, h) = ((900.0 * scale) as usize, (760.0 * scale) as usize);
+            let mut columns = Vec::new();
+            let mut column_w = 0;
+            for state in 0..6 {
+                let mut m = with_language(Language::PtBr, || model(ViewMode::List, files(), theme));
+                let t = with_language(Language::PtBr, finder_strings);
+                let folders = [
+                    (KnownFolderKind::Home, "Someone", home.clone()),
+                    (KnownFolderKind::Desktop, t.desktop, home.join("Desktop")),
+                    (KnownFolderKind::Documents, t.documents, home.join("Documents")),
+                    (KnownFolderKind::Downloads, t.downloads, home.join("Downloads")),
+                    (KnownFolderKind::Pictures, t.pictures, home.join("Pictures")),
+                    (KnownFolderKind::Music, t.music, home.join("Music")),
+                    (KnownFolderKind::Videos, t.videos, home.join("Videos")),
+                    (KnownFolderKind::OneDrive, "OneDrive", home.join("OneDrive")),
+                ]
+                .map(|(kind, name, path)| (kind, name.to_string(), path));
+                let drive = DriveVolume {
+                    root_path: PathBuf::from(r"C:\"),
+                    display_name: "Windows (C:)".to_string(),
+                    label: "Windows".to_string(),
+                    total_bytes: 512 << 30,
+                    free_bytes: 104 << 30,
+                    is_removable: false,
+                    is_network: false,
+                };
+                with_language(Language::PtBr, || m.rebuild_sidebar(&folders, vec![drive]));
+                let accent = match state {
+                    3 => AccentColor::Purple,
+                    4 => AccentColor::Yellow,
+                    5 => AccentColor::Graphite,
+                    _ => AccentColor::default(),
+                };
+                let dark = theme == FinderThemeMode::Dark;
+                m.apply_appearance(Appearance { accent, ..Appearance::default() }, dark);
+                if state == 2 {
+                    m.active_tab_mut().location = FinderLocation::Directory(PathBuf::from(r"C:\"));
+                }
+                let mut ctrl = FinderController::new(m, w as f32, h as f32, scale);
+                if state == 1 {
+                    let row = ctrl.layout.sidebar_sections[0].items[5].rect;
+                    let (x, y) = (row.center_x(), row.center_y());
+                    ctrl.handle_input(UiInput::PointerMove { x, y, mods: Modifiers::default() });
+                }
+                for _ in 0..240 {
+                    ctrl.step_animations(1.0 / 60.0);
+                }
+                let ctx = FinderRenderContext {
+                    controller: &ctrl,
+                    os_icons: &HashMap::new(),
+                    now_local,
+                    glass_backdrop: false,
+                };
+                let mut frame = vec![0u32; w * h];
+                renderer.render(&ctx, DirtyRegion::FULL, w, h, &mut frame);
+                column_w = ctrl.layout.sidebar_rect.right().round() as usize;
+                columns.push(frame);
+            }
+            let mut rgb = Vec::with_capacity(column_w * columns.len() * h * 3);
+            for y in 0..h {
+                for px in columns.iter().flat_map(|frame| &frame[y * w..y * w + column_w]) {
+                    rgb.extend([(px >> 16) as u8, (px >> 8) as u8, *px as u8]);
+                }
+            }
+            let name = format!("finder-sidebar-{theme_name}-{}.png", (scale * 100.0) as u32);
+            let png = crate::test_png::encode_png((column_w * columns.len()) as u32, h as u32, &rgb);
+            std::fs::write(dir.join(name), png).unwrap();
+        }
     }
 }
 

@@ -159,7 +159,7 @@ impl MacIconAtlas {
         let sz = size.clamp(8, 64);
         self.sidebar_masks
             .entry((kind, sz))
-            .or_insert_with(|| render_sidebar_glyph(kind, sz))
+            .or_insert_with(|| crate::sidebar_glyphs::mask(kind, sz))
     }
 
     pub fn toolbar_mask(&mut self, kind: ToolbarIconKind, size: u32) -> &[u8] {
@@ -1083,111 +1083,6 @@ fn render_file_type_icon(variant: FileIconVariant, size: u32) -> IconBitmap {
     }
 
     IconBitmap::new(size, size, px)
-}
-
-/// Renders a crisp single-channel alpha mask for SF-style monochrome sidebar icons.
-fn render_sidebar_glyph(kind: SidebarIconKind, size: u32) -> Vec<u8> {
-    let s = size as usize;
-    let sf = size as f32;
-    let mut mask = vec![0u8; s * s];
-    let stroke = (sf * 0.085).clamp(1.0, 2.2) / (sf * 0.5);
-
-    for y in 0..s {
-        let ny = ((y as f32 + 0.5) / sf) * 2.0 - 1.0;
-        for x in 0..s {
-            let nx = ((x as f32 + 0.5) / sf) * 2.0 - 1.0;
-            let d = match kind {
-                SidebarIconKind::Recents => {
-                    let ring = ((nx * nx + ny * ny).sqrt() - 0.72).abs() - stroke;
-                    let h1 = sdf_segment(nx, ny, 0.0, 0.0, 0.0, -0.40) - stroke;
-                    let h2 = sdf_segment(nx, ny, 0.0, 0.0, 0.30, 0.20) - stroke;
-                    ring.min(h1).min(h2)
-                }
-                SidebarIconKind::Applications => {
-                    let g = 0.34;
-                    let r = 0.20;
-                    sdf_box(nx + g, ny + g, r, r, 0.06)
-                        .min(sdf_box(nx - g, ny + g, r, r, 0.06))
-                        .min(sdf_box(nx + g, ny - g, r, r, 0.06))
-                        .min(sdf_box(nx - g, ny - g, r, r, 0.06))
-                }
-                SidebarIconKind::Desktop => {
-                    let scr = (sdf_box(nx, ny + 0.10, 0.74, 0.48, 0.14)).abs() - stroke;
-                    let leg = sdf_segment(nx, ny, 0.0, 0.40, 0.0, 0.72) - stroke;
-                    let foot = sdf_segment(nx, ny, -0.34, 0.72, 0.34, 0.72) - stroke;
-                    scr.min(leg).min(foot)
-                }
-                SidebarIconKind::Documents => {
-                    let doc = (sdf_box(nx, ny, 0.54, 0.72, 0.12)).abs() - stroke;
-                    let l1 = sdf_segment(nx, ny, -0.24, -0.22, 0.24, -0.22) - stroke * 0.85;
-                    let l2 = sdf_segment(nx, ny, -0.24, 0.08, 0.24, 0.08) - stroke * 0.85;
-                    let l3 = sdf_segment(nx, ny, -0.24, 0.36, 0.10, 0.36) - stroke * 0.85;
-                    doc.min(l1).min(l2).min(l3)
-                }
-                SidebarIconKind::Downloads => {
-                    let ring = ((nx * nx + ny * ny).sqrt() - 0.74).abs() - stroke;
-                    let stem = sdf_segment(nx, ny, 0.0, -0.36, 0.0, 0.32) - stroke;
-                    let a1 = sdf_segment(nx, ny, -0.28, 0.06, 0.0, 0.36) - stroke;
-                    let a2 = sdf_segment(nx, ny, 0.28, 0.06, 0.0, 0.36) - stroke;
-                    ring.min(stem).min(a1).min(a2)
-                }
-                SidebarIconKind::Pictures => {
-                    let frame = (sdf_box(nx, ny, 0.74, 0.58, 0.14)).abs() - stroke;
-                    let m1 = sdf_segment(nx, ny, -0.50, 0.36, -0.10, -0.06) - stroke;
-                    let m2 = sdf_segment(nx, ny, -0.10, -0.06, 0.48, 0.36) - stroke;
-                    let sun = ((nx - 0.32).powi(2) + (ny + 0.20).powi(2)).sqrt() - 0.13;
-                    frame.min(m1).min(m2).min(sun)
-                }
-                SidebarIconKind::Music => {
-                    let n1 = ((nx + 0.34).powi(2) + (ny - 0.42).powi(2)).sqrt() - 0.20;
-                    let n2 = ((nx - 0.32).powi(2) + (ny - 0.30).powi(2)).sqrt() - 0.20;
-                    let s1 = sdf_segment(nx, ny, -0.16, 0.40, -0.16, -0.46) - stroke;
-                    let s2 = sdf_segment(nx, ny, 0.50, 0.28, 0.50, -0.58) - stroke;
-                    let bar = sdf_segment(nx, ny, -0.16, -0.46, 0.50, -0.58) - stroke * 1.15;
-                    n1.min(n2).min(s1).min(s2).min(bar)
-                }
-                SidebarIconKind::Videos => {
-                    let frame = (sdf_box(nx, ny, 0.74, 0.54, 0.14)).abs() - stroke;
-                    let p1 = sdf_segment(nx, ny, -0.16, -0.24, -0.16, 0.24) - stroke;
-                    let p2 = sdf_segment(nx, ny, -0.16, -0.24, 0.26, 0.0) - stroke;
-                    let p3 = sdf_segment(nx, ny, -0.16, 0.24, 0.26, 0.0) - stroke;
-                    frame.min(p1).min(p2).min(p3)
-                }
-                SidebarIconKind::Home => {
-                    let r1 = sdf_segment(nx, ny, -0.72, -0.02, 0.0, -0.66) - stroke;
-                    let r2 = sdf_segment(nx, ny, 0.72, -0.02, 0.0, -0.66) - stroke;
-                    let w1 = sdf_segment(nx, ny, -0.50, -0.12, -0.50, 0.66) - stroke;
-                    let w2 = sdf_segment(nx, ny, 0.50, -0.12, 0.50, 0.66) - stroke;
-                    let fl = sdf_segment(nx, ny, -0.50, 0.66, 0.50, 0.66) - stroke;
-                    r1.min(r2).min(w1).min(w2).min(fl)
-                }
-                SidebarIconKind::OneDrive => {
-                    let c1 = ((nx + 0.34).powi(2) + (ny - 0.16).powi(2)).sqrt() - 0.34;
-                    let c2 = ((nx - 0.02).powi(2) + (ny + 0.12).powi(2)).sqrt() - 0.42;
-                    let c3 = ((nx - 0.40).powi(2) + (ny - 0.18).powi(2)).sqrt() - 0.30;
-                    let base = sdf_box(nx + 0.04, ny - 0.28, 0.54, 0.20, 0.12);
-                    (c1.min(c2).min(c3).min(base)).abs() - stroke
-                }
-                SidebarIconKind::ThisPc => {
-                    let scr = (sdf_box(nx, ny + 0.12, 0.74, 0.48, 0.12)).abs() - stroke;
-                    let base = sdf_segment(nx, ny, -0.44, 0.68, 0.44, 0.68) - stroke;
-                    let stem = sdf_segment(nx, ny, 0.0, 0.40, 0.0, 0.68) - stroke;
-                    scr.min(base).min(stem)
-                }
-                SidebarIconKind::Drive => {
-                    let body = (sdf_box(nx, ny, 0.74, 0.44, 0.14)).abs() - stroke;
-                    let line = sdf_segment(nx, ny, -0.58, 0.14, 0.58, 0.14) - stroke * 0.8;
-                    let dot = ((nx - 0.40).powi(2) + (ny - 0.28).powi(2)).sqrt() - 0.09;
-                    body.min(line).min(dot)
-                }
-                SidebarIconKind::TagDot(_) => (nx * nx + ny * ny).sqrt() - 0.50,
-            };
-            let px_dist = d * (sf * 0.5);
-            let cov = (0.5 - px_dist).clamp(0.0, 1.0);
-            mask[y * s + x] = (cov * 255.0 + 0.5) as u8;
-        }
-    }
-    mask
 }
 
 /// Generates a crisp high-DPI macOS-inspired Finder squircle icon for the Mako Dock.

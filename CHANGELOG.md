@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 ### Added
 
 - **Genie:** the window fades into the Dock's glass as it opens and out of it as it minimizes, instead of cutting in at the end.
+- **Finder:** new line icons in the sidebar, in the accent colour.
 - **Onboarding, Shortcuts & Distribution (Phase F):**
   - First-run Liquid Glass Welcome dialog (`show_welcome_dialog`, `DockConfig::onboarding_completed`, `--welcome` CLI flag, Help → *Welcome to Mako…*) with zero interruption to legacy configs and 0% GPU at idle.
   - Updated *Mako Keyboard Shortcuts* guide displaying live Spotlight hotkey, Window Switcher, Window Tiling, Finder Pro, and Emergency Recovery shortcuts.
