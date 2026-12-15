@@ -4942,7 +4942,7 @@ mod windows_app {
 
         let icon_targets = DockIconTargets::new();
         icon_targets.watch(window.ipc_wake_handle());
-        // A Genie must not show in the Dock's own glass (the other animations do).
+        // The Dock's glass sees the animations through these.
         icon_targets.set_glass_captures(glass_captures.clone());
         let mut window_animator = WindowAnimator::new(icon_targets.clone());
         window_animator.apply_settings(appearance.animations);

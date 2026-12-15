@@ -98,7 +98,7 @@ struct IconTargetMap {
     /// Every Dock on screen: the overlay goes behind them, and a screen copy on it is left out
     /// under their glass.
     on_screen: Vec<DockPlace>,
-    /// The captures behind the shell's glass, which leave the overlay out during a Genie.
+    /// The captures behind the shell's glass, which get the overlay's frames from it (`GlassFeed`).
     glass_captures: GlassCaptures,
     /// The Docks on the other displays (with a Dock on every display): a window on one of
     /// them goes into that Dock's icon.
@@ -200,8 +200,8 @@ impl DockIconTargets {
             .unwrap_or_default()
     }
 
-    /// The captures the shell's glass is drawn from. A Genie leaves the overlay out of them, so
-    /// a Dock does not show the window being sucked into it in its own glass.
+    /// The captures the shell's glass is drawn from. The overlay is left out of them and hands
+    /// them its frames instead, without a Genie's funnel going into the Dock.
     pub fn set_glass_captures(&self, captures: GlassCaptures) {
         if let Ok(mut map) = self.0.write() {
             map.glass_captures = captures;
@@ -1164,7 +1164,7 @@ fn worker_main(
         }
 
         // A Dock's glass must never see a copy of itself on the overlay (`shell_glass`); it
-        // gets the overlay's frames from its capture, a Genie's excepted (`GlassFeed`).
+        // gets the overlay's frames from its capture (`GlassFeed`).
         renderer.set_docks(targets.docks());
         renderer.set_glass_captures(targets.glass_captures());
 

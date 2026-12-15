@@ -87,7 +87,7 @@ pub(super) fn genie_vertex(src: [f32; 4], dst: [f32; 4], p: f32, u: f32, v: f32)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::win_anim::renderer::mac_genie_target;
+    use crate::win_anim::renderer::{AnimKind, dock_glass_opacity, mac_genie_target};
     use shell_core::ScreenRect;
 
     const STEPS: usize = 120;
@@ -149,6 +149,33 @@ mod tests {
                             steps[i]
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// The glass changes along with what is around the Dock: it keeps the window while its sides
+    /// are still wide there, and is clear of it once only the funnel to the icon is left.
+    #[test]
+    fn the_docks_glass_loses_the_window_as_its_sides_close_over_the_dock() {
+        for (name, window, icon) in cases() {
+            let (s, d) = (src(window), target(window, icon));
+            for i in 0..=STEPS {
+                let p = i as f32 / STEPS as f32;
+                // The row of the window right over the Dock, if it has got there.
+                let Some(width) = (0..=64)
+                    .map(|row| row as f32 / 64.0)
+                    .find(|&v| genie_vertex(s, d, p, 0.0, v).1 >= d[1] - 1.0)
+                    .map(|v| genie_vertex(s, d, p, 1.0, v).0 - genie_vertex(s, d, p, 0.0, v).0)
+                else {
+                    continue;
+                };
+                let opacity = dock_glass_opacity(AnimKind::GenieMinimize, p);
+                if width >= s[2] * 0.5 {
+                    assert!(opacity >= 0.95, "{name}: {width} px wide at {p}, {opacity} in the glass");
+                }
+                if width <= d[2] * 1.1 {
+                    assert!(opacity <= 0.15, "{name}: a funnel at {p}, still {opacity} in the glass");
                 }
             }
         }

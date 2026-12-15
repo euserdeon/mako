@@ -4,8 +4,8 @@
 //! only when it is rebuilt, and each rebuild stalls the glass ~100 ms: more than half of an
 //! activation, the part where the window moves most. So the overlay stays out of that visual for
 //! good, and each frame is copied, where the glass's crops are, into a texture the capture draws
-//! over the desktop (`CaptureSource::feed_overlay`). A Genie is not handed over: it goes into
-//! the Dock itself, and seeing it again in the glass behind the icons reads as a glitch.
+//! over the desktop (`CaptureSource::feed_overlay`). Of a Genie the glass gets the window only
+//! until it is a funnel into the Dock (`renderer::dock_glass_opacity`).
 
 use std::sync::Arc;
 
@@ -38,8 +38,8 @@ impl GlassFeed {
 
     /// Copies the parts of the overlay's back buffer (at `bounds` on screen, with non-transparent
     /// animation content bounded by `painted`) where the glass's crops are. Call before `Present`,
-    /// and `publish` after. `shown` is false while a Genie is on the overlay: the glass gets no
-    /// frame then.
+    /// and `publish` after. `shown` is false while the glass sees nothing of what is on the overlay
+    /// (a Genie next to its icon): it gets no frame then.
     pub(super) fn copy(
         &mut self,
         (device, context): (&ID3D11Device, &ID3D11DeviceContext),
@@ -140,7 +140,7 @@ impl GlassFeed {
         }
     }
 
-    /// The overlay went (or a Genie took it): its frames leave the glass.
+    /// The overlay went: its frames leave the glass.
     pub(super) fn end(&mut self) {
         self.copied.clear();
         self.end_where(|_| true);
