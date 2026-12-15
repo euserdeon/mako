@@ -472,6 +472,13 @@ pub struct MediaPlaybackState {
     pub thumbnail: Option<IconBitmap>,
 }
 
+impl MediaPlaybackState {
+    /// The cover of what is playing, if anything is.
+    pub fn cover(&self) -> Option<&IconBitmap> {
+        self.thumbnail.as_ref().filter(|_| self.active)
+    }
+}
+
 /// Compact Now Playing summary displayed as a clickable pill in the top menu bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NowPlayingPill {

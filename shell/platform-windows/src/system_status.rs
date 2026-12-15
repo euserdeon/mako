@@ -10,10 +10,13 @@
 //! - System info, power actions, clipboard copy, and Spotlight search index
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1018,6 +1021,37 @@ mod brightness_tests {
         );
     }
 
+    /// The title comes first, with the old cover, and the new one some time after it.
+    #[test]
+    fn a_new_track_waits_for_its_own_cover() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let decode = |bytes: &[u8]| Some(IconBitmap::new(1, 1, vec![u32::from(bytes[0])]));
+        let shade = |art: Option<IconBitmap>| art.map(|art| art.bgra_premul[0]);
+        let mut keeper = CoverKeeper(None);
+        assert_eq!(shade(keeper.cover_of("a", 1, at(0), || Some(vec![7]), decode)), Some(7));
+        assert_eq!(keeper.ask_again_in(at(0)), None, "its own");
+        let unread = || -> Option<Vec<u8>> { panic!("read again for nothing") };
+        assert_eq!(shade(keeper.cover_of("a", 1, at(50), unread, decode)), Some(7));
+
+        // The next song: still the last one's cover, so it is asked for again, and then comes.
+        assert_eq!(shade(keeper.cover_of("b", 2, at(9000), || Some(vec![7]), decode)), Some(7));
+        assert!(keeper.ask_again_in(at(9000)).is_some());
+        assert_eq!(shade(keeper.cover_of("b", 2, at(9250), || Some(vec![8]), decode)), Some(8));
+        assert_eq!(keeper.ask_again_in(at(9250)), None);
+        // One that comes later still, said so by the player.
+        assert_eq!(shade(keeper.cover_of("b", 3, at(9900), || Some(vec![9]), decode)), Some(9));
+
+        // The same album: the same cover, which is its own once it has not changed for a while.
+        assert_eq!(shade(keeper.cover_of("c", 4, at(20_000), || Some(vec![9]), decode)), Some(9));
+        assert!(keeper.ask_again_in(at(21_000)).is_some());
+        assert_eq!(keeper.ask_again_in(at(24_000)), None);
+
+        // One without any: the last one's goes.
+        assert_eq!(shade(keeper.cover_of("d", 5, at(30_000), || None, decode)), Some(9));
+        assert_eq!(shade(keeper.cover_of("d", 5, at(30_900), || None, decode)), None);
+    }
+
     #[test]
     fn a_large_cover_is_scaled_to_the_requested_side() {
         let art = square_cover(
@@ -1064,8 +1098,98 @@ const MEDIA_ART_PX: u32 = 160;
 /// After a play/pause or skip, re-read once this soon in case a legacy player omits SMTC events.
 const MEDIA_SETTLE: Duration = Duration::from_millis(280);
 
-/// The last track's cover, so it is decoded once per track rather than on every read.
-static MEDIA_ART_CACHE: Mutex<Option<(String, IconBitmap)>> = Mutex::new(None);
+/// The cover of what plays, decoded once rather than on every read.
+static MEDIA_COVER: Mutex<CoverKeeper> = Mutex::new(CoverKeeper(None));
+/// Goes up whenever a player says what it plays changed, its cover perhaps.
+static MEDIA_NEWS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a new track's cover may take to come: until then it is asked for again now and then.
+const COVER_DUE: Duration = Duration::from_secs(4);
+/// How long the one before stays up meanwhile, when there is none at all.
+const COVER_HOLD: Duration = Duration::from_millis(700);
+
+/// Keeps the cover of what plays. Players tell the new title first and the new cover some time
+/// after it, and answer with the old one in between: what they answer for a new track is only its
+/// own once it is another picture than the last, or once that has not changed for long enough (the
+/// next song of the same album).
+struct CoverKeeper(Option<KeptCover>);
+
+struct KeptCover {
+    track: String,
+    since: Instant,
+    /// `MEDIA_NEWS` when it was last read.
+    news: u64,
+    /// What was read last, and for the track before (`0`: nothing).
+    read: u64,
+    before: u64,
+    art: Option<IconBitmap>,
+}
+
+impl KeptCover {
+    fn is_settled(&self, now: Instant) -> bool {
+        now.duration_since(self.since) >= COVER_DUE
+            || (self.art.is_some() && self.read != self.before)
+    }
+}
+
+impl CoverKeeper {
+    /// The cover of `track`, read again unless what is kept is known to be its own.
+    fn cover_of(
+        &mut self,
+        track: &str,
+        news: u64,
+        now: Instant,
+        read: impl FnOnce() -> Option<Vec<u8>>,
+        decode: impl FnOnce(&[u8]) -> Option<IconBitmap>,
+    ) -> Option<IconBitmap> {
+        let same = self.0.as_ref().is_some_and(|kept| kept.track == track);
+        if !same {
+            let last = self.0.take();
+            let read = last.as_ref().map_or(0, |last| last.read);
+            self.0 = Some(KeptCover {
+                track: track.to_owned(),
+                since: now,
+                news,
+                read,
+                before: read,
+                art: last.and_then(|last| last.art),
+            });
+        }
+        let kept = self.0.as_mut()?;
+        if same && kept.news == news && kept.is_settled(now) {
+            return kept.art.clone();
+        }
+        kept.news = news;
+        match read() {
+            Some(bytes) => {
+                let mut hasher = DefaultHasher::new();
+                bytes.hash(&mut hasher);
+                let mark = hasher.finish().max(1);
+                if (mark != kept.read || kept.art.is_none())
+                    && let Some(art) = decode(&bytes)
+                {
+                    (kept.art, kept.read) = (Some(art), mark);
+                }
+            }
+            None if now.duration_since(kept.since) >= COVER_HOLD => {
+                (kept.art, kept.read) = (None, 0);
+            }
+            None => {}
+        }
+        kept.art.clone()
+    }
+
+    /// When to ask for the cover again, while what is kept may still be the last track's.
+    fn ask_again_in(&self, now: Instant) -> Option<Duration> {
+        let kept = self.0.as_ref().filter(|kept| !kept.is_settled(now))?;
+        let early = now.duration_since(kept.since) < Duration::from_secs(1);
+        Some(Duration::from_millis(if early { 250 } else { 1000 }))
+    }
+}
+
+fn media_cover_keeper() -> std::sync::MutexGuard<'static, CoverKeeper> {
+    MEDIA_COVER.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn media_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
@@ -1139,28 +1263,25 @@ fn query_media_with(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> M
     }
 }
 
-/// The track's cover art as a square, premultiplied bitmap; the cached one while the track
-/// is the same. A player that has not published its art yet is asked again next time.
+/// The track's cover art as a square, premultiplied bitmap (`CoverKeeper`).
 fn media_cover(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
     track: &str,
 ) -> Option<IconBitmap> {
-    let mut cache = MEDIA_ART_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some((key, art)) = cache.as_ref()
-        && key == track
-    {
-        return Some(art.clone());
-    }
-    let art = read_media_cover(props)?;
-    *cache = Some((track.to_owned(), art.clone()));
-    Some(art)
+    let news = MEDIA_NEWS.load(Ordering::Acquire);
+    media_cover_keeper().cover_of(
+        track,
+        news,
+        Instant::now(),
+        || read_media_cover(props),
+        decode_media_cover,
+    )
 }
 
+/// The cover as the player gives it: an encoded picture.
 fn read_media_cover(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
-) -> Option<IconBitmap> {
+) -> Option<Vec<u8>> {
     let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
     let size = u32::try_from(stream.Size().ok()?).ok()?;
     if size == 0 || size > 16 * 1024 * 1024 {
@@ -1170,11 +1291,15 @@ fn read_media_cover(
     let loaded = reader.LoadAsync(size).ok()?.join().ok()?;
     let mut encoded = vec![0u8; loaded as usize];
     reader.ReadBytes(&mut encoded).ok()?;
+    Some(encoded)
+}
+
+fn decode_media_cover(encoded: &[u8]) -> Option<IconBitmap> {
     // WIC needs COM on this thread; harmless when it is already initialised.
     // SAFETY: A thread without COM keeps it for its lifetime; one already set up is unchanged.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let fitted =
-        crate::finder_fs::decode_wic_bytes_scaled(&encoded, MEDIA_ART_PX * 2, MEDIA_ART_PX * 2)
+        crate::finder_fs::decode_wic_bytes_scaled(encoded, MEDIA_ART_PX * 2, MEDIA_ART_PX * 2)
             .ok()?;
     Some(square_cover(&fitted, MEDIA_ART_PX))
 }
@@ -1381,6 +1506,7 @@ impl SmtcSessionSubs {
                     GlobalSystemMediaTransportControlsSession,
                     MediaPropertiesChangedEventArgs,
                 >::new(move |_, _| {
+                    MEDIA_NEWS.fetch_add(1, Ordering::AcqRel);
                     let (lock, cv) = &*s1;
                     lock.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
                     cv.notify_one();
@@ -1458,6 +1584,12 @@ fn media_watch_loop(shared: &Arc<(Mutex<MediaWatch>, Condvar)>, mut shown: Media
                 session_subs.refresh(&sub.mgr, shared);
             }
             let now = query_media_with(&sub.mgr);
+            if now.active
+                && let Some(wait) = media_cover_keeper().ask_again_in(Instant::now())
+            {
+                let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                watch.settle_at.get_or_insert(Instant::now() + wait);
+            }
             if now != shown {
                 shown = now.clone();
                 let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
