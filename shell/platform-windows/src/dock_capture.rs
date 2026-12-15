@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -36,6 +37,7 @@ use crate::dwm_capture::{StartupLatch, WakeEvent, dwm_capture_loop};
 use crate::glass_menu::HighResTimer;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::probe_dwm_visual::{capture_log, dwm_visual_capture_supported};
+use crate::window_moves::WindowMove;
 
 pub(crate) const CROP_SLOTS: usize = 3;
 
@@ -655,6 +657,13 @@ pub(crate) struct SnapshotRequest {
     pub(crate) reply: Arc<SnapshotReply>,
 }
 
+/// How long after the last move the windows are taken to be at rest: what Windows animates
+/// (snapping, maximizing) is over, and the visual is built once more with everything in its place.
+const WINDOWS_COME_TO_REST: Duration = Duration::from_millis(300);
+
+/// More windows than this that moved are not worth remembering one by one.
+const MAX_PLACES: usize = 256;
+
 pub(crate) struct State {
     clients: [Option<CaptureClient>; MAX_CAPTURE_CLIENTS],
     next_generation: u64,
@@ -672,8 +681,20 @@ pub(crate) struct State {
     pub(crate) overlay_feed: Option<OverlayFeed>,
     /// Bumped by every frame handed over and by the feed's end.
     pub(crate) overlay_feed_serial: u64,
+    /// Nothing is captured while no crop is asked for, and what that takes is let go
+    /// (`CaptureSource::for_menus`).
+    pub(crate) rests_unused: bool,
     /// Optional one-shot GPU desktop snapshot request (`CaptureSource::snapshot_rect`).
     pub(crate) pending_snapshot: Option<SnapshotRequest>,
+    /// The window the user is dragging.
+    pub(crate) dragged: Option<isize>,
+    /// The worker shows the dragged window in a layer of its own, which it moves along: its moves
+    /// need no rebuild of the shared visual.
+    pub(crate) drag_followed: bool,
+    /// When the windows that moved will have come to rest: one more rebuild is due then.
+    pub(crate) at_rest_at: Option<Instant>,
+    /// Where each window that moved was last seen.
+    places: HashMap<isize, ScreenRect>,
 }
 
 impl State {
@@ -689,7 +710,78 @@ impl State {
             committed_transient_epoch: 0,
             overlay_feed: None,
             overlay_feed_serial: 0,
+            rests_unused: false,
             pending_snapshot: None,
+            dragged: None,
+            drag_followed: false,
+            at_rest_at: None,
+            places: HashMap::new(),
+        }
+    }
+
+    /// A window of another app did `what`. DWM's shared visual keeps each window where it was when
+    /// the visual was built, so a move is seen only after a rebuild: at once if it left or entered
+    /// what is behind a glass, and for any other once the windows are at rest, as the next crop
+    /// may be anywhere. `place` tells where a window is, if on screen. Returns whether the worker
+    /// has to be woken.
+    pub(crate) fn hear(
+        &mut self,
+        what: WindowMove,
+        now: Instant,
+        place: impl Fn(HWND) -> Option<ScreenRect>,
+    ) -> bool {
+        if self.rests_unused && self.requests().iter().all(Option::is_none) {
+            // Nobody looks, and the next one to look has the visual built anew.
+            self.dragged = None;
+            return false;
+        }
+        match what {
+            WindowMove::DragStarted(hwnd) => {
+                self.dragged = Some(hwnd.0 as isize);
+                true
+            }
+            WindowMove::DragEnded(_) => {
+                self.dragged = None;
+                self.at_rest_at = Some(now + WINDOWS_COME_TO_REST);
+                true
+            }
+            WindowMove::Moved(hwnd) => {
+                let raw = hwnd.0 as isize;
+                let Some(place) = place(hwnd) else {
+                    return false;
+                };
+                if self.places.len() >= MAX_PLACES {
+                    self.places.clear();
+                }
+                let before = self.places.insert(raw, place);
+                if self.drag_followed && self.dragged == Some(raw) {
+                    return true;
+                }
+                // The first time, where it was is not known: it may have been behind a glass.
+                let behind_glass = before.is_none_or(|before| {
+                    self.requests().iter().flatten().any(|request| {
+                        [before, place]
+                            .iter()
+                            .any(|place| !intersection(*place, request.requested).is_empty())
+                    })
+                });
+                let newly = self
+                    .at_rest_at
+                    .replace(now + WINDOWS_COME_TO_REST)
+                    .is_none();
+                if behind_glass {
+                    self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
+                }
+                behind_glass || newly
+            }
+        }
+    }
+
+    /// The windows that moved are at rest: asks for the rebuild due then.
+    pub(crate) fn take_at_rest(&mut self, now: Instant) {
+        if self.at_rest_at.is_some_and(|at| now >= at) {
+            self.at_rest_at = None;
+            self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
         }
     }
 
@@ -722,6 +814,17 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// A window of another app did `what` (`State::hear`).
+    pub(crate) fn hear(&self, what: WindowMove) {
+        let wake = self
+            .state
+            .lock()
+            .is_ok_and(|mut state| state.hear(what, Instant::now(), crate::dwm_capture::place_on_screen));
+        if wake {
+            self.notify();
+        }
+    }
+
     fn notify(&self) {
         self.wake.notify_one();
         if let Some(event) = &self.wake_event {
@@ -734,6 +837,12 @@ struct CaptureWorker {
     shared: Arc<Shared>,
     backend: CaptureBackend,
     worker: Option<JoinHandle<()>>,
+}
+
+/// The adapter whose surfaces the crops of `CaptureSource::for_menus` go to: that of `ctx`.
+pub(crate) fn menu_adapter(ctx: &DCompContext) -> Option<IDXGIAdapter> {
+    // SAFETY: Plain query of the device of a live context.
+    unsafe { ctx.dxgi_device().ok()?.GetAdapter() }.ok()
 }
 
 /// A second crop can subscribe to the same output while the Dock remains live.
@@ -749,6 +858,24 @@ impl CaptureSource {
         // Its first place is the Dock's, which is not there: it is given up at once.
         let dock = DockCapture::start_preferred(HWND::default(), &[], adapter).ok()?;
         Some(dock.source())
+    }
+
+    /// The same for the menus of a process with no Dock (Finder): it captures only while one of
+    /// them is open. Never through desktop duplication, which would disturb the Dock's. One for as
+    /// long as the process lives: a capture of this kind cannot be started again in it.
+    pub(crate) fn for_menus(adapter: IDXGIAdapter) -> Option<Self> {
+        if !dwm_visual_capture_supported().0 {
+            return None;
+        }
+        let source = DockCapture::start_dwm_visual(HWND::default(), &[], adapter).ok()?.source();
+        source.0.shared.state.lock().ok()?.rests_unused = true;
+        Some(source)
+    }
+
+    /// Whether it captures only while a menu is open: the first frame of one is then some
+    /// milliseconds away (`MenuShader::wait_for_backdrop`).
+    pub(crate) fn rests_unused(&self) -> bool {
+        self.0.shared.state.lock().is_ok_and(|state| state.rests_unused)
     }
 
     pub(crate) fn uses_dwm_visual(&self) -> bool {
@@ -777,6 +904,12 @@ impl CaptureSource {
             drop(state);
             shared.notify();
         }
+    }
+
+    /// What `WindowMoves` tells the capture, which hears no window of this process by itself.
+    #[cfg(test)]
+    pub(crate) fn hear(&self, what: WindowMove) {
+        self.0.shared.hear(what);
     }
 
     /// Whether `other` is this same capture.
@@ -1690,6 +1823,75 @@ fn move_touches_crop(region: D3D11_BOX, movement: &DXGI_OUTDUPL_MOVE_RECT) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A capture's state with one crop, at the bottom of a display, as a Dock's.
+    fn dock_state() -> State {
+        let mut state = State::new(HWND::default());
+        if let Some(client) = &mut state.clients[0] {
+            client.request.requested = ScreenRect::new(600, 950, 700, 130);
+        }
+        state
+    }
+
+    #[test]
+    fn a_window_moved_behind_the_glass_has_the_visual_built_again() {
+        let now = Instant::now();
+        let window = HWND(7 as *mut c_void);
+        let mut state = dock_state();
+        let go = |state: &mut State, at: Instant, place: ScreenRect| {
+            let before = state.refresh_epoch;
+            state.hear(WindowMove::Moved(window), at, |_| Some(place));
+            state.refresh_epoch != before
+        };
+        let away = ScreenRect::new(200, 100, 800, 600);
+        let under = ScreenRect::new(200, 400, 800, 600);
+        assert!(go(&mut state, now, away), "where it was is not known");
+        assert!(!go(&mut state, now, ScreenRect::new(210, 100, 800, 600)), "nowhere near the glass");
+        assert!(go(&mut state, now, under), "it came under the glass");
+        assert!(go(&mut state, now, away), "it left the glass: what it covered is seen again");
+        let rest = now + WINDOWS_COME_TO_REST;
+        let epoch = state.refresh_epoch;
+        state.take_at_rest(rest - Duration::from_millis(1));
+        assert_eq!(state.refresh_epoch, epoch, "still moving");
+        state.take_at_rest(rest);
+        assert_ne!(state.refresh_epoch, epoch, "once more at rest, wherever it moved");
+        let epoch = state.refresh_epoch;
+        state.take_at_rest(rest + Duration::from_secs(60));
+        assert_eq!(state.refresh_epoch, epoch, "and then nothing: no cost at idle");
+    }
+
+    #[test]
+    fn a_dragged_window_that_is_followed_needs_no_rebuild_until_it_is_let_go() {
+        let now = Instant::now();
+        let window = HWND(7 as *mut c_void);
+        let under = |_: HWND| Some(ScreenRect::new(200, 400, 800, 600));
+        let mut state = dock_state();
+        assert!(state.hear(WindowMove::DragStarted(window), now, under));
+        assert_eq!(state.dragged, Some(7));
+        // Not followed (the layer could not be made): as any other move.
+        let epoch = state.refresh_epoch;
+        assert!(state.hear(WindowMove::Moved(window), now, under));
+        assert_ne!(state.refresh_epoch, epoch);
+        state.drag_followed = true;
+        let epoch = state.refresh_epoch;
+        assert!(state.hear(WindowMove::Moved(window), now, under), "the worker moves the layer");
+        assert_eq!(state.refresh_epoch, epoch);
+        assert!(state.hear(WindowMove::DragEnded(window), now, under));
+        assert_eq!(state.dragged, None);
+        state.take_at_rest(now + WINDOWS_COME_TO_REST);
+        assert_ne!(state.refresh_epoch, epoch, "a snap at the end is taken in too");
+    }
+
+    #[test]
+    fn a_capture_nobody_looks_at_hears_no_window() {
+        let mut state = State::new(HWND::default());
+        state.rests_unused = true;
+        let place = |_: HWND| Some(ScreenRect::new(0, 0, 10, 10));
+        for what in [WindowMove::DragStarted, WindowMove::Moved, WindowMove::DragEnded] {
+            assert!(!state.hear(what(HWND(7 as *mut c_void)), Instant::now(), place));
+        }
+        assert_eq!((state.refresh_epoch, state.dragged, state.at_rest_at), (0, None, None));
+    }
 
     #[test]
     fn a_crop_is_looked_at_as_soon_as_its_pace_says() {

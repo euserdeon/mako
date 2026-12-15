@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **The Dock's glass follows a window dragged under it** while it is dragged, not only once it is let go, and shows what is there when the Dock comes back from hiding.
+- **Behind the glass:** what is there is looked at once more after switching apps, so the Dock does not go on showing the app before; light text has no dark halo over dark glass.
 - **The Dock can float further from its edge:** *Settings → Desktop & Dock → Distance from Edge*, on any side, live; maximized windows, the launcher and the volume HUD keep clear of it.
 - **`Alt+Tab`:** drawn with the Dock's own glass and border, larger icons, the app's name under the panel, and a drop of glass that follows the choice. The pointer picks too, once it moves.
 - **Menus, Control Center and Spotlight** are the Dock's glass at any setting.

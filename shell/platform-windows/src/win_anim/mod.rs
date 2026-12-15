@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::window_moves::WindowMoves;
+use crate::window_moves::{WindowMove, WindowMoves};
 use crate::DockLaunchTrace;
 use crate::display_clock::DisplayClock;
 use crate::dock_capture::{CaptureSource, GlassCaptures};
@@ -910,8 +910,10 @@ fn worker_main(
     let _caption = caption::CaptionWatch::start(Arc::clone(&queue), Arc::clone(&wake));
     let _moves = WindowMoves::watch({
         let (queue, wake) = (Arc::clone(&queue), Arc::clone(&wake));
-        move |hwnd| {
-            if let Some(change) = foreground_maximize_change(hwnd) {
+        move |what| {
+            if let WindowMove::Moved(hwnd) = what
+                && let Some(change) = foreground_maximize_change(hwnd)
+            {
                 caption::push(&queue, &wake, WorkerCmd::Heard(change));
             }
         }

@@ -30,9 +30,9 @@ use windows::Win32::UI::Shell::{
     ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EVENT_OBJECT_CREATE,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER,
     GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
@@ -980,6 +980,12 @@ impl Drop for AsyncWindowTracker {
     }
 }
 
+/// How long after a window came forward, opened or closed the glass has what is behind it put
+/// together once more. It keeps the windows in the order it finds them, and the first time that
+/// is while the switch is still under way: an app brought forward over another could stay behind
+/// it in the glass until the next switch.
+const WINDOWS_AT_REST: Duration = Duration::from_millis(600);
+
 fn window_sync_loop(
     shared: &AsyncTrackerShared,
     dock_raw: isize,
@@ -990,12 +996,21 @@ fn window_sync_loop(
     let mut exe_cache: HashMap<(usize, u32), String> = HashMap::with_capacity(64);
     let mut seen: HashSet<(usize, u32)> = HashSet::with_capacity(64);
     let mut last_published: Vec<WindowInfo> = initial_windows;
+    let mut look_again_at: Option<Instant> = None;
 
     loop {
-        // Park at 0.00% CPU until `win_event_proc` or `Drop` signals the kernel event.
+        // Park at 0.00% CPU until `win_event_proc` or `Drop` signals the kernel event, or until
+        // the windows have had the time to come to rest after the last change.
+        let wait = look_again_at.map_or(INFINITE, |at| {
+            at.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
+        });
         // SAFETY: `shared.wake` remains alive for the full lifetime of this thread.
         unsafe {
-            let _ = WaitForSingleObject(shared.wake.handle(), INFINITE);
+            let _ = WaitForSingleObject(shared.wake.handle(), wait);
+        }
+        if look_again_at.is_some_and(|at| Instant::now() >= at) {
+            look_again_at = None;
+            captures.request_visual_refresh();
         }
         let mut flags = HOOK_PENDING_FLAGS.swap(0, Ordering::AcqRel);
         if (flags & FLAG_STOP) != 0 {
@@ -1045,6 +1060,7 @@ fn window_sync_loop(
 
         if (flags & FLAG_VISUAL) != 0 {
             captures.request_visual_refresh();
+            look_again_at = Some(Instant::now() + WINDOWS_AT_REST);
         }
         if (flags & (FLAG_STRUCTURAL | FLAG_TASKBAR)) != 0 {
             taskbar_enforce.enforce_hidden_if_unfocused();
@@ -1082,6 +1098,18 @@ fn window_sync_loop(
     }
 }
 
+/// The WinEvents the tracker hears, as ranges.
+const HEARD: &[(u32, u32)] = &[
+    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+    (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+    (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
+    (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+    (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+    // A cloaked window stays on the screen's books, so nothing else tells of one coming back.
+    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+];
+
 /// RAII guard for out-of-context WinEvent hooks that wake `AsyncWindowTracker` lock-free.
 pub struct WinEventHookGuard {
     hooks: Vec<HWINEVENTHOOK>,
@@ -1097,17 +1125,8 @@ impl WinEventHookGuard {
         HOOK_WAKE_HANDLE.store(tracker.wake_handle_raw(), Ordering::Release);
         HOOK_NOTIFY_HWND.store(notify_hwnd.0 as isize, Ordering::Release);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let ranges: &[(u32, u32)] = &[
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
-            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
-            (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-        ];
-
-        let mut hooks = Vec::with_capacity(ranges.len());
-        for &(min_ev, max_ev) in ranges {
+        let mut hooks = Vec::with_capacity(HEARD.len());
+        for &(min_ev, max_ev) in HEARD {
             // SAFETY: Out-of-context WinEvent hook runs on the current UI message loop thread.
             let h =
                 unsafe { SetWinEventHook(min_ev, max_ev, None, Some(win_event_proc), 0, 0, flags) };
@@ -1512,7 +1531,15 @@ mod tests {
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_MINIMIZESTART,
             EVENT_SYSTEM_MINIMIZEEND,
+            // An app coming forward may be uncloaked only after it has: without a rebuild the
+            // glass goes on showing the one that was in front.
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
         ] {
+            assert!(
+                HEARD.iter().any(|&(first, last)| (first..=last).contains(&event)),
+                "event {event:#x} is never heard"
+            );
             assert_ne!(event_flags(event) & FLAG_VISUAL, 0, "event {event:#x}");
             assert_ne!(event_flags(event) & FLAG_STRUCTURAL, 0, "event {event:#x}");
         }
