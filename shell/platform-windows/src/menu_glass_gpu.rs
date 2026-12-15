@@ -371,14 +371,7 @@ impl MenuMaterial {
     pub(crate) fn with_text(mut self, text: GlassText, theme: &DockTheme) -> Self {
         self.material[3] = text.shade;
         let in_pieces = self.tiles_info[0] > 0.0;
-        let (reach, least) = if self.turn_fx[1] > 0.0 {
-            // A little more than the Dock's: lines of small text lie on it.
-            (SHEET, 0.25)
-        } else if in_pieces {
-            (TILES, 0.0)
-        } else {
-            (MENU, 0.55)
-        };
+        let (reach, least) = if in_pieces { (TILES, 0.0) } else { (MENU, 0.55) };
         self.dock_light[3] = reach.kept(theme);
         let blur = theme.sheet_blur_dips(least + (1.0 - least) * text.busy);
         self.material[2] = self.material[2].max(DockTheme::frost_of(blur));
@@ -391,13 +384,6 @@ impl MenuMaterial {
     pub(crate) fn with_shade(mut self, shade: f32) -> Self {
         self.material[3] = shade;
         self.fuse_fx[3] = shade;
-        self
-    }
-
-    /// It is the Dock's own glass (`as_dock`), as the launcher's is: its tint, and its blur until
-    /// there is much to see behind. Goes before `with_text`.
-    pub(crate) fn with_docks_glass(mut self, as_dock: bool) -> Self {
-        self.turn_fx[1] = f32::from(u8::from(as_dock));
         self
     }
 
@@ -459,7 +445,7 @@ impl MenuMaterial {
         self.aside = [0.0, r, g, b];
         self.views = [face.view[0], face.view[1], face.going_view[0], face.going_view[1]];
         self.going = [face.going[0], face.going[1], face.going_fades[0], face.going_fades[1]];
-        self.turn_fx = [face.edge, 0.0, 0.0, 0.0];
+        self.turn_fx = [face.edge, 0.0, SHEET.kept(theme), 0.0];
         self.glow = face.glow;
         self.page = face.page;
         self.tip = face.tip;
@@ -1556,7 +1542,7 @@ pub(crate) mod tests {
     fn beside_a_square(gpu: &HeadlessMenuGpu, desktop: &[u32], light: bool, square: Option<bool>) -> Vec<i32> {
         let size = (240u32, 200u32);
         let body = GlassShape::rounded(Vec2::new(120.0, 100.0), Vec2::new(100.0, 80.0), 20.0, 4.0);
-        let theme = DockTheme::light();
+        let theme = DockTheme::light().with_tint_level(Some(0.0));
         let palette = MenuPalette::for_dock_theme(&theme);
         let tile = |center, half_size| GlassTile { center, half_size, radius: 8.0, lift: 0.0 };
         let fuse = GlassFuse {
@@ -1619,6 +1605,7 @@ pub(crate) mod tests {
         let body = GlassShape::rounded(Vec2::new(120.0, 100.0), Vec2::new(100.0, 80.0), 20.0, 4.0);
         let empty = vec![0u32; (size.0 * size.1) as usize];
         let theme = DockTheme::light();
+        let theme = theme.with_tint_level(Some(0.0));
         for shade in [0xFF40_4040u32, 0xFF80_8080, 0xFFE0_E0E0] {
             let desktop = vec![shade; empty.len()];
             let steps: Vec<i32> = (0..=10)
@@ -1627,7 +1614,6 @@ pub(crate) mod tests {
                         body, [0.0; 4], [1.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 2], 1.0, &theme,
                         &MenuPalette::for_dock_theme(&theme),
                     )
-                    .with_docks_glass(true)
                     .with_text(GlassText::of_theme(&theme), &theme)
                     .with_shade(step as f32 / 10.0);
                     let out = gpu.render(size, &desktop, &empty, material).unwrap();

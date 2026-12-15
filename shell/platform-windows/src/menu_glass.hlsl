@@ -36,7 +36,7 @@ cbuffer MenuGlass : register(b0) {
     float4 going;       // the page turned away from: how far right of its place, its opacity (0: gone), how far what is scrolled fades at the top and the bottom of it
     float4 tip;         // a name shown over the page, which does not turn with it: left, top, right, bottom
     float4 aside;       // unused, the colour of the dyed cards
-    float4 turn_fx;     // how far pages fade out at the sides of their place as they slide past them (px), 1: the Dock's own glass
+    float4 turn_fx;     // how far pages fade out at the sides of their place as they slide past them (px), unused, how much of the launcher's glass is its theme's own (0..1)
     float4 cards[32];   // per raised card: centre.xy, half-size.xy
     float4 card_fx[32]; // its corner radius, lift (0..1), whether it stays (0), turns with the page (1) or is cut where its view ends too (2), or goes with the page turned away from (3, 4); how much of the dye it has (0..1)
 };
@@ -576,6 +576,7 @@ float text_ink(Texture2D<float4> picture, float2 at, bool light_text) {
 // not a card, so its edges have something to stand out from: the lists inside the windows are the
 // same (`draw_open_list`). Control Center's pieces are thinner (`TILES_FLOOR`).
 static const float3 MENU_FLOOR = float3(0.77, 0.21, 0.85);
+static const float3 SHEET_FLOOR = float3(0.75, 0.23, 1.05);
 static const float3 TILES_FLOOR = float3(0.58, 0.28, 1.0);
 float3 within_reach(float3 color, bool light_text, float3 floor_of) {
     float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
@@ -604,8 +605,7 @@ float3 for_text(float3 color, bool dark, float light_text, float3 floor_of) {
     return lerp(color, helped, help);
 }
 
-// The launcher's and Spotlight's, which are the Dock's own glass: their text follows what is behind
-// (`glass_ink.rs`), and only where that goes against it, and by so much, is the glass brought nearer.
+// Glass brought a little nearer to its text, only where what is behind goes against that.
 // `light_text`: 1 under light text, 0 under dark, and between the two as one turns into the other.
 float3 for_ink(float3 color, float light_text) {
     // What is lighter behind stays lighter: a help that came and went would leave rings around it.
@@ -615,6 +615,13 @@ float3 for_ink(float3 color, float light_text) {
     float2 bend = sqrt(off * off + 0.003) * float2(1.0, -1.0);
     float2 held = 0.5 * (luma + edge + bend);
     return saturate(color + (lerp(held.x, held.y, light_text) - luma) * 0.85);
+}
+
+// The launcher's: a menu's glass, a little clearer. Light in the light theme and dark in the dark one
+// as far as the tone asks for (`turn_fx.z`); with less of it the glass is clear, and what is still
+// against its text is helped.
+float3 for_sheet(float3 color, bool dark, float light_text) {
+    return for_ink(lerp(color, within_reach(color, dark, SHEET_FLOOR), turn_fx.z), light_text);
 }
 
 // How light what is behind is around `p`: far and wide, so that no shape of it is left.
@@ -856,7 +863,11 @@ float4 launcher_pixel(float2 p) {
         // What is seen through it, before anything is done for the text.
         float3 clear_here = lit;
         if (own > 0.0) {
-            lit = lerp(lit, for_ink(lit, light_text), own);
+            float3 through = for_sheet(lit, dark, light_text);
+            // Light falls on it from above.
+            float down = saturate((p.y - body.y) / max(body.w * 2.0, 1.0) + 0.5);
+            through = lerp(through, 1.0, (1.0 - down) * (1.0 - down) * 0.04);
+            lit = lerp(lit, through, own);
         }
         glass.rgb = edge_light(lit, normal, depth, dock_light.x, 0.0) * glass.a;
         // Its edge splits the light: cool where it comes from, warm across.
@@ -932,7 +943,7 @@ float4 launcher_pixel(float2 p) {
                 float much = near_ink * 0.80 * (1.0 - 0.35 * max(lens, tab)) * (1.0 - frost_here) * (1.0 - dyed);
                 // Only what differs from its surroundings goes, so even glass stays as it is.
                 glass.rgb = saturate(glass.rgb + much * glass.a
-                    * (for_ink(even, light_text) - for_ink(clear_here, light_text)));
+                    * (for_sheet(even, dark, light_text) - for_sheet(clear_here, dark, light_text)));
             }
         }
         if (frost_here > 0.0) {
@@ -1033,8 +1044,6 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
         float3 color = lerp(tint.rgb, fallback_card, standard_menu);
         float tint_delta = tint.a - (dark ? 0.07 : 0.08);
         float opacity = saturate(lerp(dark ? 0.67 : 0.58, dark ? 0.88 : 0.92, standard_menu) + tint_delta * 0.55);
-        // Spotlight's is the Dock's own glass, as the launcher's is.
-        bool as_dock = turn_fx.y > 0.5;
         if (sampling.w > 0.0) {
             opacity = 1.0;
             // Smoothly scale optical ray travel with local droplet thickness so small pearls and
@@ -1048,7 +1057,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // Gaussian-weighted frosted blur (a spiral of taps, so nothing behind lines up with
             // them), as wide at its edge as anywhere, tightening smoothly toward the Dock's crystal clarity as the droplet emerges or re-absorbs.
             float base_blur = lerp(dark ? 2.8 : 3.8, dark ? 3.8 : 4.6, standard_menu);
-            float blur = as_dock ? dock_pill.z : base_blur * dpi * lerp(0.45, 1.0, frost_mix) * geometry.z;
+            float blur = base_blur * dpi * lerp(0.45, 1.0, frost_mix) * geometry.z;
             // Control Center's modules are thicker glass than a menu: more frost behind their
             // labels, as macOS draws them.
             blur *= tiles_info.x > 0.5 ? 1.7 : 1.0;
@@ -1102,8 +1111,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
             // leaves the Dock, evenly to its edge: left darker there, the glass would have a dark
             // frame.
             float3 floor_of = tiles_info.x > 0.5 ? TILES_FLOOR : MENU_FLOOR;
-            color = as_dock ? for_ink(color, material.w)
-                            : lerp(color, for_text(color, dark, material.w, floor_of), frost_mix);
+            color = lerp(color, for_text(color, dark, material.w, floor_of), frost_mix);
         }
 
         if (tile_dye > 0.0) {

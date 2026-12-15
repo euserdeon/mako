@@ -926,10 +926,10 @@ fn the_playing_card_takes_the_colour_of_its_cover() {
     assert_eq!(cards, 1);
 }
 
-/// The launcher is the Dock's own glass: whatever the tone and the colour chosen for that, both look
-/// the same over the same desktop, and what is behind shows through both.
+/// The launcher is light glass in the light theme and dark in the dark one over anything, as a menu
+/// is, so its text never changes colour; and what is behind it still shows.
 #[test]
-fn the_launcher_is_tinted_as_the_dock_is() {
+fn light_glass_is_never_dark_nor_dark_glass_light() {
     let Ok(gpu) = HeadlessMenuGpu::new() else { return };
     let size = (900, 700);
     let blank = vec![0u32; (size.0 * size.1) as usize];
@@ -941,37 +941,29 @@ fn the_launcher_is_tinted_as_the_dock_is() {
         side: DockSide::Bottom,
     };
     let mut glass = super::pour([60.0, 40.0, 780.0, 560.0], dock, 1.0, 1.0);
-    for own in [DockTheme::light(), DockTheme::dark()] {
-        for tint_color in [shell_core::AccentColor::Multicolor, shell_core::AccentColor::Pink] {
-            for tone in [0.02, own.mode.default_tint_level(), 0.30] {
-                let mut theme = own.clone().with_tint_level(Some(tone));
-                theme.glass.tint_color = tint_color;
-                let looks = [0xFF10_1010, 0xFF14_2850, 0xFFFF_D8B0, 0xFFFF_FFFF].map(|color| {
-                    let desktop = vec![color; blank.len()];
-                    let area = [60.0, 40.0, 780.0, 560.0];
-                    let (ink, _) = behind_in(&desktop, size, area, &theme, crate::glass_ink::SHEET);
-                    glass.fuse.light_text = ink.light_text;
-                    let none = Pouring::default();
-                    let face = GlassFace { shown: 1.0, ..GlassFace::default() };
-                    let out = scene(
-                        &gpu, size, &desktop, &theme, dock, glass, Some(&face), &none, (&blank, None), 1.0,
-                    );
-                    let at = |x: u32, y: u32| {
-                        let px = out[(y * size.0 + x) as usize];
-                        [16, 8, 0].map(|shift| ((px >> shift) & 255) as f32 / 255.0)
-                    };
-                    // Past the last of its icons.
-                    let (launcher, dock) = (at(450, 300), at(710, 651));
-                    let told = format!("{:?} {tint_color:?} {tone} {color:08X}: {launcher:?} {dock:?}", theme.mode);
-                    // Between the light and the dark neither text reads well: it helps a little there.
-                    let middle = (0.34..0.64).contains(&(0.21 * dock[0] + 0.72 * dock[1] + 0.07 * dock[2]));
-                    let most = if middle { 0.13 } else { 0.05 };
-                    let near = launcher.iter().zip(dock).all(|(a, b)| (a - b).abs() < most);
-                    assert!(near, "{told}");
-                    launcher[1]
-                });
-                assert!(looks[3] - looks[0] > 0.3, "as good as opaque: {tone} {looks:?}");
-            }
+    for (theme, light_text) in [(DockTheme::light(), false), (DockTheme::dark(), true)] {
+        glass.fuse.light_text = light_text;
+        for blur in [0.0, 1.0] {
+            let face = GlassFace {
+                frost: blur,
+                blur: 12.0,
+                shown: 1.0,
+                ..GlassFace::default()
+            };
+            let looks = [0xFF00_0000, 0xFF14_2850, 0xFF80_8080, 0xFFFF_B060, 0xFFFF_FFFF].map(|color| {
+                let desktop = vec![color; blank.len()];
+                let none = Pouring::default();
+                let out = scene(
+                    &gpu, size, &desktop, &theme, dock, glass, Some(&face), &none, (&blank, None), 1.0,
+                );
+                let px = out[(300 * size.0 + 450) as usize];
+                let [r, g, b] = [16, 8, 0].map(|shift| ((px >> shift) & 255) as f32 / 255.0);
+                0.2126 * r + 0.7152 * g + 0.0722 * b
+            });
+            let within = if light_text { 0.0..=0.48 } else { 0.60..=1.0 };
+            assert!(looks.iter().all(|luma| within.contains(luma)), "{light_text} {blur}: {looks:?}");
+            let least = if light_text { 0.2 } else { 0.12 };
+            assert!(looks[4] - looks[0] > least, "as good as opaque: {looks:?}");
         }
     }
 }

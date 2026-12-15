@@ -77,22 +77,16 @@ pub(crate) struct Reach {
     /// Thick glass: a tone a little under the theme's own leaves it nearly as it is, and only the
     /// start of the slider clears it.
     thick: bool,
-    /// The Dock's own glass at any tone, not brought within reach of the theme's text: the text
-    /// follows what is behind it.
-    as_dock: bool,
 }
 
-/// A menu's or a panel's, Control Center's pieces', and the launcher's and Spotlight's.
-pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true, as_dock: false };
-pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false, as_dock: false };
-pub(crate) const SHEET: Reach = Reach { floor: [0.58, 0.28], thick: false, as_dock: true };
+/// A menu's or a panel's, Control Center's pieces', and the launcher's.
+pub(crate) const MENU: Reach = Reach { floor: [0.77, 0.21], thick: true };
+pub(crate) const TILES: Reach = Reach { floor: [0.58, 0.28], thick: false };
+pub(crate) const SHEET: Reach = Reach { floor: [0.75, 0.23], thick: true };
 
 impl Reach {
     /// How much of that light is left at the tone of `theme`, `0..=1`.
     pub(crate) fn kept(self, theme: &DockTheme) -> f32 {
-        if self.as_dock {
-            return 0.0;
-        }
         let kept = theme.tone_kept();
         if self.thick { 1.0 - (1.0 - kept) * (1.0 - kept) } else { kept }
     }
@@ -417,7 +411,7 @@ mod tests {
     #[test]
     fn text_is_the_themes_at_its_own_tone() {
         for theme in [DockTheme::light(), DockTheme::dark()] {
-            for reach in [MENU, TILES] {
+            for reach in [MENU, TILES, SHEET] {
                 for shade in [0.0, 0.2, 0.5, 0.8, 1.0] {
                     for kept in [1.0, 3.0] {
                         let theme = toned(&theme, kept);
@@ -436,19 +430,6 @@ mod tests {
             let theme = toned(&theme, 0.1);
             assert!(ink(&theme, &all(0.06)).light_text);
             assert!(!ink(&theme, &all(1.0)).light_text);
-        }
-    }
-
-    /// The launcher and Spotlight are the Dock's own glass: at any tone, and in either theme, their
-    /// text is light over the dark and dark over the light.
-    #[test]
-    fn text_on_the_docks_own_glass_follows_what_is_behind() {
-        for theme in [DockTheme::light(), DockTheme::dark()] {
-            for kept in [0.0, 1.0] {
-                let theme = toned(&theme, kept);
-                let over = |shade| GlassInk::of_theme(&theme).following(&all(shade), &theme, SHEET).light_text;
-                assert!(over(0.1) && !over(1.0), "{:?} {kept}", theme.mode);
-            }
         }
     }
 

@@ -1070,10 +1070,6 @@ trait GlassPanelController {
     fn glass_face(&self) -> Option<GlassFace> {
         None
     }
-    /// Whether it is the Dock's own glass, as the launcher's is, and not a menu's.
-    fn docks_glass(&self) -> bool {
-        false
-    }
     /// There is no GPU glass to draw it on: what the glass was to show, the panel draws.
     fn without_gpu(&mut self) {}
     /// Whether the content is drawn only inside `glass_body`. A panel whose glass moves it along
@@ -1197,7 +1193,7 @@ impl InkTurn {
 
 /// How the glass of a panel takes on light for its text.
 fn reach_of(panel: &dyn GlassPanelController) -> Reach {
-    if panel.glass_fuse().is_some() || panel.docks_glass() {
+    if panel.glass_fuse().is_some() {
         SHEET
     } else if panel.glass_tiles(&mut [GlassTile::default(); MAX_GLASS_TILES]) > 0 {
         TILES
@@ -1495,7 +1491,7 @@ impl PanelRuntime<'_> {
                     }
                     None => {
                         let text = GlassText { light: self.ink.light_text, shade, busy: self.busy, moving: false };
-                        material.with_docks_glass(self.controller.docks_glass()).with_text(text, &self.theme)
+                        material.with_text(text, &self.theme)
                     }
                 };
                 let _ = shader.present_region(
@@ -6864,10 +6860,6 @@ impl SpotlightPanel {
 }
 
 impl GlassPanelController for SpotlightPanel {
-    fn docks_glass(&self) -> bool {
-        true
-    }
-
     fn supports_scrub(&self) -> bool {
         false
     }
@@ -9809,7 +9801,7 @@ mod tests {
         .with_tile_flow(panel.glass_flow());
         let shade = f32::from(u8::from(ink.light_text));
         let text = GlassText { light: ink.light_text, shade, busy: behind.busy(), moving: false };
-        let material = material.with_docks_glass(panel.docks_glass()).with_text(text, theme);
+        let material = material.with_text(text, theme);
         let material = match panel.glass_dye() {
             Some((index, dye)) => material.with_dye(index, dye),
             None => material,
