@@ -50,7 +50,9 @@ pub mod finder_window;
 mod gdi_dib;
 #[cfg(windows)]
 mod glass_blur;
+#[cfg(windows)]
 mod glass_ink;
+#[cfg(windows)]
 pub mod glass_menu;
 #[cfg(windows)]
 pub mod glass_panels;
@@ -94,6 +96,7 @@ pub mod single_instance;
 pub mod stack_fs;
 #[cfg(windows)]
 mod started_app;
+#[cfg(windows)]
 mod switcher;
 #[cfg(windows)]
 pub mod system_status;
@@ -234,6 +237,7 @@ pub use stack_fs::{
 };
 #[cfg(windows)]
 pub use started_app::started_app;
+#[cfg(windows)]
 pub use switcher::{SwitcherAction, WindowSwitcherService};
 #[cfg(windows)]
 pub use system_status::{
