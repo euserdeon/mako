@@ -92,13 +92,17 @@ impl TagStore {
     }
 
     pub fn load_or_default(path: &Path) -> Self {
-        if !path.exists() {
-            return Self::new();
+        Self::load(path).unwrap_or_default()
+    }
+
+    /// Like `load_or_default`, and says when a file that is there could not be read, so that
+    /// nobody saves an empty one over it.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => Ok(serde_json::from_str(&raw)?),
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(why) => Err(why),
         }
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
@@ -109,10 +113,15 @@ impl TagStore {
             })?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json).map_err(|source| CoreError::ConfigIo {
-            path: path.display().to_string(),
-            source,
-        })
+        // Written beside and then put in place: Finder and the desktop both read it, and must
+        // never find half of it.
+        let beside = path.with_extension(format!("json.{}", std::process::id()));
+        std::fs::write(&beside, json)
+            .and_then(|()| std::fs::rename(&beside, path))
+            .map_err(|source| CoreError::ConfigIo {
+                path: path.display().to_string(),
+                source,
+            })
     }
 
     pub fn tags_for(&self, path: &Path) -> Vec<TagColor> {
