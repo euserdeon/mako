@@ -38,7 +38,6 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
-    RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE,
@@ -58,6 +57,7 @@ use crate::dock_capture::{
 };
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::dock_launch_log::glass_trace;
+pub(crate) use crate::probe_dwm_visual::RoGuard;
 use crate::probe_dwm_visual::{DwmPrivateApi, create_interop_compositor};
 use crate::wallpaper::{
     WallpaperDecodeError, WallpaperFingerprint, current_desktop_bg_bgra,
@@ -176,21 +176,6 @@ impl StartupLatch {
         guard
             .take()
             .unwrap_or_else(|| Err("DWM capture startup missing result".into()))
-    }
-}
-
-pub(crate) struct RoGuard;
-impl RoGuard {
-    pub(crate) fn new() -> windows::core::Result<Self> {
-        // SAFETY: Balanced with `RoUninitialize` in `Drop` on this worker STA.
-        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }?;
-        Ok(Self)
-    }
-}
-impl Drop for RoGuard {
-    fn drop(&mut self) {
-        // SAFETY: Balances `RoInitialize` above.
-        unsafe { RoUninitialize() };
     }
 }
 
@@ -2530,17 +2515,23 @@ mod tests {
         );
     }
 
-    /// Known issue: a second shared-visual capture started in the same process after the first
-    /// was dropped crashes with an access violation. Production starts it once per process.
+    /// Recovery paths (device lost, monitor change) rebuild the capture. Each worker is the only
+    /// COM apartment here, so without `pin_com_runtime` its `RoUninitialize` unloaded the WinRT
+    /// DLLs under windows-rs' cached `GraphicsCaptureItem` factory and the next start faulted.
     #[test]
-    #[ignore = "known crash: DWM visual capture cannot be restarted in one process yet"]
     fn restarting_dwm_visual_capture_in_one_process() {
         let roi = ScreenRect::new(400, 0, 160, 120);
-        let adapter = adapter_for_rect(roi).unwrap();
-        for round in 0..3 {
-            let cap =
-                DockCapture::start_dwm_visual(HWND(std::ptr::null_mut()), &[], adapter.clone())
-                    .unwrap();
+        let Some(adapter) = adapter_for_rect(roi) else {
+            return;
+        };
+        for round in 0..4 {
+            let started =
+                DockCapture::start_dwm_visual(HWND(std::ptr::null_mut()), &[], adapter.clone());
+            let Ok(cap) = started else {
+                // Skip on OS builds without the DWM private ordinals; a restart must never fail.
+                assert_eq!(round, 0, "restart failed: {:?}", started.err());
+                return;
+            };
             cap.request(roi, (160, 120));
             pump(400);
             assert_eq!(
