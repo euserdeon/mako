@@ -46,7 +46,7 @@ mod windows_app {
         displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
         is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
-        resolve_active_app, restore_leftover_taskbar_state, run_probe_dwm_visual,
+        restore_leftover_taskbar_state, run_probe_dwm_visual,
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
         spawn_move_paths_to_trash, spawn_notify_calendar, spawn_notify_finder_language,
@@ -58,7 +58,7 @@ mod windows_app {
     use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
     use shell_core::dock_visibility::NEAR_EDGE_DIPS;
     use shell_core::{
-        ActiveAppInfo, Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
+        Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
         DockHideMode, DockModel, DockPosition, DockSlide, DockTheme, DockThemeMode,
         DockUtilityKind,
         DockVisibility, GlassMode, IconBitmap, InterfaceTheme, Language, MAX_PINNED_TRAY_BAR_ICONS,
@@ -371,8 +371,6 @@ mod windows_app {
         ui: DockUiState,
         scene: DockRenderScene,
         top_bar: TopMenuBarHost,
-        active_app: ActiveAppInfo,
-        last_active_hwnd: Option<WindowId>,
         battery: BatteryStatus,
         network: NetworkStatus,
         now_playing_media: MediaPlaybackState,
@@ -763,8 +761,6 @@ mod windows_app {
                 system_24h: false,
                 monitors: Vec::new(),
                 top_bar: TopMenuBarHost::new(),
-                active_app: ActiveAppInfo::default(),
-                last_active_hwnd: None,
                 battery: BatteryStatus::default(),
                 network: NetworkStatus::default(),
                 now_playing_media: MediaPlaybackState::default(),
@@ -1308,7 +1304,6 @@ mod windows_app {
             if !self.top_bar.is_empty() {
                 self.top_bar.relayout_all(
                     self.resolved_lang(),
-                    &self.active_app,
                     self.battery,
                     &self.menu_bar_cfg,
                     self.replace_taskbar,
@@ -1642,7 +1637,6 @@ mod windows_app {
                 if !self.top_bar.is_empty() {
                     self.top_bar.relayout_all(
                         self.resolved_lang(),
-                        &self.active_app,
                         self.battery,
                         &self.menu_bar_cfg,
                         self.replace_taskbar,
@@ -1653,20 +1647,11 @@ mod windows_app {
             }
         }
 
-        /// Follows the app in front, whose name and menus the top menu bar shows.
-        fn track_active_app(&mut self) {
-            let next = resolve_active_app(&self.windows, self.last_active_hwnd, self.shell_pid);
-            if let Some(h) = next.hwnd {
-                self.last_active_hwnd = Some(h);
-            }
-            if next == self.active_app {
-                return;
-            }
-            self.active_app = next;
-            if !self.top_bar.is_empty() {
+        /// Each top menu bar follows the app in front on its display, whose name and menus it shows.
+        fn track_active_apps(&mut self) {
+            if self.top_bar.track_active_apps(&self.windows, self.shell_pid) {
                 self.top_bar.relayout_all(
                     self.resolved_lang(),
-                    &self.active_app,
                     self.battery,
                     &self.menu_bar_cfg,
                     self.replace_taskbar,
@@ -1745,9 +1730,10 @@ mod windows_app {
                     &self.menu_bar_cfg,
                 );
                 window.schedule_clock_timer(next_ms);
+                self.top_bar
+                    .track_active_apps(&self.windows, self.shell_pid);
                 self.top_bar.relayout_all(
                     self.resolved_lang(),
-                    &self.active_app,
                     self.battery,
                     &self.menu_bar_cfg,
                     self.replace_taskbar,
@@ -1835,7 +1821,6 @@ mod windows_app {
             window.schedule_clock_timer(next_ms);
             self.top_bar.relayout_all(
                 self.resolved_lang(),
-                &self.active_app,
                 self.battery,
                 &self.menu_bar_cfg,
                 self.replace_taskbar,
@@ -4108,7 +4093,7 @@ mod windows_app {
                             other.tell(DockNote::Windows(Arc::clone(&windows)));
                         }
                         self.windows = windows;
-                        self.track_active_app();
+                        self.track_active_apps();
                         if self.refresh_windows() {
                             if self.ui.is_animating() {
                                 self.wake_animation(window);
@@ -4143,6 +4128,8 @@ mod windows_app {
                             self.wake_bar_animation(window);
                         }
                     }
+                    // It may be on another display now.
+                    self.track_active_apps();
                     self.update_top_bar_window_context(window);
                 }
                 DockWindowEvent::ClockMinuteTick => {
@@ -4156,7 +4143,6 @@ mod windows_app {
                         if changed {
                             self.top_bar.relayout_all(
                                 self.resolved_lang(),
-                                &self.active_app,
                                 self.battery,
                                 &self.menu_bar_cfg,
                                 self.replace_taskbar,
@@ -4187,7 +4173,6 @@ mod windows_app {
                         if changed {
                             self.top_bar.relayout_all(
                                 self.resolved_lang(),
-                                &self.active_app,
                                 self.battery,
                                 &self.menu_bar_cfg,
                                 self.replace_taskbar,
@@ -4432,7 +4417,6 @@ mod windows_app {
                             if changed {
                                 self.top_bar.relayout_all(
                                     self.resolved_lang(),
-                                    &self.active_app,
                                     self.battery,
                                     &self.menu_bar_cfg,
                                     self.replace_taskbar,
@@ -4454,7 +4438,6 @@ mod windows_app {
                         if self.top_bar.set_now_playing(pill) && !self.top_bar.is_empty() {
                             self.top_bar.relayout_all(
                                 self.resolved_lang(),
-                                &self.active_app,
                                 self.battery,
                                 &self.menu_bar_cfg,
                                 self.replace_taskbar,
@@ -4700,11 +4683,11 @@ mod windows_app {
                     item_id,
                     secondary_click,
                 } => {
-                    let (monitor, scrub_targets) = self
+                    let (monitor, scrub_targets, active_app) = self
                         .top_bar
                         .bars
                         .get(monitor_idx)
-                        .map(|b| (b.monitor, b.scrub_targets()))?;
+                        .map(|b| (b.monitor, b.scrub_targets(), b.active_app.clone()))?;
                     // Kick only the targeted background refresh relevant to the clicked item.
                     let scope = refresh_scope_for_item(item_id);
                     if scope.network_scan {
@@ -4729,7 +4712,7 @@ mod windows_app {
                         lang,
                         use_24h,
                         gpu_active: window.has_gpu_glass(),
-                        active_app: self.active_app.clone(),
+                        active_app,
                         all_windows: self.windows.as_ref().clone(),
                         shell_pid: self.shell_pid,
                         pinned_apps: self.model.pinned().to_vec(),
@@ -4849,8 +4832,6 @@ mod windows_app {
         let initial_windows = tracker.list_windows().unwrap_or_default();
         model.sync_windows(&initial_windows, shell_pid);
         let windows = Arc::new(initial_windows.clone());
-        let active_app = resolve_active_app(&initial_windows, None, shell_pid);
-        let last_active_hwnd = active_app.hwnd;
         let battery = query_battery_status_fast(PowerMode::Balanced);
         let network = NetworkStatus::default();
 
@@ -5038,8 +5019,6 @@ mod windows_app {
         app.system_lang = system_lang;
         app.system_24h = system_24h;
         app.monitors = monitors;
-        app.active_app = active_app;
-        app.last_active_hwnd = last_active_hwnd;
         app.battery = battery;
         app.network = network;
         app.status_worker = Some(status_worker);

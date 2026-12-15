@@ -226,7 +226,7 @@ pub use switcher::{SwitcherAction, WindowSwitcherService};
 pub use system_status::{
     MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,
     open_shell_target, probe_monitors_window_context, query_battery_status,
-    query_battery_status_fast, query_network_status, resolve_active_app,
+    query_battery_status_fast, query_network_status,
 };
 #[cfg(windows)]
 pub use system_tray::{

@@ -1696,53 +1696,101 @@ pub fn probe_monitors_window_context(
     out
 }
 
-/// Resolves the currently active application shown in the top menu bar, remembering the last
-/// non-Mako window when Mako's own menu bar or popup temporarily receives interaction.
-pub fn resolve_active_app(
+/// Whether the desktop itself is what has the focus.
+fn desktop_is_focused() -> bool {
+    // SAFETY: Read-only queries of the foreground window, into a stack buffer.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class).max(0) as usize;
+        matches!(String::from_utf16_lossy(&class[..len]).as_str(), "Progman" | "WorkerW")
+    }
+}
+
+/// The window in front for each bar, told from the windows open on its display, front to back:
+/// the one with the focus, else the one that had it there last (the focus is on another display
+/// or on Mako's own menus), else the frontmost. `None` where the display shows the desktop.
+fn front_windows(
+    open: &[(WindowId, bool, usize)],
+    desktop: Option<usize>,
+    last: &[Option<WindowId>],
+) -> Vec<Option<WindowId>> {
+    last.iter()
+        .enumerate()
+        .map(|(bar, last)| {
+            if desktop == Some(bar) {
+                return None;
+            }
+            let here = || open.iter().filter(move |(_, _, on)| *on == bar);
+            here()
+                .find(|(_, focused, _)| *focused)
+                .or_else(|| here().find(|(id, _, _)| Some(*id) == *last))
+                .or_else(|| here().next())
+                .map(|(id, _, _)| *id)
+        })
+        .collect()
+}
+
+/// The bar a display's windows belong to: its own, or the primary one for a display without.
+fn bar_of_display(monitors: &[MonitorEntry], hmon_raw: isize) -> usize {
+    monitors
+        .iter()
+        .position(|monitor| monitor.hmon_raw == hmon_raw)
+        .or_else(|| monitors.iter().position(|monitor| monitor.is_primary))
+        .unwrap_or(0)
+}
+
+/// The app each menu bar shows: the one in front on its own display. `monitors` are the bars'
+/// displays, `last` the window each showed last, and `desktop_on` the display the desktop got
+/// the focus on (`None` while it does not have it).
+pub fn resolve_active_apps(
     windows: &[WindowInfo],
-    last_known_hwnd: Option<WindowId>,
+    monitors: &[MonitorEntry],
+    last: &[Option<WindowId>],
+    desktop_on: &mut Option<isize>,
     shell_pid: u32,
-) -> ActiveAppInfo {
+) -> Vec<(Option<WindowId>, ActiveAppInfo)> {
     let eligible: Vec<&WindowInfo> = windows
         .iter()
         .filter(|w| should_show_in_dock(w, shell_pid))
         .collect();
-
-    // Check if desktop (`Progman` / `WorkerW`) is explicitly foreground right now.
-    let fg = unsafe { GetForegroundWindow() };
-    let mut fg_is_shell_or_own = false;
-    if !fg.is_invalid() {
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
-        if pid == shell_pid {
-            fg_is_shell_or_own = true;
-        } else {
-            let mut cls_buf = [0u16; 64];
-            let len = unsafe { GetClassNameW(fg, &mut cls_buf) }.max(0) as usize;
-            let cls = String::from_utf16_lossy(&cls_buf[..len]);
-            if matches!(cls.as_str(), "Progman" | "WorkerW") {
-                return build_finder_active_info(&eligible);
-            }
-        }
-    }
-
-    // Prefer currently focused eligible window; if our own shell is focused, retain `last_known_hwnd`.
-    let focused_win = eligible
-        .iter()
-        .copied()
-        .find(|w| w.is_focused)
-        .or_else(|| {
-            if fg_is_shell_or_own {
-                last_known_hwnd.and_then(|id| eligible.iter().copied().find(|w| w.id == id))
-            } else {
-                None
-            }
-        });
-
-    let Some(win) = focused_win else {
-        return build_finder_active_info(&eligible);
+    // SAFETY: Plain lookups; a window that is gone gives the nearest display.
+    let display_of = |id: WindowId| unsafe {
+        MonitorFromWindow(HWND(id.0 as usize as *mut c_void), MONITOR_DEFAULTTONEAREST).0 as isize
     };
+    let open: Vec<(WindowId, bool, usize)> = eligible
+        .iter()
+        .filter(|w| !w.is_minimized)
+        .map(|w| (w.id, w.is_focused, bar_of_display(monitors, display_of(w.id))))
+        .collect();
+    if desktop_is_focused() {
+        // The desktop is one window across the displays: the one it was clicked on tells.
+        if desktop_on.is_none() {
+            let pointed = crate::dpi::pointer_monitor(monitors);
+            *desktop_on = Some(pointed.map_or(0, |monitor| monitor.hmon_raw));
+        }
+    } else {
+        *desktop_on = None;
+    }
+    let desktop = desktop_on.map(|hmon| bar_of_display(monitors, hmon));
+    front_windows(&open, desktop, last)
+        .into_iter()
+        .map(|front| {
+            let info = front
+                .and_then(|id| eligible.iter().find(|w| w.id == id))
+                .map_or_else(
+                    || build_finder_active_info(&eligible),
+                    |win| build_active_info(win, &eligible),
+                );
+            (front, info)
+        })
+        .collect()
+}
 
+fn build_active_info(win: &WindowInfo, eligible: &[&WindowInfo]) -> ActiveAppInfo {
     let app_id = if !win.app_id.trim().is_empty() {
         win.app_id.to_ascii_lowercase()
     } else {
@@ -2838,5 +2886,54 @@ mod context_probe_tests {
                 "expected {app:?} not to be ignored"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_bar_follows_the_window_in_front_on_its_own_display() {
+        let [claude, editor, browser] = [1, 2, 3].map(WindowId);
+        // Claude and the editor on display 0, the browser on display 1.
+        let open = [(claude, true, 0), (browser, false, 1), (editor, false, 0)];
+        let last = front_windows(&open, None, &[None, None]);
+        assert_eq!(last, [Some(claude), Some(browser)]);
+
+        // Claude minimized: Windows gives the focus to the browser, on the other display.
+        let open = [(browser, true, 1), (editor, false, 0)];
+        assert_eq!(front_windows(&open, None, &last), [Some(editor), Some(browser)]);
+
+        // Nothing else open there: its bar is the desktop's, and the other keeps its own app.
+        let open = [(browser, true, 1)];
+        assert_eq!(front_windows(&open, None, &last), [None, Some(browser)]);
+    }
+
+    #[test]
+    fn a_bar_keeps_its_app_while_the_focus_is_elsewhere() {
+        let [video, editor, browser] = [1, 2, 3].map(WindowId);
+        // A window always on top is frontmost, but the editor is the one last used there.
+        let open = [(video, false, 0), (browser, true, 1), (editor, false, 0)];
+        let last = [Some(editor), None];
+        assert_eq!(front_windows(&open, None, &last), [Some(editor), Some(browser)]);
+        // The focus on one of Mako's menus changes neither.
+        let open = open.map(|(id, _, bar)| (id, false, bar));
+        let last = [Some(editor), Some(browser)];
+        assert_eq!(front_windows(&open, None, &last), last);
+        // The desktop clicked on one display is that display's alone.
+        assert_eq!(front_windows(&open, Some(1), &last), [Some(editor), None]);
+    }
+
+    #[test]
+    fn a_display_without_a_bar_is_followed_by_the_primary_one() {
+        let monitor = |hmon_raw, is_primary| MonitorEntry {
+            metrics: Default::default(),
+            is_primary,
+            hmon_raw,
+        };
+        let both = [monitor(7, false), monitor(5, true)];
+        assert_eq!([7, 5, 9].map(|hmon| bar_of_display(&both, hmon)), [0, 1, 1]);
+        assert_eq!([7, 5].map(|hmon| bar_of_display(&both[1..], hmon)), [0, 0]);
     }
 }
