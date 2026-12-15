@@ -1,5 +1,5 @@
 //! High-DPI analytical SDF & supersampled vector icons for the Mako top menu bar,
-//! including the bespoke minimalist monochrome Mako Shark silhouette, Battery, Wi-Fi/Ethernet,
+//! with Mako's own mark and logo, Battery, Wi-Fi/Ethernet,
 //! Search Loupe, Control Center stacked toggles, and Control Center panel glyphs.
 
 use shell_core::{BatteryStatus, IconBitmap, NetworkKind};
@@ -93,122 +93,71 @@ fn cov_from_sd(d: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Bespoke Minimalist Monochrome Mako Shark Silhouette (4x4 supersampled)
+// 1. Mako's own eyes and logo
 // ---------------------------------------------------------------------------
 
-/// Normalized `[0..1] x [0..1]` sleek shortfin Mako shark profile silhouette polygon.
-/// Facing right with streamlined pointed snout, iconic tall swept dorsal fin, pectoral fin,
-/// and powerful crescent lunate tail fin — balanced to read like a crisp monochrome emblem
-/// at 14–16 DIP height on the left edge of the menu bar.
-const MAKO_SHARK_POLY: &[(f32, f32)] = &[
-    // Pointed streamlined snout tip (right)
-    (0.98, 0.49),
-    // Upper snout & forehead curve
-    (0.91, 0.43),
-    (0.81, 0.39),
-    (0.69, 0.37),
-    // Tall swept Mako dorsal fin (rising back and curving to a sharp tip)
-    (0.61, 0.34),
-    (0.51, 0.14),
-    (0.45, 0.11),
-    (0.49, 0.27),
-    (0.47, 0.36),
-    // Streamlined dorsal ridge to tail peduncle
-    (0.35, 0.39),
-    (0.24, 0.43),
-    // Tiny second dorsal accent
-    (0.21, 0.39),
-    (0.18, 0.43),
-    // Upper crescent lunate tail lobe
-    (0.12, 0.33),
-    (0.03, 0.17),
-    (0.01, 0.19),
-    (0.06, 0.38),
-    // Tail notch
-    (0.09, 0.48),
-    // Lower crescent tail lobe
-    (0.05, 0.62),
-    (0.02, 0.76),
-    (0.05, 0.77),
-    (0.14, 0.60),
-    // Ventral taper
-    (0.24, 0.56),
-    (0.36, 0.58),
-    // Swept Mako pectoral fin (angled downward & back)
-    (0.46, 0.60),
-    (0.39, 0.84),
-    (0.45, 0.86),
-    (0.58, 0.68),
-    (0.66, 0.61),
-    // Lower jaw & sleek chin curve back to snout
-    (0.78, 0.58),
-    (0.89, 0.55),
-];
+/// How many pixels the logos are across.
+const BRAND_PX: usize = 128;
+/// `assets/brand/mako-glass-padrao.svg` and `mako-glass-escuro.svg`, premultiplied BGRA.
+const LOGO: &[u8; BRAND_PX * BRAND_PX * 4] = include_bytes!("brand/logo.bgra");
+const LOGO_DARK: &[u8; BRAND_PX * BRAND_PX * 4] = include_bytes!("brand/logo-dark.bgra");
 
-fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        let crosses = (yi > y) != (yj > y);
-        if crosses {
-            let x_int = (xj - xi) * (y - yi) / (yj - yi) + xi;
-            if x < x_int {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
+/// Mako's logo, for a light theme or a dark one.
+pub fn mako_logo(dark: bool) -> IconBitmap {
+    let bytes = if dark { LOGO_DARK } else { LOGO };
+    let pixels = bytes.as_chunks::<4>().0.iter();
+    IconBitmap::new(
+        BRAND_PX as u32,
+        BRAND_PX as u32,
+        pixels.map(|px| u32::from_le_bytes(*px)).collect(),
+    )
 }
 
-/// Draws the crisp monochrome Mako Shark silhouette centered inside `(x, y, w, h)`.
+/// Mako's eyes are this much lower than they are wide.
+pub const EYES_TALL: f32 = 14.0 / 40.6;
+
+/// Draws Mako's two eyes in one colour, `wide` pixels across from `(x, y)`: one open and one that
+/// winks, where the logo has them (`assets/brand/mako-barra-branco.svg`, in its units).
 #[allow(clippy::too_many_arguments)]
-pub fn draw_mako_shark_icon(
+pub fn draw_mako_eyes(
     buf: &mut [u32],
     bw: usize,
     bh: usize,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    (x, y): (f32, f32),
+    wide: f32,
     rgb: (u8, u8, u8),
     alpha_scale: f32,
     shadow_alpha: f32,
 ) {
-    let min_x = (x.floor() as i32 - 1).max(0);
-    let max_x = ((x + w).ceil() as i32 + 1).min(bw as i32 - 1);
-    let min_y = (y.floor() as i32 - 1).max(0);
-    let max_y = ((y + h).ceil() as i32 + 2).min(bh as i32 - 1);
-    let inv_w = 1.0 / w.max(1.0);
-    let inv_h = 1.0 / h.max(1.0);
-
-    // 4x4 stratified supersampling gives silky razor-sharp curves at every DPI.
-    const OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
-    for py in min_y..=max_y {
-        for px in min_x..=max_x {
-            let mut hits = 0u32;
-            for &oy in &OFFSETS {
-                let ny = (py as f32 + oy - y) * inv_h;
-                if !(0.0..=1.0).contains(&ny) {
-                    continue;
-                }
-                for &ox in &OFFSETS {
-                    let nx = (px as f32 + ox - x) * inv_w;
-                    if (0.0..=1.0).contains(&nx) && point_in_polygon(nx, ny, MAKO_SHARK_POLY) {
-                        hits += 1;
-                    }
-                }
+    // The logo's own place and size for them there.
+    const LEFT: f32 = 31.0;
+    const TOP: f32 = 31.7;
+    let unit = wide / 40.6;
+    let away = |u: f32, v: f32| {
+        let open = (u - 38.0).hypot(v - 38.7) - 7.0;
+        // An arch with round ends: part of a circle, or the end it is nearest to.
+        let (du, dv) = ((u - 62.0).abs(), v - 42.2);
+        let arch = if dv < 0.0 && du <= -dv * 1.89 {
+            (du.hypot(dv) - 7.9).abs()
+        } else {
+            (du - 7.0).hypot(v - 38.5)
+        };
+        open.min(arch - 2.5)
+    };
+    let (x0, y0) = (x.floor() as i32 - 1, y.floor() as i32 - 1);
+    let (x1, y1) = ((x + wide).ceil() as i32 + 1, (y + wide * EYES_TALL).ceil() as i32 + 1);
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let u = (px as f32 + 0.5 - x) / unit + LEFT;
+            let v = (py as f32 + 0.5 - y) / unit + TOP;
+            let cov = cov_from_sd(away(u, v) * unit);
+            if cov <= 0.002 {
+                continue;
             }
-            if hits > 0 {
-                let cov = hits as f32 / 16.0;
-                if shadow_alpha > 0.01 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
-                }
-                plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha_scale);
+            if shadow_alpha > 0.01 {
+                plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
             }
+            plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha_scale);
         }
     }
 }
@@ -980,6 +929,34 @@ pub fn draw_now_playing_icon(
 mod tests {
     use super::*;
 
+    /// The menu bar's eyes at 100 %, 150 % and 200 %, light on dark and dark on light:
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows eyes_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn eyes_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR") else { return };
+        let (w, h) = (220usize, 112usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for (row, (paper, ink)) in [(0x20_3A6E_u32, (255, 255, 255)), (0xE4_EAF2, (18, 22, 28))].into_iter().enumerate() {
+            let mut buf = vec![0u32; w * h];
+            let mut x = 12.0;
+            for s in [1.0f32, 1.5, 2.0] {
+                let y = row as f32 * 56.0 + 28.0 - 21.0 * s * EYES_TALL * 0.5;
+                draw_mako_eyes(&mut buf, w, h, (x, y.round()), 21.0 * s, ink, 0.98, 0.0);
+                x += 21.0 * s + 24.0;
+            }
+            for i in row * 56 * w..(row + 1) * 56 * w {
+                let a = (buf[i] >> 24) as f32 / 255.0;
+                for (c, shift) in [16, 8, 0].into_iter().enumerate() {
+                    let under = ((paper >> shift) & 0xFF) as f32 * (1.0 - a);
+                    rgb[i * 3 + c] = (under + ((buf[i] >> shift) & 0xFF) as f32) as u8;
+                }
+            }
+        }
+        let path = std::path::Path::new(&dir).join("eyes.png");
+        std::fs::write(path, crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
+    }
+
     #[test]
     fn top_bar_vector_icons_rasterize_cleanly_across_dpis() {
         for scale in [1.0f32, 1.5, 2.0] {
@@ -987,19 +964,17 @@ mod tests {
             let bh = (40.0 * scale) as usize;
             let mut buf = vec![0u32; bw * bh];
 
-            draw_mako_shark_icon(
-                &mut buf,
-                bw,
-                bh,
-                8.0 * scale,
-                6.0 * scale,
-                18.0 * scale,
-                15.0 * scale,
-                (255, 255, 255),
-                1.0,
-                0.25,
-            );
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "shark icon empty at {scale}x");
+            let (at, wide) = (8.0 * scale, 20.0 * scale);
+            draw_mako_eyes(&mut buf, bw, bh, (at, at), wide, (255, 255, 255), 1.0, 0.0);
+            let there = |u: f32, v: f32| {
+                let (px, py) = (at + (u - 31.0) / 40.6 * wide, at + (v - 31.7) / 40.6 * wide);
+                buf[py as usize * bw + px as usize] >> 24
+            };
+            assert!(there(38.0, 38.7) > 250, "one eye open at {scale}x");
+            assert!(there(62.0, 34.3) > 150, "the other an arch");
+            assert!(there(62.0, 43.0) < 60, "with nothing under it");
+            assert!(there(48.8, 38.7) < 8, "and clear between the two");
+            assert!(buf[(at as usize - 2) * bw..][..bw].iter().all(|&p| p == 0));
 
             buf.fill(0);
             draw_battery_icon(

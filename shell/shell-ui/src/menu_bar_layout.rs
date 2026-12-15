@@ -3,7 +3,7 @@
 //!
 //! Layout design:
 //! - Slim 28 DIP edge-to-edge bar with NO fake camera notch and generous center breathing space.
-//! - Left block: Mako shark emblem, semibold active application name, and regular contextual menus.
+//! - Left block: Mako's eyes, semibold active application name, and regular contextual menus.
 //! - Right block: Battery (auto-hidden when absent), Wi-Fi/Network, Search, Control Center, Clock.
 //! - Smooth `Spring1D` focus pill gliding across hovered/active items, contextual frost transition
 //!   when a window touches below the bar, hysteresis-protected adaptive ink polarity, and smooth
@@ -72,7 +72,7 @@ pub struct MenuBarSlot {
     pub id: TopBarItemId,
     /// Full clickable pill bounds (hover/active capsule draws inside this rect).
     pub rect: RectF,
-    /// Optional text label (empty for pure-icon items like Mako shark, Wi-Fi, Search, Control Center).
+    /// Optional text label (empty for pure-icon items like Mako's eyes, Wi-Fi, Search, Control Center).
     pub label: String,
     /// Whether the label uses semibold emphasis (active application name).
     pub bold: bool,
@@ -269,7 +269,7 @@ impl MenuBarLayout {
             });
             cursor_r -= item_gap;
 
-            let pin_icon_w = (16.0 * s).round();
+            let pin_icon_w = (18.0 * s).round();
             let pin_pad_x = (6.0 * s).round();
             let pin_w = pin_icon_w + pin_pad_x * 2.0;
             let max_pins = pinned_tray_count.min(MAX_PINNED_TRAY_BAR_ICONS);
@@ -298,17 +298,17 @@ impl MenuBarLayout {
         let mut slots: Vec<MenuBarSlot> = Vec::with_capacity(8 + right_slots.len());
         let mut cursor_l = edge_pad;
 
-        // Mako Shark emblem (extreme left)
-        let shark_icon_w = (17.5 * s).round();
-        let shark_w = shark_icon_w + (9.0 * s).round() * 2.0;
+        // Mako's eyes (extreme left)
+        let mark_side = (25.0 * s).round();
+        let mark_w = mark_side + (9.0 * s).round() * 2.0;
         slots.push(MenuBarSlot {
             id: TopBarItemId::Left(TopBarMenuKind::Mako),
-            rect: RectF::new(cursor_l, pill_y, shark_w, pill_h),
+            rect: RectF::new(cursor_l, pill_y, mark_w, pill_h),
             label: String::new(),
             bold: false,
-            icon_width: shark_icon_w,
+            icon_width: mark_side,
         });
-        cursor_l += shark_w + item_gap;
+        cursor_l += mark_w + item_gap;
 
         // Active application name (semibold, gracefully truncated if exceptionally long)
         let max_app_text_w = ((left_limit - cursor_l - text_pad_x * 2.0).min(220.0 * s)).max(44.0 * s);

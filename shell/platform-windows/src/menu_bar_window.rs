@@ -68,7 +68,7 @@ use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
     blend_over, blit_tray_pin_icon, draw_battery_icon, draw_control_center_icon,
-    draw_live_event_icon, draw_live_timer_icon, draw_mako_shark_icon, draw_network_icon,
+    draw_live_event_icon, draw_live_timer_icon, draw_mako_eyes, EYES_TALL, draw_network_icon,
     draw_now_playing_icon, draw_search_icon, draw_tray_icon, plot_ink_pixel, premul_argb,
     sd_rounded_box,
 };
@@ -1221,18 +1221,16 @@ impl MonitorMenuBar {
         for slot in &self.layout.slots {
             match slot.id {
                 TopBarItemId::Left(TopBarMenuKind::Mako) => {
-                    let iw = slot.icon_width;
-                    let ih = (14.5 * s).round();
-                    let ix = slot.rect.center_x() - iw * 0.5;
-                    let iy = cy - ih * 0.5;
-                    draw_mako_shark_icon(
+                    let wide = slot.icon_width;
+                    draw_mako_eyes(
                         &mut self.fg_buf,
                         bw,
                         bh,
-                        ix,
-                        iy,
-                        iw,
-                        ih,
+                        (
+                            (slot.rect.center_x() - wide * 0.5).round(),
+                            (cy - wide * EYES_TALL * 0.5).round(),
+                        ),
+                        wide,
                         ink_rgb,
                         0.98,
                         shadow_alpha,

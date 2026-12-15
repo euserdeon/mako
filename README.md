@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mako-glass-escuro.svg">
+    <img src="assets/brand/mako-glass-padrao.svg" alt="Mako" width="128">
+  </picture>
+</p>
+
 # mako
 
 [![CI](https://github.com/euserdeon/mako/actions/workflows/ci.yml/badge.svg)](https://github.com/euserdeon/mako/actions/workflows/ci.yml)

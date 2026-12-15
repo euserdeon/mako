@@ -71,7 +71,7 @@ use crate::glass_menu::{
 use crate::display_clock::DisplayClock;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
-    blend_over, draw_battery_icon, draw_mako_shark_icon, draw_search_icon, draw_wifi_arcs,
+    blend_over, draw_battery_icon, mako_logo, draw_search_icon, draw_wifi_arcs,
     plot_ink_pixel, premul_argb, sd_rounded_box,
 };
 use crate::menu_bar_window::BarScrubTarget;
@@ -6764,22 +6764,9 @@ impl GlassPanelController for AboutMakoPanel {
         let pad = 20.0 * s;
         let inner_w = 340.0 * s - pad * 2.0;
 
-        // Mako Shark emblem in frosted circular badge
-        let badge_cx = 170.0 * s;
-        let badge_cy = pad + 26.0 * s;
-        c.fill_circle(badge_cx, badge_cy, 26.0 * s, c.accent_rgb(), 0.22);
-        draw_mako_shark_icon(
-            c.buf,
-            c.w,
-            c.h,
-            c.ox + badge_cx - 18.0 * s,
-            c.oy + badge_cy - 14.0 * s,
-            36.0 * s,
-            28.0 * s,
-            c.text_rgb(),
-            0.96,
-            0.0,
-        );
+        let side = 60.0 * s;
+        let logo = UiRect::new(170.0 * s - side * 0.5, pad - 5.0 * s, side, side);
+        c.draw_bitmap_rounded(&mako_logo(c.dark), logo, 0.0);
 
         c.draw_text(
             "Mako Shell",
