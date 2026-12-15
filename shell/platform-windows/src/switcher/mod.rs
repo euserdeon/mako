@@ -488,15 +488,16 @@ impl SwitcherWindow {
             } else {
                 [0.97, 0.982, 0.996, 0.68]
             };
+            let (tint, tone_curve) = MenuPalette::for_dock_theme(theme).plain(theme, tint);
             HostBackdrop::new_menu(
                 hwnd,
                 r,
                 &dxgi,
                 theme.mode,
                 tint,
-                SWITCHER_PLAIN_BLUR,
+                theme.glass.blurred(theme.mode, SWITCHER_PLAIN_BLUR),
                 theme.glass.saturation_boost,
-                MenuPalette::for_dock_theme(theme).tone_curve,
+                tone_curve,
             )
             .ok()
             .map(SwitcherGlass::Plain)

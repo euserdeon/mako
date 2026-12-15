@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER,
     GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, MSG, OBJID_WINDOW, PM_NOREMOVE,
     PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, SendMessageTimeoutW,
     SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, WINEVENT_OUTOFCONTEXT,
@@ -403,17 +403,22 @@ pub fn spawn_notify_finder_language(language: Language) {
 }
 
 /// The appearance the Calendar has not been told yet, and whether a worker is telling it.
-static CALENDAR_NOTE: Mutex<CalendarNote> = Mutex::new(CalendarNote {
-    pending: None,
-    telling: false,
-});
+static CALENDAR_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
 
-struct CalendarNote {
+/// The same for Finder.
+static FINDER_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
+
+struct AppearanceNote {
     pending: Option<Appearance>,
     telling: bool,
 }
 
-impl CalendarNote {
+impl AppearanceNote {
+    const NONE: Self = Self {
+        pending: None,
+        telling: false,
+    };
+
     /// Leaves `appearance` to be told. Returns whether a worker has to be started for it.
     fn leave(&mut self, appearance: Appearance) -> bool {
         self.pending = Some(appearance);
@@ -428,33 +433,53 @@ impl CalendarNote {
     }
 }
 
-fn calendar_note() -> std::sync::MutexGuard<'static, CalendarNote> {
-    CALENDAR_NOTE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Tells an open Calendar window that the appearance changed. With no Calendar running there is
 /// nobody to tell.
-///
-/// A slider dragged in Settings changes the appearance many times a second: one worker tells
-/// them in order and skips to the newest, so the Calendar always ends on the last one.
 pub fn spawn_notify_calendar(appearance: Appearance) {
-    if !calendar_note().leave(appearance) {
+    tell_appearance(
+        &CALENDAR_NOTE,
+        "mako-dock-calendar",
+        appearance,
+        |appearance| {
+            let message = CalendarMessage::AppearanceChanged { appearance };
+            send_calendar_message(&default_calendar_pipe_name(), &message)
+        },
+    );
+}
+
+/// Tells Finder that the appearance changed. With no Finder running there is nobody to tell.
+pub fn spawn_notify_finder(appearance: Appearance) {
+    tell_appearance(&FINDER_NOTE, "mako-dock-ipc-tx", appearance, |appearance| {
+        let message = DockMessage::AppearanceChanged { appearance };
+        send_dock_message(&default_pipe_name(), &message).map(|_| ())
+    });
+}
+
+/// A slider dragged in Settings changes the appearance many times a second: one worker tells
+/// them in order and skips to the newest, so the window told always ends on the last one.
+fn tell_appearance(
+    note: &'static Mutex<AppearanceNote>,
+    worker: &str,
+    appearance: Appearance,
+    send: impl Fn(Appearance) -> Result<(), IpcError> + Send + 'static,
+) {
+    let note = move || {
+        note.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if !note().leave(appearance) {
         return;
     }
     let worker = std::thread::Builder::new()
-        .name("mako-dock-calendar".into())
-        .spawn(|| {
-            let pipe = default_calendar_pipe_name();
+        .name(worker.into())
+        .spawn(move || {
             loop {
-                let Some(appearance) = calendar_note().take() else {
+                let Some(appearance) = note().take() else {
                     return;
                 };
-                let message = CalendarMessage::AppearanceChanged { appearance };
-                // The pipe is busy while the Calendar reads another message: try again shortly.
+                // The pipe is busy while another message is being read: try again shortly.
                 for _ in 0..8 {
-                    match send_calendar_message(&pipe, &message) {
+                    match send(appearance) {
                         Err(IpcError::Io { source, .. })
                             if source.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) =>
                         {
@@ -466,7 +491,7 @@ pub fn spawn_notify_calendar(appearance: Appearance) {
             }
         });
     if worker.is_err() {
-        calendar_note().telling = false;
+        note().telling = false;
     }
 }
 
@@ -480,22 +505,14 @@ pub(crate) const RESTORE_SIGNAL_ABORTED: u8 = 2;
 pub struct Win32WindowTracker;
 
 impl Win32WindowTracker {
-    /// Dock click on a running app: brings its window forward, or minimizes it when it already
-    /// is the active window. The window calls run on a worker, so a hung target can never stall
-    /// the Dock's message loop.
+    /// Dock click on a running app that is not the active one: brings its window forward. The
+    /// window calls run on a worker, so a hung target can never stall the Dock's message loop.
     pub fn focus_from_dock(&self, id: WindowId, trace: DockLaunchTrace) {
-        let minimize = is_active_window(id);
-        if !minimize {
-            grant_foreground_for_click();
-        }
+        grant_foreground_for_click();
         let worker = std::thread::Builder::new()
             .name("mako-dock-activate".into())
             .spawn(move || {
-                if minimize {
-                    minimize_window(id, Some(trace));
-                } else {
-                    activate_window(id, Some(trace));
-                }
+                activate_window(id, Some(trace));
             });
         if let Err(err) = worker {
             trace.record(format_args!("activation worker spawn failed: {err}"));
@@ -645,6 +662,69 @@ pub fn is_active_window(id: WindowId) -> bool {
     }
 }
 
+/// Who has the keyboard while a popup of Mako's closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Front {
+    /// Mako: that popup, or what it was parked on.
+    Popup,
+    /// The Dock: one of its icons was pressed, and what the click opens takes it from there.
+    Dock,
+    /// An app, which took it from the popup.
+    App,
+    /// No window, for a moment.
+    Nobody,
+}
+
+impl Front {
+    pub(crate) fn now() -> Self {
+        // SAFETY: Read-only window queries.
+        unsafe {
+            let front = GetForegroundWindow();
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(front, Some(&raw mut pid));
+            Self::of(
+                !front.is_invalid(),
+                pid == std::process::id(),
+                crate::launcher::docks::is_docks_own(front),
+            )
+        }
+    }
+
+    fn of(any: bool, own: bool, dock: bool) -> Self {
+        match (any, own, dock) {
+            (false, ..) => Self::Nobody,
+            (true, false, _) => Self::App,
+            (true, true, true) => Self::Dock,
+            (true, true, false) => Self::Popup,
+        }
+    }
+
+    /// Whether a popup may still keep the keyboard in Mako for the next one: only its own, never
+    /// taken back from the app a click has just brought forward.
+    pub(crate) fn can_be_parked(self) -> bool {
+        self == Self::Popup
+    }
+
+    /// Whether the app the popup opened over gets the keyboard back: not from an app picked
+    /// meanwhile, nor from the Dock, which is about to open one.
+    pub(crate) fn can_be_handed_back(self) -> bool {
+        matches!(self, Self::Popup | Self::Nobody)
+    }
+}
+
+/// `window`, or the app behind it when it is one of Mako's own, which is the one to give the
+/// keyboard back to.
+pub(crate) fn app_to_return_to(window: HWND) -> Option<HWND> {
+    let mut pid = 0u32;
+    // SAFETY: Read-only query; a stale HWND leaves `pid` at 0.
+    unsafe { GetWindowThreadProcessId(window, Some(&raw mut pid)) };
+    if pid == std::process::id() {
+        front_app_window()
+    } else {
+        Some(window).filter(|window| !window.is_invalid())
+    }
+}
+
 /// The frontmost ordinary app window: visible, not minimized, not topmost, not a tool window,
 /// not cloaked and not one of the shell's own windows.
 fn front_app_window() -> Option<HWND> {
@@ -722,6 +802,26 @@ fn is_foreground_for(hwnd: HWND, target_pid: u32) -> bool {
             return fg_pid == target_pid;
         }
         false
+    }
+}
+
+/// Gives `hwnd`, a window of this thread, the keyboard when Windows refused it: for that moment
+/// this thread shares the input of the app in front, as an app may pass its own foreground on.
+/// Not with one that hangs, as this thread would wait on it.
+pub(crate) fn take_foreground(hwnd: HWND) {
+    // SAFETY: Window queries, and an attachment undone before returning.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_invalid() || IsHungAppWindow(front).as_bool() {
+            return;
+        }
+        let (here, there) = (GetCurrentThreadId(), GetWindowThreadProcessId(front, None));
+        if there == 0 || there == here || !AttachThreadInput(here, there, true).as_bool() {
+            return;
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = AttachThreadInput(here, there, false);
     }
 }
 
@@ -1468,10 +1568,7 @@ mod tests {
             interface,
             ..Appearance::default()
         };
-        let mut note = CalendarNote {
-            pending: None,
-            telling: false,
-        };
+        let mut note = AppearanceNote::NONE;
 
         // The first change starts the worker; the ones behind it only replace what is pending.
         assert!(note.leave(with(InterfaceTheme::Light)));
@@ -1483,6 +1580,20 @@ mod tests {
         // Nothing left: the worker ends, and the next change starts a new one.
         assert_eq!(note.take(), None);
         assert!(note.leave(with(InterfaceTheme::Light)));
+    }
+
+    #[test]
+    fn a_closing_popup_never_takes_the_keyboard_from_what_the_dock_opened() {
+        // The launcher closes after a click on the Dock: the app clicked is in front already, or
+        // the Dock is while it opens. Neither is sent behind the app from before.
+        for front in [Front::of(true, false, false), Front::of(true, true, true)] {
+            assert!(!front.can_be_parked() && !front.can_be_handed_back(), "{front:?}");
+        }
+        // Closed with nothing picked, the app from before has the keyboard again.
+        let popup = Front::of(true, true, false);
+        assert!(popup.can_be_parked() && popup.can_be_handed_back());
+        // While an app comes forward there may be no window in front: nothing to take then.
+        assert!(!Front::of(false, false, false).can_be_parked());
     }
 
     #[test]

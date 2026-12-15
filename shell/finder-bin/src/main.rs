@@ -44,13 +44,14 @@ mod windows_finder {
         FinderIpcServer, FinderMenuAction, FinderMenuSpec, FinderWakeHandle, FinderWindow,
         FinderWindowCtx, FinderWindowEvent, FinderWindowHandler, MakoAppWindow,
         SingleInstanceGuard, WallpaperProbe, Win32DirWatcher, Win32FileIconProvider,
+        chosen_dock_config,
         Win32Filesystem, Win32FontSource, WinCursor, WinModifiers, enable_per_monitor_v2,
         finder_vk, local_utc_offset_secs, primary_monitor_metrics, system_ui_language,
         windows_apps_use_dark_theme,
     };
     use shell_core::i18n::{fill, finder_strings};
     use shell_core::{
-        Appearance, DockConfig, IconBitmap, Language, LanguagePreference, ScreenRect,
+        Appearance, DockConfig, GlassProfile, IconBitmap, Language, LanguagePreference, ScreenRect,
         set_active_language,
     };
     use shell_ipc::{DockMessage, IpcThemeMode, default_pipe_name, send_dock_message};
@@ -121,7 +122,8 @@ mod windows_finder {
     /// The Dock's glass settings (`dock.json`) and whether Windows is dark, so Finder's menus
     /// wear the same glass: read fresh as each menu opens, a settings change shows at once.
     fn load_global_dock_glass(base_dir: &Path) -> Option<(Appearance, bool)> {
-        let raw = std::fs::read_to_string(base_dir.join("dock.json")).ok()?;
+        let path = chosen_dock_config().unwrap_or_else(|| base_dir.join("dock.json"));
+        let raw = std::fs::read_to_string(path).ok()?;
         let dock_cfg = DockConfig::from_json_str(&raw).ok()?;
         Some((dock_cfg.appearance(), windows_apps_use_dark_theme()))
     }
@@ -1315,6 +1317,8 @@ mod windows_finder {
                 let dark = self.controller.model.theme.mode == FinderThemeMode::Dark;
                 window.set_dark_mode(dark);
             }
+            let dark = self.controller.model.theme.mode == FinderThemeMode::Dark;
+            window.set_glass(appearance.glass, dark);
             if self.glass_follows_dock {
                 self.glass_dark_mode = appearance.glass_mode(os_dark).is_dark();
             }
@@ -2877,8 +2881,10 @@ mod windows_finder {
             initial_location.clone(),
             local_utc_offset_secs(),
         );
+        let mut glass = GlassProfile::default();
         if let Some((appearance, os_dark)) = load_global_dock_glass(&base_dir) {
             model.apply_appearance(appearance, os_dark);
+            glass = appearance.glass;
         }
         // Populate Favorites/OneDrive/Tags immediately; drives stream in asynchronously via `fs-worker`.
         model.rebuild_sidebar(&known_folders, Vec::new());
@@ -2890,6 +2896,7 @@ mod windows_finder {
             dark_mode,
         )
         .context("failed to create Finder window")?;
+        window.set_glass(glass, dark_mode);
 
         if let Some(ms) = cli.smoke_test_ms {
             window.start_smoke_timer(ms);

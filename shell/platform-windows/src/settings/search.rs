@@ -28,6 +28,7 @@ fn page_icon(page: Page) -> (SidebarGlyph, u32) {
         Page::General => (SidebarGlyph::General, 0xFF_8E8E93),
         Page::Appearance => (SidebarGlyph::Appearance, 0xFF_1C1C1E),
         Page::DesktopDock => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
+        Page::Launcher => (SidebarGlyph::Launcher, 0xFF_5E5CE6),
         Page::MenuBar => (SidebarGlyph::MenuBar, 0xFF_8E8E93),
         Page::Spotlight => (SidebarGlyph::Spotlight, 0xFF_0A84FF),
         Page::Wallpaper => (SidebarGlyph::Wallpaper, 0xFF_30B0C7),
@@ -242,6 +243,73 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::ToggleWindowTiling),
         title: |t| t.window_tiling,
         extras: &[|t| t.system_overlays, |t| t.window_tiling_hint],
+    },
+    // Launcher
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherKey),
+        title: |t| t.launcher_key,
+        extras: &[|t| t.launcher, |t| t.launcher_key_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::Popup(Popup::LauncherSize)),
+        title: |t| t.launcher_size,
+        extras: &[|t| t.launcher, |t| t.launcher_size_compact, |t| t.launcher_size_large],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherBlur),
+        title: |t| t.launcher_blur_dynamic,
+        extras: &[|t| t.launcher, |t| t.blur, |t| t.launcher_blur_dynamic_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::Slider(SliderId::LauncherBlur)),
+        title: |t| t.launcher_blur,
+        extras: &[|t| t.launcher, |t| t.blur, |t| t.launcher_look],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherAround),
+        title: |t| t.launcher_blur_around,
+        extras: &[|t| t.launcher, |t| t.launcher_blur_around_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherPower),
+        title: |t| t.launcher_show_power,
+        extras: &[|t| t.launcher],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::Popup(Popup::LauncherTab(0))),
+        title: |t| t.launcher_tabs,
+        extras: &[|t| t.launcher, |t| t.launcher_tab_home, |t| t.launcher_tab_files, |t| t.launcher_tab_actions],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherMostUsed),
+        title: |t| t.launcher_show_most_used,
+        extras: &[|t| t.launcher, |t| t.launcher_home_section],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherRecentFiles),
+        title: |t| t.launcher_show_recent_files,
+        extras: &[|t| t.launcher, |t| t.launcher_home_section],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherColumn),
+        title: |t| t.launcher_show_column,
+        extras: &[|t| t.launcher, |t| t.launcher_column, |t| t.launcher_card_clock, |t| t.launcher_card_music, |t| t.launcher_card_controls, |t| t.launcher_card_upcoming, |t| t.launcher_card_levels],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ResetLauncher),
+        title: |t| t.launcher_reset_row,
+        extras: &[|t| t.launcher, |t| t.reset, |t| t.launcher_reset_hint],
     },
     // Menu Bar & Spotlight
     IndexedItem {

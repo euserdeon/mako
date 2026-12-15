@@ -87,9 +87,25 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `show_system_hud` | `bool` | `true` | Floating Liquid Glass Volume/Mute/Brightness HUD. |
 | `show_media_hud` | `bool` | `true` | Floating Liquid Glass Media Track change HUD. |
 | `show_window_switcher` | `bool` | `true` | Replace `Alt+Tab` with Mako's Liquid Glass Window Switcher. |
+| `launcher_key` | `bool` | `true` | A tap of the Windows key opens Mako's launcher out of the Dock in place of Start (`Ctrl+Esc` still opens Start). |
+| `launcher` | `object` | see below | What the launcher shows (*Settings → Launcher*). |
 | `show_window_tiling` | `bool` | `true` | Global `Ctrl+Alt` window tiling hotkeys & glass snap preview. |
 | `dynamic_wallpaper` | `bool` | `false` | Automatically swap desktop wallpaper on Light/Dark changes (`light_wallpaper` / `dark_wallpaper`). |
 | `onboarding_completed` | `bool` | `false` (fresh) / `true` (legacy) | Whether the first-run Liquid Glass Welcome dialog has been completed. |
+
+The `launcher` object:
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `tabs` | 5 × `string` or `null` | `home`, `apps`, `files`, `actions`, `null` | Its tabs in order (also `clipboard`); it opens on the first. |
+| `cards` | 5 × `string` or `null` | `clock`, `music`, `controls` | The side column's cards from the top (also `upcoming`, `levels`). Those with no room are left out, from the last. |
+| `show_column` | `bool` | `true` | Whether there is a side column. |
+| `show_most_used`, `show_recent_files` | `bool` | `true` | The two halves of the `home` tab; one always stays. |
+| `show_power` | `bool` | `true` | The power button. |
+| `size` | `string` | `standard` | `compact`, `standard` or `large`. |
+| `blur_dynamic` | `bool` | `true` | Blur what is behind its glass as the Dock's does, and more the busier it is. |
+| `blur` | `number` | `0.2` | With `blur_dynamic` off: how blurred it is, `0` (clear) to `1`. |
+| `blur_around` | `bool` | `false` | Blur the rest of the display too while it is open, behind the Dock included. |
 
 Example `dock.json`:
 

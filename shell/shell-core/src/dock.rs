@@ -13,6 +13,7 @@ use crate::appearance::{
 use crate::display::{DockAppsScope, DockDisplays, DockPosition};
 use crate::dock_visibility::DockHideMode;
 use crate::error::CoreError;
+use crate::launcher::LauncherPreferences;
 use crate::menu_bar::MenuBarConfig;
 use crate::policy::should_show_in_dock;
 use crate::stack::{PinnedStack, StackDisplayAs, StackSortBy, StackViewMode};
@@ -107,6 +108,12 @@ pub struct DockConfig {
     /// Whether Mako enables global `Ctrl+Alt` window tiling shortcuts and glass snap preview.
     #[serde(default = "default_true")]
     pub show_window_tiling: bool,
+    /// A tap of the Windows key opens the launcher in place of Start.
+    #[serde(default = "default_true")]
+    pub launcher_key: bool,
+    /// `Settings → Launcher`: what it shows, in which order, and its look.
+    #[serde(default)]
+    pub launcher: LauncherPreferences,
     /// Automatically swap Windows desktop wallpaper when switching between Light and Dark themes.
     #[serde(default)]
     pub dynamic_wallpaper: bool,
@@ -221,6 +228,8 @@ impl DockConfig {
             show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
+            launcher_key: true,
+            launcher: LauncherPreferences::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -337,9 +346,11 @@ impl DockConfig {
                 show_media_hud: self.show_media_hud,
                 show_window_switcher: self.show_window_switcher,
                 show_window_tiling: self.show_window_tiling,
+                launcher_key: self.launcher_key,
             }
             .sanitize(),
             menu_bar: self.menu_bar,
+            launcher: self.launcher.sanitize(),
         }
     }
 
@@ -364,7 +375,9 @@ impl DockConfig {
         self.show_media_hud = dock.show_media_hud;
         self.show_window_switcher = dock.show_window_switcher;
         self.show_window_tiling = dock.show_window_tiling;
+        self.launcher_key = dock.launcher_key;
         self.menu_bar = appearance.menu_bar;
+        self.launcher = appearance.launcher.sanitize();
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
     }
@@ -1323,6 +1336,8 @@ impl DockModel {
             show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
+            launcher_key: true,
+            launcher: LauncherPreferences::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -1355,6 +1370,7 @@ mod tests {
             show_media_hud: false,
             show_window_switcher: false,
             show_window_tiling: false,
+            launcher_key: false,
         };
         config.set_appearance(appearance, config.theme);
         let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
@@ -1971,18 +1987,22 @@ mod tests {
         let mut appearance = cfg.appearance();
         appearance.dock.show_system_hud = false;
         appearance.dock.show_window_switcher = false;
+        appearance.dock.launcher_key = false;
         cfg.set_appearance(appearance, DockThemeMode::Dark);
         assert!(!cfg.show_system_hud);
         assert!(!cfg.show_window_switcher);
+        assert!(!cfg.launcher_key);
 
         let restored = DockConfig::from_json_str(&cfg.to_json_pretty().unwrap()).unwrap();
         assert!(!restored.appearance().dock.show_system_hud);
         assert!(!restored.appearance().dock.show_window_switcher);
+        assert!(!restored.appearance().dock.launcher_key);
 
         // Legacy JSON missing both keys still resolves to enabled.
         let legacy = DockConfig::from_json_str(r#"{"version":7,"pinned":[]}"#).unwrap();
         assert!(legacy.appearance().dock.show_system_hud);
         assert!(legacy.appearance().dock.show_window_switcher);
+        assert!(legacy.appearance().dock.launcher_key);
     }
 
     #[test]

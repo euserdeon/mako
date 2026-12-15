@@ -12,11 +12,16 @@ cbuffer Glass : register(b0) {
     float4 cursor;     // excluded embedded cursor: left, top, right, bottom in canvas pixels
     float4 appearance; // dark palette, luminance available, transition fraction, fallback opacity
     float4 material;   // bevel width (DIPs), saturation multiplier, reserved
+    float4 frost;      // how much of what is behind is blurred, how far (a deviation, px), from its pixels to `blurred`'s place
+    float4 pour_body;  // the launcher pouring out of it: center.xy, half-size.xy in the Dock canvas
+    float4 pour_neck;  // the neck it hangs on, the same
+    float4 pour_fx;    // their corners, how far they and the Dock run into one (0: apart), how lit it is with them
 };
 
 Texture2D<float4> desktop : register(t0);
 Texture2D<float4> foreground : register(t1);
 Texture2D<float2> backdrop_luminance : register(t2);
+Texture2D<float4> blurred : register(t3);
 SamplerState bilinear : register(s0);
 SamplerState icon_sampler : register(s1);
 
@@ -120,8 +125,11 @@ float pill_distance(float2 p, out float2 normal) {
     float2 q = abs(p) - pill.zw + radius;
     float2 corner = max(q, 0.0);
     if (min(q.x, q.y) <= 0.0) {
-        normal = (q.x >= q.y ? float2(1.0, 0.0) : float2(0.0, 1.0))
-            * (step(0.0, p) * 2.0 - 1.0);
+        // Deeper than the corners reach it faces each side a little near the line between them:
+        // a wide bevel gets that far, and would show a crease there.
+        float turn = max(-max(q.x, q.y), 0.0) * 1.5 + 0.5;
+        float across = saturate(0.5 + (q.x - q.y) / (2.0 * turn));
+        normal = normalize(float2(across, 1.0 - across)) * (step(0.0, p) * 2.0 - 1.0);
         return max(q.x, q.y) - radius;
     }
     float length2 = length(corner);
@@ -193,7 +201,52 @@ float liquid_distance(float2 p, out float2 normal) {
     return lerp(drop_distance, base, blend) - smoothing * blend * (1.0 - blend);
 }
 
-float2 desktop_uv(float2 p) {
+float round_distance(float2 p, float2 half_size, float radius, out float2 normal) {
+    float2 q = abs(p) - half_size + radius;
+    float2 sign_p = step(0.0, p) * 2.0 - 1.0;
+    if (min(q.x, q.y) <= 0.0) {
+        normal = sign_p * (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
+        return max(q.x, q.y) - radius;
+    }
+    float len = length(q);
+    normal = q / len * sign_p;
+    return len - radius;
+}
+
+float join_distance(float d1, float2 n1, float d2, float2 n2, float k, out float2 normal) {
+    if (k <= 0.05) {
+        normal = d1 <= d2 ? n1 : n2;
+        return min(d1, d2);
+    }
+    float h = saturate(0.5 + 0.5 * (d2 - d1) / k);
+    float2 merged = lerp(n2, n1, h);
+    normal = merged * rsqrt(max(dot(merged, merged), 0.0001));
+    return lerp(d2, d1, h) - k * h * (1.0 - h);
+}
+
+// The Dock at `d` and the launcher pouring out of it as one piece of glass, as the launcher's own
+// window has it on the other side of the Dock's edge (`menu_glass.hlsl`'s `fused_distance`).
+float poured_distance(float2 p, float d, inout float2 normal) {
+    float k = pour_fx.z;
+    float2 neck_n;
+    float neck = round_distance(p - pour_neck.xy, pour_neck.zw, pour_fx.y, neck_n);
+    float near = 1.0 - smoothstep(0.96 * k, 1.1 * k, neck);
+    if (pour_neck.z <= 0.0 || near <= 0.0) {
+        return d;
+    }
+    float2 body_n;
+    float body = round_distance(p - pour_body.xy, pour_body.zw, pour_fx.x, body_n);
+    float2 own_n;
+    float own = join_distance(body, body_n, neck, neck_n, k, own_n);
+    float2 merged_n;
+    float merged = join_distance(
+        own, own_n, d, normal, k * (1.0 - smoothstep(0.0, 0.96 * k, neck)), merged_n);
+    float2 n = lerp(normal, merged_n, near);
+    normal = n * rsqrt(max(dot(n, n), 0.0001));
+    return lerp(d, merged, near);
+}
+
+float2 desktop_place(float2 p) {
     float2 q = clamp(p - crop.xy, 0.5, crop.zw - 0.5);
     float2 cursor_min = cursor.xy - crop.xy;
     float2 cursor_max = cursor.zw - crop.xy;
@@ -216,11 +269,52 @@ float2 desktop_uv(float2 p) {
     } else if (sampling.z == 3.0) {
         q = float2(crop.w - q.y, q.x);
     }
-    return q * sampling.xy;
+    return q;
 }
 
 float3 sample_desktop(float2 p) {
-    return desktop.SampleLevel(bilinear, desktop_uv(p), 0.0).rgb;
+    return desktop.SampleLevel(bilinear, desktop_place(p) * sampling.xy, 0.0).rgb;
+}
+
+// What is behind, blurred far and wide (`glass_blur.rs`).
+float3 sample_blurred(float2 p) {
+    return blurred.SampleLevel(bilinear, desktop_place(p) * frost.zw, 0.0).rgb;
+}
+
+// How far a ray is bent `edge` (0 inside, 1 at the lip) into the bevel: tan(thetaI - thetaT) from
+// Snell's law, without trig in the pixel shader.
+float bend_of(float edge) {
+    float sin_i = min(edge * (1.18 - 0.18 * edge), 0.985);
+    float sin_t = sin_i / optics.x;
+    float cos_i = sqrt(1.0 - sin_i * sin_i);
+    float cos_t = sqrt(1.0 - sin_t * sin_t);
+    return (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
+}
+
+// `bevel_smear` and `smeared` in `menu_glass.hlsl`: how much further along the bend what is behind
+// has to be blurred, so the edge looks as blurred as the rest, and what is seen then.
+float bevel_smear(float edge) {
+    if (edge <= 0.0) {
+        return 0.0;
+    }
+    const float h = 0.04;
+    float slope = (bend_of(edge) - bend_of(max(edge - h, 0.0))) / h;
+    float squeezed = 1.0 - slope * geometry.w / max(material.x * geometry.z, 1.0);
+    return min(sqrt(max(squeezed * squeezed - 1.0, 0.0)), 7.0);
+}
+
+float3 smeared(float2 center, float2 along, float2 split) {
+    if (dot(along, along) + dot(split, split) < 0.25) {
+        return sample_blurred(center);
+    }
+    static const float at[8] = { 0.16, 0.49, 0.89, 1.53, -0.16, -0.49, -0.89, -1.53 };
+    float3 sum = 0.0;
+    [unroll] for (int i = 0; i < 8; ++i) {
+        float2 tap = center + along * at[i];
+        sum += float3(
+            sample_blurred(tap + split).r, sample_blurred(tap).g, sample_blurred(tap - split).b);
+    }
+    return sum / 8.0;
 }
 
 float2 dock_luminance() : SV_Target {
@@ -241,6 +335,36 @@ float2 dock_luminance() : SV_Target {
     return float2(lerp(previous.x, previous.y, appearance.z), target);
 }
 
+// What gives the glass its thickness, `depth` DIPs in from an edge where it faces `normal`: light
+// that comes in at the top left, runs `reach` DIPs into it and leaves across, at the bottom right,
+// and the shade just inside the edge where none does. How much lighter, and how much darker.
+float2 glass_light(float2 normal, float depth, float reach) {
+    float facing = dot(normal, float2(-0.60, -0.80));
+    float lit = facing * facing * (facing > 0.0 ? 1.0 : 0.66);
+    float in_it = depth / reach;
+    float glow = exp(-3.0 * in_it) * (0.07 + 0.50 * lit * lit);
+    float shade = exp(-2.2 * in_it) * (1.0 - exp(-0.7 * depth)) * 0.20 * (1.0 - lit);
+    return float2(glow, shade);
+}
+
+// The launcher's light (`menu_glass.hlsl`'s `within_reach` with `SHEET_FLOOR`): beside it the Dock
+// is the same glass, light over anything, or dark.
+float3 beside_launcher(float3 color, bool light) {
+    float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float3 hue = color - luma;
+    float kept;
+    if (light) {
+        float least = 0.48 + 0.40 * luma;
+        kept = 0.5 * (luma + least + sqrt((luma - least) * (luma - least) + 0.004));
+        hue *= lerp(1.60, 1.0, saturate(luma * 1.6));
+    } else {
+        const float most = 0.39;
+        kept = max(0.5 * (luma + most - sqrt((luma - most) * (luma - most) + 0.012)), 0.0);
+        hue *= lerp(1.10, 0.62, saturate(luma * 1.6));
+    }
+    return saturate(kept + hue);
+}
+
 float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float2 normal;
     float d = liquid_distance(position.xy - pill.xy, normal);
@@ -248,11 +372,17 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
     float dpi = geometry.z;
     float shadow = saturate(1.0 - max(0.0, d / dpi - normal.y * 4.0) / 24.0);
     shadow = 0.34 * lighting.w * shadow * shadow * shadow * (1.0 - coverage);
+    if (pour_fx.z > 0.5) {
+        // One piece of glass has no edge, and casts no shadow, where it goes on.
+        d = poured_distance(position.xy, d, normal);
+        shadow *= 1.0 - saturate(0.5 - d) * smoothstep(0.0, 10.0 * dpi, pour_fx.z);
+    }
     float4 glass = float4(0.0, 0.0, 0.0, shadow);
     if (coverage > 0.0) {
         float depth = max(-d, 0.0) / dpi;
         float bevel = material.x;
-        const float prism_width = 5.88;
+        // Wider as more of it is asked for: past the default it is more than a hairline.
+        float prism_width = 5.88 * max(1.0, optics.y / 0.18);
         float edge = saturate(1.0 - depth / bevel);
         bool light = appearance.x <= 0.5;
         bool adaptive = appearance.y > 0.5;
@@ -279,39 +409,45 @@ float4 dock_pixel(float4 position : SV_Position) : SV_Target {
                 float compression = light ? lerp(0.36, 0.14, brightness) : lerp(0.22, 0.60, brightness);
                 contrast -= min(level, 0.55) * compression;
             }
-            // tan(thetaI - thetaT) from Snell's law, without trig in the pixel shader.
-            float sin_i = min(edge * (1.18 - 0.18 * edge), 0.985);
-            float sin_t = sin_i / optics.x;
-            float cos_i = sqrt(1.0 - sin_i * sin_i);
-            float cos_t = sqrt(1.0 - sin_t * sin_t);
-            float bend = (sin_i * cos_t - cos_i * sin_t) / (cos_i * cos_t + sin_i * sin_t);
-            float2 offset = -normal * bend * geometry.w;
+            float2 offset = -normal * bend_of(edge) * geometry.w;
             float2 center = position.xy + offset;
-            float2 blur = blur_spread * lerp(1.32, 0.83, edge) * float2(1.0, 0.62);
+            float2 smear = normal * bevel_smear(edge);
+            // As blurred at its edge as anywhere else.
+            float2 blur = blur_spread * 1.32 * float2(1.0, 0.62) + smear * blur_spread;
             float3 middle = sample_desktop(center);
             float3 soft = sample_desktop(center + blur) + sample_desktop(center - blur);
             // Keep the extra channel taps in the original narrow sampling band.
+            float2 split = float2(0.0, 0.0);
             if (depth < prism_width) {
                 float u = depth / prism_width;
-                float2 split = offset * (optics.y * (1.0 - u * u));
+                split = offset * (optics.y * (1.0 - u * u));
                 middle.r = sample_desktop(center + split).r;
                 middle.b = sample_desktop(center - split).b;
+                soft.r = sample_desktop(center + split + blur).r + sample_desktop(center + split - blur).r;
+                soft.b = sample_desktop(center - split + blur).b + sample_desktop(center - split - blur).b;
             }
-            float sharpness = lerp(0.59, 0.86, edge);
-            float3 refracted = middle * sharpness + soft * ((1.0 - sharpness) * 0.5);
+            float3 refracted = middle * 0.59 + soft * 0.205;
+            if (frost.x > 0.0) {
+                refracted = lerp(refracted, smeared(center, smear * frost.y, split), frost.x);
+            }
             float luminance = dot(refracted, float3(0.2126, 0.7152, 0.0722));
             refracted = saturate(lerp(luminance, refracted, 1.19 * material.y));
             if (adaptive) {
                 refracted = lerp(ambient, refracted, contrast);
             }
             float tint_strength = level * lerp(light ? 0.52 : 0.60, 1.0, level);
-            base = lerp(refracted, tint.rgb, light ? 0.42 * tint.a : tint_strength);
+            base = lerp(refracted, tint.rgb, light ? 0.42 * tint.a : max(tint_strength, tint.a));
             if (light) {
                 // Apply the same linear-light screen approximation from center to rim.
                 float3 screen_tint = saturate(tint.rgb / 0.97);
                 base = sqrt(lerp(base * base, screen_tint * screen_tint, tint_strength));
             }
         }
+        if (pour_fx.w > 0.0) {
+            base = lerp(base, beside_launcher(base, light), pour_fx.w);
+        }
+        float2 inner = saturate(glass_light(normal, depth, 11.0) * lighting.z);
+        base = lerp(base * (1.0 - inner.y), 1.0, inner.x);
         float alignment = dot(normal, lighting.xy);
         float diagonal = alignment * alignment;
         float corner = saturate(2.0 * abs(normal.x * normal.y));

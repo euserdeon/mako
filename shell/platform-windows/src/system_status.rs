@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -97,7 +98,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
-    KNOWN_FOLDER_FLAG, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteW,
+    KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
@@ -2603,7 +2604,8 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
         let recent_dir = PathBuf::from(ad).join(r"Microsoft\Windows\Recent");
         if let Ok(entries) = std::fs::read_dir(&recent_dir) {
             let mut recent_files: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
-            for entry in entries.flatten().take(120) {
+            // All of them: the folder lists them by name, and the newest are wanted.
+            for entry in entries.flatten() {
                 let path = entry.path();
                 if path
                     .extension()
@@ -2619,7 +2621,10 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
                 }
             }
             recent_files.sort_by_key(|b| std::cmp::Reverse(b.0));
-            for (_, name, path) in recent_files.into_iter().take(36) {
+            let files = recent_files
+                .into_iter()
+                .filter(|(_, _, path)| leads_to_a_file(path));
+            for (_, name, path) in files.take(36) {
                 items.push(SpotlightItem {
                     kind: SpotlightItemKind::RecentFile,
                     title: name,
@@ -2710,6 +2715,8 @@ fn collect_apps_folder_entries(
             .next()
             .unwrap_or(aumid_trimmed)
             .to_ascii_lowercase();
+        // Listed already or not: its counts of use are kept under this id.
+        crate::launcher::usage::app_is_named(aumid_trimmed, trimmed);
         if seen_targets.contains(&target_key) || !seen_titles.insert(lower) {
             continue;
         }
@@ -2721,6 +2728,29 @@ fn collect_apps_folder_entries(
             target: format!(r"shell:AppsFolder\{aumid_trimmed}"),
         });
     }
+}
+
+/// The name the shell shows `path` with; `None` when it has none (or COM is not there to ask).
+fn shell_display_name(path: &Path) -> Option<String> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: A NUL-terminated path; the name returned is copied, then freed as it must be.
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let text = name.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(name.0.cast()));
+        text.filter(|text| !text.trim().is_empty())
+    }
+}
+
+/// Whether the shortcut at `path` leads to a file or a folder. The Recent folder has others too:
+/// links a program was opened with (`ms-gamingoverlay:`), which name no place on a disk.
+fn leads_to_a_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 24];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+    // `HasLinkInfo`, in the `LinkFlags` of the header ([MS-SHLLINK] 2.1.1).
+    read.is_ok() && header[20] & 0x02 != 0
 }
 
 fn collect_shortcuts(
@@ -2755,14 +2785,20 @@ fn collect_shortcuts(
             {
                 continue;
             }
-            if seen.insert(lower) {
-                out.push(SpotlightItem {
-                    kind: SpotlightItemKind::App,
-                    title: stem.to_string(),
-                    subtitle: subtitle.to_string(),
-                    target: path.display().to_string(),
-                });
+            // Windows shows its own apps in the user's language ("File Explorer.lnk").
+            let title = shell_display_name(&path).unwrap_or_else(|| stem.to_string());
+            let shown = normalized_app_title_key(&title);
+            if seen.contains(&lower) || seen.contains(&shown) {
+                continue;
             }
+            seen.insert(shown);
+            seen.insert(lower);
+            out.push(SpotlightItem {
+                kind: SpotlightItemKind::App,
+                title,
+                subtitle: subtitle.to_string(),
+                target: path.display().to_string(),
+            });
         }
     }
 }
@@ -2799,7 +2835,45 @@ struct WorkerJobs {
     refresh_basic: bool,
     refresh_network_scan: bool,
     refresh_control_center: Option<(isize, Language)>,
-    refresh_spotlight: Option<(Vec<PinnedApp>, Language)>,
+    refresh_spotlight: Option<(Vec<PinnedApp>, Language, Option<CatalogUpdates>)>,
+}
+
+type CatalogWake = Box<dyn Fn() + Send>;
+
+/// The catalogue as of now, for a panel already open with the one known before: it comes when
+/// the worker has read it, waking the panel.
+#[derive(Clone, Default)]
+pub struct CatalogUpdates(Arc<Mutex<CatalogSlot>>);
+
+#[derive(Default)]
+struct CatalogSlot {
+    fresh: Option<Arc<[SpotlightItem]>>,
+    wake: Option<CatalogWake>,
+}
+
+impl CatalogUpdates {
+    /// Calls `wake`, on the worker's thread, once the catalogue is here.
+    pub(crate) fn wake_by(&self, wake: impl Fn() + Send + 'static) {
+        if let Ok(mut slot) = self.0.lock() {
+            if slot.fresh.is_some() {
+                wake();
+            }
+            slot.wake = Some(Box::new(wake));
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<Arc<[SpotlightItem]>> {
+        self.0.lock().ok()?.fresh.take()
+    }
+
+    pub(crate) fn put(&self, catalog: Arc<[SpotlightItem]>) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.fresh = Some(catalog);
+            if let Some(wake) = &slot.wake {
+                wake();
+            }
+        }
+    }
 }
 
 struct WorkerShared {
@@ -2831,7 +2905,7 @@ impl SystemStatusWorker {
                 refresh_basic: true,
                 refresh_network_scan: true,
                 refresh_control_center: Some((initial_hmon, initial_lang)),
-                refresh_spotlight: Some((initial_pinned, initial_lang)),
+                refresh_spotlight: Some((initial_pinned, initial_lang, None)),
             }),
             cv: Condvar::new(),
             snapshot: Mutex::new(SystemStatusSnapshot {
@@ -2902,11 +2976,14 @@ impl SystemStatusWorker {
                         }
                     }
 
-                    if let Some((pinned, lang)) = do_spot {
+                    if let Some((pinned, lang, updates)) = do_spot {
                         let catalog: Arc<[SpotlightItem]> =
                             Arc::from(build_spotlight_catalog(&pinned, lang));
                         if let Ok(mut snap) = bg.snapshot.lock() {
-                            snap.spotlight_catalog = catalog;
+                            snap.spotlight_catalog = Arc::clone(&catalog);
+                        }
+                        if let Some(updates) = updates {
+                            updates.put(catalog);
                         }
                     }
 
@@ -2981,7 +3058,20 @@ impl SystemStatusWorker {
 
     pub fn request_spotlight_refresh(&self, pinned: Vec<PinnedApp>, lang: Language) {
         if let Ok(mut j) = self.shared.jobs.lock() {
-            j.refresh_spotlight = Some((pinned, lang));
+            j.refresh_spotlight = Some((pinned, lang, None));
+            self.shared.cv.notify_one();
+        }
+    }
+
+    /// The same, handed to the panel that opens meanwhile as well.
+    pub fn refresh_spotlight_into(
+        &self,
+        pinned: Vec<PinnedApp>,
+        lang: Language,
+        updates: &CatalogUpdates,
+    ) {
+        if let Ok(mut j) = self.shared.jobs.lock() {
+            j.refresh_spotlight = Some((pinned, lang, Some(updates.clone())));
             self.shared.cv.notify_one();
         }
     }
@@ -3001,6 +3091,25 @@ impl Drop for SystemStatusWorker {
 #[cfg(test)]
 mod context_probe_tests {
     use super::*;
+
+    #[test]
+    fn recent_links_to_no_file_are_left_out() {
+        let dir = std::env::temp_dir().join(format!("mako-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = |name: &str, flags: u8, len: usize| {
+            let mut data = vec![0u8; len];
+            data[20] = flags;
+            let path = dir.join(name);
+            std::fs::write(&path, data).unwrap();
+            path
+        };
+        // The flags Windows writes for a picture and for `ms-gamingoverlay:`.
+        assert!(leads_to_a_file(&link("photo.png.lnk", 0x9B, 76)));
+        assert!(!leads_to_a_file(&link("ms-gamingoverlay---.lnk", 0x81, 76)));
+        assert!(!leads_to_a_file(&link("cut short.lnk", 0x9B, 22)));
+        assert!(!leads_to_a_file(&dir.join("not there.lnk")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn desktop_shell_classes_match_utf16_without_allocating() {

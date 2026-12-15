@@ -55,7 +55,7 @@ use crate::app_window::{WinModifiers, vk, windows_apps_use_dark_theme};
 use crate::dpi::pointer_monitor_metrics;
 use crate::finder_fonts::Win32FontSource;
 use crate::finder_ipc::CalendarIpcServer;
-use crate::settings::default_dock_config_path;
+use crate::settings::{default_dock_config_path, dock_config_path};
 use crate::settings_window::{
     AppWindowSpec, SettingsWakeHandle, SettingsWindow, SettingsWindowEvent, SettingsWindowHandler,
     WinCursor,
@@ -310,7 +310,7 @@ fn snap(at: DateTime) -> DateTime {
 
 /// Runs the Calendar app on the calling thread until its window closes.
 pub fn run_calendar_app() -> Result<(), PortError> {
-    let appearance = DockConfig::load_or_create(&default_dock_config_path())
+    let appearance = DockConfig::load_or_create(&dock_config_path())
         .map(|config| config.appearance())
         .unwrap_or_default();
     let path = default_calendar_data_path();
@@ -4802,10 +4802,11 @@ impl CalendarApp {
             return;
         }
         self.step_motion(Instant::now());
+        let dark = self.state.dark();
+        window.set_glass(self.state.appearance.glass, dark);
         let Some(damage) = self.take_frame() else {
             return;
         };
-        let dark = self.state.dark();
         if self.host_dark != dark {
             window.set_dark_mode(dark);
             self.host_dark = dark;

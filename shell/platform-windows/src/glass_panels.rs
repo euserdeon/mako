@@ -41,13 +41,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
     MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PostMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    QS_ALLINPUT, RegisterClassExW, GetForegroundWindow, SW_HIDE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
     SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WM_ACTIVATE, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_QUIT,
     WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -62,7 +63,12 @@ use crate::app_kit::clipboard::SystemClipboard;
 use crate::app_kit::input::to_ui_key;
 use crate::dock_capture::CaptureSource;
 use crate::gdi_dib::DibSurface;
-use crate::glass_menu::gpu::{GlassTile, MAX_GLASS_TILES, MenuMaterial, MenuShader, TileFlow};
+use self::page_turn::{PageLeft, PagePicture, picture_of};
+use crate::glass_ink::{Behind, GlassInk, MENU, SHEET, TILES};
+use crate::glass_menu::gpu::{
+    Easing, GlassDrop, GlassFace, GlassFuse, GlassText, GlassTile, MAX_GLASS_TILES, MenuMaterial, MenuShader, TileFlow,
+    as_picture,
+};
 use crate::glass_menu::{
     CLOSE_FADE_DURATION, GlassBackdropContext, HighResTimer, LiquidMorphFrame, OPEN_FADE_DURATION,
     WM_APP_DISMISS_POPUP, close_fade_alpha, compute_fade_morph_frame, open_fade_alpha,
@@ -90,9 +96,16 @@ use crate::system_tray::{
 };
 use crate::ui_text::{self, Align, TextStyle};
 
+#[path = "page_turn.rs"]
+mod page_turn;
 #[path = "stack_panel.rs"]
 mod stack_panel;
 pub use stack_panel::show_stack_panel;
+
+#[path = "launcher_panel.rs"]
+mod launcher_panel;
+use launcher_panel::cover::Dye;
+pub use launcher_panel::{LauncherOpening, show_launcher_panel};
 
 /// Result returned by top-bar and Dock popover panels (supporting live menu scrubbing & actions).
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +117,16 @@ pub enum PanelOutcome {
     LaunchApp(String),
     RemoveStack(String),
     SpotlightAction(SpotlightAction),
+    Power(PowerAction),
+}
+
+/// What the launcher's power page does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Lock,
+    Sleep,
+    Restart,
+    ShutDown,
 }
 
 /// Live app entry displayed in the Force Quit modal.
@@ -358,8 +381,10 @@ impl<'a> PanelCanvas<'a> {
         xrgb_to_rgb(self.tokens().primary)
     }
 
+    /// The quieter text: the theme's grey, brought half way to its text, or it is lost on glass
+    /// that shows what is behind it.
     fn muted_rgb(&self) -> (u8, u8, u8) {
-        xrgb_to_rgb(self.tokens().muted)
+        mix_rgb(xrgb_to_rgb(self.tokens().muted), self.text_rgb(), 0.5)
     }
 
     fn card_rgb(&self) -> (u8, u8, u8) {
@@ -931,7 +956,9 @@ impl<'a> PanelCanvas<'a> {
                     let a = (((src >> 24) & 0xFF) * ink_q + 128) >> 8;
                     src = (a << 24) | (r << 16) | (g << 8) | b;
                 }
-                blend_over(&mut self.buf[dst_row + px as usize], src);
+                let under = &mut self.buf[dst_row + px as usize];
+                blend_over(under, src);
+                *under = as_picture(*under);
             }
         }
     }
@@ -1018,6 +1045,11 @@ trait GlassPanelController {
     fn glass_tiles(&self, _out: &mut [GlassTile; MAX_GLASS_TILES]) -> usize {
         0
     }
+    /// Which of the glass pieces (`0` when it is one) is of a colour of its own, and which: its
+    /// red, green and blue, and how much of it there is.
+    fn glass_dye(&self) -> Option<(usize, [f32; 4])> {
+        None
+    }
     /// How the glass pieces flow together while they pour out or gather back
     /// (`MenuMaterial::with_tile_flow`); the default keeps them apart.
     fn glass_flow(&self) -> TileFlow {
@@ -1028,6 +1060,46 @@ trait GlassPanelController {
     fn glass_body(&self) -> Option<GlassTile> {
         None
     }
+    /// The Dock this panel has grown out of and stays joined to, in pixels from the card's
+    /// top-left (`MenuMaterial::with_fuse`); `None`, the default, is a panel on its own.
+    fn glass_fuse(&self) -> Option<GlassFuse> {
+        None
+    }
+    /// What lies on the glass of a panel with a `glass_fuse` (raised cards, the light under the
+    /// pointer, a page turning), in pixels from the card's top-left.
+    fn glass_face(&self) -> Option<GlassFace> {
+        None
+    }
+    /// There is no GPU glass to draw it on: what the glass was to show, the panel draws.
+    fn without_gpu(&mut self) {}
+    /// Whether the content is drawn only inside `glass_body`. A panel whose glass moves it along
+    /// (`GlassFuse::content`) draws it whole, once.
+    fn clips_to_body(&self) -> bool {
+        true
+    }
+    /// Opened by a key no window of Mako's heard, over whatever is in front: Windows would not
+    /// give it the keyboard for the asking.
+    fn insists_on_foreground(&self) -> bool {
+        false
+    }
+    /// Where the card goes on screen, in place of beside the anchor.
+    fn card_origin(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// How far the window reaches past the card (left, top, right, bottom, in pixels), in place
+    /// of just its shadow.
+    fn window_pads(&self) -> Option<[i32; 4]> {
+        None
+    }
+    /// Whether the panel's own closing motion ends in a fade; one that ends out of sight needs
+    /// none.
+    fn fades_closing(&self) -> bool {
+        true
+    }
+    /// Whether a click at a point off the card is for a window of ours under it (the Dock).
+    fn passes_click(&self, _lx: f32, _ly: f32) -> bool {
+        false
+    }
     /// Whether the panel's glass grows in by itself as it opens (in `animate`), in place of the
     /// fade in.
     fn morphs_open(&self) -> bool {
@@ -1036,6 +1108,15 @@ trait GlassPanelController {
     /// Called once before the panel first shows; `animated` is false when it opens at once
     /// (scrubbing from another panel). `card` is the card's top-left on screen.
     fn on_open(&mut self, _animated: bool, _card: (i32, i32)) {}
+    /// Its window has come up, in front of everything.
+    fn on_shown(&mut self) {}
+    /// What is behind the Dock's clear glass (`glass_fuse`) was read: now, and as it changes.
+    fn on_behind(&mut self, _behind: &Behind, _theme: &DockTheme) {}
+    /// The page just turned away from, once: its picture is taken before the next is drawn, and
+    /// goes on being shown as `GlassFace::going` says.
+    fn page_left(&mut self) -> Option<PageLeft> {
+        None
+    }
     /// Starts the panel's own closing motion, which `animate` plays; how long it lasts in
     /// seconds, the panel fading out over its end. `None`, the default, just fades out.
     fn on_close(&mut self) -> Option<f32> {
@@ -1096,6 +1177,11 @@ struct PanelRuntime<'a> {
     on_theme: Option<&'a dyn Fn(DockThemeMode)>,
     scrub_targets: &'a [BarScrubTarget],
     scrub_current: Option<TopBarItemId>,
+    /// The text on the Dock's clear glass (`glass_fuse`), which follows what is behind.
+    ink: GlassInk,
+    /// How much there is to see behind it (`Behind::busy`), and how that is on its way there.
+    busy: f32,
+    busy_easing: Easing,
     hover_pt: Option<(f32, f32)>,
     /// The boxes the last drawing asked about the pointer being over (`PanelCanvas::over`).
     hover_zones: Vec<UiRect>,
@@ -1106,6 +1192,8 @@ struct PanelRuntime<'a> {
     opened_at: Instant,
     /// The Dock's clear glass (see `GlassBackdropContext::dock_material`).
     dock_material: bool,
+    /// What the page turned away from last looked like.
+    page_gone: PagePicture,
     /// Where the panel's fade in or out stands.
     fade: PanelFade,
     /// A frame loop (`run_frames`) is drawing: redraws wait for its next frame.
@@ -1132,6 +1220,7 @@ enum PanelFade {
     Gathering {
         elapsed: f32,
         duration: f32,
+        fades: bool,
     },
 }
 
@@ -1144,7 +1233,10 @@ impl PanelFade {
             Self::Opening(elapsed) => open_fade_alpha(elapsed),
             Self::Shown => 1.0,
             Self::Closing(elapsed) => close_fade_alpha(elapsed),
-            Self::Gathering { elapsed, duration } => {
+            Self::Gathering { fades: false, .. } => 1.0,
+            Self::Gathering {
+                elapsed, duration, ..
+            } => {
                 1.0 - smoothstep(Self::GATHER_OPAQUE, 1.0, elapsed / duration.max(1e-3))
             }
         }
@@ -1158,9 +1250,14 @@ impl PanelFade {
             }
             Self::Opening(_) | Self::Shown => Self::Shown,
             Self::Closing(elapsed) => Self::Closing((elapsed + dt).min(CLOSE_FADE_DURATION)),
-            Self::Gathering { elapsed, duration } => Self::Gathering {
+            Self::Gathering {
+                elapsed,
+                duration,
+                fades,
+            } => Self::Gathering {
                 elapsed: (elapsed + dt).min(duration),
                 duration,
+                fades,
             },
         }
     }
@@ -1171,7 +1268,9 @@ impl PanelFade {
             Self::Opening(_) => true,
             Self::Shown => false,
             Self::Closing(elapsed) => elapsed < CLOSE_FADE_DURATION,
-            Self::Gathering { elapsed, duration } => elapsed < duration,
+            Self::Gathering {
+                elapsed, duration, ..
+            } => elapsed < duration,
         }
     }
 
@@ -1225,6 +1324,7 @@ impl PanelRuntime<'_> {
     fn set_theme(&mut self, mode: DockThemeMode) {
         self.theme = self.theme.with_mode(mode);
         self.palette = MenuPalette::for_dock_theme(&self.theme);
+        self.ink = GlassInk::of_theme(&self.theme);
         if let Some(on_theme) = self.on_theme {
             on_theme(mode);
         }
@@ -1305,6 +1405,31 @@ impl PanelRuntime<'_> {
                 )
                 .with_tiles(&tiles[..tile_count])
                 .with_tile_flow(self.controller.glass_flow());
+                let material = match self.controller.glass_dye() {
+                    Some((index, dye)) => material.with_dye(index, dye),
+                    None => material,
+                };
+                let material = match self.controller.glass_fuse() {
+                    Some(fuse) => {
+                        let mut fuse = fuse.moved([self.cap_x, self.cap_y]);
+                        fuse.light_text = self.ink.light_text;
+                        let fused = material
+                            .with_dock_pill(&self.theme, self.scale)
+                            .with_ambient(self.ink.ambient)
+                            .with_fuse(fuse);
+                        match self.controller.glass_face() {
+                            Some(face) => {
+                                let face = face.moved([self.cap_x, self.cap_y]);
+                                fused.with_face(&face, self.scale, &self.theme)
+                            }
+                            None => fused,
+                        }
+                    }
+                    None => {
+                        let text = GlassText { light: self.ink.light_text, busy: self.busy, moving: false };
+                        material.with_text(text, &self.theme)
+                    }
+                };
                 let _ = shader.present_region(
                     upload.then_some((pixels.as_slice(), dirty_rect)),
                     material,
@@ -1348,6 +1473,67 @@ impl PanelRuntime<'_> {
         }
     }
 
+    /// Whether the content is drawn as on dark glass, its text light: as the theme is, or on the
+    /// Dock's glass set clearer than that as what is behind it asks.
+    fn dark_content(&self) -> bool {
+        if matches!(self.presenter, PanelPresenter::Shader { .. }) {
+            self.ink.light_text
+        } else {
+            self.theme.mode.is_dark()
+        }
+    }
+
+    /// Has the text on clear glass follow what is behind it. What is read comes a
+    /// little after it is asked for: from the next frame, or from a timer with none to come.
+    fn follow_ink(&mut self) {
+        let fused = self.controller.glass_fuse().is_some();
+        let PanelPresenter::Shader { shader, .. } = &mut self.presenter else {
+            return;
+        };
+        let card = [
+            self.cap_x + self.cap_w * 0.5,
+            self.cap_y + self.cap_h * 0.5,
+            self.cap_w * 0.5,
+            self.cap_h * 0.5,
+        ];
+        let (behind, more) = shader.read_behind(card);
+        let (busy, moving) = behind.map_or((0.0, false), |behind| {
+            self.busy_easing.toward(behind.busy(), Instant::now())
+        });
+        if (more || (moving && !fused)) && !self.in_frames {
+            // SAFETY: This thread's own window; the timer ends with it.
+            let _ = unsafe { SetTimer(Some(self.hwnd), INK_TIMER_ID, INK_TIMER_MS, None) };
+        }
+        if let Some(behind) = behind {
+            self.controller.on_behind(&behind, &self.theme);
+            let was = self.ink;
+            let in_pieces = self.controller.glass_tiles(&mut [GlassTile::default(); MAX_GLASS_TILES]) > 0;
+            let reach = if fused { SHEET } else if in_pieces { TILES } else { MENU };
+            self.ink = was.following(&behind, &self.theme, reach);
+            let busy = std::mem::replace(&mut self.busy, busy);
+            let dynamic = self.theme.mode.is_dynamic() && was != self.ink;
+            if was.light_text != self.ink.light_text {
+                self.redraw();
+            } else if (dynamic || (!fused && busy != self.busy)) && !self.in_frames {
+                self.present_dirty(false, None, false);
+            }
+        }
+    }
+
+    /// Keeps the picture of a page the panel has turned away from, which is still in its pixels.
+    fn take_page_left(&mut self) {
+        let Some(left) = self.controller.page_left() else {
+            return;
+        };
+        let PanelPresenter::Shader { shader, pixels } = &mut self.presenter else {
+            return;
+        };
+        let size = (self.win_rect.width as usize, self.win_rect.height as usize);
+        let gone = picture_of(pixels, size, (self.cap_x, self.cap_y), &left, &self.page_gone);
+        let _ = shader.set_going(gone.at, &gone.pixels);
+        self.page_gone = gone;
+    }
+
     /// Draws the panel's full content into the presenter's pixels.
     fn draw_content(&mut self) {
         let _ = self.draw_content_region(None);
@@ -1360,6 +1546,8 @@ impl PanelRuntime<'_> {
         let w = self.win_rect.width as usize;
         let h = self.win_rect.height as usize;
         let is_shader = matches!(self.presenter, PanelPresenter::Shader { .. });
+        let dark = self.dark_content();
+        self.take_page_left();
 
         if is_shader && let Some(card_rect) = dirty {
             let x0 = ((self.cap_x + card_rect.x).floor() as i32).clamp(0, w as i32);
@@ -1379,7 +1567,9 @@ impl PanelRuntime<'_> {
                 dst[py * w + ux0..py * w + ux1].fill(0);
             }
             let mut clip = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
-            if let Some(b) = self.controller.glass_body() {
+            if self.controller.clips_to_body()
+                && let Some(b) = self.controller.glass_body()
+            {
                 let (cx, cy) = (b.center[0] + self.cap_x, b.center[1] + self.cap_y);
                 let [hw, hh] = b.half_size;
                 clip = [
@@ -1396,7 +1586,7 @@ impl PanelRuntime<'_> {
                 ox: self.cap_x,
                 oy: self.cap_y,
                 scale: self.scale,
-                dark: self.theme.mode.is_dark(),
+                dark,
                 fonts: &mut self.fonts,
                 accent: xrgb_to_rgb(self.palette.accent),
                 ink: 1.0,
@@ -1458,7 +1648,8 @@ impl PanelRuntime<'_> {
 
         {
             // Content shows only inside the glass while it pours out or gathers back.
-            let clip = self.controller.glass_body().map(|b| {
+            let clips = !is_shader || self.controller.clips_to_body();
+            let clip = self.controller.glass_body().filter(|_| clips).map(|b| {
                 let (cx, cy) = (b.center[0] + self.cap_x, b.center[1] + self.cap_y);
                 let [hw, hh] = b.half_size;
                 [cx - hw, cy - hh, cx + hw, cy + hh]
@@ -1470,7 +1661,7 @@ impl PanelRuntime<'_> {
                 ox: self.cap_x,
                 oy: self.cap_y,
                 scale: self.scale,
-                dark: self.theme.mode.is_dark(),
+                dark,
                 fonts: &mut self.fonts,
                 accent: xrgb_to_rgb(self.palette.accent),
                 ink: 1.0,
@@ -1505,6 +1696,9 @@ const FRAME_STALL: Duration = Duration::from_millis(50);
 /// `WM_MOUSELEAVE` (winuser.h), which the `windows` crate keeps in a feature this crate omits.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const PANEL_TIMER_ID: usize = 99;
+/// Fetches what was read behind the panel (`PanelRuntime::follow_ink`) while it draws no frames.
+const INK_TIMER_ID: usize = 100;
+const INK_TIMER_MS: u32 = 40;
 /// Posted to a panel by what it watches on another thread (`PanelWake`).
 const WM_APP_PANEL_WAKE: u32 = 0x8000 + 48;
 
@@ -1596,6 +1790,14 @@ unsafe extern "system" fn panel_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_NCHITTEST => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32 - rt.win_rect.x;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 - rt.win_rect.y;
+            let (lx, ly) = (x as f32 - rt.cap_x, y as f32 - rt.cap_y);
+            if !rt.inside_card(lx, ly) && rt.controller.passes_click(lx, ly) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
         WM_PAINT => {
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
             return LRESULT(0);
@@ -1604,9 +1806,15 @@ unsafe extern "system" fn panel_wnd_proc(
             if let PanelPresenter::Shader { shader, .. } = &mut rt.presenter {
                 let _ = shader.present_backdrop();
             }
+            rt.follow_ink();
             return LRESULT(0);
         }
         WM_TIMER => {
+            if wparam.0 == INK_TIMER_ID {
+                // SAFETY: This thread's own timer.
+                let _ = unsafe { KillTimer(Some(hwnd), INK_TIMER_ID) };
+                rt.follow_ink();
+            }
             if wparam.0 == PANEL_TIMER_ID {
                 if rt.controller.on_timer() {
                     rt.redraw();
@@ -2030,6 +2238,7 @@ fn run_frames(
             }
         }
         frames += 1;
+        runtime.follow_ink();
         let settled = if open_done.is_some() {
             !fading && !runtime.controller.is_animating() && !runtime.dirty.is_dirty()
         } else {
@@ -2052,6 +2261,9 @@ fn run_frames(
     // SAFETY: As above; the loop's borrow has ended.
     let runtime = unsafe { &mut *rt_ptr };
     runtime.in_frames = false;
+    if open_done.is_some() {
+        runtime.follow_ink();
+    }
     let trailing = std::mem::replace(&mut runtime.dirty, ContentDirty::None);
     if trailing.is_dirty() && open_done.is_some_and(|done| !done.load(Ordering::Acquire)) {
         runtime.redraw_dirty(trailing);
@@ -2084,7 +2296,9 @@ fn run_glass_panel<'a>(
     let margin = (8.0 * scale).round() as i32;
     let gap = (4.0 * scale).round() as i32;
 
-    let (cap_screen_x, cap_screen_y) = if centered_in_monitor {
+    let (cap_screen_x, cap_screen_y) = if let Some(origin) = controller.card_origin() {
+        origin
+    } else if centered_in_monitor {
         (
             monitor_rect.x + (monitor_rect.width - cap_w) / 2,
             monitor_rect.y + ((monitor_rect.height as f32) * 0.22).round() as i32,
@@ -2095,9 +2309,10 @@ fn run_glass_panel<'a>(
         (ox, oy)
     };
 
-    let win_w = cap_w + shadow_pad * 2;
-    let win_h = cap_h + shadow_pad * 2;
-    let win_rect = ScreenRect::new(cap_screen_x - shadow_pad, cap_screen_y - shadow_pad, win_w, win_h);
+    let [pad_l, pad_t, pad_r, pad_b] = controller.window_pads().unwrap_or([shadow_pad; 4]);
+    let win_w = cap_w + pad_l + pad_r;
+    let win_h = cap_h + pad_t + pad_b;
+    let win_rect = ScreenRect::new(cap_screen_x - pad_l, cap_screen_y - pad_t, win_w, win_h);
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let pixels_len = (win_w as usize) * (win_h as usize);
 
@@ -2209,8 +2424,8 @@ fn run_glass_panel<'a>(
     let mut runtime = PanelRuntime {
         hwnd,
         win_rect,
-        cap_x: shadow_pad as f32,
-        cap_y: shadow_pad as f32,
+        cap_x: pad_l as f32,
+        cap_y: pad_t as f32,
         cap_w: cap_w as f32,
         cap_h: cap_h as f32,
         corner_r,
@@ -2223,6 +2438,10 @@ fn run_glass_panel<'a>(
         on_theme,
         scrub_targets,
         scrub_current,
+        ink: GlassInk::of_theme(theme),
+        busy: 0.0,
+        busy_easing: Easing::default(),
+        page_gone: PagePicture::default(),
         hover_pt: None,
         hover_zones: Vec::new(),
         last_hover_render: Instant::now(),
@@ -2242,18 +2461,26 @@ fn run_glass_panel<'a>(
         dismissed: false,
     };
 
+    if matches!(runtime.presenter, PanelPresenter::Layered { .. }) {
+        runtime.controller.without_gpu();
+    }
     runtime.controller.wake_with(PanelWake(hwnd.0 as isize));
     runtime
         .controller
         .on_open(!backdrop.instant_open, (cap_screen_x, cap_screen_y));
     runtime.render_and_present();
 
+    let controller_insists = runtime.controller.insists_on_foreground();
     let rt_ptr: *mut PanelRuntime<'_> = &mut runtime;
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, rt_ptr as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         let _ = SetForegroundWindow(hwnd);
+        if controller_insists && GetForegroundWindow() != hwnd {
+            crate::tracker::take_foreground(hwnd);
+        }
+        (*rt_ptr).controller.on_shown();
         let _ = SetFocus(Some(hwnd));
         if let Some(ms) = timer_ms {
             let _ = SetTimer(Some(hwnd), PANEL_TIMER_ID, ms, None);
@@ -2306,6 +2533,7 @@ fn run_glass_panel<'a>(
             Some(duration) => PanelFade::Gathering {
                 elapsed: 0.0,
                 duration,
+                fades: runtime.controller.fades_closing(),
             },
             None => runtime.fade.closing_from(),
         };
@@ -3084,6 +3312,10 @@ struct ControlCenterPanel {
     media_watch: Option<MediaWatcher>,
     /// Pre-scaled and corner-rounded album cover cached across frames until track or scale changes.
     cover_cache: Option<CachedCoverArt>,
+    /// The colour of the cover, which the player's glass is of.
+    dye: Dye,
+    /// Drawn with no glass shader: the player paints that colour itself.
+    plain: bool,
 }
 
 impl ControlCenterPanel {
@@ -3147,6 +3379,8 @@ impl ControlCenterPanel {
         tiles[CcTile::Appearance as usize] = Motion::new(theme_mode.is_dark());
         let brightness = f32::from(state.brightness.unwrap_or(100).min(100)) / 100.0;
         let volume = Self::shown_volume(&state);
+        let mut dye = Dye::none();
+        dye.take(state.media.cover(), true);
         Self {
             state,
             theme_mode,
@@ -3166,6 +3400,8 @@ impl ControlCenterPanel {
             flow: Flow::Rest,
             media_watch: None,
             cover_cache: None,
+            dye,
+            plain: false,
         }
     }
 
@@ -3191,6 +3427,7 @@ impl ControlCenterPanel {
             Some(media) if media != self.state.media => {
                 self.state.media = media;
                 self.cover_cache = None;
+                self.dye.take(self.state.media.cover(), false);
                 true
             }
             _ => false,
@@ -3524,7 +3761,16 @@ impl ControlCenterPanel {
 
     fn draw_media(&mut self, c: &mut PanelCanvas<'_>, nothing_playing: &str) {
         let s = c.scale;
-        let (r, _) = self.tile_px(CcTile::Media);
+        let (r, radius) = self.tile_px(CcTile::Media);
+        let (on_dye, dyed) = self.dye.ink();
+        if self.plain && dyed > 0.0 {
+            let [red, green, blue, _] = self.dye.now().map(|part| (part * 255.0) as u8);
+            c.fill_rounded_rect(r, radius, (red, green, blue), dyed * 0.9);
+        }
+        let ink = mix_rgb(c.text_rgb(), on_dye, dyed);
+        // Its quieter text is the same ink, thinner: a grey would be lost on a colour.
+        let quiet = mix_rgb(c.muted_rgb(), on_dye, dyed);
+        let quiet_alpha = 1.0 - 0.24 * dyed;
         let art = UiRect::new(r.x + 14.0 * s, r.y + 14.0 * s, 46.0 * s, 46.0 * s);
         let active = self.state.media.active;
         match self.state.media.thumbnail.as_ref().filter(|_| active) {
@@ -3575,7 +3821,7 @@ impl ControlCenterPanel {
                 text,
                 FontRole::Semibold,
                 TextAlign::Left,
-                c.text_rgb(),
+                ink,
                 1.0,
             );
             c.draw_text(
@@ -3583,8 +3829,8 @@ impl ControlCenterPanel {
                 UiRect::new(text.x, text.bottom(), text.w, 15.0 * s),
                 FontRole::Small,
                 TextAlign::Left,
-                c.muted_rgb(),
-                1.0,
+                quiet,
+                quiet_alpha,
             );
         } else {
             c.draw_text(
@@ -3614,12 +3860,12 @@ impl ControlCenterPanel {
                     b.cx(),
                     b.cy(),
                     b.w * 0.5 * squish,
-                    c.hover_rgb(),
-                    c.hover_alpha() * 1.2 * m.hover.value,
+                    mix_rgb(c.hover_rgb(), on_dye, dyed),
+                    c.hover_alpha() * (1.2 + 0.8 * dyed) * m.hover.value,
                 );
             }
             let (rgb, alpha) = if active {
-                (c.text_rgb(), 1.0)
+                (ink, 1.0)
             } else {
                 (c.muted_rgb(), 0.6)
             };
@@ -3811,6 +4057,16 @@ impl GlassPanelController for ControlCenterPanel {
         CcTile::ALL.len()
     }
 
+    fn glass_dye(&self) -> Option<(usize, [f32; 4])> {
+        let index = CcTile::ALL.iter().position(|&tile| tile == CcTile::Media)?;
+        let dye = self.dye.now();
+        (dye[3] > 0.0).then_some((index, dye))
+    }
+
+    fn without_gpu(&mut self) {
+        self.plain = true;
+    }
+
     fn glass_flow(&self) -> TileFlow {
         // Bridges span the gaps as they open (from split 0.4, `reach`) and pinch off as they
         // widen; none while the sheet is whole.
@@ -3903,6 +4159,7 @@ impl GlassPanelController for ControlCenterPanel {
         self.volume_grow.step(dt, 420.0, 1.0);
         // The moon swells in with a little bounce.
         self.night.step(dt, 150.0, 0.72);
+        self.dye.step(dt);
     }
 
     fn animate_dirty(&mut self, dt: f32) -> ContentDirty {
@@ -3918,6 +4175,7 @@ impl GlassPanelController for ControlCenterPanel {
         let before_bright = (self.brightness_shown.value, self.brightness_grow.value);
         let before_vol = (self.volume_shown.value, self.volume_grow.value);
         let before_night = self.night.value;
+        let before_dye = self.dye.ink();
 
         self.animate(dt);
 
@@ -3968,6 +4226,8 @@ impl GlassPanelController for ControlCenterPanel {
                 moved(before_buttons[i].0, self.buttons[i].hover.value)
                     || moved(before_buttons[i].1, self.buttons[i].press.value)
             })
+            || moved(before_dye.1, self.dye.ink().1)
+            || (self.plain && self.dye.is_moving())
         {
             mark(CcTile::Media);
         }
@@ -3996,6 +4256,7 @@ impl GlassPanelController for ControlCenterPanel {
             Flow::Closing { elapsed, .. } => elapsed < Self::GATHER,
         };
         flowing
+            || self.dye.is_moving()
             || self
                 .tiles
                 .iter()
@@ -4097,7 +4358,7 @@ impl GlassPanelController for ControlCenterPanel {
                 CcTile::Focus => self.draw_toggle(
                     c,
                     tile,
-                    ToggleGlyph::Symbol(PanelGlyph::Moon),
+                    ToggleGlyph::Symbol(PanelGlyph::BellSlash),
                     (strings.focus_dnd, on_off(self.state.dnd_enabled)),
                     (94, 92, 230),
                 ),
@@ -5953,6 +6214,8 @@ struct NowPlayingPanel {
     lang: Language,
     media_watch: Option<MediaWatcher>,
     cover_cache: Option<CachedCoverArt>,
+    /// The colour of the cover, which the glass is of.
+    dye: Dye,
     scale: f32,
     pressed: Option<NpButton>,
     focused: Option<NpButton>,
@@ -5963,11 +6226,14 @@ impl NowPlayingPanel {
     const HEIGHT: f32 = 148.0;
 
     fn new(media: MediaPlaybackState, lang: Language) -> Self {
+        let mut dye = Dye::none();
+        dye.take(media.cover(), true);
         Self {
             media,
             lang,
             media_watch: None,
             cover_cache: None,
+            dye,
             scale: 1.0,
             pressed: None,
             focused: None,
@@ -6019,6 +6285,7 @@ impl NowPlayingPanel {
             Some(next) if next != self.media => {
                 self.media = next;
                 self.cover_cache = None;
+                self.dye.take(self.media.cover(), false);
                 true
             }
             _ => false,
@@ -6033,6 +6300,25 @@ impl GlassPanelController for NowPlayingPanel {
 
     fn corner_radius_dip(&self) -> f32 {
         22.0
+    }
+
+    fn glass_dye(&self) -> Option<(usize, [f32; 4])> {
+        let dye = self.dye.now();
+        (dye[3] > 0.0).then_some((0, dye))
+    }
+
+    fn animate_dirty(&mut self, dt: f32) -> ContentDirty {
+        let before = self.dye.ink();
+        self.dye.step(dt);
+        if before == self.dye.ink() {
+            ContentDirty::None
+        } else {
+            ContentDirty::All
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.dye.is_moving()
     }
 
     fn wake_with(&mut self, wake: PanelWake) {
@@ -6052,6 +6338,10 @@ impl GlassPanelController for NowPlayingPanel {
         let pad = 16.0 * s;
         let art = UiRect::new(pad, pad, 62.0 * s, 62.0 * s);
         let active = self.media.active;
+        let (on_dye, dyed) = self.dye.ink();
+        let ink = mix_rgb(c.text_rgb(), on_dye, dyed);
+        let quiet = mix_rgb(c.muted_rgb(), on_dye, dyed);
+        let hover = mix_rgb(c.hover_rgb(), on_dye, dyed);
 
         match self.media.thumbnail.as_ref().filter(|_| active) {
             Some(bitmap) => {
@@ -6089,7 +6379,7 @@ impl GlassPanelController for NowPlayingPanel {
                     art.cx(),
                     art.cy(),
                     24.0 * s,
-                    c.muted_rgb(),
+                    quiet,
                     0.92,
                 );
             }
@@ -6102,7 +6392,7 @@ impl GlassPanelController for NowPlayingPanel {
             UiRect::new(tx, pad + 2.0 * s, tw, 15.0 * s),
             FontRole::Small,
             TextAlign::Left,
-            c.muted_rgb(),
+            quiet,
             0.84,
         );
         if active && !self.media.title.trim().is_empty() {
@@ -6111,7 +6401,7 @@ impl GlassPanelController for NowPlayingPanel {
                 UiRect::new(tx, pad + 20.0 * s, tw, 20.0 * s),
                 FontRole::Semibold,
                 TextAlign::Left,
-                c.text_rgb(),
+                ink,
                 0.98,
             );
             if !self.media.artist.trim().is_empty() {
@@ -6120,7 +6410,7 @@ impl GlassPanelController for NowPlayingPanel {
                     UiRect::new(tx, pad + 42.0 * s, tw, 16.0 * s),
                     FontRole::Small,
                     TextAlign::Left,
-                    c.muted_rgb(),
+                    quiet,
                     0.90,
                 );
             }
@@ -6130,7 +6420,7 @@ impl GlassPanelController for NowPlayingPanel {
                 UiRect::new(tx, pad + 22.0 * s, tw, 20.0 * s),
                 FontRole::Semibold,
                 TextAlign::Left,
-                c.muted_rgb(),
+                quiet,
                 0.88,
             );
         }
@@ -6167,7 +6457,7 @@ impl GlassPanelController for NowPlayingPanel {
                     rect.cx(),
                     rect.cy(),
                     rect.w * 0.5 * squish,
-                    c.hover_rgb(),
+                    hover,
                     bg_alpha,
                 );
             } else if hov || prs {
@@ -6175,7 +6465,7 @@ impl GlassPanelController for NowPlayingPanel {
                     rect.cx(),
                     rect.cy(),
                     rect.w * 0.5 * squish,
-                    c.hover_rgb(),
+                    hover,
                     if prs { 0.30 } else { c.hover_alpha() * 1.2 },
                 );
             }
@@ -6185,9 +6475,9 @@ impl GlassPanelController for NowPlayingPanel {
             }
 
             let (rgb, alpha) = if active {
-                (c.text_rgb(), 0.98)
+                (ink, 0.98)
             } else {
-                (c.muted_rgb(), 0.55)
+                (quiet, 0.55)
             };
             c.draw_glyph(glyph, rect.cx(), rect.cy(), glyph_sz * s * squish, rgb, alpha);
         }
@@ -6326,6 +6616,67 @@ fn rgb_from_u32(hex: u32) -> (u8, u8, u8) {
         ((hex >> 8) & 0xFF) as u8,
         (hex & 0xFF) as u8,
     )
+}
+
+/// The round mark of a search result with no icon of its own, centred on `bcx`, `bcy`.
+fn draw_result_badge(
+    c: &mut PanelCanvas<'_>,
+    item: &SpotlightEntry,
+    bcx: f32,
+    bcy: f32,
+    is_sel: bool,
+) {
+    let s = c.scale;
+    let badge = match item.kind {
+        SpotlightItemKind::Calculator => "=",
+        SpotlightItemKind::Converter => "⇄",
+        SpotlightItemKind::OpenWindow => "❏",
+        SpotlightItemKind::App => "◈",
+        SpotlightItemKind::Folder => "▣",
+        SpotlightItemKind::RecentFile => "▤",
+        // Drawn below.
+        _ => "",
+    };
+    let (badge_bg, badge_bg_alpha, badge_fg) = if is_sel {
+        ((255, 255, 255), 0.24, (255, 255, 255))
+    } else if let Some(rgb) = item.accent_rgb {
+        let tint = rgb_from_u32(rgb);
+        (tint, 0.20, tint)
+    } else {
+        match item.kind {
+            SpotlightItemKind::Timer => ((255, 159, 10), 0.20, (255, 159, 10)),
+            SpotlightItemKind::Alarm => ((255, 105, 97), 0.20, (255, 105, 97)),
+            SpotlightItemKind::Action => (c.accent_rgb(), 0.18, c.accent_rgb()),
+            SpotlightItemKind::Calculator | SpotlightItemKind::Converter => {
+                ((48, 209, 88), 0.18, (48, 209, 88))
+            }
+            SpotlightItemKind::OpenWindow => ((64, 156, 255), 0.20, (64, 156, 255)),
+            SpotlightItemKind::Clipboard => ((175, 130, 255), 0.20, (175, 130, 255)),
+            _ => (c.hover_rgb(), 0.14, c.text_rgb()),
+        }
+    };
+    c.fill_circle(bcx, bcy, 13.0 * s, badge_bg, badge_bg_alpha);
+    // No font of the interface has these signs.
+    let glyph = match item.kind {
+        SpotlightItemKind::Action => Some(PanelGlyph::Bolt),
+        SpotlightItemKind::Setting => Some(PanelGlyph::Sliders),
+        SpotlightItemKind::Clipboard => Some(PanelGlyph::Clipboard),
+        SpotlightItemKind::Timer | SpotlightItemKind::Alarm => Some(PanelGlyph::Timer),
+        SpotlightItemKind::CalendarEvent => Some(PanelGlyph::Calendar),
+        _ => None,
+    };
+    if let Some(glyph) = glyph {
+        c.draw_glyph(glyph, bcx, bcy, 14.0 * s, badge_fg, 0.96);
+        return;
+    }
+    c.draw_text(
+        badge,
+        UiRect::new(bcx - 10.0 * s, bcy - 10.0 * s, 20.0 * s, 20.0 * s),
+        FontRole::Semibold,
+        TextAlign::Center,
+        badge_fg,
+        0.96,
+    );
 }
 
 impl SpotlightPanel {
@@ -6528,49 +6879,7 @@ impl GlassPanelController for SpotlightPanel {
                     c.fill_rounded_rect(row, 10.0 * s, c.hover_rgb(), c.hover_alpha());
                 }
 
-                let badge = match item.kind {
-                    SpotlightItemKind::Calculator => "=",
-                    SpotlightItemKind::Converter => "⇄",
-                    SpotlightItemKind::Timer => "◔",
-                    SpotlightItemKind::Alarm => "◷",
-                    SpotlightItemKind::CalendarEvent => "◫",
-                    SpotlightItemKind::Action => "⚡",
-                    SpotlightItemKind::Setting => "⚙",
-                    SpotlightItemKind::OpenWindow => "❏",
-                    SpotlightItemKind::Clipboard => "⎘",
-                    SpotlightItemKind::App => "◈",
-                    SpotlightItemKind::Folder => "▣",
-                    SpotlightItemKind::RecentFile => "▤",
-                };
-                let (badge_bg, badge_bg_alpha, badge_fg) = if is_sel {
-                    ((255, 255, 255), 0.24, (255, 255, 255))
-                } else if let Some(rgb) = item.accent_rgb {
-                    let tint = rgb_from_u32(rgb);
-                    (tint, 0.20, tint)
-                } else {
-                    match item.kind {
-                        SpotlightItemKind::Timer => ((255, 159, 10), 0.20, (255, 159, 10)),
-                        SpotlightItemKind::Alarm => ((255, 105, 97), 0.20, (255, 105, 97)),
-                        SpotlightItemKind::Action => (c.accent_rgb(), 0.18, c.accent_rgb()),
-                        SpotlightItemKind::Calculator | SpotlightItemKind::Converter => {
-                            ((48, 209, 88), 0.18, (48, 209, 88))
-                        }
-                        SpotlightItemKind::OpenWindow => ((64, 156, 255), 0.20, (64, 156, 255)),
-                        SpotlightItemKind::Clipboard => ((175, 130, 255), 0.20, (175, 130, 255)),
-                        _ => (c.hover_rgb(), 0.14, c.text_rgb()),
-                    }
-                };
-                let bcx = row.x + 22.0 * s;
-                let bcy = row.cy();
-                c.fill_circle(bcx, bcy, 13.0 * s, badge_bg, badge_bg_alpha);
-                c.draw_text(
-                    badge,
-                    UiRect::new(bcx - 10.0 * s, bcy - 10.0 * s, 20.0 * s, 20.0 * s),
-                    FontRole::Semibold,
-                    TextAlign::Center,
-                    badge_fg,
-                    0.96,
-                );
+                draw_result_badge(c, item, row.x + 22.0 * s, row.cy(), is_sel);
 
                 let fg = if is_sel { (255, 255, 255) } else { c.text_rgb() };
                 let sub_fg = if is_sel { (235, 244, 255) } else { c.muted_rgb() };
@@ -8665,6 +8974,7 @@ mod tests {
         let (end, alphas) = play(PanelFade::Gathering {
             elapsed: 0.0,
             duration: ControlCenterPanel::GATHER,
+            fades: true,
         });
         assert!(!end.is_running());
         assert_eq!(alphas[0], 1.0);
@@ -9344,6 +9654,10 @@ mod tests {
                 lift: 0.0,
             },
         };
+        let area = [margin, margin, cw, ch];
+        let in_pieces = panel.glass_tiles(&mut [GlassTile::default(); MAX_GLASS_TILES]) > 0;
+        let reach = if in_pieces { TILES } else { MENU };
+        let (ink, behind) = crate::launcher::snapshots::behind_in(backdrop, (w, h), area, theme, reach);
         let mut foreground = vec![0u32; (w * h) as usize];
         let mut fonts = PanelFonts::new(scale);
         {
@@ -9354,7 +9668,7 @@ mod tests {
                 ox: margin,
                 oy: margin,
                 scale,
-                dark: theme.mode.is_dark(),
+                dark: ink.light_text,
                 fonts: &mut fonts,
                 accent: xrgb_to_rgb(MenuPalette::for_dock_theme(theme).accent),
                 ink: 1.0,
@@ -9394,6 +9708,12 @@ mod tests {
         )
         .with_tiles(&tiles[..count])
         .with_tile_flow(panel.glass_flow());
+        let text = GlassText { light: ink.light_text, busy: behind.busy(), moving: false };
+        let material = material.with_text(text, theme);
+        let material = match panel.glass_dye() {
+            Some((index, dye)) => material.with_dye(index, dye),
+            None => material,
+        };
         let out = gpu.render((w, h), backdrop, &foreground, material).unwrap();
         out.iter()
             .zip(backdrop)
@@ -9474,6 +9794,46 @@ mod tests {
                     );
                     std::fs::write(
                         dir.join(format!("cc-{theme_name}-{state_name}-{material_name}.png")),
+                        crate::test_png::encode_png(w, h, &rgb),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    /// Control Center at tones from clear to thick, with the player in its cover's colour, over a
+    /// dark app and a light page:
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows control_center_tone_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn control_center_tone_snapshot() {
+        use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let margin = 28.0f32;
+        for (theme_name, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+            for tone in [1u32, 5, 12, 50] {
+                let theme = theme.clone().with_tint_level(Some(tone as f32 / 100.0));
+                for (page, paper, ink) in [("app", 0xFF17_181Cu32, 0xFFC8_CCD4u32), ("page", 0xFFFF_FFFF, 0xFF20_2226)] {
+                    let mut state = sample_control_center();
+                    state.media.thumbnail = Some(IconBitmap::new(64, 64, vec![0xFF2A_5BE0; 64 * 64]));
+                    let mut panel = ControlCenterPanel::new(state, theme.mode, 0, Language::default());
+                    let (dw, dh) = panel.size_dip();
+                    let (w, h) = ((dw + margin * 2.0) as u32, (dh + margin * 2.0) as u32);
+                    let backdrop: Vec<u32> = (0..w * h)
+                        .map(|i| {
+                            let (x, y) = (i % w, i / w);
+                            let letter = y % 22 < 9 && (x * 7 + y / 22 * 31) % 23 < 15;
+                            if letter { ink } else { paper }
+                        })
+                        .collect();
+                    let rgb = render_glass(&gpu, &mut panel, &theme, (w, h), margin, &backdrop, 0.0, 1.0);
+                    std::fs::write(
+                        dir.join(format!("tone-{theme_name}-{page}-{tone:02}.png")),
                         crate::test_png::encode_png(w, h, &rgb),
                     )
                     .unwrap();
@@ -9619,6 +9979,7 @@ mod tests {
             let mut fade = PanelFade::Gathering {
                 elapsed: 0.0,
                 duration: panel.on_close().unwrap(),
+                fades: true,
             };
             while fade.is_running() {
                 fade = fade.advanced(FRAME);
@@ -9708,6 +10069,7 @@ mod tests {
             let mut fade = PanelFade::Gathering {
                 elapsed: 0.0,
                 duration: panel.on_close().unwrap(),
+                fades: true,
             };
             while fade.is_running() {
                 fade = fade.advanced(FRAME);
@@ -9884,6 +10246,21 @@ mod tests {
                         Box::new(BatteryPanel::new(BatteryStatus::default(), lang)),
                     ),
                     (
+                        "about",
+                        Box::new(AboutMakoPanel {
+                            info: SystemInfoSnapshot {
+                                version: env!("CARGO_PKG_VERSION"),
+                                os_name: "Windows 11 Pro".into(),
+                                cpu_summary: "AMD Ryzen 5 · 12 threads".into(),
+                                ram_summary: "16 GB".into(),
+                                display_summary: "16 GB".into(),
+                                render_backend: "16 GB".into(),
+                            },
+                            lang,
+                            close_btn: UiRect::new(0.0, 0.0, 0.0, 0.0),
+                        }),
+                    ),
+                    (
                         "network",
                         Box::new(NetworkPanel::new(NetworkStatus::default(), lang)),
                     ),
@@ -9951,6 +10328,99 @@ mod tests {
                         crate::test_png::encode_png(w, h, &rgb),
                     )
                     .unwrap();
+                }
+            }
+        }
+    }
+
+    /// A wallpaper of stars over a dark blue, with a bright orange cloud low on the left.
+    fn night_sky(u: f32, v: f32, (x, y): (u32, u32)) -> u32 {
+        let cloud = ((v - 0.62 - 0.22 * u + 0.05 * (u * 17.0).sin()) * 9.0).clamp(0.0, 1.0) * (1.0 - u * 0.75);
+        let (cx, cy) = (x / 34, y / 34);
+        let seed = (cx * 73 + cy * 151 + cx * cy * 7) % 97;
+        let star = [(seed * 13 % 30 + 2) as f32, (seed * 29 % 30 + 2) as f32];
+        let far = ((x % 34) as f32 - star[0]).hypot((y % 34) as f32 - star[1]);
+        let glow = (1.0 - far / (1.2 + (seed % 5) as f32 * 0.7)).max(0.0);
+        let parts = [(14.0, 224.0), (22.0, 132.0), (44.0, 84.0)];
+        let [r, g, b] = parts.map(|(sky, dust)| {
+            let base: f32 = sky + (dust - sky) * cloud;
+            (base + (255.0 - base) * glow) as u32
+        });
+        0xFF00_0000 | r << 16 | g << 8 | b
+    }
+
+    /// Every panel through the real glass, at next to no tone and at the theme's own, over a dark
+    /// app and a light page: `panels-<theme>-<page>-<tone>-<panel>.png`.
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows every_panel_tone_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn every_panel_tone_snapshot() {
+        use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let lang = Language::PtBr;
+        let margin = 28.0f32;
+        for (theme_name, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+            for tone in [0.01f32, theme.mode.default_tint_level()] {
+                let theme = theme.clone().with_tint_level(Some(tone));
+                let pages = [
+                    ("app", 0xFF17_181Cu32, 0xFFC8_CCD4u32),
+                    ("page", 0xFFFF_FFFF, 0xFF20_2226),
+                    ("sky", 0, 0),
+                ];
+                for (page, paper, ink) in pages {
+                    let mut media = sample_control_center().media;
+                    media.thumbnail = Some(IconBitmap::new(64, 64, vec![0xFFE0_5A30; 64 * 64]));
+                    let mut spotlight = SpotlightPanel::new(
+                        Arc::from(["Spotify", "Steam", "Settings"].map(|title| SpotlightItem {
+                            kind: SpotlightItemKind::App,
+                            title: title.into(),
+                            subtitle: "Apps".into(),
+                            target: title.into(),
+                        })),
+                        CalendarData::default(),
+                        Runtime::default(),
+                        Date::new(2026, 12, 15).at(15, 0),
+                        2_000_000,
+                        lang,
+                        true,
+                        true,
+                    );
+                    let _ = spotlight.on_char('s');
+                    let panels: Vec<(&str, Box<dyn GlassPanelController>)> = vec![
+                        ("spotlight", Box::new(spotlight)),
+                        ("battery", Box::new(BatteryPanel::new(BatteryStatus::default(), lang))),
+                        ("network", Box::new(NetworkPanel::new(NetworkStatus::default(), lang))),
+                        ("clock", Box::new(ClockCalendarPanel::new(lang, true))),
+                        ("playing", Box::new(NowPlayingPanel::new(media, lang))),
+                        ("tray", Box::new(TrayPanel::new(Vec::new(), Vec::new(), lang, 1.0, None))),
+                    ];
+                    for (name, mut panel) in panels {
+                        let (dw, dh) = panel.size_dip();
+                        let (w, h) = ((dw + margin * 2.0) as u32, (dh + margin * 2.0) as u32);
+                        let backdrop: Vec<u32> = (0..w * h)
+                            .map(|i| {
+                                let (x, y) = (i % w, i / w);
+                                if page == "sky" {
+                                    return night_sky(x as f32 / w as f32, y as f32 / h as f32, (x, y));
+                                }
+                                let letter = y % 22 < 9 && (x * 7 + y / 22 * 31) % 23 < 15;
+                                if letter { ink } else { paper }
+                            })
+                            .collect();
+                        let rgb = render_panel_glass(
+                            &gpu, panel.as_mut(), 1.0, &theme, (w, h), margin, &backdrop, 0.0, 1.0,
+                        );
+                        let of = if tone < 0.02 { "clear" } else { "own" };
+                        std::fs::write(
+                            dir.join(format!("panels-{theme_name}-{page}-{of}-{name}.png")),
+                            crate::test_png::encode_png(w, h, &rgb),
+                        )
+                        .unwrap();
+                    }
                 }
             }
         }

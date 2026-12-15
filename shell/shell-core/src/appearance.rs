@@ -11,16 +11,18 @@ pub enum SettingsPage {
     #[default]
     Appearance,
     DesktopDock,
+    Launcher,
     MenuBar,
     Spotlight,
     Wallpaper,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Appearance,
         Self::DesktopDock,
+        Self::Launcher,
         Self::MenuBar,
         Self::Spotlight,
         Self::Wallpaper,
@@ -31,6 +33,7 @@ impl SettingsPage {
             Self::General => t.general,
             Self::Appearance => t.appearance,
             Self::DesktopDock => t.desktop_dock,
+            Self::Launcher => t.launcher,
             Self::MenuBar => t.menu_bar,
             Self::Spotlight => t.spotlight,
             Self::Wallpaper => t.wallpaper,
@@ -279,8 +282,22 @@ impl GlassProfile {
     }
 
     pub fn blur(self, mode: DockThemeMode) -> f32 {
+        let nominal = if mode.is_dark() { 0.78 } else { 1.20 };
         self.blur_radius
-            .unwrap_or_else(|| self.tint_ramp(mode, if mode.is_dark() { 0.78 } else { 1.20 }, 3.0))
+            .unwrap_or_else(|| self.tint_ramp(mode, nominal, 3.0).max(nominal))
+    }
+
+    /// What a blur of `base` is with this setting: all of it at the default, next to none with the
+    /// slider at its start, twice as much at its end.
+    pub fn blurred(self, mode: DockThemeMode, base: f32) -> f32 {
+        let nominal = if mode.is_dark() { 0.78 } else { 1.20 };
+        let blur = self.blur(mode);
+        let much = if blur <= nominal {
+            0.15 + 0.85 * blur / nominal
+        } else {
+            1.0 + (blur - nominal) / (3.0 - nominal)
+        };
+        base * much.clamp(0.15, 2.0)
     }
 
     pub(crate) fn tint_ramp(self, mode: DockThemeMode, nominal: f32, max: f32) -> f32 {
@@ -543,6 +560,9 @@ pub struct DockPreferences {
     /// Enable global `Ctrl+Alt` window tiling shortcuts and glass snap preview.
     #[serde(default = "default_true")]
     pub show_window_tiling: bool,
+    /// A tap of the Windows key opens the launcher in place of Start.
+    #[serde(default = "default_true")]
+    pub launcher_key: bool,
 }
 
 impl DockPreferences {
@@ -634,6 +654,7 @@ impl Default for DockPreferences {
             show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
+            launcher_key: true,
         }
     }
 }
@@ -649,6 +670,9 @@ pub struct Appearance {
     /// Settings → Menu Bar.
     #[serde(default)]
     pub menu_bar: crate::menu_bar::MenuBarConfig,
+    /// Settings → Launcher.
+    #[serde(default)]
+    pub launcher: crate::launcher::LauncherPreferences,
 }
 
 impl Appearance {
@@ -674,11 +698,13 @@ impl Appearance {
             let mut app = config.appearance();
             app.glass = app.glass.sanitize();
             app.dock = app.dock.sanitize();
+            app.launcher = app.launcher.sanitize();
             return Ok(app);
         }
         let mut app: Self = serde_json::from_str(raw)?;
         app.glass = app.glass.sanitize();
         app.dock = app.dock.sanitize();
+        app.launcher = app.launcher.sanitize();
         Ok(app)
     }
 }
@@ -686,6 +712,18 @@ impl Appearance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One Blur setting for everything: what has a blur of its own has more or less of it.
+    #[test]
+    fn every_blur_follows_the_setting() {
+        for mode in [DockThemeMode::Light, DockThemeMode::Dark] {
+            let at = |blur| GlassProfile { blur_radius: blur, ..GlassProfile::default() }.blurred(mode, 28.0);
+            assert!((at(None) - 28.0).abs() < 0.01, "{mode:?}: {}", at(None));
+            let steps = [0.0, 0.5, 1.5, 2.2, 3.0].map(|blur| at(Some(blur)));
+            assert!(steps.windows(2).all(|pair| pair[1] > pair[0] + 3.0), "{mode:?}: {steps:?}");
+            assert!(steps[0] < 5.0 && (steps[4] - 56.0).abs() < 0.01);
+        }
+    }
 
     #[test]
     fn appearance_profile_json_round_trips_and_imports_full_dock_config() {
@@ -696,6 +734,8 @@ mod tests {
         };
         custom.dock.icon_size = 58.0;
         custom.menu_bar.show_now_playing = false;
+        custom.launcher.put_tab(0, None);
+        custom.launcher.blur_around = true;
 
         let json = custom.to_profile_json().unwrap();
         let imported = Appearance::from_profile_json(&json).unwrap();

@@ -57,7 +57,7 @@ use shell_ui::RectF;
 
 #[path = "menu_glass_gpu.rs"]
 pub(crate) mod gpu;
-use gpu::{MenuMaterial, MenuShader};
+use gpu::{GlassText, MenuMaterial, MenuShader};
 
 /// Outcome of a top-bar Liquid Glass popup menu supporting horizontal menu scrubbing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +86,11 @@ pub(crate) const WM_APP_DISMISS_POPUP: u32 = 0x8000 + 47;
 /// Call this just before hiding a popup whose caller hands the foreground back itself
 /// (`GlassBackdropContext::hands_back_foreground`): it parks the foreground on a hidden window of
 /// this thread, which the next popup then takes over, or the caller gives back to the app.
+/// A popup that closes because an app was brought forward leaves that app there.
 pub(crate) fn park_foreground_for_next_popup() {
+    if !crate::tracker::Front::now().can_be_parked() {
+        return;
+    }
     thread_local! {
         static KEEPER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     }
@@ -480,6 +484,8 @@ struct GlassMenuRuntime {
     backdrop_pending: bool,
     glass_mask: Vec<u32>,
     palette: MenuPalette,
+    /// Its labels: as the theme has them, or as what is behind clear glass asks.
+    text: GlassText,
     theme: DockTheme,
     dock_origin_x: f32,
     dock_lip_y: f32,
@@ -528,6 +534,9 @@ struct GlassMenuRuntime {
     nav_horizontal: Option<i32>,
     done: Arc<AtomicBool>,
 }
+/// The longest a menu waits, before it is shown, for what is behind it: a display's worth of frames
+/// at most, where the capture starts with it.
+const FIRST_BACKDROP: Duration = Duration::from_millis(60);
 const SUBMENU_HOVER_OPEN_DELAY: Duration = Duration::from_millis(110);
 const SUBMENU_GRACE_CLOSE_DELAY: Duration = Duration::from_millis(145);
 
@@ -535,17 +544,20 @@ impl GlassMenuRuntime {
     fn update_theme(&mut self, theme: &DockTheme) {
         self.theme = theme.clone();
         self.palette = MenuPalette::for_dock_theme(theme);
+        self.text.light = theme.mode.is_dark();
         self.base_glass.clear();
         self.overlay_dirty = true;
         self.animating = true;
         if let MenuPresenter::Live { backdrop, .. } = &mut self.presenter {
             let blur = menu_backdrop_blur(theme, self.liquid_droplet, self.scale);
+            let tint = if self.liquid_droplet { self.palette.tint } else { plain_menu_tint(theme) };
+            let (tint, tone_curve) = self.palette.plain(theme, tint);
             let _ = backdrop.set_menu_theme(
                 theme.mode,
-                self.palette.tint,
+                tint,
                 blur,
                 theme.glass.saturation_boost,
-                self.palette.tone_curve,
+                tone_curve,
             );
         }
         if let Some(child) = &mut self.active_submenu {
@@ -919,6 +931,18 @@ impl GlassMenuRuntime {
     /// Updates the optical silhouette, selection and premultiplied foreground.
     fn render_and_present(&mut self, vsync: bool) -> bool {
         self.backdrop_pending = false;
+        if let MenuPresenter::Shader { shader, .. } = &mut self.presenter {
+            let half = [self.capsule_w * 0.5, self.capsule_h * 0.5];
+            let area = [self.capsule_x + half[0], self.capsule_y + half[1], half[0], half[1]];
+            let text = shader.text_over(area, &self.theme);
+            let was = std::mem::replace(&mut self.text, text);
+            if was.light != text.light {
+                self.palette.set_light_text(text.light);
+                self.base_glass.clear();
+                self.overlay_dirty = true;
+            }
+        }
+        let follows = self.text.moving && !self.closing;
         let w = self.window_rect.width as usize;
         let h = self.window_rect.height as usize;
         let base_bottom = self.capsule_y + self.capsule_h;
@@ -1025,8 +1049,9 @@ impl GlassMenuRuntime {
                     self.scale,
                     &self.theme,
                     &self.palette,
-                );
-                return matches!(shader.present(None, material, vsync), Ok(false));
+                )
+                .with_text(self.text, &self.theme);
+                return matches!(shader.present(None, material, vsync), Ok(false)) || follows;
             }
         }
 
@@ -1270,7 +1295,7 @@ impl GlassMenuRuntime {
                                 live_sc_x,
                                 ty,
                                 fg_col,
-                                (0.58 + 0.32 * white_t) * row_alpha,
+                                (0.68 + 0.22 * white_t) * row_alpha,
                                 clip_to_glass,
                             );
                         }
@@ -1377,9 +1402,10 @@ impl GlassMenuRuntime {
                     self.scale,
                     &self.theme,
                     &self.palette,
-                );
+                )
+                .with_text(self.text, &self.theme);
                 let slice = upload_overlay.then_some(pixels.as_slice());
-                return matches!(shader.present(slice, material, vsync), Ok(false));
+                return matches!(shader.present(slice, material, vsync), Ok(false)) || follows;
             }
             MenuPresenter::Live { backdrop, pixels } => {
                 if !self.liquid_droplet {
@@ -1449,6 +1475,11 @@ impl GlassMenuRuntime {
         {
             // Draw outside the window procedure. If the crop is busy, reuse the animation wake.
             self.animating = matches!(shader.present_backdrop(), Ok(false));
+            // What it blurs, and its labels, follow what came: played as any other motion of its.
+            let half = [self.capsule_w * 0.5, self.capsule_h * 0.5];
+            let area = [self.capsule_x + half[0], self.capsule_y + half[1], half[0], half[1]];
+            let text = shader.text_over(area, &self.theme);
+            self.animating |= text.moving || text.light != self.text.light;
         }
     }
 }
@@ -1802,11 +1833,7 @@ fn build_menu_runtime(
         let prefer_host_backdrop = !liquid_droplet && capture_source.is_none();
         if prefer_host_backdrop {
             let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
-            let menu_tint = if theme.mode.is_dark() {
-                [0.105, 0.112, 0.132, 0.48]
-            } else {
-                [0.97, 0.982, 0.996, 0.58]
-            };
+            let (menu_tint, tone_curve) = palette.plain(theme, plain_menu_tint(theme));
             if let Ok(backdrop) = ctx.dxgi_device().and_then(|dxgi| {
                 HostBackdrop::new_menu(
                     hwnd,
@@ -1814,9 +1841,9 @@ fn build_menu_runtime(
                     &dxgi,
                     theme.mode,
                     menu_tint,
-                    5.0,
+                    menu_backdrop_blur(theme, false, scale),
                     theme.glass.saturation_boost,
-                    palette.tone_curve,
+                    tone_curve,
                 )
             }) {
                 let presenter = MenuPresenter::Live {
@@ -1851,8 +1878,11 @@ fn build_menu_runtime(
             hwnd.0
         ));
         if excluded
-            && let Ok(shader) = MenuShader::new(ctx, hwnd, window_rect, capture_source)
+            && let Ok(mut shader) = MenuShader::new(ctx, hwnd, window_rect, capture_source)
         {
+            if capture_source.is_some_and(CaptureSource::rests_unused) {
+                shader.wait_for_backdrop(FIRST_BACKDROP);
+            }
             let waitable = shader.waitable_handle();
             let presenter = MenuPresenter::Shader {
                 shader: Box::new(shader),
@@ -1861,16 +1891,17 @@ fn build_menu_runtime(
             return Some((hwnd, presenter, waitable));
         }
         let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+        let (plain_tint, plain_curve) = palette.plain(theme, palette.tint);
         if let Ok(backdrop) = ctx.dxgi_device().and_then(|dxgi| {
             HostBackdrop::new_menu(
                 hwnd,
                 window_rect,
                 &dxgi,
                 theme.mode,
-                palette.tint,
+                plain_tint,
                 menu_backdrop_blur(theme, liquid_droplet, scale),
                 theme.glass.saturation_boost,
-                palette.tone_curve,
+                plain_curve,
             )
         }) {
             let presenter = MenuPresenter::Live {
@@ -1941,6 +1972,7 @@ fn build_menu_runtime(
             vec![0; frame_pixels]
         },
         palette,
+        text: GlassText::of_theme(theme),
         theme: theme.clone(),
         dock_origin_x,
         dock_lip_y,
@@ -2068,6 +2100,15 @@ pub fn show_glass_menu_with_scrub(
         scrub_current,
         None,
     )
+}
+
+/// The tint of a menu on the system's blur (Finder's), at the theme's own tone.
+fn plain_menu_tint(theme: &DockTheme) -> [f32; 4] {
+    if theme.mode.is_dark() {
+        [0.105, 0.112, 0.132, 0.48]
+    } else {
+        [0.97, 0.982, 0.996, 0.58]
+    }
 }
 
 fn menu_backdrop_blur(theme: &DockTheme, droplet: bool, scale: f32) -> f32 {

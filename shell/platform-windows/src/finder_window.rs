@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use mako_chrome::{ChromeHitTarget, WindowCapabilities};
 use shell_core::i18n::{active_language, fill, finder_strings, ui_strings};
@@ -20,6 +20,7 @@ use crate::app_window::{
     WinCursor, WinModifiers,
 };
 use crate::dcomp::DCompContext;
+use crate::dock_capture::{CaptureSource, menu_adapter};
 use crate::glass_menu::{
     AnchorPlacement, GlassBackdropContext, GlassMenuEntry, GlassMenuIcon, show_glass_menu,
 };
@@ -180,6 +181,26 @@ struct PendingFinderMenu {
     dpi_scale: f32,
     spec: FinderMenuSpec,
     dcomp_ctx: Option<Arc<DCompContext>>,
+    capture: Option<CaptureSource>,
+}
+
+/// What the menus' glass sees what is behind through, started once for the process
+/// (`CaptureSource::for_menus`): empty until it is there.
+type MenuCapture = Arc<OnceLock<Option<CaptureSource>>>;
+
+/// Starts it on a thread of its own, as that takes longer than a frame.
+fn start_menu_capture(ctx: &DCompContext) -> MenuCapture {
+    let capture = MenuCapture::default();
+    if let Some(adapter) = menu_adapter(ctx) {
+        let into = Arc::clone(&capture);
+        let _ = std::thread::Builder::new()
+            .name("mako-menu-capture".into())
+            .spawn(move || {
+                crate::glass_menu::prewarm_shader();
+                let _ = into.set(CaptureSource::for_menus(adapter));
+            });
+    }
+    capture
 }
 
 #[derive(Default)]
@@ -188,6 +209,7 @@ struct PendingFinderOps {
     context_menu_open: bool,
     pending_external_drag: Option<(Vec<PathBuf>, bool)>,
     completed_menu_result: Option<Option<FinderMenuAction>>,
+    menu_capture: MenuCapture,
 }
 
 /// Mutable view of `MakoAppWindow` + Finder modal queues passed into `FinderWindowHandler`.
@@ -238,6 +260,7 @@ impl FinderWindowCtx<'_> {
         } else {
             AnchorPlacement::Cursor
         };
+        let capture = self.ops.borrow().menu_capture.get().cloned().flatten();
         self.ops.borrow_mut().pending_context_menu = Some(PendingFinderMenu {
             anchor,
             monitor_rect,
@@ -245,6 +268,7 @@ impl FinderWindowCtx<'_> {
             dpi_scale,
             spec,
             dcomp_ctx,
+            capture,
         });
         true
     }
@@ -283,10 +307,16 @@ impl FinderWindow {
             accept_drops: true,
             capabilities: WindowCapabilities::STANDARD,
         };
-        let app = MakoAppWindow::create(&cfg)?;
+        let mut app = MakoAppWindow::create(&cfg)?;
+        let menu_capture = app
+            .ensure_dcomp_ctx()
+            .map_or_else(MenuCapture::default, |ctx| start_menu_capture(&ctx));
         Ok(Self {
             app,
-            ops: Rc::new(RefCell::new(PendingFinderOps::default())),
+            ops: Rc::new(RefCell::new(PendingFinderOps {
+                menu_capture,
+                ..PendingFinderOps::default()
+            })),
         })
     }
 
@@ -377,6 +407,7 @@ impl PendingFinderMenu {
             dpi_scale,
             spec,
             dcomp_ctx,
+            capture,
         } = self;
 
         const ID_OPEN: u32 = 101;
@@ -754,10 +785,11 @@ impl PendingFinderMenu {
         };
         let backdrop = GlassBackdropContext {
             dcomp_ctx: dcomp_ctx.as_deref(),
-            capture_source: None,
+            // The Dock's own glass, as every other menu; the system's blur until that is there.
+            capture_source: capture.as_ref(),
             host_backdrop: None,
             liquid_droplet: false,
-            dock_material: false,
+            dock_material: true,
             hands_back_foreground: false,
             instant_open: false,
         };

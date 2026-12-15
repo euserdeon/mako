@@ -753,6 +753,7 @@ struct BarWndTag {
 }
 
 static BAR_CLASS_REG: OnceLock<()> = OnceLock::new();
+pub(crate) const BAR_CLASS: windows::core::PCWSTR = w!("MakoShellMenuBarWindow");
 
 fn ensure_bar_window_class() {
     BAR_CLASS_REG.get_or_init(|| {
@@ -764,7 +765,7 @@ fn ensure_bar_window_class() {
             lpfnWndProc: Some(menubar_wnd_proc),
             hInstance: hinst.into(),
             hCursor: cursor,
-            lpszClassName: w!("MakoShellMenuBarWindow"),
+            lpszClassName: BAR_CLASS,
             ..Default::default()
         };
         let _ = unsafe { RegisterClassExW(&wc) };
@@ -941,7 +942,7 @@ impl MonitorMenuBar {
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
-                w!("MakoShellMenuBarWindow"),
+                BAR_CLASS,
                 windows::core::PCWSTR(title.as_ptr()),
                 WS_POPUP,
                 rect.x,

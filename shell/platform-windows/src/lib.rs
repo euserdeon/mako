@@ -47,6 +47,8 @@ pub mod finder_window;
 #[cfg(windows)]
 mod gdi_dib;
 #[cfg(windows)]
+mod glass_blur;
+mod glass_ink;
 pub mod glass_menu;
 #[cfg(windows)]
 pub mod glass_panels;
@@ -56,6 +58,8 @@ pub mod hotkey;
 mod hud;
 #[cfg(windows)]
 pub mod icons;
+#[cfg(windows)]
+pub mod launcher;
 #[cfg(windows)]
 pub mod live_backdrop;
 #[cfg(windows)]
@@ -212,7 +216,10 @@ pub use recycle_bin::{
     spawn_open_recycle_bin,
 };
 #[cfg(windows)]
-pub use settings::{default_dock_config_path, run_settings_app};
+pub use settings::{
+    chosen_dock_config, default_dock_config_path, dock_config_path, run_settings_app,
+    share_dock_config_path,
+};
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
@@ -226,7 +233,7 @@ pub use started_app::started_app;
 pub use switcher::{SwitcherAction, WindowSwitcherService};
 #[cfg(windows)]
 pub use system_status::{
-    MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,
+    CatalogUpdates, MediaWatcher, SystemStatusSnapshot, SystemStatusWorker, WindowTopSettleAnimator,
     open_shell_target, probe_monitors_window_context, query_battery_status,
     query_battery_status_fast, query_network_status,
 };
@@ -248,7 +255,7 @@ pub use tiling::{
 #[cfg(windows)]
 pub use tracker::{
     AsyncWindowTracker, Win32WindowTracker, WinEventHookGuard, is_active_window, spawn_launch_app,
-    spawn_notify_calendar, spawn_notify_finder_language, spawn_notify_settings, spawn_open_calendar,
+    spawn_notify_calendar, spawn_notify_finder, spawn_notify_finder_language, spawn_notify_settings, spawn_open_calendar,
     spawn_open_or_launch_finder, spawn_open_settings, spawn_open_settings_page,
 };
 #[cfg(windows)]

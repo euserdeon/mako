@@ -16,6 +16,7 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 mod windows_app {
+    use std::cell::Cell;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,10 +28,14 @@ mod windows_app {
     use platform_windows::dock_edge::{
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
+    use platform_windows::launcher::{
+        DockGlass, DockSide, LauncherKey, close_launcher, dock_glass_on, forget_dock_glass,
+        launcher_open, launcher_open_on, publish_dock_glass,
+    };
     use platform_windows::{
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
-        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, ClipboardHistoryService,
+        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, CatalogUpdates, ClipboardHistoryService,
         ContextMenuAction,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
@@ -42,14 +47,14 @@ mod windows_app {
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
         WindowAnimator, WindowShadowGuard, WindowSwitcherService, WindowTopSettleAnimator,
         all_monitors_metrics, apply_desktop_wallpaper,
-        default_downloads_folder, display_metrics, display_rect_of_window, displays,
+        default_downloads_folder, display_metrics, display_rect_of_window, displays, share_dock_config_path,
         displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
         is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
         restore_leftover_taskbar_state, run_probe_dwm_visual,
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
-        spawn_move_paths_to_trash, started_app, spawn_notify_calendar, spawn_notify_finder_language,
+        spawn_move_paths_to_trash, started_app, spawn_notify_calendar, spawn_notify_finder, spawn_notify_finder_language,
         spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_recycle_bin,
         spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
         system_prefers_24h_clock, system_ui_language,
@@ -343,6 +348,8 @@ mod windows_app {
             secondary_click: bool,
         },
         Spotlight,
+        /// Out of the Dock on this display, or on the one the pointer is on.
+        Launcher(Option<ScreenRect>),
         Welcome,
     }
 
@@ -433,8 +440,15 @@ mod windows_app {
         slide_px: f32,
         /// Signed `(dx, dy)` shift applied by the current hide slide.
         slide_offset: (f32, f32),
+        /// Kept up by the launcher until now.
+        came_for_launcher: bool,
         /// A button is held down on the Dock.
         pressed: bool,
+        /// The icon was pressed with the launcher open over the apps: a click there goes to the
+        /// app, even when it is the one right behind the launcher.
+        over_launcher: bool,
+        /// The same, noted before the press takes the foreground from the launcher.
+        pressing_over_launcher: Cell<bool>,
         /// An external OLE file drag is currently hovering over the Dock (keeps auto-hide open).
         external_drag_over: bool,
         /// App id of the icon pressed on `LeftPress`, kept stable if windows change before drag.
@@ -504,6 +518,8 @@ mod windows_app {
         TrashFiles(Vec<PathBuf>),
         Appearance(Appearance),
         ToggleReplaceTaskbar,
+        /// Opens the launcher out of the Dock on this display.
+        Launcher(ScreenRect),
         Exit,
     }
 
@@ -520,6 +536,8 @@ mod windows_app {
         switcher_actions: Receiver<SwitcherAction>,
         /// Global `Ctrl+Alt+...` window tiling hotkeys (RAII, unregistered live when disabled).
         tiling_hotkeys: Option<TilingHotkeysGuard>,
+        /// Opens the launcher with a tap of the Windows key, while it is on in Settings.
+        launcher_key: Option<LauncherKey>,
         /// Pre-tile bounds history for `TileAction::Restore`.
         tile_history: TileHistory,
         /// Event-driven off-thread Windows Recycle Bin monitor (`0%` idle CPU).
@@ -811,7 +829,10 @@ mod windows_app {
                 reveal_trace: None,
                 slide_px: 0.0,
                 slide_offset: (0.0, 0.0),
+                came_for_launcher: false,
                 pressed: false,
+                over_launcher: false,
+                pressing_over_launcher: Cell::new(false),
                 external_drag_over: false,
                 pressed_app_id: None,
                 pressed_stack_id: None,
@@ -1258,6 +1279,7 @@ mod windows_app {
                         spawn_notify_settings(appearance);
                     }
                     DockRequest::ToggleReplaceTaskbar => self.toggle_replace_taskbar(window),
+                    DockRequest::Launcher(display) => self.open_launcher(Some(display), window),
                     DockRequest::Exit => self.shutdown_before_exit(window),
                 }
             }
@@ -2068,6 +2090,8 @@ mod windows_app {
             for other in &main.others {
                 other.tell(DockNote::Quit);
             }
+            // The Windows key is Start's again at once.
+            main.launcher_key = None;
             main.window_animator.shutdown();
             main.switcher = None;
             main.hud = None;
@@ -2345,6 +2369,38 @@ mod windows_app {
             self.hit_region_mode = HitRegionMode::Tight;
         }
 
+        /// Tells the launcher, which comes out of this glass, where it is drawn now.
+        fn publish_glass(&self, window: &LayeredDockWindow) {
+            let pill = self.scene.pill_rect;
+            let now = [
+                self.window_rect.x as f32 + pill.x,
+                self.window_rect.y as f32 + pill.y,
+                pill.width,
+                pill.height,
+            ];
+            let rest = if self.is_hovering && self.slide_px == 0.0 {
+                let r = self.rest_glass;
+                [r.x as f32, r.y as f32, r.width as f32, r.height as f32]
+            } else {
+                let (dx, dy) = self.slide_offset;
+                [now[0] - dx, now[1] - dy, now[2], now[3]]
+            };
+            publish_dock_glass(
+                window.ipc_wake_handle(),
+                self.monitor.screen_rect,
+                DockGlass {
+                    now,
+                    rest,
+                    corner_radius: self.scene.pill_corner_radius,
+                    side: match self.dock_position() {
+                        DockPosition::Bottom => DockSide::Bottom,
+                        DockPosition::Left => DockSide::Left,
+                        DockPosition::Right => DockSide::Right,
+                    },
+                },
+            );
+        }
+
         fn render_and_present(&mut self, window: &mut LayeredDockWindow) {
             let cw = self.window_rect.width as u32;
             let ch = self.window_rect.height as u32;
@@ -2365,6 +2421,8 @@ mod windows_app {
                 self.slide_px = self.scene.slide_travel() * slide;
                 self.slide_offset = self.scene.shift_off_edge(self.slide_px);
             }
+
+            self.publish_glass(window);
 
             if self.icon_keys.len() != self.model.items().len()
                 || self.utility_icon_keys.len() != self.model.utilities().len()
@@ -2641,6 +2699,13 @@ mod windows_app {
                 {
                     switcher.set_enabled(appearance.dock.show_window_switcher);
                 }
+                if previous_dock.launcher_key != appearance.dock.launcher_key {
+                    main.launcher_key = if appearance.dock.launcher_key {
+                        LauncherKey::start(window.hwnd())
+                    } else {
+                        None
+                    };
+                }
                 if previous_dock.show_window_tiling != appearance.dock.show_window_tiling {
                     main.tiling_hotkeys = if appearance.dock.show_window_tiling {
                         Some(TilingHotkeysGuard::register(window.hwnd()))
@@ -2720,30 +2785,23 @@ mod windows_app {
             }
 
             if self.is_main() {
-                let next_appearance = self.appearance;
+                spawn_notify_finder(self.appearance);
                 let dark_changed = previous_mode.is_dark() != next_mode.is_dark();
                 let ipc_mode = if self.theme.mode.is_dark() {
                     IpcThemeMode::Dark
                 } else {
                     IpcThemeMode::Light
                 };
-                let _ = std::thread::Builder::new()
-                    .name("mako-dock-ipc-tx".to_string())
-                    .spawn(move || {
-                        let pipe = default_pipe_name();
-                        let _ = send_dock_message(
-                            &pipe,
-                            &DockMessage::AppearanceChanged {
-                                appearance: next_appearance,
-                            },
-                        );
-                        if dark_changed {
+                if dark_changed {
+                    let _ = std::thread::Builder::new()
+                        .name("mako-dock-ipc-tx".to_string())
+                        .spawn(move || {
                             let _ = send_dock_message(
-                                &pipe,
+                                &default_pipe_name(),
                                 &DockMessage::ThemeChanged { mode: ipc_mode },
                             );
-                        }
-                    });
+                        });
+                }
             }
         }
 
@@ -2837,10 +2895,17 @@ mod windows_app {
                 receiving: self.icon_targets.receiving(self.monitor.screen_rect),
                 engaged: self.pressed
                     || self.external_drag_over
-                    || window.context_menu_open(),
+                    || window.context_menu_open()
+                    || launcher_open_on(self.monitor.screen_rect),
             };
             let now = self.clock.elapsed();
             let state = self.visibility.update(input, now);
+            if launcher_open_on(self.monitor.screen_rect) {
+                self.came_for_launcher = true;
+            } else if state.shown {
+                // It stays up without the launcher: a later full-screen app is another matter.
+                self.came_for_launcher = false;
+            }
             if state.wake_at != self.visibility_wake {
                 // A delay of the rule runs out exactly then, not at the next heartbeat.
                 self.visibility_wake = state.wake_at;
@@ -2865,8 +2930,10 @@ mod windows_app {
             if hide == self.slide.is_hidden() {
                 return;
             }
-            if hide && input.full_screen {
-                // A full-screen app took the display: gone at once, never sliding over it.
+            let came_for_launcher = std::mem::take(&mut self.came_for_launcher);
+            if hide && input.full_screen && !came_for_launcher {
+                // A full-screen app took the display: gone at once, never sliding over it. (With
+                // the launcher it came up over one, and slides away with it.)
                 self.slide = DockSlide::hidden();
                 self.render_and_present(window);
                 window.set_hidden(true);
@@ -2908,6 +2975,8 @@ mod windows_app {
         }
 
         fn activates_on_press(&self, local_x: f32, local_y: f32) -> bool {
+            let over_launcher = launcher_open();
+            self.pressing_over_launcher.set(over_launcher);
             match self.hit_at(local_x, local_y) {
                 HitResult::Utility(_) => true,
                 HitResult::Item(idx) => {
@@ -2918,7 +2987,9 @@ mod windows_app {
                     // the foreground first. Every other icon launches or focuses an app.
                     !item
                         .primary_window()
-                        .is_some_and(|window| !Self::is_finder(item) && is_active_window(window))
+                        .is_some_and(|window| {
+                            !over_launcher && !Self::is_finder(item) && is_active_window(window)
+                        })
                 }
                 _ => false,
             }
@@ -3169,6 +3240,7 @@ mod windows_app {
                 }
                 DockWindowEvent::LeftPress(lx, ly) => {
                     self.pressed = true;
+                    self.over_launcher = self.pressing_over_launcher.take() || launcher_open();
                     // macOS: the held-down icon is drawn darker, at once, and nothing moves.
                     match self.hit_at(lx, ly) {
                         HitResult::Item(idx) => {
@@ -3570,11 +3642,13 @@ mod windows_app {
                         PanelOutcome::Closed
                         | PanelOutcome::ScrubTo(_)
                         | PanelOutcome::NavigateHorizontal(_)
-                        | PanelOutcome::SpotlightAction(_) => {}
+                        | PanelOutcome::SpotlightAction(_)
+                        | PanelOutcome::Power(_) => {}
                     }
                 }
                 DockWindowEvent::LeftClick(lx, ly) => {
                     let trace = DockLaunchTrace::begin();
+                    let over_launcher = std::mem::take(&mut self.over_launcher);
                     let hit = self.hit_at(lx, ly);
                     trace.record(format_args!(
                         "click received x={lx:.0} y={ly:.0} hit={hit:?}"
@@ -3612,7 +3686,7 @@ mod windows_app {
                                     if self.try_restore(win_id, icon_rect, trace) {
                                         return;
                                     }
-                                } else if is_active_window(win_id) {
+                                } else if !over_launcher && is_active_window(win_id) {
                                     self.minimize_into(win_id, icon_rect);
                                     return;
                                 } else if self.try_activate(win_id, trace) {
@@ -3678,7 +3752,7 @@ mod windows_app {
                                 DockCommand::FocusOrToggleWindow(win_id) => {
                                     let win_id = self.window_here(idx, win_id);
                                     let minimized = self.tracker.is_window_minimized(win_id);
-                                    let active = !minimized && is_active_window(win_id);
+                                    let active = !minimized && !over_launcher && is_active_window(win_id);
                                     shell_diag(&format!(
                                         "dock click: app={app_id} win={:#x} minimized={minimized} active={active}",
                                         win_id.0
@@ -4143,6 +4217,13 @@ mod windows_app {
                             }
                         }
                         ContextMenuAction::OpenSettings => spawn_open_settings(),
+                        ContextMenuAction::OpenLauncher => {
+                            let here = self.monitor.screen_rect;
+                            match &self.role {
+                                DockRole::Main(_) => self.open_launcher(Some(here), window),
+                                DockRole::Other(link) => link.ask(DockRequest::Launcher(here)),
+                            }
+                        }
                         ContextMenuAction::ExitShell => {
                             self.shutdown_before_exit(window);
                         }
@@ -4413,7 +4494,18 @@ mod windows_app {
                         self.wake_bar_animation(window);
                     }
                 }
+                DockWindowEvent::LauncherKey => {
+                    if launcher_open() {
+                        // Tapped again: back into the Dock.
+                        close_launcher(true);
+                    } else {
+                        self.open_launcher(None, window);
+                    }
+                }
                 DockWindowEvent::SpotlightHotkey => {
+                    if launcher_open() {
+                        close_launcher(false);
+                    }
                     self.pending_modal = Some(DeferredTopBarModal::Spotlight);
                     window.queue_top_bar_modal();
                 }
@@ -4725,6 +4817,29 @@ mod windows_app {
                         capture_source: self.capture_for(&monitor, window),
                     })
                 }
+                DeferredTopBarModal::Launcher(display) => {
+                    let monitor = self.launcher_monitor(display);
+                    let catalog = self.merged_spotlight_catalog(worker, lang);
+                    // What was opened since then shows up as soon as it is read.
+                    let updates = CatalogUpdates::default();
+                    let pinned = self.model.pinned().to_vec();
+                    worker.refresh_spotlight_into(pinned, lang, &updates);
+                    Some(TopBarModalJob::Launcher {
+                        monitor,
+                        theme: Box::new(self.theme.clone()),
+                        lang,
+                        use_24h,
+                        quick_actions: self.menu_bar_cfg.spotlight_quick_actions,
+                        preferences: self.appearance.launcher,
+                        keeps_clips: self.menu_bar_cfg.spotlight_clipboard_history,
+                        catalog,
+                        updates,
+                        control_center: Box::new(worker.control_center()),
+                        notify_hwnd_raw: window.hwnd().0 as isize,
+                        dcomp_ctx,
+                        capture_source: self.capture_for(&monitor, window),
+                    })
+                }
                 DeferredTopBarModal::Welcome => {
                     let monitor = self
                         .monitors
@@ -4817,6 +4932,33 @@ mod windows_app {
     }
 
     impl DockApp {
+        /// Opens the launcher on `display`, or where the pointer is, in place of the popup open.
+        fn open_launcher(&mut self, display: Option<ScreenRect>, window: &mut LayeredDockWindow) {
+            if window.context_menu_open() {
+                window.dismiss_popup(false);
+            }
+            self.pending_modal = Some(DeferredTopBarModal::Launcher(display));
+            window.queue_top_bar_modal();
+        }
+
+        /// The display the launcher opens on: the one asked for or the pointer's, when a Dock
+        /// is there for it to come out of, or else the main Dock's.
+        fn launcher_monitor(&self, display: Option<ScreenRect>) -> MonitorEntry {
+            let on = |rect: ScreenRect| {
+                let mut all = self.monitors.iter().copied();
+                all.find(|m| m.metrics.screen_rect == rect)
+            };
+            display
+                .map_or_else(|| pointer_monitor(&self.monitors), on)
+                .filter(|m| dock_glass_on(m.metrics.screen_rect).is_some())
+                .or_else(|| on(self.monitor.screen_rect))
+                .unwrap_or(MonitorEntry {
+                    metrics: self.monitor,
+                    is_primary: true,
+                    hmon_raw: 0,
+                })
+        }
+
         fn merged_spotlight_catalog(
             &self,
             worker: &SystemStatusWorker,
@@ -4865,6 +5007,7 @@ mod windows_app {
         };
 
         let config_path = cli.config_path.unwrap_or_else(default_config_path);
+        share_dock_config_path(&config_path);
         let config_existed = config_path.exists();
         let mut config = DockConfig::load_or_create(&config_path)
             .with_context(|| format!("failed to load dock config at {}", config_path.display()))?;
@@ -5037,6 +5180,9 @@ mod windows_app {
                 .dock
                 .show_window_tiling
                 .then(|| TilingHotkeysGuard::register(window.hwnd())),
+            launcher_key: (appearance.dock.launcher_key && cli.smoke_test_ms.is_none())
+                .then(|| LauncherKey::start(window.hwnd()))
+                .flatten(),
             tile_history: TileHistory::default(),
             trash_monitor,
             clipboard: ClipboardHistoryService::start(menu_bar_cfg.spotlight_clipboard_history),
@@ -5261,6 +5407,7 @@ mod windows_app {
         // Its windows go into the main Dock again.
         app.icon_targets.remove_other(app.monitor.screen_rect);
         app.icon_targets.forget_dock(hwnd);
+        forget_dock_glass(wake);
         Ok(())
     }
 

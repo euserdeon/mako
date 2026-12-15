@@ -9,6 +9,7 @@ pub mod dock_visibility;
 pub mod error;
 pub mod hud;
 pub mod i18n;
+pub mod launcher;
 pub mod menu_bar;
 pub mod policy;
 pub mod spotlight;
@@ -52,6 +53,9 @@ pub use hud::{
 };
 pub use i18n::{
     Language, LanguagePreference, UiStrings, active_language, set_active_language, ui_strings,
+};
+pub use launcher::{
+    AppKind, LAUNCHER_PLACES, LauncherCard, LauncherPreferences, LauncherSize, LauncherTab,
 };
 pub use menu_bar::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus, CalendarCell,

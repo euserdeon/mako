@@ -49,7 +49,7 @@ use crate::alerts::AlertLook;
 use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
-use crate::glass_menu::gpu::{MenuMaterial, MenuShader};
+use crate::glass_menu::gpu::{GlassText, MenuMaterial, MenuShader};
 use crate::glass_menu::{HighResTimer, primary_refresh_period};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::MenuPalette;
@@ -439,15 +439,16 @@ impl HudWindow {
             } else {
                 [0.97, 0.982, 0.996, 0.62]
             };
+            let (tint, tone_curve) = MenuPalette::for_dock_theme(theme).plain(theme, tint);
             HostBackdrop::new_menu(
                 hwnd,
                 r,
                 &dxgi,
                 theme.mode,
                 tint,
-                HUD_PLAIN_BLUR,
+                theme.glass.blurred(theme.mode, HUD_PLAIN_BLUR),
                 theme.glass.saturation_boost,
-                MenuPalette::for_dock_theme(theme).tone_curve,
+                tone_curve,
             )
             .ok()
             .map(HudGlass::Plain)
@@ -512,7 +513,15 @@ impl HudWindow {
     ) {
         let opacity = state.opacity();
         let morph = hud_morph_frame(&self.layout, state.morph_progress(), opacity);
-        let dark = look.theme.mode.is_dark();
+        let text = match &mut self.glass {
+            HudGlass::Shader(shader) => {
+                let rect = self.layout.win_rect;
+                let half = [rect.width as f32 * 0.5, rect.height as f32 * 0.5];
+                shader.text_over([half[0], half[1], half[0], half[1]], &look.theme)
+            }
+            HudGlass::Plain(_) => GlassText::of_theme(&look.theme),
+        };
+        let dark = text.light;
         let accent = xrgb_to_rgb(look.appearance.accent.rgb());
         match state.kind() {
             SystemHudKind::MediaTrack => paint_media_hud_overlay(
@@ -555,7 +564,8 @@ impl HudWindow {
                     self.layout.scale,
                     &look.theme,
                     &palette,
-                );
+                )
+                .with_text(text, &look.theme);
                 let _ = shader.present(Some(&self.overlay), material, vsync);
             }
             HudGlass::Plain(plain) => {

@@ -15,6 +15,7 @@ pub(super) enum SidebarGlyph {
     DesktopDock,
     Displays,
     MenuBar,
+    Launcher,
     Spotlight,
     Wallpaper,
     Notifications,
@@ -118,6 +119,13 @@ fn glyph_distance(kind: SidebarGlyph, x: f32, y: f32, stroke: f32) -> f32 {
             let body = segment(x, y, -0.28, -0.32, 0.28, -0.32) - stroke;
             bar.min(dot).min(item).min(body)
         }
+        SidebarGlyph::Launcher => {
+            // A drop rising out of a bar.
+            let drop = circle(x, y + 0.24, 0.36);
+            let bar = segment(x, y, -0.46, 0.52, 0.46, 0.52) - stroke * 1.1;
+            let neck = segment(x, y, 0.0, 0.0, 0.0, 0.5) - stroke * 0.8;
+            drop.min(bar).min(neck)
+        }
         SidebarGlyph::Spotlight => {
             let lens = ring(x + 0.10, y + 0.10, 0.38, stroke);
             let handle = segment(x, y, 0.18, 0.18, 0.56, 0.56) - stroke * 1.05;
@@ -185,6 +193,7 @@ mod tests {
             SidebarGlyph::DesktopDock,
             SidebarGlyph::Displays,
             SidebarGlyph::MenuBar,
+            SidebarGlyph::Launcher,
             SidebarGlyph::Spotlight,
             SidebarGlyph::Wallpaper,
             SidebarGlyph::Notifications,

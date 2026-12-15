@@ -49,6 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use crate::launcher::win_key::WM_APP_LAUNCHER_KEY;
 use crate::appbar::{AppBarNotice, WM_APP_APPBAR_CALLBACK};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::display_clock::Refreshes;
@@ -74,9 +75,12 @@ use crate::menu_bar_window::{
 use crate::recycle_bin::{WM_APP_TRASH_NOTIFY, WM_APP_TRASH_READY};
 use crate::system_status::WM_APP_STATUS_READY;
 use crate::tiling::tile_action_from_hotkey_id;
-use crate::tracker::{
+use crate::tracker::{app_to_return_to,
     WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOWS_READY,
 };
+
+/// The class of both of a Dock's windows: the one it is drawn in and the one it is pressed in.
+pub(crate) const DOCK_CLASS: windows::core::PCWSTR = w!("MakoShellDockWindow");
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_ANIM_VSYNC: u32 = 0x8000 + 31;
@@ -89,7 +93,7 @@ const VISIBILITY_TIMER_ID: usize = 5;
 
 /// Thread-safe handle allowing background IPC threads to wake the Dock UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DockWakeHandle(isize);
+pub struct DockWakeHandle(pub(crate) isize);
 
 impl DockWakeHandle {
     pub fn wake(self) {
@@ -191,6 +195,8 @@ pub enum DockWindowEvent {
     WindowAttention(WindowId),
     EmergencyExitHotkey,
     SpotlightHotkey,
+    /// A lone tap of the Windows key (`launcher::LauncherKey`).
+    LauncherKey,
     /// Global `Ctrl+Alt+...` window tiling shortcut triggered via `WM_HOTKEY`.
     TilingHotkey(TileAction),
     ClockMinuteTick,
@@ -269,6 +275,8 @@ pub struct ContextMenuWindowEntry {
 /// Action chosen by the user in the native Win32 Dock right-click context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuAction {
+    /// Opens the launcher out of this Dock.
+    OpenLauncher,
     FocusWindow(WindowId),
     MinimizeWindow(WindowId),
     ShowAllWindows,
@@ -897,7 +905,7 @@ impl LayeredDockWindow {
 
         // SAFETY: Loads the standard system arrow cursor.
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-        let class_name = w!("MakoShellDockWindow");
+        let class_name = DOCK_CLASS;
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1817,6 +1825,7 @@ impl PendingContextMenu {
         const CMD_AUTOSTART: u32 = 1006;
         const CMD_EXIT: u32 = 1007;
         const CMD_SETTINGS: u32 = 1010;
+        const CMD_LAUNCHER: u32 = 1014;
         const CMD_OPEN_TRASH: u32 = 1011;
         const CMD_EMPTY_TRASH: u32 = 1012;
         const CMD_ADD_FOLDER: u32 = 1013;
@@ -2114,6 +2123,14 @@ impl PendingContextMenu {
         }
 
         entries.push(GlassMenuEntry::Item {
+            id: CMD_LAUNCHER,
+            label: s.launcher.to_string(),
+            icon: GlassMenuIcon::ViewIcons,
+            shortcut_text: None,
+            checked: false,
+            destructive: false,
+        });
+        entries.push(GlassMenuEntry::Item {
             id: CMD_REPLACE_TASKBAR,
             label: s.dock_menu_replace_taskbar.to_string(),
             icon: GlassMenuIcon::Taskbar,
@@ -2202,6 +2219,7 @@ impl PendingContextMenu {
             CMD_STACK_REMOVE => Some(ContextMenuAction::StackRemove),
             CMD_THEME => Some(ContextMenuAction::ToggleTheme),
             CMD_SETTINGS => Some(ContextMenuAction::OpenSettings),
+            CMD_LAUNCHER => Some(ContextMenuAction::OpenLauncher),
             CMD_REPLACE_TASKBAR => Some(ContextMenuAction::ToggleReplaceTaskbar),
             CMD_AUTOSTART => Some(ContextMenuAction::ToggleAutostart),
             CMD_EXIT => Some(ContextMenuAction::ExitShell),
@@ -2569,7 +2587,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         previous: if previous == ctx.window.input_hwnd {
                             ctx.window.focus_return.previous
                         } else {
-                            previous.0 as isize
+                            // Over the launcher or a menu, which closes: the app under it.
+                            app_to_return_to(previous).map_or(0, |app| app.0 as isize)
                         },
                     };
                     return LRESULT(MA_ACTIVATE as isize);
@@ -2953,6 +2972,13 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         WM_APP_DOCK_IPC => {
+            if let Some(glass) = &mut ctx.window.gpu_glass
+                && glass.follow_launcher()
+            {
+                // Shown now: it may be the last of it, with no frame to come.
+                let _ = glass.present_interaction();
+                ctx.window.refresh_pacer();
+            }
             ctx.handler.on_event(ctx.window, DockWindowEvent::IpcWake);
             return LRESULT(0);
         }
@@ -2986,6 +3012,13 @@ unsafe extern "system" fn dock_wnd_proc(
             if scope.display_or_workarea {
                 ctx.handler
                     .on_event(ctx.window, DockWindowEvent::DisplayOrWallpaperChanged);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_LAUNCHER_KEY => {
+            if hwnd == ctx.window.hwnd {
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::LauncherKey);
             }
             return LRESULT(0);
         }
