@@ -3784,6 +3784,9 @@ mod windows_app {
                             trace.record(format_args!(
                                 "no command: item has no HWND or launch target"
                             ));
+                            shell_diag(&format!(
+                                "dock click: app={app_id} has no window and nothing to launch"
+                            ));
                             focus_return.restore();
                         }
                     } else if let HitResult::Utility(u) = hit {

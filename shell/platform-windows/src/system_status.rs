@@ -103,13 +103,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
+    SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
     WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::{BOOL, GUID, Interface, PCWSTR, w};
 
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
+use crate::foreign_window::{Ask, ask_window, bring_window_forward_now};
+use crate::probe_dwm_visual::capture_log;
 use crate::tracker::to_wide_null;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -2014,28 +2016,21 @@ fn hwnd_from_id(id: WindowId) -> Option<HWND> {
 }
 
 pub fn focus_window_id(id: WindowId) {
-    if let Some(h) = hwnd_from_id(id) {
-        if unsafe { IsIconic(h) }.as_bool() {
-            let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
-        }
-        let _ = unsafe { SetForegroundWindow(h) };
-    }
+    bring_window_forward_now(id);
 }
 
 pub fn minimize_window_id(id: WindowId) {
-    if let Some(h) = hwnd_from_id(id) {
-        let _ = unsafe { ShowWindowAsync(h, SW_MINIMIZE) };
-    }
+    let _ = ask_window(id, Ask::Minimize);
 }
 
 pub fn toggle_maximize_window_id(id: WindowId) {
     if let Some(h) = hwnd_from_id(id) {
-        let cmd = if unsafe { IsZoomed(h) }.as_bool() {
-            SW_RESTORE
+        let what = if unsafe { IsZoomed(h) }.as_bool() {
+            Ask::Restore
         } else {
-            SW_MAXIMIZE
+            Ask::Maximize
         };
-        let _ = unsafe { ShowWindowAsync(h, cmd) };
+        let _ = ask_window(id, what);
         let _ = unsafe { SetForegroundWindow(h) };
     }
 }
@@ -2067,10 +2062,8 @@ pub fn show_all_windows(windows: &[WindowInfo], shell_pid: u32) {
         if !should_show_in_dock(w, shell_pid) {
             continue;
         }
-        if w.is_minimized
-            && let Some(h) = hwnd_from_id(w.id)
-        {
-            let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
+        if w.is_minimized {
+            let _ = ask_window(w.id, Ask::Restore);
         }
     }
 }
@@ -2083,9 +2076,7 @@ pub fn bring_app_windows_to_front(ids: &[WindowId]) {
 
 pub fn quit_app_windows(ids: &[WindowId]) {
     for &id in ids {
-        if let Some(h) = hwnd_from_id(id) {
-            let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
+        let _ = ask_window(id, Ask::Close);
     }
 }
 
@@ -2123,7 +2114,7 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
         .unwrap_or_else(|| ScreenRect::new(0, 28, 1920, 1052));
 
     if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
-        let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
+        let _ = ask_window(id, Ask::Restore);
     }
 
     let (x, y, w, hh) = match mode {
@@ -2135,7 +2126,7 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
             (wa.x + (wa.width - cw) / 2, wa.y + (wa.height - ch) / 2, cw, ch)
         }
     };
-    let _ = unsafe {
+    let placed = unsafe {
         SetWindowPos(
             h,
             None,
@@ -2146,6 +2137,10 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
+    if let Err(err) = placed {
+        // An app that runs as administrator: only it can move its windows.
+        capture_log(&format!("window hwnd={:#x} {mode:?}: not moved: {err}", id.0));
+    }
     let _ = unsafe { SetForegroundWindow(h) };
 }
 

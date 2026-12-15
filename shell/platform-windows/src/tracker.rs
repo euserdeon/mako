@@ -36,11 +36,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER,
     GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, MSG, OBJID_WINDOW, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, OBJID_WINDOW,
+    PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
     SW_SHOWNORMAL, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    SetForegroundWindow, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_NULL, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU, WS_THICKFRAME,
 };
@@ -49,6 +49,8 @@ use windows::core::{BOOL, PCWSTR, PWSTR, w};
 use crate::DockLaunchTrace;
 use crate::dock_capture::GlassCaptures;
 use crate::dwm_capture::WakeEvent;
+use crate::foreign_window::{Ask, Forward, ask_window, bring_window_forward};
+use crate::probe_dwm_visual::capture_log;
 use crate::taskbar::TaskbarEnforceHandle;
 use crate::window::FocusReturn;
 
@@ -516,7 +518,7 @@ impl Win32WindowTracker {
                 activate_window(id, Some(trace));
             });
         if let Err(err) = worker {
-            trace.record(format_args!("activation worker spawn failed: {err}"));
+            worker_failed(id, trace, &err);
         }
     }
 
@@ -530,7 +532,7 @@ impl Win32WindowTracker {
                 activate_window(id, Some(trace));
             });
         if let Err(err) = worker {
-            trace.record(format_args!("switcher activation worker spawn failed: {err}"));
+            worker_failed(id, trace, &err);
         }
     }
 
@@ -548,7 +550,7 @@ impl Win32WindowTracker {
             .name("mako-dock-activate".into())
             .spawn(move || {
                 let activated = activate_window(id, Some(trace));
-                crate::probe_dwm_visual::capture_log(&format!(
+                capture_log(&format!(
                     "genie: restore hwnd={:#x} activated={activated}",
                     id.0
                 ));
@@ -575,7 +577,7 @@ impl Win32WindowTracker {
                 signal.store(RESTORE_SIGNAL_READY, Ordering::Release);
             });
         if let Err(err) = worker {
-            trace.record(format_args!("activation worker spawn failed: {err}"));
+            worker_failed(id, trace, &err);
             restore_signal.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
         }
     }
@@ -589,13 +591,9 @@ impl Win32WindowTracker {
         unsafe { IsIconic(hwnd) }.as_bool()
     }
 
+    /// Never waits on the app, so that one that hangs cannot stall the Dock.
     pub fn minimize_window_async(&self, id: WindowId) {
-        let hwnd = HWND(id.0 as *mut c_void);
-        if hwnd.is_invalid() {
-            return;
-        }
-        // SAFETY: Non-blocking async minimize so a hung target app never stalls the Dock UI thread.
-        let _ = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
+        minimize_window(id, None);
     }
 }
 
@@ -622,13 +620,9 @@ impl WindowTracker for Win32WindowTracker {
     }
 
     fn close_window(&self, id: WindowId) -> Result<(), PortError> {
-        let hwnd = HWND(id.0 as *mut c_void);
-        // SAFETY: Posting `WM_CLOSE` asynchronously asks the target window to close cleanly.
-        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|e| {
-            PortError::OsError {
-                op: "PostMessageW(WM_CLOSE)",
-                message: e.to_string(),
-            }
+        ask_window(id, Ask::Close).map_err(|refused| PortError::OsError {
+            op: "PostMessageW(WM_CLOSE)",
+            message: refused.to_string(),
         })
     }
 }
@@ -780,30 +774,16 @@ fn is_cloaked(hwnd: HWND) -> bool {
 }
 
 fn minimize_window(id: WindowId, trace: Option<DockLaunchTrace>) {
-    let hwnd = HWND(id.0 as *mut c_void);
-    // SAFETY: `ShowWindowAsync` posts the request and never waits on the target's thread.
-    let posted = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) }.as_bool();
+    let asked = ask_window(id, Ask::Minimize);
     if let Some(trace) = trace {
-        trace.record(format_args!("minimize hwnd={hwnd:?} posted={posted}"));
+        trace.record(format_args!("minimize hwnd={:#x} asked={asked:?}", id.0));
     }
 }
 
-/// True when `hwnd` (or another top-level window of the same `target_pid`, e.g. Chromium/UWP
-/// owned surface) currently holds the foreground.
-fn is_foreground_for(hwnd: HWND, target_pid: u32) -> bool {
-    // SAFETY: Read-only foreground & process queries.
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg == hwnd {
-            return true;
-        }
-        if target_pid != 0 && !fg.is_invalid() {
-            let mut fg_pid = 0u32;
-            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-            return fg_pid == target_pid;
-        }
-        false
-    }
+/// The worker that brings `id` forward could not start: the click did nothing, and says why.
+fn worker_failed(id: WindowId, trace: DockLaunchTrace, err: &std::io::Error) {
+    trace.record(format_args!("activation worker spawn failed: {err}"));
+    capture_log(&format!("activate hwnd={:#x}: no worker: {err}", id.0));
 }
 
 /// Gives `hwnd`, a window of this thread, the keyboard when Windows refused it: for that moment
@@ -828,88 +808,16 @@ pub(crate) fn take_foreground(hwnd: HWND) {
 
 /// Restores `id` if minimized and brings it to the foreground. Works both when the shell already
 /// owns the foreground (Dock click) and when triggered from a non-activating overlay such as the
-/// Liquid Glass `Alt+Tab` Window Switcher (`AttachThreadInput` + `SwitchToThisWindow` fallback).
+/// Liquid Glass `Alt+Tab` Window Switcher. `false` when the window did not come up.
 pub(crate) fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
-    let hwnd = HWND(id.0 as *mut c_void);
-    let mut pid: u32 = 0;
-    // SAFETY: Window queries and state changes on a detached worker thread; none of these calls
-    // blocks the Dock UI thread.
-    unsafe {
-        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if tid == 0 {
-            if let Some(trace) = trace {
-                trace.record(format_args!(
-                    "activate hwnd={hwnd:?}: window no longer exists"
-                ));
-            }
-            return false;
+    let forward = bring_window_forward(id);
+    if let Some(trace) = trace {
+        match forward {
+            Some(forward) => trace.record(format_args!("activate hwnd={:#x} {forward}", id.0)),
+            None => trace.record(format_args!("activate hwnd={:#x}: no longer exists", id.0)),
         }
-        // Lets the target's own thread complete the activation the restore triggers.
-        let _ = AllowSetForegroundWindow(pid);
-        let minimized = IsIconic(hwnd).as_bool();
-        if minimized {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            // Let the restore land first: activating a still-iconic window can leave the
-            // keyboard with the Dock once the window pops up.
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while IsIconic(hwnd).as_bool() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        let mut accepted = SetForegroundWindow(hwnd).as_bool();
-        // When invoked from a non-activating overlay (like `Alt+Tab`), Windows' foreground lock
-        // rejects a bare `SetForegroundWindow`. Attach briefly to the current foreground thread
-        // (then detach immediately) so the kernel grants the handoff cleanly.
-        if !is_foreground_for(hwnd, pid) {
-            // `AttachThreadInput` requires the calling worker thread to have a Win32 message queue.
-            let mut msg = MSG::default();
-            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-            let cur_tid = GetCurrentThreadId();
-            let fg = GetForegroundWindow();
-            let fg_tid = if !fg.is_invalid() {
-                GetWindowThreadProcessId(fg, None)
-            } else {
-                0
-            };
-            let attached_fg = fg_tid != 0
-                && fg_tid != cur_tid
-                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-            let attached_target = tid != 0
-                && tid != cur_tid
-                && tid != fg_tid
-                && AttachThreadInput(cur_tid, tid, true).as_bool();
-            let _ = BringWindowToTop(hwnd);
-            accepted |= SetForegroundWindow(hwnd).as_bool();
-            if attached_target {
-                let _ = AttachThreadInput(cur_tid, tid, false);
-            }
-            if attached_fg {
-                let _ = AttachThreadInput(cur_tid, fg_tid, false);
-            }
-        }
-        // Final fallback for UIPI-protected foreground windows (e.g. elevated admin window):
-        // `SwitchToThisWindow(hwnd, true)` uses the OS Alt+Tab activation path.
-        if !is_foreground_for(hwnd, pid) {
-            SwitchToThisWindow(hwnd, true);
-        }
-        let deadline = Instant::now() + Duration::from_millis(120);
-        let mut retried = false;
-        while !is_foreground_for(hwnd, pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(4));
-            if !retried && Instant::now() + Duration::from_millis(60) >= deadline {
-                retried = true;
-                accepted |= SetForegroundWindow(hwnd).as_bool();
-            }
-        }
-        let confirmed = is_foreground_for(hwnd, pid);
-        let accepted = confirmed || accepted;
-        if let Some(trace) = trace {
-            trace.record(format_args!(
-                "activate hwnd={hwnd:?} pid={pid} tid={tid} minimized={minimized} confirmed={confirmed}"
-            ));
-        }
-        accepted
     }
+    forward.is_some_and(Forward::worked)
 }
 
 fn launch_through_shell(
@@ -955,9 +863,12 @@ fn launch_through_shell(
             )),
         }
     }
-    result.map_err(|err| PortError::LaunchFailed {
-        exec: exec.to_string(),
-        message: format!("ShellExecuteExW: {err}"),
+    result.map_err(|err| {
+        capture_log(&format!("launch {exec:?} failed: {err}"));
+        PortError::LaunchFailed {
+            exec: exec.to_string(),
+            message: format!("ShellExecuteExW: {err}"),
+        }
     })
 }
 
