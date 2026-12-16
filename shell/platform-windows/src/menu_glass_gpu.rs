@@ -6,12 +6,19 @@ use shell_core::{DockTheme, ScreenRect};
 use tidal_glass::math::ColorRgb;
 use tidal_glass::tidal_glass::GlassShape;
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_VIEWPORT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
 };
-use windows::Win32::System::Threading::WaitForSingleObject;
-use windows::core::{Error, Result, s};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11RenderTargetView,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
+};
+use windows::core::{BOOL, Error, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::dock_capture::{CROP_SLOTS, CaptureFrame, CaptureSource, CropLock, DockCapture};
@@ -543,11 +550,91 @@ pub(super) fn prewarm() {
         let _ = std::thread::Builder::new()
             .name("mako-menu-shader".into())
             .spawn(|| {
-                let _ = menu_shaders();
+                // SAFETY: This thread's own priority: it gives way to whatever the user does.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
                 crate::glass_ink::prewarm();
                 crate::glass_blur::prewarm();
+                let started = Instant::now();
+                let drawn = warm_driver();
+                crate::probe_dwm_visual::capture_log(&format!(
+                    "glass: ready for the first menu after {:.0} ms ({})",
+                    started.elapsed().as_secs_f32() * 1000.0,
+                    if drawn.is_ok() { "drawn once" } else { "not drawn" },
+                ));
             });
     });
+}
+
+/// Draws the glass once, a few pixels of it that no one sees. The display's driver turns a shader
+/// into its own code as that is first drawn with, and keeps it: with a new build of Mako that takes
+/// more than a second, which the first menu, launcher or switcher would stand still for.
+pub(crate) fn warm_driver() -> Result<()> {
+    const SIDE: u32 = 16;
+    let (mut device, mut context) = (None, None);
+    // SAFETY: A device of this thread's own, with no window, and owned out-pointers.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+    }
+    let device: ID3D11Device = device.ok_or(E_FAIL)?;
+    let context: ID3D11DeviceContext = context.ok_or(E_FAIL)?;
+    let (vertex, pixel) = menu_shaders()?;
+    let program = Program::from_shaders(&device, vertex, pixel, size_of::<MenuMaterial>() as u32)?;
+    let picture = Texture::new(&device, (SIDE, SIDE))?;
+    let bind = D3D11_BIND_RENDER_TARGET.0;
+    let shown = Texture::with_format(&device, (SIDE, SIDE), DXGI_FORMAT_B8G8R8A8_UNORM, bind)?;
+    let half = SIDE as f32 * 0.5;
+    let material = MenuMaterial {
+        body: [half, half, half, half],
+        geometry: [1.0, 2.0, 1.0, 0.0],
+        crop: [0.0, 0.0, SIDE as f32, SIDE as f32],
+        sampling: [1.0 / SIDE as f32, 1.0 / SIDE as f32, 0.0, 1.0],
+        ..MenuMaterial::default()
+    };
+    let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+    let (mut target, mut query) = (None, None);
+    // SAFETY: Live resources of this device, on its immediate context, on this thread.
+    unsafe {
+        device.CreateRenderTargetView(&shown.texture, None, Some(&mut target))?;
+        device.CreateQuery(&desc, Some(&mut query))?;
+        let query = query.ok_or(E_FAIL)?;
+        context.UpdateSubresource(&program.constants, 0, None, (&raw const material).cast(), 0, 0);
+        context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            Width: SIDE as f32,
+            Height: SIDE as f32,
+            MaxDepth: 1.0,
+            ..Default::default()
+        }]));
+        context.OMSetRenderTargets(Some(&[target]), None);
+        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context.VSSetShader(&program.vertex, None);
+        context.PSSetShader(&program.pixel, None);
+        context.PSSetConstantBuffers(0, Some(&[Some(program.constants.clone())]));
+        context.PSSetSamplers(0, Some(&[Some(program.sampler.clone())]));
+        let view = Some(picture.view.clone());
+        context.PSSetShaderResources(0, Some(&[view.clone(), view.clone(), view.clone(), view]));
+        context.Draw(3, 0);
+        context.End(&query);
+        context.Flush();
+        // Until it is through, so that what is logged is how long it took; some seconds at the most.
+        let started = Instant::now();
+        let mut done = BOOL(0);
+        while !done.as_bool() && started.elapsed() < Duration::from_secs(10) {
+            // It leaves `done` as it is for as long as the drawing is not through.
+            context.GetData(&query, Some((&raw mut done).cast()), size_of::<BOOL>() as u32, 0)?;
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    Ok(())
 }
 
 struct MenuCrop {

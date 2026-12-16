@@ -1223,6 +1223,55 @@ fn shoot_turning(
     (size, out)
 }
 
+fn canvas_over<'a>(buf: &'a mut [u32], (w, h): (usize, usize), fonts: &'a mut PanelFonts) -> PanelCanvas<'a> {
+    PanelCanvas {
+        buf,
+        w,
+        h,
+        ox: 0.0,
+        oy: 0.0,
+        scale: 1.0,
+        dark: false,
+        fonts,
+        accent: (10, 132, 255),
+        ink: 1.0,
+        clip: None,
+        hot: Vec::new(),
+    }
+}
+
+/// How long the launcher takes to open the first time in a process, and the next:
+/// `cargo test --release -p platform-windows first_open_times -- --ignored --nocapture`
+#[test]
+#[ignore = "prints timings"]
+fn first_open_times() {
+    let (mut last, start) = (Instant::now(), Instant::now());
+    let mut took = |what: &str| {
+        eprintln!("{:>8.1} ms  {what}", last.elapsed().as_secs_f32() * 1000.0);
+        last = Instant::now();
+    };
+    if std::env::var_os("MAKO_COLD").is_none() {
+        crate::glass_menu::gpu::warm_driver().expect("the glass drawn once");
+    }
+    took("ahead, on a thread: the glass drawn once");
+    let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+    took("device and glass program");
+    let theme = DockTheme::light();
+    for time in ["first", "second", "third"] {
+        let mut p = panel();
+        settle(&mut p);
+        took(&format!("{time}: the launcher's contents"));
+        let (w, h) = (900, 700);
+        let mut content = vec![0u32; w * h];
+        let mut fonts = PanelFonts::new(1.0);
+        p.draw(&mut canvas_over(&mut content, (w, h), &mut fonts), None);
+        took(&format!("{time}: drawn"));
+        let _ = shoot_over(&gpu, &mut p, &theme, &|size| vec![0xFF60_80A0; (size.0 * size.1) as usize]);
+        took(&format!("{time}: drawn again, on glass, read back"));
+    }
+    eprintln!("{:>8.1} ms  in all", start.elapsed().as_secs_f32() * 1000.0);
+}
+
 /// The tone reaches the launcher: next to none of it, and over a dark app light glass is nearly as
 /// dark as that, and dark glass over a light page as light; with more each is its own.
 #[test]

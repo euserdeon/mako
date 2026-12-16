@@ -77,35 +77,7 @@ const WALLPAPER_DEBOUNCE: Duration = Duration::from_millis(135);
 const WALLPAPER_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_TRANSIENT_RETRIES: u32 = 2;
 
-const WALLPAPER_COMPOSITE_HLSL: &str = r#"
-cbuffer CompositeParams : register(b0) {
-    uint4 params; // x = src_left, y = src_top, z = wp_max_x, w = wp_max_y
-    int4 overlay_rect; // desktop texels x0, y0, x1, y1 the overlay's frame covers (empty: none)
-    int4 overlay_origin; // xy = the desktop texel of the frame's texel (0, 0)
-};
-Texture2D<float4> desktop_fg : register(t0);
-Texture2D<float4> wallpaper_bg : register(t1);
-Texture2D<float4> overlay_fg : register(t2);
-
-float4 composite_vs(uint vertex : SV_VertexID) : SV_Position {
-    float2 p = float2((vertex << 1) & 2, vertex & 2);
-    return float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-}
-
-float4 composite_ps(float4 pos : SV_Position) : SV_Target {
-    int2 src = int2(params.xy) + int2(pos.xy);
-    float4 fg = desktop_fg.Load(int3(src, 0));
-    int2 wp = clamp(src, int2(0, 0), int2(params.zw));
-    float3 bg = wallpaper_bg.Load(int3(wp, 0)).rgb;
-    float3 c = saturate(fg.rgb + bg * (1.0 - fg.a));
-    // The window-animation overlay's frame (premultiplied), over everything.
-    if (all(src >= overlay_rect.xy) && all(src < overlay_rect.zw)) {
-        float4 ov = overlay_fg.Load(int3(src - overlay_origin.xy, 0));
-        c = saturate(ov.rgb + c * (1.0 - ov.a));
-    }
-    return float4(c, 1.0);
-}
-"#;
+const WALLPAPER_COMPOSITE_HLSL: &str = include_str!("wallpaper_composite.hlsl");
 
 pub(crate) struct WakeEvent(HANDLE);
 
@@ -2946,7 +2918,8 @@ mod tests {
         dock_cap.set_pace(CapturePace::Live);
         let woke = Instant::now();
         let mut seen = Vec::new();
-        while woke.elapsed() < Duration::from_millis(900) {
+        let long = Duration::from_millis(900);
+        while woke.elapsed() < long || (seen.is_empty() && woke.elapsed() < long * slower()) {
             pump(5);
             dock_cap.with_frame(true, |frame| {
                 if let Some(f) = frame {
@@ -3037,7 +3010,7 @@ mod tests {
     /// How many times longer than on a PC a frame may take: GitHub's machines have no GPU and draw
     /// the desktop on the CPU. What is in the frames is checked all the same.
     fn slower() -> u32 {
-        if std::env::var_os("CI").is_some() { 6 } else { 1 }
+        if std::env::var_os("CI").is_some() { 10 } else { 1 }
     }
 
     fn wait_for_center(

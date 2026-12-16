@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile, D3DCreateBlob};
 use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
@@ -354,12 +354,35 @@ pub(crate) fn compile(entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob> {
     compile_source(HLSL, s!("dock_glass.hlsl"), entry, profile)
 }
 
+/// The shaders compiled with the crate (`build.rs`): source, program, profile and its code.
+static COMPILED: &[(&str, &str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
+
+/// The code of a shader, as it was compiled with the crate.
+fn compiled(name: PCSTR, entry: PCSTR, profile: PCSTR) -> Option<&'static [u8]> {
+    // SAFETY: Every caller gives valid, static C strings.
+    let asked = unsafe { [name.to_string().ok()?, entry.to_string().ok()?, profile.to_string().ok()?] };
+    COMPILED
+        .iter()
+        .find(|(name, entry, profile, _)| asked == [*name, *entry, *profile])
+        .map(|&(.., code)| code)
+}
+
+/// The shader `entry` of `source`: as compiled with the crate, or else compiled now, which may take
+/// seconds.
 pub(crate) fn compile_source(
     source: &str,
     name: PCSTR,
     entry: PCSTR,
     profile: PCSTR,
 ) -> Result<ID3DBlob> {
+    if let Some(code) = compiled(name, entry, profile) {
+        // SAFETY: The new blob is as long as the code copied into it.
+        unsafe {
+            let blob = D3DCreateBlob(code.len())?;
+            std::ptr::copy_nonoverlapping(code.as_ptr(), blob.GetBufferPointer().cast(), code.len());
+            return Ok(blob);
+        }
+    }
     let (mut program, mut diagnostics) = (None, None);
     // SAFETY: The compiler receives a static HLSL source, valid C strings and owned out-pointers.
     let result = unsafe {
@@ -1365,6 +1388,38 @@ mod tests {
 
     use super::*;
     use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+
+    /// None of the glass is left to be compiled as Mako starts: the first menu or launcher would
+    /// stand still for it, many seconds long.
+    #[test]
+    fn every_shader_is_compiled_with_the_crate() {
+        let started = std::time::Instant::now();
+        for (name, entry, profile) in [
+            (s!("menu_glass.hlsl"), s!("menu_pixel"), s!("ps_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_vertex"), s!("vs_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_pixel"), s!("ps_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_luminance"), s!("ps_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_quad_vertex"), s!("vs_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_quad_pixel"), s!("ps_4_0")),
+            (s!("dock_glass.hlsl"), s!("capture_changed"), s!("ps_4_0")),
+            (s!("menu_bar_glass.hlsl"), s!("menubar_vertex"), s!("vs_4_0")),
+            (s!("menu_bar_glass.hlsl"), s!("menubar_pixel"), s!("ps_4_0")),
+            (s!("menu_bar_glass.hlsl"), s!("menubar_luma_sample"), s!("ps_4_0")),
+            (s!("win_anim.hlsl"), s!("backdrop_vs"), s!("vs_4_0")),
+            (s!("win_anim.hlsl"), s!("backdrop_ps"), s!("ps_4_0")),
+            (s!("win_anim.hlsl"), s!("mesh_vs"), s!("vs_4_0")),
+            (s!("win_anim.hlsl"), s!("mesh_ps"), s!("ps_4_0")),
+            (s!("glass_blur.hlsl"), s!("blur"), s!("ps_4_0")),
+            (s!("glass_ink.hlsl"), s!("behind"), s!("ps_4_0")),
+            (s!("wallpaper_composite.hlsl"), s!("composite_vs"), s!("vs_4_0")),
+            (s!("wallpaper_composite.hlsl"), s!("composite_ps"), s!("ps_4_0")),
+        ] {
+            // With no source to fall back on, only what is compiled already is there.
+            let blob = compile_source("", name, entry, profile).expect("compiled with the crate");
+            assert_eq!(&blob_bytes(&blob)[..4], b"DXBC");
+        }
+        assert!(started.elapsed().as_millis() < 500, "{:?}", started.elapsed());
+    }
 
     /// What macOS 27's Dock makes of what is behind it, measured on captures of its whole screen in
     /// the light and in the dark appearance (how light, `0..=1`, behind the glass and through it), and
