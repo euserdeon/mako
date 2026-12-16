@@ -15,7 +15,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetTokenInformation, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, SecurityImpersonation, SetKernelObjectSecurity, TOKEN_ASSIGN_PRIMARY,
+    SECURITY_ATTRIBUTES, SecurityImpersonation, SetKernelObjectSecurity, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType,
     TokenElevationTypeFull, TokenElevationTypeLimited, TokenPrimary,
 };
@@ -238,7 +239,13 @@ fn token_of_explorer() -> windows::core::Result<Owned> {
         let mut copy = HANDLE::default();
         DuplicateTokenEx(
             token.0,
-            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            // Without the last two, which its documentation leaves out, a process is not started
+            // with it.
+            TOKEN_QUERY
+                | TOKEN_DUPLICATE
+                | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
             None,
             SecurityImpersonation,
             TokenPrimary,
