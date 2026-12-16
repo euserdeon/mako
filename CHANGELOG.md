@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 - **Dock clicks with the launcher open:** the app clicked stays in front; the closing launcher no longer brings the app from before back over it, and the app right behind the launcher is shown, not minimized.
 - **Tone for everything:** less of it now clears the glass of the launcher, Control Center, menus, HUD and alerts too, not only the Dock's, and their text turns light or dark with what is behind. It no longer takes the blur away with it.
 - **The Dock's glass follows a window dragged under it** while it is dragged, not only once it is let go, and shows what is there when the Dock comes back from hiding.
+- **The Dock's glass no longer flashes the app before** for a moment after switching to one that is slow to come up.
 - **No more glow around icons and text in the launcher:** black icons were taken for letters and lit around, and so was text on glass light enough for it. Only text on glass too dark for it is, now.
 - **Menus are panes of glass in light mode:** light over the darkest wallpaper and still of its colours, with the round corners of the lists in Settings and a deeper shadow.
 - **The edge of the glass** of the launcher, menus and Control Center is a fine glint above and below, of the colour of what is behind, instead of a white outline.
