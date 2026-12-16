@@ -2984,6 +2984,8 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_SYSCOLORCHANGE => {
             if hwnd == ctx.window.hwnd {
                 ctx.window.refresh_wallpaper();
+                ctx.handler
+                    .on_event(ctx.window, DockWindowEvent::SystemThemeChanged);
             }
             return LRESULT(0);
         }

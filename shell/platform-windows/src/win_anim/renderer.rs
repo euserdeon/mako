@@ -385,9 +385,32 @@ struct AnimParamsCb {
     hole_rect: [f32; 4],
     /// x, y, w, h (screen px) the glass patch covers inside the hole; w = 0: none.
     patch_rect: [f32; 4],
+    /// u_min, v_min, u_max, v_max of `tex_backdrop` covered by `backdrop_rect`.
+    backdrop_uv: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AnimParamsCb>() == 160);
+const _: () = assert!(size_of::<AnimParamsCb>() == 176);
+
+/// Maps `backdrop_rect` into `tex_backdrop`'s normalized UV space:
+/// - `ScaleActivate` (including `HoldWatch::Launch`): `tex_backdrop` covers `backdrop_rect` alone.
+/// - `ScaleOpen` / `ScaleMaximize`: `tex_backdrop` covers `monitor_bounds`, so normalizing against
+///   `monitor_bounds` keeps the backdrop pixel-locked even when `overlay_bounds` spans two monitors.
+fn backdrop_uv_bounds(
+    kind: AnimKind,
+    backdrop_rect: ScreenRect,
+    monitor_bounds: ScreenRect,
+) -> [f32; 4] {
+    if kind == AnimKind::ScaleActivate || monitor_bounds.width <= 0 || monitor_bounds.height <= 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let mw = monitor_bounds.width as f32;
+    let mh = monitor_bounds.height as f32;
+    let u0 = ((backdrop_rect.x - monitor_bounds.x) as f32 / mw).clamp(0.0, 1.0);
+    let v0 = ((backdrop_rect.y - monitor_bounds.y) as f32 / mh).clamp(0.0, 1.0);
+    let u1 = ((backdrop_rect.right() - monitor_bounds.x) as f32 / mw).clamp(0.0, 1.0);
+    let v1 = ((backdrop_rect.bottom() - monitor_bounds.y) as f32 / mh).clamp(0.0, 1.0);
+    [u0, v0, u1, v1]
+}
 
 /// Margin kept clear of a screen copy around the Dock's glass (its edge and shadow).
 const SHELL_GLASS_MARGIN: i32 = 6;
@@ -834,14 +857,7 @@ impl GpuAnimPipeline {
                 anim.backdrop_rect.width.max(0) as f32,
                 anim.backdrop_rect.height.max(0) as f32,
             ],
-            // z: the backdrop texture covers `backdrop_rect` alone (an activation's screen copy)
-            // instead of the whole overlay.
-            extra: [
-                1.0 / w,
-                1.0 / h,
-                if anim.kind == AnimKind::ScaleActivate { 1.0 } else { 0.0 },
-                0.0,
-            ],
+            extra: [1.0 / w, 1.0 / h, 0.0, 0.0],
             // A screen copy has the Dock in it, which sits above the overlay: drawn there, the
             // Dock's glass (which sees the overlay) would show a copy of the Dock behind itself.
             // Left out, it sees what is really behind it.
@@ -869,6 +885,7 @@ impl GpuAnimPipeline {
                     _ => [0.0; 4],
                 }
             },
+            backdrop_uv: backdrop_uv_bounds(anim.kind, anim.backdrop_rect, anim.monitor_bounds),
         };
 
         let vp = D3D11_VIEWPORT {
@@ -2910,6 +2927,81 @@ mod tests {
         renderer.cancel_all();
         assert!(renderer.surface_rtv.is_none());
         assert!(renderer.surface.is_none());
+    }
+
+    #[test]
+    fn monitor_backdrop_uvs_stay_pixel_locked_when_overlay_spans_multiple_monitors() {
+        let mon_left = ScreenRect::new(-64, 0, 64, 48);
+        let mon_right = ScreenRect::new(0, 0, 64, 48);
+        let overlay = union_screen_rects(mon_left, mon_right);
+        let patch = ScreenRect::new(8, 12, 48, 28);
+
+        assert_eq!(
+            backdrop_uv_bounds(AnimKind::ScaleActivate, patch, mon_right),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        let uvs = backdrop_uv_bounds(AnimKind::ScaleMaximize, patch, mon_right);
+        assert!((uvs[0] - 8.0 / 64.0).abs() < 1e-6);
+        assert!((uvs[1] - 12.0 / 48.0).abs() < 1e-6);
+        assert!((uvs[2] - 56.0 / 64.0).abs() < 1e-6);
+        assert!((uvs[3] - 40.0 / 48.0).abs() < 1e-6);
+
+        let Some((device, context)) = crate::dcomp::DCompContext::create_hardware(None) else {
+            return;
+        };
+        let pipeline = GpuAnimPipeline::new(&device).expect("pipeline");
+        // Paint `mon_right`'s backdrop with a distinct left/right/top/bottom quadrant pattern so
+        // stretching across `overlay` would sample the wrong quadrant immediately.
+        let mut bg_px = vec![0u32; 64 * 48];
+        for y in 0..48usize {
+            for x in 0..64usize {
+                bg_px[y * 64 + x] = match (x < 32, y < 24) {
+                    (true, true) => 0xFFFF_0000,   // top-left: red
+                    (false, true) => 0xFF00_FF00,  // top-right: green
+                    (true, false) => 0xFF00_00FF,  // bottom-left: blue
+                    (false, false) => 0xFFFF_FF00, // bottom-right: yellow
+                };
+            }
+        }
+        let backdrop = test_texture(&device, 64, 48, &bg_px);
+        let empty_win = test_texture(&device, 8, 8, &[0x0000_0000; 64]);
+        let now = Instant::now();
+        let anim = ActiveAnimation {
+            hwnd: 0x8888,
+            kind: AnimKind::ScaleMaximize,
+            started: true,
+            started_at: now,
+            duration: AnimKind::ScaleMaximize.duration(),
+            monitor_bounds: mon_right,
+            src_rect: ScreenRect::new(0, 0, 1, 1),
+            dst_rect: ScreenRect::new(0, 0, 1, 1),
+            primary_tex: empty_win,
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: Some(backdrop),
+            backdrop_rect: patch,
+            glass_patch: None,
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+        let pixels = draw_offscreen(&device, &context, &pipeline, overlay, &anim, 0.5, now);
+        let sample = |world_x: i32, world_y: i32| -> u32 {
+            let ox = (world_x - overlay.x) as usize;
+            let oy = (world_y - overlay.y) as usize;
+            pixels[oy * overlay.width as usize + ox]
+        };
+        assert_eq!(sample(16, 16), 0xFFFF_0000, "top-left quadrant on right monitor");
+        assert_eq!(sample(48, 16), 0xFF00_FF00, "top-right quadrant on right monitor");
+        assert_eq!(sample(16, 32), 0xFF00_00FF, "bottom-left quadrant on right monitor");
+        assert_eq!(sample(48, 32), 0xFFFF_FF00, "bottom-right quadrant on right monitor");
     }
 }
 
