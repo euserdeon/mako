@@ -127,6 +127,7 @@ pub enum PowerAction {
     Sleep,
     Restart,
     ShutDown,
+    SignOut,
 }
 
 /// Live app entry displayed in the Force Quit modal.

@@ -928,6 +928,12 @@ pub struct UiStrings {
     pub launcher_recent_files: &'static str,
     pub launcher_all_apps: &'static str,
     pub launcher_power: &'static str,
+    /// The user's own account, and what can be done with it.
+    pub launcher_account: &'static str,
+    pub launcher_account_settings: &'static str,
+    pub sign_out: &'static str,
+    pub confirm_sign_out_title: &'static str,
+    pub confirm_sign_out_body: &'static str,
     /// While the apps on this PC are still being looked for.
     pub launcher_no_apps: &'static str,
     pub launcher_no_recent_files: &'static str,

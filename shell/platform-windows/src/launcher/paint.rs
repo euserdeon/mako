@@ -11,7 +11,7 @@ use shell_core::{
 };
 
 use super::files::{FileKind, FileLook, Inside};
-use super::plan::{CHIP_H, Grid, INSET};
+use super::plan::{BAR_H, CHIP_H, Grid, INSET};
 use super::{
     CORNER, Control, LauncherPanel, Page, PanelCanvas, PanelGlyph, PowerAction, TextAlign,
     UiRect, draw_result_badge, draw_search_icon, mix_rgb, prebake_rounded_bitmap,
@@ -60,6 +60,13 @@ pub(super) fn write(
 
 pub(super) fn width(text: &str, (semibold, size): (bool, f32), scale: f32) -> f32 {
     ui_text::measure(text, TextStyle::new(semibold, size, scale))
+}
+
+const ACCOUNT_FONT: (bool, f32) = (true, 13.0);
+
+/// How wide the account's button is with `name` on it, in DIPs: a long one is cut short.
+pub(super) fn account_width(name: &str) -> f32 {
+    (BAR_H + width(name, ACCOUNT_FONT, 1.0) + 24.0).ceil().min(210.0)
 }
 
 /// `text` broken between words into lines no wider than `room`, at most `most`: the last one
@@ -662,17 +669,20 @@ impl LauncherPanel {
         write(c, title, text, (true, 15.0), TextAlign::Left, ink, 0.96);
     }
 
-    fn draw_power(&self, c: &mut PanelCanvas<'_>) {
+    /// The account's page and the power page: a card for each choice.
+    fn draw_choices(&self, c: &mut PanelCanvas<'_>) {
         let s = self.scale;
         let t = ui_strings(self.lang);
-        self.draw_back(c, t.launcher_power);
-        for (i, action) in super::POWER_CHOICES.into_iter().enumerate() {
+        self.draw_back(c, self.back_title());
+        for (i, &control) in self.choices().iter().enumerate() {
             let r = self.choice_rect(i);
-            let (glyph, label) = match action {
-                PowerAction::Lock => (PanelGlyph::Lock, t.lock_screen),
-                PowerAction::Sleep => (PanelGlyph::Moon, t.sleep),
-                PowerAction::Restart => (PanelGlyph::Restart, t.restart),
-                PowerAction::ShutDown => (PanelGlyph::Power, t.shutdown),
+            let (glyph, label) = match control {
+                Control::Choose(PowerAction::Lock) => (PanelGlyph::Lock, t.lock_screen),
+                Control::Choose(PowerAction::Sleep) => (PanelGlyph::Moon, t.sleep),
+                Control::Choose(PowerAction::Restart) => (PanelGlyph::Restart, t.restart),
+                Control::Choose(PowerAction::ShutDown) => (PanelGlyph::Power, t.shutdown),
+                Control::Choose(PowerAction::SignOut) => (PanelGlyph::Leave, t.sign_out),
+                _ => (PanelGlyph::Person, t.launcher_account_settings),
             };
             let ink = c.text_rgb();
             c.draw_glyph(glyph, r.cx(), r.y + r.h * 0.40, 32.0 * s, ink, 0.95);
@@ -682,14 +692,35 @@ impl LauncherPanel {
         }
     }
 
+    /// The account's button: the user's picture, or their first letter, and their name.
+    fn draw_account(&self, c: &mut PanelCanvas<'_>) {
+        let s = self.scale;
+        let r = self.px(self.plan.account);
+        let pad = 5.0 * s;
+        let side = (r.h - 2.0 * pad).round();
+        let at = UiRect::new((r.x + pad).round(), (r.y + pad).round(), side, side);
+        if let Some(photo) = self.profile.avatar.as_ref().filter(|photo| photo.is_valid()) {
+            let size = (side as usize, side as usize);
+            let cut = covering(photo, size, side * 0.5);
+            c.blit_premul_rect(&cut.pixels, size.0, size.1, at);
+        } else {
+            c.fill_rounded_rect(at, side * 0.5, c.accent_rgb(), 0.95);
+            write(c, &self.profile.initial(), at, (true, 15.0), TextAlign::Center, WHITE, 1.0);
+        }
+        let name = UiRect::new(at.right() + 10.0 * s, r.y, r.right() - at.right() - 26.0 * s, r.h);
+        if name.w > 12.0 * s {
+            write(c, &self.profile.name, name, ACCOUNT_FONT, TextAlign::Left, c.text_rgb(), 0.94);
+        }
+    }
+
     fn draw_confirm(&self, c: &mut PanelCanvas<'_>, action: PowerAction) {
         let s = self.scale;
         let t = ui_strings(self.lang);
-        self.draw_back(c, t.launcher_power);
-        let (title, body) = if action == PowerAction::Restart {
-            (t.confirm_restart_title, t.confirm_restart_body)
-        } else {
-            (t.confirm_shutdown_title, t.confirm_shutdown_body)
+        self.draw_back(c, self.back_title());
+        let (title, body) = match action {
+            PowerAction::Restart => (t.confirm_restart_title, t.confirm_restart_body),
+            PowerAction::SignOut => (t.confirm_sign_out_title, t.confirm_sign_out_body),
+            _ => (t.confirm_shutdown_title, t.confirm_shutdown_body),
         };
         let page = self.page_rect();
         let ink = c.text_rgb();
@@ -718,7 +749,7 @@ impl LauncherPanel {
             Page::Tab(LauncherTab::Files) => self.draw_files(c),
             Page::Tab(LauncherTab::Actions) => self.draw_actions(c),
             Page::Tab(LauncherTab::Clipboard) => self.draw_clips(c),
-            Page::Power => self.draw_power(c),
+            Page::Account | Page::Power => self.draw_choices(c),
             Page::Confirm(action) => self.draw_confirm(c, action),
         }
     }
@@ -796,9 +827,10 @@ impl LauncherPanel {
             let alpha = if chosen { 1.0 } else { 0.62 };
             c.draw_glyph(tab_glyph(tab), r.cx(), r.cy(), 22.0 * s, ink, alpha);
         }
+        self.draw_account(c);
         if let Some(power) = self.plan.power {
             let r = self.px(power);
-            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 19.0 * s, ink, 0.62);
+            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 20.0 * s, ink, 0.85);
         }
     }
 
@@ -806,6 +838,7 @@ impl LauncherPanel {
     pub(super) fn tip(&self) -> Option<(UiRect, &'static str)> {
         let (control, name) = match self.active? {
             Control::Tab(tab) => (Control::Tab(tab), tab.label(settings_strings(self.lang))),
+            Control::Account => (Control::Account, ui_strings(self.lang).launcher_account),
             Control::Power => (Control::Power, ui_strings(self.lang).launcher_power),
             _ => return None,
         };

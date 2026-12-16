@@ -8,7 +8,7 @@ mod layout;
 mod profile_io;
 mod scene;
 mod search;
-mod user_profile;
+pub(crate) mod user_profile;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};

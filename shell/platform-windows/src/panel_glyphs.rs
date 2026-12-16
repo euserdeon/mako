@@ -32,6 +32,10 @@ pub(crate) enum PanelGlyph {
     Lock,
     /// One turn of an arrow: restart.
     Restart,
+    /// Head and shoulders.
+    Person,
+    /// An arrow out of a door.
+    Leave,
     Bolt,
     ChevronLeft,
     ChevronRight,
@@ -210,6 +214,16 @@ fn distance(kind: PanelGlyph, x: f32, y: f32, stroke: f32) -> f32 {
         PanelGlyph::Restart => ring(x, y - 0.06, 0.58, stroke * 0.66)
             .max((x - 0.04).min(-y - 0.14))
             .min(polygon(x, y, &[(0.02, -0.90), (0.50, -0.54), (0.02, -0.18)]) - 0.03),
+        PanelGlyph::Person => (x.hypot(y + 0.36) - 0.34).min(rounded_box(x, y - 0.48, 0.62, 0.28, 0.28)),
+        PanelGlyph::Leave => {
+            let frame = rounded_box(x + 0.22, y, 0.50, 0.68, 0.16).abs() - stroke * 0.62;
+            // Open on the right, where the arrow goes through.
+            let door = frame.max(-rounded_box(x - 0.40, y, 0.36, 0.36, 0.0));
+            let arrow = segment(x, y, -0.16, 0.0, 0.82, 0.0)
+                .min(segment(x, y, 0.54, -0.28, 0.82, 0.0))
+                .min(segment(x, y, 0.54, 0.28, 0.82, 0.0));
+            door.min(arrow - stroke * 0.62)
+        }
         PanelGlyph::Bolt => {
             polygon(
                 x,
@@ -364,7 +378,7 @@ fn waves(x: f32, y: f32, stroke: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [PanelGlyph; 28] = [
+    const ALL: [PanelGlyph; 30] = [
         PanelGlyph::Wifi,
         PanelGlyph::Bluetooth,
         PanelGlyph::Moon,
@@ -383,6 +397,8 @@ mod tests {
         PanelGlyph::Lock,
         PanelGlyph::Bolt,
         PanelGlyph::Restart,
+        PanelGlyph::Person,
+        PanelGlyph::Leave,
         PanelGlyph::ChevronLeft,
         PanelGlyph::ChevronRight,
         PanelGlyph::House,

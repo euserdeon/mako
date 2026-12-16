@@ -33,7 +33,7 @@ const AVATAR_DECODE_PX: u32 = 96;
 
 /// Signed-in Windows user metadata shown in the Settings sidebar header.
 #[derive(Clone, Default)]
-pub(super) struct UserProfileView {
+pub(crate) struct UserProfileView {
     /// Display name (e.g. `"Daniel Senzaki"` or `"Daniel"`). Empty falls back to `"Mako"`.
     pub name: String,
     /// Optional account email; when `None`, Settings renders the localized `local_account` label.
@@ -55,7 +55,7 @@ impl UserProfileView {
 }
 
 /// Queries the current Windows user's name, Microsoft account email (if any), and profile photo.
-pub(super) fn load_windows_user_profile() -> UserProfileView {
+pub(crate) fn load_windows_user_profile() -> UserProfileView {
     let (msa_name, msa_email) = read_identity_crl_profile();
     let username = std::env::var("USERNAME")
         .ok()

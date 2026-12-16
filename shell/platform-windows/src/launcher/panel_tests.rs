@@ -429,7 +429,13 @@ fn shutting_down_and_restarting_ask_first_and_the_safe_answer_is_chosen() {
         ));
     }
     let mut panel = panel();
-    click(&mut panel, Control::Power);
+    // The account's own: signing out asks, locking goes at once.
+    click(&mut panel, Control::Account);
+    click(&mut panel, Control::Choose(PowerAction::SignOut));
+    assert_eq!(panel.page, Page::Confirm(PowerAction::SignOut));
+    assert_eq!(panel.active, Some(Control::Cancel));
+    click(&mut panel, Control::Cancel);
+    assert_eq!(panel.page, Page::Account);
     assert!(matches!(
         click(&mut panel, Control::Choose(PowerAction::Lock)),
         PanelAction::Close(PanelOutcome::Power(PowerAction::Lock))
@@ -1371,10 +1377,10 @@ fn glass_family_snapshot() {
     }
 }
 
-/// The search field is along the top and around the panel's corner evenly, the tabs are in the middle
-/// at the bottom, and the power button is far from them.
+/// The search field is along the top and around the panel's corner evenly; at the bottom the tabs are
+/// on the left, and the account and the power button far from them on the right.
 #[test]
-fn the_search_is_on_top_and_the_power_button_far_from_the_tabs() {
+fn the_search_is_on_top_and_the_account_across_from_the_tabs() {
     for size in LauncherSize::ALL {
         let p = panel_with(LauncherPreferences { size, ..LauncherPreferences::default() });
         let plan = &p.plan;
@@ -1382,8 +1388,9 @@ fn the_search_is_on_top_and_the_power_button_far_from_the_tabs() {
         assert_eq!((plan.field.x, plan.field.y), (INSET, INSET));
         assert_eq!(plan.field.h * 0.5 + INSET, CORNER, "both round about one point");
         assert!(plan.field.bottom() < plan.page.y && plan.page.bottom() < tabs.y, "{size:?}");
-        assert!((tabs.cx() - plan.w * 0.5).abs() <= 1.0 && tabs.bottom() <= plan.h - INSET + 0.5);
-        assert!(tabs.y - power.bottom() > 200.0, "{size:?}");
+        assert_eq!((tabs.x, tabs.bottom(), power.right()), (INSET, plan.h - INSET, plan.w - INSET));
+        assert!(plan.account.right() < power.x && plan.account.x - tabs.right() >= 40.0, "{size:?}");
+        assert!(plan.account.w > plan.account.h, "the name has room at {size:?}");
     }
 }
 
@@ -1461,6 +1468,15 @@ fn launcher_home_snapshot() {
                 let (size, out) = shoot(&gpu, &mut p, &theme, kind);
                 let name = if column { "column" } else { "plain" };
                 write_png(&dir.join(format!("home-{look}-{name}-{kind}.png")), size, &out);
+                if kind == 0 {
+                    for (name, page) in [("account", Page::Account), ("leave", Page::Confirm(PowerAction::SignOut))] {
+                        p.go(page);
+                        settle(&mut p);
+                        let (size, out) = shoot(&gpu, &mut p, &theme, kind);
+                        let column = if column { "column" } else { "plain" };
+                        write_png(&dir.join(format!("home-{look}-{column}-{name}.png")), size, &out);
+                    }
+                }
             }
         }
     }

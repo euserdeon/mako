@@ -2451,6 +2451,13 @@ pub fn shutdown_system() {
         .spawn();
 }
 
+pub fn sign_out() {
+    let _ = Command::new("shutdown")
+        .args(["/l"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
 pub fn open_shell_target(target: &str) {
     let wide = to_wide_null(target);
     // SAFETY: Standard `ShellExecuteW` open verb on user-requested URI, app, or file path.

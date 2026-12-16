@@ -1,5 +1,5 @@
 //! Where everything of the launcher goes: its size on a display, the search field along its top,
-//! its side column, its page and the tabs at its bottom. All in DIPs from the panel's top-left.
+//! its side column, its page, and at its bottom the tabs and, across from them, the user's account. All in DIPs from the panel's top-left.
 
 use shell_core::{LauncherCard, LauncherPreferences, LauncherSize, LauncherTab, ScreenRect};
 
@@ -15,8 +15,10 @@ pub(super) const INSET: f32 = 20.0;
 pub(super) const BAR_H: f32 = 2.0 * (CORNER - INSET);
 /// Between either and the page.
 const BAR_GAP: f32 = 16.0;
-/// Between the field and the power button, which is nowhere near anything else.
-const POWER_GAP: f32 = 16.0;
+/// Between the account and the power button.
+const POWER_GAP: f32 = 10.0;
+/// The least between the tabs and the account.
+const APART: f32 = 48.0;
 const COLUMN_GAP: f32 = 24.0;
 /// A page's header, or its row of chips, with the room under it.
 pub(super) const HEADER_H: f32 = 34.0;
@@ -39,6 +41,8 @@ pub(super) struct Choice {
     pub cards: Vec<LauncherCard>,
     pub size: LauncherSize,
     pub power: bool,
+    /// How wide the account's button would be, with its name.
+    pub account: f32,
     pub most_used: bool,
     pub recent_files: bool,
 }
@@ -51,6 +55,7 @@ impl Choice {
             cards: preferences.shown_cards(),
             size: preferences.size,
             power: preferences.show_power,
+            account: BAR_H,
             most_used: preferences.show_most_used,
             recent_files: preferences.show_recent_files,
         }
@@ -123,6 +128,8 @@ pub(super) struct Plan {
     pub tabs: Vec<(LauncherTab, UiRect)>,
     pub tab_bar: Option<UiRect>,
     pub power: Option<UiRect>,
+    /// Only the picture where there is no room for the name.
+    pub account: UiRect,
     pub app_icon: f32,
     /// The first page: the apps used most, then the files opened last.
     pub used: Option<Grid>,
@@ -151,23 +158,28 @@ impl Plan {
         };
         let (w, h) = (w.min(room_w).floor(), f32::min(want_h, room_h).floor());
 
-        // The search field along the top, where one looks first, and the power button in the corner.
+        // The search field along the top, where one looks first.
+        let field = UiRect::new(INSET, INSET, w - 2.0 * INSET, BAR_H);
+        // At the bottom, from the right end: the power button, and the account beside it.
+        let bar_y = h - INSET - BAR_H;
         let mut right = w - INSET;
         let mut power = None;
         if choice.power {
-            power = Some(UiRect::new(right - BAR_H, INSET, BAR_H, BAR_H));
+            power = Some(UiRect::new(right - BAR_H, bar_y, BAR_H, BAR_H));
             right -= BAR_H + POWER_GAP;
         }
-        let field = UiRect::new(INSET, INSET, right - INSET, BAR_H);
-        let bar_y = h - INSET - BAR_H;
+        let count = choice.tabs.len() as f32;
+        let tabs_want = if choice.tabs.len() > 1 { count * 66.0 + 2.0 * TABS_PAD } else { 0.0 };
+        let named = choice.account.max(BAR_H);
+        let account_w = if INSET + tabs_want + APART + named <= right { named } else { BAR_H };
+        let account = UiRect::new(right - account_w, bar_y, account_w, BAR_H);
         let mut tabs = Vec::new();
         let mut tab_bar = None;
-        let count = choice.tabs.len() as f32;
         if choice.tabs.len() > 1 {
-            let fits = (w - 2.0 * INSET - 2.0 * TABS_PAD) / count;
+            let fits = (account.x - APART * 0.25 - INSET - 2.0 * TABS_PAD) / count;
             let tab_w = fits.clamp(44.0, 66.0);
             let bar_w = count * tab_w + 2.0 * TABS_PAD;
-            let bar = UiRect::new(((w - bar_w) * 0.5).round(), bar_y, bar_w, BAR_H);
+            let bar = UiRect::new(INSET, bar_y, bar_w, BAR_H);
             tabs = choice
                 .tabs
                 .iter()
@@ -181,8 +193,7 @@ impl Plan {
         }
 
         let top = INSET + BAR_H + BAR_GAP;
-        let end = if tab_bar.is_some() { bar_y - BAR_GAP } else { h - INSET };
-        let above = end - top;
+        let above = bar_y - BAR_GAP - top;
         let cards = if column {
             stack(UiRect::new(INSET, top, column_w, above), &choice.cards)
         } else {
@@ -247,6 +258,7 @@ impl Plan {
             tabs,
             tab_bar,
             power,
+            account,
             app_icon,
             used,
             recents_y,

@@ -48,6 +48,7 @@ use crate::launcher::docks::{
 };
 use crate::launcher::pour::{CLOSE_S, CLOSE_SPRING, CORNER, GAP, OPEN_SPRING, Pour, pour};
 use crate::launcher::usage::Usage;
+use crate::settings::user_profile::{UserProfileView, load_windows_user_profile};
 use crate::system_status::CatalogUpdates;
 
 #[path = "launcher/cover.rs"]
@@ -153,6 +154,7 @@ pub struct LauncherOpening {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Tab(LauncherTab),
+    Account,
     Power,
     Confirm(PowerAction),
 }
@@ -176,16 +178,44 @@ enum Control {
     Cancel,
     Confirm,
     Tab(LauncherTab),
+    Account,
+    AccountSettings,
     Power,
     Part(Part),
 }
 
-const POWER_CHOICES: [PowerAction; 4] = [
-    PowerAction::Lock,
-    PowerAction::Sleep,
-    PowerAction::Restart,
-    PowerAction::ShutDown,
+const POWER_CHOICES: [Control; 3] = [
+    Control::Choose(PowerAction::Sleep),
+    Control::Choose(PowerAction::Restart),
+    Control::Choose(PowerAction::ShutDown),
 ];
+const ACCOUNT_CHOICES: [Control; 3] = [
+    Control::AccountSettings,
+    Control::Choose(PowerAction::Lock),
+    Control::Choose(PowerAction::SignOut),
+];
+
+/// The user as last read, kept so that the launcher opens with their picture the next time.
+static PROFILE: Mutex<Option<Arc<UserProfileView>>> = Mutex::new(None);
+
+/// The user as known now: at first only by the name Windows has for the session.
+fn profile_now() -> Arc<UserProfileView> {
+    let kept = PROFILE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    kept.unwrap_or_else(|| {
+        let name = if cfg!(test) { Some("Ana Souza".to_owned()) } else { std::env::var("USERNAME").ok() };
+        Arc::new(UserProfileView { name: name.unwrap_or_default(), ..UserProfileView::default() })
+    })
+}
+
+/// Reads the user afresh on a thread: their picture is a file to decode.
+fn read_profile(wake: PanelWake) {
+    let _ = std::thread::Builder::new().name("mako-launcher-account".into()).spawn(move || {
+        let _com = crate::tracker::ComStaGuard::init();
+        let read = Arc::new(load_windows_user_profile());
+        *PROFILE.lock().unwrap_or_else(PoisonError::into_inner) = Some(read);
+        wake.wake();
+    });
+}
 
 /// A spring jumping to `to` when what it moves is `appearing`, or going there.
 fn send(spring: &mut Spring1D, to: f32, appearing: bool) {
@@ -223,6 +253,8 @@ struct LauncherPanel {
     keeps_clips: bool,
     scale: f32,
     choice: Choice,
+    /// The user: their name and their picture.
+    profile: Arc<UserProfileView>,
     blur: f32,
     blur_dynamic: bool,
     blur_around: bool,
@@ -332,7 +364,9 @@ impl LauncherPanel {
     ) -> Self {
         let scale = opening.dpi_scale.clamp(1.0, 2.5);
         let preferences = opening.preferences.sanitize();
-        let choice = Choice::of(&preferences);
+        let mut choice = Choice::of(&preferences);
+        let profile = profile_now();
+        choice.account = paint::account_width(&profile.name);
         let (card, plan) = place(opening.monitor_rect, dock, scale, &choice);
         let mut side = Side::new(
             opening.control_center.clone(),
@@ -350,6 +384,7 @@ impl LauncherPanel {
             scale,
             page: Page::Tab(choice.tabs[0]),
             choice,
+            profile,
             blur: preferences.blur,
             blur_dynamic: preferences.blur_dynamic,
             blur_around: preferences.blur_around,
@@ -516,6 +551,23 @@ impl LauncherPanel {
 
     // ---- Where everything is -------------------------------------------------------------
 
+    /// Takes the user as read since it opened; whether they are other than before.
+    fn take_profile(&mut self) -> bool {
+        let kept = PROFILE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let Some(read) = kept.filter(|read| !Arc::ptr_eq(read, &self.profile)) else {
+            return false;
+        };
+        let same = read.name == self.profile.name;
+        self.profile = read;
+        if !same {
+            self.choice.account = paint::account_width(&self.profile.name);
+            self.plan = place(self.display, self.dock, self.scale, &self.choice).1;
+            self.aim_drop();
+            self.aim_lens();
+        }
+        true
+    }
+
     fn searching(&self) -> bool {
         self.sought
     }
@@ -577,13 +629,30 @@ impl LauncherPanel {
         UiRect::new(self.page_rect().right() - w, y - 2.0 * s, w, 30.0 * s)
     }
 
+    /// What there is to choose from on the account's page and the power page.
+    fn choices(&self) -> &'static [Control] {
+        match self.page {
+            Page::Account => &ACCOUNT_CHOICES,
+            Page::Power => &POWER_CHOICES,
+            _ => &[],
+        }
+    }
+
+    /// The page that is gone back from, by name.
+    fn back_title(&self) -> &str {
+        match self.page {
+            Page::Account | Page::Confirm(PowerAction::SignOut) => &self.profile.name,
+            _ => ui_strings(self.lang).launcher_power,
+        }
+    }
+
     fn choice_rect(&self, at: usize) -> UiRect {
         let s = self.scale;
         let page = self.page_rect();
         let gap = 14.0 * s;
         let w = ((page.w - 3.0 * gap) / 4.0).min(156.0 * s);
         let h = (w * 0.92).min(page.h * 0.6);
-        let x = page.cx() - (w * 4.0 + gap * 3.0) * 0.5;
+        let x = page.cx() - (w * 3.0 + gap * 2.0) * 0.5;
         UiRect::new(x + at as f32 * (w + gap), page.cy() - h * 0.5, w, h)
     }
 
@@ -620,8 +689,8 @@ impl LauncherPanel {
         } else {
             match self.page {
                 Page::Tab(LauncherTab::Home) => self.home_controls(&mut all),
-                Page::Power | Page::Confirm(_) => {
-                    let w = width(t.launcher_power, (true, 15.0), s) + 46.0 * s;
+                Page::Account | Page::Power | Page::Confirm(_) => {
+                    let w = (width(self.back_title(), (true, 15.0), s) + 46.0 * s).min(page.w);
                     let back = UiRect::new(page.x - 4.0 * s, page.y - 2.0 * s, w, 30.0 * s);
                     all.push((Control::Back, back));
                 }
@@ -651,12 +720,10 @@ impl LauncherPanel {
                     let r = UiRect::new(page.right() - w, page.y - 2.0 * s, w, 30.0 * s);
                     all.push((Control::ClearClips, r));
                 }
-                Page::Power => all.extend(
-                    POWER_CHOICES
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &action)| (Control::Choose(action), self.choice_rect(i))),
-                ),
+                Page::Account | Page::Power => {
+                    let choices = self.choices().iter().enumerate();
+                    all.extend(choices.map(|(i, &control)| (control, self.choice_rect(i))));
+                }
                 Page::Confirm(_) => {
                     all.push((Control::Cancel, self.answer_rect(0)));
                     all.push((Control::Confirm, self.answer_rect(1)));
@@ -670,6 +737,7 @@ impl LauncherPanel {
                 .iter()
                 .map(|&(tab, r)| (Control::Tab(tab), self.px(r))),
         );
+        all.push((Control::Account, self.px(self.plan.account)));
         all.extend(self.plan.power.map(|r| (Control::Power, self.px(r))));
         let parts = self.side.parts(&self.side_cards(), s);
         all.extend(parts.into_iter().map(|(part, r)| (Control::Part(part), r)));
@@ -731,7 +799,7 @@ impl LauncherPanel {
                 let r = self.rect_of(Control::Part(part))?;
                 Some(r.inflate(12.0 * self.scale))
             }
-            Control::Tab(_) | Control::Power => self.tip_room(),
+            Control::Tab(_) | Control::Account | Control::Power => self.tip_room(),
             // The timer's tile says which of the two it is.
             Control::Deed(Deed::Stopwatch) => Some(self.dial_rects().1),
             Control::Deed(Deed::Wallpaper) => self.rect_of(self.active?),
@@ -771,8 +839,9 @@ impl LauncherPanel {
                 let at = self.choice.tabs.iter().position(|&own| own == tab);
                 at.unwrap_or(0)
             }
-            Page::Power => self.choice.tabs.len(),
-            Page::Confirm(_) => self.choice.tabs.len() + 1,
+            Page::Account => self.choice.tabs.len(),
+            Page::Power => self.choice.tabs.len() + 1,
+            Page::Confirm(_) => self.choice.tabs.len() + 2,
         }
     }
 
@@ -1138,8 +1207,21 @@ impl LauncherPanel {
                 PanelAction::Close(PanelOutcome::SpotlightAction(clear))
             }
             Control::Result(i) => self.open_result(i),
+            Control::AccountSettings => {
+                let target = "ms-settings:yourinfo".to_owned();
+                PanelAction::Close(PanelOutcome::SpotlightAction(SpotlightAction::LaunchTarget(target)))
+            }
+            Control::Account => match self.page {
+                Page::Account | Page::Confirm(PowerAction::SignOut) if !self.searching() => {
+                    let first = self.choice.tabs[0];
+                    self.go(Page::Tab(first))
+                }
+                _ => self.go(Page::Account),
+            },
             Control::Power => match self.page {
-                Page::Power | Page::Confirm(_) if !self.searching() => {
+                Page::Power | Page::Confirm(PowerAction::Restart | PowerAction::ShutDown)
+                    if !self.searching() =>
+                {
                     let first = self.choice.tabs[0];
                     self.go(Page::Tab(first))
                 }
@@ -1149,7 +1231,9 @@ impl LauncherPanel {
                 PowerAction::Lock | PowerAction::Sleep => {
                     PanelAction::Close(PanelOutcome::Power(action))
                 }
-                PowerAction::Restart | PowerAction::ShutDown => self.go(Page::Confirm(action)),
+                PowerAction::Restart | PowerAction::ShutDown | PowerAction::SignOut => {
+                    self.go(Page::Confirm(action))
+                }
             },
             Control::Confirm => match self.page {
                 Page::Confirm(action) => PanelAction::Close(PanelOutcome::Power(action)),
@@ -1252,8 +1336,7 @@ impl LauncherPanel {
                 ..piece(r, radius, CardPlace::Still)
             })
             .collect();
-        // Not the power button: it is no place to go to, and stands back from those that are.
-        let bar = [Some(self.plan.field), self.plan.tab_bar];
+        let bar = [Some(self.plan.field), self.plan.tab_bar, Some(self.plan.account), self.plan.power];
         all.extend(bar.into_iter().flatten().map(|r| {
             let r = self.px(r);
             piece(r, r.h * 0.5, CardPlace::Still)
@@ -1291,7 +1374,7 @@ impl LauncherPanel {
                     }
                 }));
             }
-            Page::Power => all.extend((0..4).map(|i| {
+            Page::Account | Page::Power => all.extend((0..self.choices().len()).map(|i| {
                 piece(self.choice_rect(i), side::CARD_RADIUS * s, CardPlace::OnPage)
             })),
             Page::Confirm(_) => all.extend((0..2).map(|i| {
@@ -1464,7 +1547,7 @@ impl LauncherPanel {
             Control::Deed(Deed::Wallpaper) => None,
             Control::Deed(_) => cut(r, deeds::corner(r.h / s) * s),
             Control::Result(_) => Some((r.inflate(-s), 18.0 * s)),
-            Control::Choose(_) => Some((r, side::CARD_RADIUS * s)),
+            Control::Choose(_) | Control::AccountSettings => Some((r, side::CARD_RADIUS * s)),
             Control::Tab(tab) if self.page == Page::Tab(tab) && !self.searching() => None,
             Control::Part(part) if self.side.paints(part) => None,
             Control::Part(Part::Clock) => Some((r, side::CARD_RADIUS * s)),
@@ -1634,6 +1717,7 @@ impl GlassPanelController for LauncherPanel {
         self.window = wake.0;
         self.worker = Some(StackIconWorker::start(wake));
         self.reader = Some(FileReader::start(wake));
+        read_profile(wake);
         if !self.plan.cards.is_empty() || self.choice.tabs.contains(&LauncherTab::Actions) {
             let plays = self.side_card(LauncherCard::Music).is_some();
             let acts = self.choice.tabs.contains(&LauncherTab::Actions);
@@ -1650,7 +1734,7 @@ impl GlassPanelController for LauncherPanel {
         if self.closing {
             return false;
         }
-        let mut came = self.take_updates() | self.side.take_news();
+        let mut came = self.take_updates() | self.side.take_news() | self.take_profile();
         if let Some(worker) = &self.worker {
             while let Ok((size, path, icon)) = worker.rx.try_recv() {
                 let (key, icon) = ((path, size as u32), Arc::new(icon));
