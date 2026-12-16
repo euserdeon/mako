@@ -310,6 +310,8 @@ pub(super) enum Control {
     WallpaperPickDark,
     /// Launcher → `Open the launcher with the Windows key`.
     ToggleLauncherKey,
+    /// Launcher: its icon in the Dock.
+    ToggleLauncherIcon,
     /// Launcher → how large it opens.
     LauncherSize(LauncherSize),
     /// Launcher → `Dynamic blur`.
@@ -385,6 +387,7 @@ impl Control {
             Self::ToggleMediaHud => (dock.show_media_hud, false),
             Self::ToggleWindowSwitcher => (dock.show_window_switcher, false),
             Self::ToggleLauncherKey => (dock.launcher_key, false),
+            Self::ToggleLauncherIcon => (dock.launcher_icon, false),
             Self::ToggleLauncherBlur => (launcher.blur_dynamic, false),
             Self::ToggleLauncherAround => (launcher.blur_around, false),
             Self::ToggleLauncherPower => (launcher.show_power, false),
@@ -1724,6 +1727,13 @@ impl Layout {
                 t.launcher_key,
                 t.launcher_key_hint,
                 false,
+                &mut y,
+            );
+            toggle(
+                Control::ToggleLauncherIcon,
+                t.launcher_icon,
+                t.launcher_icon_hint,
+                true,
                 &mut y,
             );
             let sizes = LauncherSize::ALL.map(|size| (Control::LauncherSize(size), size.label(t)));

@@ -590,6 +590,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     window_switcher_hint: "Liquid Glass app switcher with Q to close and H to hide",
     launcher_key: "Open the launcher with the Windows key",
     launcher_key_hint: "Pours out of the Dock in place of Start. Shortcuts like Win+E keep working",
+    launcher_icon: "Show the launcher in the Dock",
+    launcher_icon_hint: "Its icon comes after Finder. Drag it to where you want it",
     // Launcher pane.
     launcher: "Launcher",
     launcher_look: "Look",

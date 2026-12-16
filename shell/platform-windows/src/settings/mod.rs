@@ -1186,6 +1186,9 @@ impl SettingsApp {
             Control::ToggleLauncherPower => {
                 appearance.launcher.show_power = !appearance.launcher.show_power;
             }
+            Control::ToggleLauncherIcon => {
+                appearance.dock.launcher_icon = !appearance.dock.launcher_icon;
+            }
             Control::ToggleLauncherMostUsed => appearance.launcher.toggle_most_used(),
             Control::ToggleLauncherRecentFiles => appearance.launcher.toggle_recent_files(),
             Control::ToggleLauncherColumn => {
@@ -3187,6 +3190,7 @@ mod tests {
         let there: Vec<Control> = layout.controls.iter().map(|&(control, _)| control).collect();
         for wanted in [
             Control::ToggleLauncherKey,
+            Control::ToggleLauncherIcon,
             Control::ToggleLauncherBlur,
             Control::ToggleLauncherAround,
             Control::ToggleLauncherPower,

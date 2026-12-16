@@ -113,6 +113,14 @@ pub fn mako_logo(dark: bool) -> IconBitmap {
     )
 }
 
+/// The launcher's icon in the Dock: Mako's eyes over the apps. `assets/brand/mako-launcher.svg` on
+/// the tile the other icons have.
+pub(crate) fn launcher_icon() -> IconBitmap {
+    const ICON: &[u8; BRAND_PX * BRAND_PX * 4] = include_bytes!("brand/launcher.bgra");
+    let pixels = ICON.as_chunks::<4>().0.iter().map(|px| u32::from_le_bytes(*px));
+    IconBitmap::new(BRAND_PX as u32, BRAND_PX as u32, pixels.collect())
+}
+
 /// Mako's eyes are this much lower than they are wide.
 pub const EYES_TALL: f32 = 14.0 / 40.6;
 

@@ -2531,7 +2531,7 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
     let mut seen_targets: HashSet<String> = HashSet::new();
 
     // 1. Pinned Dock apps first (fast & always relevant, with localized Mako companion names).
-    for pin in pinned {
+    for pin in pinned.iter().filter(|pin| !pin.is_launcher()) {
         let title = localized_pinned_title(pin, lang);
         let key = normalized_app_title_key(&title);
         let raw_key = normalized_app_title_key(&pin.name);

@@ -992,7 +992,32 @@ mod windows_app {
         }
 
         /// The kept apps changed in this Dock: saved, and the same in every Dock.
+        /// Opens the launcher out of this Dock, or sends it back when it is open.
+        fn toggle_launcher(&mut self, window: &mut LayeredDockWindow) {
+            if launcher_open() {
+                close_launcher(true);
+                return;
+            }
+            let here = self.monitor.screen_rect;
+            match &self.role {
+                DockRole::Main(_) => self.open_launcher(Some(here), window),
+                DockRole::Other(link) => link.ask(DockRequest::Launcher(here)),
+            }
+        }
+
+        /// The launcher's icon was taken out of the Dock or put back: Settings shows it.
+        fn note_launcher_icon(&mut self) {
+            let shown = self.model.pinned().iter().any(PinnedApp::is_launcher);
+            if self.appearance.dock.launcher_icon != shown {
+                self.appearance.dock.launcher_icon = shown;
+                if self.is_main() {
+                    spawn_notify_settings(self.appearance);
+                }
+            }
+        }
+
         fn pins_changed(&mut self) {
+            self.note_launcher_icon();
             let pinned = self.model.pinned().to_vec();
             match &self.role {
                 DockRole::Main(main) => {
@@ -1010,6 +1035,7 @@ mod windows_app {
             let windows = self.my_windows();
             let shell_pid = self.shell_pid;
             let changed = self.update_model(|model| model.set_pinned(pinned, &windows, shell_pid));
+            self.note_launcher_icon();
             if changed {
                 self.show_row_change(window);
             }
@@ -2705,6 +2731,11 @@ mod windows_app {
                     }
                 }
             }
+            if previous_dock.launcher_icon != appearance.dock.launcher_icon && self.is_main() {
+                let pinned = self.model.pinned_with_launcher(appearance.dock.launcher_icon);
+                self.take_pinned(pinned, window);
+                self.pins_changed();
+            }
             if previous_dock.app_icons != appearance.dock.app_icons {
                 platform_windows::app_icons::show(appearance.dock.app_icons);
                 self.ensure_all_icons(true);
@@ -3038,6 +3069,10 @@ mod windows_app {
                     let Some(item) = self.model.items().get(idx) else {
                         return false;
                     };
+                    // The launcher takes the keyboard itself, and gives it back to the app.
+                    if item.is_launcher() {
+                        return false;
+                    }
                     // A click on the app that is already active minimizes it: the Dock must not take
                     // the foreground first. Every other icon launches or focuses an app.
                     !item
@@ -3592,7 +3627,7 @@ mod windows_app {
                             {
                                 self.open_finder_at(parent);
                             }
-                        } else if !item.exec.trim().is_empty() {
+                        } else if !item.is_launcher() && !item.exec.trim().is_empty() {
                             let mut args = item.args.clone();
                             args.extend(
                                 paths
@@ -3724,6 +3759,17 @@ mod windows_app {
                             "item={:?} target={:?}",
                             item.app_id, item.exec
                         ));
+                        if item.is_launcher() {
+                            // Open as the button went down, it is on its way back already.
+                            if !over_launcher || launcher_open() {
+                                self.is_hovering = false;
+                                self.ui.set_hover(None);
+                                self.ui.dismiss_tooltip_immediately();
+                                self.wake_animation(window);
+                                self.toggle_launcher(window);
+                            }
+                            return;
+                        }
                         let is_finder = Self::is_finder(item);
                         let app_id = item.app_id.clone();
                         let focus_return = window.focus_return();
@@ -4142,6 +4188,10 @@ mod windows_app {
                                 && let Some(item) = self.model.items().get(idx).cloned()
                                 && !item.exec.trim().is_empty()
                             {
+                                if item.is_launcher() {
+                                    self.toggle_launcher(window);
+                                    return;
+                                }
                                 if self.appearance.dock.animate_launch {
                                     self.ui.start_launch_bounce(idx);
                                     self.wake_animation(window);
@@ -4275,13 +4325,7 @@ mod windows_app {
                             }
                         }
                         ContextMenuAction::OpenSettings => spawn_open_settings(),
-                        ContextMenuAction::OpenLauncher => {
-                            let here = self.monitor.screen_rect;
-                            match &self.role {
-                                DockRole::Main(_) => self.open_launcher(Some(here), window),
-                                DockRole::Other(link) => link.ask(DockRequest::Launcher(here)),
-                            }
-                        }
+                        ContextMenuAction::OpenLauncher => self.toggle_launcher(window),
                         ContextMenuAction::ExitShell => {
                             self.shutdown_before_exit(window);
                         }

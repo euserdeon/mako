@@ -317,6 +317,8 @@ catalog! {
         window_switcher_hint,
         launcher_key,
         launcher_key_hint,
+        launcher_icon,
+        launcher_icon_hint,
         // Launcher pane.
         launcher,
         launcher_look,

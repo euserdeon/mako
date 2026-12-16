@@ -192,9 +192,27 @@ pub(crate) fn icon_of(path: &str, id: &str, side: u32) -> Option<IconBitmap> {
 
 fn read(file: &Path, side: u32) -> Option<IconBitmap> {
     let bytes = std::fs::read(file).ok()?;
-    let picture = if bytes.starts_with(b"icns") { picture_in(&bytes, side)? } else { &bytes };
+    let picture = if bytes.starts_with(b"icns") { picture_in(&bytes, side + side / 8)? } else { &bytes };
     let decoded = crate::finder_fs::decode_wic_bytes_scaled(picture, 1024, 1024).ok()?;
-    decoded.is_valid().then(|| downscale_area_premul(decoded, side))
+    decoded.is_valid().then(|| downscale_area_premul(without_margin(decoded), side))
+}
+
+/// An icon drawn on Apple's grid has a tile of 824 pixels in 1024, which is smaller than the tiles
+/// of Finder and the Dock's own icons: what is empty around it goes, up to their size.
+fn without_margin(icon: IconBitmap) -> IconBitmap {
+    const FAINT: u32 = 12;
+    let side = icon.width as usize;
+    let cut = side * 43 / 1000;
+    let clear = |x: usize, y: usize| icon.bgra_premul[y * side + x] >> 24 <= FAINT;
+    let inside = |v: usize| (cut..side - cut).contains(&v);
+    let empty = || (0..side).all(|y| (0..side).all(|x| (inside(x) && inside(y)) || clear(x, y)));
+    if icon.width != icon.height || cut == 0 || !empty() {
+        return icon;
+    }
+    let left = side - 2 * cut;
+    let rows = icon.bgra_premul.chunks_exact(side).skip(cut).take(left);
+    let pixels = rows.flat_map(|row| &row[cut..cut + left]).copied().collect();
+    IconBitmap::new(left as u32, left as u32, pixels)
 }
 
 /// Of the pictures in an `.icns`, the smallest PNG at least `side` pixels wide, or else the largest.
@@ -257,6 +275,21 @@ mod tests {
         assert_eq!(width(200), Some(256));
         assert_eq!(width(4000), Some(1024), "the largest when none is");
         assert_eq!(width(10), Some(16));
+    }
+
+    #[test]
+    fn only_an_empty_margin_is_cut() {
+        let icon = |ink: std::ops::Range<usize>| {
+            let pixels = (0..256 * 256).map(|at| {
+                if ink.contains(&(at % 256)) && ink.contains(&(at / 256)) { 0xFF00_00FFu32 } else { 0 }
+            });
+            IconBitmap::new(256, 256, pixels.collect())
+        };
+        let cut = without_margin(icon(25..231));
+        assert_eq!((cut.width, cut.height), (234, 234));
+        assert_eq!(cut.bgra_premul[14 * 234 + 14], 0xFF00_00FF);
+        assert_eq!(cut.bgra_premul[13 * 234 + 13], 0);
+        assert_eq!(without_margin(icon(2..254)).width, 256, "an icon that fills its picture");
     }
 
     #[test]

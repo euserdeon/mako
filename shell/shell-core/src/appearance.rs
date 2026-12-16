@@ -570,6 +570,9 @@ pub struct DockPreferences {
     /// Mako's own icons for the apps it has one for, in the Dock, the launcher and `Alt+Tab`.
     #[serde(default = "default_true")]
     pub app_icons: bool,
+    /// The launcher's icon in the Dock: whether it is among the kept apps, which say where.
+    #[serde(default = "default_true")]
+    pub launcher_icon: bool,
 }
 
 impl DockPreferences {
@@ -663,6 +666,7 @@ impl Default for DockPreferences {
             show_window_tiling: true,
             launcher_key: true,
             app_icons: true,
+            launcher_icon: true,
         }
     }
 }

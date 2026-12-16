@@ -145,7 +145,7 @@ const fn default_true() -> bool {
 }
 
 const fn default_config_version() -> u32 {
-    7
+    8
 }
 
 /// The Calendar app's id in the Dock: its executable's name without the extension.
@@ -158,6 +158,34 @@ fn calendar_pin() -> PinnedApp {
         name: "Calendar".to_string(),
         exec: "mako-calendar.exe".to_string(),
         args: Vec::new(),
+    }
+}
+
+/// The launcher's id in the Dock. It is no program: the Dock opens it.
+const LAUNCHER_APP_ID: &str = "mako-launcher";
+
+/// Puts the launcher's icon after Finder, or takes it out.
+fn show_launcher(pinned: &mut Vec<PinnedApp>, shown: bool) {
+    if !shown {
+        pinned.retain(|pin| !pin.is_launcher());
+    } else if !pinned.iter().any(PinnedApp::is_launcher) {
+        let finder = pinned.iter().position(|pin| pin.id.eq_ignore_ascii_case("mako-finder"));
+        pinned.insert(finder.map_or(0, |at| at + 1), launcher_pin());
+    }
+}
+
+fn launcher_pin() -> PinnedApp {
+    PinnedApp {
+        id: LAUNCHER_APP_ID.to_string(),
+        name: "Launcher".to_string(),
+        exec: LAUNCHER_APP_ID.to_string(),
+        args: Vec::new(),
+    }
+}
+
+impl PinnedApp {
+    pub fn is_launcher(&self) -> bool {
+        self.id.eq_ignore_ascii_case(LAUNCHER_APP_ID)
     }
 }
 
@@ -185,6 +213,7 @@ impl DockConfig {
                     exec: "mako-finder.exe".to_string(),
                     args: Vec::new(),
                 },
+                launcher_pin(),
                 PinnedApp {
                     id: "msedge".to_string(),
                     name: "Microsoft Edge".to_string(),
@@ -362,6 +391,7 @@ impl DockConfig {
                 show_window_tiling: self.show_window_tiling,
                 launcher_key: self.launcher_key,
                 app_icons: self.app_icons,
+                launcher_icon: self.pinned.iter().any(PinnedApp::is_launcher),
             }
             .sanitize(),
             menu_bar: self.menu_bar,
@@ -394,6 +424,7 @@ impl DockConfig {
         self.show_window_tiling = dock.show_window_tiling;
         self.launcher_key = dock.launcher_key;
         self.app_icons = dock.app_icons;
+        show_launcher(&mut self.pinned, dock.launcher_icon);
         self.menu_bar = appearance.menu_bar;
         self.launcher = appearance.launcher.sanitize();
         self.window_buttons = appearance.window_buttons;
@@ -430,10 +461,11 @@ impl DockConfig {
         }
         // Version 6 brought the Calendar app. A Dock set up before it gets the pin once, at the
         // end, so nothing the user arranged moves; unpinning it afterwards sticks.
-        if !self
-            .pinned
-            .iter()
-            .any(|pin| pin.id.eq_ignore_ascii_case(CALENDAR_APP_ID))
+        if self.version < 6
+            && !self
+                .pinned
+                .iter()
+                .any(|pin| pin.id.eq_ignore_ascii_case(CALENDAR_APP_ID))
         {
             self.pinned.push(calendar_pin());
         }
@@ -441,6 +473,10 @@ impl DockConfig {
         // it is in English unless another language is chosen in Settings.
         if self.version < 7 && self.menu_bar.language == LanguagePreference::Auto {
             self.menu_bar.language = LanguagePreference::EnUs;
+        }
+        // Version 8 brought the launcher's icon, which sticks out of the Dock once taken out too.
+        if self.version < 8 {
+            show_launcher(&mut self.pinned, true);
         }
         self.version = default_config_version();
         true
@@ -521,6 +557,11 @@ pub struct DockItem {
 }
 
 impl DockItem {
+    /// The launcher's own icon, which opens no program.
+    pub fn is_launcher(&self) -> bool {
+        self.app_id.eq_ignore_ascii_case(LAUNCHER_APP_ID)
+    }
+
     pub fn is_running(&self) -> bool {
         !self.windows.is_empty()
     }
@@ -1208,6 +1249,13 @@ impl DockModel {
         self.items != prev
     }
 
+    /// The kept apps with the launcher's icon among them, or without it.
+    pub fn pinned_with_launcher(&self, shown: bool) -> Vec<PinnedApp> {
+        let mut pinned = self.pinned.clone();
+        show_launcher(&mut pinned, shown);
+        pinned
+    }
+
     /// Returns the live slot index for `app_id`, if present in the Dock.
     pub fn index_of(&self, app_id: &str) -> Option<usize> {
         self.items
@@ -1395,6 +1443,7 @@ mod tests {
             show_window_tiling: false,
             launcher_key: false,
             app_icons: false,
+            launcher_icon: false,
         };
         config.set_appearance(appearance, config.theme);
         let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
@@ -1720,6 +1769,44 @@ mod tests {
         cfg.pinned.pop();
         assert!(!cfg.migrate());
         assert_eq!(cfg.pinned, before);
+    }
+
+    #[test]
+    fn the_launcher_comes_after_finder_once_and_goes_and_returns_from_settings() {
+        let mut cfg = DockConfig::default_windows_pins();
+        assert!(cfg.pinned[1].is_launcher());
+        show_launcher(&mut cfg.pinned, false);
+        let before = cfg.pinned.clone();
+        cfg.version = 7;
+        assert!(cfg.migrate());
+        assert_eq!((cfg.pinned.len(), cfg.pinned[1].is_launcher()), (before.len() + 1, true));
+
+        // Taken out of the Dock afterwards, it stays out, and Settings says so.
+        cfg.pinned.remove(1);
+        let mut cfg = DockConfig::from_json_str(&cfg.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(cfg.pinned, before);
+        let mut appearance = cfg.appearance();
+        assert!(!appearance.dock.launcher_icon);
+        appearance.dock.launcher_icon = true;
+        cfg.set_appearance(appearance, DockThemeMode::Light);
+        assert!(cfg.pinned[1].is_launcher());
+
+        // Without Finder it is the first, and it stays where it was moved to.
+        let mut pinned = vec![calendar_pin()];
+        show_launcher(&mut pinned, true);
+        assert!(pinned[0].is_launcher());
+        pinned.swap(0, 1);
+        show_launcher(&mut pinned, true);
+        assert_eq!((pinned.len(), pinned[1].is_launcher()), (2, true));
+    }
+
+    #[test]
+    fn unpinning_the_calendar_survives_the_update_that_brings_the_launcher() {
+        let mut cfg = DockConfig::default_windows_pins();
+        cfg.pinned.retain(|pin| !pin.id.eq_ignore_ascii_case(CALENDAR_APP_ID));
+        cfg.version = 7;
+        assert!(cfg.migrate());
+        assert!(!cfg.pinned.iter().any(|pin| pin.id == CALENDAR_APP_ID));
     }
 
     #[test]

@@ -267,6 +267,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::Launcher,
+        control: Some(Control::ToggleLauncherIcon),
+        title: |t| t.launcher_icon,
+        extras: &[|t| t.launcher, |t| t.dock, |t| t.launcher_icon_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
         control: Some(Control::Popup(Popup::LauncherSize)),
         title: |t| t.launcher_size,
         extras: &[|t| t.launcher, |t| t.launcher_size_compact, |t| t.launcher_size_large],

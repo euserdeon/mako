@@ -320,7 +320,7 @@ impl Win32IconProvider {
         }
         if self.cache.contains_key(&key) {
             if self.stale.remove(&key)
-                && !app_id.eq_ignore_ascii_case("mako-finder")
+                && own_icon(app_id, 48).is_none()
                 && let Some(loader) = &self.loader
             {
                 loader.enqueue(IconJob {
@@ -333,8 +333,7 @@ impl Win32IconProvider {
             }
             return key;
         }
-        if app_id.eq_ignore_ascii_case("mako-finder") {
-            let raw = generate_mako_finder_icon(desired_size.max(96));
+        if let Some(raw) = own_icon(app_id, desired_size) {
             let mip = downscale_area_premul(raw, 84);
             let generation = self.bump_gen();
             self.cache.insert(key.clone(), (mip, generation));
@@ -406,14 +405,25 @@ pub(crate) fn extract_tray_icon_bitmap(
     downscale_area_premul(raw, target)
 }
 
+/// The icons of Mako's own that are in it: Finder's and the launcher's.
+fn own_icon(app_id: &str, desired_size: u32) -> Option<IconBitmap> {
+    if app_id.eq_ignore_ascii_case("mako-finder") {
+        Some(generate_mako_finder_icon(desired_size.max(96)))
+    } else if app_id.eq_ignore_ascii_case("mako-launcher") {
+        Some(crate::menu_bar_icons::launcher_icon())
+    } else {
+        None
+    }
+}
+
 fn extract_best_icon_standalone(
     app_id: &str,
     exec_path: &str,
     window: Option<WindowId>,
     desired_size: u32,
 ) -> IconBitmap {
-    if app_id.eq_ignore_ascii_case("mako-finder") {
-        return generate_mako_finder_icon(desired_size.max(96));
+    if let Some(own) = own_icon(app_id, desired_size) {
+        return own;
     }
     if let Some(bmp) = crate::app_icons::icon_of(exec_path, app_id, desired_size.max(128)) {
         return bmp;
