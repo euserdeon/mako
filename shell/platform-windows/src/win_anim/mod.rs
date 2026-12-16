@@ -2268,8 +2268,16 @@ fn handle_hook_event(
         }
         HookEvent::MoveSizeEnd(raw) => {
             let hwnd = HWND(raw as *mut c_void);
-            if registry.refresh_if_eligible(hwnd).is_some() && live_look(live) != Some(raw) {
-                schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+            if let Some(meta) = registry.refresh_if_eligible(hwnd).cloned() {
+                cache.update_bounds_if_same_size(raw, meta.extended_bounds);
+                if let Some(cap) = live.filter(|c| c.hwnd == raw)
+                    && let Some((win_rc, ext_rc)) = rects_on_screen(hwnd)
+                {
+                    cap.moved(win_rc, ext_rc);
+                }
+                if live_look(live) != Some(raw) {
+                    schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
+                }
             }
         }
         HookEvent::MinimizeStart(raw) => {
@@ -2459,6 +2467,7 @@ fn handle_hook_event(
         HookEvent::MaximizeChanged {
             hwnd: raw,
             maximized,
+            prev_bounds,
         } => {
             if !settings.top_scale_active() {
                 return;
@@ -2490,7 +2499,7 @@ fn handle_hook_event(
             if let Some(cap) = live.filter(|c| c.hwnd == raw) {
                 cap.discard_look_of_other_size(new_rc);
             }
-            let old_rc = old_snap.extended_bounds;
+            let old_rc = resolve_maximize_src_rect(old_snap.extended_bounds, prev_bounds, new_rc);
             if let Some(meta) = registry.get_mut(raw) {
                 meta.extended_bounds = new_rc;
                 meta.is_maximized = maximized;
@@ -2591,6 +2600,20 @@ fn handle_hook_event(
                 }
             }
         }
+    }
+}
+
+/// Picks the starting rect for a maximize/unmaximize morph: prefers the last live bounds observed
+/// right before `WS_MAXIMIZE` flipped (so dragging a window before snapping animates from the drop
+/// spot instead of the pre-drag snapshot position), falling back to the cached snapshot bounds.
+fn resolve_maximize_src_rect(
+    cached_bounds: ScreenRect,
+    prev_bounds: Option<ScreenRect>,
+    new_rc: ScreenRect,
+) -> ScreenRect {
+    match prev_bounds {
+        Some(pb) if !pb.is_empty() && pb != new_rc => pb,
+        _ => cached_bounds,
     }
 }
 
@@ -3698,6 +3721,19 @@ mod tests {
             fallback_dst.x + fallback_dst.width / 2,
             fallback_dst.y + fallback_dst.height / 2,
         ));
+    }
+
+    #[test]
+    fn maximize_src_rect_prefers_dragged_bounds_over_stale_snapshot_position() {
+        let stale = ScreenRect::new(100, 200, 900, 700);
+        let dragged = ScreenRect::new(520, 12, 900, 700);
+        let maximized = ScreenRect::new(0, 0, 1920, 1040);
+
+        assert_eq!(resolve_maximize_src_rect(stale, Some(dragged), maximized), dragged);
+        // If `prev_bounds` already equals `new_rc` or is missing, fall back to cached bounds.
+        assert_eq!(resolve_maximize_src_rect(stale, Some(maximized), maximized), stale);
+        assert_eq!(resolve_maximize_src_rect(stale, None, maximized), stale);
+        assert_eq!(resolve_maximize_src_rect(stale, Some(ScreenRect::default()), maximized), stale);
     }
 }
 

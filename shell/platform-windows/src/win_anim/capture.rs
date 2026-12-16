@@ -119,6 +119,21 @@ impl SnapshotCache {
         self.entries.get(&hwnd)
     }
 
+    /// Updates a cached snapshot's screen position when the window moved without changing size.
+    pub(crate) fn update_bounds_if_same_size(&mut self, hwnd: isize, ext_rc: ScreenRect) -> bool {
+        let Some(entry) = self.entries.get_mut(&hwnd) else {
+            return false;
+        };
+        if (entry.extended_bounds.width, entry.extended_bounds.height) == (ext_rc.width, ext_rc.height)
+            && entry.extended_bounds != ext_rc
+        {
+            entry.extended_bounds = ext_rc;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The window still looks like its snapshot, if that is the one of it at `ext_rc`.
     fn confirm(&mut self, hwnd: isize, ext_rc: ScreenRect) -> bool {
         let Some(entry) = self.entries.get_mut(&hwnd).filter(|entry| entry.extended_bounds == ext_rc)
