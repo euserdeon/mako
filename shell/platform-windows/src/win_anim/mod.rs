@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::window_moves::WindowMoves;
+use crate::window_moves::{WindowMove, WindowMoves};
 use crate::DockLaunchTrace;
 use crate::display_clock::DisplayClock;
 use crate::dock_capture::{CaptureSource, GlassCaptures};
@@ -98,7 +98,7 @@ struct IconTargetMap {
     /// Every Dock on screen: the overlay goes behind them, and a screen copy on it is left out
     /// under their glass.
     on_screen: Vec<DockPlace>,
-    /// The captures behind the shell's glass, which leave the overlay out during a Genie.
+    /// The captures behind the shell's glass, which get the overlay's frames from it (`GlassFeed`).
     glass_captures: GlassCaptures,
     /// The Docks on the other displays (with a Dock on every display): a window on one of
     /// them goes into that Dock's icon.
@@ -200,8 +200,8 @@ impl DockIconTargets {
             .unwrap_or_default()
     }
 
-    /// The captures the shell's glass is drawn from. A Genie leaves the overlay out of them, so
-    /// a Dock does not show the window being sucked into it in its own glass.
+    /// The captures the shell's glass is drawn from. The overlay is left out of them and hands
+    /// them its frames instead, without a Genie's funnel going into the Dock.
     pub fn set_glass_captures(&self, captures: GlassCaptures) {
         if let Ok(mut map) = self.0.write() {
             map.glass_captures = captures;
@@ -910,8 +910,10 @@ fn worker_main(
     let _caption = caption::CaptionWatch::start(Arc::clone(&queue), Arc::clone(&wake));
     let _moves = WindowMoves::watch({
         let (queue, wake) = (Arc::clone(&queue), Arc::clone(&wake));
-        move |hwnd| {
-            if let Some(change) = foreground_maximize_change(hwnd) {
+        move |what| {
+            if let WindowMove::Moved(hwnd) = what
+                && let Some(change) = foreground_maximize_change(hwnd)
+            {
                 caption::push(&queue, &wake, WorkerCmd::Heard(change));
             }
         }
@@ -1164,7 +1166,7 @@ fn worker_main(
         }
 
         // A Dock's glass must never see a copy of itself on the overlay (`shell_glass`); it
-        // gets the overlay's frames from its capture, a Genie's excepted (`GlassFeed`).
+        // gets the overlay's frames from its capture (`GlassFeed`).
         renderer.set_docks(targets.docks());
         renderer.set_glass_captures(targets.glass_captures());
 
@@ -1422,6 +1424,8 @@ fn worker_main(
             }
         }
 
+        renderer.end_still(Instant::now());
+
         // 7b. A hidden Dock comes for a window on its way to it, and goes once it is in.
         if dock_icons != called_icons {
             called_icons.clone_from(&dock_icons);
@@ -1525,7 +1529,10 @@ fn wait_next_cycle(
             (remaining.as_millis() as u32).max(1)
         }
     } else {
-        let mut next_due: Option<Instant> = renderer.idle_release_deadline();
+        let mut next_due = [renderer.idle_release_deadline(), renderer.still_deadline()]
+            .into_iter()
+            .flatten()
+            .min();
         if let Some((_, fg_due)) = deferred_fg {
             next_due = Some(next_due.map_or(fg_due, |a| a.min(fg_due)));
         }
@@ -2203,7 +2210,14 @@ fn handle_hook_event(
             let hwnd = HWND(raw as *mut c_void);
             if registry.refresh_if_eligible(hwnd).is_some() {
                 hooks.track_foreground(hwnd);
-                *active_fg_hwnd = raw;
+                let before = std::mem::replace(active_fg_hwnd, raw);
+                if before != raw
+                    && let Some(ext_rc) = extended_frame_bounds(hwnd)
+                    && was_behind(HWND(before as *mut c_void), ext_rc)
+                    && let Some(snap) = cache.peek(raw).filter(|snap| snap.extended_bounds == ext_rc)
+                {
+                    renderer.show_still_to_glass(&snap.texture, ext_rc);
+                }
                 renderer.prewarm_surface(monitor_bounds_for_hwnd(hwnd));
                 *deferred_fg_capture = Some((raw, Instant::now() + FOREGROUND_SETTLE_DELAY));
             } else {
@@ -3322,9 +3336,13 @@ fn activate_window(
 ) -> Option<Instant> {
     let requested_at = Instant::now();
     let hwnd = HWND(raw as *mut c_void);
-    let Some(target) = activation_target(hwnd, registry) else {
-        on_activate();
-        return None;
+    let target = match activation_target(hwnd, registry) {
+        Ok(target) => target,
+        Err(reason) => {
+            capture_log(&format!("genie: activate hwnd={raw:#x} plain: {reason}"));
+            on_activate();
+            return None;
+        }
     };
     // A window still coming forward is already in front: drop its animation before copying
     // the screen. Something else animating (a minimize) would be frozen into the copy.
@@ -3345,12 +3363,18 @@ fn activate_window(
             && !IsIconic(hwnd).as_bool()
             && GetForegroundWindow() != hwnd
     } && extended_frame_bounds(hwnd) == Some(target.ext_rc);
-    let snap = cache
-        .peek(raw)
-        .filter(|s| s.captured_at >= requested_at && s.extended_bounds == target.ext_rc)
-        .map(|s| s.texture.clone());
+    // An app long behind others may have gone to sleep and not draw in time: it comes forward in
+    // the last picture there is of it, which the window itself takes over from at the end.
+    let snap = cache.peek(raw).filter(|s| s.extended_bounds == target.ext_rc).map(|s| {
+        if s.captured_at < requested_at {
+            let age = requested_at.duration_since(s.captured_at).as_secs();
+            capture_log(&format!("genie: activate hwnd={raw:#x} with its picture of {age} s ago"));
+        }
+        s.texture.clone()
+    });
     let (Some(window_tex), true) = (snap, unchanged) else {
-        capture_log(&format!("genie: activate hwnd={raw:#x} plain: window changed or not captured"));
+        let reason = if unchanged { "no picture of it" } else { "the window changed" };
+        capture_log(&format!("genie: activate hwnd={raw:#x} plain: {reason}"));
         on_activate();
         return None;
     };
@@ -3449,8 +3473,13 @@ fn activation_glass_patch(renderer: &OverlayRenderer, window: ScreenRect) -> Opt
 
 /// The window's bounds and monitor when bringing it forward should animate: an app window that
 /// is on screen, not already in front, and partly covered by another app.
-fn activation_target(hwnd: HWND, registry: &mut KnownWindowRegistry) -> Option<ActivationTarget> {
-    registry.refresh_if_eligible(hwnd)?;
+fn activation_target(
+    hwnd: HWND,
+    registry: &mut KnownWindowRegistry,
+) -> Result<ActivationTarget, &'static str> {
+    if registry.refresh_if_eligible(hwnd).is_none() {
+        return Err("not an app's window");
+    }
     // SAFETY: Read-only window state queries.
     let (shown, ex_style, maximized) = unsafe {
         (
@@ -3461,18 +3490,24 @@ fn activation_target(hwnd: HWND, registry: &mut KnownWindowRegistry) -> Option<A
             IsZoomed(hwnd).as_bool(),
         )
     };
-    if !shown || ex_style & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) != 0 || is_window_cloaked(hwnd) {
-        return None;
+    if !shown {
+        return Err("in front already, or not shown");
     }
-    let ext_rc = extended_frame_bounds(hwnd)?;
+    if ex_style & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) != 0 || is_window_cloaked(hwnd) {
+        return Err("always on top, a tool or cloaked");
+    }
+    let ext_rc = extended_frame_bounds(hwnd).ok_or("no frame bounds")?;
     if ext_rc.width < ACTIVATE_MIN_SIZE.0 || ext_rc.height < ACTIVATE_MIN_SIZE.1 {
-        return None;
+        return Err("too small");
     }
     let monitor = monitor_bounds_for_hwnd(hwnd);
-    if is_fullscreen_or_game(hwnd, ext_rc, monitor) || !covered_by_app_window(hwnd, ext_rc, registry) {
-        return None;
+    if is_fullscreen_or_game(hwnd, ext_rc, monitor) {
+        return Err("full screen or a game");
     }
-    Some(ActivationTarget {
+    if !covered_by_app_window(hwnd, ext_rc, registry) {
+        return Err("nothing covers it");
+    }
+    Ok(ActivationTarget {
         ext_rc,
         monitor,
         maximized,
@@ -3507,6 +3542,17 @@ fn covered_by_app_window(hwnd: HWND, ext_rc: ScreenRect, registry: &mut KnownWin
         above = unsafe { GetWindow(other, GW_HWNDPREV) }.ok();
     }
     false
+}
+
+/// Whether a window at `ext_rc` that has just come forward was behind `before`, the one in front
+/// until then: it is still there, over a noticeable part of it. Two side by side are not.
+fn was_behind(before: HWND, ext_rc: ScreenRect) -> bool {
+    // SAFETY: Read-only state queries; a window that is gone answers no.
+    let there = unsafe { IsWindowVisible(before).as_bool() && !IsIconic(before).as_bool() };
+    let area = i64::from(ext_rc.width) * i64::from(ext_rc.height);
+    there
+        && !is_window_cloaked(before)
+        && extended_frame_bounds(before).is_some_and(|rc| overlap_area(ext_rc, rc) >= (area / 50).max(48 * 48))
 }
 
 fn overlap_area(a: ScreenRect, b: ScreenRect) -> i64 {

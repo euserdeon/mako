@@ -14,6 +14,8 @@ pub(crate) enum PanelGlyph {
     Wifi,
     Bluetooth,
     Moon,
+    /// Focus: no notification rings.
+    BellSlash,
     Sun,
     Speaker,
     SpeakerMuted,
@@ -26,6 +28,22 @@ pub(crate) enum PanelGlyph {
     Output,
     /// A wired network: one box linked to two below it.
     Ethernet,
+    Power,
+    Lock,
+    /// One turn of an arrow: restart.
+    Restart,
+    Bolt,
+    ChevronLeft,
+    ChevronRight,
+    House,
+    /// Four squares: every app.
+    Grid,
+    Page,
+    Clipboard,
+    Timer,
+    Stopwatch,
+    Calendar,
+    Sliders,
 }
 
 /// The most glyph masks kept: a panel draws a dozen glyphs at a size or two each, and a few
@@ -126,6 +144,7 @@ fn distance(kind: PanelGlyph, x: f32, y: f32, stroke: f32) -> f32 {
                 .min(segment(x, y, 0.40, 0.32, -0.38, -0.28))
                 - stroke * 0.62
         }
+        PanelGlyph::BellSlash => bell(x, y, stroke, 1.0),
         PanelGlyph::Moon => circle(x + 0.04, y, 0.66).max(-circle(x - 0.36, y + 0.32, 0.56)),
         PanelGlyph::Sun => {
             // A solid body with short rays clear of it, so it reads as a sun even at 15 px.
@@ -177,6 +196,79 @@ fn distance(kind: PanelGlyph, x: f32, y: f32, stroke: f32) -> f32 {
                 .min(rounded_box(x - 0.56, y - 0.54, 0.26, 0.22, 0.07));
             lines.min(boxes)
         }
+        PanelGlyph::Power => ring(x, y - 0.06, 0.62, stroke * 0.66)
+            // Open at the top, around its stroke.
+            .max(-segment(x, y, 0.0, -0.30, 0.0, -1.0) + 0.24)
+            .min(segment(x, y, 0.0, -0.76, 0.0, -0.10) - stroke * 0.66),
+        PanelGlyph::Lock => rounded_box(x, y - 0.30, 0.52, 0.42, 0.14).min(
+            ring(x, y + 0.20, 0.32, stroke * 0.62)
+                .max(y + 0.10)
+                .min(segment(x, y, -0.32, -0.20, -0.32, 0.0) - stroke * 0.62)
+                .min(segment(x, y, 0.32, -0.20, 0.32, 0.0) - stroke * 0.62),
+        ),
+        // A turn clockwise, open at the upper right where its arrowhead comes round.
+        PanelGlyph::Restart => ring(x, y - 0.06, 0.58, stroke * 0.66)
+            .max((x - 0.04).min(-y - 0.14))
+            .min(polygon(x, y, &[(0.02, -0.90), (0.50, -0.54), (0.02, -0.18)]) - 0.03),
+        PanelGlyph::Bolt => {
+            polygon(
+                x,
+                y,
+                &[(0.20, -0.90), (-0.52, 0.14), (-0.04, 0.14), (-0.20, 0.90), (0.52, -0.16), (0.04, -0.16)],
+            ) - 0.03
+        }
+        PanelGlyph::ChevronLeft => segment(x, y, 0.22, -0.52, -0.28, 0.0)
+            .min(segment(x, y, -0.28, 0.0, 0.22, 0.52))
+            - stroke * 0.70,
+        PanelGlyph::ChevronRight => segment(x, y, -0.22, -0.52, 0.28, 0.0)
+            .min(segment(x, y, 0.28, 0.0, -0.22, 0.52))
+            - stroke * 0.70,
+        PanelGlyph::House => polygon(x, y, &[(0.0, -0.74), (0.78, -0.04), (-0.78, -0.04)])
+            .min(rounded_box(x, y - 0.30, 0.52, 0.40, 0.06))
+            .max(-rounded_box(x, y - 0.46, 0.15, 0.26, 0.05))
+            - 0.04,
+        PanelGlyph::Grid => {
+            rounded_box(x.abs() - 0.40, y.abs() - 0.40, 0.28, 0.28, 0.10)
+        }
+        PanelGlyph::Page => {
+            let sheet = rounded_box(x, y, 0.54, 0.74, 0.16);
+            let lines = segment(x, y, -0.24, -0.02, 0.24, -0.02)
+                .min(segment(x, y, -0.24, 0.32, 0.10, 0.32))
+                - stroke * 0.55;
+            sheet.max(-lines).max(-polygon(x, y, &[(0.18, -0.80), (0.60, -0.80), (0.60, -0.36)]))
+        }
+        PanelGlyph::Clipboard => {
+            let lines = segment(x, y, -0.22, 0.10, 0.22, 0.10)
+                .min(segment(x, y, -0.22, 0.42, 0.10, 0.42))
+                - stroke * 0.55;
+            let clip = rounded_box(x, y + 0.60, 0.26, 0.17, 0.08);
+            rounded_box(x, y - 0.08, 0.56, 0.70, 0.16)
+                .max(-lines)
+                .max(-(clip - stroke * 0.7))
+                .min(clip)
+        }
+        PanelGlyph::Timer => ring(x, y, 0.70, stroke * 0.66).min(
+            segment(x, y, 0.0, 0.0, 0.0, -0.42).min(segment(x, y, 0.0, 0.0, 0.28, 0.16))
+                - stroke * 0.62,
+        ),
+        PanelGlyph::Stopwatch => ring(x, y - 0.14, 0.60, stroke * 0.66)
+            .min(segment(x, y, 0.0, 0.14, 0.22, -0.12) - stroke * 0.62)
+            .min(rounded_box(x, y + 0.74, 0.20, 0.09, 0.05))
+            .min(segment(x, y, 0.50, -0.46, 0.60, -0.56) - stroke * 0.62),
+        PanelGlyph::Calendar => {
+            let page = rounded_box(x, y - 0.06, 0.68, 0.64, 0.18);
+            let inside = rounded_box(x, y - 0.22, 0.68 - stroke * 1.5, 0.44 - stroke, 0.08);
+            let dots = circle((x.abs() - 0.28).abs(), (y - 0.22).abs() - 0.15, 0.085);
+            let rings = segment(x.abs(), y, 0.34, -0.82, 0.34, -0.62) - stroke * 0.62;
+            page.max(-inside).min(dots).min(rings)
+        }
+        PanelGlyph::Sliders => {
+            let row = |cy: f32, knob: f32| {
+                let line = segment(x, y, -0.72, cy, 0.72, cy) - stroke * 0.55;
+                line.max(-circle(x - knob, y - cy, 0.26)).min(circle(x - knob, y - cy, 0.19))
+            };
+            row(-0.48, 0.30).min(row(0.0, -0.30)).min(row(0.48, 0.14))
+        }
         PanelGlyph::Output => {
             // Two rings open at the bottom, a dot at their center, and a triangle under them.
             let cy = -0.10;
@@ -218,6 +310,32 @@ fn appearance(x: f32, y: f32, stroke: f32, night: f32) -> f32 {
     d
 }
 
+/// A bell, struck through as far as `slash` (`0..=1`) has got, with a gap along it.
+pub(crate) fn bell(x: f32, y: f32, stroke: f32, slash: f32) -> f32 {
+    let body = polygon(
+        x,
+        y,
+        &[
+            (-0.40, -0.20),
+            (0.40, -0.20),
+            (0.45, 0.16),
+            (0.62, 0.38),
+            (-0.62, 0.38),
+            (-0.45, 0.16),
+        ],
+    ) - 0.05;
+    let bell = body
+        .min(circle(x, y + 0.20, 0.45))
+        .min(circle(x, y + 0.68, 0.12))
+        .min(circle(x, y - 0.52, 0.20).max(0.54 - y));
+    if slash <= 0.01 {
+        return bell;
+    }
+    let (from, far) = ((-0.70, -0.68), 1.40 * slash.min(1.0));
+    let line = segment(x, y, from.0, from.1, from.0 + far, from.1 + far) - stroke * 0.62;
+    bell.max(0.13 - line).min(line)
+}
+
 /// The speaker's box and cone, on the left half.
 fn speaker(x: f32, y: f32) -> f32 {
     polygon(
@@ -246,10 +364,11 @@ fn waves(x: f32, y: f32, stroke: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [PanelGlyph; 13] = [
+    const ALL: [PanelGlyph; 28] = [
         PanelGlyph::Wifi,
         PanelGlyph::Bluetooth,
         PanelGlyph::Moon,
+        PanelGlyph::BellSlash,
         PanelGlyph::Sun,
         PanelGlyph::Speaker,
         PanelGlyph::SpeakerMuted,
@@ -260,6 +379,20 @@ mod tests {
         PanelGlyph::Note,
         PanelGlyph::Output,
         PanelGlyph::Ethernet,
+        PanelGlyph::Power,
+        PanelGlyph::Lock,
+        PanelGlyph::Bolt,
+        PanelGlyph::Restart,
+        PanelGlyph::ChevronLeft,
+        PanelGlyph::ChevronRight,
+        PanelGlyph::House,
+        PanelGlyph::Grid,
+        PanelGlyph::Page,
+        PanelGlyph::Clipboard,
+        PanelGlyph::Timer,
+        PanelGlyph::Stopwatch,
+        PanelGlyph::Calendar,
+        PanelGlyph::Sliders,
     ];
 
     #[test]

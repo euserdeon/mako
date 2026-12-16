@@ -212,6 +212,9 @@ catalog! {
         // Sliders: their names, the ends of their tracks and their values.
         size,
         magnification,
+        edge_gap,
+        near,
+        far,
         reveal_delay,
         tint,
         blur,
@@ -311,6 +314,53 @@ catalog! {
         media_hud_hint,
         window_switcher,
         window_switcher_hint,
+        launcher_key,
+        launcher_key_hint,
+        // Launcher pane.
+        launcher,
+        launcher_look,
+        launcher_size,
+        launcher_size_compact,
+        launcher_size_standard,
+        launcher_size_large,
+        launcher_blur_dynamic,
+        launcher_blur_dynamic_hint,
+        launcher_blur_auto,
+        launcher_blur,
+        launcher_blur_around,
+        launcher_blur_around_hint,
+        launcher_show_power,
+        launcher_tabs,
+        launcher_tab_first,
+        launcher_tab_second,
+        launcher_tab_third,
+        launcher_tab_fourth,
+        launcher_tab_fifth,
+        launcher_tab_none,
+        launcher_tab_home,
+        launcher_tab_apps,
+        launcher_tab_files,
+        launcher_tab_actions,
+        launcher_tab_clipboard,
+        launcher_home_section,
+        launcher_show_most_used,
+        launcher_show_recent_files,
+        launcher_column,
+        launcher_show_column,
+        launcher_show_column_hint,
+        launcher_card_first,
+        launcher_card_second,
+        launcher_card_third,
+        launcher_card_fourth,
+        launcher_card_fifth,
+        launcher_card_none,
+        launcher_card_clock,
+        launcher_card_music,
+        launcher_card_controls,
+        launcher_card_upcoming,
+        launcher_card_levels,
+        launcher_reset_row,
+        launcher_reset_hint,
         window_tiling,
         window_tiling_hint,
         // Menu Bar pane.
@@ -368,6 +418,31 @@ catalog! {
         wallpaper_not_set,
         // Sidebar user profile card.
         local_account,
+        // Desktop pane.
+        desktop,
+        desktop_draw,
+        desktop_draw_hint,
+        desktop_stacks,
+        desktop_view,
+        desktop_icon_size,
+        desktop_grid,
+        desktop_grid_tight,
+        desktop_grid_wide,
+        desktop_text_size,
+        desktop_label,
+        desktop_label_bottom,
+        desktop_label_right,
+        desktop_info,
+        desktop_info_hint,
+        desktop_preview,
+        desktop_preview_hint,
+        desktop_shown,
+        desktop_hard_disks,
+        desktop_external_disks,
+        desktop_optical_disks,
+        desktop_servers,
+        desktop_reveal,
+        desktop_reveal_hint,
     }
 }
 
@@ -562,6 +637,75 @@ catalog! {
     }
 }
 
+catalog! {
+    /// What the desktop says: its menus, its stacks and what goes wrong there. The names are
+    /// those of the macOS Finder.
+    pub struct DesktopStrings {
+        new_folder,
+        new_folder_with,
+        new_folder_with_items,
+        untitled_folder,
+        paste_item,
+        paste_items,
+        get_info,
+        change_wallpaper,
+        use_stacks,
+        group_stacks_by,
+        sort_by,
+        clean_up,
+        clean_up_by,
+        clean_up_selection,
+        view_options,
+        sort_none,
+        snap_to_grid,
+        by_name,
+        by_kind,
+        by_last_opened,
+        by_added,
+        by_modified,
+        by_created,
+        by_size,
+        by_tags,
+        open_with,
+        usual_program,
+        other_program,
+        open_with_program,
+        move_to_trash,
+        compress_one,
+        compress,
+        archive_name,
+        make_alias,
+        alias_name,
+        tags,
+        eject,
+        eject_one,
+        more_options,
+        stack_applications,
+        stack_screenshots,
+        stack_images,
+        stack_movies,
+        stack_music,
+        stack_pdf,
+        stack_documents,
+        stack_spreadsheets,
+        stack_presentations,
+        stack_source_code,
+        stack_other,
+        today,
+        yesterday,
+        previous_days,
+        no_tags,
+        one_item,
+        items,
+        picture_size,
+        disk_free,
+        name_taken,
+        folder_in_use,
+        could_not,
+        could_not_eject,
+    }
+}
+
 /// Complete localized copy for the Mako top menu bar, dropdown menus, panels, and dialogs.
 #[derive(Debug, Clone, Copy)]
 pub struct UiStrings {
@@ -574,7 +718,7 @@ pub struct UiStrings {
     pub menu_window: &'static str,
     pub menu_help: &'static str,
 
-    // Mako Shark menu
+    // Mako menu
     pub about_mako: &'static str,
     pub mako_preferences: &'static str,
     pub appearance: &'static str,
@@ -777,6 +921,47 @@ pub struct UiStrings {
     pub confirm_shutdown_body: &'static str,
     pub shortcuts_title: &'static str,
     pub shortcut_window_switcher: &'static str,
+    /// The launcher, as the Dock's menu names it.
+    pub launcher: &'static str,
+    pub launcher_search: &'static str,
+    pub launcher_most_used: &'static str,
+    pub launcher_recent_files: &'static str,
+    pub launcher_all_apps: &'static str,
+    pub launcher_power: &'static str,
+    /// While the apps on this PC are still being looked for.
+    pub launcher_no_apps: &'static str,
+    pub launcher_no_recent_files: &'static str,
+    pub launcher_files_more: &'static str,
+    pub launcher_kind_all: &'static str,
+    pub launcher_kind_create: &'static str,
+    pub launcher_kind_games: &'static str,
+    pub launcher_kind_chat: &'static str,
+    pub launcher_kind_internet: &'static str,
+    pub launcher_kind_work: &'static str,
+    pub launcher_kind_tools: &'static str,
+    pub launcher_files_all: &'static str,
+    pub launcher_files_images: &'static str,
+    pub launcher_files_documents: &'static str,
+    pub launcher_files_folders: &'static str,
+    pub launcher_files_none: &'static str,
+    pub launcher_actions_hint: &'static str,
+    pub launcher_action_timer: &'static str,
+    /// Under the timer's number of minutes.
+    pub launcher_action_minutes: &'static str,
+    pub launcher_action_stopwatch: &'static str,
+    pub launcher_action_calendar: &'static str,
+    pub launcher_action_capture: &'static str,
+    pub launcher_action_look: &'static str,
+    pub launcher_action_wallpaper: &'static str,
+    pub launcher_action_trash: &'static str,
+    pub launcher_trash_empty: &'static str,
+    pub launcher_action_dnd: &'static str,
+    pub launcher_action_customize: &'static str,
+    pub launcher_action_dock: &'static str,
+    pub launcher_clipboard_hint: &'static str,
+    pub launcher_clipboard_empty: &'static str,
+    pub launcher_clipboard_off: &'static str,
+    pub launcher_clipboard_clear: &'static str,
     pub shortcut_window_tiling: &'static str,
     pub shortcut_finder_goto: &'static str,
     pub shortcut_finder_bars: &'static str,
@@ -842,9 +1027,7 @@ pub struct UiStrings {
     pub hud_brightness: &'static str,
 
     // Liquid Glass Alt+Tab Window Switcher
-    pub switcher_hint: &'static str,
     pub switcher_minimized: &'static str,
-    pub switcher_windows_count: &'static str,
 
     // System Tray popover & pinned bar menu
     pub tray_title: &'static str,
@@ -888,6 +1071,18 @@ pub fn finder_strings() -> &'static FinderStrings {
     match active_language() {
         Language::PtBr => &pt_br::FINDER,
         Language::EnUs => &en_us::FINDER,
+    }
+}
+
+/// The desktop's texts in the language this process speaks.
+pub fn desktop_strings() -> &'static DesktopStrings {
+    desktop_strings_in(active_language())
+}
+
+pub const fn desktop_strings_in(lang: Language) -> &'static DesktopStrings {
+    match lang {
+        Language::PtBr => &pt_br::DESKTOP,
+        Language::EnUs => &en_us::DESKTOP,
     }
 }
 
@@ -952,6 +1147,7 @@ mod tests {
         let texts = |lang| {
             let mut all = settings_strings(lang).entries();
             all.extend(with_language(lang, || finder_strings().entries()));
+            all.extend(with_language(lang, || desktop_strings().entries()));
             all
         };
         let english = texts(Language::EnUs);

@@ -32,6 +32,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HGDIOBJ, PAINTSTRUCT,
     UpdateWindow,
 };
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
@@ -393,9 +394,29 @@ pub(crate) fn dwm_visual_capture_supported() -> (bool, String) {
         .clone()
 }
 
-struct RoGuard;
+/// Keeps the COM/WinRT runtime alive for the rest of the process.
+///
+/// windows-rs caches agile activation factories (e.g. `IGraphicsCaptureItemStatics`) in
+/// process-wide statics. When a worker thread that was the process's last COM apartment calls
+/// `RoUninitialize`, COM shuts down and unloads the WinRT DLLs, leaving those cached factories
+/// pointing into unmapped code: the next `GraphicsCaptureItem::CreateFromVisual` on a new worker
+/// then faults with an access violation. Holding one process-lifetime MTA usage reference
+/// (`CoIncrementMTAUsage`, intentionally never released) keeps COM initialized, so every
+/// short-lived STA worker can `RoInitialize`/`RoUninitialize` freely and be restarted.
+/// Call it before `RoInitialize` on any thread that may be torn down and started again.
+pub(crate) fn pin_com_runtime() {
+    static PINNED: OnceLock<bool> = OnceLock::new();
+    PINNED.get_or_init(|| {
+        // SAFETY: Creates the implicit MTA once; the cookie is deliberately leaked so the
+        // runtime stays loaded until process exit.
+        unsafe { CoIncrementMTAUsage() }.is_ok()
+    });
+}
+
+pub(crate) struct RoGuard;
 impl RoGuard {
-    fn new() -> windows::core::Result<Self> {
+    pub(crate) fn new() -> windows::core::Result<Self> {
+        pin_com_runtime();
         // SAFETY: Balanced with `RoUninitialize` in `Drop` on this STA thread.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }?;
         Ok(Self)

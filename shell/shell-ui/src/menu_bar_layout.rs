@@ -3,7 +3,7 @@
 //!
 //! Layout design:
 //! - Slim 28 DIP edge-to-edge bar with NO fake camera notch and generous center breathing space.
-//! - Left block: Mako shark emblem, semibold active application name, and regular contextual menus.
+//! - Left block: Mako's eyes, semibold active application name, and regular contextual menus.
 //! - Right block: Battery (auto-hidden when absent), Wi-Fi/Network, Search, Control Center, Clock.
 //! - Smooth `Spring1D` focus pill gliding across hovered/active items, contextual frost transition
 //!   when a window touches below the bar, hysteresis-protected adaptive ink polarity, and smooth
@@ -26,10 +26,45 @@ pub const MENU_BAR_EDGE_PAD_DIP: f32 = 10.0;
 /// Minimum guaranteed center gap between left menus and right controls in DIPs.
 pub const MENU_BAR_MIN_CENTER_GAP_DIP: f32 = 32.0;
 
-/// Hysteresis thresholds for adaptive ink polarity (median backdrop luminance `0..=1`).
-/// Wide 0.12 deadband prevents flickering across mixed wallpapers or scrolling content.
-pub const INK_TO_DARK_LUMA: f32 = 0.56;
-pub const INK_TO_LIGHT_LUMA: f32 = 0.44;
+/// How much better the other ink has to read before the bar changes to it: enough that content
+/// moving behind the bar does not make it flicker, too little to keep an ink that is hard to read.
+const INK_CHANGE_GAIN: f32 = 0.06;
+
+/// The brightness of what is behind the bar, `0..=1`: its darker and its lighter parts, leaving
+/// out the few that stand out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackdropLuma {
+    pub darker: f32,
+    pub lighter: f32,
+}
+
+/// What the bar draws over the desktop once frosted, as brightness.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BarVeil {
+    /// How much of the desktop it covers.
+    pub opacity: f32,
+    /// How much of what covers it is `luma`; the rest is the desktop, blurred.
+    pub tint: f32,
+    pub luma: f32,
+}
+
+impl BarVeil {
+    fn over(&self, desktop: f32) -> f32 {
+        let frosted = desktop + (self.luma - desktop) * self.tint;
+        desktop + (frosted - desktop) * self.opacity
+    }
+}
+
+/// How well dark or light ink reads over a surface of brightness `luma` (APCA's perceived
+/// contrast: over middle tones light text reads better than the WCAG ratio tells).
+fn ink_reads(dark_ink: bool, luma: f32) -> f32 {
+    let luma = luma.clamp(0.0, 1.0);
+    if dark_ink {
+        luma.powf(1.344) - 0.057
+    } else {
+        1.0 - luma.powf(1.56)
+    }
+}
 
 /// A single laid-out interactive slot on the top menu bar (coordinates in physical bar pixels).
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +72,7 @@ pub struct MenuBarSlot {
     pub id: TopBarItemId,
     /// Full clickable pill bounds (hover/active capsule draws inside this rect).
     pub rect: RectF,
-    /// Optional text label (empty for pure-icon items like Mako shark, Wi-Fi, Search, Control Center).
+    /// Optional text label (empty for pure-icon items like Mako's eyes, Wi-Fi, Search, Control Center).
     pub label: String,
     /// Whether the label uses semibold emphasis (active application name).
     pub bold: bool,
@@ -234,7 +269,7 @@ impl MenuBarLayout {
             });
             cursor_r -= item_gap;
 
-            let pin_icon_w = (16.0 * s).round();
+            let pin_icon_w = (18.0 * s).round();
             let pin_pad_x = (6.0 * s).round();
             let pin_w = pin_icon_w + pin_pad_x * 2.0;
             let max_pins = pinned_tray_count.min(MAX_PINNED_TRAY_BAR_ICONS);
@@ -263,17 +298,17 @@ impl MenuBarLayout {
         let mut slots: Vec<MenuBarSlot> = Vec::with_capacity(8 + right_slots.len());
         let mut cursor_l = edge_pad;
 
-        // Mako Shark emblem (extreme left)
-        let shark_icon_w = (17.5 * s).round();
-        let shark_w = shark_icon_w + (9.0 * s).round() * 2.0;
+        // Mako's eyes (extreme left)
+        let mark_side = (25.0 * s).round();
+        let mark_w = mark_side + (9.0 * s).round() * 2.0;
         slots.push(MenuBarSlot {
             id: TopBarItemId::Left(TopBarMenuKind::Mako),
-            rect: RectF::new(cursor_l, pill_y, shark_w, pill_h),
+            rect: RectF::new(cursor_l, pill_y, mark_w, pill_h),
             label: String::new(),
             bold: false,
-            icon_width: shark_icon_w,
+            icon_width: mark_side,
         });
-        cursor_l += shark_w + item_gap;
+        cursor_l += mark_w + item_gap;
 
         // Active application name (semibold, gracefully truncated if exceptionally long)
         let max_app_text_w = ((left_limit - cursor_l - text_pad_x * 2.0).min(220.0 * s)).max(44.0 * s);
@@ -407,6 +442,8 @@ pub struct MenuBarUiState {
     // Adaptive ink polarity (0.0 = luminous white ink, 1.0 = deep dark ink)
     pub dark_ink_target: bool,
     pub ink_darkness: Spring1D,
+    backdrop: Option<BackdropLuma>,
+    veil: BarVeil,
 
     // Fullscreen auto-hide slide (0.0 = visible, 1.0 = hidden above top edge)
     pub hide_fraction: Spring1D,
@@ -443,20 +480,43 @@ impl MenuBarUiState {
             frost_mix: Spring1D::new(0.0),
             dark_ink_target: false,
             ink_darkness: Spring1D::new(0.0),
+            backdrop: None,
+            veil: BarVeil::default(),
             hide_fraction: Spring1D::new(0.0),
             content_opacity: Spring1D::new(opacity),
         }
     }
 
-    /// Updates adaptive ink polarity from median backdrop luminance (`0..=1`) with hysteresis.
-    pub fn update_backdrop_luminance(&mut self, median_luma: f32) {
-        let luma = median_luma.clamp(0.0, 1.0);
+    /// What is behind the bar, as last measured.
+    pub fn update_backdrop_luminance(&mut self, backdrop: BackdropLuma) {
+        self.backdrop = Some(backdrop);
+        self.choose_ink();
+    }
+
+    /// What the bar's frost looks like in the theme it is drawn with.
+    pub fn set_veil(&mut self, veil: BarVeil) {
+        if self.veil != veil {
+            self.veil = veil;
+            self.choose_ink();
+        }
+    }
+
+    /// The ink that reads better where each reads worst, over what is really under the text: the
+    /// desktop, and the bar's own frost when it shows.
+    fn choose_ink(&mut self) {
+        let frosted = self.frost_mix.target > 0.5;
+        let backdrop = match self.backdrop {
+            Some(backdrop) => backdrop,
+            // Not measured (yet): the frost has to do for any desktop.
+            None if frosted => BackdropLuma { darker: 0.0, lighter: 1.0 },
+            None => return,
+        };
+        let under = |luma: f32| if frosted { self.veil.over(luma) } else { luma };
+        let gain = ink_reads(true, under(backdrop.darker)) - ink_reads(false, under(backdrop.lighter));
         if self.dark_ink_target {
-            if luma < INK_TO_LIGHT_LUMA {
-                self.dark_ink_target = false;
-            }
-        } else if luma > INK_TO_DARK_LUMA {
-            self.dark_ink_target = true;
+            self.dark_ink_target = gain > -INK_CHANGE_GAIN;
+        } else {
+            self.dark_ink_target = gain > INK_CHANGE_GAIN;
         }
         self.ink_darkness
             .set_target(if self.dark_ink_target { 1.0 } else { 0.0 });
@@ -464,7 +524,11 @@ impl MenuBarUiState {
 
     /// Updates contextual frost target (`true` when a maximized or top-touching window sits below).
     pub fn set_window_touching_top(&mut self, touching: bool) {
-        self.frost_mix.set_target(if touching { 1.0 } else { 0.0 });
+        let target = if touching { 1.0 } else { 0.0 };
+        if self.frost_mix.target != target {
+            self.frost_mix.set_target(target);
+            self.choose_ink();
+        }
     }
 
     /// Updates fullscreen hide target (`true` hides smoothly above the screen edge).
@@ -628,21 +692,66 @@ mod tests {
         assert!(n_right - n_left >= MENU_BAR_MIN_CENTER_GAP_DIP - 1.0);
     }
 
+    /// A backdrop all of one brightness.
+    fn plain(luma: f32) -> BackdropLuma {
+        BackdropLuma { darker: luma, lighter: luma }
+    }
+
+    /// The veil of the light theme, near its default settings.
+    const LIGHT_VEIL: BarVeil = BarVeil { opacity: 0.86, tint: 0.46, luma: 0.97 };
+    const DARK_VEIL: BarVeil = BarVeil { opacity: 0.86, tint: 0.36, luma: 0.12 };
+
     #[test]
-    fn hysteresis_prevents_ink_flicker_in_mid_gray_band() {
+    fn content_moving_behind_the_bar_does_not_make_its_ink_flicker() {
         let mut ui = MenuBarUiState::new(true);
-        assert!(!ui.dark_ink_target);
-        // Luminance enters deadband -> stays white ink
-        ui.update_backdrop_luminance(0.50);
-        assert!(!ui.dark_ink_target);
-        // Crosses bright threshold -> switches to dark ink
-        ui.update_backdrop_luminance(0.62);
+        ui.update_backdrop_luminance(plain(0.65));
+        assert!(!ui.dark_ink_target, "as good as even: it stays");
+        ui.update_backdrop_luminance(plain(0.75));
         assert!(ui.dark_ink_target);
-        // Drops into deadband -> stays dark ink without flickering!
-        ui.update_backdrop_luminance(0.48);
+        ui.update_backdrop_luminance(plain(0.64));
+        assert!(ui.dark_ink_target, "as good as even: it stays");
+        ui.update_backdrop_luminance(plain(0.38));
+        assert!(!ui.dark_ink_target);
+    }
+
+    #[test]
+    fn the_ink_of_the_last_app_does_not_stay_over_the_wallpaper() {
+        // A wallpaper of middle tones, where both inks used to be left as they were.
+        let wallpaper = BackdropLuma { darker: 0.45, lighter: 0.59 };
+        let mut ui = MenuBarUiState::new(true);
+        for app in [0.95, 0.05] {
+            ui.update_backdrop_luminance(plain(app));
+            ui.update_backdrop_luminance(wallpaper);
+            assert!(!ui.dark_ink_target, "after an app of brightness {app}");
+        }
+    }
+
+    #[test]
+    fn the_ink_reads_over_the_bars_own_frost() {
+        let wallpaper = BackdropLuma { darker: 0.45, lighter: 0.59 };
+        let mut ui = MenuBarUiState::new(true);
+        ui.set_veil(LIGHT_VEIL);
+        ui.update_backdrop_luminance(wallpaper);
+        assert!(!ui.dark_ink_target, "clear, over the wallpaper");
+        // An app under the bar brings the frost, with nothing new measured behind it.
+        ui.set_window_touching_top(true);
+        assert!(ui.dark_ink_target, "over the light frost");
+        ui.set_veil(DARK_VEIL);
+        assert!(!ui.dark_ink_target, "as the theme turns dark under it");
+        ui.set_veil(LIGHT_VEIL);
+        ui.set_window_touching_top(false);
+        assert!(!ui.dark_ink_target, "and back on the desktop");
+        while ui.step(0.016) {}
+        assert!(!ui.is_animating());
+    }
+
+    #[test]
+    fn frost_over_a_desktop_not_measured_still_has_ink_that_reads() {
+        let mut ui = MenuBarUiState::new(true);
+        ui.set_veil(LIGHT_VEIL);
+        ui.set_window_touching_top(true);
         assert!(ui.dark_ink_target);
-        // Drops cleanly dark -> switches back to white ink
-        ui.update_backdrop_luminance(0.38);
+        ui.set_veil(DARK_VEIL);
         assert!(!ui.dark_ink_target);
     }
 

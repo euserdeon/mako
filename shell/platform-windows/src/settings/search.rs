@@ -6,6 +6,7 @@
 use shell_core::i18n::{SettingsStrings, en_us, pt_br};
 use shell_core::{GlassParameter, fuzzy_score};
 
+use super::desktop_page::{DesktopControl, DesktopPopup, DesktopSlider};
 use super::glyphs::SidebarGlyph;
 use super::layout::{Control, Page, Popup, SliderId};
 
@@ -28,6 +29,8 @@ fn page_icon(page: Page) -> (SidebarGlyph, u32) {
         Page::General => (SidebarGlyph::General, 0xFF_8E8E93),
         Page::Appearance => (SidebarGlyph::Appearance, 0xFF_1C1C1E),
         Page::DesktopDock => (SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
+        Page::Launcher => (SidebarGlyph::Launcher, 0xFF_5E5CE6),
+        Page::Desktop => (SidebarGlyph::Desktop, 0xFF_34AADC),
         Page::MenuBar => (SidebarGlyph::MenuBar, 0xFF_8E8E93),
         Page::Spotlight => (SidebarGlyph::Spotlight, 0xFF_0A84FF),
         Page::Wallpaper => (SidebarGlyph::Wallpaper, 0xFF_30B0C7),
@@ -149,6 +152,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::DesktopDock,
+        control: Some(Control::Slider(SliderId::DockEdgeGap)),
+        title: |t| t.edge_gap,
+        extras: &[|t| t.dock, |t| t.position, |t| t.near, |t| t.far],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
         control: Some(Control::Popup(Popup::DockPosition)),
         title: |t| t.position,
         extras: &[|t| t.dock, |t| t.left, |t| t.bottom, |t| t.right],
@@ -236,6 +245,73 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::ToggleWindowTiling),
         title: |t| t.window_tiling,
         extras: &[|t| t.system_overlays, |t| t.window_tiling_hint],
+    },
+    // Launcher
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherKey),
+        title: |t| t.launcher_key,
+        extras: &[|t| t.launcher, |t| t.launcher_key_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::Popup(Popup::LauncherSize)),
+        title: |t| t.launcher_size,
+        extras: &[|t| t.launcher, |t| t.launcher_size_compact, |t| t.launcher_size_large],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherBlur),
+        title: |t| t.launcher_blur_dynamic,
+        extras: &[|t| t.launcher, |t| t.blur, |t| t.launcher_blur_dynamic_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::Slider(SliderId::LauncherBlur)),
+        title: |t| t.launcher_blur,
+        extras: &[|t| t.launcher, |t| t.blur, |t| t.launcher_look],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherAround),
+        title: |t| t.launcher_blur_around,
+        extras: &[|t| t.launcher, |t| t.launcher_blur_around_hint],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherPower),
+        title: |t| t.launcher_show_power,
+        extras: &[|t| t.launcher],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::Popup(Popup::LauncherTab(0))),
+        title: |t| t.launcher_tabs,
+        extras: &[|t| t.launcher, |t| t.launcher_tab_home, |t| t.launcher_tab_files, |t| t.launcher_tab_actions],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherMostUsed),
+        title: |t| t.launcher_show_most_used,
+        extras: &[|t| t.launcher, |t| t.launcher_home_section],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherRecentFiles),
+        title: |t| t.launcher_show_recent_files,
+        extras: &[|t| t.launcher, |t| t.launcher_home_section],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ToggleLauncherColumn),
+        title: |t| t.launcher_show_column,
+        extras: &[|t| t.launcher, |t| t.launcher_column, |t| t.launcher_card_clock, |t| t.launcher_card_music, |t| t.launcher_card_controls, |t| t.launcher_card_upcoming, |t| t.launcher_card_levels],
+    },
+    IndexedItem {
+        page: Page::Launcher,
+        control: Some(Control::ResetLauncher),
+        title: |t| t.launcher_reset_row,
+        extras: &[|t| t.launcher, |t| t.reset, |t| t.launcher_reset_hint],
     },
     // Menu Bar & Spotlight
     IndexedItem {
@@ -328,6 +404,67 @@ const INDEX: &[IndexedItem] = &[
         control: Some(Control::SpotlightClipboardHistory),
         title: |t| t.spotlight_clipboard_history,
         extras: &[|t| t.spotlight, |t| t.spotlight_clipboard_history_hint, |t| t.spotlight_categories],
+    },
+    // Desktop
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Desktop(DesktopControl::Enabled)),
+        title: |t| t.desktop_draw,
+        extras: &[|t| t.desktop, |t| t.desktop_draw_hint],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Desktop(DesktopControl::ClickReveals)),
+        title: |t| t.desktop_reveal,
+        extras: &[|t| t.desktop, |t| t.desktop_reveal_hint],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Desktop(DesktopControl::UseStacks)),
+        title: |t| t.desktop_stacks,
+        extras: &[|t| t.desktop],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Popup(Popup::Desktop(DesktopPopup::Label))),
+        title: |t| t.desktop_label,
+        extras: &[|t| t.desktop, |t| t.desktop_view, |t| t.desktop_label_right],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Slider(SliderId::Desktop(DesktopSlider::IconSize))),
+        title: |t| t.desktop_icon_size,
+        extras: &[|t| t.desktop, |t| t.desktop_view],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Slider(SliderId::Desktop(DesktopSlider::Grid))),
+        title: |t| t.desktop_grid,
+        extras: &[|t| t.desktop, |t| t.desktop_view],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Slider(SliderId::Desktop(DesktopSlider::TextSize))),
+        title: |t| t.desktop_text_size,
+        extras: &[|t| t.desktop, |t| t.desktop_view],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Desktop(DesktopControl::ItemInfo)),
+        title: |t| t.desktop_info,
+        extras: &[|t| t.desktop, |t| t.desktop_info_hint],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Desktop(DesktopControl::IconPreview)),
+        title: |t| t.desktop_preview,
+        extras: &[|t| t.desktop, |t| t.desktop_preview_hint],
+    },
+    IndexedItem {
+        page: Page::Desktop,
+        control: Some(Control::Desktop(DesktopControl::ExternalDisks)),
+        title: |t| t.desktop_shown,
+        extras: &[|t| t.desktop, |t| t.desktop_external_disks, |t| t.desktop_hard_disks, |t| t.desktop_optical_disks, |t| t.desktop_servers],
     },
     // Wallpaper
     IndexedItem {

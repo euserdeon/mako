@@ -20,7 +20,7 @@ use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 use windows::UI::Color as WinRtColor;
 use windows::Win32::Foundation::{
     CloseHandle, FILETIME, GENERIC_READ, HANDLE, HGLOBAL, MAX_PATH, RPC_E_CHANGED_MODE, SIZE,
-    WAIT_OBJECT_0,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -1420,6 +1420,9 @@ impl Drop for SharedEventHandle {
     }
 }
 
+/// The least time between two changes a [`Win32DirWatcher`] tells of.
+const WATCH_PAUSE: Duration = Duration::from_millis(120);
+
 /// Non-blocking `ReadDirectoryChangesW` watcher that NEVER stalls the UI thread on drop.
 pub struct Win32DirWatcher {
     stop_flag: Arc<AtomicBool>,
@@ -1471,6 +1474,9 @@ impl Win32DirWatcher {
                     | FILE_NOTIFY_CHANGE_SIZE
                     | FILE_NOTIFY_CHANGE_LAST_WRITE;
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
+                // A change came too soon after the last one was told: it is told later, or the
+                // end of a burst would never be.
+                let mut owed = false;
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     let mut overlapped = OVERLAPPED {
@@ -1495,16 +1501,33 @@ impl Win32DirWatcher {
                     }
 
                     let handles = [stop_ev, io_event];
-                    // SAFETY: Waits cleanly for either stop signal or directory change (0% CPU while idle).
-                    let wait = unsafe { WaitForMultipleObjects(&handles, false, 0xFFFF_FFFF) };
+                    let wait = loop {
+                        let left = WATCH_PAUSE.saturating_sub(last_emit.elapsed());
+                        let patience = if owed {
+                            left.as_millis() as u32 + 1
+                        } else {
+                            0xFFFF_FFFF
+                        };
+                        // SAFETY: Waits cleanly for either stop signal or directory change (0% CPU while idle).
+                        let wait = unsafe { WaitForMultipleObjects(&handles, false, patience) };
+                        if wait != WAIT_TIMEOUT {
+                            break wait;
+                        }
+                        owed = false;
+                        last_emit = Instant::now();
+                        on_change(dir.clone());
+                    };
                     if wait == WAIT_OBJECT_0 || stop_bg.load(Ordering::Relaxed) {
                         let _ = unsafe { CancelIoEx(dir_handle, Some(&overlapped)) };
                         break;
                     }
                     // Debounce rapid bursts of file writes (e.g. builds/downloads).
-                    if last_emit.elapsed() >= Duration::from_millis(120) {
+                    if last_emit.elapsed() >= WATCH_PAUSE {
+                        owed = false;
                         last_emit = Instant::now();
                         on_change(dir.clone());
+                    } else {
+                        owed = true;
                     }
                 }
 
@@ -1528,5 +1551,36 @@ impl Drop for Win32DirWatcher {
         self.stop_flag.store(true, Ordering::Relaxed);
         // SAFETY: Signals the watcher's manual-reset stop event asynchronously without joining on UI thread!
         let _ = unsafe { SetEvent(self.stop_event.0) };
+    }
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+
+    /// The last change of a burst is told, so that who listens ends up with what is there.
+    #[test]
+    fn a_burst_of_changes_is_told_to_its_end() {
+        let folder =
+            std::env::temp_dir().join(format!("mako-watcher-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (seen, sees) = std::sync::mpsc::channel();
+        let watcher = Win32DirWatcher::start(folder.clone(), move |dir| {
+            let _ = seen.send(std::fs::read_dir(dir).map_or(0, Iterator::count));
+        })
+        .unwrap();
+        // The watcher's thread takes a moment to listen.
+        std::thread::sleep(Duration::from_millis(150));
+        for n in 0..60 {
+            std::fs::write(folder.join(format!("{n}.txt")), "x").unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut last = 0;
+        while last < 60 && Instant::now() < until {
+            last = sees.recv_timeout(Duration::from_secs(1)).unwrap_or(last);
+        }
+        assert_eq!(last, 60);
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

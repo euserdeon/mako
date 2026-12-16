@@ -589,6 +589,10 @@ fn builtin_ecosystem_entries(lang: Language) -> Vec<(SpotlightEntry, &'static st
             "settings preferences ajustes dock desktop mesa hud switcher alt tab genie animacao",
         ),
         (
+            SettingsPage::Launcher,
+            "settings preferences ajustes launcher start iniciar menu apps abas tabs cards cartoes tecla windows",
+        ),
+        (
             SettingsPage::MenuBar,
             "settings preferences ajustes menu bar barra menus clock relogio tray bandeja bateria",
         ),

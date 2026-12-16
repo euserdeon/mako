@@ -74,6 +74,20 @@ fn lowest<T: Copy + PartialEq>(first: T, below: impl IntoIterator<Item = T>, wan
         .unwrap_or(first)
 }
 
+/// Whether all of `fronts` are above `hwnd`.
+fn is_under(hwnd: HWND, fronts: &[HWND]) -> bool {
+    let mut at = hwnd;
+    let above = std::iter::from_fn(|| {
+        // SAFETY: Plain read of the z-order.
+        at = unsafe { GetWindow(at, GW_HWNDPREV) }
+            .ok()
+            .filter(|above| !above.is_invalid())?;
+        Some(at)
+    });
+    let met = above.take(MAX_WALK).filter(|window| fronts.contains(window));
+    met.take(fronts.len()).count() == fronts.len()
+}
+
 /// Puts `hwnd` right behind all of `fronts` that show and are always on top, so behind the
 /// lowest of them. Leaves it where it is when there is none.
 pub(crate) fn put_behind(hwnd: HWND, fronts: &[HWND]) {
@@ -83,6 +97,9 @@ pub(crate) fn put_behind(hwnd: HWND, fronts: &[HWND]) {
         // SAFETY: Plain read; a window that is gone does not show.
         .filter(|&front| unsafe { IsWindowVisible(front) }.as_bool() && is_topmost(front))
         .collect();
+    if fronts.is_empty() || is_under(hwnd, &fronts) {
+        return;
+    }
     let front = match fronts[..] {
         [] => return,
         [only] => only,

@@ -63,6 +63,35 @@ impl MenuPalette {
         }
     }
 
+    /// The system's blur in place of the Dock's glass (`HostBackdrop`), tinted `tint` at the theme's
+    /// own tone: thicker with more of it, and clearer with less, as far as its labels, which cannot
+    /// follow what is behind it, still read.
+    pub(crate) fn plain(&self, theme: &DockTheme, [r, g, b, opacity]: [f32; 4]) -> ([f32; 4], BackdropToneCurve) {
+        let keep = 0.35 + 0.65 * theme.tone_kept();
+        let default = theme.mode.default_tint_level();
+        let more = ((theme.tint_level - default) / (1.0 - default)).max(0.0);
+        let [r, g, b] = theme.glass.colorize([r, g, b], 0.33);
+        let curve = self.tone_curve;
+        (
+            [r, g, b, opacity * keep + (0.96 - opacity).max(0.0) * more],
+            BackdropToneCurve {
+                amplitude: 1.0 + (curve.amplitude - 1.0) * keep,
+                exponent: 1.0 + (curve.exponent - 1.0) * keep,
+                offset: curve.offset * keep,
+            },
+        )
+    }
+
+    /// The same glass with its labels light or dark.
+    /// `light`: `0..=1`, between the two while the one turns into the other.
+    pub(crate) fn set_light_text(&mut self, light: f32) {
+        let (from, to) = (Self::for_theme(DockThemeMode::Light), Self::for_theme(DockThemeMode::Dark));
+        let mix = |a: f32, b: f32| a + (b - a) * light;
+        let between = |a: ColorRgb, b: ColorRgb| ColorRgb { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b) };
+        self.text = between(from.text, to.text);
+        self.destructive_icon = between(from.destructive_icon, to.destructive_icon);
+    }
+
     pub(crate) fn for_dock_theme(theme: &DockTheme) -> Self {
         let mut palette = Self::for_theme(theme.mode);
         if theme.accent != AccentColor::Multicolor {

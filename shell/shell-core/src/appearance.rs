@@ -11,16 +11,21 @@ pub enum SettingsPage {
     #[default]
     Appearance,
     DesktopDock,
+    Launcher,
+    /// The desktop Mako draws in place of Explorer's.
+    Desktop,
     MenuBar,
     Spotlight,
     Wallpaper,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::DesktopDock,
+        Self::Launcher,
+        Self::Desktop,
         Self::MenuBar,
         Self::Spotlight,
         Self::Wallpaper,
@@ -31,6 +36,8 @@ impl SettingsPage {
             Self::General => t.general,
             Self::Appearance => t.appearance,
             Self::DesktopDock => t.desktop_dock,
+            Self::Launcher => t.launcher,
+            Self::Desktop => t.desktop,
             Self::MenuBar => t.menu_bar,
             Self::Spotlight => t.spotlight,
             Self::Wallpaper => t.wallpaper,
@@ -279,8 +286,22 @@ impl GlassProfile {
     }
 
     pub fn blur(self, mode: DockThemeMode) -> f32 {
+        let nominal = if mode.is_dark() { 0.78 } else { 1.20 };
         self.blur_radius
-            .unwrap_or_else(|| self.tint_ramp(mode, if mode.is_dark() { 0.78 } else { 1.20 }, 3.0))
+            .unwrap_or_else(|| self.tint_ramp(mode, nominal, 3.0).max(nominal))
+    }
+
+    /// What a blur of `base` is with this setting: all of it at the default, next to none with the
+    /// slider at its start, twice as much at its end.
+    pub fn blurred(self, mode: DockThemeMode, base: f32) -> f32 {
+        let nominal = if mode.is_dark() { 0.78 } else { 1.20 };
+        let blur = self.blur(mode);
+        let much = if blur <= nominal {
+            0.15 + 0.85 * blur / nominal
+        } else {
+            1.0 + (blur - nominal) / (3.0 - nominal)
+        };
+        base * much.clamp(0.15, 2.0)
     }
 
     pub(crate) fn tint_ramp(self, mode: DockThemeMode, nominal: f32, max: f32) -> f32 {
@@ -503,6 +524,9 @@ pub struct DockPreferences {
     /// How much the icon under the pointer grows (`1.0` = magnification off).
     #[serde(default = "DockPreferences::default_magnification")]
     pub magnification: f32,
+    /// How far from its edge of the screen the Dock floats, in points.
+    #[serde(default = "DockPreferences::default_edge_gap")]
+    pub edge_gap: f32,
     /// Bounce the icon of an app while it launches.
     #[serde(default = "default_true")]
     pub animate_launch: bool,
@@ -540,6 +564,9 @@ pub struct DockPreferences {
     /// Enable global `Ctrl+Alt` window tiling shortcuts and glass snap preview.
     #[serde(default = "default_true")]
     pub show_window_tiling: bool,
+    /// A tap of the Windows key opens the launcher in place of Start.
+    #[serde(default = "default_true")]
+    pub launcher_key: bool,
 }
 
 impl DockPreferences {
@@ -547,6 +574,9 @@ impl DockPreferences {
     pub const MAX_ICON_SIZE: f32 = 72.0;
     pub const MIN_MAGNIFICATION: f32 = 1.0;
     pub const MAX_MAGNIFICATION: f32 = 2.25;
+    /// How far from its edge the Dock floats unless it is moved, and the furthest it goes.
+    pub const EDGE_GAP: f32 = 8.0;
+    pub const MAX_EDGE_GAP: f32 = 72.0;
     /// The longest `reveal_delay_ms` Settings offers.
     pub const MAX_REVEAL_DELAY_MS: u32 = 1_000;
 
@@ -556,6 +586,19 @@ impl DockPreferences {
 
     const fn default_magnification() -> f32 {
         1.75
+    }
+
+    pub(crate) const fn default_edge_gap() -> f32 {
+        Self::EDGE_GAP
+    }
+
+    /// In whole points, so the Dock is as sharp wherever it floats.
+    pub fn clamp_edge_gap(gap: f32) -> f32 {
+        if gap.is_finite() {
+            gap.clamp(0.0, Self::MAX_EDGE_GAP).round()
+        } else {
+            Self::EDGE_GAP
+        }
     }
 
     pub fn clamp_icon_size(size: f32) -> f32 {
@@ -579,6 +622,7 @@ impl DockPreferences {
         Self {
             icon_size: Self::clamp_icon_size(self.icon_size),
             magnification: Self::clamp_magnification(self.magnification),
+            edge_gap: Self::clamp_edge_gap(self.edge_gap),
             reveal_delay_ms: self.reveal_delay_ms.min(Self::MAX_REVEAL_DELAY_MS),
             ..self
         }
@@ -601,6 +645,7 @@ impl Default for DockPreferences {
         Self {
             icon_size: Self::default_icon_size(),
             magnification: Self::default_magnification(),
+            edge_gap: Self::EDGE_GAP,
             animate_launch: true,
             show_indicators: true,
             show_recents: false,
@@ -613,6 +658,7 @@ impl Default for DockPreferences {
             show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
+            launcher_key: true,
         }
     }
 }
@@ -628,6 +674,12 @@ pub struct Appearance {
     /// Settings → Menu Bar.
     #[serde(default)]
     pub menu_bar: crate::menu_bar::MenuBarConfig,
+    /// Settings → Launcher.
+    #[serde(default)]
+    pub launcher: crate::launcher::LauncherPreferences,
+    /// Settings → Desktop.
+    #[serde(default)]
+    pub desktop: crate::desktop::DesktopPreferences,
 }
 
 impl Appearance {
@@ -653,11 +705,15 @@ impl Appearance {
             let mut app = config.appearance();
             app.glass = app.glass.sanitize();
             app.dock = app.dock.sanitize();
+            app.launcher = app.launcher.sanitize();
+            app.desktop = app.desktop.sanitize();
             return Ok(app);
         }
         let mut app: Self = serde_json::from_str(raw)?;
         app.glass = app.glass.sanitize();
         app.dock = app.dock.sanitize();
+        app.launcher = app.launcher.sanitize();
+        app.desktop = app.desktop.sanitize();
         Ok(app)
     }
 }
@@ -665,6 +721,18 @@ impl Appearance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One Blur setting for everything: what has a blur of its own has more or less of it.
+    #[test]
+    fn every_blur_follows_the_setting() {
+        for mode in [DockThemeMode::Light, DockThemeMode::Dark] {
+            let at = |blur| GlassProfile { blur_radius: blur, ..GlassProfile::default() }.blurred(mode, 28.0);
+            assert!((at(None) - 28.0).abs() < 0.01, "{mode:?}: {}", at(None));
+            let steps = [0.0, 0.5, 1.5, 2.2, 3.0].map(|blur| at(Some(blur)));
+            assert!(steps.windows(2).all(|pair| pair[1] > pair[0] + 3.0), "{mode:?}: {steps:?}");
+            assert!(steps[0] < 5.0 && (steps[4] - 56.0).abs() < 0.01);
+        }
+    }
 
     #[test]
     fn appearance_profile_json_round_trips_and_imports_full_dock_config() {
@@ -675,6 +743,9 @@ mod tests {
         };
         custom.dock.icon_size = 58.0;
         custom.menu_bar.show_now_playing = false;
+        custom.launcher.put_tab(0, None);
+        custom.launcher.blur_around = true;
+        custom.desktop.use_stacks = true;
 
         let json = custom.to_profile_json().unwrap();
         let imported = Appearance::from_profile_json(&json).unwrap();

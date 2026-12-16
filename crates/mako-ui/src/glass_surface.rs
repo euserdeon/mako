@@ -1,7 +1,7 @@
 //! Window-internal Liquid Glass capsules, popovers, and liquid lenses drawn over the window's
 //! own pixels (preserved verbatim from Mako Settings' Golden Gate glass optics).
 
-use shell_core::GlassProfile;
+use shell_core::{DockThemeMode, GlassProfile};
 
 use crate::canvas::{Canvas, ClipRect as RenderClip};
 use crate::color::{lerp_premul, mix_argb, straight_to_premul, with_alpha};
@@ -62,6 +62,25 @@ fn frost_radius(s: f32, glass: GlassProfile) -> i32 {
     (glass.blur_radius.unwrap_or(1.2).clamp(0.0, 3.0) * 2.5 * s)
         .round()
         .max(1.0) as i32
+}
+
+/// `tint` at the tone the glass is set to: all of it at the theme's own, less below it, down to a
+/// little under a half (the text on it keeps its colour, and has to read), and more above it.
+fn toned(tint: u32, glass: GlassProfile) -> u32 {
+    let Some(tone) = glass.tint_level else {
+        return tint;
+    };
+    let parts = [16, 8, 0].map(|shift| ((tint >> shift) & 0xFF) as f32);
+    let dark = 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2] < 128.0;
+    let mode = if dark { DockThemeMode::Dark } else { DockThemeMode::Light };
+    let default = mode.default_tint_level();
+    let alpha = (tint >> 24) as f32;
+    let alpha = if tone <= default {
+        alpha * (0.45 + 0.55 * (tone / default).max(0.0))
+    } else {
+        alpha + (255.0 - alpha) * ((tone - default) / (1.0 - default)).min(1.0)
+    };
+    byte(alpha) << 24 | (tint & 0x00FF_FFFF)
 }
 
 /// How wide the glass's bevel is, along which it bends what is under it.
@@ -147,6 +166,7 @@ impl Frost {
             let iy = (y - sy0 as f32).clamp(0.0, sh as f32 - 1.0) as usize;
             planes[iy * sw + ix]
         };
+        let tint = toned(tint, glass);
         let tint_premul = straight_to_premul(tint);
         let tint_a = (tint >> 24) as f32 / 255.0;
         let tint_c = [24u32, 16, 8, 0].map(|shift| ((tint_premul >> shift) & 0xFF) as f32);
@@ -671,6 +691,22 @@ mod tests {
                 let index = y as usize * canvas.width + x as usize;
                 canvas.pixels[index] = lerp_premul(canvas.pixels[index], out, coverage);
             }
+        }
+    }
+
+    /// Less tone, clearer glass inside the windows too, and as ever at the theme's own.
+    #[test]
+    fn a_pane_of_glass_follows_the_tone() {
+        let alpha = |tint: u32, tone: Option<f32>| {
+            let glass = GlassProfile { tint_level: tone, ..GlassProfile::default() };
+            super::toned(tint, glass) >> 24
+        };
+        for (tint, default) in [(0xB4_FAFAFC, 0.12), (0xB8_2C2C30, 0.055)] {
+            assert_eq!(alpha(tint, None), tint >> 24);
+            assert_eq!(alpha(tint, Some(default)), tint >> 24);
+            let steps = [0.01, default, 0.3, 0.6, 1.0].map(|tone| alpha(tint, Some(tone)));
+            assert!(steps.windows(2).all(|two| two[1] > two[0] + 10), "{steps:?}");
+            assert!(steps[0] > 70 && steps[4] == 255, "{steps:?}");
         }
     }
 

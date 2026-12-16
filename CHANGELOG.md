@@ -9,6 +9,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **Launcher (Windows key):**
+  - One tap of the Windows key pours a drop of the Dock's own Liquid Glass out of it and opens it, in a single motion, into the launcher; the drop lets go of the Dock as it settles. Another tap, `Esc`, a click outside or a launch makes it flow back.
+  - Tabs along its bottom: *Home* (most used apps and recent files with their thumbnails), *Apps* (all of them, by kind), *Files* and *Actions*, a board of live tiles (a timer dial, the wallpaper, screen capture, the appearance, Do Not Disturb, downloads, the Dock, the Trash); *Clipboard* can be added in Settings. Typing searches at once, as in Spotlight.
+  - A side column with the clock and the week, what is playing, Wi-Fi, Bluetooth, Focus and the appearance, and, if wanted, what comes next and the volume and brightness.
+  - *Settings → Launcher* chooses its size, how blurred its glass is, which tabs and cards it has and in what order, and can leave out the column, the power button or either half of *Home*.
+  - Its cards, buttons and filters are Liquid Glass of their own. Its glass is a menu's, a little clearer: light in the light theme and dark in the dark one over any desktop, with the colours behind it showing through, and blurred the more the more there is behind it. With the rest of the display blurred, all of it blurs in one motion, behind the glass of the launcher and the Dock too.
+  - Its blur is *Dynamic*: the Dock's own over something calm, and more over a page of text. Switched off, a slider sets it.
+  - What is playing is on glass of its cover's colour.
+  - Its tabs slide as one strip, the page that comes pushing out the one that goes, and what is scrolled fades at the ends of its view all the while.
+  - It lies behind the Dock and the menu bar, so a magnified Dock is never covered.
+  - Opens on the display the pointer is on, over borderless full-screen apps too, bringing a hidden Dock up with it. `Win+…` shortcuts are unchanged.
+  - Also in the Dock's right-click menu, with a switch (`launcher_key`) to give the key back to Start.
+- **The Dock and `Alt+Tab` are the glass of macOS's Dock**, measured on it: as light, over the dark and over the light, with its corners, its narrow lens and its blur, a line of light above and below and a fine dark one at the sides, and no shadow. *Rim Light*, *Bevel* and *Shadow* set how much of each.
+- **Settings → Appearance:** *Blur* really blurs what is behind the Dock (the few taps it had hardly showed), a glass colour shows on dark glass, *Dispersion* past its default is more than a hairline, and a wide *Bevel* no longer leaves a crease at the Dock's ends.
+- **One *Blur* for everything:** it reaches the very edge of the glass instead of giving way to a sharp, coloured outline, and the windows of Settings, Finder and Calendar follow it too, as it is changed.
+- **Apps that run as administrator** (WizTree, say) come up from the Dock, the launcher, Spotlight, `Alt+Tab` and the menu bar when minimized, and can be minimized and closed. A click that does nothing says why in `capture.log`.
+- **Apps left behind for long come forward with their motion:** picked in the launcher or Spotlight too, where a running app is brought forward rather than started again; and the Dock's glass shows them at once when they come forward by themselves.
+- **Dock clicks with the launcher open:** the app clicked stays in front; the closing launcher no longer brings the app from before back over it, and the app right behind the launcher is shown, not minimized.
+- **Tone for everything:** less of it now clears the glass of the launcher, Control Center, menus, HUD and alerts too, not only the Dock's, and their text turns light or dark with what is behind. It no longer takes the blur away with it.
+- **The Dock's glass follows a window dragged under it** while it is dragged, not only once it is let go, and shows what is there when the Dock comes back from hiding.
+- **No more glow around icons and text in the launcher:** black icons were taken for letters and lit around, and so was text on glass light enough for it. Only text on glass too dark for it is, now.
+- **Menus are panes of glass in light mode:** light over the darkest wallpaper and still of its colours, with the round corners of the lists in Settings and a deeper shadow.
+- **The edge of the glass** of the launcher, menus and Control Center is a fine glint above and below, of the colour of what is behind, instead of a white outline.
+- **No more freeze at the first menu, launcher or `Alt+Tab`** after Mako starts: the glass was compiled anew with each start, some 18 seconds during which whatever opened first stood still. It now comes compiled, and is drawn once out of sight so that the display's driver is ready for it too.
+- **Text on glass no longer jumps between light and dark** as a live wallpaper changes behind it, where *Tone* is set low enough for it to follow that: it melts from the one into the other, and the glass with it, in the launcher, Spotlight, Control Center, the menu bar's panels and menus.
+- **Every menu blurs as the launcher does:** Spotlight, context menus, the menu bar's panels, HUD and alerts blur what is behind the more the more there is to see there, and follow it as it changes. Finder's menus are of that glass too, no longer the system's plain blur, and the lists inside the windows follow the tone. The corners of the glass have no crease.
+- **The player:** it shows the cover of the song that plays, not of the one before, and in Control Center and Now Playing its glass is of the cover's colour as in the launcher.
+- **Focus has an icon of its own:** a bell struck through; the moon is only the dark appearance's.
+- **Behind the glass:** what is there is looked at once more after switching apps, so the Dock does not go on showing the app before; light text has no dark halo over dark glass.
+- **The Dock can float further from its edge:** *Settings → Desktop & Dock → Distance from Edge*, on any side, live; maximized windows, the launcher and the volume HUD keep clear of it.
+- **The menu bar has Mako's two eyes** in place of the whole logo.
+- **Mako's own logo** on the menu bar, in *About Mako* (with a dark version) and as the icon of `mako-shell.exe`.
+- **`mako-shell --config <file>`:** Settings, Finder and Calendar opened from that Dock now use the same file instead of the default one.
+- **`Alt+Tab`:** drawn with the Dock's own glass and border, larger icons, the app's name under the panel, and a drop of glass that follows the choice. The pointer picks too, once it moves.
+- **Menus, Control Center and Spotlight** are the Dock's glass at any setting.
+- **Menu bar:** each display shows the app in front on it, not the one in focus on another, and its text stays readable over the bar's own frost.
+- **Genie:** the window fades into the Dock's glass as it opens and out of it as it minimizes, instead of cutting in at the end.
+- **Finder:** new line icons in the sidebar, in the accent colour. A folder where many files come at once lists them all.
+- **Screen capture:** restarting it (a display change, a lost device) no longer crashes the shell.
+- **A macOS-style desktop (`mako-desktop.exe`, *Settings → Desktop*, off by default):**
+  - The files of the Desktop folder and the disks on a grid from the top right, with Finder's icons and previews, names in two lines cut in the middle, tags, item info, and the Finder's sizes and colours for what is chosen.
+  - Stacks, Sort By, Snap to Grid, Clean Up (By), rename in place, rubber band, arrows and type to select, Quick Look, undo, and drag and drop with any app, over every display at its own scale.
+  - The Finder's menus on Mako's glass, with *Open With*, *Compress*, *Make Alias*, tags, *Eject*, and *Show More Options* for Windows' own menu, which runs in a process of its own.
+  - Explorer's icons are only hidden while it runs: they come back when it is turned off, on exit and after a crash (`shell-recovery.exe --restore-desktop-icons`), and where they lie is never changed.
 - **Onboarding, Shortcuts & Distribution (Phase F):**
   - First-run Liquid Glass Welcome dialog (`show_welcome_dialog`, `DockConfig::onboarding_completed`, `--welcome` CLI flag, Help → *Welcome to Mako…*) with zero interruption to legacy configs and 0% GPU at idle.
   - Updated *Mako Keyboard Shortcuts* guide displaying live Spotlight hotkey, Window Switcher, Window Tiling, Finder Pro, and Emergency Recovery shortcuts.
@@ -40,6 +84,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
   - Full EN-US and PT-BR localization across Shell, Menu Bar, Spotlight, Settings, Finder, and Calendar enforced by compile-time catalog checks and `no_loose_text`.
 - **CI/CD, Security & Docs:**
   - GitHub Actions CI, weekly `cargo-deny` / `cargo-audit` security workflow, Dependabot, issue/PR templates, and full technical documentation (`docs/architecture.md`, `docs/configuration.md`, `docs/troubleshooting.md`, `docs/manual-tests.md`).
+
+### Changed
+
+- **Menus:** the icon of *Mako Settings…* and of the desktop's *Show View Options* is a gear with eight teeth, legible at every display scale, instead of two circles that looked like a crosshair.
+
+### Fixed
+
+- **Desktop and window animations:** the wallpaper no longer jumps a few pixels and the desktop's icons no longer vanish for a moment as an app or Settings opens (#59). The copy of the screen an animation is drawn over now cuts a "Fill" wallpaper where Windows does, and has the desktop's icons and the windows behind in it.
 
 ### Licensing
 

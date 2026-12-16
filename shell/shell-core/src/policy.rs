@@ -4,6 +4,7 @@ use crate::window::WindowInfo;
 const IGNORED_CLASS_NAMES: &[&str] = &[
     "Progman",
     "WorkerW",
+    "MakoDesktopWindow",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
     "NotifyIconOverflowWindow",

@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
+    D3D11_TEXTURE2D_DESC, D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
     D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
     D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CULL_NONE,
     D3D11_FILL_SOLID, D3D11_FILTER_ANISOTROPIC, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -67,6 +67,10 @@ const MAX_CONCURRENT_ANIMS: usize = 4;
 /// (`p = 0.05`: the sides are bent by a few px at most), so it never peeks out around the funnel.
 /// The overlay then holds the final full-window frame until the app has painted.
 const RESTORE_TRIGGER_PROGRESS: f32 = 0.95;
+/// From when to when a minimizing window leaves the Dock's glass (a restoring one comes into it
+/// the other way round). Its sides close in front of the Dock in that time, and only the funnel is
+/// left there after it.
+const GENIE_LEAVES_GLASS: (f32, f32) = (0.2, 0.45);
 /// Time-based post-confirmation hold (after `SetForegroundWindow` + `WM_NULL` + `DwmFlush`) so
 /// 60/120/240 Hz and async multi-process Chromium/Electron GPU surfaces never flash blank (B4).
 const RESTORE_MIN_POST_CONFIRM_HOLD: Duration = Duration::from_millis(80);
@@ -156,7 +160,29 @@ impl AnimKind {
     /// Only the two Genie modes curve the mesh; every `Scale*` mode transforms a flat rectangle
     /// and draws identically with a 2-triangle strip and linear filtering.
     pub(crate) const fn uses_curved_mesh(self) -> bool {
+        self.is_genie()
+    }
+
+    /// Goes into the Dock, or comes out of it.
+    pub(crate) const fn is_genie(self) -> bool {
         matches!(self, Self::GenieMinimize | Self::GenieRestore)
+    }
+}
+
+/// How opaque the Dock's glass sees an animation at `progress`.
+///
+/// A Genie goes into the Dock itself (or comes out of it), and its funnel seen again in the glass
+/// behind the icons reads as a glitch. But the glass has to change along with what is around it:
+/// with the window kept out altogether it cuts in there when a restore hands off to it, and with
+/// the window kept in, a minimize leaves the Dock showing a window that is gone from behind it. So
+/// the glass sees the window as it is on screen, gone by the time only the funnel is left. Every
+/// other animation is seen as it is, as anything on the desktop is.
+pub(crate) fn dock_glass_opacity(kind: AnimKind, progress: f32) -> f32 {
+    let (from, to) = GENIE_LEAVES_GLASS;
+    match kind {
+        AnimKind::GenieMinimize => 1.0 - smoothstep(from, to, progress),
+        AnimKind::GenieRestore => 1.0 - smoothstep(from, to, 1.0 - progress),
+        _ => 1.0,
     }
 }
 
@@ -706,6 +732,7 @@ impl GpuAnimPipeline {
         })
     }
 
+    /// Draws `anim` as it is on screen at `progress`.
     pub(crate) fn draw_animation(
         &self,
         context: &ID3D11DeviceContext,
@@ -713,6 +740,34 @@ impl GpuAnimPipeline {
         overlay_bounds: ScreenRect,
         anim: &ActiveAnimation,
         progress: f32,
+        now: Instant,
+    ) {
+        self.draw(context, rtv, overlay_bounds, anim, (progress, 1.0), now);
+    }
+
+    /// Draws `anim` as the Dock's glass sees it at `progress` (`dock_glass_opacity`).
+    pub(crate) fn draw_for_dock_glass(
+        &self,
+        context: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        overlay_bounds: ScreenRect,
+        anim: &ActiveAnimation,
+        progress: f32,
+        now: Instant,
+    ) {
+        let opacity = dock_glass_opacity(anim.kind, progress);
+        if opacity > 0.0 {
+            self.draw(context, rtv, overlay_bounds, anim, (progress, opacity), now);
+        }
+    }
+
+    fn draw(
+        &self,
+        context: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        overlay_bounds: ScreenRect,
+        anim: &ActiveAnimation,
+        (progress, opacity): (f32, f32),
         now: Instant,
     ) {
         let draw_backdrop = anim.backdrop_tex.is_some() && !anim.backdrop_rect.is_empty();
@@ -755,7 +810,7 @@ impl GpuAnimPipeline {
                 anim.src_rect.width.max(1) as f32,
                 anim.src_rect.height.max(1) as f32,
             ],
-            dst_rect: if matches!(anim.kind, AnimKind::GenieMinimize | AnimKind::GenieRestore) {
+            dst_rect: if anim.kind.is_genie() {
                 mac_genie_target(anim.dst_rect, anim.src_rect)
             } else {
                 [
@@ -766,7 +821,7 @@ impl GpuAnimPipeline {
                 ]
             },
             uv_bounds: [0.0, 0.0, 1.0, 1.0],
-            params0: [progress.clamp(0.0, 1.0), anim.kind.shader_mode(), 1.0, entry_y],
+            params0: [progress.clamp(0.0, 1.0), anim.kind.shader_mode(), opacity, entry_y],
             params1: [
                 crossfade_mix,
                 if anim.secondary_tex.is_some() { 1.0 } else { 0.0 },
@@ -914,6 +969,10 @@ impl GpuAnimPipeline {
     }
 }
 
+/// How long the glass is shown a window still: past the rebuild of its capture's visual, which the
+/// switch asks for and takes some 120 ms; the feed's end waits for that where it takes longer.
+const STILL_FOR: Duration = Duration::from_millis(160);
+
 /// Manages the dedicated click-through DirectComposition overlay window and active animations.
 pub(crate) struct OverlayRenderer {
     dcomp: DCompContext,
@@ -939,6 +998,8 @@ pub(crate) struct OverlayRenderer {
     glass_captures: Vec<CaptureSource>,
     /// Hands each frame to that capture instead, as it is drawn.
     glass_feed: GlassFeed,
+    /// Until when the glass is shown a still window instead (`show_still_to_glass`).
+    still_until: Option<Instant>,
 }
 
 /// The screen copy held for an app opening from the Dock (`take_launch_cover`).
@@ -950,15 +1011,6 @@ pub(crate) struct LaunchCover {
     pub(crate) monitor: ScreenRect,
     /// What the Dock's glass saw under itself before (`GlassPatch`).
     pub(crate) glass_patch: Option<GlassPatch>,
-}
-
-/// Whether the Dock's glass must not see the overlay's frames: a Genie goes into (or comes out
-/// of) the Dock itself, and seeing it again in the glass behind the icons reads as a glitch.
-/// Every other animation reaches the glass (`GlassFeed`), as anything on the desktop does.
-pub(crate) fn hides_from_dock_glass<'a>(kinds: impl IntoIterator<Item = &'a AnimKind>) -> bool {
-    kinds
-        .into_iter()
-        .any(|kind| matches!(kind, AnimKind::GenieMinimize | AnimKind::GenieRestore))
 }
 
 impl OverlayRenderer {
@@ -989,6 +1041,7 @@ impl OverlayRenderer {
             anims: std::array::from_fn(|_| None),
             glass_captures: Vec::new(),
             glass_feed: GlassFeed::new(),
+            still_until: None,
         })
     }
 
@@ -1273,17 +1326,125 @@ impl OverlayRenderer {
         self.has_active() && self.anims.iter().flatten().all(|a| a.hold.is_some())
     }
 
-    fn active_painted_bounds(&self) -> Option<ScreenRect> {
-        let mut combined: Option<ScreenRect> = None;
-        for anim in self.anims.iter().flatten() {
-            if let Some(rect) = anim_painted_bounds(anim) {
-                combined = Some(match combined {
-                    None => rect,
-                    Some(acc) => union_screen_rects(acc, rect),
-                });
+    /// Draws the active animations on the back buffer, each at its slot's `progresses`, and copies
+    /// what the Dock's glass sees of them. Call before `Present`, and `glass_feed.publish` after.
+    /// `false`: there is no surface to draw on.
+    fn draw_frame(
+        &mut self,
+        rtv: &ID3D11RenderTargetView,
+        progresses: &[f32; MAX_CONCURRENT_ANIMS],
+        now: Instant,
+    ) -> bool {
+        let (mut as_on_screen, mut painted) = (true, None);
+        for (slot, &progress) in self.anims.iter().zip(progresses) {
+            let Some(anim) = slot else {
+                continue;
+            };
+            let opacity = dock_glass_opacity(anim.kind, progress);
+            as_on_screen &= opacity >= 1.0;
+            if opacity > 0.0
+                && let Some(rect) = anim_painted_bounds(anim)
+            {
+                painted = Some(painted.map_or(rect, |acc| union_screen_rects(acc, rect)));
             }
         }
-        combined
+        if as_on_screen {
+            self.draw_anims(rtv, progresses, now, false);
+            return self.copy_to_glass(painted, true);
+        }
+        // The glass sees a Genie otherwise than the screen does: its frame is drawn and copied
+        // first, then the screen's over it.
+        if painted.is_some() {
+            self.draw_anims(rtv, progresses, now, true);
+        }
+        if !self.copy_to_glass(painted, painted.is_some()) {
+            return false;
+        }
+        self.draw_anims(rtv, progresses, now, false);
+        true
+    }
+
+    /// Clears the back buffer and draws every active animation on it, as the Dock's glass sees
+    /// them (`for_glass`) or as the screen does.
+    fn draw_anims(
+        &self,
+        rtv: &ID3D11RenderTargetView,
+        progresses: &[f32; MAX_CONCURRENT_ANIMS],
+        now: Instant,
+        for_glass: bool,
+    ) {
+        let context = self.dcomp.immediate_context();
+        // SAFETY: Clears the back buffer to transparent premultiplied black.
+        unsafe { context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]) };
+        for (slot, &progress) in self.anims.iter().zip(progresses) {
+            let Some(anim) = slot else {
+                continue;
+            };
+            let bounds = self.surface_bounds;
+            if for_glass {
+                self.pipeline.draw_for_dock_glass(context, rtv, bounds, anim, progress, now);
+            } else {
+                self.pipeline.draw_animation(context, rtv, bounds, anim, progress, now);
+            }
+        }
+    }
+
+    /// A window came forward with no animation, which the glass's own capture takes in only some
+    /// frames later: until then the glass sees `picture` of it, where it is (`rect`).
+    pub(crate) fn show_still_to_glass(&mut self, picture: &GpuTexture, rect: ScreenRect) {
+        if self.has_active() {
+            return;
+        }
+        let texture = &picture._texture;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Plain query of a live texture.
+        unsafe { texture.GetDesc(&raw mut desc) };
+        if (desc.Width, desc.Height) != (rect.width as u32, rect.height as u32) {
+            return;
+        }
+        self.glass_feed.copy(
+            (self.dcomp.device(), self.dcomp.immediate_context()),
+            || Some(texture.clone()),
+            rect,
+            None,
+            &self.glass_captures,
+            true,
+        );
+        self.glass_feed.publish();
+        self.still_until = Some(Instant::now() + STILL_FOR);
+    }
+
+    /// When the still window leaves the glass; asked for again after `end_still`.
+    pub(crate) fn still_deadline(&self) -> Option<Instant> {
+        self.still_until
+    }
+
+    /// Takes the still window off the glass when its time is over.
+    pub(crate) fn end_still(&mut self, now: Instant) {
+        if self.still_until.is_some_and(|until| now >= until) {
+            self.still_until = None;
+            if !self.has_active() {
+                self.glass_feed.end();
+            }
+        }
+    }
+
+    /// Copies what is on the back buffer, inside `painted`, for the Dock's glass (`GlassFeed`).
+    fn copy_to_glass(&mut self, painted: Option<ScreenRect>, shown: bool) -> bool {
+        // The overlay's frames take over from a window shown still, and end by themselves.
+        self.still_until = None;
+        let Some(surface) = &self.surface else {
+            return false;
+        };
+        self.glass_feed.copy(
+            (self.dcomp.device(), self.dcomp.immediate_context()),
+            || surface.backbuffer().ok(),
+            self.surface_bounds,
+            painted,
+            &self.glass_captures,
+            shown,
+        );
+        true
     }
 
     /// B7: Renders Frame 0 (`progress = 0.0`), waits for GPU completion (`D3D11_QUERY_EVENT`),
@@ -1307,15 +1468,8 @@ impl OverlayRenderer {
             return None;
         };
 
-        let clear = [0.0f32, 0.0, 0.0, 0.0];
-        // SAFETY: Clears backbuffer to transparent premultiplied black.
-        unsafe {
-            self.dcomp
-                .immediate_context()
-                .ClearRenderTargetView(&rtv, &clear);
-        }
-
-        for slot in &mut self.anims {
+        let mut progresses = [0.0f32; MAX_CONCURRENT_ANIMS];
+        for (slot, progress) in self.anims.iter_mut().zip(&mut progresses) {
             let Some(a) = slot.as_mut() else {
                 continue;
             };
@@ -1323,38 +1477,18 @@ impl OverlayRenderer {
                 a.started = true;
                 a.started_at = now;
             }
-            let progress = if a.hwnd == target_hwnd {
-                0.0
-            } else {
-                (now.saturating_duration_since(a.started_at).as_secs_f32()
+            if a.hwnd != target_hwnd {
+                *progress = (now.saturating_duration_since(a.started_at).as_secs_f32()
                     / a.duration.as_secs_f32().max(0.001))
-                .clamp(0.0, 1.0)
-            };
-            self.pipeline.draw_animation(
-                self.dcomp.immediate_context(),
-                &rtv,
-                self.surface_bounds,
-                a,
-                progress,
-                now,
-            );
+                .clamp(0.0, 1.0);
+            }
         }
-
-        let shown_to_glass = !hides_from_dock_glass(self.anims.iter().flatten().map(|a| &a.kind));
-        let painted = self.active_painted_bounds();
-        let Some(surface) = &self.surface else {
+        let drawn = self.draw_frame(&rtv, &progresses, now);
+        drop(rtv);
+        let Some(surface) = self.surface.as_ref().filter(|_| drawn) else {
             self.recover_from_surface_error();
             return None;
         };
-        self.glass_feed.copy(
-            (self.dcomp.device(), self.dcomp.immediate_context()),
-            || surface.backbuffer().ok(),
-            self.surface_bounds,
-            painted,
-            &self.glass_captures,
-            shown_to_glass,
-        );
-        drop(rtv);
 
         // Signal GPU event BEFORE `Present`, then wait up to 2 ms for GPU command completion.
         if let Some(q) = &self.gpu_event_query {
@@ -1616,7 +1750,7 @@ impl OverlayRenderer {
             self.anims
                 .iter()
                 .flatten()
-                .filter(|anim| anim.hold.is_none() && hides_from_dock_glass([&anim.kind]))
+                .filter(|anim| anim.hold.is_none() && anim.kind.is_genie())
                 .map(|anim| anim.dst_rect),
         );
 
@@ -1640,46 +1774,17 @@ impl OverlayRenderer {
             return report;
         };
 
-        let clear = [0.0f32, 0.0, 0.0, 0.0];
-        // SAFETY: Clears backbuffer to fully transparent premultiplied black.
-        unsafe {
-            self.dcomp
-                .immediate_context()
-                .ClearRenderTargetView(&rtv, &clear);
-        }
-
-        for (idx, slot) in self.anims.iter_mut().enumerate() {
-            let Some(anim) = slot.as_mut() else {
-                continue;
-            };
-            self.pipeline.draw_animation(
-                self.dcomp.immediate_context(),
-                &rtv,
-                self.surface_bounds,
-                anim,
-                progresses[idx],
-                now,
-            );
+        let drawn = self.draw_frame(&rtv, &progresses, now);
+        drop(rtv);
+        for anim in self.anims.iter_mut().flatten() {
             if anim.kind.hands_off_to_window() && anim.restore_confirmed_at.is_some() {
                 anim.restore_confirmed_frames = anim.restore_confirmed_frames.saturating_add(1);
             }
         }
-
-        let shown_to_glass = !hides_from_dock_glass(self.anims.iter().flatten().map(|a| &a.kind));
-        let painted = self.active_painted_bounds();
-        let Some(surface) = &self.surface else {
+        let Some(surface) = self.surface.as_ref().filter(|_| drawn) else {
             self.recover_from_surface_error();
             return report;
         };
-        self.glass_feed.copy(
-            (self.dcomp.device(), self.dcomp.immediate_context()),
-            || surface.backbuffer().ok(),
-            self.surface_bounds,
-            painted,
-            &self.glass_captures,
-            shown_to_glass,
-        );
-        drop(rtv);
 
         if surface.present_gpu().is_err() {
             genie_log("genie: present failed");
@@ -1794,6 +1899,7 @@ impl OverlayRenderer {
         self.last_present_static = false;
         // The glass keeps the last frame until its capture has the desktop as it is after it.
         self.glass_feed.end();
+        self.still_until = None;
         if self.visible {
             if let (Some(surface), Some(rtv)) = (&self.surface, &self.surface_rtv) {
                 let clear = [0.0f32, 0.0, 0.0, 0.0];
@@ -1914,17 +2020,44 @@ fn create_overlay_window() -> Option<HWND> {
 mod tests {
     use super::*;
 
+    /// The Dock's glass must end a Genie seeing what it sees after it, or it cuts.
     #[test]
-    fn only_a_genie_is_hidden_from_the_docks_glass() {
-        assert!(hides_from_dock_glass(&[AnimKind::GenieMinimize]));
-        assert!(hides_from_dock_glass(&[AnimKind::ScaleActivate, AnimKind::GenieRestore]));
-        assert!(!hides_from_dock_glass(&[
+    fn a_genie_brings_the_window_into_the_docks_glass_before_handing_off() {
+        let restore = |p: f32| dock_glass_opacity(AnimKind::GenieRestore, p);
+        assert_eq!(restore(0.0), 0.0, "still in its icon");
+        for p in [RESTORE_TRIGGER_PROGRESS, 1.0] {
+            assert_eq!(restore(p), 1.0, "whole while the real window comes back under the overlay");
+        }
+        let minimize = |p: f32| dock_glass_opacity(AnimKind::GenieMinimize, p);
+        assert_eq!(minimize(0.0), 1.0, "the glass still sees the window");
+        assert_eq!(minimize(0.5), 0.0, "long gone when the Genie ends");
+    }
+
+    #[test]
+    fn the_docks_glass_never_jumps_during_a_genie() {
+        for kind in [AnimKind::GenieMinimize, AnimKind::GenieRestore] {
+            // 60 Hz: the fewest frames a Genie gets.
+            let frames = (kind.duration().as_secs_f32() * 60.0) as i32;
+            let mut prev = dock_glass_opacity(kind, 0.0);
+            for i in 1..=frames {
+                let opacity = dock_glass_opacity(kind, i as f32 / frames as f32);
+                let step = opacity - prev;
+                assert!(step.abs() < 0.22, "{kind:?}: the glass jumped by {step} at frame {i}");
+                let way = if kind == AnimKind::GenieRestore { step } else { -step };
+                assert!(way >= 0.0, "{kind:?}: it turned back at frame {i}");
+                prev = opacity;
+            }
+        }
+        // Every other animation is seen as it is on screen.
+        for kind in [
             AnimKind::ScaleActivate,
+            AnimKind::ScaleOpen,
             AnimKind::ScaleClose,
             AnimKind::ScaleMaximize,
             AnimKind::ScaleUnmaximize,
-        ]));
-        assert!(!hides_from_dock_glass(&[]), "nothing on the overlay");
+        ] {
+            assert_eq!(dock_glass_opacity(kind, 0.3), 1.0);
+        }
     }
 
     #[test]
@@ -2271,6 +2404,17 @@ mod tests {
         progress: f32,
         now: Instant,
     ) -> Vec<u32> {
+        read_back(device, context, overlay, |rtv| {
+            pipeline.draw_animation(context, rtv, overlay, anim, progress, now);
+        })
+    }
+
+    fn read_back(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        overlay: ScreenRect,
+        draw: impl FnOnce(&ID3D11RenderTargetView),
+    ) -> Vec<u32> {
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
             D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
@@ -2313,7 +2457,7 @@ mod tests {
                 .expect("rtv");
             let rtv = rtv.unwrap();
             context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-            pipeline.draw_animation(context, &rtv, overlay, anim, progress, now);
+            draw(&rtv);
 
             let mut staging = None;
             device
@@ -2474,6 +2618,70 @@ mod tests {
             pixels[((278 - overlay.y) * overlay.width + (150 - overlay.x)) as usize],
             0
         );
+    }
+
+    /// What reaches the glass: the window as it is on screen, fainter as it turns into the
+    /// funnel, and nothing of it after that.
+    #[test]
+    fn the_docks_glass_sees_a_genie_as_the_screen_does_until_it_is_a_funnel() {
+        let Some(dcomp) = DCompContext::new() else {
+            return;
+        };
+        let device = dcomp.device();
+        // SAFETY: Immediate context of a live device, used only on this test thread.
+        let context = unsafe { device.GetImmediateContext() }.expect("immediate context");
+        let pipeline = GpuAnimPipeline::new(device).expect("pipeline");
+
+        let overlay = ScreenRect::new(0, 0, 96, 96);
+        let window = ScreenRect::new(16, 12, 64, 40);
+        let icon = ScreenRect::new(36, 76, 16, 16);
+        let now = Instant::now();
+        let mut anim = ActiveAnimation {
+            hwnd: 0x1234,
+            kind: AnimKind::GenieRestore,
+            started: true,
+            started_at: now,
+            duration: AnimKind::GenieRestore.duration(),
+            monitor_bounds: overlay,
+            src_rect: window,
+            dst_rect: icon,
+            primary_tex: test_texture(device, 64, 40, &[0xFFFF_FFFF; 64 * 40]),
+            secondary_tex: None,
+            secondary_attached_at: None,
+            backdrop_tex: None,
+            backdrop_rect: ScreenRect::default(),
+            glass_patch: None,
+            activation: None,
+            on_restore: None,
+            restore_fired: false,
+            restore_signal: None,
+            restore_confirmed_at: None,
+            restore_confirmed_frames: 0,
+            restore_deadline: None,
+            provisional_close_until: None,
+            needs_close_cleanup: false,
+            hold: None,
+        };
+        for kind in [AnimKind::GenieRestore, AnimKind::GenieMinimize] {
+            anim.kind = kind;
+            for step in 0..=20 {
+                let progress = step as f32 / 20.0;
+                let screen = draw_offscreen(device, &context, &pipeline, overlay, &anim, progress, now);
+                let glass = read_back(device, &context, overlay, |rtv| {
+                    pipeline.draw_for_dock_glass(&context, rtv, overlay, &anim, progress, now);
+                });
+                let opacity = dock_glass_opacity(kind, progress);
+                for (i, (seen, shown)) in glass.iter().zip(&screen).enumerate() {
+                    let seen = (seen >> 24) as f32;
+                    let want = if opacity > 0.0 { (shown >> 24) as f32 * opacity } else { 0.0 };
+                    let (x, y) = (i as i32 % overlay.width, i as i32 / overlay.width);
+                    assert!(
+                        (seen - want).abs() <= 2.0,
+                        "{kind:?} at {progress}: alpha {seen} at ({x},{y}), not {want}"
+                    );
+                }
+            }
+        }
     }
 
     /// The last restore frame sits exactly on the real window, so it must be the capture pixel

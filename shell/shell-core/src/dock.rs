@@ -10,9 +10,11 @@ use crate::appearance::{
     AccentColor, Appearance, DockPreferences, GlassMode, GlassProfile, InterfaceTheme,
     WindowAnimationSettings,
 };
+use crate::desktop::DesktopPreferences;
 use crate::display::{DockAppsScope, DockDisplays, DockPosition};
 use crate::dock_visibility::DockHideMode;
 use crate::error::CoreError;
+use crate::launcher::LauncherPreferences;
 use crate::menu_bar::MenuBarConfig;
 use crate::policy::should_show_in_dock;
 use crate::stack::{PinnedStack, StackDisplayAs, StackSortBy, StackViewMode};
@@ -52,6 +54,9 @@ pub struct DockConfig {
     pub icon_size: f32,
     #[serde(default = "default_max_magnification")]
     pub max_magnification: f32,
+    /// How far from its edge of the screen the Dock floats, in points.
+    #[serde(default = "DockPreferences::default_edge_gap")]
+    pub edge_gap: f32,
     #[serde(default)]
     pub reserve_appbar: bool,
     #[serde(default = "default_replace_taskbar")]
@@ -83,6 +88,9 @@ pub struct DockConfig {
     pub reveal_delay_ms: u32,
     #[serde(default)]
     pub menu_bar: MenuBarConfig,
+    /// `Settings → Desktop`.
+    #[serde(default)]
+    pub desktop: DesktopPreferences,
     /// Normalized keys of System Tray apps pinned directly onto the top menu bar.
     #[serde(default)]
     pub pinned_tray_items: Vec<String>,
@@ -104,6 +112,12 @@ pub struct DockConfig {
     /// Whether Mako enables global `Ctrl+Alt` window tiling shortcuts and glass snap preview.
     #[serde(default = "default_true")]
     pub show_window_tiling: bool,
+    /// A tap of the Windows key opens the launcher in place of Start.
+    #[serde(default = "default_true")]
+    pub launcher_key: bool,
+    /// `Settings → Launcher`: what it shows, in which order, and its look.
+    #[serde(default)]
+    pub launcher: LauncherPreferences,
     /// Automatically swap Windows desktop wallpaper when switching between Light and Dark themes.
     #[serde(default)]
     pub dynamic_wallpaper: bool,
@@ -198,6 +212,7 @@ impl DockConfig {
             window_animations: WindowAnimationSettings::default(),
             icon_size: default_icon_size(),
             max_magnification: default_max_magnification(),
+            edge_gap: DockPreferences::EDGE_GAP,
             reserve_appbar: false,
             replace_taskbar: default_replace_taskbar(),
             animate_launch: true,
@@ -210,6 +225,7 @@ impl DockConfig {
             apps_scope: DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
             menu_bar: MenuBarConfig::default(),
+            desktop: DesktopPreferences::default(),
             pinned_tray_items: Vec::new(),
             show_trash: true,
             stacks: Vec::new(),
@@ -217,6 +233,8 @@ impl DockConfig {
             show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
+            launcher_key: true,
+            launcher: LauncherPreferences::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -320,6 +338,7 @@ impl DockConfig {
             dock: DockPreferences {
                 icon_size: self.icon_size,
                 magnification: self.max_magnification,
+                edge_gap: self.edge_gap,
                 animate_launch: self.animate_launch,
                 show_indicators: self.show_indicators,
                 show_recents: self.show_recents,
@@ -332,9 +351,12 @@ impl DockConfig {
                 show_media_hud: self.show_media_hud,
                 show_window_switcher: self.show_window_switcher,
                 show_window_tiling: self.show_window_tiling,
+                launcher_key: self.launcher_key,
             }
             .sanitize(),
             menu_bar: self.menu_bar,
+            launcher: self.launcher.sanitize(),
+            desktop: self.desktop.sanitize(),
         }
     }
 
@@ -346,6 +368,7 @@ impl DockConfig {
         let dock = appearance.dock.sanitize();
         self.icon_size = dock.icon_size;
         self.max_magnification = dock.magnification;
+        self.edge_gap = dock.edge_gap;
         self.animate_launch = dock.animate_launch;
         self.show_indicators = dock.show_indicators;
         self.show_recents = dock.show_recents;
@@ -358,7 +381,10 @@ impl DockConfig {
         self.show_media_hud = dock.show_media_hud;
         self.show_window_switcher = dock.show_window_switcher;
         self.show_window_tiling = dock.show_window_tiling;
+        self.launcher_key = dock.launcher_key;
         self.menu_bar = appearance.menu_bar;
+        self.launcher = appearance.launcher.sanitize();
+        self.desktop = appearance.desktop.sanitize();
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
     }
@@ -1297,6 +1323,7 @@ impl DockModel {
             window_animations: WindowAnimationSettings::default(),
             icon_size,
             max_magnification,
+            edge_gap: DockPreferences::EDGE_GAP,
             reserve_appbar,
             replace_taskbar,
             animate_launch: true,
@@ -1309,6 +1336,7 @@ impl DockModel {
             apps_scope: DockAppsScope::AllDisplays,
             reveal_delay_ms: 0,
             menu_bar: MenuBarConfig::default(),
+            desktop: DesktopPreferences::default(),
             pinned_tray_items: Vec::new(),
             show_trash: self.show_trash,
             stacks: self.stacks.clone(),
@@ -1316,6 +1344,8 @@ impl DockModel {
             show_media_hud: true,
             show_window_switcher: true,
             show_window_tiling: true,
+            launcher_key: true,
+            launcher: LauncherPreferences::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -1335,6 +1365,7 @@ mod tests {
         appearance.dock = DockPreferences {
             icon_size: 64.0,
             magnification: 1.0,
+            edge_gap: 40.0,
             animate_launch: false,
             show_indicators: false,
             show_recents: true,
@@ -1347,6 +1378,7 @@ mod tests {
             show_media_hud: false,
             show_window_switcher: false,
             show_window_tiling: false,
+            launcher_key: false,
         };
         config.set_appearance(appearance, config.theme);
         let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
@@ -1361,6 +1393,7 @@ mod tests {
                 .appearance()
                 .dock;
         assert_eq!((old.icon_size, old.magnification), (40.0, 2.0));
+        assert_eq!(old.edge_gap, DockPreferences::EDGE_GAP, "as near its edge as ever");
         assert!(
             old.animate_launch
                 && old.show_indicators
@@ -1392,11 +1425,13 @@ mod tests {
         // Out-of-range values are brought back to what the Dock draws.
         appearance.dock.icon_size = 500.0;
         appearance.dock.magnification = f32::NAN;
+        appearance.dock.edge_gap = 900.0;
         appearance.dock.reveal_delay_ms = 60_000;
         config.set_appearance(appearance, config.theme);
         let dock = config.appearance().dock;
         assert_eq!(dock.icon_size, DockPreferences::MAX_ICON_SIZE);
         assert!(dock.magnification.is_finite());
+        assert_eq!(dock.edge_gap, DockPreferences::MAX_EDGE_GAP);
         assert_eq!(dock.reveal_delay_ms, DockPreferences::MAX_REVEAL_DELAY_MS);
     }
 
@@ -1960,18 +1995,22 @@ mod tests {
         let mut appearance = cfg.appearance();
         appearance.dock.show_system_hud = false;
         appearance.dock.show_window_switcher = false;
+        appearance.dock.launcher_key = false;
         cfg.set_appearance(appearance, DockThemeMode::Dark);
         assert!(!cfg.show_system_hud);
         assert!(!cfg.show_window_switcher);
+        assert!(!cfg.launcher_key);
 
         let restored = DockConfig::from_json_str(&cfg.to_json_pretty().unwrap()).unwrap();
         assert!(!restored.appearance().dock.show_system_hud);
         assert!(!restored.appearance().dock.show_window_switcher);
+        assert!(!restored.appearance().dock.launcher_key);
 
         // Legacy JSON missing both keys still resolves to enabled.
         let legacy = DockConfig::from_json_str(r#"{"version":7,"pinned":[]}"#).unwrap();
         assert!(legacy.appearance().dock.show_system_hud);
         assert!(legacy.appearance().dock.show_window_switcher);
+        assert!(legacy.appearance().dock.launcher_key);
     }
 
     #[test]

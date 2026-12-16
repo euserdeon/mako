@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -50,8 +52,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindowVisible, IsZoomed, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME,
+    IsIconic, IsWindowVisible, IsZoomed, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCWSTR, w};
 
@@ -67,9 +69,11 @@ use crate::wallpaper::current_desktop_bg_bgra;
 
 /// Hard VRAM cap for the cached window snapshots (~64 MB).
 const SNAPSHOT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Background non-minimized snapshots expire after 120 seconds (active foreground and minimized
-/// windows are never expired by TTL so minimize/maximize/close always have a crisp texture).
-const NON_MINIMIZED_TTL: Duration = Duration::from_secs(120);
+/// Background non-minimized snapshots expire after this long (active foreground and minimized
+/// windows are never expired by TTL so minimize/maximize/close always have a crisp texture). Long,
+/// as it is the window left behind for hours that has none to show in time when it comes forward:
+/// the cap above is what bounds them.
+const NON_MINIMIZED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone)]
 pub(crate) struct GpuTexture {
@@ -199,6 +203,8 @@ pub(crate) struct PendingWgcSession {
     pub(crate) started_at: Instant,
     /// The newest frame seen while waiting for a capture to settle.
     held: std::cell::RefCell<Option<Direct3D11CaptureFrame>>,
+    /// For a capture of the desktop: what DWM draws its windows for.
+    _host: Option<HostOnScreen>,
 }
 
 impl PendingWgcSession {
@@ -260,6 +266,7 @@ impl PendingWgcSession {
             ready,
             started_at: Instant::now(),
             held: std::cell::RefCell::new(None),
+            _host: None,
         })
     }
 
@@ -1261,6 +1268,35 @@ impl Drop for OwnedHostHwnd {
     }
 }
 
+/// Keeps the host on screen while a capture of the desktop runs. DWM attaches the windows to the
+/// shared visual as its host comes on screen: with one that never did the copy is bare wallpaper,
+/// and the windows and desktop icons behind an animation are gone while it runs. On screen all the
+/// time, DWM would compose the copy for the host too.
+struct HostOnScreen {
+    hwnd: HWND,
+    /// How many of these there are.
+    running: Rc<Cell<usize>>,
+}
+
+impl HostOnScreen {
+    fn new(hwnd: HWND, running: &Rc<Cell<usize>>) -> Self {
+        running.set(running.get() + 1);
+        // SAFETY: Shows this thread's own 1x1 window, off the screen, without activating it.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        Self { hwnd, running: Rc::clone(running) }
+    }
+}
+
+impl Drop for HostOnScreen {
+    fn drop(&mut self) {
+        self.running.set(self.running.get() - 1);
+        if self.running.get() == 0 {
+            // SAFETY: Hides this thread's own window. Harmless when it is gone.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        }
+    }
+}
+
 struct OwnedThumbnail(isize);
 impl Drop for OwnedThumbnail {
     fn drop(&mut self) {
@@ -1315,7 +1351,9 @@ pub(crate) struct BackdropCapturer {
     capture_root: ContainerVisual,
     direct_visual: Visual,
     thumb: OwnedThumbnail,
-    _host_hwnd: OwnedHostHwnd,
+    host_hwnd: OwnedHostHwnd,
+    /// What keeps the host on screen.
+    running: Rc<Cell<usize>>,
     wallpaper_compositor: WallpaperCompositor,
     wake: Arc<WakeEvent>,
     /// One for each display: they may differ, and do once cut to each display's size.
@@ -1402,7 +1440,8 @@ impl BackdropCapturer {
             capture_root,
             direct_visual,
             thumb,
-            _host_hwnd: host_hwnd,
+            host_hwnd,
+            running: Rc::default(),
             wallpaper_compositor,
             wake,
             wallpapers,
@@ -1497,11 +1536,16 @@ impl BackdropCapturer {
         };
         // SAFETY: Commits exclusion list to DWM before opening the one-shot WGC visual session.
         let _ = unsafe { self.dcomp_dev2.Commit() };
+        // After the list of windows is there: shown before it, the host gets none, then or later.
+        let host = HostOnScreen::new(self.host_hwnd.0, &self.running);
         if hr.is_err() {
             return None;
         }
 
-        PendingWgcSession::start_for_visual(winrt_device, &self.direct_visual, wake).ok()
+        let mut session =
+            PendingWgcSession::start_for_visual(winrt_device, &self.direct_visual, wake).ok()?;
+        session._host = Some(host);
+        Some(session)
     }
 
     /// Composites the 1-frame excluded-window visual over the monitor wallpaper in VRAM.
@@ -1887,5 +1931,106 @@ mod tests {
         cache.clear();
         assert!(cap.save_look(&device, &context, &mut cache));
         assert_eq!(cached(&cache), (moved, true), "as it was before it was minimized");
+    }
+
+    /// `cargo test -p platform-windows --lib what_an_animation_covers -- --ignored --nocapture`
+    #[test]
+    #[ignore = "shows a small window on the second display"]
+    fn what_an_animation_covers_the_screen_with_has_the_window_in_it() {
+        use crate::dcomp::DCompContext;
+        use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
+        use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, GetSysColor};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, WS_EX_TOPMOST,
+        };
+        let primary = crate::dpi::primary_monitor_metrics().screen_rect;
+        let Some(display) = display_rects().into_iter().find(|rect| *rect != primary) else {
+            return;
+        };
+        let pump = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                let mut msg = MSG::default();
+                // SAFETY: Standard message pump of this test's thread.
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let _ro = crate::dwm_capture::RoGuard::new().unwrap();
+        let _queue = crate::dwm_capture::DispatcherGuard::new().unwrap();
+        let (device, context) = DCompContext::create_hardware(None).unwrap();
+        let dxgi: IDXGIDevice = device.cast().unwrap();
+        let winrt = create_winrt_d3d_device(&dxgi).unwrap();
+        let wake = Arc::new(WakeEvent::new().unwrap());
+        let mut backdrop = BackdropCapturer::try_new(&device, &dxgi, Arc::clone(&wake)).unwrap();
+        // SAFETY: Plain read. The colour a bare `STATIC` window is filled with, as BGRA.
+        let face = unsafe { GetSysColor(COLOR_3DFACE) }.swap_bytes() >> 8 | 0xFF00_0000;
+        for left_out_of_peek in [false, true, false] {
+            // SAFETY: A window of a system class, shown without taking the focus.
+            let window = OwnedHostHwnd(unsafe {
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    display.x + 200,
+                    display.y + 150,
+                    160,
+                    100,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let value = windows::core::BOOL::from(left_out_of_peek);
+                DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, (&raw const value).cast(), 4).unwrap();
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                hwnd
+            });
+            pump(600);
+            let session = backdrop.start_capture(&winrt, display, &[], &wake).unwrap();
+            let end = Instant::now() + Duration::from_secs(2);
+            let frame = loop {
+                pump(20);
+                if let Some(frame) = session.take_settled_frame(Duration::from_millis(70)) {
+                    break frame;
+                }
+                assert!(Instant::now() < end, "no frame came");
+            };
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface().unwrap().cast().unwrap();
+            // SAFETY: The frame is copied to a texture of this test's own and read.
+            let (pixel, covered, size) = unsafe {
+                let desktop: ID3D11Texture2D = access.GetInterface().unwrap();
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                desktop.GetDesc(&raw mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                let mut copy = None;
+                device.CreateTexture2D(&desc, None, Some(&mut copy)).unwrap();
+                let copy = copy.unwrap();
+                context.CopyResource(&copy, &desktop);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                let at = |x: u32, y: u32| {
+                    mapped.pData.cast::<u8>().add((y * mapped.RowPitch + x * 4) as usize).cast::<u32>().read_unaligned()
+                };
+                let covered = (0..desc.Height).step_by(20).flat_map(|y| (0..desc.Width).step_by(20).map(move |x| (x, y)))
+                    .filter(|&(x, y)| at(x, y) >> 24 != 0).count();
+                let pixel = at(280, 200);
+                context.Unmap(&copy, 0);
+                (pixel, covered, (desc.Width, desc.Height))
+            };
+            eprintln!("desktop: left out of peek: {left_out_of_peek}, middle of the window: {pixel:08x}, {covered} covered of {size:?}");
+            // What Mako takes its own menus out of the glass with.
+            assert_eq!(pixel == face, !left_out_of_peek, "{pixel:08x}, with another window behind maybe");
+            drop((session, window));
+            // SAFETY: Plain read of the capturer's own window.
+            assert!(!unsafe { IsWindowVisible(backdrop.host_hwnd.0) }.as_bool(), "nothing is left to compose");
+        }
     }
 }

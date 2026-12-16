@@ -57,7 +57,7 @@ use shell_ui::RectF;
 
 #[path = "menu_glass_gpu.rs"]
 pub(crate) mod gpu;
-use gpu::{MenuMaterial, MenuShader};
+use gpu::{GlassText, MenuMaterial, MenuShader};
 
 /// Outcome of a top-bar Liquid Glass popup menu supporting horizontal menu scrubbing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +86,11 @@ pub(crate) const WM_APP_DISMISS_POPUP: u32 = 0x8000 + 47;
 /// Call this just before hiding a popup whose caller hands the foreground back itself
 /// (`GlassBackdropContext::hands_back_foreground`): it parks the foreground on a hidden window of
 /// this thread, which the next popup then takes over, or the caller gives back to the app.
+/// A popup that closes because an app was brought forward leaves that app there.
 pub(crate) fn park_foreground_for_next_popup() {
+    if !crate::tracker::Front::now().can_be_parked() {
+        return;
+    }
     thread_local! {
         static KEEPER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     }
@@ -480,6 +484,8 @@ struct GlassMenuRuntime {
     backdrop_pending: bool,
     glass_mask: Vec<u32>,
     palette: MenuPalette,
+    /// Its labels: as the theme has them, or as what is behind clear glass asks.
+    text: GlassText,
     theme: DockTheme,
     dock_origin_x: f32,
     dock_lip_y: f32,
@@ -528,6 +534,9 @@ struct GlassMenuRuntime {
     nav_horizontal: Option<i32>,
     done: Arc<AtomicBool>,
 }
+/// The longest a menu waits, before it is shown, for what is behind it: a display's worth of frames
+/// at most, where the capture starts with it.
+const FIRST_BACKDROP: Duration = Duration::from_millis(60);
 const SUBMENU_HOVER_OPEN_DELAY: Duration = Duration::from_millis(110);
 const SUBMENU_GRACE_CLOSE_DELAY: Duration = Duration::from_millis(145);
 
@@ -535,17 +544,20 @@ impl GlassMenuRuntime {
     fn update_theme(&mut self, theme: &DockTheme) {
         self.theme = theme.clone();
         self.palette = MenuPalette::for_dock_theme(theme);
+        self.text = gpu::GlassText { busy: self.text.busy, ..gpu::GlassText::of_theme(theme) };
         self.base_glass.clear();
         self.overlay_dirty = true;
         self.animating = true;
         if let MenuPresenter::Live { backdrop, .. } = &mut self.presenter {
             let blur = menu_backdrop_blur(theme, self.liquid_droplet, self.scale);
+            let tint = if self.liquid_droplet { self.palette.tint } else { plain_menu_tint(theme) };
+            let (tint, tone_curve) = self.palette.plain(theme, tint);
             let _ = backdrop.set_menu_theme(
                 theme.mode,
-                self.palette.tint,
+                tint,
                 blur,
                 theme.glass.saturation_boost,
-                self.palette.tone_curve,
+                tone_curve,
             );
         }
         if let Some(child) = &mut self.active_submenu {
@@ -919,6 +931,18 @@ impl GlassMenuRuntime {
     /// Updates the optical silhouette, selection and premultiplied foreground.
     fn render_and_present(&mut self, vsync: bool) -> bool {
         self.backdrop_pending = false;
+        if let MenuPresenter::Shader { shader, .. } = &mut self.presenter {
+            let half = [self.capsule_w * 0.5, self.capsule_h * 0.5];
+            let area = [self.capsule_x + half[0], self.capsule_y + half[1], half[0], half[1]];
+            let text = shader.text_over(area, &self.theme);
+            let was = std::mem::replace(&mut self.text, text);
+            if was.shade != text.shade {
+                self.palette.set_light_text(text.shade);
+                self.base_glass.clear();
+                self.overlay_dirty = true;
+            }
+        }
+        let follows = self.text.moving && !self.closing;
         let w = self.window_rect.width as usize;
         let h = self.window_rect.height as usize;
         let base_bottom = self.capsule_y + self.capsule_h;
@@ -1025,8 +1049,9 @@ impl GlassMenuRuntime {
                     self.scale,
                     &self.theme,
                     &self.palette,
-                );
-                return matches!(shader.present(None, material, vsync), Ok(false));
+                )
+                .with_text(self.text, &self.theme);
+                return matches!(shader.present(None, material, vsync), Ok(false)) || follows;
             }
         }
 
@@ -1270,7 +1295,7 @@ impl GlassMenuRuntime {
                                 live_sc_x,
                                 ty,
                                 fg_col,
-                                (0.58 + 0.32 * white_t) * row_alpha,
+                                (0.68 + 0.22 * white_t) * row_alpha,
                                 clip_to_glass,
                             );
                         }
@@ -1377,9 +1402,10 @@ impl GlassMenuRuntime {
                     self.scale,
                     &self.theme,
                     &self.palette,
-                );
+                )
+                .with_text(self.text, &self.theme);
                 let slice = upload_overlay.then_some(pixels.as_slice());
-                return matches!(shader.present(slice, material, vsync), Ok(false));
+                return matches!(shader.present(slice, material, vsync), Ok(false)) || follows;
             }
             MenuPresenter::Live { backdrop, pixels } => {
                 if !self.liquid_droplet {
@@ -1449,6 +1475,11 @@ impl GlassMenuRuntime {
         {
             // Draw outside the window procedure. If the crop is busy, reuse the animation wake.
             self.animating = matches!(shader.present_backdrop(), Ok(false));
+            // What it blurs, and its labels, follow what came: played as any other motion of its.
+            let half = [self.capsule_w * 0.5, self.capsule_h * 0.5];
+            let area = [self.capsule_x + half[0], self.capsule_y + half[1], half[0], half[1]];
+            let text = shader.text_over(area, &self.theme);
+            self.animating |= text.moving || text.light != self.text.light;
         }
     }
 }
@@ -1802,11 +1833,7 @@ fn build_menu_runtime(
         let prefer_host_backdrop = !liquid_droplet && capture_source.is_none();
         if prefer_host_backdrop {
             let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
-            let menu_tint = if theme.mode.is_dark() {
-                [0.105, 0.112, 0.132, 0.48]
-            } else {
-                [0.97, 0.982, 0.996, 0.58]
-            };
+            let (menu_tint, tone_curve) = palette.plain(theme, plain_menu_tint(theme));
             if let Ok(backdrop) = ctx.dxgi_device().and_then(|dxgi| {
                 HostBackdrop::new_menu(
                     hwnd,
@@ -1814,9 +1841,9 @@ fn build_menu_runtime(
                     &dxgi,
                     theme.mode,
                     menu_tint,
-                    5.0,
+                    menu_backdrop_blur(theme, false, scale),
                     theme.glass.saturation_boost,
-                    palette.tone_curve,
+                    tone_curve,
                 )
             }) {
                 let presenter = MenuPresenter::Live {
@@ -1851,8 +1878,11 @@ fn build_menu_runtime(
             hwnd.0
         ));
         if excluded
-            && let Ok(shader) = MenuShader::new(ctx, hwnd, window_rect, capture_source)
+            && let Ok(mut shader) = MenuShader::new(ctx, hwnd, window_rect, capture_source)
         {
+            if capture_source.is_some_and(CaptureSource::rests_unused) {
+                shader.wait_for_backdrop(FIRST_BACKDROP);
+            }
             let waitable = shader.waitable_handle();
             let presenter = MenuPresenter::Shader {
                 shader: Box::new(shader),
@@ -1861,16 +1891,17 @@ fn build_menu_runtime(
             return Some((hwnd, presenter, waitable));
         }
         let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+        let (plain_tint, plain_curve) = palette.plain(theme, palette.tint);
         if let Ok(backdrop) = ctx.dxgi_device().and_then(|dxgi| {
             HostBackdrop::new_menu(
                 hwnd,
                 window_rect,
                 &dxgi,
                 theme.mode,
-                palette.tint,
+                plain_tint,
                 menu_backdrop_blur(theme, liquid_droplet, scale),
                 theme.glass.saturation_boost,
-                palette.tone_curve,
+                plain_curve,
             )
         }) {
             let presenter = MenuPresenter::Live {
@@ -1941,6 +1972,7 @@ fn build_menu_runtime(
             vec![0; frame_pixels]
         },
         palette,
+        text: GlassText::of_theme(theme),
         theme: theme.clone(),
         dock_origin_x,
         dock_lip_y,
@@ -2068,6 +2100,15 @@ pub fn show_glass_menu_with_scrub(
         scrub_current,
         None,
     )
+}
+
+/// The tint of a menu on the system's blur (Finder's), at the theme's own tone.
+fn plain_menu_tint(theme: &DockTheme) -> [f32; 4] {
+    if theme.mode.is_dark() {
+        [0.105, 0.112, 0.132, 0.48]
+    } else {
+        [0.97, 0.982, 0.996, 0.58]
+    }
 }
 
 fn menu_backdrop_blur(theme: &DockTheme, droplet: bool, scale: f32) -> f32 {
@@ -3462,6 +3503,27 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
 }
 
+/// A gear of eight teeth around a wide hole, about as heavy as the other icons' strokes. Its
+/// outline alone would have the teeth run together at the size of a menu's icons.
+fn gear_distance(x: f32, y: f32, r: f32) -> f32 {
+    const HALF_TOOTH: f32 = std::f32::consts::PI / 8.0;
+    const ROOT: f32 = 0.74;
+    const TIP: f32 = 1.08;
+    const HOLE: f32 = 0.44;
+    // Where a tooth's flank starts and ends, from its middle (0) to the gap's (1).
+    const FLANK: (f32, f32) = (0.30, 0.70);
+
+    let rad = (x * x + y * y).sqrt();
+    let turn = (y.atan2(x) + HALF_TOOTH).rem_euclid(2.0 * HALF_TOOTH) - HALF_TOOTH;
+    let width = FLANK.1 - FLANK.0;
+    let t = ((turn.abs() / HALF_TOOTH - FLANK.0) / width).clamp(0.0, 1.0);
+    let edge = r * (TIP - (TIP - ROOT) * t * t * (3.0 - 2.0 * t));
+    // How steeply the edge falls there: across a flank it is nearer than along the radius.
+    let slope = r * (TIP - ROOT) * 6.0 * t * (1.0 - t) / (width * HALF_TOOTH);
+    let outer = (rad - edge) / (1.0 + (slope / rad.max(1e-3)).powi(2)).sqrt();
+    outer.max(r * HOLE - rad)
+}
+
 /// Pre-rasterizes an SF-Symbol-style vector icon ONCE into a tiny `u8` alpha mask (~324 bytes)
 /// so 120 Hz liquid morph & hover frames blit icons in ~0.004 ms with zero per-frame SDF work!
 fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
@@ -3672,17 +3734,7 @@ fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
                     let v = dist_to_segment(lx, ly, 0.0, -r * 0.62, 0.0, r * 0.62) - stroke;
                     h.min(v)
                 }
-                GlassMenuIcon::Settings => {
-                    let outer = ((lx * lx + ly * ly).sqrt() - r * 0.72).abs() - stroke;
-                    let inner = ((lx * lx + ly * ly).sqrt() - r * 0.28).abs() - stroke;
-                    let tooth_v = dist_to_segment(lx, ly, 0.0, -r * 0.92, 0.0, -r * 0.72)
-                        .min(dist_to_segment(lx, ly, 0.0, r * 0.72, 0.0, r * 0.92))
-                        - stroke;
-                    let tooth_h = dist_to_segment(lx, ly, -r * 0.92, 0.0, -r * 0.72, 0.0)
-                        .min(dist_to_segment(lx, ly, r * 0.72, 0.0, r * 0.92, 0.0))
-                        - stroke;
-                    outer.min(inner).min(tooth_v).min(tooth_h)
-                }
+                GlassMenuIcon::Settings => gear_distance(lx, ly, r),
                 GlassMenuIcon::ForceQuit => {
                     let ring = ((lx * lx + ly * ly).sqrt() - r * 0.82).abs() - stroke;
                     let bar = dist_to_segment(lx, ly, 0.0, -r * 0.44, 0.0, r * 0.14) - stroke;
@@ -4046,9 +4098,82 @@ fn blit_text_mask(
 }
 
 #[cfg(test)]
+pub(crate) use tests::menu_picture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::menu_styler::SELECTION_BLUE;
+
+    /// A context menu at rest over `desktop`, with one row chosen, drawn offscreen to look at.
+    pub(crate) fn menu_picture(
+        gpu: &gpu::tests::HeadlessMenuGpu,
+        theme: &DockTheme,
+        desktop: &dyn Fn((u32, u32)) -> Vec<u32>,
+    ) -> ((u32, u32), Vec<u32>) {
+        let size = (340u32, 330u32);
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let desktop = desktop(size);
+        let (radius, inset, pill_radius) = concentric_menu_radii(1.0);
+        let area = [50.0, 36.0, 240.0, 9.0 * MENU_ITEM_HEIGHT_DIPS + 2.0 * inset];
+        let (ink, behind) =
+            crate::launcher::snapshots::behind_in(&desktop, size, area, theme, crate::glass_ink::MENU);
+        let center = Vec2::new(area[0] + area[2] * 0.5, area[1] + area[3] * 0.5);
+        let body = GlassShape::rounded(center, Vec2::new(area[2] * 0.5, area[3] * 0.5), radius, 4.0);
+        let chosen = 2;
+        let row_y = |row: usize| area[1] + inset + row as f32 * MENU_ITEM_HEIGHT_DIPS;
+        let mut over = vec![0u32; w * h];
+        let font = OwnedFont::create_ui_font(13).unwrap();
+        for (row, letters) in [9, 14, 7, 12, 17, 8, 11, 15, 6].into_iter().enumerate() {
+            let name = "Abrir pasta nova no Mako".chars().take(letters).collect::<String>();
+            let label = rasterize_label(&font, &name, MENU_ITEM_HEIGHT_DIPS as i32).unwrap();
+            let shade = if ink.light_text || row == chosen { 1.0 } else { 0.08 };
+            let color = ColorRgb { r: shade, g: shade, b: shade };
+            blit_text_mask(&mut over, w, h, &label, 72, row_y(row) as usize, color, 0.95, None);
+        }
+        let hover = [
+            center.x,
+            row_y(chosen) + MENU_ITEM_HEIGHT_DIPS * 0.5,
+            area[2] * 0.5 - inset,
+            MENU_ITEM_HEIGHT_DIPS * 0.5,
+        ];
+        let shade = f32::from(u8::from(ink.light_text));
+        let text = gpu::GlassText { light: ink.light_text, shade, busy: behind.busy(), moving: false };
+        let material = MenuMaterial::new(
+            body,
+            [0.0; 4],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0; 4],
+            hover,
+            [pill_radius, 1.0],
+            1.0,
+            theme,
+            &MenuPalette::for_dock_theme(theme),
+        )
+        .with_text(text, theme);
+        let glass = gpu.render(size, &desktop, &over, material).unwrap();
+        (size, crate::launcher::snapshots::over(&desktop, &glass))
+    }
+
+    #[test]
+    fn the_settings_icon_is_a_gear_at_every_scale() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let r = 6.1 * scale;
+            let mask = rasterize_icon_mask(GlassMenuIcon::Settings, r);
+            let side = mask.width;
+            let at = |x: usize, y: usize| mask.alpha[y * side + x];
+            assert!(at(side / 2, side / 2) < 40, "its middle is a hole at {scale}");
+            let cut = (0..side).any(|i| at(i, 0).max(at(0, i)).max(at(i, side - 1)).max(at(side - 1, i)) > 0);
+            assert!(!cut, "no tooth is cut at {scale}");
+            // Around the middle of the teeth, it goes in and out of one eight times.
+            let inside = |step: usize| {
+                let angle = (step as f32 + 0.5) / 720.0 * std::f32::consts::TAU;
+                gear_distance(angle.cos() * r * 0.91, angle.sin() * r * 0.91, r) < 0.0
+            };
+            let teeth = (0..720).filter(|&step| inside(step) && !inside((step + 1) % 720)).count();
+            assert_eq!(teeth, 8);
+        }
+    }
 
     #[test]
     fn selection_blends_blue_and_respects_the_morph_mask() {

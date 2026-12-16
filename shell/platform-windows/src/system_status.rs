@@ -10,10 +10,14 @@
 //! - System info, power actions, clipboard copy, and Spotlight search index
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -94,18 +98,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
-    KNOWN_FOLDER_FLAG, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteW,
+    KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
+    SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
     WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::{BOOL, GUID, Interface, PCWSTR, w};
 
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
+use crate::foreign_window::{Ask, ask_window, bring_window_forward_now};
+use crate::probe_dwm_visual::capture_log;
 use crate::tracker::to_wide_null;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1018,6 +1024,37 @@ mod brightness_tests {
         );
     }
 
+    /// The title comes first, with the old cover, and the new one some time after it.
+    #[test]
+    fn a_new_track_waits_for_its_own_cover() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let decode = |bytes: &[u8]| Some(IconBitmap::new(1, 1, vec![u32::from(bytes[0])]));
+        let shade = |art: Option<IconBitmap>| art.map(|art| art.bgra_premul[0]);
+        let mut keeper = CoverKeeper(None);
+        assert_eq!(shade(keeper.cover_of("a", 1, at(0), || Some(vec![7]), decode)), Some(7));
+        assert_eq!(keeper.ask_again_in(at(0)), None, "its own");
+        let unread = || -> Option<Vec<u8>> { panic!("read again for nothing") };
+        assert_eq!(shade(keeper.cover_of("a", 1, at(50), unread, decode)), Some(7));
+
+        // The next song: still the last one's cover, so it is asked for again, and then comes.
+        assert_eq!(shade(keeper.cover_of("b", 2, at(9000), || Some(vec![7]), decode)), Some(7));
+        assert!(keeper.ask_again_in(at(9000)).is_some());
+        assert_eq!(shade(keeper.cover_of("b", 2, at(9250), || Some(vec![8]), decode)), Some(8));
+        assert_eq!(keeper.ask_again_in(at(9250)), None);
+        // One that comes later still, said so by the player.
+        assert_eq!(shade(keeper.cover_of("b", 3, at(9900), || Some(vec![9]), decode)), Some(9));
+
+        // The same album: the same cover, which is its own once it has not changed for a while.
+        assert_eq!(shade(keeper.cover_of("c", 4, at(20_000), || Some(vec![9]), decode)), Some(9));
+        assert!(keeper.ask_again_in(at(21_000)).is_some());
+        assert_eq!(keeper.ask_again_in(at(24_000)), None);
+
+        // One without any: the last one's goes.
+        assert_eq!(shade(keeper.cover_of("d", 5, at(30_000), || None, decode)), Some(9));
+        assert_eq!(shade(keeper.cover_of("d", 5, at(30_900), || None, decode)), None);
+    }
+
     #[test]
     fn a_large_cover_is_scaled_to_the_requested_side() {
         let art = square_cover(
@@ -1064,8 +1101,98 @@ const MEDIA_ART_PX: u32 = 160;
 /// After a play/pause or skip, re-read once this soon in case a legacy player omits SMTC events.
 const MEDIA_SETTLE: Duration = Duration::from_millis(280);
 
-/// The last track's cover, so it is decoded once per track rather than on every read.
-static MEDIA_ART_CACHE: Mutex<Option<(String, IconBitmap)>> = Mutex::new(None);
+/// The cover of what plays, decoded once rather than on every read.
+static MEDIA_COVER: Mutex<CoverKeeper> = Mutex::new(CoverKeeper(None));
+/// Goes up whenever a player says what it plays changed, its cover perhaps.
+static MEDIA_NEWS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a new track's cover may take to come: until then it is asked for again now and then.
+const COVER_DUE: Duration = Duration::from_secs(4);
+/// How long the one before stays up meanwhile, when there is none at all.
+const COVER_HOLD: Duration = Duration::from_millis(700);
+
+/// Keeps the cover of what plays. Players tell the new title first and the new cover some time
+/// after it, and answer with the old one in between: what they answer for a new track is only its
+/// own once it is another picture than the last, or once that has not changed for long enough (the
+/// next song of the same album).
+struct CoverKeeper(Option<KeptCover>);
+
+struct KeptCover {
+    track: String,
+    since: Instant,
+    /// `MEDIA_NEWS` when it was last read.
+    news: u64,
+    /// What was read last, and for the track before (`0`: nothing).
+    read: u64,
+    before: u64,
+    art: Option<IconBitmap>,
+}
+
+impl KeptCover {
+    fn is_settled(&self, now: Instant) -> bool {
+        now.duration_since(self.since) >= COVER_DUE
+            || (self.art.is_some() && self.read != self.before)
+    }
+}
+
+impl CoverKeeper {
+    /// The cover of `track`, read again unless what is kept is known to be its own.
+    fn cover_of(
+        &mut self,
+        track: &str,
+        news: u64,
+        now: Instant,
+        read: impl FnOnce() -> Option<Vec<u8>>,
+        decode: impl FnOnce(&[u8]) -> Option<IconBitmap>,
+    ) -> Option<IconBitmap> {
+        let same = self.0.as_ref().is_some_and(|kept| kept.track == track);
+        if !same {
+            let last = self.0.take();
+            let read = last.as_ref().map_or(0, |last| last.read);
+            self.0 = Some(KeptCover {
+                track: track.to_owned(),
+                since: now,
+                news,
+                read,
+                before: read,
+                art: last.and_then(|last| last.art),
+            });
+        }
+        let kept = self.0.as_mut()?;
+        if same && kept.news == news && kept.is_settled(now) {
+            return kept.art.clone();
+        }
+        kept.news = news;
+        match read() {
+            Some(bytes) => {
+                let mut hasher = DefaultHasher::new();
+                bytes.hash(&mut hasher);
+                let mark = hasher.finish().max(1);
+                if (mark != kept.read || kept.art.is_none())
+                    && let Some(art) = decode(&bytes)
+                {
+                    (kept.art, kept.read) = (Some(art), mark);
+                }
+            }
+            None if now.duration_since(kept.since) >= COVER_HOLD => {
+                (kept.art, kept.read) = (None, 0);
+            }
+            None => {}
+        }
+        kept.art.clone()
+    }
+
+    /// When to ask for the cover again, while what is kept may still be the last track's.
+    fn ask_again_in(&self, now: Instant) -> Option<Duration> {
+        let kept = self.0.as_ref().filter(|kept| !kept.is_settled(now))?;
+        let early = now.duration_since(kept.since) < Duration::from_secs(1);
+        Some(Duration::from_millis(if early { 250 } else { 1000 }))
+    }
+}
+
+fn media_cover_keeper() -> std::sync::MutexGuard<'static, CoverKeeper> {
+    MEDIA_COVER.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn media_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
@@ -1139,28 +1266,25 @@ fn query_media_with(mgr: &GlobalSystemMediaTransportControlsSessionManager) -> M
     }
 }
 
-/// The track's cover art as a square, premultiplied bitmap; the cached one while the track
-/// is the same. A player that has not published its art yet is asked again next time.
+/// The track's cover art as a square, premultiplied bitmap (`CoverKeeper`).
 fn media_cover(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
     track: &str,
 ) -> Option<IconBitmap> {
-    let mut cache = MEDIA_ART_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some((key, art)) = cache.as_ref()
-        && key == track
-    {
-        return Some(art.clone());
-    }
-    let art = read_media_cover(props)?;
-    *cache = Some((track.to_owned(), art.clone()));
-    Some(art)
+    let news = MEDIA_NEWS.load(Ordering::Acquire);
+    media_cover_keeper().cover_of(
+        track,
+        news,
+        Instant::now(),
+        || read_media_cover(props),
+        decode_media_cover,
+    )
 }
 
+/// The cover as the player gives it: an encoded picture.
 fn read_media_cover(
     props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
-) -> Option<IconBitmap> {
+) -> Option<Vec<u8>> {
     let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
     let size = u32::try_from(stream.Size().ok()?).ok()?;
     if size == 0 || size > 16 * 1024 * 1024 {
@@ -1170,11 +1294,15 @@ fn read_media_cover(
     let loaded = reader.LoadAsync(size).ok()?.join().ok()?;
     let mut encoded = vec![0u8; loaded as usize];
     reader.ReadBytes(&mut encoded).ok()?;
+    Some(encoded)
+}
+
+fn decode_media_cover(encoded: &[u8]) -> Option<IconBitmap> {
     // WIC needs COM on this thread; harmless when it is already initialised.
     // SAFETY: A thread without COM keeps it for its lifetime; one already set up is unchanged.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let fitted =
-        crate::finder_fs::decode_wic_bytes_scaled(&encoded, MEDIA_ART_PX * 2, MEDIA_ART_PX * 2)
+        crate::finder_fs::decode_wic_bytes_scaled(encoded, MEDIA_ART_PX * 2, MEDIA_ART_PX * 2)
             .ok()?;
     Some(square_cover(&fitted, MEDIA_ART_PX))
 }
@@ -1381,6 +1509,7 @@ impl SmtcSessionSubs {
                     GlobalSystemMediaTransportControlsSession,
                     MediaPropertiesChangedEventArgs,
                 >::new(move |_, _| {
+                    MEDIA_NEWS.fetch_add(1, Ordering::AcqRel);
                     let (lock, cv) = &*s1;
                     lock.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
                     cv.notify_one();
@@ -1458,6 +1587,12 @@ fn media_watch_loop(shared: &Arc<(Mutex<MediaWatch>, Condvar)>, mut shown: Media
                 session_subs.refresh(&sub.mgr, shared);
             }
             let now = query_media_with(&sub.mgr);
+            if now.active
+                && let Some(wait) = media_cover_keeper().ask_again_in(Instant::now())
+            {
+                let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                watch.settle_at.get_or_insert(Instant::now() + wait);
+            }
             if now != shown {
                 shown = now.clone();
                 let mut watch = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1553,10 +1688,12 @@ pub struct MonitorWindowContext {
     pub has_focused_window: bool,
 }
 
-/// The window classes of Windows' own desktop and taskbars, which are no app's window.
-const DESKTOP_SHELL_CLASSES: [&str; 7] = [
+/// The window classes of the desktop (Windows' own and Mako's) and of the taskbars, which are
+/// no app's window.
+const DESKTOP_SHELL_CLASSES: [&str; 8] = [
     "Progman",
     "WorkerW",
+    "MakoDesktopWindow",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
     "Windows.UI.Core.CoreWindow",
@@ -1696,53 +1833,104 @@ pub fn probe_monitors_window_context(
     out
 }
 
-/// Resolves the currently active application shown in the top menu bar, remembering the last
-/// non-Mako window when Mako's own menu bar or popup temporarily receives interaction.
-pub fn resolve_active_app(
+/// Whether the desktop itself is what has the focus.
+fn desktop_is_focused() -> bool {
+    // SAFETY: Read-only queries of the foreground window, into a stack buffer.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class).max(0) as usize;
+        matches!(
+            String::from_utf16_lossy(&class[..len]).as_str(),
+            "Progman" | "WorkerW" | "MakoDesktopWindow"
+        )
+    }
+}
+
+/// The window in front for each bar, told from the windows open on its display, front to back:
+/// the one with the focus, else the one that had it there last (the focus is on another display
+/// or on Mako's own menus), else the frontmost. `None` where the display shows the desktop.
+fn front_windows(
+    open: &[(WindowId, bool, usize)],
+    desktop: Option<usize>,
+    last: &[Option<WindowId>],
+) -> Vec<Option<WindowId>> {
+    last.iter()
+        .enumerate()
+        .map(|(bar, last)| {
+            if desktop == Some(bar) {
+                return None;
+            }
+            let here = || open.iter().filter(move |(_, _, on)| *on == bar);
+            here()
+                .find(|(_, focused, _)| *focused)
+                .or_else(|| here().find(|(id, _, _)| Some(*id) == *last))
+                .or_else(|| here().next())
+                .map(|(id, _, _)| *id)
+        })
+        .collect()
+}
+
+/// The bar a display's windows belong to: its own, or the primary one for a display without.
+fn bar_of_display(monitors: &[MonitorEntry], hmon_raw: isize) -> usize {
+    monitors
+        .iter()
+        .position(|monitor| monitor.hmon_raw == hmon_raw)
+        .or_else(|| monitors.iter().position(|monitor| monitor.is_primary))
+        .unwrap_or(0)
+}
+
+/// The app each menu bar shows: the one in front on its own display. `monitors` are the bars'
+/// displays, `last` the window each showed last, and `desktop_on` the display the desktop got
+/// the focus on (`None` while it does not have it).
+pub fn resolve_active_apps(
     windows: &[WindowInfo],
-    last_known_hwnd: Option<WindowId>,
+    monitors: &[MonitorEntry],
+    last: &[Option<WindowId>],
+    desktop_on: &mut Option<isize>,
     shell_pid: u32,
-) -> ActiveAppInfo {
+) -> Vec<(Option<WindowId>, ActiveAppInfo)> {
     let eligible: Vec<&WindowInfo> = windows
         .iter()
         .filter(|w| should_show_in_dock(w, shell_pid))
         .collect();
-
-    // Check if desktop (`Progman` / `WorkerW`) is explicitly foreground right now.
-    let fg = unsafe { GetForegroundWindow() };
-    let mut fg_is_shell_or_own = false;
-    if !fg.is_invalid() {
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
-        if pid == shell_pid {
-            fg_is_shell_or_own = true;
-        } else {
-            let mut cls_buf = [0u16; 64];
-            let len = unsafe { GetClassNameW(fg, &mut cls_buf) }.max(0) as usize;
-            let cls = String::from_utf16_lossy(&cls_buf[..len]);
-            if matches!(cls.as_str(), "Progman" | "WorkerW") {
-                return build_finder_active_info(&eligible);
-            }
-        }
-    }
-
-    // Prefer currently focused eligible window; if our own shell is focused, retain `last_known_hwnd`.
-    let focused_win = eligible
-        .iter()
-        .copied()
-        .find(|w| w.is_focused)
-        .or_else(|| {
-            if fg_is_shell_or_own {
-                last_known_hwnd.and_then(|id| eligible.iter().copied().find(|w| w.id == id))
-            } else {
-                None
-            }
-        });
-
-    let Some(win) = focused_win else {
-        return build_finder_active_info(&eligible);
+    // SAFETY: Plain lookups; a window that is gone gives the nearest display.
+    let display_of = |id: WindowId| unsafe {
+        MonitorFromWindow(HWND(id.0 as usize as *mut c_void), MONITOR_DEFAULTTONEAREST).0 as isize
     };
+    let open: Vec<(WindowId, bool, usize)> = eligible
+        .iter()
+        .filter(|w| !w.is_minimized)
+        .map(|w| (w.id, w.is_focused, bar_of_display(monitors, display_of(w.id))))
+        .collect();
+    if desktop_is_focused() {
+        // The desktop is one window across the displays: the one it was clicked on tells.
+        if desktop_on.is_none() {
+            let pointed = crate::dpi::pointer_monitor(monitors);
+            *desktop_on = Some(pointed.map_or(0, |monitor| monitor.hmon_raw));
+        }
+    } else {
+        *desktop_on = None;
+    }
+    let desktop = desktop_on.map(|hmon| bar_of_display(monitors, hmon));
+    front_windows(&open, desktop, last)
+        .into_iter()
+        .map(|front| {
+            let info = front
+                .and_then(|id| eligible.iter().find(|w| w.id == id))
+                .map_or_else(
+                    || build_finder_active_info(&eligible),
+                    |win| build_active_info(win, &eligible),
+                );
+            (front, info)
+        })
+        .collect()
+}
 
+fn build_active_info(win: &WindowInfo, eligible: &[&WindowInfo]) -> ActiveAppInfo {
     let app_id = if !win.app_id.trim().is_empty() {
         win.app_id.to_ascii_lowercase()
     } else {
@@ -1828,28 +2016,21 @@ fn hwnd_from_id(id: WindowId) -> Option<HWND> {
 }
 
 pub fn focus_window_id(id: WindowId) {
-    if let Some(h) = hwnd_from_id(id) {
-        if unsafe { IsIconic(h) }.as_bool() {
-            let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
-        }
-        let _ = unsafe { SetForegroundWindow(h) };
-    }
+    bring_window_forward_now(id);
 }
 
 pub fn minimize_window_id(id: WindowId) {
-    if let Some(h) = hwnd_from_id(id) {
-        let _ = unsafe { ShowWindowAsync(h, SW_MINIMIZE) };
-    }
+    let _ = ask_window(id, Ask::Minimize);
 }
 
 pub fn toggle_maximize_window_id(id: WindowId) {
     if let Some(h) = hwnd_from_id(id) {
-        let cmd = if unsafe { IsZoomed(h) }.as_bool() {
-            SW_RESTORE
+        let what = if unsafe { IsZoomed(h) }.as_bool() {
+            Ask::Restore
         } else {
-            SW_MAXIMIZE
+            Ask::Maximize
         };
-        let _ = unsafe { ShowWindowAsync(h, cmd) };
+        let _ = ask_window(id, what);
         let _ = unsafe { SetForegroundWindow(h) };
     }
 }
@@ -1881,10 +2062,8 @@ pub fn show_all_windows(windows: &[WindowInfo], shell_pid: u32) {
         if !should_show_in_dock(w, shell_pid) {
             continue;
         }
-        if w.is_minimized
-            && let Some(h) = hwnd_from_id(w.id)
-        {
-            let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
+        if w.is_minimized {
+            let _ = ask_window(w.id, Ask::Restore);
         }
     }
 }
@@ -1897,9 +2076,7 @@ pub fn bring_app_windows_to_front(ids: &[WindowId]) {
 
 pub fn quit_app_windows(ids: &[WindowId]) {
     for &id in ids {
-        if let Some(h) = hwnd_from_id(id) {
-            let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
+        let _ = ask_window(id, Ask::Close);
     }
 }
 
@@ -1937,7 +2114,7 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
         .unwrap_or_else(|| ScreenRect::new(0, 28, 1920, 1052));
 
     if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
-        let _ = unsafe { ShowWindowAsync(h, SW_RESTORE) };
+        let _ = ask_window(id, Ask::Restore);
     }
 
     let (x, y, w, hh) = match mode {
@@ -1949,7 +2126,7 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
             (wa.x + (wa.width - cw) / 2, wa.y + (wa.height - ch) / 2, cw, ch)
         }
     };
-    let _ = unsafe {
+    let placed = unsafe {
         SetWindowPos(
             h,
             None,
@@ -1960,6 +2137,10 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
+    if let Err(err) = placed {
+        // An app that runs as administrator: only it can move its windows.
+        capture_log(&format!("window hwnd={:#x} {mode:?}: not moved: {err}", id.0));
+    }
     let _ = unsafe { SetForegroundWindow(h) };
 }
 
@@ -2042,6 +2223,7 @@ impl WindowTopSettleAnimator {
                 cls.as_str(),
                 "Progman"
                     | "WorkerW"
+                    | "MakoDesktopWindow"
                     | "Shell_TrayWnd"
                     | "Shell_SecondaryTrayWnd"
                     | "Windows.UI.Core.CoreWindow"
@@ -2423,7 +2605,8 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
         let recent_dir = PathBuf::from(ad).join(r"Microsoft\Windows\Recent");
         if let Ok(entries) = std::fs::read_dir(&recent_dir) {
             let mut recent_files: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
-            for entry in entries.flatten().take(120) {
+            // All of them: the folder lists them by name, and the newest are wanted.
+            for entry in entries.flatten() {
                 let path = entry.path();
                 if path
                     .extension()
@@ -2439,7 +2622,10 @@ pub fn build_spotlight_catalog(pinned: &[PinnedApp], lang: Language) -> Vec<Spot
                 }
             }
             recent_files.sort_by_key(|b| std::cmp::Reverse(b.0));
-            for (_, name, path) in recent_files.into_iter().take(36) {
+            let files = recent_files
+                .into_iter()
+                .filter(|(_, _, path)| leads_to_a_file(path));
+            for (_, name, path) in files.take(36) {
                 items.push(SpotlightItem {
                     kind: SpotlightItemKind::RecentFile,
                     title: name,
@@ -2530,6 +2716,8 @@ fn collect_apps_folder_entries(
             .next()
             .unwrap_or(aumid_trimmed)
             .to_ascii_lowercase();
+        // Listed already or not: its counts of use are kept under this id.
+        crate::launcher::usage::app_is_named(aumid_trimmed, trimmed);
         if seen_targets.contains(&target_key) || !seen_titles.insert(lower) {
             continue;
         }
@@ -2541,6 +2729,29 @@ fn collect_apps_folder_entries(
             target: format!(r"shell:AppsFolder\{aumid_trimmed}"),
         });
     }
+}
+
+/// The name the shell shows `path` with; `None` when it has none (or COM is not there to ask).
+fn shell_display_name(path: &Path) -> Option<String> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: A NUL-terminated path; the name returned is copied, then freed as it must be.
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let text = name.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(name.0.cast()));
+        text.filter(|text| !text.trim().is_empty())
+    }
+}
+
+/// Whether the shortcut at `path` leads to a file or a folder. The Recent folder has others too:
+/// links a program was opened with (`ms-gamingoverlay:`), which name no place on a disk.
+fn leads_to_a_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 24];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+    // `HasLinkInfo`, in the `LinkFlags` of the header ([MS-SHLLINK] 2.1.1).
+    read.is_ok() && header[20] & 0x02 != 0
 }
 
 fn collect_shortcuts(
@@ -2575,14 +2786,20 @@ fn collect_shortcuts(
             {
                 continue;
             }
-            if seen.insert(lower) {
-                out.push(SpotlightItem {
-                    kind: SpotlightItemKind::App,
-                    title: stem.to_string(),
-                    subtitle: subtitle.to_string(),
-                    target: path.display().to_string(),
-                });
+            // Windows shows its own apps in the user's language ("File Explorer.lnk").
+            let title = shell_display_name(&path).unwrap_or_else(|| stem.to_string());
+            let shown = normalized_app_title_key(&title);
+            if seen.contains(&lower) || seen.contains(&shown) {
+                continue;
             }
+            seen.insert(shown);
+            seen.insert(lower);
+            out.push(SpotlightItem {
+                kind: SpotlightItemKind::App,
+                title,
+                subtitle: subtitle.to_string(),
+                target: path.display().to_string(),
+            });
         }
     }
 }
@@ -2619,7 +2836,45 @@ struct WorkerJobs {
     refresh_basic: bool,
     refresh_network_scan: bool,
     refresh_control_center: Option<(isize, Language)>,
-    refresh_spotlight: Option<(Vec<PinnedApp>, Language)>,
+    refresh_spotlight: Option<(Vec<PinnedApp>, Language, Option<CatalogUpdates>)>,
+}
+
+type CatalogWake = Box<dyn Fn() + Send>;
+
+/// The catalogue as of now, for a panel already open with the one known before: it comes when
+/// the worker has read it, waking the panel.
+#[derive(Clone, Default)]
+pub struct CatalogUpdates(Arc<Mutex<CatalogSlot>>);
+
+#[derive(Default)]
+struct CatalogSlot {
+    fresh: Option<Arc<[SpotlightItem]>>,
+    wake: Option<CatalogWake>,
+}
+
+impl CatalogUpdates {
+    /// Calls `wake`, on the worker's thread, once the catalogue is here.
+    pub(crate) fn wake_by(&self, wake: impl Fn() + Send + 'static) {
+        if let Ok(mut slot) = self.0.lock() {
+            if slot.fresh.is_some() {
+                wake();
+            }
+            slot.wake = Some(Box::new(wake));
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<Arc<[SpotlightItem]>> {
+        self.0.lock().ok()?.fresh.take()
+    }
+
+    pub(crate) fn put(&self, catalog: Arc<[SpotlightItem]>) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.fresh = Some(catalog);
+            if let Some(wake) = &slot.wake {
+                wake();
+            }
+        }
+    }
 }
 
 struct WorkerShared {
@@ -2651,7 +2906,7 @@ impl SystemStatusWorker {
                 refresh_basic: true,
                 refresh_network_scan: true,
                 refresh_control_center: Some((initial_hmon, initial_lang)),
-                refresh_spotlight: Some((initial_pinned, initial_lang)),
+                refresh_spotlight: Some((initial_pinned, initial_lang, None)),
             }),
             cv: Condvar::new(),
             snapshot: Mutex::new(SystemStatusSnapshot {
@@ -2722,11 +2977,14 @@ impl SystemStatusWorker {
                         }
                     }
 
-                    if let Some((pinned, lang)) = do_spot {
+                    if let Some((pinned, lang, updates)) = do_spot {
                         let catalog: Arc<[SpotlightItem]> =
                             Arc::from(build_spotlight_catalog(&pinned, lang));
                         if let Ok(mut snap) = bg.snapshot.lock() {
-                            snap.spotlight_catalog = catalog;
+                            snap.spotlight_catalog = Arc::clone(&catalog);
+                        }
+                        if let Some(updates) = updates {
+                            updates.put(catalog);
                         }
                     }
 
@@ -2801,7 +3059,20 @@ impl SystemStatusWorker {
 
     pub fn request_spotlight_refresh(&self, pinned: Vec<PinnedApp>, lang: Language) {
         if let Ok(mut j) = self.shared.jobs.lock() {
-            j.refresh_spotlight = Some((pinned, lang));
+            j.refresh_spotlight = Some((pinned, lang, None));
+            self.shared.cv.notify_one();
+        }
+    }
+
+    /// The same, handed to the panel that opens meanwhile as well.
+    pub fn refresh_spotlight_into(
+        &self,
+        pinned: Vec<PinnedApp>,
+        lang: Language,
+        updates: &CatalogUpdates,
+    ) {
+        if let Ok(mut j) = self.shared.jobs.lock() {
+            j.refresh_spotlight = Some((pinned, lang, Some(updates.clone())));
             self.shared.cv.notify_one();
         }
     }
@@ -2823,6 +3094,25 @@ mod context_probe_tests {
     use super::*;
 
     #[test]
+    fn recent_links_to_no_file_are_left_out() {
+        let dir = std::env::temp_dir().join(format!("mako-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = |name: &str, flags: u8, len: usize| {
+            let mut data = vec![0u8; len];
+            data[20] = flags;
+            let path = dir.join(name);
+            std::fs::write(&path, data).unwrap();
+            path
+        };
+        // The flags Windows writes for a picture and for `ms-gamingoverlay:`.
+        assert!(leads_to_a_file(&link("photo.png.lnk", 0x9B, 76)));
+        assert!(!leads_to_a_file(&link("ms-gamingoverlay---.lnk", 0x81, 76)));
+        assert!(!leads_to_a_file(&link("cut short.lnk", 0x9B, 22)));
+        assert!(!leads_to_a_file(&dir.join("not there.lnk")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn desktop_shell_classes_match_utf16_without_allocating() {
         for name in DESKTOP_SHELL_CLASSES {
             let wide: Vec<u16> = name.encode_utf16().collect();
@@ -2838,5 +3128,54 @@ mod context_probe_tests {
                 "expected {app:?} not to be ignored"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_bar_follows_the_window_in_front_on_its_own_display() {
+        let [claude, editor, browser] = [1, 2, 3].map(WindowId);
+        // Claude and the editor on display 0, the browser on display 1.
+        let open = [(claude, true, 0), (browser, false, 1), (editor, false, 0)];
+        let last = front_windows(&open, None, &[None, None]);
+        assert_eq!(last, [Some(claude), Some(browser)]);
+
+        // Claude minimized: Windows gives the focus to the browser, on the other display.
+        let open = [(browser, true, 1), (editor, false, 0)];
+        assert_eq!(front_windows(&open, None, &last), [Some(editor), Some(browser)]);
+
+        // Nothing else open there: its bar is the desktop's, and the other keeps its own app.
+        let open = [(browser, true, 1)];
+        assert_eq!(front_windows(&open, None, &last), [None, Some(browser)]);
+    }
+
+    #[test]
+    fn a_bar_keeps_its_app_while_the_focus_is_elsewhere() {
+        let [video, editor, browser] = [1, 2, 3].map(WindowId);
+        // A window always on top is frontmost, but the editor is the one last used there.
+        let open = [(video, false, 0), (browser, true, 1), (editor, false, 0)];
+        let last = [Some(editor), None];
+        assert_eq!(front_windows(&open, None, &last), [Some(editor), Some(browser)]);
+        // The focus on one of Mako's menus changes neither.
+        let open = open.map(|(id, _, bar)| (id, false, bar));
+        let last = [Some(editor), Some(browser)];
+        assert_eq!(front_windows(&open, None, &last), last);
+        // The desktop clicked on one display is that display's alone.
+        assert_eq!(front_windows(&open, Some(1), &last), [Some(editor), None]);
+    }
+
+    #[test]
+    fn a_display_without_a_bar_is_followed_by_the_primary_one() {
+        let monitor = |hmon_raw, is_primary| MonitorEntry {
+            metrics: Default::default(),
+            is_primary,
+            hmon_raw,
+        };
+        let both = [monitor(7, false), monitor(5, true)];
+        assert_eq!([7, 5, 9].map(|hmon| bar_of_display(&both, hmon)), [0, 1, 1]);
+        assert_eq!([7, 5].map(|hmon| bar_of_display(&both[1..], hmon)), [0, 0]);
     }
 }

@@ -2,6 +2,7 @@
 //! compositor. Edits stream live to the Dock over `\\.\pipe\mako-dock-<user>`; the Dock
 //! applies and persists them. When the Dock is not running, Settings saves `dock.json`.
 
+mod desktop_page;
 mod glyphs;
 mod layout;
 mod profile_io;
@@ -20,7 +21,7 @@ use mako_ui::Canvas;
 use mako_ui::geom::inflate;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::i18n::{SettingsStrings, settings_strings};
-use shell_core::{Appearance, DockConfig, GlassProfile, ScreenRect};
+use shell_core::{Appearance, DockConfig, GlassProfile, LauncherPreferences, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
@@ -101,6 +102,31 @@ pub fn default_dock_config_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("MakoShell").join("dock.json")
+}
+
+/// The file a Dock started with `--config` keeps its settings in, for the apps it opens.
+const DOCK_CONFIG_VAR: &str = "MAKO_DOCK_CONFIG";
+
+/// The file the Dock this app was opened from was told to use, if it was.
+pub fn chosen_dock_config() -> Option<PathBuf> {
+    chosen_config(std::env::var_os(DOCK_CONFIG_VAR))
+}
+
+fn chosen_config(path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    path.filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+/// The file the Dock this app was opened from reads and writes: an app that looked elsewhere
+/// would show settings the Dock does not have.
+pub fn dock_config_path() -> PathBuf {
+    chosen_dock_config().unwrap_or_else(default_dock_config_path)
+}
+
+/// Has the apps opened from this process use the Dock settings kept at `path`.
+pub fn share_dock_config_path(path: &Path) {
+    let whole = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // SAFETY: On Windows `set_var` may be called with other threads running (its documentation).
+    unsafe { std::env::set_var(DOCK_CONFIG_VAR, whole) };
 }
 
 #[derive(Default)]
@@ -223,7 +249,7 @@ fn strings_for(appearance: &Appearance) -> &'static SettingsStrings {
 
 /// Runs the Settings app on the calling thread until its window closes.
 pub fn run_settings_app() -> Result<(), PortError> {
-    let config_path = default_dock_config_path();
+    let config_path = dock_config_path();
     let loaded_config = DockConfig::load_or_create(&config_path).unwrap_or_default();
     let appearance = loaded_config.appearance();
     let (current_wp_path, wallpaper_fit) = current_wallpaper_info();
@@ -1133,6 +1159,27 @@ impl SettingsApp {
             Control::ToggleWindowSwitcher => {
                 appearance.dock.show_window_switcher = !appearance.dock.show_window_switcher;
             }
+            Control::ToggleLauncherKey => {
+                appearance.dock.launcher_key = !appearance.dock.launcher_key;
+            }
+            Control::ToggleLauncherBlur => {
+                appearance.launcher.blur_dynamic = !appearance.launcher.blur_dynamic;
+            }
+            Control::ToggleLauncherAround => {
+                appearance.launcher.blur_around = !appearance.launcher.blur_around;
+            }
+            Control::ToggleLauncherPower => {
+                appearance.launcher.show_power = !appearance.launcher.show_power;
+            }
+            Control::ToggleLauncherMostUsed => appearance.launcher.toggle_most_used(),
+            Control::ToggleLauncherRecentFiles => appearance.launcher.toggle_recent_files(),
+            Control::ToggleLauncherColumn => {
+                appearance.launcher.show_column = !appearance.launcher.show_column;
+            }
+            Control::LauncherSize(size) => appearance.launcher.size = size,
+            Control::LauncherTab(at, tab) => appearance.launcher.put_tab(usize::from(at), tab),
+            Control::LauncherCard(at, card) => appearance.launcher.put_card(usize::from(at), card),
+            Control::ResetLauncher => appearance.launcher = LauncherPreferences::default(),
             Control::ToggleWindowTiling => {
                 appearance.dock.show_window_tiling = !appearance.dock.show_window_tiling;
             }
@@ -1160,6 +1207,7 @@ impl SettingsApp {
                 appearance.menu_bar.show_now_playing = !appearance.menu_bar.show_now_playing;
             }
             Control::Language(language) => appearance.menu_bar.language = language,
+            Control::Desktop(control) => control.activate(&mut appearance.desktop),
             Control::SpotlightHotkey => {
                 appearance.menu_bar.search_hotkey_enabled =
                     !appearance.menu_bar.search_hotkey_enabled;
@@ -1426,11 +1474,12 @@ impl SettingsApp {
         if self.closing || window.is_minimized() {
             return;
         }
+        let dark = self.view.appearance.interface.dark(self.view.os_dark);
+        window.set_glass(self.view.appearance.glass, dark);
         let rects = self.draw_frame(window.has_glass_backdrop());
         if rects.is_empty() {
             return;
         }
-        let dark = self.view.appearance.interface.dark(self.view.os_dark);
         if self.host_dark != dark {
             window.set_dark_mode(dark);
             self.host_dark = dark;
@@ -1869,6 +1918,15 @@ mod tests {
     use shell_core::i18n::en_us::SETTINGS;
 
     const ENGLISH: &SettingsStrings = &SETTINGS;
+
+    /// An app opened from a Dock started with `--config` shows and saves that Dock's settings.
+    #[test]
+    fn an_app_uses_the_settings_of_the_dock_it_was_opened_from() {
+        let own = r"D:\elsewhere\dock.json";
+        assert_eq!(chosen_config(Some(own.into())), Some(PathBuf::from(own)));
+        assert_eq!(chosen_config(Some("".into())), None);
+        assert_eq!(chosen_config(None), None);
+    }
 
     #[test]
     fn liquid_knob_pops_stretches_with_speed_and_settles_solid() {
@@ -2330,6 +2388,43 @@ mod tests {
                 false,
                 Page::Wallpaper,
             ),
+            ("launcher-light", shell_core::InterfaceTheme::Light, 1.0, 0.0, false, Page::Launcher),
+            ("launcher-dark", shell_core::InterfaceTheme::Dark, 1.0, 0.0, false, Page::Launcher),
+            ("launcher-light-mid", shell_core::InterfaceTheme::Light, 1.0, 560.0, false, Page::Launcher),
+            ("launcher-dark-end", shell_core::InterfaceTheme::Dark, 1.0, 9999.0, false, Page::Launcher),
+            ("launcher-list-light", shell_core::InterfaceTheme::Light, 1.0, 200.0, false, Page::Launcher),
+            (
+                "desktop-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::Desktop,
+            ),
+            (
+                "desktop-dark-end",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                9999.0,
+                false,
+                Page::Desktop,
+            ),
+            (
+                "desktop-off-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                0.0,
+                false,
+                Page::Desktop,
+            ),
+            (
+                "desktop-dark-2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                0.0,
+                false,
+                Page::Desktop,
+            ),
         ] {
             let (w, h) = if name.ends_with("maximized") {
                 (1920, 1052)
@@ -2343,6 +2438,7 @@ mod tests {
                 ..Appearance::default()
             };
             appearance.menu_bar.language = lang.into();
+            appearance.desktop.enabled = !name.starts_with("desktop-off");
             // The dock "sliding" shots also catch a switch mid-flip (glass), a hovered off
             // switch and live history on the toolbar pill.
             let dock_motion = sliding && page == Page::DesktopDock;
@@ -2369,6 +2465,7 @@ mod tests {
             let list = name.contains("-list").then(|| {
                 let id = match page {
                     Page::DesktopDock => Popup::DockHide,
+                    Page::Launcher => Popup::LauncherTab(1),
                     _ => Popup::Language,
                 };
                 let row = layout.popup(id).unwrap();
@@ -2977,12 +3074,76 @@ mod tests {
         assert!(share < 0.25, "toggling switcher drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
 
+        app.activate(Control::ToggleLauncherKey);
+        assert!(!app.view.appearance.dock.launcher_key);
+        assert!(app.needs_frame(false));
+        let share = run_and_check(&mut app, "toggle launcher key");
+        assert!(share < 0.25, "toggling the launcher drew {share} of the window");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
         app.activate(Control::ToggleWindowTiling);
         assert!(!app.view.appearance.dock.show_window_tiling);
         assert!(app.needs_frame(false));
         let share = run_and_check(&mut app, "toggle window tiling");
         assert!(share < 0.25, "toggling tiling drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
+    }
+
+    /// Every part of the launcher can be chosen, moved and left out, and comes back at once.
+    #[test]
+    fn the_launcher_page_chooses_everything_it_shows() {
+        use shell_core::{LauncherCard, LauncherSize, LauncherTab};
+
+        let mut app = offscreen_app(Page::Launcher);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        run_and_check(&mut app, "initial");
+        let layout = Layout::new(782, 720, 1.0, 0.0, Page::Launcher, settings_strings(shell_core::Language::EnUs));
+        let there: Vec<Control> = layout.controls.iter().map(|&(control, _)| control).collect();
+        for wanted in [
+            Control::ToggleLauncherKey,
+            Control::ToggleLauncherBlur,
+            Control::ToggleLauncherAround,
+            Control::ToggleLauncherPower,
+            Control::ToggleLauncherMostUsed,
+            Control::ToggleLauncherRecentFiles,
+            Control::ToggleLauncherColumn,
+            Control::Slider(SliderId::LauncherBlur),
+            Control::Popup(Popup::LauncherSize),
+            Control::ResetLauncher,
+        ] {
+            assert!(there.contains(&wanted), "{wanted:?} is interactive");
+        }
+        for at in 0..5 {
+            assert!(there.contains(&Control::Popup(Popup::LauncherTab(at))));
+            assert!(there.contains(&Control::Popup(Popup::LauncherCard(at))));
+        }
+
+        app.activate(Control::LauncherTab(4, Some(LauncherTab::Clipboard)));
+        // A tab chosen where another is trades places with it.
+        app.activate(Control::LauncherTab(0, Some(LauncherTab::Actions)));
+        let shown = app.view.appearance.launcher.shown_tabs();
+        assert_eq!(shown[0], LauncherTab::Actions);
+        assert_eq!(shown.len(), 5, "none is lost: {shown:?}");
+        // All can go but the last.
+        for _ in 0..5 {
+            for at in 0..5 {
+                app.activate(Control::LauncherTab(at, None));
+            }
+        }
+        assert_eq!(app.view.appearance.launcher.shown_tabs().len(), 1);
+
+        app.activate(Control::LauncherSize(LauncherSize::Large));
+        app.activate(Control::LauncherCard(3, Some(LauncherCard::Levels)));
+        assert!(app.view.appearance.launcher.shown_cards().contains(&LauncherCard::Levels));
+        app.activate(Control::ToggleLauncherColumn);
+        assert!(app.view.appearance.launcher.shown_cards().is_empty());
+        app.activate(Control::ToggleLauncherAround);
+        run_and_check(&mut app, "everything changed");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
+        app.activate(Control::ResetLauncher);
+        assert_eq!(app.view.appearance.launcher, LauncherPreferences::default());
     }
 
     #[test]

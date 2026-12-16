@@ -60,7 +60,7 @@ use crate::comp_backdrop::HostBackdrop;
 use crate::dcomp::DCompContext;
 use crate::dock_capture::CaptureSource;
 use crate::finder_fonts::Win32FontSource;
-use crate::glass_menu::gpu::{MenuMaterial, MenuShader};
+use crate::glass_menu::gpu::{GlassText, MenuMaterial, MenuShader};
 use crate::glass_menu::{HighResTimer, compute_fade_morph_frame, primary_refresh_period};
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_styler::MenuPalette;
@@ -558,6 +558,8 @@ struct Banner {
     overlay: Vec<u32>,
     /// The words or buttons changed (the pointer, the theme): paint at the next frame.
     dirty: bool,
+    /// Its words were painted light.
+    light: bool,
     /// Last, so it goes after the glass drawn into it.
     _window: BannerWindow,
 }
@@ -595,6 +597,18 @@ impl Banner {
         self.layout.slid(self.slide.offset(&self.layout))
     }
 
+    /// How its words are drawn: as the theme has them, or as what is behind clear glass asks.
+    fn text(&mut self, look: &AlertLook) -> GlassText {
+        let card = self.layout.card;
+        match &mut self.glass {
+            Glass::Shader(shader) => {
+                let area = [card.center_x(), card.center_y(), card.width * 0.5, card.height * 0.5];
+                shader.text_over(area, &look.theme)
+            }
+            Glass::Plain(_) => GlassText::of_theme(&look.theme),
+        }
+    }
+
     /// Paints the words and buttons and shows them on the glass where it is now; `moved` when
     /// the glass moved in its window (a plain blur then takes its new mask).
     fn present(
@@ -606,22 +620,26 @@ impl Banner {
         let (w, h) = (self.layout.width as usize, self.layout.height as usize);
         let strings = calendar_strings(look_language(look));
         let layout = self.layout_now();
-        let mut canvas = Canvas::new(&mut self.overlay, w, h);
         let plain = matches!(self.glass, Glass::Plain(_));
+        let words = self.text(look);
+        let dark = words.light;
+        self.light = dark;
+        let mut canvas = Canvas::new(&mut self.overlay, w, h);
         paint_overlay(
             &mut canvas,
             text,
             &layout,
             &self.alert,
             strings,
-            banner_look(look, plain),
+            banner_look(look, dark, plain),
             self.pointer,
         );
         self.dirty = false;
         let (glass, radius) = (layout.card, layout.radius());
         match &mut self.glass {
             Glass::Shader(shader) => {
-                let material = shader_material(glass, radius, layout.scale, &look.theme);
+                let material = shader_material(glass, radius, layout.scale, &look.theme)
+                    .with_text(words, &look.theme);
                 shader.present(Some(&self.overlay), material, false)?;
                 Ok(())
             }
@@ -638,7 +656,11 @@ impl Banner {
     }
 
     /// The Dock's capture saw the desktop behind the glass change: the glass shows it.
-    fn present_backdrop(&mut self) {
+    fn present_backdrop(&mut self, look: &AlertLook) {
+        let words = self.text(look);
+        if words.moving || words.light != self.light {
+            self.dirty = true;
+        }
         if let Glass::Shader(shader) = &mut self.glass
             && !matches!(shader.present_backdrop(), Ok(true))
         {
@@ -701,8 +723,7 @@ fn look_language(look: &AlertLook) -> shell_core::Language {
         .resolve(system_ui_language())
 }
 
-fn banner_look(look: &AlertLook, plain: bool) -> BannerLook {
-    let dark = look.theme.mode.is_dark();
+fn banner_look(look: &AlertLook, dark: bool, plain: bool) -> BannerLook {
     let accent = match look.appearance.accent {
         AccentColor::Multicolor if dark => 0xFF_0A84FF,
         AccentColor::Multicolor => 0xFF_007AFF,
@@ -975,6 +996,7 @@ impl Service {
             mask,
             overlay: vec![0; pixels],
             dirty: false,
+            light: false,
             _window: BannerWindow(hwnd),
         };
         let text = self.text.as_mut()?;
@@ -1029,15 +1051,16 @@ impl Service {
             .dxgi_device()
             .inspect_err(|err| crate::shell_diag(&format!("alerts: DXGI device: {err}")))
             .ok()?;
+        let (tint, tone_curve) = MenuPalette::for_dock_theme(theme).plain(theme, glass_tint(theme));
         HostBackdrop::new_menu(
             hwnd,
             rect,
             &dxgi,
             theme.mode,
-            glass_tint(theme),
-            BANNER_BLUR,
+            tint,
+            theme.glass.blurred(theme.mode, BANNER_BLUR),
             theme.glass.saturation_boost,
-            MenuPalette::for_dock_theme(theme).tone_curve,
+            tone_curve,
         )
         .inspect_err(|err| crate::shell_diag(&format!("alerts: banner glass: {err}")))
         .ok()
@@ -1157,7 +1180,7 @@ impl Service {
         };
         let banner = &mut self.banners[index];
         if let Input::Backdrop = input {
-            banner.present_backdrop();
+            banner.present_backdrop(&self.look);
             return;
         }
         if banner.slide.closing() {
@@ -1239,12 +1262,14 @@ impl Service {
         for banner in &mut self.banners {
             // The Dock's glass takes the theme with each frame.
             if let Glass::Plain(backdrop) = &mut banner.glass {
+                let (tint, tone_curve) =
+                    MenuPalette::for_dock_theme(theme).plain(theme, glass_tint(theme));
                 let _ = backdrop.set_menu_theme(
                     theme.mode,
-                    glass_tint(theme),
-                    BANNER_BLUR,
+                    tint,
+                    theme.glass.blurred(theme.mode, BANNER_BLUR),
                     theme.glass.saturation_boost,
-                    MenuPalette::for_dock_theme(theme).tone_curve,
+                    tone_curve,
                 );
             }
             banner.dirty = true;

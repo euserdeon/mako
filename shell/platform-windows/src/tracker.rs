@@ -30,17 +30,17 @@ use windows::Win32::UI::Shell::{
     ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EVENT_OBJECT_CREATE,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GW_HWNDNEXT, GW_OWNER,
     GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, OBJID_WINDOW, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_MINIMIZE, SW_RESTORE,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, OBJID_WINDOW,
+    PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
     SW_SHOWNORMAL, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_NULL, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    SetForegroundWindow, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_NULL, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU, WS_THICKFRAME,
 };
@@ -49,6 +49,8 @@ use windows::core::{BOOL, PCWSTR, PWSTR, w};
 use crate::DockLaunchTrace;
 use crate::dock_capture::GlassCaptures;
 use crate::dwm_capture::WakeEvent;
+use crate::foreign_window::{Ask, Forward, ask_window, bring_window_forward};
+use crate::probe_dwm_visual::capture_log;
 use crate::taskbar::TaskbarEnforceHandle;
 use crate::window::FocusReturn;
 
@@ -92,6 +94,7 @@ const IGNORED_CLASS_NAMES: &[&str] = &[
     "Shell_SecondaryTrayWnd",
     "Progman",
     "WorkerW",
+    "MakoDesktopWindow",
     "Windows.UI.Core.CoreWindow",
     "ApplicationManager_DesktopShellWindow",
     "XamlExplorerHostIslandWindow",
@@ -403,17 +406,22 @@ pub fn spawn_notify_finder_language(language: Language) {
 }
 
 /// The appearance the Calendar has not been told yet, and whether a worker is telling it.
-static CALENDAR_NOTE: Mutex<CalendarNote> = Mutex::new(CalendarNote {
-    pending: None,
-    telling: false,
-});
+static CALENDAR_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
 
-struct CalendarNote {
+/// The same for Finder.
+static FINDER_NOTE: Mutex<AppearanceNote> = Mutex::new(AppearanceNote::NONE);
+
+struct AppearanceNote {
     pending: Option<Appearance>,
     telling: bool,
 }
 
-impl CalendarNote {
+impl AppearanceNote {
+    const NONE: Self = Self {
+        pending: None,
+        telling: false,
+    };
+
     /// Leaves `appearance` to be told. Returns whether a worker has to be started for it.
     fn leave(&mut self, appearance: Appearance) -> bool {
         self.pending = Some(appearance);
@@ -428,33 +436,53 @@ impl CalendarNote {
     }
 }
 
-fn calendar_note() -> std::sync::MutexGuard<'static, CalendarNote> {
-    CALENDAR_NOTE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Tells an open Calendar window that the appearance changed. With no Calendar running there is
 /// nobody to tell.
-///
-/// A slider dragged in Settings changes the appearance many times a second: one worker tells
-/// them in order and skips to the newest, so the Calendar always ends on the last one.
 pub fn spawn_notify_calendar(appearance: Appearance) {
-    if !calendar_note().leave(appearance) {
+    tell_appearance(
+        &CALENDAR_NOTE,
+        "mako-dock-calendar",
+        appearance,
+        |appearance| {
+            let message = CalendarMessage::AppearanceChanged { appearance };
+            send_calendar_message(&default_calendar_pipe_name(), &message)
+        },
+    );
+}
+
+/// Tells Finder that the appearance changed. With no Finder running there is nobody to tell.
+pub fn spawn_notify_finder(appearance: Appearance) {
+    tell_appearance(&FINDER_NOTE, "mako-dock-ipc-tx", appearance, |appearance| {
+        let message = DockMessage::AppearanceChanged { appearance };
+        send_dock_message(&default_pipe_name(), &message).map(|_| ())
+    });
+}
+
+/// A slider dragged in Settings changes the appearance many times a second: one worker tells
+/// them in order and skips to the newest, so the window told always ends on the last one.
+fn tell_appearance(
+    note: &'static Mutex<AppearanceNote>,
+    worker: &str,
+    appearance: Appearance,
+    send: impl Fn(Appearance) -> Result<(), IpcError> + Send + 'static,
+) {
+    let note = move || {
+        note.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if !note().leave(appearance) {
         return;
     }
     let worker = std::thread::Builder::new()
-        .name("mako-dock-calendar".into())
-        .spawn(|| {
-            let pipe = default_calendar_pipe_name();
+        .name(worker.into())
+        .spawn(move || {
             loop {
-                let Some(appearance) = calendar_note().take() else {
+                let Some(appearance) = note().take() else {
                     return;
                 };
-                let message = CalendarMessage::AppearanceChanged { appearance };
-                // The pipe is busy while the Calendar reads another message: try again shortly.
+                // The pipe is busy while another message is being read: try again shortly.
                 for _ in 0..8 {
-                    match send_calendar_message(&pipe, &message) {
+                    match send(appearance) {
                         Err(IpcError::Io { source, .. })
                             if source.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) =>
                         {
@@ -466,7 +494,7 @@ pub fn spawn_notify_calendar(appearance: Appearance) {
             }
         });
     if worker.is_err() {
-        calendar_note().telling = false;
+        note().telling = false;
     }
 }
 
@@ -480,25 +508,17 @@ pub(crate) const RESTORE_SIGNAL_ABORTED: u8 = 2;
 pub struct Win32WindowTracker;
 
 impl Win32WindowTracker {
-    /// Dock click on a running app: brings its window forward, or minimizes it when it already
-    /// is the active window. The window calls run on a worker, so a hung target can never stall
-    /// the Dock's message loop.
+    /// Dock click on a running app that is not the active one: brings its window forward. The
+    /// window calls run on a worker, so a hung target can never stall the Dock's message loop.
     pub fn focus_from_dock(&self, id: WindowId, trace: DockLaunchTrace) {
-        let minimize = is_active_window(id);
-        if !minimize {
-            grant_foreground_for_click();
-        }
+        grant_foreground_for_click();
         let worker = std::thread::Builder::new()
             .name("mako-dock-activate".into())
             .spawn(move || {
-                if minimize {
-                    minimize_window(id, Some(trace));
-                } else {
-                    activate_window(id, Some(trace));
-                }
+                activate_window(id, Some(trace));
             });
         if let Err(err) = worker {
-            trace.record(format_args!("activation worker spawn failed: {err}"));
+            worker_failed(id, trace, &err);
         }
     }
 
@@ -512,7 +532,7 @@ impl Win32WindowTracker {
                 activate_window(id, Some(trace));
             });
         if let Err(err) = worker {
-            trace.record(format_args!("switcher activation worker spawn failed: {err}"));
+            worker_failed(id, trace, &err);
         }
     }
 
@@ -530,7 +550,7 @@ impl Win32WindowTracker {
             .name("mako-dock-activate".into())
             .spawn(move || {
                 let activated = activate_window(id, Some(trace));
-                crate::probe_dwm_visual::capture_log(&format!(
+                capture_log(&format!(
                     "genie: restore hwnd={:#x} activated={activated}",
                     id.0
                 ));
@@ -557,7 +577,7 @@ impl Win32WindowTracker {
                 signal.store(RESTORE_SIGNAL_READY, Ordering::Release);
             });
         if let Err(err) = worker {
-            trace.record(format_args!("activation worker spawn failed: {err}"));
+            worker_failed(id, trace, &err);
             restore_signal.store(RESTORE_SIGNAL_ABORTED, Ordering::Release);
         }
     }
@@ -571,13 +591,9 @@ impl Win32WindowTracker {
         unsafe { IsIconic(hwnd) }.as_bool()
     }
 
+    /// Never waits on the app, so that one that hangs cannot stall the Dock.
     pub fn minimize_window_async(&self, id: WindowId) {
-        let hwnd = HWND(id.0 as *mut c_void);
-        if hwnd.is_invalid() {
-            return;
-        }
-        // SAFETY: Non-blocking async minimize so a hung target app never stalls the Dock UI thread.
-        let _ = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
+        minimize_window(id, None);
     }
 }
 
@@ -604,13 +620,9 @@ impl WindowTracker for Win32WindowTracker {
     }
 
     fn close_window(&self, id: WindowId) -> Result<(), PortError> {
-        let hwnd = HWND(id.0 as *mut c_void);
-        // SAFETY: Posting `WM_CLOSE` asynchronously asks the target window to close cleanly.
-        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|e| {
-            PortError::OsError {
-                op: "PostMessageW(WM_CLOSE)",
-                message: e.to_string(),
-            }
+        ask_window(id, Ask::Close).map_err(|refused| PortError::OsError {
+            op: "PostMessageW(WM_CLOSE)",
+            message: refused.to_string(),
         })
     }
 }
@@ -642,6 +654,69 @@ pub fn is_active_window(id: WindowId) -> bool {
             return front_app_window() == Some(hwnd);
         }
         false
+    }
+}
+
+/// Who has the keyboard while a popup of Mako's closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Front {
+    /// Mako: that popup, or what it was parked on.
+    Popup,
+    /// The Dock: one of its icons was pressed, and what the click opens takes it from there.
+    Dock,
+    /// An app, which took it from the popup.
+    App,
+    /// No window, for a moment.
+    Nobody,
+}
+
+impl Front {
+    pub(crate) fn now() -> Self {
+        // SAFETY: Read-only window queries.
+        unsafe {
+            let front = GetForegroundWindow();
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(front, Some(&raw mut pid));
+            Self::of(
+                !front.is_invalid(),
+                pid == std::process::id(),
+                crate::launcher::docks::is_docks_own(front),
+            )
+        }
+    }
+
+    fn of(any: bool, own: bool, dock: bool) -> Self {
+        match (any, own, dock) {
+            (false, ..) => Self::Nobody,
+            (true, false, _) => Self::App,
+            (true, true, true) => Self::Dock,
+            (true, true, false) => Self::Popup,
+        }
+    }
+
+    /// Whether a popup may still keep the keyboard in Mako for the next one: only its own, never
+    /// taken back from the app a click has just brought forward.
+    pub(crate) fn can_be_parked(self) -> bool {
+        self == Self::Popup
+    }
+
+    /// Whether the app the popup opened over gets the keyboard back: not from an app picked
+    /// meanwhile, nor from the Dock, which is about to open one.
+    pub(crate) fn can_be_handed_back(self) -> bool {
+        matches!(self, Self::Popup | Self::Nobody)
+    }
+}
+
+/// `window`, or the app behind it when it is one of Mako's own, which is the one to give the
+/// keyboard back to.
+pub(crate) fn app_to_return_to(window: HWND) -> Option<HWND> {
+    let mut pid = 0u32;
+    // SAFETY: Read-only query; a stale HWND leaves `pid` at 0.
+    unsafe { GetWindowThreadProcessId(window, Some(&raw mut pid)) };
+    if pid == std::process::id() {
+        front_app_window()
+    } else {
+        Some(window).filter(|window| !window.is_invalid())
     }
 }
 
@@ -699,116 +774,50 @@ fn is_cloaked(hwnd: HWND) -> bool {
 }
 
 fn minimize_window(id: WindowId, trace: Option<DockLaunchTrace>) {
-    let hwnd = HWND(id.0 as *mut c_void);
-    // SAFETY: `ShowWindowAsync` posts the request and never waits on the target's thread.
-    let posted = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) }.as_bool();
+    let asked = ask_window(id, Ask::Minimize);
     if let Some(trace) = trace {
-        trace.record(format_args!("minimize hwnd={hwnd:?} posted={posted}"));
+        trace.record(format_args!("minimize hwnd={:#x} asked={asked:?}", id.0));
     }
 }
 
-/// True when `hwnd` (or another top-level window of the same `target_pid`, e.g. Chromium/UWP
-/// owned surface) currently holds the foreground.
-fn is_foreground_for(hwnd: HWND, target_pid: u32) -> bool {
-    // SAFETY: Read-only foreground & process queries.
+/// The worker that brings `id` forward could not start: the click did nothing, and says why.
+fn worker_failed(id: WindowId, trace: DockLaunchTrace, err: &std::io::Error) {
+    trace.record(format_args!("activation worker spawn failed: {err}"));
+    capture_log(&format!("activate hwnd={:#x}: no worker: {err}", id.0));
+}
+
+/// Gives `hwnd`, a window of this thread, the keyboard when Windows refused it: for that moment
+/// this thread shares the input of the app in front, as an app may pass its own foreground on.
+/// Not with one that hangs, as this thread would wait on it.
+pub(crate) fn take_foreground(hwnd: HWND) {
+    // SAFETY: Window queries, and an attachment undone before returning.
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg == hwnd {
-            return true;
+        let front = GetForegroundWindow();
+        if front.is_invalid() || IsHungAppWindow(front).as_bool() {
+            return;
         }
-        if target_pid != 0 && !fg.is_invalid() {
-            let mut fg_pid = 0u32;
-            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-            return fg_pid == target_pid;
+        let (here, there) = (GetCurrentThreadId(), GetWindowThreadProcessId(front, None));
+        if there == 0 || there == here || !AttachThreadInput(here, there, true).as_bool() {
+            return;
         }
-        false
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = AttachThreadInput(here, there, false);
     }
 }
 
 /// Restores `id` if minimized and brings it to the foreground. Works both when the shell already
 /// owns the foreground (Dock click) and when triggered from a non-activating overlay such as the
-/// Liquid Glass `Alt+Tab` Window Switcher (`AttachThreadInput` + `SwitchToThisWindow` fallback).
+/// Liquid Glass `Alt+Tab` Window Switcher. `false` when the window did not come up.
 pub(crate) fn activate_window(id: WindowId, trace: Option<DockLaunchTrace>) -> bool {
-    let hwnd = HWND(id.0 as *mut c_void);
-    let mut pid: u32 = 0;
-    // SAFETY: Window queries and state changes on a detached worker thread; none of these calls
-    // blocks the Dock UI thread.
-    unsafe {
-        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if tid == 0 {
-            if let Some(trace) = trace {
-                trace.record(format_args!(
-                    "activate hwnd={hwnd:?}: window no longer exists"
-                ));
-            }
-            return false;
+    let forward = bring_window_forward(id);
+    if let Some(trace) = trace {
+        match forward {
+            Some(forward) => trace.record(format_args!("activate hwnd={:#x} {forward}", id.0)),
+            None => trace.record(format_args!("activate hwnd={:#x}: no longer exists", id.0)),
         }
-        // Lets the target's own thread complete the activation the restore triggers.
-        let _ = AllowSetForegroundWindow(pid);
-        let minimized = IsIconic(hwnd).as_bool();
-        if minimized {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            // Let the restore land first: activating a still-iconic window can leave the
-            // keyboard with the Dock once the window pops up.
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while IsIconic(hwnd).as_bool() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        let mut accepted = SetForegroundWindow(hwnd).as_bool();
-        // When invoked from a non-activating overlay (like `Alt+Tab`), Windows' foreground lock
-        // rejects a bare `SetForegroundWindow`. Attach briefly to the current foreground thread
-        // (then detach immediately) so the kernel grants the handoff cleanly.
-        if !is_foreground_for(hwnd, pid) {
-            // `AttachThreadInput` requires the calling worker thread to have a Win32 message queue.
-            let mut msg = MSG::default();
-            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-            let cur_tid = GetCurrentThreadId();
-            let fg = GetForegroundWindow();
-            let fg_tid = if !fg.is_invalid() {
-                GetWindowThreadProcessId(fg, None)
-            } else {
-                0
-            };
-            let attached_fg = fg_tid != 0
-                && fg_tid != cur_tid
-                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-            let attached_target = tid != 0
-                && tid != cur_tid
-                && tid != fg_tid
-                && AttachThreadInput(cur_tid, tid, true).as_bool();
-            let _ = BringWindowToTop(hwnd);
-            accepted |= SetForegroundWindow(hwnd).as_bool();
-            if attached_target {
-                let _ = AttachThreadInput(cur_tid, tid, false);
-            }
-            if attached_fg {
-                let _ = AttachThreadInput(cur_tid, fg_tid, false);
-            }
-        }
-        // Final fallback for UIPI-protected foreground windows (e.g. elevated admin window):
-        // `SwitchToThisWindow(hwnd, true)` uses the OS Alt+Tab activation path.
-        if !is_foreground_for(hwnd, pid) {
-            SwitchToThisWindow(hwnd, true);
-        }
-        let deadline = Instant::now() + Duration::from_millis(120);
-        let mut retried = false;
-        while !is_foreground_for(hwnd, pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(4));
-            if !retried && Instant::now() + Duration::from_millis(60) >= deadline {
-                retried = true;
-                accepted |= SetForegroundWindow(hwnd).as_bool();
-            }
-        }
-        let confirmed = is_foreground_for(hwnd, pid);
-        let accepted = confirmed || accepted;
-        if let Some(trace) = trace {
-            trace.record(format_args!(
-                "activate hwnd={hwnd:?} pid={pid} tid={tid} minimized={minimized} confirmed={confirmed}"
-            ));
-        }
-        accepted
     }
+    forward.is_some_and(Forward::worked)
 }
 
 fn launch_through_shell(
@@ -854,9 +863,12 @@ fn launch_through_shell(
             )),
         }
     }
-    result.map_err(|err| PortError::LaunchFailed {
-        exec: exec.to_string(),
-        message: format!("ShellExecuteExW: {err}"),
+    result.map_err(|err| {
+        capture_log(&format!("launch {exec:?} failed: {err}"));
+        PortError::LaunchFailed {
+            exec: exec.to_string(),
+            message: format!("ShellExecuteExW: {err}"),
+        }
     })
 }
 
@@ -980,6 +992,12 @@ impl Drop for AsyncWindowTracker {
     }
 }
 
+/// How long after a window came forward, opened or closed the glass has what is behind it put
+/// together once more. It keeps the windows in the order it finds them, and the first time that
+/// is while the switch is still under way: an app brought forward over another could stay behind
+/// it in the glass until the next switch.
+const WINDOWS_AT_REST: Duration = Duration::from_millis(600);
+
 fn window_sync_loop(
     shared: &AsyncTrackerShared,
     dock_raw: isize,
@@ -990,12 +1008,21 @@ fn window_sync_loop(
     let mut exe_cache: HashMap<(usize, u32), String> = HashMap::with_capacity(64);
     let mut seen: HashSet<(usize, u32)> = HashSet::with_capacity(64);
     let mut last_published: Vec<WindowInfo> = initial_windows;
+    let mut look_again_at: Option<Instant> = None;
 
     loop {
-        // Park at 0.00% CPU until `win_event_proc` or `Drop` signals the kernel event.
+        // Park at 0.00% CPU until `win_event_proc` or `Drop` signals the kernel event, or until
+        // the windows have had the time to come to rest after the last change.
+        let wait = look_again_at.map_or(INFINITE, |at| {
+            at.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
+        });
         // SAFETY: `shared.wake` remains alive for the full lifetime of this thread.
         unsafe {
-            let _ = WaitForSingleObject(shared.wake.handle(), INFINITE);
+            let _ = WaitForSingleObject(shared.wake.handle(), wait);
+        }
+        if look_again_at.is_some_and(|at| Instant::now() >= at) {
+            look_again_at = None;
+            captures.request_visual_refresh();
         }
         let mut flags = HOOK_PENDING_FLAGS.swap(0, Ordering::AcqRel);
         if (flags & FLAG_STOP) != 0 {
@@ -1045,6 +1072,7 @@ fn window_sync_loop(
 
         if (flags & FLAG_VISUAL) != 0 {
             captures.request_visual_refresh();
+            look_again_at = Some(Instant::now() + WINDOWS_AT_REST);
         }
         if (flags & (FLAG_STRUCTURAL | FLAG_TASKBAR)) != 0 {
             taskbar_enforce.enforce_hidden_if_unfocused();
@@ -1082,6 +1110,18 @@ fn window_sync_loop(
     }
 }
 
+/// The WinEvents the tracker hears, as ranges.
+const HEARD: &[(u32, u32)] = &[
+    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+    (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+    (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
+    (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+    (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+    // A cloaked window stays on the screen's books, so nothing else tells of one coming back.
+    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+];
+
 /// RAII guard for out-of-context WinEvent hooks that wake `AsyncWindowTracker` lock-free.
 pub struct WinEventHookGuard {
     hooks: Vec<HWINEVENTHOOK>,
@@ -1097,17 +1137,8 @@ impl WinEventHookGuard {
         HOOK_WAKE_HANDLE.store(tracker.wake_handle_raw(), Ordering::Release);
         HOOK_NOTIFY_HWND.store(notify_hwnd.0 as isize, Ordering::Release);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let ranges: &[(u32, u32)] = &[
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
-            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
-            (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-        ];
-
-        let mut hooks = Vec::with_capacity(ranges.len());
-        for &(min_ev, max_ev) in ranges {
+        let mut hooks = Vec::with_capacity(HEARD.len());
+        for &(min_ev, max_ev) in HEARD {
             // SAFETY: Out-of-context WinEvent hook runs on the current UI message loop thread.
             let h =
                 unsafe { SetWinEventHook(min_ev, max_ev, None, Some(win_event_proc), 0, 0, flags) };
@@ -1449,10 +1480,7 @@ mod tests {
             interface,
             ..Appearance::default()
         };
-        let mut note = CalendarNote {
-            pending: None,
-            telling: false,
-        };
+        let mut note = AppearanceNote::NONE;
 
         // The first change starts the worker; the ones behind it only replace what is pending.
         assert!(note.leave(with(InterfaceTheme::Light)));
@@ -1464,6 +1492,20 @@ mod tests {
         // Nothing left: the worker ends, and the next change starts a new one.
         assert_eq!(note.take(), None);
         assert!(note.leave(with(InterfaceTheme::Light)));
+    }
+
+    #[test]
+    fn a_closing_popup_never_takes_the_keyboard_from_what_the_dock_opened() {
+        // The launcher closes after a click on the Dock: the app clicked is in front already, or
+        // the Dock is while it opens. Neither is sent behind the app from before.
+        for front in [Front::of(true, false, false), Front::of(true, true, true)] {
+            assert!(!front.can_be_parked() && !front.can_be_handed_back(), "{front:?}");
+        }
+        // Closed with nothing picked, the app from before has the keyboard again.
+        let popup = Front::of(true, true, false);
+        assert!(popup.can_be_parked() && popup.can_be_handed_back());
+        // While an app comes forward there may be no window in front: nothing to take then.
+        assert!(!Front::of(false, false, false).can_be_parked());
     }
 
     #[test]
@@ -1512,7 +1554,15 @@ mod tests {
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_MINIMIZESTART,
             EVENT_SYSTEM_MINIMIZEEND,
+            // An app coming forward may be uncloaked only after it has: without a rebuild the
+            // glass goes on showing the one that was in front.
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
         ] {
+            assert!(
+                HEARD.iter().any(|&(first, last)| (first..=last).contains(&event)),
+                "event {event:#x} is never heard"
+            );
             assert_ne!(event_flags(event) & FLAG_VISUAL, 0, "event {event:#x}");
             assert_ne!(event_flags(event) & FLAG_STRUCTURAL, 0, "event {event:#x}");
         }

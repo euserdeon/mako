@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use shell_core::calendar::{Date, DateTime, ItemId, Section, TimeOfDay};
-use shell_core::{Appearance, Language, ScreenRect, SettingsPage};
+use shell_core::{Appearance, DesktopPreferences, Language, ScreenRect, SettingsPage};
 use thiserror::Error;
 
 /// Errors returned by IPC message framing or pipe client I/O.
@@ -84,6 +84,10 @@ pub enum FinderMessage {
     Pong,
     /// The Calendar saved its data: the Dock reads it again and re-arms its alarms.
     CalendarChanged,
+    /// The desktop's view options, chosen in its own menus. The Dock keeps them.
+    SetDesktop {
+        desktop: DesktopPreferences,
+    },
 }
 
 /// Messages sent to the Settings app (`\\.\pipe\mako-settings-<user>`).
@@ -136,6 +140,18 @@ pub enum CalendarMessage {
         start: DateTime,
         duration_minutes: i64,
     },
+}
+
+/// Messages sent to the desktop (`\\.\pipe\mako-desktop-<user>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DesktopMessage {
+    /// The shell's appearance changed (theme, accent, glass, language, the desktop's options).
+    AppearanceChanged { appearance: Appearance },
+    /// Finder saved the tags: read them again.
+    TagsChanged,
+    /// Give Explorer its desktop back and go.
+    Quit,
 }
 
 /// Control commands sent from Mako Shell / Settings to the optional `mako-decorator.exe` host.
@@ -204,6 +220,12 @@ pub fn calendar_pipe_name_for_user(username: &str) -> String {
     format!(r"\\.\pipe\mako-calendar-{suffix}")
 }
 
+/// Builds the per-user Windows named pipe path `\\.\pipe\mako-desktop-<user>`.
+pub fn desktop_pipe_name_for_user(username: &str) -> String {
+    let suffix = sanitize_username(username);
+    format!(r"\\.\pipe\mako-desktop-{suffix}")
+}
+
 fn current_user() -> String {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -242,6 +264,11 @@ pub fn default_decorator_pipe_name() -> String {
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "default".to_string());
     decorator_pipe_name_for_user(&user)
+}
+
+/// Returns `\\.\pipe\mako-desktop-<current_user>` using `USERNAME` / `USER` env vars.
+pub fn default_desktop_pipe_name() -> String {
+    desktop_pipe_name_for_user(&current_user())
 }
 
 /// Encodes a message as a single newline-terminated JSON line.
@@ -308,6 +335,11 @@ pub fn send_settings_message(pipe_path: &str, msg: &SettingsMessage) -> Result<(
 
 /// Sends a single `CalendarMessage` to a listening Calendar named pipe.
 pub fn send_calendar_message(pipe_path: &str, msg: &CalendarMessage) -> Result<(), IpcError> {
+    send_line(pipe_path, msg)
+}
+
+/// Sends a single `DesktopMessage` to a listening desktop named pipe.
+pub fn send_desktop_message(pipe_path: &str, msg: &DesktopMessage) -> Result<(), IpcError> {
     send_line(pipe_path, msg)
 }
 
@@ -397,6 +429,32 @@ mod tests {
         assert_eq!(
             settings_pipe_name_for_user("Deon M"),
             r"\\.\pipe\mako-settings-deon_m"
+        );
+    }
+
+    #[test]
+    fn desktop_messages_round_trip_json() {
+        for msg in [
+            DesktopMessage::AppearanceChanged {
+                appearance: Appearance::default(),
+            },
+            DesktopMessage::TagsChanged,
+            DesktopMessage::Quit,
+        ] {
+            let line = encode_line(&msg).unwrap();
+            assert_eq!(decode_line::<DesktopMessage>(&line).unwrap(), msg);
+        }
+        let chosen = FinderMessage::SetDesktop {
+            desktop: DesktopPreferences {
+                use_stacks: true,
+                ..DesktopPreferences::default()
+            },
+        };
+        let line = encode_line(&chosen).unwrap();
+        assert_eq!(decode_line::<FinderMessage>(&line).unwrap(), chosen);
+        assert_eq!(
+            desktop_pipe_name_for_user("Deon M"),
+            r"\\.\pipe\mako-desktop-deon_m"
         );
     }
 

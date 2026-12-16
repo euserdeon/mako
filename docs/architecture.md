@@ -98,6 +98,8 @@ flowchart TB
 | `shell/finder-bin` | `#![forbid(unsafe_code)]` | `mako-finder.exe` entry point + async FS, icon, thumbnail, path-completion, and Quick Look workers. |
 | `shell/settings-bin` | `#![forbid(unsafe_code)]` | `mako-settings.exe` single-instance native Settings application. |
 | `shell/calendar-bin` | `#![forbid(unsafe_code)]` | `mako-calendar.exe` single-instance native Calendar, Timers, Alarms, Stopwatch, and World Clock application. |
+| `shell/desktop-bin` | `#![forbid(unsafe_code)]` | `mako-desktop.exe`, started by the Dock while *Settings → Desktop* is on; it also starts itself again for Quick Look, properties and Windows' own menu. |
+| `shell/desktop-ui` | `#![forbid(unsafe_code)]` | The desktop in place of Explorer's: grid and places, Stacks, selection, rename, menus, and a CPU scene that draws only what changed. |
 | `tools/shell-recovery` | Win32 FFI (minimal) | Zero-shell-dependency standalone recovery tool and kernel-wait crash failsafe watchdog (`shell-recovery.exe`). |
 | `decorator/*` | Policy: `#![forbid(unsafe_code)]`; Host/Hook: isolated Win32 | Optional, disabled-by-default third-party Win32 titlebar decorator (`decorator-policy`, `mako-decorator-host`, `mako-decorator-hook`). |
 

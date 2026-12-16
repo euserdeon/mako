@@ -16,6 +16,7 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 mod windows_app {
+    use std::cell::Cell;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,11 +28,15 @@ mod windows_app {
     use platform_windows::dock_edge::{
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
+    use platform_windows::launcher::{
+        DockGlass, DockSide, LauncherKey, close_launcher, dock_glass_on, forget_dock_glass,
+        launcher_open, launcher_open_on, publish_dock_glass,
+    };
     use platform_windows::{
         AlertLook, AlertService, AppBarEdge, AppBarNotice, AsyncStackPreviewBuilder,
         AsyncTrashMonitor,
-        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, ClipboardHistoryService,
-        ContextMenuAction,
+        AsyncTrayRefresher, AsyncWindowTracker, BarItemJob, CaptureSource, CatalogUpdates, ClipboardHistoryService,
+        ContextMenuAction, DesktopService,
         ContextMenuState, ContextMenuWindowEntry, DisplayInfo, DockIconTargets, DockIpcServer,
         DockLaunchTrace, DockPlace,
         DockWakeHandle, DockWindowEvent, DockWindowHandler, EmergencyHotkeyGuard, GlassCaptures,
@@ -42,14 +47,14 @@ mod windows_app {
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
         WindowAnimator, WindowShadowGuard, WindowSwitcherService, WindowTopSettleAnimator,
         all_monitors_metrics, apply_desktop_wallpaper,
-        default_downloads_folder, display_metrics, display_rect_of_window, displays,
+        default_downloads_folder, display_metrics, display_rect_of_window, displays, share_dock_config_path,
         displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
         is_autostart_enabled, open_shell_target, pointer_monitor, primary_monitor_metrics,
         probe_monitors_window_context, query_battery_status_fast, refresh_scope_for_item,
-        resolve_active_app, restore_leftover_taskbar_state, run_probe_dwm_visual,
+        restore_leftover_taskbar_state, run_probe_dwm_visual,
         set_autostart_enabled, shell_diag, show_tile_preview, shutdown_recovery_watchdog,
         spawn_drop_paths_into_folder, spawn_empty_recycle_bin, spawn_launch_app,
-        spawn_move_paths_to_trash, spawn_notify_calendar, spawn_notify_finder_language,
+        spawn_move_paths_to_trash, started_app, spawn_notify_calendar, spawn_notify_finder, spawn_notify_finder_language,
         spawn_notify_settings, spawn_open_or_launch_finder, spawn_open_recycle_bin,
         spawn_open_settings, spawn_open_settings_page, spawn_pick_stack_folder,
         system_prefers_24h_clock, system_ui_language,
@@ -58,7 +63,7 @@ mod windows_app {
     use shell_core::display::{extra_dock_displays, filters_by_display, reconcile_docks};
     use shell_core::dock_visibility::NEAR_EDGE_DIPS;
     use shell_core::{
-        ActiveAppInfo, Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
+        Appearance, BatteryStatus, DockCommand, DockConfig, DockDisplays,
         DockHideMode, DockModel, DockPosition, DockSlide, DockTheme, DockThemeMode,
         DockUtilityKind,
         DockVisibility, GlassMode, IconBitmap, InterfaceTheme, Language, MAX_PINNED_TRAY_BAR_ICONS,
@@ -343,6 +348,8 @@ mod windows_app {
             secondary_click: bool,
         },
         Spotlight,
+        /// Out of the Dock on this display, or on the one the pointer is on.
+        Launcher(Option<ScreenRect>),
         Welcome,
     }
 
@@ -371,8 +378,6 @@ mod windows_app {
         ui: DockUiState,
         scene: DockRenderScene,
         top_bar: TopMenuBarHost,
-        active_app: ActiveAppInfo,
-        last_active_hwnd: Option<WindowId>,
         battery: BatteryStatus,
         network: NetworkStatus,
         now_playing_media: MediaPlaybackState,
@@ -435,8 +440,15 @@ mod windows_app {
         slide_px: f32,
         /// Signed `(dx, dy)` shift applied by the current hide slide.
         slide_offset: (f32, f32),
+        /// Kept up by the launcher until now.
+        came_for_launcher: bool,
         /// A button is held down on the Dock.
         pressed: bool,
+        /// The icon was pressed with the launcher open over the apps: a click there goes to the
+        /// app, even when it is the one right behind the launcher.
+        over_launcher: bool,
+        /// The same, noted before the press takes the foreground from the launcher.
+        pressing_over_launcher: Cell<bool>,
         /// An external OLE file drag is currently hovering over the Dock (keeps auto-hide open).
         external_drag_over: bool,
         /// App id of the icon pressed on `LeftPress`, kept stable if windows change before drag.
@@ -506,6 +518,8 @@ mod windows_app {
         TrashFiles(Vec<PathBuf>),
         Appearance(Appearance),
         ToggleReplaceTaskbar,
+        /// Opens the launcher out of the Dock on this display.
+        Launcher(ScreenRect),
         Exit,
     }
 
@@ -522,6 +536,8 @@ mod windows_app {
         switcher_actions: Receiver<SwitcherAction>,
         /// Global `Ctrl+Alt+...` window tiling hotkeys (RAII, unregistered live when disabled).
         tiling_hotkeys: Option<TilingHotkeysGuard>,
+        /// Opens the launcher with a tap of the Windows key, while it is on in Settings.
+        launcher_key: Option<LauncherKey>,
         /// Pre-tile bounds history for `TileAction::Restore`.
         tile_history: TileHistory,
         /// Event-driven off-thread Windows Recycle Bin monitor (`0%` idle CPU).
@@ -555,6 +571,8 @@ mod windows_app {
         smoke_test_ms: Option<u64>,
         /// Window shadows are off while the shell runs; dropping this puts them back.
         window_shadows: Option<WindowShadowGuard>,
+        /// Runs `mako-desktop.exe` while Settings -> Desktop is on.
+        desktop: Option<DesktopService>,
     }
 
     /// A Dock on another display, as the main Dock knows it.
@@ -683,13 +701,22 @@ mod windows_app {
             items + DockApp::CANVAS_HEADROOM_ITEMS,
             utilities,
             2,
-            &theme.clone().with_overrides(
-                shell_core::DockPreferences::MAX_ICON_SIZE,
-                shell_core::DockPreferences::MAX_MAGNIFICATION,
-            ),
+            &largest(theme),
             max_extent,
             position,
         )
+    }
+
+    /// `theme` with the largest icons and magnification Settings offers, as far from its edge as it
+    /// can be set.
+    fn largest(theme: &DockTheme) -> DockTheme {
+        DockTheme {
+            edge_gap: shell_core::DockPreferences::MAX_EDGE_GAP,
+            ..theme.clone().with_overrides(
+                shell_core::DockPreferences::MAX_ICON_SIZE,
+                shell_core::DockPreferences::MAX_MAGNIFICATION,
+            )
+        }
     }
 
     impl DockApp {
@@ -763,8 +790,6 @@ mod windows_app {
                 system_24h: false,
                 monitors: Vec::new(),
                 top_bar: TopMenuBarHost::new(),
-                active_app: ActiveAppInfo::default(),
-                last_active_hwnd: None,
                 battery: BatteryStatus::default(),
                 network: NetworkStatus::default(),
                 now_playing_media: MediaPlaybackState::default(),
@@ -806,7 +831,10 @@ mod windows_app {
                 reveal_trace: None,
                 slide_px: 0.0,
                 slide_offset: (0.0, 0.0),
+                came_for_launcher: false,
                 pressed: false,
+                over_launcher: false,
+                pressing_over_launcher: Cell::new(false),
                 external_drag_over: false,
                 pressed_app_id: None,
                 pressed_stack_id: None,
@@ -1141,6 +1169,29 @@ mod windows_app {
                     .chain(bars)
                     .collect(),
             );
+            if let Some(switcher) = &main.switcher {
+                let by_display = displays
+                    .iter()
+                    .filter_map(|display| {
+                        let screen = display.metrics.screen_rect;
+                        let bar = self
+                            .top_bar
+                            .bars
+                            .iter()
+                            .find(|bar| bar.monitor.metrics.screen_rect == screen)
+                            .and_then(|bar| bar.capture_source());
+                        let capture = bar.or_else(|| {
+                            if display.primary {
+                                window.capture_source()
+                            } else {
+                                main.other_dock_at(&displays, screen)?.capture.clone()
+                            }
+                        })?;
+                        Some((screen, capture))
+                    })
+                    .collect();
+                switcher.set_display_captures(by_display);
+            }
         }
 
         /// The capture for the glass of a menu or panel opening on `monitor`: the one that display
@@ -1230,6 +1281,7 @@ mod windows_app {
                         spawn_notify_settings(appearance);
                     }
                     DockRequest::ToggleReplaceTaskbar => self.toggle_replace_taskbar(window),
+                    DockRequest::Launcher(display) => self.open_launcher(Some(display), window),
                     DockRequest::Exit => self.shutdown_before_exit(window),
                 }
             }
@@ -1308,7 +1360,6 @@ mod windows_app {
             if !self.top_bar.is_empty() {
                 self.top_bar.relayout_all(
                     self.resolved_lang(),
-                    &self.active_app,
                     self.battery,
                     &self.menu_bar_cfg,
                     self.replace_taskbar,
@@ -1331,11 +1382,14 @@ mod windows_app {
                 || item.exec.eq_ignore_ascii_case("mako-finder.exe")
         }
 
+        /// How far from its edge the window has the Dock at its default distance. It stays put
+        /// however far that is set: the Dock moves in it (`DockTheme::raised`).
+        const WINDOW_MARGIN: i32 = shell_core::DockPreferences::EDGE_GAP as i32;
+
         fn compute_window_rect(
             anchor: ScreenRect,
             canvas_w: u32,
             canvas_h: u32,
-            theme: &DockTheme,
             position: DockPosition,
         ) -> ScreenRect {
             match position {
@@ -1344,13 +1398,13 @@ mod windows_app {
                     let h = canvas_h as i32;
                     let x = anchor.x + (anchor.width - w) / 2;
                     let y = anchor.bottom() - h + DOCK_SHADOW_PAD_BOTTOM as i32
-                        - theme.bottom_margin as i32;
+                        - Self::WINDOW_MARGIN;
                     ScreenRect::new(x, y.max(anchor.y), w, h)
                 }
                 DockPosition::Left => {
                     let w = (canvas_w as i32).min(anchor.width.max(176));
                     let h = (canvas_h as i32).min(anchor.height.max(220));
-                    let x = anchor.x - DOCK_SHADOW_PAD_BOTTOM as i32 + theme.bottom_margin as i32;
+                    let x = anchor.x - DOCK_SHADOW_PAD_BOTTOM as i32 + Self::WINDOW_MARGIN;
                     let y = anchor.y + (anchor.height - h) / 2;
                     ScreenRect::new(x.max(anchor.x - DOCK_SHADOW_PAD_BOTTOM as i32), y.max(anchor.y), w, h)
                 }
@@ -1358,7 +1412,7 @@ mod windows_app {
                     let w = (canvas_w as i32).min(anchor.width.max(176));
                     let h = (canvas_h as i32).min(anchor.height.max(220));
                     let x = anchor.right() - w + DOCK_SHADOW_PAD_BOTTOM as i32
-                        - theme.bottom_margin as i32;
+                        - Self::WINDOW_MARGIN;
                     let y = anchor.y + (anchor.height - h) / 2;
                     ScreenRect::new(x, y.max(anchor.y), w, h)
                 }
@@ -1374,10 +1428,7 @@ mod windows_app {
         /// offers, so changing either there redraws the Dock in place instead of resizing and
         /// re-centring its window (which flashed it and moved it around).
         fn canvas_theme(&self) -> DockTheme {
-            self.theme.clone().with_overrides(
-                shell_core::DockPreferences::MAX_ICON_SIZE,
-                shell_core::DockPreferences::MAX_MAGNIFICATION,
-            )
+            largest(&self.theme)
         }
 
         fn dock_position(&self) -> DockPosition {
@@ -1450,7 +1501,7 @@ mod windows_app {
 
         fn apply_canvas(&mut self, cw: u32, ch: u32) {
             self.window_rect =
-                Self::compute_window_rect(self.anchor(), cw, ch, &self.theme, self.dock_position());
+                Self::compute_window_rect(self.anchor(), cw, ch, self.dock_position());
             self.hit_region_mode = HitRegionMode::Unset;
             if !self.frame_buf.is_empty() {
                 let pixels = (self.window_rect.width as usize) * (self.window_rect.height as usize);
@@ -1642,7 +1693,6 @@ mod windows_app {
                 if !self.top_bar.is_empty() {
                     self.top_bar.relayout_all(
                         self.resolved_lang(),
-                        &self.active_app,
                         self.battery,
                         &self.menu_bar_cfg,
                         self.replace_taskbar,
@@ -1653,20 +1703,11 @@ mod windows_app {
             }
         }
 
-        /// Follows the app in front, whose name and menus the top menu bar shows.
-        fn track_active_app(&mut self) {
-            let next = resolve_active_app(&self.windows, self.last_active_hwnd, self.shell_pid);
-            if let Some(h) = next.hwnd {
-                self.last_active_hwnd = Some(h);
-            }
-            if next == self.active_app {
-                return;
-            }
-            self.active_app = next;
-            if !self.top_bar.is_empty() {
+        /// Each top menu bar follows the app in front on its display, whose name and menus it shows.
+        fn track_active_apps(&mut self) {
+            if self.top_bar.track_active_apps(&self.windows, self.shell_pid) {
                 self.top_bar.relayout_all(
                     self.resolved_lang(),
-                    &self.active_app,
                     self.battery,
                     &self.menu_bar_cfg,
                     self.replace_taskbar,
@@ -1745,9 +1786,10 @@ mod windows_app {
                     &self.menu_bar_cfg,
                 );
                 window.schedule_clock_timer(next_ms);
+                self.top_bar
+                    .track_active_apps(&self.windows, self.shell_pid);
                 self.top_bar.relayout_all(
                     self.resolved_lang(),
-                    &self.active_app,
                     self.battery,
                     &self.menu_bar_cfg,
                     self.replace_taskbar,
@@ -1835,7 +1877,6 @@ mod windows_app {
             window.schedule_clock_timer(next_ms);
             self.top_bar.relayout_all(
                 self.resolved_lang(),
-                &self.active_app,
                 self.battery,
                 &self.menu_bar_cfg,
                 self.replace_taskbar,
@@ -1921,10 +1962,13 @@ mod windows_app {
                             .map(PathBuf::from)
                             .unwrap_or_else(|| PathBuf::from(r"C:\"));
                         self.open_finder_at(home);
+                    } else if let Some(win) = self.window_of_target(&target) {
+                        self.bring_forward(win);
                     } else {
                         open_shell_target(&target);
                     }
                 }
+                TopBarEffect::FocusWindow(win) => self.bring_forward(win),
                 TopBarEffect::EmptyTrash => {
                     self.empty_trash(window);
                 }
@@ -1949,6 +1993,42 @@ mod windows_app {
                 TopBarEffect::QuitMako => {
                     self.shutdown_before_exit(window);
                 }
+            }
+        }
+
+        /// The window to bring forward for `target`, picked in the launcher or Spotlight, when the
+        /// app it starts is running.
+        fn window_of_target(&self, target: &str) -> Option<WindowId> {
+            let app = started_app(target)?;
+            let its: Vec<WindowId> = self
+                .windows
+                .iter()
+                .filter(|window| app.is(&window.exe_path))
+                .map(|window| window.id)
+                .collect();
+            let mut items = self.model.items().iter();
+            items
+                .find(|item| item.windows.iter().any(|win| its.contains(win)))
+                .and_then(|item| item.primary_window())
+        }
+
+        /// Brings `win` forward with the motion it has from the Dock: out of its icon when it is
+        /// minimized, or over what covers it.
+        fn bring_forward(&mut self, win: WindowId) {
+            let icon = self
+                .model
+                .items()
+                .iter()
+                .position(|item| item.windows.contains(&win))
+                .map_or_else(|| self.glass_screen_rect(), |idx| self.icon_screen_rect(idx));
+            let trace = DockLaunchTrace::begin();
+            let animated = if self.tracker.is_window_minimized(win) {
+                self.try_restore(win, icon, trace)
+            } else {
+                self.try_activate(win, trace)
+            };
+            if !animated {
+                self.tracker.activate_from_switcher(win, trace);
             }
         }
 
@@ -2008,10 +2088,14 @@ mod windows_app {
             };
             // Whatever it ends up waiting on, the shell is gone in a few seconds.
             end_process_after(EXIT_DEADLINE);
+            // Explorer has its desktop back.
+            main.desktop = None;
             // The other Docks leave the screen while this one stops its services.
             for other in &main.others {
                 other.tell(DockNote::Quit);
             }
+            // The Windows key is Start's again at once.
+            main.launcher_key = None;
             main.window_animator.shutdown();
             main.switcher = None;
             main.hud = None;
@@ -2289,6 +2373,38 @@ mod windows_app {
             self.hit_region_mode = HitRegionMode::Tight;
         }
 
+        /// Tells the launcher, which comes out of this glass, where it is drawn now.
+        fn publish_glass(&self, window: &LayeredDockWindow) {
+            let pill = self.scene.pill_rect;
+            let now = [
+                self.window_rect.x as f32 + pill.x,
+                self.window_rect.y as f32 + pill.y,
+                pill.width,
+                pill.height,
+            ];
+            let rest = if self.is_hovering && self.slide_px == 0.0 {
+                let r = self.rest_glass;
+                [r.x as f32, r.y as f32, r.width as f32, r.height as f32]
+            } else {
+                let (dx, dy) = self.slide_offset;
+                [now[0] - dx, now[1] - dy, now[2], now[3]]
+            };
+            publish_dock_glass(
+                window.ipc_wake_handle(),
+                self.monitor.screen_rect,
+                DockGlass {
+                    now,
+                    rest,
+                    corner_radius: self.scene.pill_corner_radius,
+                    side: match self.dock_position() {
+                        DockPosition::Bottom => DockSide::Bottom,
+                        DockPosition::Left => DockSide::Left,
+                        DockPosition::Right => DockSide::Right,
+                    },
+                },
+            );
+        }
+
         fn render_and_present(&mut self, window: &mut LayeredDockWindow) {
             let cw = self.window_rect.width as u32;
             let ch = self.window_rect.height as u32;
@@ -2309,6 +2425,8 @@ mod windows_app {
                 self.slide_px = self.scene.slide_travel() * slide;
                 self.slide_offset = self.scene.shift_off_edge(self.slide_px);
             }
+
+            self.publish_glass(window);
 
             if self.icon_keys.len() != self.model.items().len()
                 || self.utility_icon_keys.len() != self.model.utilities().len()
@@ -2547,6 +2665,9 @@ mod windows_app {
                     // Whoever changed it (Settings, the Dock's menu, the top bar), an open
                     // Calendar follows: theme, accent, glass and language.
                     spawn_notify_calendar(appearance);
+                    if let Some(desktop) = &main.desktop {
+                        desktop.apply(appearance);
+                    }
                     if language_changed {
                         spawn_notify_finder_language(language);
                     }
@@ -2585,6 +2706,13 @@ mod windows_app {
                 {
                     switcher.set_enabled(appearance.dock.show_window_switcher);
                 }
+                if previous_dock.launcher_key != appearance.dock.launcher_key {
+                    main.launcher_key = if appearance.dock.launcher_key {
+                        LauncherKey::start(window.hwnd())
+                    } else {
+                        None
+                    };
+                }
                 if previous_dock.show_window_tiling != appearance.dock.show_window_tiling {
                     main.tiling_hotkeys = if appearance.dock.show_window_tiling {
                         Some(TilingHotkeysGuard::register(window.hwnd()))
@@ -2617,7 +2745,8 @@ mod windows_app {
             if self.theme != theme {
                 // Settings -> Desktop & Dock: the window is already sized for any icon size and
                 // magnification (`canvas_theme`), so only the reserved screen strip follows.
-                let resized = self.theme.base_icon_size != theme.base_icon_size;
+                let resized = self.theme.base_icon_size != theme.base_icon_size
+                    || self.theme.edge_gap != theme.edge_gap;
                 self.theme = theme;
                 if resized {
                     self.apply_appbar_if_enabled();
@@ -2663,36 +2792,29 @@ mod windows_app {
             }
 
             if self.is_main() {
-                let next_appearance = self.appearance;
+                spawn_notify_finder(self.appearance);
                 let dark_changed = previous_mode.is_dark() != next_mode.is_dark();
                 let ipc_mode = if self.theme.mode.is_dark() {
                     IpcThemeMode::Dark
                 } else {
                     IpcThemeMode::Light
                 };
-                let _ = std::thread::Builder::new()
-                    .name("mako-dock-ipc-tx".to_string())
-                    .spawn(move || {
-                        let pipe = default_pipe_name();
-                        let _ = send_dock_message(
-                            &pipe,
-                            &DockMessage::AppearanceChanged {
-                                appearance: next_appearance,
-                            },
-                        );
-                        if dark_changed {
+                if dark_changed {
+                    let _ = std::thread::Builder::new()
+                        .name("mako-dock-ipc-tx".to_string())
+                        .spawn(move || {
                             let _ = send_dock_message(
-                                &pipe,
+                                &default_pipe_name(),
                                 &DockMessage::ThemeChanged { mode: ipc_mode },
                             );
-                        }
-                    });
+                        });
+                }
             }
         }
 
         /// How tall a strip the Dock reserves at the bottom of its monitor.
         fn reserved_height(theme: &DockTheme) -> i32 {
-            (theme.base_icon_size + theme.pill_padding_y * 2.0 + 18.0).ceil() as i32
+            (theme.base_icon_size + theme.pill_padding_y * 2.0 + 18.0 + theme.raised()).ceil() as i32
         }
 
         /// Only a Dock that never hides keeps its strip of the screen (maximized windows stop
@@ -2780,10 +2902,17 @@ mod windows_app {
                 receiving: self.icon_targets.receiving(self.monitor.screen_rect),
                 engaged: self.pressed
                     || self.external_drag_over
-                    || window.context_menu_open(),
+                    || window.context_menu_open()
+                    || launcher_open_on(self.monitor.screen_rect),
             };
             let now = self.clock.elapsed();
             let state = self.visibility.update(input, now);
+            if launcher_open_on(self.monitor.screen_rect) {
+                self.came_for_launcher = true;
+            } else if state.shown {
+                // It stays up without the launcher: a later full-screen app is another matter.
+                self.came_for_launcher = false;
+            }
             if state.wake_at != self.visibility_wake {
                 // A delay of the rule runs out exactly then, not at the next heartbeat.
                 self.visibility_wake = state.wake_at;
@@ -2808,8 +2937,10 @@ mod windows_app {
             if hide == self.slide.is_hidden() {
                 return;
             }
-            if hide && input.full_screen {
-                // A full-screen app took the display: gone at once, never sliding over it.
+            let came_for_launcher = std::mem::take(&mut self.came_for_launcher);
+            if hide && input.full_screen && !came_for_launcher {
+                // A full-screen app took the display: gone at once, never sliding over it. (With
+                // the launcher it came up over one, and slides away with it.)
                 self.slide = DockSlide::hidden();
                 self.render_and_present(window);
                 window.set_hidden(true);
@@ -2851,6 +2982,8 @@ mod windows_app {
         }
 
         fn activates_on_press(&self, local_x: f32, local_y: f32) -> bool {
+            let over_launcher = launcher_open();
+            self.pressing_over_launcher.set(over_launcher);
             match self.hit_at(local_x, local_y) {
                 HitResult::Utility(_) => true,
                 HitResult::Item(idx) => {
@@ -2861,7 +2994,9 @@ mod windows_app {
                     // the foreground first. Every other icon launches or focuses an app.
                     !item
                         .primary_window()
-                        .is_some_and(|window| !Self::is_finder(item) && is_active_window(window))
+                        .is_some_and(|window| {
+                            !over_launcher && !Self::is_finder(item) && is_active_window(window)
+                        })
                 }
                 _ => false,
             }
@@ -3112,6 +3247,7 @@ mod windows_app {
                 }
                 DockWindowEvent::LeftPress(lx, ly) => {
                     self.pressed = true;
+                    self.over_launcher = self.pressing_over_launcher.take() || launcher_open();
                     // macOS: the held-down icon is drawn darker, at once, and nothing moves.
                     match self.hit_at(lx, ly) {
                         HitResult::Item(idx) => {
@@ -3513,11 +3649,13 @@ mod windows_app {
                         PanelOutcome::Closed
                         | PanelOutcome::ScrubTo(_)
                         | PanelOutcome::NavigateHorizontal(_)
-                        | PanelOutcome::SpotlightAction(_) => {}
+                        | PanelOutcome::SpotlightAction(_)
+                        | PanelOutcome::Power(_) => {}
                     }
                 }
                 DockWindowEvent::LeftClick(lx, ly) => {
                     let trace = DockLaunchTrace::begin();
+                    let over_launcher = std::mem::take(&mut self.over_launcher);
                     let hit = self.hit_at(lx, ly);
                     trace.record(format_args!(
                         "click received x={lx:.0} y={ly:.0} hit={hit:?}"
@@ -3555,7 +3693,7 @@ mod windows_app {
                                     if self.try_restore(win_id, icon_rect, trace) {
                                         return;
                                     }
-                                } else if is_active_window(win_id) {
+                                } else if !over_launcher && is_active_window(win_id) {
                                     self.minimize_into(win_id, icon_rect);
                                     return;
                                 } else if self.try_activate(win_id, trace) {
@@ -3621,7 +3759,7 @@ mod windows_app {
                                 DockCommand::FocusOrToggleWindow(win_id) => {
                                     let win_id = self.window_here(idx, win_id);
                                     let minimized = self.tracker.is_window_minimized(win_id);
-                                    let active = !minimized && is_active_window(win_id);
+                                    let active = !minimized && !over_launcher && is_active_window(win_id);
                                     shell_diag(&format!(
                                         "dock click: app={app_id} win={:#x} minimized={minimized} active={active}",
                                         win_id.0
@@ -3645,6 +3783,9 @@ mod windows_app {
                         } else {
                             trace.record(format_args!(
                                 "no command: item has no HWND or launch target"
+                            ));
+                            shell_diag(&format!(
+                                "dock click: app={app_id} has no window and nothing to launch"
                             ));
                             focus_return.restore();
                         }
@@ -4086,6 +4227,13 @@ mod windows_app {
                             }
                         }
                         ContextMenuAction::OpenSettings => spawn_open_settings(),
+                        ContextMenuAction::OpenLauncher => {
+                            let here = self.monitor.screen_rect;
+                            match &self.role {
+                                DockRole::Main(_) => self.open_launcher(Some(here), window),
+                                DockRole::Other(link) => link.ask(DockRequest::Launcher(here)),
+                            }
+                        }
                         ContextMenuAction::ExitShell => {
                             self.shutdown_before_exit(window);
                         }
@@ -4108,7 +4256,7 @@ mod windows_app {
                             other.tell(DockNote::Windows(Arc::clone(&windows)));
                         }
                         self.windows = windows;
-                        self.track_active_app();
+                        self.track_active_apps();
                         if self.refresh_windows() {
                             if self.ui.is_animating() {
                                 self.wake_animation(window);
@@ -4143,6 +4291,8 @@ mod windows_app {
                             self.wake_bar_animation(window);
                         }
                     }
+                    // It may be on another display now.
+                    self.track_active_apps();
                     self.update_top_bar_window_context(window);
                 }
                 DockWindowEvent::ClockMinuteTick => {
@@ -4156,7 +4306,6 @@ mod windows_app {
                         if changed {
                             self.top_bar.relayout_all(
                                 self.resolved_lang(),
-                                &self.active_app,
                                 self.battery,
                                 &self.menu_bar_cfg,
                                 self.replace_taskbar,
@@ -4187,7 +4336,6 @@ mod windows_app {
                         if changed {
                             self.top_bar.relayout_all(
                                 self.resolved_lang(),
-                                &self.active_app,
                                 self.battery,
                                 &self.menu_bar_cfg,
                                 self.replace_taskbar,
@@ -4356,7 +4504,18 @@ mod windows_app {
                         self.wake_bar_animation(window);
                     }
                 }
+                DockWindowEvent::LauncherKey => {
+                    if launcher_open() {
+                        // Tapped again: back into the Dock.
+                        close_launcher(true);
+                    } else {
+                        self.open_launcher(None, window);
+                    }
+                }
                 DockWindowEvent::SpotlightHotkey => {
+                    if launcher_open() {
+                        close_launcher(false);
+                    }
                     self.pending_modal = Some(DeferredTopBarModal::Spotlight);
                     window.queue_top_bar_modal();
                 }
@@ -4393,6 +4552,7 @@ mod windows_app {
                     let mut preview = None;
                     let mut set_replace_taskbar = None;
                     let mut set_dynamic_wallpaper = None;
+                    let mut set_desktop = None;
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
@@ -4413,6 +4573,7 @@ mod windows_app {
                                 set_dynamic_wallpaper = Some((enabled, light_path, dark_path));
                             }
                             FinderMessage::CalendarChanged => calendar = true,
+                            FinderMessage::SetDesktop { desktop } => set_desktop = Some(desktop),
                             _ => {}
                         }
                     }
@@ -4432,7 +4593,6 @@ mod windows_app {
                             if changed {
                                 self.top_bar.relayout_all(
                                     self.resolved_lang(),
-                                    &self.active_app,
                                     self.battery,
                                     &self.menu_bar_cfg,
                                     self.replace_taskbar,
@@ -4454,7 +4614,6 @@ mod windows_app {
                         if self.top_bar.set_now_playing(pill) && !self.top_bar.is_empty() {
                             self.top_bar.relayout_all(
                                 self.resolved_lang(),
-                                &self.active_app,
                                 self.battery,
                                 &self.menu_bar_cfg,
                                 self.replace_taskbar,
@@ -4466,6 +4625,16 @@ mod windows_app {
                     if let Some(mut appearance) = preview {
                         appearance.glass = appearance.glass.sanitize();
                         self.apply_appearance(appearance, window);
+                    }
+                    // View options chosen in the desktop's own menus. Whether it is on at all
+                    // is for Settings to say.
+                    if let Some(desktop) = set_desktop {
+                        let mut appearance = self.appearance;
+                        let enabled = appearance.desktop.enabled;
+                        appearance.desktop = desktop.sanitize();
+                        appearance.desktop.enabled = enabled;
+                        self.apply_appearance(appearance, window);
+                        spawn_notify_settings(appearance);
                     }
                     if let Some(enabled) = set_replace_taskbar
                         && enabled != self.replace_taskbar
@@ -4670,6 +4839,29 @@ mod windows_app {
                         capture_source: self.capture_for(&monitor, window),
                     })
                 }
+                DeferredTopBarModal::Launcher(display) => {
+                    let monitor = self.launcher_monitor(display);
+                    let catalog = self.merged_spotlight_catalog(worker, lang);
+                    // What was opened since then shows up as soon as it is read.
+                    let updates = CatalogUpdates::default();
+                    let pinned = self.model.pinned().to_vec();
+                    worker.refresh_spotlight_into(pinned, lang, &updates);
+                    Some(TopBarModalJob::Launcher {
+                        monitor,
+                        theme: Box::new(self.theme.clone()),
+                        lang,
+                        use_24h,
+                        quick_actions: self.menu_bar_cfg.spotlight_quick_actions,
+                        preferences: self.appearance.launcher,
+                        keeps_clips: self.menu_bar_cfg.spotlight_clipboard_history,
+                        catalog,
+                        updates,
+                        control_center: Box::new(worker.control_center()),
+                        notify_hwnd_raw: window.hwnd().0 as isize,
+                        dcomp_ctx,
+                        capture_source: self.capture_for(&monitor, window),
+                    })
+                }
                 DeferredTopBarModal::Welcome => {
                     let monitor = self
                         .monitors
@@ -4700,11 +4892,11 @@ mod windows_app {
                     item_id,
                     secondary_click,
                 } => {
-                    let (monitor, scrub_targets) = self
+                    let (monitor, scrub_targets, active_app) = self
                         .top_bar
                         .bars
                         .get(monitor_idx)
-                        .map(|b| (b.monitor, b.scrub_targets()))?;
+                        .map(|b| (b.monitor, b.scrub_targets(), b.active_app.clone()))?;
                     // Kick only the targeted background refresh relevant to the clicked item.
                     let scope = refresh_scope_for_item(item_id);
                     if scope.network_scan {
@@ -4729,7 +4921,7 @@ mod windows_app {
                         lang,
                         use_24h,
                         gpu_active: window.has_gpu_glass(),
-                        active_app: self.active_app.clone(),
+                        active_app,
                         all_windows: self.windows.as_ref().clone(),
                         shell_pid: self.shell_pid,
                         pinned_apps: self.model.pinned().to_vec(),
@@ -4762,6 +4954,33 @@ mod windows_app {
     }
 
     impl DockApp {
+        /// Opens the launcher on `display`, or where the pointer is, in place of the popup open.
+        fn open_launcher(&mut self, display: Option<ScreenRect>, window: &mut LayeredDockWindow) {
+            if window.context_menu_open() {
+                window.dismiss_popup(false);
+            }
+            self.pending_modal = Some(DeferredTopBarModal::Launcher(display));
+            window.queue_top_bar_modal();
+        }
+
+        /// The display the launcher opens on: the one asked for or the pointer's, when a Dock
+        /// is there for it to come out of, or else the main Dock's.
+        fn launcher_monitor(&self, display: Option<ScreenRect>) -> MonitorEntry {
+            let on = |rect: ScreenRect| {
+                let mut all = self.monitors.iter().copied();
+                all.find(|m| m.metrics.screen_rect == rect)
+            };
+            display
+                .map_or_else(|| pointer_monitor(&self.monitors), on)
+                .filter(|m| dock_glass_on(m.metrics.screen_rect).is_some())
+                .or_else(|| on(self.monitor.screen_rect))
+                .unwrap_or(MonitorEntry {
+                    metrics: self.monitor,
+                    is_primary: true,
+                    hmon_raw: 0,
+                })
+        }
+
         fn merged_spotlight_catalog(
             &self,
             worker: &SystemStatusWorker,
@@ -4810,6 +5029,7 @@ mod windows_app {
         };
 
         let config_path = cli.config_path.unwrap_or_else(default_config_path);
+        share_dock_config_path(&config_path);
         let config_existed = config_path.exists();
         let mut config = DockConfig::load_or_create(&config_path)
             .with_context(|| format!("failed to load dock config at {}", config_path.display()))?;
@@ -4849,8 +5069,6 @@ mod windows_app {
         let initial_windows = tracker.list_windows().unwrap_or_default();
         model.sync_windows(&initial_windows, shell_pid);
         let windows = Arc::new(initial_windows.clone());
-        let active_app = resolve_active_app(&initial_windows, None, shell_pid);
-        let last_active_hwnd = active_app.hwnd;
         let battery = query_battery_status_fast(PowerMode::Balanced);
         let network = NetworkStatus::default();
 
@@ -4880,7 +5098,6 @@ mod windows_app {
             dock_anchor_for(monitor, replace_taskbar, None, dock_pos),
             cw,
             ch,
-            &theme,
             dock_pos,
         );
 
@@ -4924,7 +5141,6 @@ mod windows_app {
             dock_anchor_for(monitor, replace_taskbar, appbar.reserved(), dock_pos),
             cw,
             ch,
-            &theme,
             dock_pos,
         );
 
@@ -4942,7 +5158,7 @@ mod windows_app {
 
         let icon_targets = DockIconTargets::new();
         icon_targets.watch(window.ipc_wake_handle());
-        // A Genie must not show in the Dock's own glass (the other animations do).
+        // The Dock's glass sees the animations through these.
         icon_targets.set_glass_captures(glass_captures.clone());
         let mut window_animator = WindowAnimator::new(icon_targets.clone());
         window_animator.apply_settings(appearance.animations);
@@ -4986,6 +5202,9 @@ mod windows_app {
                 .dock
                 .show_window_tiling
                 .then(|| TilingHotkeysGuard::register(window.hwnd())),
+            launcher_key: (appearance.dock.launcher_key && cli.smoke_test_ms.is_none())
+                .then(|| LauncherKey::start(window.hwnd()))
+                .flatten(),
             tile_history: TileHistory::default(),
             trash_monitor,
             clipboard: ClipboardHistoryService::start(menu_bar_cfg.spotlight_clipboard_history),
@@ -5012,6 +5231,10 @@ mod windows_app {
             sentinel: SentinelGuard::spawn(),
             smoke_test_ms: cli.smoke_test_ms,
             window_shadows: Some(window_shadows),
+            desktop: cli
+                .smoke_test_ms
+                .is_none()
+                .then(|| DesktopService::start(config_path.clone(), appearance)),
         };
         let mut app = DockApp::new(
             &window,
@@ -5038,8 +5261,6 @@ mod windows_app {
         app.system_lang = system_lang;
         app.system_24h = system_24h;
         app.monitors = monitors;
-        app.active_app = active_app;
-        app.last_active_hwnd = last_active_hwnd;
         app.battery = battery;
         app.network = network;
         app.status_worker = Some(status_worker);
@@ -5145,7 +5366,6 @@ mod windows_app {
             dock_anchor_for(monitor, replace_taskbar, None, dock_pos),
             cw,
             ch,
-            &theme,
             dock_pos,
         );
         let mut window = match LayeredDockWindow::create(initial_rect) {
@@ -5164,7 +5384,6 @@ mod windows_app {
             dock_anchor_for(monitor, replace_taskbar, appbar.reserved(), dock_pos),
             cw,
             ch,
-            &theme,
             dock_pos,
         );
         let device = link.device.clone();
@@ -5214,6 +5433,7 @@ mod windows_app {
         // Its windows go into the main Dock again.
         app.icon_targets.remove_other(app.monitor.screen_rect);
         app.icon_targets.forget_dock(hwnd);
+        forget_dock_glass(wake);
         Ok(())
     }
 

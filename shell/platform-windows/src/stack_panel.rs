@@ -70,20 +70,20 @@ enum StackControl {
     RemoveStack,
 }
 
-struct StackIconJob {
-    generation: u64,
-    path: String,
-    is_dir: bool,
-    size: u32,
+pub(super) struct StackIconJob {
+    pub(super) generation: u64,
+    pub(super) path: String,
+    pub(super) is_dir: bool,
+    pub(super) size: u32,
 }
 
-struct StackIconWorker {
+pub(super) struct StackIconWorker {
     tx: Option<Sender<StackIconJob>>,
-    rx: Receiver<(u64, String, IconBitmap)>,
+    pub(super) rx: Receiver<(u64, String, IconBitmap)>,
 }
 
 impl StackIconWorker {
-    fn start(wake: PanelWake) -> Self {
+    pub(super) fn start(wake: PanelWake) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<StackIconJob>();
         let (done_tx, done_rx) = mpsc::channel::<(u64, String, IconBitmap)>();
         let _ = std::thread::Builder::new()
@@ -105,7 +105,7 @@ impl StackIconWorker {
         }
     }
 
-    fn enqueue(&self, job: StackIconJob) {
+    pub(super) fn enqueue(&self, job: StackIconJob) {
         if let Some(ref tx) = self.tx {
             let _ = tx.send(job);
         }

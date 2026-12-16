@@ -179,14 +179,50 @@ impl SwitcherSpring {
     }
 }
 
-const MORPH_STIFFNESS: f32 = 460.0;
-const MORPH_DAMPING: f32 = 37.0;
+/// Critically damped: the switcher fades with no bounce.
+const MORPH_STIFFNESS: f32 = 300.0;
+const MORPH_DAMPING: f32 = 34.6;
 
-const LENS_STIFFNESS: f32 = 560.0;
-const LENS_DAMPING: f32 = 38.0;
+/// How the glass pours out, as Control Center's does: viscous springs, its height leading its
+/// width, each a little past its size and back (damping ratio 0.72 at 23 rad/s, and 0.66 at
+/// 17.5 rad/s: about 4% and 6% over). A little quicker than a panel: it is asked for by a key.
+const POUR_TALL_STIFFNESS: f32 = 529.0;
+const POUR_TALL_DAMPING: f32 = 33.1;
+const POUR_WIDE_STIFFNESS: f32 = 306.0;
+const POUR_WIDE_DAMPING: f32 = 23.1;
+/// The width sets off this long after the height.
+const POUR_WIDE_LAG: f32 = 0.045;
+/// Gathering back (cancelled): quicker, and critically damped so it never passes the droplet.
+const GATHER_STIFFNESS: f32 = 620.0;
+const GATHER_DAMPING: f32 = 49.8;
+
+/// The selection is a drop of liquid: its front goes to the chosen app quickly and a little past
+/// it (damping ratio 0.78 at 34 rad/s), its back follows more slowly (0.90 at 22 rad/s), so it
+/// draws out on the way and gathers up as it lands.
+const DROP_LEAD_STIFFNESS: f32 = 1156.0;
+const DROP_LEAD_DAMPING: f32 = 53.0;
+const DROP_TAIL_STIFFNESS: f32 = 484.0;
+const DROP_TAIL_DAMPING: f32 = 39.6;
+
+/// Going several apps over (round the end, from the last to the first), the drop sweeps across
+/// every icon on the way. The further it still has to go the softer it is pulled (`SWEEP_EASE` for
+/// each app past the next), so it is seen passing them, and the firmer it is held (`SWEEP_HOLD`);
+/// the last of the way is a step like any other, and lands like one.
+const SWEEP_EASE: f32 = 0.16;
+const SWEEP_HOLD: f32 = 0.05;
+/// The most its back trails its front, in apps: one piece of liquid, never a thread over the row.
+const DROP_DRAW: f32 = 1.3;
 
 const SCROLL_STIFFNESS: f32 = 420.0;
 const SCROLL_DAMPING: f32 = 36.0;
+
+/// The name under the panel: the old one fades out, then the new one fades in (seconds). Only one
+/// is ever there, so two names never show through each other.
+const CAPTION_OUT: f32 = 0.06;
+const CAPTION_IN: f32 = 0.14;
+/// How wide the glass must have poured out before the name comes in under it: until then the
+/// glass is still rising through the name's place.
+const CAPTION_AFTER_POUR: f32 = 0.9;
 
 /// Pure UI/motion state machine for the floating Liquid Glass `Alt+Tab` Window Switcher.
 #[derive(Debug, Clone)]
@@ -194,14 +230,23 @@ pub struct WindowSwitcherState {
     phase: SwitcherPhase,
     entries: Vec<SwitcherAppEntry>,
     selected: usize,
-    hovered: Option<usize>,
     morph: SwitcherSpring,
-    /// Smoothly tracks the selected slot index in slot-index units (`0.0..entries.len()-1`).
-    lens_slot: SwitcherSpring,
+    /// How far the glass has poured out (`0` a droplet, `1` its size): its height, and its
+    /// width, which sets off `wide_lag` seconds later.
+    pour_tall: SwitcherSpring,
+    pour_wide: SwitcherSpring,
+    wide_lag: f32,
+    /// The selection's drop, its front and its back, in slot-index units (`0.0..entries.len()-1`).
+    drop_lead: SwitcherSpring,
+    drop_tail: SwitcherSpring,
     /// Smooth horizontal scroll offset in slot-index units when apps overflow the visible strip.
     scroll_slot: SwitcherSpring,
     /// Number of visible slots in the horizontal strip (set by layout for scroll clamping).
     visible_slots: usize,
+    /// The name shown under the panel and how far it has faded in (`0..=1`, linear in time). It
+    /// is the chosen app's once the one before it has faded out.
+    caption: String,
+    caption_fade: f32,
 }
 
 impl Default for WindowSwitcherState {
@@ -216,11 +261,16 @@ impl WindowSwitcherState {
             phase: SwitcherPhase::Hidden,
             entries: Vec::new(),
             selected: 0,
-            hovered: None,
             morph: SwitcherSpring::settled(0.0),
-            lens_slot: SwitcherSpring::settled(0.0),
+            pour_tall: SwitcherSpring::settled(0.0),
+            pour_wide: SwitcherSpring::settled(0.0),
+            wide_lag: 0.0,
+            drop_lead: SwitcherSpring::settled(0.0),
+            drop_tail: SwitcherSpring::settled(0.0),
             scroll_slot: SwitcherSpring::settled(0.0),
             visible_slots: 9,
+            caption: String::new(),
+            caption_fade: 0.0,
         }
     }
 
@@ -248,27 +298,96 @@ impl WindowSwitcherState {
         self.entries.get(self.selected)
     }
 
-    pub const fn hovered_index(&self) -> Option<usize> {
-        self.hovered
-    }
-
     pub fn morph_progress(&self) -> f32 {
         self.morph.value.clamp(0.0, 1.05)
     }
 
+    /// How far the glass has poured out, as (height, width): `0` the droplet it starts as, `1`
+    /// its size, a little past `1` while it lands.
+    pub fn pour(&self) -> (f32, f32) {
+        (self.pour_tall.value.max(0.0), self.pour_wide.value.max(0.0))
+    }
+
     pub fn opacity(&self) -> f32 {
-        let t = self.morph.value.clamp(0.0, 1.0);
+        // Fully there by half way: the rest of the motion is seen, not faded through.
+        let t = (self.morph.value / 0.5).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// Current smoothly interpolated lens position in slot-index units.
-    pub fn lens_slot(&self) -> f32 {
-        self.lens_slot.value
+    /// Where the selection's drop is, in slot-index units: its front and its back. They are the
+    /// same slot at rest, and apart while it flows to another app.
+    pub fn drop_slots(&self) -> (f32, f32) {
+        (self.drop_lead.value, self.drop_tail.value)
     }
 
-    /// Current lens velocity in slots/sec (drives subtle volume-conserving liquid stretch).
-    pub fn lens_velocity(&self) -> f32 {
-        self.lens_slot.velocity
+    fn drop_settled(&self) -> bool {
+        self.drop_lead.is_settled() && self.drop_tail.is_settled()
+    }
+
+    fn drop_rests_at(&mut self, slot: usize) {
+        self.drop_lead.snap(slot as f32);
+        self.drop_tail.snap(slot as f32);
+    }
+
+    fn drop_to(&mut self, slot: usize) {
+        self.drop_lead.set_target(slot as f32);
+        self.drop_tail.set_target(slot as f32);
+    }
+
+    fn step_drop(&mut self, dt: f32) {
+        let to_go = (self.drop_lead.target - self.drop_lead.value).abs();
+        let past = (to_go - 1.0).max(0.0);
+        let pace = (1.0 + SWEEP_EASE * past).recip();
+        let pull = pace * pace;
+        let hold = pace * (1.0 + SWEEP_HOLD * past).min(1.25);
+        self.drop_lead
+            .step(dt, DROP_LEAD_STIFFNESS * pull, DROP_LEAD_DAMPING * hold);
+        self.drop_tail
+            .step(dt, DROP_TAIL_STIFFNESS * pull, DROP_TAIL_DAMPING * hold);
+        // Drawn out as far as it goes, its back comes along with its front.
+        let drawn = self.drop_lead.value - self.drop_tail.value;
+        if drawn.abs() > DROP_DRAW {
+            self.drop_tail.value = self.drop_lead.value - DROP_DRAW.copysign(drawn);
+            self.drop_tail.velocity = self.drop_lead.velocity;
+        }
+    }
+
+    /// The name under the panel and how opaque it is (`0..=1`).
+    pub fn caption(&self) -> (&str, f32) {
+        let t = self.caption_fade;
+        (&self.caption, t * t * (3.0 - 2.0 * t))
+    }
+
+    /// The name that belongs under the panel now; none while the glass is still on its way.
+    fn wanted_caption(&self) -> Option<&str> {
+        let there = match self.phase {
+            SwitcherPhase::Active => true,
+            SwitcherPhase::Opening => self.pour_wide.value >= CAPTION_AFTER_POUR,
+            SwitcherPhase::Closing | SwitcherPhase::Hidden => false,
+        };
+        self.selected_entry()
+            .filter(|_| there)
+            .map(|entry| entry.display_name.as_str())
+    }
+
+    fn caption_settled(&self) -> bool {
+        match self.wanted_caption() {
+            Some(name) => name == self.caption && self.caption_fade >= 1.0,
+            None => self.caption_fade <= 0.0,
+        }
+    }
+
+    fn step_caption(&mut self, dt: f32) {
+        if self.wanted_caption() == Some(self.caption.as_str()) {
+            self.caption_fade = (self.caption_fade + dt / CAPTION_IN).min(1.0);
+            return;
+        }
+        self.caption_fade = (self.caption_fade - dt / CAPTION_OUT).max(0.0);
+        if self.caption_fade <= 0.0
+            && let Some(name) = self.wanted_caption().map(str::to_owned)
+        {
+            self.caption = name;
+        }
     }
 
     /// Current smooth horizontal scroll offset in slot-index units.
@@ -296,8 +415,7 @@ impl WindowSwitcherState {
         };
         self.entries = entries;
         self.selected = initial;
-        self.hovered = None;
-        self.lens_slot.snap(initial as f32);
+        self.drop_rests_at(initial);
         self.scroll_slot.snap(0.0);
         self.update_scroll_target();
         self.scroll_slot.snap(self.scroll_slot.target);
@@ -306,8 +424,14 @@ impl WindowSwitcherState {
         self.phase = SwitcherPhase::Opening;
         if was_hidden {
             self.morph = SwitcherSpring::settled(0.0);
+            self.pour_tall = SwitcherSpring::settled(0.0);
+            self.pour_wide = SwitcherSpring::settled(0.0);
+            self.wide_lag = POUR_WIDE_LAG;
+            self.caption_fade = 0.0;
         }
         self.morph.set_target(1.0);
+        self.pour_tall.set_target(1.0);
+        self.pour_wide.set_target(1.0);
         true
     }
 
@@ -319,7 +443,7 @@ impl WindowSwitcherState {
         let len = self.entries.len() as i32;
         let next = (self.selected as i32 + delta).rem_euclid(len) as usize;
         self.selected = next;
-        self.lens_slot.set_target(next as f32);
+        self.drop_to(next);
         self.update_scroll_target();
     }
 
@@ -329,12 +453,8 @@ impl WindowSwitcherState {
             return;
         }
         self.selected = idx;
-        self.lens_slot.set_target(idx as f32);
+        self.drop_to(idx);
         self.update_scroll_target();
-    }
-
-    pub fn set_hover(&mut self, idx: Option<usize>) {
-        self.hovered = idx.filter(|&i| i < self.entries.len());
     }
 
     /// Removes the currently selected app (after pressing `Q` to quit/close it) while keeping the
@@ -344,13 +464,11 @@ impl WindowSwitcherState {
             return None;
         }
         let removed = self.entries.remove(self.selected);
-        self.hovered = None;
         if self.entries.is_empty() {
-            self.phase = SwitcherPhase::Closing;
-            self.morph.set_target(0.0);
+            self.gather();
         } else {
             self.selected = self.selected.min(self.entries.len() - 1);
-            self.lens_slot.set_target(self.selected as f32);
+            self.drop_to(self.selected);
             self.update_scroll_target();
         }
         Some(removed)
@@ -367,38 +485,48 @@ impl WindowSwitcherState {
         Some(entry.clone())
     }
 
-    /// Commits the current selection (when `Alt` is released or an icon is clicked) and begins the
-    /// smooth closing morph (or settles immediately to `Hidden` if committed before the first frame).
+    /// Commits the current selection (when `Alt` is released or an icon is clicked); the switcher
+    /// is `Hidden` at once.
     pub fn commit(&mut self) -> Option<SwitcherAppEntry> {
         if !self.is_interactive() {
             return None;
         }
         let chosen = self.entries.get(self.selected).cloned();
-        self.hovered = None;
-        if self.morph.value <= 0.003 && self.morph.velocity.abs() < 0.02 {
-            self.phase = SwitcherPhase::Hidden;
-            self.morph = SwitcherSpring::settled(0.0);
-            self.entries.clear();
-        } else {
-            self.phase = SwitcherPhase::Closing;
-            self.morph.set_target(0.0);
-        }
+        // Gone at once, as macOS's switcher is when Command comes up: the chosen window comes
+        // forward over a screen without it, and nothing of it lingers over that animation.
+        self.hide_now();
         chosen
     }
 
     /// Cancels the switcher (`Esc` or right-click) without changing focus.
     pub fn cancel(&mut self) {
         if self.is_interactive() {
-            self.hovered = None;
             if self.morph.value <= 0.003 && self.morph.velocity.abs() < 0.02 {
-                self.phase = SwitcherPhase::Hidden;
-                self.morph = SwitcherSpring::settled(0.0);
-                self.entries.clear();
+                self.hide_now();
             } else {
-                self.phase = SwitcherPhase::Closing;
-                self.morph.set_target(0.0);
+                self.gather();
             }
         }
+    }
+
+    /// Starts closing: the glass gathers back into its droplet as it fades.
+    fn gather(&mut self) {
+        self.phase = SwitcherPhase::Closing;
+        self.morph.set_target(0.0);
+        self.pour_tall.set_target(0.0);
+        self.pour_wide.set_target(0.0);
+        self.wide_lag = 0.0;
+    }
+
+    /// Hidden, with nothing left moving.
+    fn hide_now(&mut self) {
+        self.phase = SwitcherPhase::Hidden;
+        self.morph = SwitcherSpring::settled(0.0);
+        self.pour_tall = SwitcherSpring::settled(0.0);
+        self.pour_wide = SwitcherSpring::settled(0.0);
+        self.wide_lag = 0.0;
+        self.caption_fade = 0.0;
+        self.entries.clear();
     }
 
     /// Immediately hides and zeroes all springs.
@@ -406,10 +534,14 @@ impl WindowSwitcherState {
         self.phase = SwitcherPhase::Hidden;
         self.entries.clear();
         self.selected = 0;
-        self.hovered = None;
         self.morph = SwitcherSpring::settled(0.0);
-        self.lens_slot = SwitcherSpring::settled(0.0);
+        self.pour_tall = SwitcherSpring::settled(0.0);
+        self.pour_wide = SwitcherSpring::settled(0.0);
+        self.wide_lag = 0.0;
+        self.drop_rests_at(0);
         self.scroll_slot = SwitcherSpring::settled(0.0);
+        self.caption.clear();
+        self.caption_fade = 0.0;
     }
 
     fn update_scroll_target(&mut self) {
@@ -436,13 +568,18 @@ impl WindowSwitcherState {
             SwitcherPhase::Hidden => false,
             SwitcherPhase::Opening | SwitcherPhase::Closing => {
                 !self.morph.is_settled()
-                    || !self.lens_slot.is_settled()
+                    || !self.pour_settled()
+                    || !self.drop_settled()
                     || !self.scroll_slot.is_settled()
             }
             SwitcherPhase::Active => {
-                !self.lens_slot.is_settled() || !self.scroll_slot.is_settled()
+                !self.drop_settled() || !self.scroll_slot.is_settled() || !self.caption_settled()
             }
         }
+    }
+
+    fn pour_settled(&self) -> bool {
+        self.wide_lag <= 0.0 && self.pour_tall.is_settled() && self.pour_wide.is_settled()
     }
 
     /// Advances all springs by `dt` seconds. Returns `true` if a frame should be presented.
@@ -452,32 +589,53 @@ impl WindowSwitcherState {
         }
         let prev_phase = self.phase;
         let prev_morph = self.morph.value;
-        let prev_lens = self.lens_slot.value;
+        let prev_drop = self.drop_slots();
         let prev_scroll = self.scroll_slot.value;
+        let prev_pour = (self.pour_tall.value, self.pour_wide.value);
+        let prev_caption = self.caption_fade;
 
         self.morph.step(dt, MORPH_STIFFNESS, MORPH_DAMPING);
-        self.lens_slot.step(dt, LENS_STIFFNESS, LENS_DAMPING);
+        if self.phase == SwitcherPhase::Closing {
+            self.pour_tall.step(dt, GATHER_STIFFNESS, GATHER_DAMPING);
+            self.pour_wide.step(dt, GATHER_STIFFNESS, GATHER_DAMPING);
+        } else {
+            self.pour_tall.step(dt, POUR_TALL_STIFFNESS, POUR_TALL_DAMPING);
+            // The width waits out its lag, then takes what is left of the step.
+            let wide_dt = dt - self.wide_lag.max(0.0);
+            self.wide_lag = (self.wide_lag - dt).max(0.0);
+            if wide_dt > 0.0 {
+                self.pour_wide.step(wide_dt, POUR_WIDE_STIFFNESS, POUR_WIDE_DAMPING);
+            }
+        }
+        self.step_drop(dt);
         self.scroll_slot.step(dt, SCROLL_STIFFNESS, SCROLL_DAMPING);
 
         match self.phase {
             SwitcherPhase::Opening => {
-                if self.morph.is_settled() {
+                if self.morph.is_settled() && self.pour_settled() {
                     self.phase = SwitcherPhase::Active;
+                    // Exactly its size at rest: no sub-pixel drift left in the shape.
+                    self.morph = SwitcherSpring::settled(1.0);
+                    self.pour_tall = SwitcherSpring::settled(1.0);
+                    self.pour_wide = SwitcherSpring::settled(1.0);
                 }
             }
             SwitcherPhase::Closing => {
                 if self.morph.is_settled() && self.morph.value <= 0.003 {
-                    self.phase = SwitcherPhase::Hidden;
-                    self.morph = SwitcherSpring::settled(0.0);
-                    self.entries.clear();
+                    self.hide_now();
                 }
             }
             SwitcherPhase::Active | SwitcherPhase::Hidden => {}
         }
+        self.step_caption(dt);
 
         prev_phase != self.phase
+            || self.caption_fade != prev_caption
             || (self.morph.value - prev_morph).abs() > 1e-4
-            || (self.lens_slot.value - prev_lens).abs() > 1e-4
+            || (self.pour_tall.value - prev_pour.0).abs() > 1e-4
+            || (self.pour_wide.value - prev_pour.1).abs() > 1e-4
+            || (self.drop_lead.value - prev_drop.0).abs() > 1e-4
+            || (self.drop_tail.value - prev_drop.1).abs() > 1e-4
             || (self.scroll_slot.value - prev_scroll).abs() > 1e-4
     }
 }
@@ -598,18 +756,12 @@ mod tests {
         assert_eq!(sw.entries().len(), 2);
         assert_eq!(sw.selected_index(), 1);
 
-        // Commit returns selected app and morphs cleanly back to Hidden (0% idle).
+        // Commit returns selected app and is gone at once (0% idle).
         let chosen = sw.commit().unwrap();
         assert_eq!(chosen.app_id, entries[1].app_id);
-        assert_eq!(sw.phase(), SwitcherPhase::Closing);
-        for _ in 0..180 {
-            sw.step(FRAME);
-            if sw.phase() == SwitcherPhase::Hidden {
-                break;
-            }
-        }
         assert_eq!(sw.phase(), SwitcherPhase::Hidden);
         assert!(!sw.is_animating());
+        assert!(sw.entries().is_empty());
 
         // Reverse Alt+Shift+Tab selects last entry; Esc cancels without returning an app.
         assert!(sw.open(entries.clone(), true));
@@ -627,5 +779,220 @@ mod tests {
         assert_eq!(chosen.app_id, expected_second);
         assert_eq!(quick.phase(), SwitcherPhase::Hidden);
         assert!(!quick.is_animating());
+    }
+
+    #[test]
+    fn round_the_end_the_drop_sweeps_over_every_app_in_one_piece() {
+        let mut mru = MruWindowOrder::new();
+        for count in [3usize, 6, 9] {
+            let windows: Vec<_> = (0..count)
+                .map(|i| mk_win(i as u64 + 1, &format!("app{i}"), i == 0, false))
+                .collect();
+            let entries = mru.sync_and_build(&windows, 999);
+            let last = (count - 1) as f32;
+            let mut sw = WindowSwitcherState::new();
+            assert!(sw.open(entries, true));
+            while sw.is_animating() {
+                sw.step(FRAME);
+            }
+            // From the last app on to the first, then from it back to the last.
+            for (delta, from, to) in [(1, last, 0.0), (-1, 0.0, last)] {
+                let way = (to - from).signum();
+                sw.step_selection(delta);
+                let (mut before, mut frames, mut fastest) = (from, 0, 0.0f32);
+                let mut there = None;
+                while !sw.drop_settled() {
+                    sw.step(FRAME);
+                    let (lead, tail) = sw.drop_slots();
+                    // Its front goes on to the end without a stop, its back never far behind.
+                    let moved = (lead - before) * way;
+                    assert!(moved > -0.02, "{count} apps, frame {frames}: back {moved}");
+                    assert!((lead - tail).abs() <= DROP_DRAW + 1e-4);
+                    let past = (lead - to) * way;
+                    assert!(past.max((tail - to) * way) < 0.06, "{past} past the end");
+                    fastest = fastest.max(moved);
+                    before = lead;
+                    frames += 1;
+                    if there.is_none() && (lead - to).abs() < 0.1 {
+                        there = Some(frames);
+                    }
+                }
+                assert_eq!(sw.drop_slots(), (to, to));
+                // Over every icon, not skipping any, and quickly all the same.
+                assert!(fastest < 0.5, "{count} apps: {fastest} of an app in a frame");
+                assert!(there.unwrap() < 36 && frames < 72, "{count} apps: {there:?}, {frames}");
+                while sw.is_animating() {
+                    sw.step(FRAME);
+                }
+                assert!(!sw.step(FRAME), "a frame after it has settled");
+            }
+        }
+    }
+
+    #[test]
+    fn the_name_fades_out_before_the_next_one_fades_in_and_rests_without_frames() {
+        let mut mru = MruWindowOrder::new();
+        let entries = mru.sync_and_build(
+            &[
+                mk_win(1, "alpha", true, false),
+                mk_win(2, "beta", false, false),
+                mk_win(3, "gamma", false, false),
+            ],
+            999,
+        );
+        let name = |i: usize| entries[i].display_name.clone();
+        let settle = |sw: &mut WindowSwitcherState| {
+            let mut frames = 0;
+            while sw.is_animating() {
+                sw.step(FRAME);
+                frames += 1;
+                assert!(frames < 240, "the name never settles");
+            }
+            assert!(!sw.step(FRAME), "a frame after it has settled");
+        };
+        let mut sw = WindowSwitcherState::new();
+        assert!(sw.open(entries.clone(), false));
+        // Not there while the glass is still on its way up through its place.
+        while sw.pour().1 < 0.8 {
+            sw.step(FRAME);
+            assert_eq!(sw.caption().1, 0.0);
+        }
+        settle(&mut sw);
+        assert_eq!(sw.caption(), (name(1).as_str(), 1.0));
+
+        // The old name goes all the way out before the new one is there.
+        sw.step_selection(1);
+        let (mut last, mut gone) = (1.0, false);
+        while !gone {
+            sw.step(FRAME);
+            let (shown, alpha) = sw.caption();
+            gone = alpha == 0.0;
+            assert!(alpha < last && (gone || shown == name(1)), "{shown} at {alpha}");
+            last = alpha;
+        }
+        settle(&mut sw);
+        assert_eq!(sw.caption(), (name(2).as_str(), 1.0));
+
+        // Passed over quickly, a name is skipped: the one chosen last comes in. Back to the name
+        // still there, it only comes back.
+        sw.step_selection(1);
+        sw.step(FRAME);
+        sw.step_selection(1);
+        settle(&mut sw);
+        assert_eq!(sw.caption().0, name(1));
+        sw.step_selection(1);
+        sw.step(FRAME);
+        sw.step_selection(-1);
+        while sw.is_animating() {
+            sw.step(FRAME);
+            assert_eq!(sw.caption().0, name(1));
+            assert!(sw.caption().1 > 0.5);
+        }
+
+        // Cancelled, it is out before the glass is; committed, it is gone at once.
+        sw.cancel();
+        while sw.phase() == SwitcherPhase::Closing {
+            sw.step(FRAME);
+        }
+        assert_eq!(sw.caption().1, 0.0);
+        assert!(sw.open(entries, false));
+        settle(&mut sw);
+        assert!(sw.commit().is_some());
+        assert_eq!(sw.caption().1, 0.0);
+        assert!(!sw.is_animating());
+    }
+
+    #[test]
+    fn the_glass_pours_out_tall_before_wide_past_its_size_and_rests_exactly() {
+        let mut mru = MruWindowOrder::new();
+        let entries = mru.sync_and_build(
+            &[mk_win(1, "code", true, false), mk_win(2, "edge", false, false)],
+            999,
+        );
+        let mut sw = WindowSwitcherState::new();
+        assert_eq!(sw.pour(), (0.0, 0.0));
+        assert!(sw.open(entries.clone(), false));
+
+        let (mut peak_tall, mut peak_wide) = (0.0f32, 0.0f32);
+        let mut frames = 0;
+        while sw.is_animating() {
+            sw.step(FRAME);
+            let (tall, wide) = sw.pour();
+            // The height leads until both have arrived.
+            assert!(tall >= wide - 0.02 || wide > 0.9, "frame {frames}: {tall} {wide}");
+            peak_tall = peak_tall.max(tall);
+            peak_wide = peak_wide.max(wide);
+            frames += 1;
+            assert!(frames < 240, "the pour never settles");
+        }
+        // A little past its size and back, the width more than the height; never far.
+        assert!(peak_tall > 1.01 && peak_tall < 1.08, "{peak_tall}");
+        assert!(peak_wide > 1.03 && peak_wide < 1.10, "{peak_wide}");
+        assert!(peak_wide > peak_tall);
+        // At rest: exactly its size, in well under a second, and nothing asks for frames.
+        assert_eq!(sw.phase(), SwitcherPhase::Active);
+        assert_eq!(sw.pour(), (1.0, 1.0));
+        assert!(frames < 120, "{frames} frames");
+        assert!(!sw.step(FRAME));
+
+        // Cancelled, it gathers back without passing the droplet, and is gone.
+        sw.cancel();
+        let mut last = sw.pour();
+        frames = 0;
+        while sw.is_visible() {
+            sw.step(FRAME);
+            let now = sw.pour();
+            assert!(now.0 <= last.0 + 1e-4 && now.1 <= last.1 + 1e-4);
+            last = now;
+            frames += 1;
+            assert!(frames < 120);
+        }
+        assert_eq!(sw.pour(), (0.0, 0.0));
+        assert!(!sw.is_animating());
+    }
+
+    #[test]
+    fn the_selection_flows_as_a_drop_front_first_and_gathers_up_exactly_where_it_lands() {
+        let mut mru = MruWindowOrder::new();
+        let windows: Vec<WindowInfo> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .enumerate()
+            .map(|(i, app)| mk_win(i as u64 + 1, app, i == 0, false))
+            .collect();
+        let mut sw = WindowSwitcherState::new();
+        assert!(sw.open(mru.sync_and_build(&windows, 999), false));
+        while sw.is_animating() {
+            sw.step(FRAME);
+        }
+        assert_eq!(sw.drop_slots(), (1.0, 1.0));
+
+        sw.step_selection(1);
+        let (mut longest, mut past) = (0.0f32, 0.0f32);
+        let mut frames = 0;
+        while sw.is_animating() {
+            sw.step(FRAME);
+            let (lead, tail) = sw.drop_slots();
+            // The front never falls behind the back on its way.
+            if lead < 2.0 {
+                assert!(lead >= tail - 1e-4, "frame {frames}: {lead} {tail}");
+            }
+            longest = longest.max(lead - tail);
+            past = past.max(lead - 2.0);
+            frames += 1;
+            assert!(frames < 240, "the drop never settles");
+        }
+        assert!((0.15..0.6).contains(&longest), "drawn out {longest} slots");
+        assert!((0.005..0.06).contains(&past), "past its place by {past}");
+        assert_eq!(sw.drop_slots(), (2.0, 2.0));
+        assert!(!sw.step(FRAME), "no frames once it has landed");
+
+        // Wrapping round from the last app to the first, it flows all the way back.
+        sw.step_selection(2);
+        sw.step_selection(1);
+        assert_eq!(sw.selected_index(), 0);
+        while sw.is_animating() {
+            sw.step(FRAME);
+        }
+        assert_eq!(sw.drop_slots(), (0.0, 0.0));
     }
 }

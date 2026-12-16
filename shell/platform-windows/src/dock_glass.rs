@@ -4,13 +4,13 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
 
-use shell_core::{DockPosition, DockTheme, IconBitmap, ScreenRect};
+use shell_core::{AccentColor, DockPosition, DockTheme, IconBitmap, ScreenRect};
 use tidal_glass::math::{Spring1D, Spring2D, SpringParams, Vec2};
 use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile, D3DCreateBlob};
 use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
@@ -33,6 +33,9 @@ use windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex;
 use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::glass_blur::{Backdrop, GlassBlur};
+use crate::glass_menu::gpu::GlassTile;
+use crate::launcher::docks::{Pouring, pouring_on};
 use crate::dock_capture::{
     CROP_SLOTS, CaptureBackend, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture, SharedCrop,
     intersection,
@@ -108,6 +111,66 @@ struct Constants {
     cursor: [f32; 4],
     appearance: [f32; 4],
     material: [f32; 4],
+    /// How much of what is behind is blurred (`GlassBlur`) and how far (a deviation, in pixels),
+    /// then from its pixels to a place there.
+    frost: [f32; 4],
+    /// The launcher pouring out of it, in the canvas: its body and its neck (centre and half
+    /// size), their corners and how far they all run into one.
+    pour_body: [f32; 4],
+    pour_neck: [f32; 4],
+    pour_fx: [f32; 4],
+}
+
+impl Constants {
+    /// Everything about the glass that `theme` chooses, on a pill of `radius` at `scale`.
+    fn wear(
+        &mut self,
+        theme: &DockTheme,
+        radius: f32,
+        scale: f32,
+        adaptive: bool,
+        position: DockPosition,
+    ) {
+        let glass = theme.glass;
+        let blur = theme.soft_dips() * scale;
+        self.geometry = [radius, 0.0, scale, theme.dock_bend() * scale];
+        self.optics = [glass.ior, glass.chromatic_dispersion, blur, theme.tint_level];
+        self.lighting = [
+            -0.60,
+            -0.80,
+            theme.pill_specular_intensity * 2.75,
+            theme.dock_shadow(),
+        ];
+        self.tint = dock_tint(theme);
+        self.appearance = [
+            u8::from(theme.mode.is_dark()).into(),
+            u8::from(adaptive).into(),
+            1.0,
+            theme.flat_glass_opacity(),
+        ];
+        let edge_code = match position {
+            DockPosition::Bottom => 0.0,
+            DockPosition::Left => 1.0,
+            DockPosition::Right => 2.0,
+        };
+        self.material = [theme.dock_bevel(), glass.saturation_boost, edge_code, 0.0];
+    }
+
+    /// One piece of glass with the launcher pouring out of it, on a canvas at `origin`.
+    fn join(&mut self, pouring: &Pouring, origin: [f32; 2]) {
+        let shape = |tile: GlassTile| {
+            let [x, y] = tile.center;
+            [x - origin[0], y - origin[1], tile.half_size[0], tile.half_size[1]]
+        };
+        self.pour_body = shape(pouring.body);
+        self.pour_neck = shape(pouring.neck);
+        self.pour_fx = [
+            pouring.body.radius,
+            pouring.neck.radius,
+            pouring.blend,
+            0.0,
+        ];
+    }
 }
 
 struct HoverMotion {
@@ -186,7 +249,7 @@ impl Texture {
         Self::with_format(device, size, DXGI_FORMAT_B8G8R8A8_UNORM, 0)
     }
 
-    fn with_format(
+    pub(crate) fn with_format(
         device: &ID3D11Device,
         size: (u32, u32),
         format: DXGI_FORMAT,
@@ -291,12 +354,35 @@ pub(crate) fn compile(entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob> {
     compile_source(HLSL, s!("dock_glass.hlsl"), entry, profile)
 }
 
+/// The shaders compiled with the crate (`build.rs`): source, program, profile and its code.
+static COMPILED: &[(&str, &str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
+
+/// The code of a shader, as it was compiled with the crate.
+fn compiled(name: PCSTR, entry: PCSTR, profile: PCSTR) -> Option<&'static [u8]> {
+    // SAFETY: Every caller gives valid, static C strings.
+    let asked = unsafe { [name.to_string().ok()?, entry.to_string().ok()?, profile.to_string().ok()?] };
+    COMPILED
+        .iter()
+        .find(|(name, entry, profile, _)| asked == [*name, *entry, *profile])
+        .map(|&(.., code)| code)
+}
+
+/// The shader `entry` of `source`: as compiled with the crate, or else compiled now, which may take
+/// seconds.
 pub(crate) fn compile_source(
     source: &str,
     name: PCSTR,
     entry: PCSTR,
     profile: PCSTR,
 ) -> Result<ID3DBlob> {
+    if let Some(code) = compiled(name, entry, profile) {
+        // SAFETY: The new blob is as long as the code copied into it.
+        unsafe {
+            let blob = D3DCreateBlob(code.len())?;
+            std::ptr::copy_nonoverlapping(code.as_ptr(), blob.GetBufferPointer().cast(), code.len());
+            return Ok(blob);
+        }
+    }
     let (mut program, mut diagnostics) = (None, None);
     // SAFETY: The compiler receives a static HLSL source, valid C strings and owned out-pointers.
     let result = unsafe {
@@ -829,6 +915,20 @@ impl GpuForeground {
     }
 }
 
+/// The Dock glass's tint for `theme`: its colour (with the theme's accent) and how much of it.
+pub(crate) fn dock_tint(theme: &DockTheme) -> [f32; 4] {
+    let level = (theme.tint_level / theme.mode.default_tint_level()).min(1.0);
+    let (neutral, mix) = if theme.mode.is_dark() {
+        // Dark glass hardly has any tint of its own: a colour chosen for it takes more to show.
+        let chosen = theme.glass.tint_color != AccentColor::Multicolor;
+        (0.055, if chosen { 0.24 * level } else { 0.0 })
+    } else {
+        (0.97, 0.045 * level)
+    };
+    let [r, g, b] = theme.glass.colorize([neutral; 3], 0.42);
+    [r, g, b, mix]
+}
+
 pub(crate) struct GpuDockGlass {
     // The worker must stop before the window and its device are released.
     capture: Option<DockCapture>,
@@ -847,6 +947,11 @@ pub(crate) struct GpuDockGlass {
     retry_present: bool,
     luminance: Option<Result<LuminanceMeter>>,
     adapting: bool,
+    blur: Option<GlassBlur>,
+    /// The blur the theme's own glass has: how much of it, and its deviation in pixels.
+    frost: (f32, f32),
+    /// The launcher on this display, as it was drawn last: one glass, over one blur.
+    pouring: Pouring,
 }
 
 impl GpuDockGlass {
@@ -926,6 +1031,9 @@ impl GpuDockGlass {
             retry_present: false,
             luminance: None,
             adapting: false,
+            blur: None,
+            frost: (0.0, 0.0),
+            pouring: Pouring::default(),
         };
         glass.create_target()?;
         Ok(glass)
@@ -966,24 +1074,13 @@ impl GpuDockGlass {
         }
         self.canvas = canvas;
         let scale = (w.min(h) / 60.0).clamp(0.75, 2.5);
-        let level = theme.tint_level;
-        let glass = theme.glass;
-        let dark = theme.mode.is_dark();
-        let tint = if dark {
-            [0.055, 0.055, 0.055, 0.0]
-        } else {
-            [
-                0.97,
-                0.97,
-                0.97,
-                0.045 * (level / theme.mode.default_tint_level()).min(1.0),
-            ]
-        };
-        let adaptive = theme.mode.is_dynamic() && level > 0.0 && self.capture.is_some();
+        let adaptive =
+            theme.mode.is_dynamic() && theme.tint_level > 0.0 && self.capture.is_some();
         if adaptive && self.luminance.is_none() {
             self.luminance = Some(LuminanceMeter::new(&self.device));
         }
-        let blur = theme.gpu_blur_dips() * scale;
+        let blur = theme.soft_dips() * scale;
+        self.frost = (theme.frost(), theme.frost_dips() * scale);
         if let Some(capture) = &self.capture {
             let max_blur = if adaptive {
                 blur * MAX_ADAPTIVE_BLUR_FACTOR
@@ -991,7 +1088,8 @@ impl GpuDockGlass {
                 blur
             };
             capture.request(
-                dock_capture_rect(canvas, [x, y, w, h], slid, scale, max_blur, position),
+                // A wide blur reads further past the glass than its few taps do.
+                dock_capture_rect(canvas, [x, y, w, h], slid, scale, max_blur.max(self.frost.1), position),
                 (
                     size.0 + MAX_CAPTURE_MARGIN * 2,
                     size.1 + MAX_CAPTURE_MARGIN * 2,
@@ -1001,28 +1099,7 @@ impl GpuDockGlass {
 
         self.constants.pill = [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5];
         self.constants.hover = self.hover.uniform(self.constants.pill);
-        self.constants.geometry = [radius, 1.0, scale, 30.0 * scale * glass.refraction_strength];
-        self.constants.optics = [glass.ior, glass.chromatic_dispersion, blur, level];
-        self.constants.lighting = [
-            -0.60,
-            -0.80,
-            theme.pill_specular_intensity * 2.75,
-            theme.pill_shadow_opacity,
-        ];
-        let [r, g, b] = glass.colorize([tint[0], tint[1], tint[2]], 0.42);
-        self.constants.tint = [r, g, b, tint[3]];
-        self.constants.appearance = [
-            u8::from(dark).into(),
-            u8::from(adaptive).into(),
-            1.0,
-            theme.flat_glass_opacity(),
-        ];
-        let edge_code = match position {
-            DockPosition::Bottom => 0.0,
-            DockPosition::Left => 1.0,
-            DockPosition::Right => 2.0,
-        };
-        self.constants.material = [glass.bevel_width, glass.saturation_boost, edge_code, 0.0];
+        self.constants.wear(theme, radius, scale, adaptive, position);
         self.foreground
             .update_scene(&self.device, &self.context, overlay);
         self.present_latest(false)
@@ -1074,11 +1151,35 @@ impl GpuDockGlass {
         self.hover.amount.set_target(0.0);
     }
 
+    /// Takes the launcher's glass on this display as it is now (`docks::Pouring`). Whether
+    /// anything about it changed.
+    pub(crate) fn follow_launcher(&mut self) -> bool {
+        let middle = (
+            self.canvas.x + self.canvas.width / 2,
+            self.canvas.y + self.canvas.height / 2,
+        );
+        let now = pouring_on(middle);
+        std::mem::replace(&mut self.pouring, now) != now
+    }
+
+    /// How much of what is behind is drawn blurred, and how far that blur reaches.
+    fn blurred(&self) -> (f32, f32) {
+        let (own, deviation) = self.frost;
+        (own.max(self.pouring.blurred), deviation.max(self.pouring.blur))
+    }
+
     pub(crate) fn needs_animation(&self) -> bool {
-        self.retry_present || self.adapting || self.hover.is_moving()
+        self.retry_present || self.adapting || self.hover.is_moving() || self.pouring.moving
     }
 
     pub(crate) fn advance_interaction(&mut self) -> bool {
+        if self.follow_launcher() {
+            if self.hover.is_moving() {
+                self.hover.step(Instant::now());
+                self.constants.hover = self.hover.uniform(self.constants.pill);
+            }
+            return true;
+        }
         if self.hover.is_moving() {
             self.hover.step(Instant::now());
             let next = self.hover.uniform(self.constants.pill);
@@ -1115,6 +1216,7 @@ impl GpuDockGlass {
     }
 
     fn draw(&mut self, frame: Option<&CaptureFrame>) -> Result<bool> {
+        let (much, deviation) = self.blurred();
         let frame = frame.filter(|frame| {
             !intersection(self.canvas, frame.region).is_empty() && frame.cursor != frame.region
         });
@@ -1135,6 +1237,7 @@ impl GpuDockGlass {
         };
         let (width, height) = self.canvas_size;
         let mut constants = self.constants;
+        constants.join(&self.pouring, [self.canvas.x as f32, self.canvas.y as f32]);
         let _lock = if let Some((frame, crop)) = desktop {
             let Some(lock) = CropLock::acquire(&crop.mutex)? else {
                 return Ok(false);
@@ -1164,6 +1267,23 @@ impl GpuDockGlass {
         } else {
             None
         };
+        let blurred = desktop.filter(|_| much > 0.0).and_then(|(frame, crop)| {
+            let size = crop.shared.size;
+            if self.blur.as_ref().is_none_or(|blur| !blur.fits(size)) {
+                self.blur = GlassBlur::new(&self.device, size).ok();
+            }
+            let blur = self.blur.as_mut()?;
+            let used = (frame.region.width as u32, frame.region.height as u32);
+            let backdrop = Backdrop {
+                view: &crop.view,
+                size,
+                used: if frame.rotation % 2 == 1 { (used.1, used.0) } else { used },
+                turn: frame.serial as u32,
+            };
+            let [across, down] = blur.scale();
+            constants.frost = [much, deviation, across, down];
+            Some(blur.of(&self.context, &backdrop, deviation))
+        });
         // SAFETY: The Dock owns this immediate context and all bound resources.
         unsafe {
             self.context
@@ -1214,20 +1334,135 @@ impl GpuDockGlass {
             self.context.PSSetShader(&self.program.pixel, None);
             self.context.PSSetShaderResources(
                 0,
-                Some(&[desktop.map(|(_, crop)| crop.view.clone()), None, measured]),
+                Some(&[desktop.map(|(_, crop)| crop.view.clone()), None, measured, blurred]),
             );
             self.context.Draw(3, 0);
             self.context
-                .PSSetShaderResources(0, Some(&[None, None, None]));
+                .PSSetShaderResources(0, Some(&[None, None, None, None]));
         }
         self.foreground.draw(&self.context, (width, height));
         Ok(true)
     }
 }
 
+/// The Dock as it is drawn over `desktop`, with the launcher pouring out of it: for the pictures.
+#[cfg(test)]
+pub(crate) fn dock_in_picture(
+    gpu: &crate::glass_menu::gpu::tests::HeadlessMenuGpu,
+    size: (u32, u32),
+    desktop: &[u32],
+    theme: &DockTheme,
+    dock: crate::launcher::docks::DockGlass,
+    pouring: &Pouring,
+    scale: f32,
+) -> Vec<u32> {
+    let program = Program::new(gpu.device()).expect("the Dock's shaders");
+    let [x, y, w, h] = dock.now;
+    let (across, down) = (size.0 as f32, size.1 as f32);
+    let mut constants = Constants {
+        pill: [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5],
+        crop: [0.0, 0.0, across, down],
+        sampling: [1.0 / across, 1.0 / down, 0.0, 1.0],
+        ..Constants::default()
+    };
+    constants.wear(theme, dock.corner_radius, scale, false, DockPosition::Bottom);
+    constants.join(pouring, [0.0, 0.0]);
+    let much = theme.frost().max(pouring.blurred);
+    let deviation = (theme.frost_dips() * scale).max(pouring.blur);
+    let wanted = (much > 0.0).then_some(deviation);
+    let none = vec![0; desktop.len()];
+    gpu.render_with(&program, size, desktop, &none, wanted, |scale| {
+        if let Some([across, down]) = scale {
+            constants.frost = [much, deviation, across, down];
+        }
+        constants
+    })
+    .expect("the Dock's glass")
+}
+
 #[cfg(test)]
 mod tests {
+    use shell_core::{
+        Appearance, GlassMode, GlassParameter, GlassPreset,
+    };
+
     use super::*;
+    use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
+
+    /// None of the glass is left to be compiled as Mako starts: the first menu or launcher would
+    /// stand still for it, many seconds long.
+    #[test]
+    fn every_shader_is_compiled_with_the_crate() {
+        let started = std::time::Instant::now();
+        for (name, entry, profile) in [
+            (s!("menu_glass.hlsl"), s!("menu_pixel"), s!("ps_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_vertex"), s!("vs_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_pixel"), s!("ps_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_luminance"), s!("ps_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_quad_vertex"), s!("vs_4_0")),
+            (s!("dock_glass.hlsl"), s!("dock_quad_pixel"), s!("ps_4_0")),
+            (s!("dock_glass.hlsl"), s!("capture_changed"), s!("ps_4_0")),
+            (s!("menu_bar_glass.hlsl"), s!("menubar_vertex"), s!("vs_4_0")),
+            (s!("menu_bar_glass.hlsl"), s!("menubar_pixel"), s!("ps_4_0")),
+            (s!("menu_bar_glass.hlsl"), s!("menubar_luma_sample"), s!("ps_4_0")),
+            (s!("win_anim.hlsl"), s!("backdrop_vs"), s!("vs_4_0")),
+            (s!("win_anim.hlsl"), s!("backdrop_ps"), s!("ps_4_0")),
+            (s!("win_anim.hlsl"), s!("mesh_vs"), s!("vs_4_0")),
+            (s!("win_anim.hlsl"), s!("mesh_ps"), s!("ps_4_0")),
+            (s!("glass_blur.hlsl"), s!("blur"), s!("ps_4_0")),
+            (s!("glass_ink.hlsl"), s!("behind"), s!("ps_4_0")),
+            (s!("wallpaper_composite.hlsl"), s!("composite_vs"), s!("vs_4_0")),
+            (s!("wallpaper_composite.hlsl"), s!("composite_ps"), s!("ps_4_0")),
+        ] {
+            // With no source to fall back on, only what is compiled already is there.
+            let blob = compile_source("", name, entry, profile).expect("compiled with the crate");
+            assert_eq!(&blob_bytes(&blob)[..4], b"DXBC");
+        }
+        assert!(started.elapsed().as_millis() < 500, "{:?}", started.elapsed());
+    }
+
+    /// What macOS 27's Dock makes of what is behind it, measured on captures of its whole screen in
+    /// the light and in the dark appearance (how light, `0..=1`, behind the glass and through it), and
+    /// the same for its edge: a line of light above and below, a dark one at the sides, no shadow.
+    #[test]
+    fn the_dock_is_as_light_as_the_macs() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else { return };
+        let size = (400u32, 160u32);
+        let now = [60.0, 50.0, 280.0, 60.0];
+        let dock = crate::launcher::docks::DockGlass {
+            now,
+            rest: now,
+            corner_radius: 18.0,
+            side: crate::launcher::docks::DockSide::Bottom,
+        };
+        let shade = |luma: f32| ((luma * 255.0).round() as u32 * 0x01_0101) | 0xFF00_0000;
+        for (theme, measured) in [
+            (DockTheme::light(), [(0.19, 0.30), (0.195, 0.302), (0.66, 0.64), (1.0, 0.898)]),
+            (DockTheme::dark(), [(0.206, 0.222), (0.206, 0.216), (0.556, 0.456), (0.556, 0.457)]),
+        ] {
+            for (behind, through) in measured {
+                let desktop = vec![shade(behind); (size.0 * size.1) as usize];
+                let none = Pouring::default();
+                let glass = dock_in_picture(&gpu, size, &desktop, &theme, dock, &none, 1.0);
+                let at = |x: u32, y: u32| {
+                    let px = glass[(y * size.0 + x) as usize];
+                    let a = (px >> 24) as f32 / 255.0;
+                    ((px >> 8) & 0xFF) as f32 / 255.0 + behind * (1.0 - a)
+                };
+                let pane = at(200, 80);
+                let told = format!("{:?} over {behind}", theme.mode);
+                assert!((pane - through).abs() < 0.02, "{told}: {pane}, the Mac's {through}");
+                let (above, below) = (at(200, 50), at(200, 109));
+                assert!((above - below).abs() < 0.02 && above > pane + 0.06, "{told}: {above} {below} {pane}");
+                let (beside, inside) = (at(59, 80), at(61, 80));
+                assert!(beside < behind * 0.85, "{told}: no dark line beside it ({beside})");
+                assert!((inside - pane).abs() < 0.03, "{told}: light at its side ({inside})");
+                for (x, y) in [(200, 46), (200, 113), (54, 80)] {
+                    assert!((at(x, y) - behind).abs() < 0.01, "{told}: a shadow at {x},{y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn settings_aware_dock_shader_compiles_without_a_window() {
@@ -1298,6 +1533,192 @@ mod tests {
         }
         assert_eq!(hover.uniform(pill), [0.0; 4]);
         assert!(!hover.is_moving());
+    }
+
+    /// A Dock of `theme` on a desktop, as pixels: 800 x 110, the glass from 20 to 80 down.
+    fn dock_over(gpu: &HeadlessMenuGpu, program: &Program, theme: &DockTheme, desktop: &[u32]) -> Vec<u32> {
+        let (w, h) = (800u32, 110u32);
+        let mut constants = Constants {
+            pill: [400.0, 50.0, 380.0, 30.0],
+            crop: [0.0, 0.0, w as f32, h as f32],
+            sampling: [1.0 / w as f32, 1.0 / h as f32, 0.0, 1.0],
+            ..Constants::default()
+        };
+        constants.wear(theme, 22.0, 1.0, false, DockPosition::Bottom);
+        let frost = theme.frost();
+        let wanted = (frost > 0.0).then(|| theme.frost_dips());
+        let none = vec![0; desktop.len()];
+        let glass = gpu
+            .render_with(program, (w, h), desktop, &none, wanted, |scale| {
+                if let Some([across, down]) = scale {
+                    constants.frost = [frost, theme.frost_dips(), across, down];
+                }
+                constants
+            })
+            .expect("the Dock's glass");
+        glass
+            .iter()
+            .zip(desktop)
+            .map(|(&over, &under)| {
+                let left = 255 - (over >> 24);
+                let channel = |shift: u32| {
+                    let sum = ((over >> shift) & 255) + ((under >> shift) & 255) * left / 255;
+                    sum.min(255) << shift
+                };
+                0xFF00_0000 | channel(16) | channel(8) | channel(0)
+            })
+            .collect()
+    }
+
+    /// Where the glass bends what is behind it most, it is as blurred as in the middle.
+    #[test]
+    fn the_blur_reaches_the_edge_of_the_glass() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else { return };
+        let program = Program::new(gpu.device()).expect("the Dock's shaders");
+        let stripes: Vec<u32> = (0..110u32)
+            .flat_map(|y| (0..800).map(move |_| if y / 3 % 2 == 0 { 0xFF00_0000 } else { 0xFFFF_FFFF }))
+            .collect();
+        for mode in [shell_core::DockThemeMode::Light, shell_core::DockThemeMode::Dark] {
+            for bevel in [10.0, 24.0] {
+                let glass = shell_core::GlassProfile {
+                    blur_radius: Some(2.33),
+                    bevel_width: bevel,
+                    rim_light_intensity: 0.0,
+                    ..shell_core::GlassProfile::default()
+                };
+                let theme = DockTheme::from_mode(mode).with_glass(glass);
+                let seen = dock_over(&gpu, &program, &theme, &stripes);
+                let green = |y: usize| ((seen[y * 800 + 400] >> 8) & 255) as i32;
+                let steps = (22..78).map(|y| (green(y + 1) - green(y)).abs());
+                let most = steps.max().unwrap();
+                assert!(most <= 9, "{mode:?}, bevel {bevel}: a step of {most}");
+            }
+        }
+    }
+
+    /// Stripes, text-like marks and colours: something to see the glass work on.
+    fn busy_desktop() -> Vec<u32> {
+        (0..110u32)
+            .flat_map(|y| (0..800u32).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let stripe = (x / 16 + y / 22) % 2 == 0;
+                let base: [u32; 3] = match x * 4 / 800 {
+                    0 => [30, 60, 130],
+                    1 => [240, 240, 245],
+                    2 => [225, 120, 50],
+                    _ => [24, 26, 32],
+                };
+                let c = base.map(|v| if stripe { v } else { (v * 3 + 2 * 128) / 5 });
+                0xFF00_0000 | (c[0] << 16) | (c[1] << 8) | c[2]
+            })
+            .collect()
+    }
+
+    /// The Settings > Appearance choices and the glass they give.
+    fn every_choice() -> Vec<(String, Appearance)> {
+        let mut all = Vec::new();
+        for (look, style) in [("Light", GlassMode::LightGlass), ("Dark", GlassMode::DarkGlass)] {
+            let mut add = |name: String, change: &dyn Fn(&mut Appearance)| {
+                let mut appearance = Appearance::default();
+                appearance.glass.style = style;
+                change(&mut appearance);
+                all.push((format!("{look} {name}"), appearance));
+            };
+            add("default".into(), &|_| {});
+            for mode in GlassMode::ALL {
+                add(format!("style {mode:?}"), &|a| a.glass.style = mode);
+            }
+            add("colour Blue".into(), &|a| a.glass.tint_color = AccentColor::Blue);
+            add("colour Pink".into(), &|a| a.glass.tint_color = AccentColor::Pink);
+            for preset in GlassPreset::ALL {
+                add(format!("preset {preset:?}"), &|a| a.glass = preset.apply(a.glass));
+            }
+            for parameter in GlassParameter::ALL {
+                // Each is kept within its own limits.
+                for (end, value) in [("low", -1.0e3), ("high", 1.0e3)] {
+                    add(format!("{parameter:?} {end}"), &|a| parameter.set_value(&mut a.glass, value));
+                }
+            }
+        }
+        all
+    }
+
+    /// How far apart two pictures are, in levels of 255, on the glass and the shadow under it.
+    fn apart(a: &[u32], b: &[u32]) -> f32 {
+        let sum: u64 = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| {
+                [16, 8, 0]
+                    .map(|shift| u64::from(((a >> shift) & 255).abs_diff((b >> shift) & 255)))
+                    .iter()
+                    .sum::<u64>()
+            })
+            .sum();
+        sum as f32 / 3.0 / a.len() as f32
+    }
+
+    /// No slider of Settings > Appearance is there for nothing: from one end to the other each
+    /// changes the Dock's glass to see, in light and in dark.
+    #[test]
+    fn every_glass_slider_shows_on_the_dock() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else { return };
+        let program = Program::new(gpu.device()).expect("the Dock's shaders");
+        let desktop = busy_desktop();
+        let all = every_choice();
+        let look = |name: &str| {
+            let (_, appearance) = all.iter().find(|(own, _)| own == name).expect(name);
+            dock_over(&gpu, &program, &DockTheme::from_appearance(*appearance, false), &desktop)
+        };
+        let mut weak = Vec::new();
+        for look_of in ["Light", "Dark"] {
+            for parameter in GlassParameter::ALL {
+                let by = apart(
+                    &look(&format!("{look_of} {parameter:?} low")),
+                    &look(&format!("{look_of} {parameter:?} high")),
+                );
+                eprintln!("{look_of} {parameter:?}: {by:.2}");
+                if by < 0.45 {
+                    weak.push(format!("{look_of} {parameter:?}: {by:.2}"));
+                }
+            }
+            let own = look(&format!("{look_of} default"));
+            for name in ["colour Blue", "colour Pink", "preset Crystal", "preset Frosted", "preset WetIce"] {
+                let by = apart(&own, &look(&format!("{look_of} {name}")));
+                eprintln!("{look_of} {name}: {by:.2}");
+                if by < 0.45 {
+                    weak.push(format!("{look_of} {name}: {by:.2}"));
+                }
+            }
+        }
+        assert!(weak.is_empty(), "hardly to see: {weak:?}");
+    }
+
+    /// `MAKO_DOCK_SNAPSHOT_DIR=<dir> cargo test -p platform-windows dock_choices_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes a PNG snapshot for manual review"]
+    fn dock_choices_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_DOCK_SNAPSHOT_DIR") else { return };
+        let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+        let program = Program::new(gpu.device()).expect("the Dock's shaders");
+        let desktop = busy_desktop();
+        let mut names = String::new();
+        let all = every_choice();
+        let mut sheet = Vec::new();
+        for (name, appearance) in &all {
+            let theme = DockTheme::from_appearance(*appearance, false);
+            sheet.extend(dock_over(&gpu, &program, &theme, &desktop));
+            names.push_str(name);
+            names.push('\n');
+        }
+        let rgb: Vec<u8> = sheet
+            .iter()
+            .flat_map(|px| [(px >> 16) as u8, (px >> 8) as u8, *px as u8])
+            .collect();
+        let dir = std::path::Path::new(&dir);
+        std::fs::write(dir.join("dock-choices.txt"), names).unwrap();
+        let png = crate::test_png::encode_png(800, 110 * all.len() as u32, &rgb);
+        std::fs::write(dir.join("dock-choices.png"), png).unwrap();
     }
 
     #[test]

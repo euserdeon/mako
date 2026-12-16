@@ -3,15 +3,18 @@
 //!
 //! Zero OS, zero windowing, and zero GPU dependencies (enforced by CI tree gate).
 
+pub mod desktop;
 pub mod display;
 pub mod dock;
 pub mod dock_visibility;
 pub mod error;
 pub mod hud;
 pub mod i18n;
+pub mod launcher;
 pub mod menu_bar;
 pub mod policy;
 pub mod spotlight;
+pub mod started_app;
 pub mod stack;
 pub mod switcher;
 pub mod theme;
@@ -36,6 +39,7 @@ pub use clipboard::{
     ClipboardEntry, ClipboardHistory, MAX_CLIPBOARD_ENTRY_BYTES, MAX_CLIPBOARD_HISTORY,
 };
 pub use converter::{ConversionResult, evaluate_conversion};
+pub use desktop::{DesktopPreferences, DesktopSort, DesktopStackBy};
 pub use display::{DockAppsScope, DockDisplays, DockPosition, dock_anchor, dock_anchor_for};
 pub use dock::{
     DockCommand, DockConfig, DockItem, DockModel, DockUtilityItem, DockUtilityKind,
@@ -52,6 +56,9 @@ pub use hud::{
 pub use i18n::{
     Language, LanguagePreference, UiStrings, active_language, set_active_language, ui_strings,
 };
+pub use launcher::{
+    AppKind, LAUNCHER_PLACES, LauncherCard, LauncherPreferences, LauncherSize, LauncherTab,
+};
 pub use menu_bar::{
     ActiveAppInfo, ActiveAppWindow, AudioDevice, BatteryDisplayMode, BatteryStatus, CalendarCell,
     CalendarMonth, ControlCenterState, MAX_PINNED_TRAY_BAR_ICONS, MediaPlaybackState,
@@ -65,6 +72,7 @@ pub use menu_bar::{
     sanitize_tray_tooltip, select_pinned_tray_items,
 };
 pub use policy::should_show_in_dock;
+pub use started_app::StartedApp;
 pub use spotlight::{
     SpotlightAction, SpotlightCommand, SpotlightEntry, build_open_window_spotlight_items,
     build_spotlight_results, format_event_when, format_wall_time, parse_colon_duration_prefix,

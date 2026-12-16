@@ -19,6 +19,9 @@ pub enum FontFace {
     Mono,
 }
 
+/// The largest text drawn, in pixels: the launcher's clock on a display at 300%.
+const MAX_TEXT_PX: f32 = 240.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
     face: FontFace,
@@ -116,7 +119,7 @@ impl TextEngine {
     }
 
     fn get_or_rasterize(&mut self, face: FontFace, ch: char, size_px: f32) -> Option<&CachedGlyph> {
-        let size_half_px = (size_px.clamp(8.0, 72.0) * 2.0).round() as u16;
+        let size_half_px = (size_px.clamp(8.0, MAX_TEXT_PX) * 2.0).round() as u16;
         let key = GlyphKey {
             face,
             ch,

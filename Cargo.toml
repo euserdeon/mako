@@ -16,6 +16,8 @@ members = [
     "shell/platform-linux",
     "shell/shell-bin",
     "shell/finder-bin",
+    "shell/desktop-bin",
+    "shell/desktop-ui",
     "shell/calendar-bin",
     "shell/settings-bin",
     "tools/shell-recovery",
@@ -44,6 +46,7 @@ shell-ipc = { path = "shell/shell-ipc" }
 shell-ports = { path = "shell/shell-ports" }
 shell-ui = { path = "shell/shell-ui" }
 shell-render = { path = "shell/shell-render" }
+desktop-ui = { path = "shell/desktop-ui" }
 finder-core = { path = "shell/finder-core" }
 finder-ui = { path = "shell/finder-ui" }
 finder-render = { path = "shell/finder-render" }

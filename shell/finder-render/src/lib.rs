@@ -10,6 +10,7 @@ pub mod finder_renderer;
 pub mod icon_cache;
 pub mod icons;
 pub mod primitives;
+mod sidebar_glyphs;
 pub mod syntax;
 pub mod text;
 

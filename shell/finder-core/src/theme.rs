@@ -4,7 +4,7 @@ use mako_chrome::TrafficLightPalette;
 use mako_ui::color::with_alpha;
 use mako_ui::tokens::ThemeTokens;
 use serde::{Deserialize, Serialize};
-use shell_core::Appearance;
+use shell_core::{AccentColor, Appearance};
 
 /// Visual theme mode for Mako Finder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -138,7 +138,7 @@ impl FinderTheme {
             sidebar_item_hover_bg: tokens.row_hover,
             sidebar_section_text: tokens.muted,
             sidebar_item_text: tokens.primary,
-            sidebar_icon_tint: tokens.secondary,
+            sidebar_icon_tint: accent,
 
             toolbar_pill_bg: tokens.control,
             toolbar_pill_hover_bg: tokens.control_hover,
@@ -180,7 +180,13 @@ impl FinderTheme {
 
     /// Derives the Finder palette directly from Mako's live `Appearance` and OS dark mode.
     pub fn from_appearance(appearance: &Appearance, os_dark: bool) -> Self {
-        Self::from_tokens(&ThemeTokens::from_appearance(appearance, os_dark))
+        let tokens = ThemeTokens::from_appearance(appearance, os_dark);
+        let mut theme = Self::from_tokens(&tokens);
+        // Graphite's own grey is too dark for thin icons on the dark sidebar.
+        if appearance.accent == AccentColor::Graphite {
+            theme.sidebar_icon_tint = tokens.secondary;
+        }
+        theme
     }
 
     /// Reference-matched macOS 27 Golden Gate Dark palette.
@@ -203,7 +209,15 @@ impl Default for FinderTheme {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shell_core::AccentColor;
+
+    #[test]
+    fn graphite_sidebar_icons_stay_legible() {
+        let app = Appearance { accent: AccentColor::Graphite, ..Appearance::default() };
+        for dark in [false, true] {
+            let tokens = ThemeTokens::from_appearance(&app, dark);
+            assert_eq!(FinderTheme::from_appearance(&app, dark).sidebar_icon_tint, tokens.secondary);
+        }
+    }
 
     #[test]
     fn finder_theme_follows_mako_ui_tokens_and_accent() {
@@ -216,5 +230,6 @@ mod tests {
         assert_eq!(theme.window_bg, tokens.background);
         assert_eq!(theme.row_selected_focused_bg, tokens.blue_row);
         assert_eq!(theme.drop_target_ring, tokens.blue);
+        assert_eq!(theme.sidebar_icon_tint, 0xFF00_0000 | AccentColor::Purple.rgb());
     }
 }

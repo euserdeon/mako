@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use shell_core::ScreenRect;
@@ -13,7 +13,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::System::{DispatcherQueue, DispatcherQueueController};
-use windows::UI::Composition::Visual;
+use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
 use windows::Win32::Foundation::{
     CloseHandle, E_FAIL, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
 };
@@ -25,12 +25,17 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDesktopDevice, IDCompositionDevice, IDCompositionVisual, IDCompositionVisual2,
+    IDCompositionDesktopDevice, IDCompositionDevice, IDCompositionDevice2, IDCompositionVisual,
+    IDCompositionVisual2,
 };
-use windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail;
+use windows::Win32::Graphics::Dwm::{
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIKeyedMutex};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -38,17 +43,17 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
-    RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUI_INMOVESIZE,
+    GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WDA_NONE,
     WNDCLASSEXW, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{Interface, s, w};
-use windows_numerics::Vector2;
+use windows::core::{HRESULT, Interface, PCSTR, s, w};
+use windows_numerics::{Vector2, Vector3};
 
 use crate::dcomp::DCompContext;
 use crate::dock_capture::{
@@ -58,47 +63,21 @@ use crate::dock_capture::{
 };
 use crate::dock_glass::{blob_bytes, compile_source};
 use crate::dock_launch_log::glass_trace;
+pub(crate) use crate::probe_dwm_visual::RoGuard;
 use crate::probe_dwm_visual::{DwmPrivateApi, create_interop_compositor};
 use crate::wallpaper::{
     WallpaperDecodeError, WallpaperFingerprint, current_desktop_bg_bgra,
     decode_monitor_wallpaper_bgra, query_monitor_wallpaper,
 };
 use crate::window_moves::WindowMoves;
+use crate::window_query;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const WALLPAPER_DEBOUNCE: Duration = Duration::from_millis(135);
 const WALLPAPER_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_TRANSIENT_RETRIES: u32 = 2;
 
-const WALLPAPER_COMPOSITE_HLSL: &str = r#"
-cbuffer CompositeParams : register(b0) {
-    uint4 params; // x = src_left, y = src_top, z = wp_max_x, w = wp_max_y
-    int4 overlay_rect; // desktop texels x0, y0, x1, y1 the overlay's frame covers (empty: none)
-    int4 overlay_origin; // xy = the desktop texel of the frame's texel (0, 0)
-};
-Texture2D<float4> desktop_fg : register(t0);
-Texture2D<float4> wallpaper_bg : register(t1);
-Texture2D<float4> overlay_fg : register(t2);
-
-float4 composite_vs(uint vertex : SV_VertexID) : SV_Position {
-    float2 p = float2((vertex << 1) & 2, vertex & 2);
-    return float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-}
-
-float4 composite_ps(float4 pos : SV_Position) : SV_Target {
-    int2 src = int2(params.xy) + int2(pos.xy);
-    float4 fg = desktop_fg.Load(int3(src, 0));
-    int2 wp = clamp(src, int2(0, 0), int2(params.zw));
-    float3 bg = wallpaper_bg.Load(int3(wp, 0)).rgb;
-    float3 c = saturate(fg.rgb + bg * (1.0 - fg.a));
-    // The window-animation overlay's frame (premultiplied), over everything.
-    if (all(src >= overlay_rect.xy) && all(src < overlay_rect.zw)) {
-        float4 ov = overlay_fg.Load(int3(src - overlay_origin.xy, 0));
-        c = saturate(ov.rgb + c * (1.0 - ov.a));
-    }
-    return float4(c, 1.0);
-}
-"#;
+const WALLPAPER_COMPOSITE_HLSL: &str = include_str!("wallpaper_composite.hlsl");
 
 pub(crate) struct WakeEvent(HANDLE);
 
@@ -176,21 +155,6 @@ impl StartupLatch {
         guard
             .take()
             .unwrap_or_else(|| Err("DWM capture startup missing result".into()))
-    }
-}
-
-pub(crate) struct RoGuard;
-impl RoGuard {
-    pub(crate) fn new() -> windows::core::Result<Self> {
-        // SAFETY: Balanced with `RoUninitialize` in `Drop` on this worker STA.
-        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }?;
-        Ok(Self)
-    }
-}
-impl Drop for RoGuard {
-    fn drop(&mut self) {
-        // SAFETY: Balances `RoInitialize` above.
-        unsafe { RoUninitialize() };
     }
 }
 
@@ -935,6 +899,238 @@ impl Rest {
     }
 }
 
+/// How long a dragged window stays in its own layer after it was let go and has stopped: its frame
+/// where it came to rest is there by then, for the glass to show while the visual is rebuilt.
+const LIFTED_AFTER_DROP: Duration = Duration::from_millis(60);
+
+/// How often a window held still is asked whether it is still held: should the word that it was let
+/// go never come (its app hung or died), the visual must not stay without it.
+const HELD_STILL_CHECK: Duration = Duration::from_secs(1);
+
+/// How long after its last step a window dragged under a glass has every frame taken for it.
+const CARRIED_FOR: Duration = Duration::from_millis(250);
+
+/// Where a window is on screen, if it shows there: its visible frame, which is also what its
+/// thumbnail holds.
+pub(crate) fn place_on_screen(hwnd: HWND) -> Option<ScreenRect> {
+    // SAFETY: Plain read, false for a window already gone.
+    let shows = unsafe { IsWindowVisible(hwnd).as_bool() };
+    shows
+        .then(|| window_query::frame_rect(hwnd).or_else(|| window_query::window_rect(hwnd)))
+        .flatten()
+}
+
+/// Whether the user still holds the window: its thread is in Windows' loop for moving and sizing.
+fn in_hand(raw: isize) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Plain reads into a sized struct; no thread for a window already gone.
+    unsafe {
+        let thread = GetWindowThreadProcessId(HWND(raw as *mut c_void), None);
+        thread != 0
+            && GetGUIThreadInfo(thread, &raw mut info).is_ok()
+            && info.flags.contains(GUI_INMOVESIZE)
+    }
+}
+
+/// The device DWM makes visuals on, borrowed from `compositor`, which keeps it alive.
+fn dcomp_device_ptr(compositor: &Compositor, fallback: &IDCompositionDevice2) -> *mut c_void {
+    if let Ok(dev) = compositor.cast::<IDCompositionDevice>() {
+        dev.as_raw()
+    } else if let Ok(dev) = compositor.cast::<IDCompositionDesktopDevice>() {
+        dev.as_raw()
+    } else {
+        fallback.as_raw()
+    }
+}
+
+type DwmpCreateSharedThumbnailVisualFn = unsafe extern "system" fn(
+    hwnd_destination: HWND,
+    hwnd_source: HWND,
+    dw_thumbnail_flags: u32,
+    p_properties: *const DWM_THUMBNAIL_PROPERTIES,
+    p_dcomp_device: *mut c_void,
+    pp_visual: *mut *mut c_void,
+    ph_thumbnail_id: *mut isize,
+) -> HRESULT;
+
+fn create_shared_thumbnail() -> Option<DwmpCreateSharedThumbnailVisualFn> {
+    static FOUND: OnceLock<Option<DwmpCreateSharedThumbnailVisualFn>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        // SAFETY: Looks up `dwmapi.dll` ordinal 147, which stays loaded as long as the process.
+        unsafe {
+            let dwm = LoadLibraryW(w!("dwmapi.dll")).ok()?;
+            let p147 = GetProcAddress(dwm, PCSTR(147usize as *const u8))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                DwmpCreateSharedThumbnailVisualFn,
+            >(p147))
+        }
+    })
+}
+
+/// The window being dragged, in a live layer of its own over the shared visual. That one keeps
+/// each window where it was when it was built, and building it holds the glass still for
+/// `REFRESH_SETTLE_WINDOW`; this layer is put where the window is at each of its steps instead.
+struct LiftedWindow {
+    raw: isize,
+    root: ContainerVisual,
+    visual: Visual,
+    thumb: OwnedThumbnail,
+    /// Where the window is, and the display's place it was drawn against.
+    place: ScreenRect,
+    bounds: ScreenRect,
+    hold: Hold,
+}
+
+/// Where a dragged window is between the user taking hold of it and it being in the visual again.
+struct Hold {
+    moved_at: Instant,
+    /// When it was last asked whether the user still holds it (`lost`).
+    asked_at: Instant,
+    let_go_at: Option<Instant>,
+    /// The visual is taking the window in again; the layer goes once that has settled.
+    leaving: bool,
+}
+
+impl Hold {
+    fn new(now: Instant) -> Self {
+        Self {
+            moved_at: now,
+            asked_at: now,
+            let_go_at: None,
+            leaving: false,
+        }
+    }
+
+    /// The user has it in hand (again).
+    fn take(&mut self) {
+        self.let_go_at = None;
+        self.leaving = false;
+    }
+
+    /// The user let go of it.
+    fn let_go(&mut self, now: Instant) {
+        self.let_go_at.get_or_insert(now);
+        self.leaving |= self.leaves_in(now) == Some(Duration::ZERO);
+    }
+
+    /// How long until it goes back into the visual; `None` while it is dragged.
+    fn leaves_in(&self, now: Instant) -> Option<Duration> {
+        let stopped = self.let_go_at?.max(self.moved_at);
+        Some((stopped + LIFTED_AFTER_DROP).saturating_duration_since(now))
+    }
+
+    /// Whether the user no longer has it, though nothing told so. `in_hand` is asked once in a
+    /// while only, and only of a window that does not move.
+    fn lost(&mut self, now: Instant, in_hand: impl FnOnce() -> bool) -> bool {
+        if self.let_go_at.is_some()
+            || now.saturating_duration_since(self.moved_at.max(self.asked_at)) < HELD_STILL_CHECK
+        {
+            return false;
+        }
+        self.asked_at = now;
+        !in_hand()
+    }
+}
+
+impl LiftedWindow {
+    /// `None` when this Windows cannot (the moves then have the visual rebuilt, step after step).
+    fn lift(
+        host: HWND,
+        raw: isize,
+        dcomp_device: *mut c_void,
+        root: &ContainerVisual,
+    ) -> Option<Self> {
+        let hwnd = HWND(raw as *mut c_void);
+        let place = place_on_screen(hwnd)?;
+        let create = create_shared_thumbnail()?;
+        let properties = thumbnail_properties(place);
+        let (mut visual, mut thumb) = (std::ptr::null_mut(), 0isize);
+        // SAFETY: `host` belongs to this thread, `dcomp_device` is alive, and the out pointers
+        // are valid.
+        let made = unsafe {
+            create(host, hwnd, 2, &raw const properties, dcomp_device, &raw mut visual, &raw mut thumb)
+        };
+        let thumb = OwnedThumbnail(thumb);
+        if made.is_err() || visual.is_null() {
+            return None;
+        }
+        // SAFETY: The call returned an owning IDCompositionVisual2 pointer.
+        let visual: Visual = unsafe { IDCompositionVisual2::from_raw(visual) }.cast().ok()?;
+        visual
+            .SetSize(Vector2::new(place.width as f32, place.height as f32))
+            .ok()?;
+        root.Children().ok()?.InsertAtTop(&visual).ok()?;
+        Some(Self {
+            raw,
+            root: root.clone(),
+            visual,
+            thumb,
+            place,
+            // Not drawn against any display yet: `follow` puts it in its place.
+            bounds: ScreenRect::default(),
+            hold: Hold::new(Instant::now()),
+        })
+    }
+
+    /// Puts the layer where the window is now, on a display at `bounds`. Whether it moved.
+    fn follow(&mut self, bounds: ScreenRect, now: Instant) -> bool {
+        let Some(place) = place_on_screen(HWND(self.raw as *mut c_void)) else {
+            return false;
+        };
+        if (place, bounds) == (self.place, self.bounds) {
+            return false;
+        }
+        if (place.width, place.height) != (self.place.width, self.place.height) {
+            let properties = thumbnail_properties(place);
+            // SAFETY: This layer's own thumbnail.
+            let _ = unsafe { DwmUpdateThumbnailProperties(self.thumb.0, &raw const properties) };
+            let _ = self
+                .visual
+                .SetSize(Vector2::new(place.width as f32, place.height as f32));
+        }
+        let _ = self.visual.SetOffset(Vector3::new(
+            (place.x - bounds.x) as f32,
+            (place.y - bounds.y) as f32,
+            0.0,
+        ));
+        (self.place, self.bounds, self.hold.moved_at) = (place, bounds, now);
+        true
+    }
+}
+
+impl Drop for LiftedWindow {
+    fn drop(&mut self) {
+        if let Ok(children) = self.root.Children() {
+            let _ = children.Remove(&self.visual);
+        }
+    }
+}
+
+/// Not in the headers: asks for the thumbnail as a visual of the composition tree.
+const DWM_TNP_ENABLE3D: u32 = 0x0400_0000;
+
+/// The whole window, as large as it is.
+fn thumbnail_properties(place: ScreenRect) -> DWM_THUMBNAIL_PROPERTIES {
+    DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY
+            | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_ENABLE3D,
+        rcDestination: RECT {
+            left: 0,
+            top: 0,
+            right: place.width,
+            bottom: place.height,
+        },
+        opacity: 255,
+        fVisible: true.into(),
+        fSourceClientAreaOnly: false.into(),
+        ..Default::default()
+    }
+}
+
 /// How long nothing has to change behind a live crop before the capture rests.
 const STILL_AFTER: Duration = Duration::from_secs(1);
 
@@ -1019,13 +1215,7 @@ pub(crate) fn dwm_capture_loop(
                 .map_err(|e| format!("IDirect3DDevice cast: {e}"))?;
 
         let (compositor, dcomp_dev2) = create_interop_compositor(&dxgi_dev)?;
-        let dcomp_dev_ptr: *mut c_void = if let Ok(dev) = compositor.cast::<IDCompositionDevice>() {
-            dev.as_raw()
-        } else if let Ok(dev) = compositor.cast::<IDCompositionDesktopDevice>() {
-            dev.as_raw()
-        } else {
-            dcomp_dev2.as_raw()
-        };
+        let dcomp_dev_ptr = dcomp_device_ptr(&compositor, &dcomp_dev2);
 
         let host_hwnd = create_host_window(&api)?;
         let mut raw_visual: *mut c_void = std::ptr::null_mut();
@@ -1111,7 +1301,7 @@ pub(crate) fn dwm_capture_loop(
         wallpaper_compositor,
         mut wallpaper_tex,
         winrt_device,
-        _compositor,
+        compositor,
         dcomp_dev2,
         host_hwnd,
         thumb,
@@ -1148,13 +1338,21 @@ pub(crate) fn dwm_capture_loop(
     let mut quiet_since: Option<Instant> = None;
     let deep = Arc::new(AtomicBool::new(false));
     let _moves = WindowMoves::watch({
-        let (deep, wake) = (Arc::clone(&deep), Arc::clone(wake_event));
-        move |_| {
+        let (deep, wake, shared) =
+            (Arc::clone(&deep), Arc::clone(wake_event), Arc::clone(shared));
+        move |what| {
+            shared.hear(what);
             if deep.swap(false, Ordering::AcqRel) {
                 wake.signal();
             }
         }
     });
+    // The window being dragged, over the visual that leaves it out meanwhile, and the one that
+    // could not be taken out of it.
+    let mut lifted: Option<LiftedWindow> = None;
+    let mut unliftable: Option<isize> = None;
+    // What `State::drag_followed` was last set to.
+    let mut told_followed = false;
     let mut was_deep = false;
     // Since when the host is on screen for the visual's last build; `None` while it is not.
     let mut host_since: Option<Instant> = Some(Instant::now());
@@ -1196,11 +1394,15 @@ pub(crate) fn dwm_capture_loop(
             transient_epoch,
             feed,
             feed_serial,
+            rests_unused,
             pending_snapshot,
+            dragged,
+            at_rest_at,
         ) = {
             let Ok(mut state) = shared.state.lock() else {
                 break;
             };
+            state.take_at_rest(Instant::now());
             (
                 state.stop,
                 state.requests(),
@@ -1212,7 +1414,10 @@ pub(crate) fn dwm_capture_loop(
                 state.transient_epoch,
                 state.overlay_feed.clone(),
                 state.overlay_feed_serial,
+                state.rests_unused,
                 state.pending_snapshot.take(),
+                state.dragged,
+                state.at_rest_at,
             )
         };
         if stop {
@@ -1222,13 +1427,85 @@ pub(crate) fn dwm_capture_loop(
             break;
         }
 
+        if rests_unused && wgc.is_some() && requests.iter().all(Option::is_none) {
+            // Nobody looks: no capture, and none of its frames kept. The next crop starts it anew.
+            (parked, wgc) = (None, None);
+            (last_desktop, held_desktop) = (None, None);
+            (held, settle_until) = (None, None);
+            lifted = None;
+            lanes = std::array::from_fn(|_| CropLane::default());
+            clocks = Default::default();
+            quiet_since = None;
+            if host_since.take().is_some() {
+                // SAFETY: Hides this thread's own 1x1 window.
+                let _ = unsafe { ShowWindow(host_hwnd.0, SW_HIDE) };
+            }
+            glass_trace(format_args!("capture rests: no crop is asked for"));
+        }
+
+        // A window taken hold of goes into a layer of its own, moved along with it; let go, it
+        // goes back into the visual once its last frame there has come.
+        if let Some(session) = &wgc {
+            if dragged.is_none() {
+                unliftable = None;
+            }
+            match (&mut lifted, dragged) {
+                (Some(window), Some(raw)) if window.raw == raw => window.hold.take(),
+                (_, Some(raw)) if unliftable != Some(raw) => {
+                    // DWM draws a window's own visual for a host on screen only.
+                    if host_since.replace(Instant::now()).is_none() {
+                        // SAFETY: Shows this thread's own 1x1 window without activating it.
+                        let _ = unsafe { ShowWindow(host_hwnd.0, SW_SHOWNOACTIVATE) };
+                    }
+                    lifted = LiftedWindow::lift(
+                        host_hwnd.0,
+                        raw,
+                        dcomp_device_ptr(&compositor, &dcomp_dev2),
+                        &capture_root,
+                    );
+                    if lifted.is_none() {
+                        unliftable = Some(raw);
+                    }
+                    glass_trace(format_args!("drag: window lifted={}", lifted.is_some()));
+                }
+                (Some(window), None) => window.hold.let_go(Instant::now()),
+                _ => {}
+            }
+            if let Some(window) = &mut lifted {
+                if window.follow(session.bounds, Instant::now()) {
+                    // SAFETY: Commits the layer's new place to DWM.
+                    let _ = unsafe { dcomp_dev2.Commit() };
+                }
+                if window.hold.lost(Instant::now(), || in_hand(window.raw))
+                    && let Ok(mut state) = shared.state.lock()
+                    && state.dragged == Some(window.raw)
+                {
+                    state.dragged = None;
+                    wake_event.signal();
+                }
+            }
+        }
+        let following = lifted.as_ref().filter(|window| !window.hold.leaving).map(|window| window.raw);
+        if told_followed != following.is_some()
+            && let Ok(mut state) = shared.state.lock()
+        {
+            told_followed = following.is_some();
+            state.drag_followed = told_followed;
+        }
+        // While a window is followed the visual is not rebuilt, which would hold the glass still:
+        // it is when the window goes back into it.
+        let refresh_pending = refresh_epoch != active_refresh_epoch && following.is_none();
+
         // Build complete exclusion list: 1x1 host + extra excluded (e.g. Dock input HWND) +
-        // active clients (Dock + Menu) + transient (the window-animation overlay, fed instead).
+        // active clients (Dock + Menu) + transient (the window-animation overlay, fed instead) +
+        // the window being dragged, in its own layer.
+        let mut left_out = transient.clone();
+        left_out.extend(following);
         let desired_excluded = exclusion_list(
             host_hwnd.0.0 as isize,
             extra_excluded,
             client_hwnds.into_iter().flatten(),
-            &transient,
+            &left_out,
         );
 
         if let Some(primary) = requests.into_iter().flatten().next()
@@ -1245,7 +1522,7 @@ pub(crate) fn dwm_capture_loop(
             let need_new_session = wgc.as_ref().is_none_or(|s| s.bounds != bounds);
             let refresh_cooldown_ok =
                 last_refresh_at.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(120));
-            let refresh_requested = refresh_epoch != active_refresh_epoch && refresh_cooldown_ok;
+            let refresh_requested = refresh_pending && refresh_cooldown_ok;
             let need_exclude_update =
                 need_new_session || refresh_requested || desired_excluded != active_excluded;
 
@@ -1262,7 +1539,10 @@ pub(crate) fn dwm_capture_loop(
                     .iter()
                     .map(|&raw| {
                         let h = HWND(raw as *mut c_void);
-                        let _ = api.set_excluded_from_live_preview(h, true);
+                        // The dragged one belongs to another app, and is out for a moment only.
+                        if following != Some(raw) {
+                            let _ = api.set_excluded_from_live_preview(h, true);
+                        }
                         h
                     })
                     .collect();
@@ -1341,7 +1621,7 @@ pub(crate) fn dwm_capture_loop(
                 for lane in &mut lanes {
                     lane.clear_copied();
                 }
-                if let Ok(item) = GraphicsCaptureItem::CreateFromVisual(&direct_visual)
+                if let Ok(item) = GraphicsCaptureItem::CreateFromVisual(&capture_root)
                     && let Ok(item_size) = item.Size()
                     && item_size.Width > 0
                     && item_size.Height > 0
@@ -1445,6 +1725,12 @@ pub(crate) fn dwm_capture_loop(
                 std::mem::swap(&mut last_desktop, &mut held_desktop);
             }
         }
+        if settle_until.is_none() && lifted.as_ref().is_some_and(|window| window.hold.leaving) {
+            // The visual has the window again, under the layer and in the same place.
+            lifted = None;
+            // SAFETY: Commits the layer's end to DWM.
+            let _ = unsafe { dcomp_dev2.Commit() };
+        }
 
         // One-shot GPU desktop snapshot (`CaptureSource::snapshot_rect`): composites directly into
         // a transient `SharedCrop` from the latest complete desktop frame without growing any
@@ -1496,11 +1782,12 @@ pub(crate) fn dwm_capture_loop(
             }
         }
         if let Some((_, since)) = &lingering
-            && !keeps_last_feed(
+            // A window being dragged is live over the crops, and may be gone from under it.
+            && (following.is_some() || !keeps_last_feed(
                 since.elapsed(),
                 settle_until.is_some(),
-                refresh_epoch != active_refresh_epoch,
-            )
+                refresh_pending && refresh_epoch != active_refresh_epoch,
+            ))
         {
             glass_trace(format_args!("overlay feed: last frame left the crops"));
             lingering = None;
@@ -1636,7 +1923,10 @@ pub(crate) fn dwm_capture_loop(
                 .map_or_else(Vec::new, |f| f.parts.iter().map(|p| p.rect).collect());
         }
 
-        if wgc.is_some() && host_since.is_some_and(|since| since.elapsed() >= HOST_SHOWN_FOR) {
+        if wgc.is_some()
+            && lifted.is_none()
+            && host_since.is_some_and(|since| since.elapsed() >= HOST_SHOWN_FOR)
+        {
             host_since = None;
             // SAFETY: Hides this thread's own 1x1 window.
             let _ = unsafe { ShowWindow(host_hwnd.0, SW_HIDE) };
@@ -1650,9 +1940,18 @@ pub(crate) fn dwm_capture_loop(
                 && paces[slot] == CapturePace::Live
                 && clocks[slot].follows(looked)
         });
-        let rebuilding = settle_until.is_some() || refresh_epoch != active_refresh_epoch;
+        let rebuilding =
+            settle_until.is_some() || (refresh_pending && refresh_epoch != active_refresh_epoch);
         let animated = feed.is_some() || lingering.is_some();
-        if followed || animated {
+        // A window carried under a glass: each step of it is wanted from the first.
+        let carried = lifted.as_ref().is_some_and(|window| {
+            looked.saturating_duration_since(window.hold.moved_at) < CARRIED_FOR
+                && requests
+                    .iter()
+                    .flatten()
+                    .any(|request| !intersection(window.place, request.requested).is_empty())
+        });
+        if followed || animated || carried {
             quiet_since = None;
         } else if quiet_since.is_none() || (was_deep && !deep.load(Ordering::Acquire)) {
             quiet_since = Some(looked);
@@ -1671,7 +1970,9 @@ pub(crate) fn dwm_capture_loop(
         // If a throttled `refresh_epoch` is still pending, wake once the 120 ms cooldown expires
         // so rapid Alt+Tab bursts always settle with a fresh DWM visual.
         if !frame_ready.load(Ordering::Acquire) {
-            let refresh_wait = if refresh_epoch != active_refresh_epoch
+            let refresh_wait = if refresh_pending
+                && refresh_epoch != active_refresh_epoch
+                && requests.iter().any(Option::is_some)
                 && let Some(prev) = last_refresh_at
             {
                 Some(Duration::from_millis(120).saturating_sub(prev.elapsed()))
@@ -1698,10 +1999,20 @@ pub(crate) fn dwm_capture_loop(
                 .filter_map(|(wait, _)| wait.filter(|wait| !wait.is_zero()))
                 .min();
             let host_wait = host_since
-                .filter(|_| wgc.is_some())
+                .filter(|_| wgc.is_some() && lifted.is_none())
                 .map(|since| HOST_SHOWN_FOR.saturating_sub(since.elapsed()));
+            let rest_wait = at_rest_at.map(|at| at.saturating_duration_since(Instant::now()));
+            let lifted_wait = lifted.as_ref().and_then(|window| {
+                if window.hold.leaving {
+                    settle_until.map(|until| until.saturating_duration_since(Instant::now()))
+                } else {
+                    Some(window.hold.leaves_in(Instant::now()).unwrap_or(HELD_STILL_CHECK))
+                }
+            });
             let wait_ms = refresh_wait
                 .into_iter()
+                .chain(rest_wait)
+                .chain(lifted_wait)
                 .chain(host_wait)
                 .chain(held_wait)
                 .chain(linger_wait)
@@ -1777,6 +2088,29 @@ mod tests {
         assert_eq!(Rest::after(secs(5)), Rest::Deep);
         assert!(Rest::Awake.interval().is_none());
         assert!(Rest::Light.interval() < Rest::Deep.interval());
+    }
+
+    #[test]
+    fn a_dragged_window_goes_back_into_the_visual_once_let_go_and_still() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut hold = Hold::new(at(0));
+        assert_eq!(hold.leaves_in(at(5000)), None, "still held");
+        assert!(!hold.lost(at(999), || panic!("asked too soon")));
+        assert!(!hold.lost(at(1000), || true), "held still");
+        assert!(!hold.lost(at(1500), || panic!("asked over and over")));
+        assert!(hold.lost(at(2000), || false), "nobody said it was let go");
+
+        hold.let_go(at(2000));
+        hold.moved_at = at(2030);
+        hold.let_go(at(2080));
+        assert!(!hold.leaving, "it moved as it was let go: its last frame is yet to come");
+        hold.let_go(at(2090));
+        assert!(hold.leaving);
+        assert!(!hold.lost(at(9000), || panic!("already let go")));
+        hold.take();
+        assert!(!hold.leaving, "taken again before it was back in the visual");
+        assert_eq!(hold.leaves_in(at(9000)), None);
     }
 
     #[test]
@@ -2318,8 +2652,13 @@ mod tests {
             pump(20);
             dock_cap.set_pace(CapturePace::Live);
             let woke = Instant::now();
-            let mut seen = Vec::new();
-            while woke.elapsed() < Duration::from_millis(300) {
+            let mut seen: Vec<(u128, (u8, u8, u8))> = Vec::new();
+            // Until one comes, and then for as long again.
+            let mut until = woke + Duration::from_millis(300) * slower();
+            while Instant::now() < until {
+                if seen.len() == 1 {
+                    until = woke + Duration::from_millis(seen[0].0 as u64 + 300);
+                }
                 pump(5);
                 dock_cap.with_frame(true, |frame| {
                     if let Some(f) = frame {
@@ -2518,7 +2857,7 @@ mod tests {
             "the overlay's frame reaches the crop through its feed"
         );
         assert!(
-            fed_at.elapsed() < Duration::from_millis(150),
+            fed_at.elapsed() < Duration::from_millis(150) * slower(),
             "the overlay's frame reaches the crop at once, not after a rebuild: {:?}",
             fed_at.elapsed()
         );
@@ -2528,19 +2867,134 @@ mod tests {
             Some((255, 0, 0)),
             "the feed's end gives the crop back to the desktop"
         );
+
+        // (f) A window that moves. The shared visual keeps it where it was when it was built, so
+        // without `hear` the crop stays as it is: the Dock went on showing a window long gone.
+        use crate::window_moves::WindowMove;
+        let (window, desktop) = ((255, 0, 0), (0, 220, 80));
+        let soon = Duration::from_millis(400);
+        let put = |x: i32| {
+            // SAFETY: Moves this test's own window without activating it.
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                };
+                let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
+                let _ = SetWindowPos(late.0, None, x, dock_roi.y, 0, 0, flags);
+            }
+            dock_cap.source().hear(WindowMove::Moved(late.0));
+        };
+        let (under, away) = (dock_roi.x, dock_roi.right() + 10);
+        put(away);
+        assert_eq!(wait_for_center(&dock_cap, reader, desktop, soon), Some(desktop), "it left");
+        put(under);
+        assert_eq!(wait_for_center(&dock_cap, reader, window, soon), Some(window), "it came back");
+        pump(700);
+
+        // Dragged, it is followed step by step: never a step back, never the glass standing still.
+        dock_cap.source().hear(WindowMove::DragStarted(late.0));
+        for round in 0..3 {
+            for (to, want) in [(away, desktop), (under, window)] {
+                let _ = dock_cap.with_frame(true, |_| {});
+                put(to);
+                let at = Instant::now();
+                assert_eq!(
+                    wait_for_center(&dock_cap, reader, want, soon),
+                    Some(want),
+                    "round {round}: the glass follows a window while it is dragged"
+                );
+                eprintln!("dragged round {round}: seen in {:?}", at.elapsed());
+                pump(150);
+            }
+        }
+
+        // The Dock is hidden under the window; dragged away and let go, it is back at once, and
+        // its glass never has the window in it again.
+        dock_cap.set_pace(CapturePace::Asleep);
+        pump(50);
+        put(away);
+        pump(50);
+        dock_cap.source().hear(WindowMove::DragEnded(late.0));
+        dock_cap.set_pace(CapturePace::Live);
+        let woke = Instant::now();
+        let mut seen = Vec::new();
+        let long = Duration::from_millis(900);
+        while woke.elapsed() < long || (seen.is_empty() && woke.elapsed() < long * slower()) {
+            pump(5);
+            dock_cap.with_frame(true, |frame| {
+                if let Some(f) = frame {
+                    let size = (f.region.width as u32, f.region.height as u32);
+                    let rgb = read_center_rgb(reader.0, reader.1, &f.crop, size.0, size.1);
+                    seen.push((woke.elapsed().as_millis(), rgb));
+                }
+            });
+        }
+        assert!(
+            seen.first().is_some_and(|(at, _)| *at < 100 * u128::from(slower()))
+                && seen.iter().all(|(_, rgb)| *rgb == desktop),
+            "back from hiding, the glass showed the window dragged away: {seen:?}"
+        );
+
+        // All at rest again: nothing is drawn.
+        pump(300);
+        let _ = dock_cap.with_frame(true, |_| {});
+        pump(600);
+        assert!(dock_cap.with_frame(true, |_| ()).is_none(), "a frame with nothing moving");
     }
 
-    /// Known issue: a second shared-visual capture started in the same process after the first
-    /// was dropped crashes with an access violation. Production starts it once per process.
+    /// What Finder's menus wait for: the capture starts once, rests with no crop asked for, and
+    /// has the next menu's crop soon after it is. Prints how long each takes, on the display at
+    /// `MAKO_CAPTURE_AT=x,y`, `MAKO_CAPTURE_ROUNDS` times over.
     #[test]
-    #[ignore = "known crash: DWM visual capture cannot be restarted in one process yet"]
+    #[ignore = "captures a display"]
+    fn a_menu_capture_rests_and_comes_back() {
+        let Some(at) = std::env::var("MAKO_CAPTURE_AT").ok() else { return };
+        let (x, y) = at.split_once(',').unwrap();
+        let roi = ScreenRect::new(x.parse().unwrap(), y.parse().unwrap(), 260, 320);
+        use crate::dock_capture::menu_adapter;
+        let ctx = crate::dcomp::DCompContext::new().unwrap();
+        let start = Instant::now();
+        let source = crate::dock_capture::CaptureSource::for_menus(menu_adapter(&ctx).unwrap()).unwrap();
+        println!("start {:?}", start.elapsed());
+        let rounds = std::env::var("MAKO_CAPTURE_ROUNDS").ok().and_then(|n| n.parse().ok());
+        for round in 0..rounds.unwrap_or(6) {
+            let asked = Instant::now();
+            let crop = source.subscribe(HWND::default()).unwrap();
+            crop.request(roi, (260, 320));
+            while crop.with_frame(true, |frame| frame.is_some()) != Some(true) {
+                assert!(asked.elapsed() < Duration::from_secs(3), "no frame in round {round}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            println!("round {round}: first frame {:?}", asked.elapsed());
+            let until = Instant::now() + Duration::from_millis(if round < 3 { 400 } else { 60 });
+            while Instant::now() < until {
+                if crop.with_frame(true, |frame| frame.is_some()) == Some(true) {
+                    println!("  another at {:?}", asked.elapsed());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(crop);
+            std::thread::sleep(Duration::from_millis(if round < 3 { 900 } else { 5 }));
+        }
+    }
+
+    /// Recovery paths (device lost, monitor change) rebuild the capture. Each worker is the only
+    /// COM apartment here, so without `pin_com_runtime` its `RoUninitialize` unloaded the WinRT
+    /// DLLs under windows-rs' cached `GraphicsCaptureItem` factory and the next start faulted.
+    #[test]
     fn restarting_dwm_visual_capture_in_one_process() {
         let roi = ScreenRect::new(400, 0, 160, 120);
-        let adapter = adapter_for_rect(roi).unwrap();
-        for round in 0..3 {
-            let cap =
-                DockCapture::start_dwm_visual(HWND(std::ptr::null_mut()), &[], adapter.clone())
-                    .unwrap();
+        let Some(adapter) = adapter_for_rect(roi) else {
+            return;
+        };
+        for round in 0..4 {
+            let started =
+                DockCapture::start_dwm_visual(HWND(std::ptr::null_mut()), &[], adapter.clone());
+            let Ok(cap) = started else {
+                // Skip on OS builds without the DWM private ordinals; a restart must never fail.
+                assert_eq!(round, 0, "restart failed: {:?}", started.err());
+                return;
+            };
             cap.request(roi, (160, 120));
             pump(400);
             assert_eq!(
@@ -2553,13 +3007,19 @@ mod tests {
     }
 
     /// Waits for the Dock crop's center pixel to equal `want`.
+    /// How many times longer than on a PC a frame may take: GitHub's machines have no GPU and draw
+    /// the desktop on the CPU. What is in the frames is checked all the same.
+    fn slower() -> u32 {
+        if std::env::var_os("CI").is_some() { 10 } else { 1 }
+    }
+
     fn wait_for_center(
         cap: &DockCapture,
         reader: (&ID3D11Device, &ID3D11DeviceContext),
         want: (u8, u8, u8),
         timeout: Duration,
     ) -> Option<(u8, u8, u8)> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + timeout * slower();
         let mut last = None;
         while Instant::now() < deadline {
             pump(25);

@@ -7,8 +7,8 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
 use shell_ipc::{
-    CalendarMessage, DockMessage, FinderMessage, SettingsMessage, decode_line,
-    default_calendar_pipe_name, default_dock_pipe_name, default_pipe_name,
+    CalendarMessage, DesktopMessage, DockMessage, FinderMessage, SettingsMessage, decode_line,
+    default_calendar_pipe_name, default_desktop_pipe_name, default_dock_pipe_name, default_pipe_name,
     default_settings_pipe_name, encode_line,
 };
 use windows::Win32::Foundation::{
@@ -261,6 +261,23 @@ impl SettingsIpcServer {
             if let Ok(msg) = decode_line::<SettingsMessage>(line) {
                 let _ = tx.send(msg);
                 wake.wake();
+            }
+        })?;
+        Some(Self { _server: server })
+    }
+}
+
+/// Background named-pipe server listening on `\\.\pipe\mako-desktop-<user>` for the desktop.
+pub(crate) struct DesktopIpcServer {
+    _server: PipeServer,
+}
+
+impl DesktopIpcServer {
+    pub(crate) fn start(hear: impl Fn(DesktopMessage) + Send + 'static) -> Option<Self> {
+        let pipe = default_desktop_pipe_name();
+        let server = PipeServer::start("mako-desktop-ipc", pipe, move |line, _| {
+            if let Ok(message) = decode_line::<DesktopMessage>(line) {
+                hear(message);
             }
         })?;
         Some(Self { _server: server })

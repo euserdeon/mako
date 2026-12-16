@@ -57,6 +57,7 @@ shell-recovery.exe --watch-pid <PID> [--restore-workarea <left>,<top>,<right>,<b
 | --- | --- |
 | `--watch-pid <pid>` | Block in `WaitForSingleObject` until `<pid>` exits, then immediately restore all taskbars and work area. |
 | `--restore-workarea <l,t,r,b>` | Explicit `RECT` (comma-separated screen coordinates) to pass to `SPI_SETWORKAREA` on restore. If omitted, derived automatically from `Shell_TrayWnd`. |
+| `--restore-desktop-icons` | Show Explorer's desktop icons again (hidden while `mako-desktop.exe` runs), unless the user hid them in Explorer itself. |
 
 ---
 
@@ -80,15 +81,33 @@ Persists Dock pins, Stacks, Menu Bar, Spotlight, HUD, Switcher, Tiling, Wallpape
 | `liquid_glass` | `GlassProfile \| null` | Tahoe preset | Live optical parameters (tint, blur, saturation, refraction, bevel, dispersion, rim, shadow). |
 | `icon_size` | `f32` | `48.0` | Base Dock icon size in DIPs. |
 | `max_magnification` | `f32` | `1.75` | Peak hover magnification multiplier. |
+| `edge_gap` | `f32` | `8.0` | How far from its edge of the screen the Dock floats, `0` to `72` points. |
 | `replace_taskbar` | `bool` | `true` | Hide the native Windows taskbar while Mako Dock is running. |
 | `menu_bar` | `MenuBarConfig` | enabled | Top menu bar visibility, language (`en_us`/`pt_br`/`auto`), live pill, Now Playing pill, tray display mode, Spotlight hotkey & categories (`quick_actions`, `open_windows`, `clipboard_history`). |
+| `desktop` | `object` | off | The macOS-style desktop (*Settings → Desktop*): `enabled`, `use_stacks`, `stack_by`, `sort_by`, `icon_size` (16 to 128), `grid_spacing` (0 to 1), `text_size` (10 to 16), `label_right`, `item_info`, `icon_preview`, `show_hard_disks`, `show_external_disks`, `show_optical_disks`, `show_servers`, `click_reveals`. |
 | `pinned_tray_items` | `string[]` | `[]` | Normalized tray app keys pinned directly onto the Menu Bar. |
 | `show_system_hud` | `bool` | `true` | Floating Liquid Glass Volume/Mute/Brightness HUD. |
 | `show_media_hud` | `bool` | `true` | Floating Liquid Glass Media Track change HUD. |
 | `show_window_switcher` | `bool` | `true` | Replace `Alt+Tab` with Mako's Liquid Glass Window Switcher. |
+| `launcher_key` | `bool` | `true` | A tap of the Windows key opens Mako's launcher out of the Dock in place of Start (`Ctrl+Esc` still opens Start). |
+| `launcher` | `object` | see below | What the launcher shows (*Settings → Launcher*). |
 | `show_window_tiling` | `bool` | `true` | Global `Ctrl+Alt` window tiling hotkeys & glass snap preview. |
 | `dynamic_wallpaper` | `bool` | `false` | Automatically swap desktop wallpaper on Light/Dark changes (`light_wallpaper` / `dark_wallpaper`). |
 | `onboarding_completed` | `bool` | `false` (fresh) / `true` (legacy) | Whether the first-run Liquid Glass Welcome dialog has been completed. |
+
+The `launcher` object:
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `tabs` | 5 × `string` or `null` | `home`, `apps`, `files`, `actions`, `null` | Its tabs in order (also `clipboard`); it opens on the first. |
+| `cards` | 5 × `string` or `null` | `clock`, `music`, `controls` | The side column's cards from the top (also `upcoming`, `levels`). Those with no room are left out, from the last. |
+| `show_column` | `bool` | `true` | Whether there is a side column. |
+| `show_most_used`, `show_recent_files` | `bool` | `true` | The two halves of the `home` tab; one always stays. |
+| `show_power` | `bool` | `true` | The power button. |
+| `size` | `string` | `standard` | `compact`, `standard` or `large`. |
+| `blur_dynamic` | `bool` | `true` | Blur what is behind its glass as the Dock's does, and more the busier it is. |
+| `blur` | `number` | `0.2` | With `blur_dynamic` off: how blurred it is, `0` (clear) to `1`. |
+| `blur_around` | `bool` | `false` | Blur the rest of the display too while it is open, behind the Dock included. |
 
 Example `dock.json`:
 
@@ -144,6 +163,10 @@ Persists Mako Finder preferences and window geometry (current schema version: `1
 Stores macOS-style color tags assigned to files and folders (current schema version: `1`). Supported tag colors: `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`.
 
 ---
+
+### `%APPDATA%\MakoShell\desktop.json`
+
+Where each item of the desktop was put, by its path: the display, and how far it is from the top right corner of what the display leaves free. Explorer's own icon positions are never read or changed.
 
 ## Environment Variables
 

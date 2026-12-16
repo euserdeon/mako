@@ -373,12 +373,7 @@ impl FinderRenderer {
                         let mask_side = mask.len().isqrt();
                         let ix = (icon_cx - mask_side as f32 * 0.5).round() as i32;
                         let iy = (icon_cy - mask_side as f32 * 0.5).round() as i32;
-                        let base_tint = if is_active {
-                            tokens.blue
-                        } else {
-                            theme.sidebar_icon_tint
-                        };
-                        let tint = blend_straight(base_tint, 0xFF_FFFFFF, covered);
+                        let tint = blend_straight(theme.sidebar_icon_tint, 0xFF_FFFFFF, covered);
                         sb_canvas.blit_alpha_mask(mask, mask_side, mask_side, ix, iy, tint);
                     }
                 }

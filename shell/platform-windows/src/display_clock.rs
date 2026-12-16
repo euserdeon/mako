@@ -48,6 +48,19 @@ fn dwm_hz() -> Option<f64> {
     (rate.uiDenominator != 0).then(|| f64::from(rate.uiNumerator) / f64::from(rate.uiDenominator))
 }
 
+/// The refresh period of the display most of `rect` is on: 60 Hz's when Windows does not say.
+pub(crate) fn display_period(rect: ScreenRect) -> Duration {
+    let bounds = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.right(),
+        bottom: rect.bottom(),
+    };
+    // SAFETY: A pure query; `MONITOR_DEFAULTTONEAREST` always returns a display.
+    let display = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) };
+    Duration::from_secs_f64(1.0 / display_hz(display).unwrap_or(60.0))
+}
+
 fn display_hz(display: HMONITOR) -> Option<f64> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;

@@ -3,23 +3,30 @@ use shell_core::i18n::SettingsStrings;
 use shell_core::{
     AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
     DockPosition, DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme,
-    Language, LanguagePreference, MenuBarEventMode, SpotlightHotkey, TrayDisplayMode, WallpaperFit,
+    LAUNCHER_PLACES, Language, LanguagePreference, LauncherCard, LauncherSize, LauncherTab,
+    MenuBarEventMode, SpotlightHotkey, TrayDisplayMode, WallpaperFit,
 };
 use shell_ui::RectF;
 
+use super::desktop_page::{self, DesktopControl, DesktopPopup, DesktopSlider};
 use super::glyphs::SidebarGlyph;
 
 /// The panes Settings can show (shared with `shell-core` and `shell-ipc` for deep linking).
 pub(super) use shell_core::SettingsPage as Page;
 
-/// A slider: one of the Liquid Glass parameters, one of the Dock's sizes, or how long a hidden
-/// Dock waits at its edge.
+/// A slider: one of the Liquid Glass parameters, one of the Dock's sizes, how far from its edge it
+/// floats, how long a hidden
+/// Dock waits at its edge, or how blurred the launcher's glass is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SliderId {
     Glass(GlassParameter),
     DockSize,
     DockMagnification,
+    DockEdgeGap,
     DockRevealDelay,
+    LauncherBlur,
+    /// One of Settings → Desktop.
+    Desktop(DesktopSlider),
 }
 
 /// The steps of `SliderId::DockRevealDelay`, in milliseconds (also one arrow key press).
@@ -31,7 +38,10 @@ impl SliderId {
             Self::Glass(parameter) => parameter.label(t),
             Self::DockSize => t.size,
             Self::DockMagnification => t.magnification,
+            Self::DockEdgeGap => t.edge_gap,
             Self::DockRevealDelay => t.reveal_delay,
+            Self::LauncherBlur => t.launcher_blur,
+            Self::Desktop(slider) => slider.label(t),
         }
     }
 
@@ -41,6 +51,9 @@ impl SliderId {
         match self {
             // Only a Dock that hides comes back from its edge.
             Self::DockRevealDelay => appearance.dock.hide_mode != DockHideMode::Never,
+            // Moved, it is the one that counts again.
+            Self::LauncherBlur => !appearance.launcher.blur_dynamic,
+            Self::Desktop(_) => appearance.desktop.enabled,
             _ => true,
         }
     }
@@ -60,9 +73,12 @@ impl SliderId {
                 (dock.magnification - DockPreferences::MIN_MAGNIFICATION)
                     / (DockPreferences::MAX_MAGNIFICATION - DockPreferences::MIN_MAGNIFICATION)
             }
+            Self::DockEdgeGap => dock.edge_gap / DockPreferences::MAX_EDGE_GAP,
             Self::DockRevealDelay => {
                 dock.reveal_delay_ms as f32 / DockPreferences::MAX_REVEAL_DELAY_MS as f32
             }
+            Self::LauncherBlur => appearance.launcher.blur,
+            Self::Desktop(slider) => slider.fraction(&appearance.desktop),
         }
         .clamp(0.0, 1.0)
     }
@@ -72,6 +88,7 @@ impl SliderId {
         let dock = &mut appearance.dock;
         match self {
             Self::Glass(parameter) => parameter.set_fraction(&mut appearance.glass, fraction),
+            Self::Desktop(slider) => slider.set_fraction(&mut appearance.desktop, fraction),
             // Whole points, as the macOS slider steps.
             Self::DockSize => {
                 dock.icon_size = (DockPreferences::MIN_ICON_SIZE
@@ -84,10 +101,17 @@ impl SliderId {
                     ((DockPreferences::MIN_MAGNIFICATION + fraction * range) * 100.0).round()
                         / 100.0;
             }
+            Self::DockEdgeGap => {
+                dock.edge_gap = (fraction * DockPreferences::MAX_EDGE_GAP).round();
+            }
             Self::DockRevealDelay => {
                 let ms = fraction * DockPreferences::MAX_REVEAL_DELAY_MS as f32;
                 dock.reveal_delay_ms =
                     ((ms / REVEAL_DELAY_STEP_MS).round() * REVEAL_DELAY_STEP_MS) as u32;
+            }
+            Self::LauncherBlur => {
+                appearance.launcher.blur_dynamic = false;
+                appearance.launcher.blur = (fraction * 100.0).round() / 100.0;
             }
         }
     }
@@ -105,7 +129,10 @@ impl SliderId {
             Self::Glass(GlassParameter::Shadow) => (t.low_shadow, t.high_shadow),
             Self::DockSize => (t.small, t.large),
             Self::DockMagnification => (t.off, t.large),
+            Self::DockEdgeGap => (t.near, t.far),
             Self::DockRevealDelay => (t.instant, "1 s"),
+            Self::LauncherBlur => (t.low_blur, t.high_blur),
+            Self::Desktop(slider) => slider.captions(t),
         }
     }
 
@@ -123,8 +150,14 @@ impl SliderId {
             Self::DockSize => format!("{:.0} pt", appearance.dock.icon_size),
             Self::DockMagnification if !appearance.dock.magnifies() => t.off.to_string(),
             Self::DockMagnification => format!("{:.2}\u{d7}", appearance.dock.magnification),
+            Self::DockEdgeGap => format!("{:.0} pt", appearance.dock.edge_gap),
             Self::DockRevealDelay if appearance.dock.reveal_delay_ms == 0 => t.instant.to_string(),
             Self::DockRevealDelay => format!("{} ms", appearance.dock.reveal_delay_ms),
+            Self::LauncherBlur if appearance.launcher.blur_dynamic => {
+                t.launcher_blur_auto.to_string()
+            }
+            Self::LauncherBlur => format!("{:.0}%", appearance.launcher.blur * 100.0),
+            Self::Desktop(slider) => slider.value_text(&appearance.desktop),
         }
     }
 }
@@ -175,6 +208,13 @@ pub(super) enum Popup {
     SpotlightShortcut,
     WallpaperFit,
     Language,
+    LauncherSize,
+    /// What one of the launcher's tab places holds, by its number from 0.
+    LauncherTab(u8),
+    /// What one of the launcher's card places holds, by its number from 0.
+    LauncherCard(u8),
+    /// One of Settings → Desktop.
+    Desktop(DesktopPopup),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -262,6 +302,30 @@ pub(super) enum Control {
     WallpaperPickLight,
     /// Wallpaper → choose Dark appearance wallpaper.
     WallpaperPickDark,
+    /// Launcher → `Open the launcher with the Windows key`.
+    ToggleLauncherKey,
+    /// Launcher → how large it opens.
+    LauncherSize(LauncherSize),
+    /// Launcher → `Dynamic blur`.
+    ToggleLauncherBlur,
+    /// Launcher → `Blur the rest of the display`.
+    ToggleLauncherAround,
+    /// Launcher → `Show the power button`.
+    ToggleLauncherPower,
+    /// Launcher → what a tab place holds.
+    LauncherTab(u8, Option<LauncherTab>),
+    /// Launcher → `Show most used apps`.
+    ToggleLauncherMostUsed,
+    /// Launcher → `Show recent files`.
+    ToggleLauncherRecentFiles,
+    /// Launcher → `Show the side column`.
+    ToggleLauncherColumn,
+    /// Launcher → what a card place holds.
+    LauncherCard(u8, Option<LauncherCard>),
+    /// Launcher → back to how it came.
+    ResetLauncher,
+    /// Settings → Desktop.
+    Desktop(DesktopControl),
 }
 
 /// The halves of the toolbar's `< >` pill: page history, as in macOS System Settings.
@@ -292,6 +356,7 @@ impl Control {
         let anims = appearance.animations;
         let dock = appearance.dock;
         let bar = appearance.menu_bar;
+        let launcher = appearance.launcher;
         Some(match self {
             Self::GeneralAutostart => (general.autostart, false),
             Self::GeneralReplaceTaskbar => (general.replace_taskbar, false),
@@ -313,10 +378,23 @@ impl Control {
             Self::ToggleSystemHud => (dock.show_system_hud, false),
             Self::ToggleMediaHud => (dock.show_media_hud, false),
             Self::ToggleWindowSwitcher => (dock.show_window_switcher, false),
+            Self::ToggleLauncherKey => (dock.launcher_key, false),
+            Self::ToggleLauncherBlur => (launcher.blur_dynamic, false),
+            Self::ToggleLauncherAround => (launcher.blur_around, false),
+            Self::ToggleLauncherPower => (launcher.show_power, false),
+            // Both are on the first tab, when it is there.
+            Self::ToggleLauncherMostUsed => {
+                (launcher.show_most_used, !launcher.has_tab(LauncherTab::Home))
+            }
+            Self::ToggleLauncherRecentFiles => {
+                (launcher.show_recent_files, !launcher.has_tab(LauncherTab::Home))
+            }
+            Self::ToggleLauncherColumn => (launcher.show_column, false),
             Self::ToggleWindowTiling => (dock.show_window_tiling, false),
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
             Self::ToggleRecents => (dock.show_recents, false),
+            Self::Desktop(control) => return control.toggle_state(&appearance.desktop),
             Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
             _ => return None,
         })
@@ -343,6 +421,10 @@ impl Control {
             Self::SpotlightShortcut(hotkey) => bar.spotlight_hotkey == hotkey,
             Self::WallpaperFit(fit) => general.wallpaper_fit == fit,
             Self::Language(language) => bar.language == language,
+            Self::LauncherSize(size) => appearance.launcher.size == size,
+            Self::LauncherTab(at, tab) => appearance.launcher.tabs[usize::from(at)] == tab,
+            Self::LauncherCard(at, card) => appearance.launcher.cards[usize::from(at)] == card,
+            Self::Desktop(control) => control.is_chosen(&appearance.desktop),
             _ => false,
         }
     }
@@ -377,6 +459,15 @@ pub(super) enum CardKind {
     SpotlightCategories,
     WallpaperDesktop,
     WallpaperDynamic,
+    LauncherLook,
+    LauncherTabs,
+    LauncherHome,
+    LauncherColumn,
+    LauncherReset,
+    Desktop,
+    DesktopStacks,
+    DesktopView,
+    DesktopDisks,
 }
 
 #[derive(Clone)]
@@ -459,6 +550,9 @@ impl PopupRow {
                 | Popup::MenuBarNextEvent => !appearance.menu_bar.enabled,
                 // Spotlight shortcut choice only applies while the shortcut is enabled.
                 Popup::SpotlightShortcut => !appearance.menu_bar.search_hotkey_enabled,
+                // Its cards only show in a column.
+                Popup::LauncherCard(_) => !appearance.launcher.show_column,
+                Popup::Desktop(list) => !list.matters(&appearance.desktop),
                 _ => false,
             }
     }
@@ -574,6 +668,8 @@ const fn opens(page: Page, glyph: SidebarGlyph, color: u32) -> SidebarEntry {
             Page::General => |t| t.general,
             Page::Appearance => |t| t.appearance,
             Page::DesktopDock => |t| t.desktop_dock,
+            Page::Launcher => |t| t.launcher,
+            Page::Desktop => |t| t.desktop,
             Page::MenuBar => |t| t.menu_bar,
             Page::Spotlight => |t| t.spotlight,
             Page::Wallpaper => |t| t.wallpaper,
@@ -601,6 +697,8 @@ const SIDEBAR_GROUPS: [&[SidebarEntry]; 3] = [
         ),
         opens(Page::Appearance, SidebarGlyph::Appearance, 0xFF_1C1C1E),
         opens(Page::DesktopDock, SidebarGlyph::DesktopDock, 0xFF_3A3A3C),
+        opens(Page::Launcher, SidebarGlyph::Launcher, 0xFF_5E5CE6),
+        opens(Page::Desktop, SidebarGlyph::Desktop, 0xFF_34AADC),
         absent(|t| t.displays, SidebarGlyph::Displays, 0xFF_0A84FF),
         opens(Page::MenuBar, SidebarGlyph::MenuBar, 0xFF_8E8E93),
         opens(Page::Spotlight, SidebarGlyph::Spotlight, 0xFF_0A84FF),
@@ -689,11 +787,11 @@ impl Layout {
 
         // Sidebar rows: grouped macOS Tahoe panes with only `Appearance` enabled.
         let row_h = 28.0 * scale;
-        let stride = ((h - 184.0) / 15.0).clamp(27.0, 34.0) * scale;
+        let stride = ((h - 184.0) / 17.0).clamp(25.0, 34.0) * scale;
         let row_h = row_h.min(stride - scale);
         let group_gap = 10.0 * scale;
         let mut row_y = avatar.bottom() + 18.0 * scale;
-        let mut sidebar_rows = Vec::with_capacity(15);
+        let mut sidebar_rows = Vec::with_capacity(17);
         for (group_index, group) in SIDEBAR_GROUPS.iter().enumerate() {
             if group_index > 0 {
                 row_y += group_gap;
@@ -926,10 +1024,8 @@ impl Layout {
             y += 24.0;
             let dock_top = y;
             y += 4.0;
-            for (index, id) in [SliderId::DockSize, SliderId::DockMagnification]
-                .into_iter()
-                .enumerate()
-            {
+            let ids = [SliderId::DockSize, SliderId::DockMagnification, SliderId::DockEdgeGap];
+            for (index, id) in ids.into_iter().enumerate() {
                 sliders.push(SliderRow {
                     id,
                     rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
@@ -1393,6 +1489,57 @@ impl Layout {
                 RectF::new(content_x, controls_top, card_w, y - controls_top),
             ));
             y
+        } else if page == Page::Desktop {
+            let mut y = 68.0;
+            for (index, part) in desktop_page::parts(t).into_iter().enumerate() {
+                if index > 0 {
+                    y += 16.0;
+                }
+                sections.push((part.title, RectF::new(content_x, y, card_w, 18.0)));
+                y += 24.0;
+                let top = y;
+                if matches!(part.rows.first(), Some(desktop_page::Row::Slider(_))) {
+                    y += 4.0;
+                }
+                for (index, row) in part.rows.into_iter().enumerate() {
+                    let divider = index > 0;
+                    match row {
+                        desktop_page::Row::Switch(control, label, subtitle) => {
+                            let height = if subtitle.is_empty() {
+                                TOGGLE_ROW_HEIGHT
+                            } else {
+                                TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
+                            };
+                            toggles.push(ToggleRow {
+                                control: Control::Desktop(control),
+                                label,
+                                subtitle,
+                                rect: RectF::new(inner_x, y, inner_w, height),
+                                divider,
+                                enabled: true,
+                            });
+                            y += height;
+                        }
+                        desktop_page::Row::List(id, label, choices) => {
+                            let (row, bottom) =
+                                popup_row(id, label, &choices, inner_x, y, inner_w, true, divider);
+                            popups.push(row);
+                            y = bottom;
+                        }
+                        desktop_page::Row::Slider(id) => {
+                            sliders.push(SliderRow {
+                                id,
+                                rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
+                                divider,
+                            });
+                            y += SLIDER_ROW_HEIGHT;
+                        }
+                    }
+                }
+                y += 6.0;
+                cards.push((part.card, RectF::new(content_x, top, card_w, y - top)));
+            }
+            y
         } else if page == Page::Spotlight {
             let mut toggle = |control, label, subtitle: &'static str, divider, y: &mut f32| {
                 let height = if subtitle.is_empty() {
@@ -1476,6 +1623,169 @@ impl Layout {
                 RectF::new(content_x, cats_top, card_w, y - cats_top),
             ));
             y
+        } else if page == Page::Launcher {
+            let mut y = 68.0;
+            let mut toggle = |control, label, subtitle: &'static str, divider, y: &mut f32| {
+                let height = if subtitle.is_empty() {
+                    TOGGLE_ROW_HEIGHT
+                } else {
+                    TOGGLE_ROW_HEIGHT_WITH_SUBTITLE
+                };
+                toggles.push(ToggleRow {
+                    control,
+                    label,
+                    subtitle,
+                    rect: RectF::new(inner_x, *y, inner_w, height),
+                    divider,
+                    enabled: true,
+                });
+                *y += height;
+            };
+            let mut section = |title: &'static str, y: &mut f32| {
+                sections.push((title, RectF::new(content_x, *y, card_w, 18.0)));
+                *y += 24.0;
+                *y
+            };
+            let mut card = |kind, top: f32, y: &mut f32| {
+                *y += 6.0;
+                cards.push((kind, RectF::new(content_x, top, card_w, *y - top)));
+                *y += 16.0;
+            };
+
+            let top = section(t.launcher_look, &mut y);
+            toggle(
+                Control::ToggleLauncherKey,
+                t.launcher_key,
+                t.launcher_key_hint,
+                false,
+                &mut y,
+            );
+            let sizes = LauncherSize::ALL.map(|size| (Control::LauncherSize(size), size.label(t)));
+            let (row, bottom) = popup_row(
+                Popup::LauncherSize,
+                t.launcher_size,
+                &sizes,
+                inner_x,
+                y,
+                inner_w,
+                true,
+                true,
+            );
+            popups.push(row);
+            y = bottom;
+            toggle(
+                Control::ToggleLauncherBlur,
+                t.launcher_blur_dynamic,
+                t.launcher_blur_dynamic_hint,
+                true,
+                &mut y,
+            );
+            sliders.push(SliderRow {
+                id: SliderId::LauncherBlur,
+                rect: RectF::new(inner_x, y, inner_w, SLIDER_ROW_HEIGHT),
+                divider: true,
+            });
+            y += SLIDER_ROW_HEIGHT;
+            toggle(
+                Control::ToggleLauncherAround,
+                t.launcher_blur_around,
+                t.launcher_blur_around_hint,
+                true,
+                &mut y,
+            );
+            toggle(
+                Control::ToggleLauncherPower,
+                t.launcher_show_power,
+                "",
+                true,
+                &mut y,
+            );
+            card(CardKind::LauncherLook, top, &mut y);
+
+            // A place for each tab: what is in it is picked there, so they are put in any order,
+            // and left out, with no list to drag.
+            let top = section(t.launcher_tabs, &mut y);
+            let labels: [&'static str; LAUNCHER_PLACES] = [
+                t.launcher_tab_first,
+                t.launcher_tab_second,
+                t.launcher_tab_third,
+                t.launcher_tab_fourth,
+                t.launcher_tab_fifth,
+            ];
+            for (at, label) in (0u8..).zip(labels) {
+                let mut choices: Vec<_> = LauncherTab::ALL
+                    .map(|tab| (Control::LauncherTab(at, Some(tab)), tab.label(t)))
+                    .into();
+                choices.push((Control::LauncherTab(at, None), t.launcher_tab_none));
+                let id = Popup::LauncherTab(at);
+                let (row, bottom) =
+                    popup_row(id, label, &choices, inner_x, y, inner_w, true, at > 0);
+                popups.push(row);
+                y = bottom;
+            }
+            card(CardKind::LauncherTabs, top, &mut y);
+
+            let top = section(t.launcher_home_section, &mut y);
+            toggle(
+                Control::ToggleLauncherMostUsed,
+                t.launcher_show_most_used,
+                "",
+                false,
+                &mut y,
+            );
+            toggle(
+                Control::ToggleLauncherRecentFiles,
+                t.launcher_show_recent_files,
+                "",
+                true,
+                &mut y,
+            );
+            card(CardKind::LauncherHome, top, &mut y);
+
+            let top = section(t.launcher_column, &mut y);
+            toggle(
+                Control::ToggleLauncherColumn,
+                t.launcher_show_column,
+                t.launcher_show_column_hint,
+                false,
+                &mut y,
+            );
+            let labels: [&'static str; LAUNCHER_PLACES] = [
+                t.launcher_card_first,
+                t.launcher_card_second,
+                t.launcher_card_third,
+                t.launcher_card_fourth,
+                t.launcher_card_fifth,
+            ];
+            for (at, label) in (0u8..).zip(labels) {
+                let mut choices: Vec<_> = LauncherCard::ALL
+                    .map(|card| (Control::LauncherCard(at, Some(card)), card.label(t)))
+                    .into();
+                choices.push((Control::LauncherCard(at, None), t.launcher_card_none));
+                let id = Popup::LauncherCard(at);
+                let (row, bottom) = popup_row(id, label, &choices, inner_x, y, inner_w, true, true);
+                popups.push(row);
+                y = bottom;
+            }
+            card(CardKind::LauncherColumn, top, &mut y);
+
+            let top = y;
+            let height = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE;
+            actions.push(ActionRow {
+                label: t.launcher_reset_row,
+                subtitle: t.launcher_reset_hint,
+                dynamic_sub: None,
+                rect: RectF::new(inner_x, y, inner_w, height),
+                buttons: vec![(
+                    Control::ResetLauncher,
+                    t.reset,
+                    RectF::new(inner_x + inner_w - 92.0, y + (height - 26.0) * 0.5, 92.0, 26.0),
+                )],
+                divider: false,
+            });
+            y += height;
+            card(CardKind::LauncherReset, top, &mut y);
+            y - 16.0
         } else {
             // Wallpaper pane: live desktop wallpaper preview, image picker, fit mode & Light/Dark pair.
             let mut y = 68.0;
@@ -2049,7 +2359,7 @@ mod tests {
             let &(control, shadow) = end.controls.last().unwrap();
             assert_eq!(end.hit(shadow.center_x(), shadow.center_y()), Some(control));
             assert!(end.hit(shadow.center_x(), end.viewport.y - 1.0).is_none());
-            assert_eq!(layout.sidebar_rows.len(), 15);
+            assert_eq!(layout.sidebar_rows.len(), 17);
             assert!(
                 layout
                     .sidebar_rows
@@ -2113,6 +2423,7 @@ mod tests {
                 vec![
                     SliderId::DockSize,
                     SliderId::DockMagnification,
+                    SliderId::DockEdgeGap,
                     SliderId::DockRevealDelay
                 ]
             );
@@ -2120,6 +2431,7 @@ mod tests {
             for wanted in [
                 Control::Slider(SliderId::DockSize),
                 Control::Slider(SliderId::DockMagnification),
+                Control::Slider(SliderId::DockEdgeGap),
                 Control::Slider(SliderId::DockRevealDelay),
                 Control::Popup(Popup::DockPosition),
                 Control::Popup(Popup::Minimize),
@@ -2394,6 +2706,7 @@ mod tests {
             Page::General,
             Page::Appearance,
             Page::DesktopDock,
+            Page::Desktop,
             Page::MenuBar,
         ] {
             let [first, rest @ ..] = Language::ALL.map(|lang| {
@@ -2546,6 +2859,15 @@ mod tests {
         appearance.dock.show_media_hud = false;
         appearance.dock.show_window_switcher = false;
         appearance.dock.show_window_tiling = false;
+        assert_eq!(
+            Control::ToggleLauncherKey.toggle_state(&appearance),
+            Some((true, false))
+        );
+        appearance.dock.launcher_key = false;
+        assert_eq!(
+            Control::ToggleLauncherKey.toggle_state(&appearance),
+            Some((false, false))
+        );
         assert_eq!(
             Control::ToggleSystemHud.toggle_state(&appearance),
             Some((false, false))

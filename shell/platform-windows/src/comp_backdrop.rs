@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use shell_core::{DockThemeMode, ScreenRect};
+use shell_core::{DockThemeMode, GlassProfile, ScreenRect};
 use windows::Foundation::{IPropertyValue, PropertyValue, TypedEventHandler};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::Effects::{
@@ -54,6 +54,7 @@ struct RoInitGuard(PhantomData<Rc<()>>);
 
 impl RoInitGuard {
     fn new() -> Result<Self> {
+        crate::probe_dwm_visual::pin_com_runtime();
         // SAFETY: The window message loop owns this STA. Each success is balanced in Drop.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }?;
         Ok(Self(PhantomData))
@@ -237,11 +238,11 @@ impl Material {
 }
 
 impl HostBackdrop {
-    fn finder_material(dark_mode: bool, transparent: bool) -> Material {
+    fn finder_material(dark_mode: bool, transparent: bool, blur: f32) -> Material {
         if dark_mode {
             Material {
                 tint: [0.10, 0.10, 0.13, 0.56],
-                blur: 28.0,
+                blur,
                 saturation: 1.0,
                 mode: DockThemeMode::Dark,
                 transparent,
@@ -254,7 +255,7 @@ impl HostBackdrop {
         } else {
             Material {
                 tint: [0.95, 0.96, 0.98, 0.62],
-                blur: 28.0,
+                blur,
                 saturation: 1.0,
                 mode: DockThemeMode::Light,
                 transparent,
@@ -267,8 +268,8 @@ impl HostBackdrop {
         }
     }
 
-    fn window_material(dark_mode: bool, transparent: bool, settings: bool) -> Material {
-        let mut material = Self::finder_material(dark_mode, transparent);
+    fn window_material(dark_mode: bool, transparent: bool, settings: bool, blur: f32) -> Material {
+        let mut material = Self::finder_material(dark_mode, transparent, blur);
         if settings {
             // Vibrancy, like macOS: whatever is behind the sidebar lends it its colour (boosted
             // saturation) but not its brightness, which a tone curve squeezes into a narrow,
@@ -301,13 +302,22 @@ impl HostBackdrop {
         settings: bool,
     ) -> Result<Self> {
         Self::create(hwnd, rect, dxgi, true, |transparent| {
-            Self::window_material(dark_mode, transparent, settings)
+            Self::window_material(dark_mode, transparent, settings, WINDOW_BLUR)
         })
     }
 
     pub(crate) fn set_window_theme(&mut self, dark_mode: bool, settings: bool) -> Result<()> {
         let transparent = self.settings.enabled();
-        self.update_material(Self::window_material(dark_mode, transparent, settings))
+        let blur = self.material.blur;
+        self.update_material(Self::window_material(dark_mode, transparent, settings, blur))
+    }
+
+    /// Blurs what is behind a window as much as the Blur setting asks for.
+    pub(crate) fn set_window_blur(&mut self, glass: GlassProfile, dark_mode: bool) -> Result<()> {
+        let mode = if dark_mode { DockThemeMode::Dark } else { DockThemeMode::Light };
+        // In whole pixels: every other blur is a brush of its own.
+        let blur = glass.blurred(mode, WINDOW_BLUR).round();
+        self.update_material(Material { blur, ..self.material })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -615,7 +625,7 @@ mod settings_material_tests {
     #[test]
     fn settings_vibrancy_keeps_colour_but_bounds_brightness() {
         for dark in [false, true] {
-            let m = HostBackdrop::window_material(dark, true, true);
+            let m = HostBackdrop::window_material(dark, true, true, WINDOW_BLUR);
             let curve = m.tone_curve.expect("Settings compresses brightness");
             let (black, white) = (curve.offset, curve.offset + curve.amplitude);
             if dark {
@@ -630,8 +640,8 @@ mod settings_material_tests {
     #[test]
     fn settings_glass_transmits_more_background_variation_than_finder() {
         for dark in [false, true] {
-            let finder = HostBackdrop::window_material(dark, true, false);
-            let settings = HostBackdrop::window_material(dark, true, true);
+            let finder = HostBackdrop::window_material(dark, true, false, WINDOW_BLUR);
+            let settings = HostBackdrop::window_material(dark, true, true, WINDOW_BLUR);
             assert!(
                 finder.tint[3] - settings.tint[3] >= 0.35,
                 "dark={dark}: Settings should transmit substantially more background"
@@ -646,7 +656,10 @@ const ONE_PIXEL: SizeInt32 = SizeInt32 {
 };
 
 /// How far a window's glass goes on under what is opaque, in pixels: past the reach of its blur.
-const GLASS_EDGE: f32 = 32.0;
+const GLASS_EDGE: f32 = 2.0 * WINDOW_BLUR + 4.0;
+
+/// How far a window blurs what is behind it, in pixels, unless the Blur setting says otherwise.
+const WINDOW_BLUR: f32 = 28.0;
 
 fn surface_pixels(size: SizeInt32) -> Result<usize> {
     (size.Width as usize)

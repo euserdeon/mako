@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::window_moves::WindowMoves;
+use crate::window_moves::{WindowMove, WindowMoves};
 use crate::window_query;
 
 /// The pointer came onto (`wParam` 1) or left (`wParam` 0) the Dock's edge strip.
@@ -324,9 +324,9 @@ impl CoverWatch {
                 (!hook.is_invalid()).then_some(hook)
             })
             .collect();
-        let moves = WindowMoves::watch(move |_| {
+        let moves = WindowMoves::watch(move |what| {
             // A drag: look once it ends instead of at every step.
-            if !cover.moving.load(Ordering::Acquire) {
+            if matches!(what, WindowMove::Moved(_)) && !cover.moving.load(Ordering::Acquire) {
                 cover.changed();
             }
         });
@@ -447,7 +447,11 @@ pub fn windows_cover(area: ScreenRect) -> bool {
 fn is_desktop(hwnd: HWND) -> bool {
     matches!(
         window_query::class_name(hwnd).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman"
+            | "WorkerW"
+            | "MakoDesktopWindow"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
     )
 }
 

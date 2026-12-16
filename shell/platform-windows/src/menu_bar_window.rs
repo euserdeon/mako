@@ -25,9 +25,9 @@ use shell_core::calendar::{
 use shell_core::{
     ActiveAppInfo, BatteryStatus, DockTheme, Language, MenuBarConfig, NetworkStatus,
     NowPlayingPill, ScreenRect, TopBarItemId, TopBarMenuKind, TopBarSystemItem, TrayIconEntry,
-    format_menu_bar_clock,
+    WindowId, WindowInfo, format_menu_bar_clock,
 };
-use shell_ui::{MENU_BAR_HEIGHT_DIP, MenuBarLayout, MenuBarUiState, RectF};
+use shell_ui::{BackdropLuma, BarVeil, MENU_BAR_HEIGHT_DIP, MenuBarLayout, MenuBarUiState, RectF};
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
@@ -68,13 +68,13 @@ use crate::dpi::MonitorEntry;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
     blend_over, blit_tray_pin_icon, draw_battery_icon, draw_control_center_icon,
-    draw_live_event_icon, draw_live_timer_icon, draw_mako_shark_icon, draw_network_icon,
+    draw_live_event_icon, draw_live_timer_icon, draw_mako_eyes, EYES_TALL, draw_network_icon,
     draw_now_playing_icon, draw_search_icon, draw_tray_icon, plot_ink_pixel, premul_argb,
     sd_rounded_box,
 };
 use crate::menu_styler::MenuPalette;
 use crate::probe_dwm_visual::set_excluded_from_live_preview;
-use crate::system_status::{LocalClockNow, MonitorWindowContext};
+use crate::system_status::{LocalClockNow, MonitorWindowContext, resolve_active_apps};
 use crate::taskbar::{TopBarAppBarGuard, WM_APP_TOPBAR_APPBAR};
 use crate::tracker::to_wide_null;
 use crate::ui_text::{self, Align, TextStyle};
@@ -133,6 +133,20 @@ impl MenuBarShaderConstants {
             [blur_scale, tint_amount, theme.glass.saturation_boost, 0.0],
             [r, g, b, 0.0],
         )
+    }
+
+    /// The frost `menubar_pixel` draws with `theme`, for the ink to be told by: over the desktop
+    /// when it is `captured`, plain otherwise.
+    fn veil(theme: &DockTheme, captured: bool) -> BarVeil {
+        let luma = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if captured {
+            let (material, [r, g, b, _]) = Self::glass_settings(theme);
+            BarVeil { opacity: 0.86, tint: material[1], luma: luma([r, g, b]) }
+        } else if theme.mode.is_dark() {
+            BarVeil { opacity: 0.62, tint: 1.0, luma: luma([0.11, 0.125, 0.155]) }
+        } else {
+            BarVeil { opacity: 0.56, tint: 1.0, luma: luma([0.95, 0.965, 0.99]) }
+        }
     }
 }
 
@@ -196,7 +210,7 @@ struct GpuMenuBarPresenter {
     backdrop: Option<BarCrop>,
     rect: ScreenRect,
     uploaded: Option<MenuBarShaderConstants>,
-    last_median_luma: Option<f32>,
+    last_luma: Option<BackdropLuma>,
 }
 
 impl GpuMenuBarPresenter {
@@ -278,7 +292,7 @@ impl GpuMenuBarPresenter {
             backdrop: None,
             rect,
             uploaded: None,
-            last_median_luma: None,
+            last_luma: None,
         })
     }
 
@@ -368,8 +382,8 @@ impl GpuMenuBarPresenter {
         Ok(true)
     }
 
-    /// Non-blocking double-buffered async median luminance sampler (throttled to 4 Hz, ZERO GPU stall).
-    fn poll_median_luminance(&mut self) -> Option<f32> {
+    /// Non-blocking double-buffered async luminance sampler (throttled to 4 Hz, ZERO GPU stall).
+    fn poll_luminance(&mut self) -> Option<BackdropLuma> {
         let read_idx = 1 - self.luma_write_idx;
         if self.luma_pending[read_idx] {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -396,7 +410,11 @@ impl GpuMenuBarPresenter {
                 }
                 self.luma_pending[read_idx] = false;
                 samples.sort_by(|a, b| a.total_cmp(b));
-                self.last_median_luma = Some((samples[15] + samples[16]) * 0.5);
+                // A fifth of the bar may be darker or lighter than what its ink is chosen for.
+                self.last_luma = Some(BackdropLuma {
+                    darker: samples[6],
+                    lighter: samples[25],
+                });
             }
         }
 
@@ -465,7 +483,7 @@ impl GpuMenuBarPresenter {
             self.luma_stale = false;
         }
 
-        self.last_median_luma
+        self.last_luma
     }
 
     /// Whether a luminance is still to be asked for, or to be read.
@@ -735,6 +753,7 @@ struct BarWndTag {
 }
 
 static BAR_CLASS_REG: OnceLock<()> = OnceLock::new();
+pub(crate) const BAR_CLASS: windows::core::PCWSTR = w!("MakoShellMenuBarWindow");
 
 fn ensure_bar_window_class() {
     BAR_CLASS_REG.get_or_init(|| {
@@ -746,7 +765,7 @@ fn ensure_bar_window_class() {
             lpfnWndProc: Some(menubar_wnd_proc),
             hInstance: hinst.into(),
             hCursor: cursor,
-            lpszClassName: w!("MakoShellMenuBarWindow"),
+            lpszClassName: BAR_CLASS,
             ..Default::default()
         };
         let _ = unsafe { RegisterClassExW(&wc) };
@@ -869,6 +888,10 @@ pub struct MonitorMenuBar {
     pub rect: ScreenRect,
     pub layout: MenuBarLayout,
     pub ui: MenuBarUiState,
+    /// The app in front on this bar's display, whose name and menus it shows.
+    pub active_app: ActiveAppInfo,
+    /// Its window (`None`: the desktop).
+    front_window: Option<WindowId>,
     hwnd: HWND,
     appbar: Option<TopBarAppBarGuard>,
     tag_ptr: *mut BarWndTag,
@@ -919,7 +942,7 @@ impl MonitorMenuBar {
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
-                w!("MakoShellMenuBarWindow"),
+                BAR_CLASS,
                 windows::core::PCWSTR(title.as_ptr()),
                 WS_POPUP,
                 rect.x,
@@ -987,6 +1010,8 @@ impl MonitorMenuBar {
             rect,
             layout: MenuBarLayout::default(),
             ui: MenuBarUiState::new(monitor.is_primary),
+            active_app: ActiveAppInfo::default(),
+            front_window: None,
             hwnd,
             appbar,
             tag_ptr,
@@ -1034,9 +1059,9 @@ impl MonitorMenuBar {
             .map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
         self.last_step = Some(now);
         let moving = self.ui.is_animating() && {
-            let moving = self.ui.step(dt.clamp(0.001, 0.05));
+            self.ui.step(dt.clamp(0.001, 0.05));
             self.present(theme, battery, network, pinned_tray);
-            moving
+            self.ui.is_animating()
         };
         if !moving {
             self.last_step = None;
@@ -1126,7 +1151,6 @@ impl MonitorMenuBar {
     pub fn rebuild_layout(
         &mut self,
         lang: Language,
-        active_app: &ActiveAppInfo,
         battery: BatteryStatus,
         cfg: &MenuBarConfig,
         replace_taskbar: bool,
@@ -1152,7 +1176,7 @@ impl MonitorMenuBar {
             self.rect.width as f32,
             self.monitor.metrics.dpi_scale,
             lang,
-            &active_app.display_name,
+            &self.active_app.display_name,
             show_bat,
             pct_str.as_deref(),
             show_tray,
@@ -1198,18 +1222,16 @@ impl MonitorMenuBar {
         for slot in &self.layout.slots {
             match slot.id {
                 TopBarItemId::Left(TopBarMenuKind::Mako) => {
-                    let iw = slot.icon_width;
-                    let ih = (14.5 * s).round();
-                    let ix = slot.rect.center_x() - iw * 0.5;
-                    let iy = cy - ih * 0.5;
-                    draw_mako_shark_icon(
+                    let wide = slot.icon_width;
+                    draw_mako_eyes(
                         &mut self.fg_buf,
                         bw,
                         bh,
-                        ix,
-                        iy,
-                        iw,
-                        ih,
+                        (
+                            (slot.rect.center_x() - wide * 0.5).round(),
+                            (cy - wide * EYES_TALL * 0.5).round(),
+                        ),
+                        wide,
                         ink_rgb,
                         0.98,
                         shadow_alpha,
@@ -1458,6 +1480,23 @@ impl MonitorMenuBar {
         pinned_tray: &[TrayIconEntry],
     ) {
         self.sync_capture_pace();
+        let captured = self
+            .gpu
+            .as_ref()
+            .and_then(|gpu| gpu.backdrop.as_ref())
+            .is_some_and(|backdrop| !backdrop.region.is_empty());
+        let dark_ink = self.ui.dark_ink_target;
+        self.ui.set_veil(MenuBarShaderConstants::veil(theme, captured));
+        if self.ui.dark_ink_target != dark_ink {
+            // Another theme, and another ink with it.
+            match &self.clock {
+                Some(clock) => clock.set_active(true),
+                None => {
+                    self.ui.ink_darkness =
+                        tidal_glass::math::Spring1D::new(self.ui.ink_darkness.target);
+                }
+            }
+        }
         let hide = self.ui.hide_fraction.value.clamp(0.0, 1.0);
         let offset_y = -(hide * (self.rect.height as f32 + 2.0)).round() as i32;
         if offset_y != self.last_offset_y {
@@ -1589,7 +1628,7 @@ impl MonitorMenuBar {
             return false;
         }
         let prev_dark = self.ui.dark_ink_target;
-        if let Some(luma) = gpu.poll_median_luminance() {
+        if let Some(luma) = gpu.poll_luminance() {
             self.ui.update_backdrop_luminance(luma);
         }
         if gpu.luma_unfinished() {
@@ -1744,6 +1783,8 @@ pub struct TopMenuBarHost {
     calendar: CalendarData,
     runtime: Runtime,
     last_minute: (u8, u8),
+    /// The display the desktop got the focus on, while it has it.
+    desktop_on: Option<isize>,
 }
 
 impl TopMenuBarHost {
@@ -1758,6 +1799,7 @@ impl TopMenuBarHost {
             calendar,
             runtime,
             last_minute: (255, 255),
+            desktop_on: None,
         }
     }
 
@@ -1881,10 +1923,26 @@ impl TopMenuBarHost {
         true
     }
 
+    /// Each bar follows the app in front on its own display. Returns whether any shows another.
+    pub fn track_active_apps(&mut self, windows: &[WindowInfo], shell_pid: u32) -> bool {
+        let monitors: Vec<MonitorEntry> = self.bars.iter().map(|bar| bar.monitor).collect();
+        let last: Vec<Option<WindowId>> = self.bars.iter().map(|bar| bar.front_window).collect();
+        let apps =
+            resolve_active_apps(windows, &monitors, &last, &mut self.desktop_on, shell_pid);
+        let mut changed = false;
+        for (bar, (front, app)) in self.bars.iter_mut().zip(apps) {
+            bar.front_window = front;
+            if bar.active_app != app {
+                bar.active_app = app;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn relayout_all(
         &mut self,
         lang: Language,
-        active_app: &ActiveAppInfo,
         battery: BatteryStatus,
         cfg: &MenuBarConfig,
         replace_taskbar: bool,
@@ -1895,7 +1953,6 @@ impl TopMenuBarHost {
         for bar in &mut self.bars {
             bar.rebuild_layout(
                 lang,
-                active_app,
                 battery,
                 cfg,
                 replace_taskbar,
@@ -2003,6 +2060,33 @@ mod tests {
         assert_eq!(capture_pace(&ui), CapturePace::Asleep);
         ui.set_hidden_for_fullscreen(false);
         assert_eq!(capture_pace(&ui), CapturePace::Live, "as it starts to come back");
+    }
+
+    /// The text reads over the bar's frost in either theme, at any tint, whatever is behind.
+    #[test]
+    fn the_bars_ink_follows_its_own_frost_in_each_theme() {
+        for (theme, level, dark_ink) in [
+            (DockTheme::light(), 0.18, true),
+            (DockTheme::light(), 0.6, true),
+            (DockTheme::dark(), 0.18, false),
+            (DockTheme::dark(), 0.6, false),
+        ] {
+            let glass = shell_core::GlassProfile {
+                style: shell_core::GlassMode::fixed(theme.mode),
+                tint_level: Some(level),
+                ..shell_core::GlassProfile::default()
+            };
+            let appearance = shell_core::Appearance { glass, ..Default::default() };
+            let dark = theme.mode.is_dark();
+            let theme = theme.with_appearance(appearance, dark);
+            for captured in [true, false] {
+                let mut ui = MenuBarUiState::new(true);
+                ui.set_veil(MenuBarShaderConstants::veil(&theme, captured));
+                ui.update_backdrop_luminance(BackdropLuma { darker: 0.45, lighter: 0.59 });
+                ui.set_window_touching_top(true);
+                assert_eq!(ui.dark_ink_target, dark_ink, "{:?} {level} {captured}", theme.mode);
+            }
+        }
     }
 
     #[test]

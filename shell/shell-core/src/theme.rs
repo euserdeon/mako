@@ -40,7 +40,8 @@ pub struct DockTheme {
     pub icon_gap: f32,
     pub pill_padding_x: f32,
     pub pill_padding_y: f32,
-    pub bottom_margin: f32,
+    /// How far from its edge of the screen it floats (`DockPreferences::edge_gap`).
+    pub edge_gap: f32,
     pub separator_width: f32,
     pub dot_radius: f32,
     /// Dots under the icons of running apps (`Settings -> Desktop & Dock`).
@@ -83,7 +84,7 @@ impl DockTheme {
             icon_gap: 6.5,
             pill_padding_x: 15.0,
             pill_padding_y: 6.5,
-            bottom_margin: 8.0,
+            edge_gap: DockPreferences::EDGE_GAP,
             separator_width: 14.0,
             dot_radius: 1.9,
             show_indicators: true,
@@ -116,7 +117,7 @@ impl DockTheme {
             icon_gap: 6.5,
             pill_padding_x: 15.0,
             pill_padding_y: 6.5,
-            bottom_margin: 8.0,
+            edge_gap: DockPreferences::EDGE_GAP,
             separator_width: 14.0,
             dot_radius: 1.9,
             show_indicators: true,
@@ -143,6 +144,11 @@ impl DockTheme {
         self
     }
 
+    /// How much further from its edge than it is by default the Dock floats (less: nearer).
+    pub fn raised(&self) -> f32 {
+        self.edge_gap - DockPreferences::EDGE_GAP
+    }
+
     pub fn with_tint_level(mut self, level: Option<f32>) -> Self {
         if let Some(level) = level.filter(|level| level.is_finite()) {
             self.tint_level = level.clamp(0.0, 1.0);
@@ -162,6 +168,7 @@ impl DockTheme {
         self.mode = appearance.glass_mode(os_dark);
         self.accent = appearance.accent;
         self.show_indicators = appearance.dock.show_indicators;
+        self.edge_gap = DockPreferences::clamp_edge_gap(appearance.dock.edge_gap);
         self = self.with_glass(appearance.glass.sanitize());
         let chrome = Self::from_mode(if dark { DockThemeMode::Dark } else { DockThemeMode::Light });
         self.tooltip_bg_argb = chrome.tooltip_bg_argb;
@@ -182,6 +189,7 @@ impl DockTheme {
             });
         next.accent = self.accent;
         next.show_indicators = self.show_indicators;
+        next.edge_gap = self.edge_gap;
         next.tooltip_bg_argb = self.tooltip_bg_argb;
         next.tooltip_border_argb = self.tooltip_border_argb;
         next.tooltip_text_argb = self.tooltip_text_argb;
@@ -189,7 +197,7 @@ impl DockTheme {
     }
 
     /// The glass settings `glass` on this mode's defaults.
-    fn with_glass(mut self, glass: GlassProfile) -> Self {
+    pub fn with_glass(mut self, glass: GlassProfile) -> Self {
         self.glass = glass;
         self.tint_level = glass.tint(self.mode);
         self.pill_specular_intensity *= glass.rim_light_intensity;
@@ -203,8 +211,74 @@ impl DockTheme {
 
     pub fn gpu_blur_dips(&self) -> f32 {
         let nominal_blur = if self.mode.is_dark() { 0.78 } else { 1.20 };
-        self.glass.blur_radius.unwrap_or_else(|| self.tint_ramp(nominal_blur, 3.0))
+        // Less tone is clearer glass, not sharper: only a thicker one brings more blur with it.
+        self.glass
+            .blur_radius
+            .unwrap_or_else(|| self.tint_ramp(nominal_blur, 3.0).max(nominal_blur))
     }
+
+    /// How far what is seen through the Dock's glass is blurred, at least: a Gaussian's deviation in
+    /// DIPs, as macOS's at the theme's own blur.
+    pub fn soft_dips(&self) -> f32 {
+        let nominal = if self.mode.is_dark() { 0.78 } else { 1.20 };
+        2.2 * self.gpu_blur_dips() / nominal
+    }
+
+    /// How dark the Dock's own shadow is. macOS's casts none, and neither does this one at the
+    /// setting's default; more of it is there for who asks for it.
+    pub fn dock_shadow(&self) -> f32 {
+        let own = if self.mode.is_dark() { 0.42 } else { 0.30 };
+        own * 3.0 * (self.glass.shadow_strength - 1.0).max(0.0)
+    }
+
+    /// How wide the Dock's bevel is, in DIPs: macOS's bends what is behind it in a band this narrow
+    /// (six at the setting's default), and past that the setting widens it faster and faster.
+    pub fn dock_bevel(&self) -> f32 {
+        let asked = self.glass.bevel_width / 24.0;
+        6.0 * asked * asked.max(1.0).powi(2)
+    }
+
+    /// How far the Dock's bevel bends it at the very edge, in DIPs: the further the wider it is.
+    pub fn dock_bend(&self) -> f32 {
+        let wide = (self.glass.bevel_width / 24.0).max(1.0);
+        16.0 * wide * self.glass.refraction_strength
+    }
+
+    /// How much of the light (or the shade) glass takes on for its text is left at this tone, over
+    /// `0..=1`: all of it from the default up, none at the start of the slider, where the glass is
+    /// clear and its text follows what is behind instead.
+    pub fn tone_kept(&self) -> f32 {
+        (self.tint_level / self.mode.default_tint_level()).clamp(0.0, 1.0)
+    }
+
+    /// How far the glass blurs what is behind it: a Gaussian's deviation, in DIPs. Next to none
+    /// up to the default, then more and more to the end of the Blur slider.
+    pub fn frost_dips(&self) -> f32 {
+        14.0 * (self.gpu_blur_dips() / 3.0).clamp(0.0, 1.0).powf(2.4)
+    }
+
+    /// How much of the glass (`0..=1`) shows that blur in place of the few taps that are enough
+    /// for a slight one.
+    pub fn frost(&self) -> f32 {
+        Self::frost_of(self.frost_dips())
+    }
+
+    /// The same for a blur of `dips`.
+    pub fn frost_of(dips: f32) -> f32 {
+        let t = ((dips - 1.6) / 2.9).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The blur of a sheet of this glass that is read all over, in DIPs, over something as
+    /// `busy` (`0..=1`) as that: the Dock's own over what is calm, and as much more as it takes
+    /// for the letters over what is not.
+    pub fn sheet_blur_dips(&self, busy: f32) -> f32 {
+        let own = self.frost_dips();
+        own + (own.max(Self::BUSY_BLUR) - own) * busy.clamp(0.0, 1.0)
+    }
+
+    /// The blur it takes to read over a page of text, in DIPs.
+    const BUSY_BLUR: f32 = 10.0;
 
     pub fn flat_glass_opacity(&self) -> f32 {
         self.tint_ramp(0.30, 1.0)
@@ -262,8 +336,9 @@ mod tests {
                     clear.gpu_blur_dips(),
                     clear.flat_glass_opacity()
                 ),
-                (0.0, 0.0, 0.0)
+                (0.0, blur, 0.0)
             );
+            assert_eq!((clear.tone_kept(), theme.tone_kept()), (0.0, 1.0));
             let opaque = theme.with_tint_level(Some(2.0));
             assert_eq!(
                 (
@@ -274,6 +349,26 @@ mod tests {
                 (1.0, 3.0, 1.0)
             );
         }
+    }
+
+    /// The whole of the Blur slider past the default shows, and the default is as clear as ever.
+    #[test]
+    fn the_blur_slider_goes_from_clear_to_frosted() {
+        for mode in [DockThemeMode::Light, DockThemeMode::Dark] {
+            assert_eq!(DockTheme::from_mode(mode).frost(), 0.0, "{mode:?}");
+        }
+        let at = |blur: f32| {
+            let glass = GlassProfile {
+                blur_radius: Some(blur),
+                ..GlassProfile::default()
+            };
+            DockTheme::from_mode(DockThemeMode::Light).with_glass(glass)
+        };
+        assert_eq!((at(0.0).frost_dips(), at(0.0).frost()), (0.0, 0.0));
+        let steps: Vec<f32> = [1.2, 1.6, 2.0, 2.4, 3.0].map(|blur| at(blur).frost_dips()).into();
+        assert!(steps.windows(2).all(|pair| pair[1] > pair[0] * 1.4), "{steps:?}");
+        assert!(at(1.6).frost() > 0.3 && at(3.0).frost() == 1.0);
+        assert!(at(3.0).frost_dips() > 12.0);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mako_chrome::{ChromeHitTarget, ResizeEdge, TrafficLightKind, WindowCapabilities};
-use shell_core::ScreenRect;
+use shell_core::{GlassProfile, ScreenRect};
 use shell_ports::PortError;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -567,6 +567,13 @@ impl MakoAppWindow {
 
     pub fn has_glass_backdrop(&self) -> bool {
         self.host_backdrop.is_some()
+    }
+
+    /// Has the window's glass follow the Blur setting, at once.
+    pub fn set_glass(&mut self, glass: GlassProfile, dark: bool) {
+        if let Some(ref mut hb) = self.host_backdrop {
+            let _ = hb.set_window_blur(glass, dark);
+        }
     }
 
     pub fn set_dark_mode(&mut self, dark: bool) {
