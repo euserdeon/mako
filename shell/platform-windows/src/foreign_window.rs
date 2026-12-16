@@ -15,10 +15,10 @@ use shell_core::WindowId;
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-    IsIconic, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
-    SwitchToThisWindow, WM_CLOSE, WM_SYSCOMMAND,
+    AllowSetForegroundWindow, BringWindowToTop, GW_OWNER, GetForegroundWindow, GetWindow,
+    GetWindowThreadProcessId, IsIconic, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SC_CLOSE,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, WM_CLOSE, WM_SYSCOMMAND,
 };
 
 use crate::probe_dwm_visual::capture_log;
@@ -203,15 +203,37 @@ impl Real {
     }
 }
 
+/// Whether `front` holding the foreground means the target window is already in front.
+///
+/// Another window of the same process counts (for UWP `CoreWindow` and owned Chromium dialogs),
+/// except when `front` is an unowned topmost overlay (such as a browser Picture-in-Picture
+/// window) while the target is a regular non-topmost window.
+fn same_pid_counts_as_in_front(
+    same_hwnd: bool,
+    same_pid: bool,
+    front_topmost: bool,
+    self_topmost: bool,
+    owned_by_self: bool,
+) -> bool {
+    if same_hwnd {
+        return true;
+    }
+    if !same_pid {
+        return false;
+    }
+    !front_topmost || self_topmost || owned_by_self
+}
+
 impl Window for Real {
     fn minimized(&self) -> bool {
         // SAFETY: Read-only state query.
         unsafe { IsIconic(self.hwnd) }.as_bool()
     }
 
-    /// True also for another top-level window of the same app (Chromium and UWP owned surfaces).
+    /// True also for another top-level window of the same app (Chromium and UWP owned surfaces),
+    /// excluding unowned topmost overlays (such as PiP) when activating a regular window.
     fn in_front(&self) -> bool {
-        // SAFETY: Read-only foreground and process queries.
+        // SAFETY: Read-only foreground, process, style and owner queries.
         unsafe {
             let front = GetForegroundWindow();
             if front == self.hwnd {
@@ -219,7 +241,16 @@ impl Window for Real {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(front, Some(&raw mut pid));
-            pid != 0 && pid == self.pid
+            let same_pid = pid != 0 && pid == self.pid;
+            if !same_pid {
+                return false;
+            }
+            let front_topmost = crate::z_order::is_topmost(front);
+            let self_topmost = front_topmost && crate::z_order::is_topmost(self.hwnd);
+            let owned_by_self = front_topmost
+                && !self_topmost
+                && GetWindow(front, GW_OWNER).is_ok_and(|owner| owner == self.hwnd);
+            same_pid_counts_as_in_front(false, true, front_topmost, self_topmost, owned_by_self)
         }
     }
 
@@ -583,5 +614,21 @@ mod tests {
             bring_forward(&window).to_string(),
             "restore=by command (call refused: error 5) up=true front=true accepted=true"
         );
+    }
+
+    #[test]
+    fn unowned_topmost_overlay_of_same_pid_does_not_count_as_main_window_in_front() {
+        // Same HWND always counts.
+        assert!(same_pid_counts_as_in_front(true, true, true, false, false));
+        // Different PID never counts.
+        assert!(!same_pid_counts_as_in_front(false, false, false, false, false));
+        // Same-PID non-topmost surface (e.g. UWP CoreWindow or normal dialog) counts.
+        assert!(same_pid_counts_as_in_front(false, true, false, false, false));
+        // Same-PID unowned topmost overlay (e.g. PiP) does NOT satisfy activating a regular window.
+        assert!(!same_pid_counts_as_in_front(false, true, true, false, false));
+        // Owned topmost modal of the target window still counts.
+        assert!(same_pid_counts_as_in_front(false, true, true, false, true));
+        // Activating a topmost window when another topmost window of the same PID is in front.
+        assert!(same_pid_counts_as_in_front(false, true, true, true, false));
     }
 }
