@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
   - The marbles of the app before no longer stay over the next one when Windows is late to tell which is in front, as with one brought back from being minimized.
   - The highlight of what the pointer is on goes away when the window is dragged or what was pressed moves the bar, instead of staying behind in the air.
   - In an app with a menu in its title bar, such as VEGAS Pro, the bar goes back where the app has it while one of its menus is open, and the pointer with it: a press on one name no longer opens another.
+  - An app has its marbles as soon as its window is there, also the first time after Mako starts: how its bar was is kept in `%LOCALAPPDATA%\MakoShell\bars.txt`. What is in the bar no longer goes missing in an app that changes its frame as it opens, as VEGAS Pro does.
   - An app that is busy as it opens is waited for, and one that stops answering for a while keeps its marbles.
   - Maximizing and restoring from the green marble is animated with the marbles on, and shows the app only once it has drawn itself at its new size.
   - The marbles of an app that went behind one that runs as administrator go behind it too, instead of staying over it; and a window that is always on top keeps its marbles when it is maximized.

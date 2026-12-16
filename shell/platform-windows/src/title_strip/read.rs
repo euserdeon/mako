@@ -87,6 +87,31 @@ pub(super) struct Reading {
 }
 
 impl Reading {
+    /// One kept from an earlier look: its width, height, middle and buttons, how it makes room,
+    /// and its colours.
+    pub fn kept(
+        (width, height, middle, buttons): (i32, i32, i32, i32),
+        room: Room,
+        tabs: bool,
+        left_ink: Vec<u32>,
+        right_ink: Vec<u32>,
+        tint: Vec<u32>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            middle,
+            buttons,
+            room,
+            left_ink,
+            right_ink,
+            tint,
+            plain: Vec::new(),
+            across: None,
+            tabs,
+        }
+    }
+
     /// How much of the left end moves.
     pub fn cut(&self) -> i32 {
         match self.room {

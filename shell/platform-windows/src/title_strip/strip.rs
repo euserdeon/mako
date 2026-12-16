@@ -129,6 +129,8 @@ pub(super) struct Strip {
     pub hidden: bool,
     /// Windows let it go nowhere but over the windows in front of its own: it is not to be seen.
     stuck: bool,
+    /// What the mirror shows, and where.
+    mirrored: Option<(ScreenRect, ScreenRect, bool)>,
     /// How wide the patch over the window's own buttons was painted.
     patched: i32,
     on_top: Option<bool>,
@@ -190,6 +192,7 @@ impl Strip {
             hidden: true,
             stuck: false,
             patched: 1,
+            mirrored: None,
             on_top: None,
             chrome,
             anim: ChromeAnimation::from_state(&chrome),
@@ -429,37 +432,12 @@ impl Strip {
 
     /// Draws the piece of the app's bar where it moved to.
     pub fn reflect(&mut self, anew: bool) {
-        let Some(shown) = &self.shown else {
-            return;
-        };
-        let Some(Shape { cut, height, .. }) = self.shape() else {
-            return;
-        };
-        if cut <= 0 {
+        let now = self.reflected();
+        self.mirrored = now;
+        let Some((from, to, whole)) = now else {
             self.mirror = None;
             return;
-        }
-        let corner = if shown.standard {
-            window_rect(self.target).map(|rect| (rect.x, rect.y))
-        } else {
-            let mut client = POINT::default();
-            // SAFETY: Plain read.
-            unsafe { ClientToScreen(self.target, &mut client) }
-                .as_bool()
-                .then_some((client.x, client.y))
         };
-        let Some((x, y)) = corner else {
-            return;
-        };
-        let (edge, rim) = (self.edge(), self.outline.rim);
-        let from = ScreenRect::new(
-            self.frame.x - x + edge,
-            self.frame.y - y + rim,
-            cut - edge,
-            height - rim,
-        );
-        let to = ScreenRect::new(self.shift + edge, rim, cut - edge, height - rim);
-        let whole = shown.standard;
         match &mut self.mirror {
             Some(mirror) if anew => mirror.renew(from, to, whole),
             Some(mirror) => mirror.show(from, to, whole),
@@ -470,6 +448,42 @@ impl Strip {
                 }
             }
         }
+    }
+
+    /// The same when the app's contents are elsewhere in its window by now, as when it took the
+    /// place of the bar Windows drew for it: the window is of the same size, and nothing tells.
+    pub fn keep_reflected(&mut self) {
+        if self.mirror.is_some() && self.reflected() != self.mirrored {
+            self.reflect(false);
+        }
+    }
+
+    /// What of the window is drawn, where, and whether it is counted from the corner of its frame.
+    fn reflected(&self) -> Option<(ScreenRect, ScreenRect, bool)> {
+        let shown = self.shown.as_ref()?;
+        let Shape { cut, height, .. } = self.shape()?;
+        if cut <= 0 {
+            return None;
+        }
+        let corner = if shown.standard {
+            window_rect(self.target).map(|rect| (rect.x, rect.y))
+        } else {
+            let mut client = POINT::default();
+            // SAFETY: Plain read.
+            unsafe { ClientToScreen(self.target, &mut client) }
+                .as_bool()
+                .then_some((client.x, client.y))
+        };
+        let (x, y) = corner?;
+        let (edge, rim) = (self.edge(), self.outline.rim);
+        let from = ScreenRect::new(
+            self.frame.x - x + edge,
+            self.frame.y - y + rim,
+            cut - edge,
+            height - rim,
+        );
+        let to = ScreenRect::new(self.shift + edge, rim, cut - edge, height - rim);
+        Some((from, to, shown.standard))
     }
 
     fn fills_the_screen(&self) -> bool {

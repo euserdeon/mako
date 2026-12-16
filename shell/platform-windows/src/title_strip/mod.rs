@@ -17,6 +17,7 @@
 
 mod dress;
 mod items;
+mod known;
 mod paint;
 mod pointer;
 mod probe;
@@ -51,10 +52,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 pub(crate) use self::dress::dress;
+use self::known::Known;
 use self::items::{Answer, Ask, Item};
 use self::pointer::Held;
 use self::probe::{wait_for, Com, Look, Probe, Shown, caret_top, look};
-use self::read::Reading;
 use self::strip::{Aside, A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
 use self::surface::{Seen, Surface, take_seen};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
@@ -62,7 +63,7 @@ use crate::msg_wait::join_answering_messages;
 use crate::tracker::window_exe_path;
 use crate::window::DockWakeHandle;
 use crate::window_moves::{WindowMove, WindowMoves};
-use crate::window_query::{
+use crate::window_query::{frame_rect, 
     alive, class_name, is_app_window, is_cloaked, is_own_window, window_pid, window_rect,
 };
 
@@ -310,6 +311,8 @@ enum Task {
     ReadLate,
     /// Looks again at which strips are in front: Windows may tell of a new window in front while
     /// the one before still is. For all of them, as the new one may have no strip.
+    /// The first time at once: a dialog brings the window under it up a moment after it is told of.
+    OrderSoon,
     Order,
     OrderLate,
     Renew,
@@ -326,19 +329,6 @@ struct CaretOf {
     strip: isize,
     inside: isize,
     bar: std::ops::Range<i32>,
-}
-
-/// The bar of an app as it was the last time, for its next window to have the lights at once.
-struct Known {
-    app: AppExe,
-    class: String,
-    scale: f32,
-    /// Which of minimizing and zooming it can.
-    style: u32,
-    reading: Reading,
-    standard: bool,
-    /// Behind other windows, and in front.
-    looks: [Option<Reading>; 2],
 }
 
 struct Strips {
@@ -400,7 +390,7 @@ impl Strips {
             displays: all_monitors_metrics(),
             history: TileHistory::default(),
             lights: TrafficLightRasterCache::new(),
-            known: Vec::new(),
+            known: known::load(MOST_KNOWN),
             alone: Vec::new(),
             carets: None,
             asks: None,
@@ -531,6 +521,17 @@ impl Strips {
         }
     }
 
+    /// The same for a window that was not yet like the last one when it came.
+    fn show_if_known(&mut self, index: usize) {
+        let strip = &mut self.strips[index];
+        if strip.shown.is_none() && !strip.settled() {
+            if let Some(frame) = frame_rect(strip.target) {
+                strip.frame = frame;
+            }
+            self.show_as_known(index);
+        }
+    }
+
     /// Puts the lights on a new window as they were on the last one of its app: it has them from
     /// its first moment, and what is read of it meanwhile sets them right.
     fn show_as_known(&mut self, index: usize) {
@@ -553,7 +554,7 @@ impl Strips {
             standard: known.standard,
             told: false,
             grips: Vec::new(),
-            menu: false,
+            menu: known.menu,
         };
         let looks = known.looks.clone();
         let strip = &mut self.strips[index];
@@ -590,15 +591,19 @@ impl Strips {
             style: boxes_of(strip.target),
             reading: shown.reading.clone(),
             standard: shown.standard,
+            menu: shown.menu,
             looks: strip.looks.clone(),
         };
         self.alone
             .retain(|(app, class)| (*app, class) != (known.app, &known.class));
-        self.known.retain(|other| {
-            (other.app, &other.class, other.style) != (known.app, &known.class, known.style)
-        });
+        let last = self.known.iter().position(|other| other.is_of(&known));
+        let last = last.map(|at| self.known.remove(at));
+        let news = known.is_news(last.as_ref());
         self.known.insert(0, known);
         self.known.truncate(MOST_KNOWN);
+        if news {
+            known::save(&self.known);
+        }
     }
 
     fn forget(&mut self, hwnd: HWND) {
@@ -823,10 +828,16 @@ impl Strips {
         // and so the lights are there as soon as the window is.
         let sure = strip.shown.is_none() && probe.told;
         if like(&strip.shown) {
+            let was = strip.shown.as_ref().is_some_and(|shown| shown.standard);
+            let other_bar = was != probe.standard;
             strip.refresh(probe);
             strip.keep_look();
+            strip.keep_reflected();
             if strip.settled() {
                 self.remember(index);
+            }
+            if other_bar {
+                self.later(hwnd, Task::Renew, 260);
             }
         } else if sure || like(&strip.pending) {
             strip.adopt(probe);
@@ -913,6 +924,7 @@ impl Strips {
             Event::Front(hwnd) => {
                 self.consider(hwnd);
                 self.in_order();
+                self.later(HWND::default(), Task::OrderSoon, 25);
                 self.later(HWND::default(), Task::Order, 200);
                 self.later(HWND::default(), Task::OrderLate, 1000);
             }
@@ -965,6 +977,7 @@ impl Strips {
                 strip.retarget();
                 turned.push(strip.target);
             }
+            strip.keep_reflected();
             strip.stack(false);
         }
         // A bar has other colours in front and behind, and some fade from one to the other.
@@ -988,6 +1001,7 @@ impl Strips {
         let Some(index) = self.index(hwnd) else {
             return;
         };
+        self.show_if_known(index);
         let strip = &mut self.strips[index];
         // Back on the screen, an app may take long to draw itself.
         strip.stir(if strip.shown.is_some() { A_CHANGE } else { NEW_WINDOW });
@@ -1017,9 +1031,11 @@ impl Strips {
         if matches!(self.held, Held::Window { strip, .. } if strip == hwnd) {
             return;
         }
+        self.show_if_known(index);
         let strip = &mut self.strips[index];
         let before = strip.frame;
         let back = strip.place();
+        strip.keep_reflected();
         if strip.rescale() {
             self.later(hwnd, Task::Read, 40);
             return;
@@ -1121,7 +1137,7 @@ impl Strips {
         let (ready, rest): (Vec<_>, Vec<_>) = self.due.drain(..).partition(|(at, ..)| *at <= now);
         self.due = rest;
         for (_, hwnd, task) in ready {
-            if matches!(task, Task::Order | Task::OrderLate) {
+            if matches!(task, Task::OrderSoon | Task::Order | Task::OrderLate) {
                 self.in_order();
                 continue;
             }
@@ -1130,7 +1146,7 @@ impl Strips {
             };
             match task {
                 Task::Read | Task::ReadLate => self.read(index),
-                Task::Order | Task::OrderLate => {}
+                Task::OrderSoon | Task::Order | Task::OrderLate => {}
                 Task::Renew => self.strips[index].reflect(true),
                 Task::TakeBack => self.take_back(hwnd),
                 Task::Tip => self.show_tip(),
