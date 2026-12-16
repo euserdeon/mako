@@ -633,8 +633,13 @@ fn create_capture_item_for_window(hwnd: HWND) -> windows::core::Result<GraphicsC
     Ok(unsafe { GraphicsCaptureItem::from_raw(item_raw) })
 }
 
+/// Maximum per-axis pixel tolerance between WGC `ContentSize` and queried Win32 bounds (DPI rounding).
+const WGC_SIZE_TOLERANCE_PX: u32 = 2;
+
 /// Computes exact GPU crop box inside the WGC texture to strip any invisible Win11 shadow border
 /// (`GetWindowRect` vs `DWMWA_EXTENDED_FRAME_BOUNDS`) and any `tex_desc > ContentSize` padding.
+/// Returns `None` if the frame was truncated by an undersized pool buffer or its `ContentSize`
+/// diverged from the expected window bounds (e.g. maximized/restored mid-capture).
 pub(crate) fn compute_window_crop_box(
     tex_w: u32,
     tex_h: u32,
@@ -643,26 +648,41 @@ pub(crate) fn compute_window_crop_box(
     win_rc: ScreenRect,
     ext_rc: ScreenRect,
 ) -> Option<D3D11_BOX> {
-    let cw = content_w.min(tex_w);
-    let ch = content_h.min(tex_h);
-    if cw == 0 || ch == 0 {
+    if content_w == 0 || content_h == 0 || content_w > tex_w || content_h > tex_h {
+        return None;
+    }
+    if win_rc.width <= 0 || win_rc.height <= 0 || ext_rc.width <= 0 || ext_rc.height <= 0 {
         return None;
     }
 
-    let (crop_l, crop_t, crop_r, crop_b) =
-        if win_rc.width > 0 && ext_rc.width > 0 && cw >= (win_rc.width as u32).saturating_sub(2) {
-            let l = (ext_rc.x - win_rc.x).max(0) as u32;
-            let t = (ext_rc.y - win_rc.y).max(0) as u32;
-            let r = l.saturating_add(ext_rc.width as u32).min(cw);
-            let b = t.saturating_add(ext_rc.height as u32).min(ch);
-            if r > l && b > t {
-                (l, t, r, b)
-            } else {
-                (0, 0, cw, ch)
-            }
+    let (win_w, win_h) = (win_rc.width as u32, win_rc.height as u32);
+    let (ext_w, ext_h) = (ext_rc.width as u32, ext_rc.height as u32);
+    let min_w = win_w.min(ext_w).saturating_sub(WGC_SIZE_TOLERANCE_PX);
+    let max_w = win_w.max(ext_w).saturating_add(WGC_SIZE_TOLERANCE_PX);
+    let min_h = win_h.min(ext_h).saturating_sub(WGC_SIZE_TOLERANCE_PX);
+    let max_h = win_h.max(ext_h).saturating_add(WGC_SIZE_TOLERANCE_PX);
+    if !(min_w..=max_w).contains(&content_w) || !(min_h..=max_h).contains(&content_h) {
+        return None;
+    }
+
+    let matches_win = content_w.abs_diff(win_w) <= WGC_SIZE_TOLERANCE_PX
+        && content_h.abs_diff(win_h) <= WGC_SIZE_TOLERANCE_PX;
+    let matches_ext = content_w.abs_diff(ext_w) <= WGC_SIZE_TOLERANCE_PX
+        && content_h.abs_diff(ext_h) <= WGC_SIZE_TOLERANCE_PX;
+
+    let (crop_l, crop_t, crop_r, crop_b) = if matches_win && !matches_ext {
+        let l = (ext_rc.x - win_rc.x).max(0) as u32;
+        let t = (ext_rc.y - win_rc.y).max(0) as u32;
+        let r = l.saturating_add(ext_w).min(content_w);
+        let b = t.saturating_add(ext_h).min(content_h);
+        if r > l && b > t {
+            (l, t, r, b)
         } else {
-            (0, 0, cw, ch)
-        };
+            (0, 0, content_w, content_h)
+        }
+    } else {
+        (0, 0, content_w, content_h)
+    };
 
     if crop_r <= crop_l || crop_b <= crop_t {
         return None;
@@ -1703,6 +1723,26 @@ mod tests {
         assert_eq!(box_rc.top, 0);
         assert_eq!(box_rc.right, 1200);
         assert_eq!(box_rc.bottom, 800);
+    }
+
+    #[test]
+    fn crop_box_rejects_frames_resized_or_truncated_mid_capture() {
+        let restored_win = ScreenRect::new(93, 100, 914, 787);
+        let restored_ext = ScreenRect::new(100, 100, 900, 780);
+        let max_win = ScreenRect::new(-8, -8, 1936, 1056);
+        let max_ext = ScreenRect::new(0, 0, 1920, 1040);
+
+        // Window maximized before frame arrived: must not slice the top-left 900x780 corner.
+        assert!(compute_window_crop_box(1920, 1040, 1920, 1040, restored_win, restored_ext).is_none());
+        // Window restored before frame arrived: must not accept a smaller frame as maximized.
+        assert!(compute_window_crop_box(914, 787, 914, 787, max_win, max_ext).is_none());
+        // Undersized pool buffer truncated the maximized frame.
+        assert!(compute_window_crop_box(914, 787, 1920, 1040, max_win, max_ext).is_none());
+        // Vertical-only resize divergence.
+        assert!(compute_window_crop_box(900, 1040, 900, 1040, restored_win, restored_ext).is_none());
+        // Legitimate maximized window with Win11 invisible resize border still crops cleanly.
+        let max_box = compute_window_crop_box(1936, 1056, 1936, 1056, max_win, max_ext).unwrap();
+        assert_eq!((max_box.left, max_box.top, max_box.right, max_box.bottom), (8, 8, 1928, 1048));
     }
 
     #[test]
