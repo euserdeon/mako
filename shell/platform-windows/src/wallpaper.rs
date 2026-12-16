@@ -385,6 +385,9 @@ enum LayoutPlan {
     Tile { tile_w: u32, tile_h: u32 },
 }
 
+/// The part of a picture Explorer shows with "Fill". Of what is too tall it cuts a third from the
+/// top and two from the bottom, in whole pixels of the display: a copy cut in half would stand a
+/// few pixels off the real desktop, and the wallpaper would jump as the copy comes and goes.
 fn fill_crop_for_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> SrcCrop {
     let src_aspect = src_w as f64 / src_h.max(1) as f64;
     let dst_aspect = dst_w as f64 / dst_h.max(1) as f64;
@@ -398,9 +401,12 @@ fn fill_crop_for_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> SrcCr
         }
     } else {
         let ch = ((src_w as f64 / dst_aspect).round() as u32).clamp(1, src_h);
+        let scale = src_w as f64 / dst_w.max(1) as f64;
+        let too_tall = ((src_h as f64 / scale).round() as u32).saturating_sub(dst_h);
+        let top = (f64::from(too_tall / 3) * scale).round() as u32;
         SrcCrop {
             x: 0,
-            y: (src_h - ch) / 2,
+            y: top.min(src_h - ch),
             w: src_w,
             h: ch,
         }
@@ -1076,6 +1082,12 @@ mod tests {
                 dst_h: 1080,
             }
         );
+
+        // Fill, too tall: 1920x1112 once scaled, which Explorer was measured to show from its
+        // 10th line on.
+        assert_eq!(fill_crop_for_aspect(13260, 7679, 1920, 1080), SrcCrop { x: 0, y: 69, w: 13260, h: 7459 });
+        assert_eq!(fill_crop_for_aspect(1920, 1112, 1920, 1080), SrcCrop { x: 0, y: 10, w: 1920, h: 1080 });
+        assert_eq!(fill_crop_for_aspect(1920, 1080, 1920, 1080), SrcCrop { x: 0, y: 0, w: 1920, h: 1080 });
 
         // Fit: square 1000x1000 on 1920x1080 -> 1080x1080 pillarboxed at x=420
         assert_eq!(

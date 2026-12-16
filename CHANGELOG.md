@@ -89,6 +89,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 - **Menus:** the icon of *Mako Settings…* and of the desktop's *Show View Options* is a gear with eight teeth, legible at every display scale, instead of two circles that looked like a crosshair.
 
+### Fixed
+
+- **Desktop and window animations:** the wallpaper no longer jumps a few pixels and the desktop's icons no longer vanish for a moment as an app or Settings opens (#59). The copy of the screen an animation is drawn over now cuts a "Fill" wallpaper where Windows does, and has the desktop's icons and the windows behind in it.
+
 ### Licensing
 
 - Licensed workspace under GNU General Public License v3.0 (`GPL-3.0-only`).

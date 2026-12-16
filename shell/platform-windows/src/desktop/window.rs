@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use shell_core::ScreenRect;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -78,14 +78,15 @@ impl DesktopWindow {
             // keyboard.
             let _ = SetPropW(hwnd, w!("NonRudeHWND"), Some(HANDLE(std::ptr::without_provenance_mut(1))));
             let yes = TRUE;
-            for attribute in [DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED] {
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    attribute,
-                    (&raw const yes).cast(),
-                    size_of_val(&yes) as u32,
-                );
-            }
+            // Not `DWMWA_EXCLUDED_FROM_PEEK`: it takes the window out of DWM's shared visual too,
+            // and the copy of the screen that window animations and the glass are drawn over would
+            // have no icons.
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const yes).cast(),
+                size_of_val(&yes) as u32,
+            );
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_BOTTOM),
