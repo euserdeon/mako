@@ -9,10 +9,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, GetSysColor};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapClipper, IWICBitmapSource,
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad, WICRect,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapClipper,
+    IWICBitmapFlipRotator, IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
+    WICBitmapTransformRotate0, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+    WICBitmapTransformRotate270, WICDecodeMetadataCacheOnLoad, WICRect,
 };
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
@@ -393,8 +397,112 @@ enum LayoutPlan {
         dst_x: u32,
         dst_y: u32,
     },
-    /// Clip top-left `(0, 0, tile_w, tile_h)` at 1:1 scale and tile-repeat across monitor.
-    Tile { tile_w: u32, tile_h: u32 },
+    /// Tile-repeat across monitor aligned to the virtual-screen origin `(offset_x, offset_y)`
+    /// modulo `(src_w, src_h)` (preserving the full tile period even when larger than one monitor).
+    Tile {
+        src_w: u32,
+        src_h: u32,
+        offset_x: u32,
+        offset_y: u32,
+    },
+}
+
+/// Maps an EXIF Orientation tag (`1..=8`) to the corresponding WIC flip/rotator transform.
+///
+/// WIC's `IWICBitmapFlipRotator` performs any flip **before** rotation; orientations `5` and `7`
+/// pair `FlipHorizontal` with `Rotate270` and `Rotate90` respectively to match transpose and
+/// transverse.
+fn exif_orientation_to_wic_transform(orientation: u16) -> WICBitmapTransformOptions {
+    match orientation {
+        2 => WICBitmapTransformFlipHorizontal,
+        3 => WICBitmapTransformRotate180,
+        4 => WICBitmapTransformFlipVertical,
+        5 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        6 => WICBitmapTransformRotate90,
+        7 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        8 => WICBitmapTransformRotate270,
+        _ => WICBitmapTransformRotate0,
+    }
+}
+
+/// Reads the EXIF Orientation tag (`1..=8`) from a decoded WIC frame, returning `1` (normal) if
+/// absent or unsupported by the codec.
+fn read_exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+    // SAFETY: Read-only metadata query on a valid WIC frame; codecs without metadata simply return Err.
+    let Ok(reader) = (unsafe { frame.GetMetadataQueryReader() }) else {
+        return 1;
+    };
+    for query in [
+        w!("/app1/ifd/{ushort=274}"),
+        w!("/ifd/{ushort=274}"),
+        w!("/xmp/tiff:Orientation"),
+    ] {
+        let mut val = PROPVARIANT::default();
+        // SAFETY: `query` is a valid NUL-terminated UTF-16 WIC metadata path; `PROPVARIANT` frees on Drop.
+        if unsafe { reader.GetMetadataByName(query, &mut val) }.is_ok() {
+            if let Ok(n) = u16::try_from(&val)
+                && (1..=8).contains(&n)
+            {
+                return n;
+            }
+            if let Ok(n) = u32::try_from(&val)
+                && (1..=8).contains(&n)
+            {
+                return n as u16;
+            }
+            let text = val.to_string();
+            if let Ok(n) = text.trim().parse::<u16>()
+                && (1..=8).contains(&n)
+            {
+                return n;
+            }
+        }
+    }
+    1
+}
+
+/// Wraps `source` in an `IWICBitmapFlipRotator` when `orientation` requires rotation or mirroring.
+fn apply_exif_orientation(
+    factory: &IWICImagingFactory,
+    source: IWICBitmapSource,
+    orientation: u16,
+) -> Result<IWICBitmapSource, WallpaperDecodeError> {
+    let transform = exif_orientation_to_wic_transform(orientation);
+    if transform == WICBitmapTransformRotate0 {
+        return Ok(source);
+    }
+    // SAFETY: Standard in-process WIC flip/rotator wrapping a valid bitmap source.
+    let rotator: IWICBitmapFlipRotator = unsafe { factory.CreateBitmapFlipRotator() }
+        .map_err(|e| WallpaperDecodeError::Permanent(format!("CreateBitmapFlipRotator: {e}")))?;
+    unsafe { rotator.Initialize(&source, transform) }
+        .map_err(|e| WallpaperDecodeError::Permanent(format!("FlipRotator::Initialize: {e}")))?;
+    rotator
+        .cast::<IWICBitmapSource>()
+        .map_err(|e| WallpaperDecodeError::Permanent(format!("cast flip rotator: {e}")))
+}
+
+/// Computes the 1 or 2 source segments `(src_start, dst_start, len)` needed along one axis to
+/// assemble a minimal `(buf_len <= target_len)` tile strip, plus the wrap offset to apply when
+/// repeating that strip across `target_len`.
+fn tile_axis_segments(src_len: u32, target_len: u32, offset: u32) -> (u32, [(u32, u32, u32); 2], usize, u32) {
+    let src_len = src_len.max(1);
+    let target_len = target_len.max(1);
+    let offset = offset % src_len;
+    if src_len <= target_len {
+        (src_len, [(0, 0, src_len), (0, 0, 0)], 1, offset)
+    } else {
+        let first = (src_len - offset).min(target_len);
+        if first == target_len {
+            (target_len, [(offset, 0, target_len), (0, 0, 0)], 1, 0)
+        } else {
+            let rem = target_len - first;
+            (target_len, [(offset, 0, first), (0, first, rem)], 2, 0)
+        }
+    }
 }
 
 /// Computes the uniformly scaled dimensions `(scaled_w, scaled_h)` and display-space crop origin
@@ -527,10 +635,18 @@ fn compute_layout_plan(
                 dst_y,
             }
         }
-        WallpaperPosition::Tile => LayoutPlan::Tile {
-            tile_w: src_w.min(target_w),
-            tile_h: src_h.min(target_h),
-        },
+        WallpaperPosition::Tile => {
+            let sw = src_w.max(1) as i64;
+            let sh = src_h.max(1) as i64;
+            let offset_x = (bounds.x as i64 - virtual_screen.x as i64).rem_euclid(sw) as u32;
+            let offset_y = (bounds.y as i64 - virtual_screen.y as i64).rem_euclid(sh) as u32;
+            LayoutPlan::Tile {
+                src_w,
+                src_h,
+                offset_x,
+                offset_y,
+            }
+        }
         WallpaperPosition::Span => {
             let vw = virtual_screen.width.max(1) as u32;
             let vh = virtual_screen.height.max(1) as u32;
@@ -634,9 +750,11 @@ fn decode_image_file_bgra(
         }
     })?;
 
-    let source: IWICBitmapSource = frame
+    let orientation = read_exif_orientation(&frame);
+    let raw_source: IWICBitmapSource = frame
         .cast::<IWICBitmapSource>()
         .map_err(|e| WallpaperDecodeError::Permanent(format!("cast frame: {e}")))?;
+    let source = apply_exif_orientation(&factory, raw_source, orientation)?;
     render_source_with_plan(&factory, &source, spec, bg_bgra)
 }
 
@@ -844,38 +962,67 @@ fn render_source_with_plan(
                 pixels_bgra,
             })
         }
-        LayoutPlan::Tile { tile_w, tile_h } => {
-            let clipped = clip_any(
-                source,
-                src_w,
-                src_h,
-                SrcCrop {
-                    x: 0,
-                    y: 0,
-                    w: tile_w,
-                    h: tile_h,
-                },
-            )?;
-            let pbgra_src = to_pbgra(&clipped)?;
-            let raw = copy_pbgra(&pbgra_src, tile_w, tile_h)?;
-            let mut tile = Vec::with_capacity((tile_w as usize) * (tile_h as usize));
-            for c in raw.as_chunks::<4>().0 {
-                tile.push(blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra));
+        LayoutPlan::Tile {
+            src_w: tile_src_w,
+            src_h: tile_src_h,
+            offset_x,
+            offset_y,
+        } => {
+            let (buf_w, x_segs, x_cnt, blit_off_x) =
+                tile_axis_segments(tile_src_w, target_w, offset_x);
+            let (buf_h, y_segs, y_cnt, blit_off_y) =
+                tile_axis_segments(tile_src_h, target_h, offset_y);
+            let tw = buf_w as usize;
+            let th = buf_h as usize;
+            let mut tile = vec![bg_bgra; tw * th];
+            for &(sy, dy, sh) in &y_segs[..y_cnt] {
+                for &(sx, dx, sw) in &x_segs[..x_cnt] {
+                    let clipped = clip_any(
+                        source,
+                        src_w,
+                        src_h,
+                        SrcCrop {
+                            x: sx,
+                            y: sy,
+                            w: sw,
+                            h: sh,
+                        },
+                    )?;
+                    let pbgra_src = to_pbgra(&clipped)?;
+                    let raw = copy_pbgra(&pbgra_src, sw, sh)?;
+                    for row in 0..sh as usize {
+                        let src_row = &raw[row * sw as usize * 4..(row + 1) * sw as usize * 4];
+                        let dst_row = &mut tile[(dy as usize + row) * tw + dx as usize
+                            ..(dy as usize + row) * tw + dx as usize + sw as usize];
+                        for (dst_px, c) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                            *dst_px = blend_pbgra_over_opaque([c[0], c[1], c[2], c[3]], bg_bgra);
+                        }
+                    }
+                }
             }
-            let tw = tile_w as usize;
-            let th = tile_h as usize;
             let mw = target_w as usize;
             let mh = target_h as usize;
+            if tw == mw && th == mh && blit_off_x == 0 && blit_off_y == 0 {
+                return Ok(DecodedWallpaper {
+                    width: target_w,
+                    height: target_h,
+                    pixels_bgra: tile,
+                });
+            }
+            let off_x = blit_off_x as usize;
+            let off_y = blit_off_y as usize;
             let mut pixels_bgra = vec![bg_bgra; mw * mh];
             for y in 0..mh {
-                let ty = y % th;
+                let ty = (y + off_y) % th;
                 let tile_row = &tile[ty * tw..(ty + 1) * tw];
                 let dst_row = &mut pixels_bgra[y * mw..(y + 1) * mw];
                 let mut x = 0;
+                let mut tx = off_x % tw;
                 while x < mw {
-                    let span = tw.min(mw - x);
-                    dst_row[x..x + span].copy_from_slice(&tile_row[..span]);
+                    let span = (tw - tx).min(mw - x);
+                    dst_row[x..x + span].copy_from_slice(&tile_row[tx..tx + span]);
                     x += span;
+                    tx = 0;
                 }
             }
             Ok(DecodedWallpaper {
@@ -1365,12 +1512,34 @@ mod tests {
             }
         );
 
-        // Tile: clamps tile size to monitor dimensions
+        // Tile: preserves full tile period and computes virtual-screen wrap offsets across monitors
         assert_eq!(
             compute_layout_plan(4000, 300, mon, mon, WallpaperPosition::Tile),
             LayoutPlan::Tile {
-                tile_w: 1920,
-                tile_h: 300,
+                src_w: 4000,
+                src_h: 300,
+                offset_x: 0,
+                offset_y: 0,
+            }
+        );
+        let tile_virt = ScreenRect::new(-1920, 0, 3840, 1080);
+        let tile_left = ScreenRect::new(-1920, 0, 1920, 1080);
+        assert_eq!(
+            compute_layout_plan(500, 300, tile_left, tile_virt, WallpaperPosition::Tile),
+            LayoutPlan::Tile {
+                src_w: 500,
+                src_h: 300,
+                offset_x: 0,
+                offset_y: 0,
+            }
+        );
+        assert_eq!(
+            compute_layout_plan(500, 300, mon, tile_virt, WallpaperPosition::Tile),
+            LayoutPlan::Tile {
+                src_w: 500,
+                src_h: 300,
+                offset_x: 420,
+                offset_y: 0,
             }
         );
 
@@ -1493,5 +1662,122 @@ mod tests {
         assert_eq!(out.pixels_bgra[2 * 32 + 16], 0xFFFF_0000, "top band should be red");
         assert_eq!(out.pixels_bgra[10 * 32 + 16], 0xFF00_FF00, "middle band should be green");
         assert_eq!(out.pixels_bgra[16 * 32 + 16], 0xFF00_00FF, "bottom band should be blue");
+    }
+
+    #[test]
+    fn exif_orientations_all_eight_transform_pixels_correctly_via_wic() {
+        let _com = ComApartmentGuard::init().expect("COM init");
+        // SAFETY: Standard in-process WIC imaging factory for unit test.
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .expect("WIC factory");
+
+        // 3x2 source grid:
+        // [A, B, C]
+        // [D, E, F]
+        const A: u32 = 0xFFFF_0000;
+        const B: u32 = 0xFF00_FF00;
+        const C: u32 = 0xFF00_00FF;
+        const D: u32 = 0xFFFF_FF00;
+        const E: u32 = 0xFFFF_00FF;
+        const F: u32 = 0xFF00_FFFF;
+        let src_px = [A, B, C, D, E, F];
+        let mut src_bytes = Vec::with_capacity(src_px.len() * 4);
+        for px in src_px {
+            src_bytes.extend_from_slice(&px.to_le_bytes());
+        }
+        // SAFETY: `src_bytes` has exact 3x2 PBGRA layout.
+        let bmp = unsafe {
+            factory
+                .CreateBitmapFromMemory(3, 2, &GUID_WICPixelFormat32bppPBGRA, 12, &src_bytes)
+                .expect("CreateBitmapFromMemory")
+        };
+        let base: IWICBitmapSource = bmp.cast().expect("cast bitmap");
+
+        let cases: [(u16, (u32, u32), [u32; 6]); 8] = [
+            (1, (3, 2), [A, B, C, D, E, F]),
+            (2, (3, 2), [C, B, A, F, E, D]),
+            (3, (3, 2), [F, E, D, C, B, A]),
+            (4, (3, 2), [D, E, F, A, B, C]),
+            (5, (2, 3), [A, D, B, E, C, F]),
+            (6, (2, 3), [D, A, E, B, F, C]),
+            (7, (2, 3), [F, C, E, B, D, A]),
+            (8, (2, 3), [C, F, B, E, A, D]),
+        ];
+
+        for (orientation, expected_size, expected_px) in cases {
+            let oriented = apply_exif_orientation(&factory, base.clone(), orientation)
+                .expect("apply_exif_orientation");
+            let mut w = 0u32;
+            let mut h = 0u32;
+            // SAFETY: Valid output pointers on WIC source.
+            unsafe { oriented.GetSize(&mut w, &mut h) }.expect("GetSize");
+            assert_eq!((w, h), expected_size, "EXIF orientation {orientation} dimensions");
+            let mut raw = vec![0u8; (w * h * 4) as usize];
+            // SAFETY: `raw` matches exact `w * 4 * h` bytes.
+            unsafe { oriented.CopyPixels(std::ptr::null(), w * 4, &mut raw) }.expect("CopyPixels");
+            let got: Vec<u32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            assert_eq!(got, expected_px, "EXIF orientation {orientation} pixels");
+        }
+    }
+
+    #[test]
+    fn wic_tile_honors_virtual_screen_offset_for_small_and_oversized_tiles() {
+        let _com = ComApartmentGuard::init().expect("COM init");
+        // SAFETY: Standard in-process WIC imaging factory for unit test.
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .expect("WIC factory");
+
+        // 6x2 tile with distinct columns [0..6] and rows [0..2]: pixel(x, y) = 0xFF_00_YY_XX.
+        let (sw, sh) = (6u32, 2u32);
+        let mut src_bytes = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let px = 0xFF00_0000 | ((y + 1) << 8) | (x + 1);
+                src_bytes.extend_from_slice(&px.to_le_bytes());
+            }
+        }
+        // SAFETY: Exact 6x2 PBGRA buffer.
+        let bmp = unsafe {
+            factory
+                .CreateBitmapFromMemory(sw, sh, &GUID_WICPixelFormat32bppPBGRA, sw * 4, &src_bytes)
+                .expect("CreateBitmapFromMemory")
+        };
+        let source: IWICBitmapSource = bmp.cast().expect("cast bitmap");
+
+        // Secondary monitor at x=4 inside virtual screen (0,0,8,4):
+        // Oversized horizontally (src_w=6 > target_w=4, offset_x=4 -> wraps [4,5,0,1]),
+        // Repeated vertically (src_h=2 <= target_h=4, offset_y=0 -> [0,1,0,1]).
+        let spec = WallpaperSpec {
+            fingerprint: WallpaperFingerprint {
+                bounds: ScreenRect::new(4, 0, 4, 4),
+                path: String::new(),
+                file_meta: None,
+                position: WallpaperPosition::Tile,
+                bg_colorref: 0,
+                virtual_screen: ScreenRect::new(0, 0, 8, 4),
+            },
+        };
+        let out = render_source_with_plan(&factory, &source, &spec, 0xFF00_0000)
+            .expect("Tile WIC render");
+        assert_eq!((out.width, out.height), (4, 4));
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let want_sx = (4 + x) % sw;
+                let want_sy = y % sh;
+                let want = 0xFF00_0000 | ((want_sy + 1) << 8) | (want_sx + 1);
+                assert_eq!(
+                    out.pixels_bgra[(y * 4 + x) as usize],
+                    want,
+                    "Tile mismatch at ({x}, {y})"
+                );
+            }
+        }
     }
 }
