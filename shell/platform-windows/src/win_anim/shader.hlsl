@@ -22,6 +22,7 @@ cbuffer AnimParams : register(b0) {
     float4 extra;         // x = inv_overlay_w, y = inv_overlay_h, z = reserved, w = reserved
     float4 hole_rect;     // x, y, w, h (screen px) the backdrop leaves clear; w = 0: none
     float4 patch_rect;    // x, y, w, h (screen px) `tex_patch` covers inside the hole; w = 0: none
+    float4 backdrop_uv;   // u_min, v_min, u_max, v_max of `tex_backdrop` covered by `backdrop_rect`
 };
 
 Texture2D tex_primary    : register(t0);
@@ -36,8 +37,9 @@ struct BackdropOut {
 };
 
 // Pass 1: 4-vertex triangle strip covering `backdrop_rect` (Open / Maximize / Activate).
-// `extra.z > 0.5`: the backdrop texture covers `backdrop_rect` alone (Activate's screen copy);
-// otherwise it covers the whole overlay. Either way it is drawn opaque.
+// `backdrop_uv` maps the quad directly into `tex_backdrop`'s coordinate space (`[0, 0, 1, 1]` when
+// `tex_backdrop` covers `backdrop_rect` alone, or `backdrop_rect` normalized against
+// `anim.monitor_bounds` when `tex_backdrop` is a full-monitor backdrop). Drawn opaque.
 BackdropOut backdrop_vs(uint vid : SV_VertexID) {
     float2 corner = float2((vid & 1u) ? 1.0 : 0.0, (vid & 2u) ? 1.0 : 0.0);
     float2 world = backdrop_rect.xy + corner * backdrop_rect.zw;
@@ -45,7 +47,7 @@ BackdropOut backdrop_vs(uint vid : SV_VertexID) {
 
     BackdropOut o;
     o.pos = float4(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
-    o.uv = extra.z > 0.5 ? corner : saturate(rel);
+    o.uv = saturate(lerp(backdrop_uv.xy, backdrop_uv.zw, corner));
     return o;
 }
 
