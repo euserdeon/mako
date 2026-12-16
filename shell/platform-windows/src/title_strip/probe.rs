@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Interface;
 
-use super::read::{Picture, Reading, Told, across, has_own_lights, read};
+use super::read::{Picture, Reading, Told, across, has_own_lights, left_ink, read};
 use crate::gdi_dib::DibSurface;
 use crate::window_query::{frame_rect, window_rect};
 
@@ -58,26 +58,36 @@ pub(super) enum Look {
     Own,
     Bar(Box<Probe>),
     /// Something of the app's came over the bar, from here to the right: a palette, a search.
-    Covered(i32),
+    /// With the colours the bar has at its left end by then.
+    Covered(i32, Option<Vec<u32>>),
+}
+
+/// Started once on a thread that asks apps through COM, and ended with it.
+pub(super) struct Com(bool);
+
+impl Com {
+    pub fn start() -> Self {
+        // SAFETY: Ended on the same thread, when dropped.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Pairs with the start.
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 /// How far down the screen the text cursor in `hwnd` is. Waits for the app.
-pub(super) fn caret_top(hwnd: HWND) -> Option<i32> {
-    struct Com(bool);
-    impl Drop for Com {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: Pairs with the start below, on the same thread.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
+pub(super) fn caret_top(hwnd: HWND, _com: &Com) -> Option<i32> {
     // SAFETY: Plain reads, through an object released before COM ends on this thread.
     unsafe {
         if IsHungAppWindow(hwnd).as_bool() {
             return None;
         }
-        let _com = Com(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         let mut found = std::ptr::null_mut();
         let id = OBJID_CARET.0 as u32;
         AccessibleObjectFromWindow(hwnd, id, &IAccessible::IID, &mut found).ok()?;
@@ -234,7 +244,8 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         && let Some(from) = across(&picture, shown.height, scale)
         && shown.across.is_none_or(|known| (known - from).abs() > 2)
     {
-        return Some(Look::Covered(from));
+        let ink = left_ink(&picture, shown.height, scale);
+        return Some(Look::Covered(from, ink));
     }
     let row = frame.y
         + told

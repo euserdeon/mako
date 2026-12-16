@@ -271,6 +271,16 @@ fn drawn_buttons(picture: &Picture, scale: f32) -> Option<(i32, i32, usize)> {
     Some(((last - step / 2).max(0), close.center_y(), count))
 }
 
+/// The first column at the left end with nothing but the bar in it.
+fn plain_end(picture: &Picture, height: i32, scale: f32) -> Option<i32> {
+    (2..(14.0 * scale) as i32).find(|&x| picture.plain(x, 4, height - 3))
+}
+
+/// The colours of the bar at its left end, from the top down.
+pub(super) fn left_ink(picture: &Picture, height: i32, scale: f32) -> Option<Vec<u32>> {
+    plain_end(picture, height, scale).map(|x| picture.column(x, height))
+}
+
 /// Whether the app has traffic lights of its own at the left end (by its theme or by a style of
 /// the user's): three discs of one size, evenly apart.
 pub(super) fn has_own_lights(picture: &Picture, scale: f32) -> bool {
@@ -455,7 +465,7 @@ pub(super) fn read(
     }
 
     let behind = behind_buttons(picture, buttons, middle, px(3.0));
-    let end = (2..px(14.0)).find(|&x| picture.plain(x, 4, height - 3));
+    let end = plain_end(picture, height, scale);
     // The bar may have a colour over each column of the app: any of them is the bar.
     let bars = [behind, (buttons - px(5.0)).max(0), end.unwrap_or(behind)]
         .map(|x| picture.at(x, middle));

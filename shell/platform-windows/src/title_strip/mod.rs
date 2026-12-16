@@ -52,7 +52,7 @@ use windows::core::BOOL;
 pub(crate) use self::dress::dress;
 use self::items::Item;
 use self::pointer::Held;
-use self::probe::{Look, Probe, Shown, caret_top, look};
+use self::probe::{Com, Look, Probe, Shown, caret_top, look};
 use self::read::Reading;
 use self::strip::{Opened, Part, Strip};
 use self::surface::{Seen, Surface, take_seen};
@@ -72,7 +72,7 @@ const MOST_READS: u8 = 14;
 /// How many apps' bars are remembered.
 const MOST_KNOWN: usize = 48;
 /// The least between two questions about the text cursor of one app.
-const CARET_EVERY: Duration = Duration::from_millis(150);
+const CARET_EVERY: Duration = Duration::from_millis(250);
 
 /// What the Dock does for a window, as it has the animations for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +275,14 @@ enum Task {
     Caret,
 }
 
+/// Whose text cursor is asked for: the window, the one inside of it that has the cursor, and the
+/// rows of the screen its bar is on.
+struct CaretOf {
+    strip: isize,
+    inside: isize,
+    bar: std::ops::Range<i32>,
+}
+
 /// The bar of an app as it was the last time, for its next window to have the lights at once.
 struct Known {
     app: AppExe,
@@ -306,6 +314,8 @@ struct Strips {
     history: TileHistory,
     lights: TrafficLightRasterCache,
     known: Vec<Known>,
+    /// To the thread that asks apps where their text cursor is, once one was asked.
+    carets: Option<Sender<CaretOf>>,
     last_frame: Option<Instant>,
 }
 
@@ -336,6 +346,7 @@ impl Strips {
             history: TileHistory::default(),
             lights: TrafficLightRasterCache::new(),
             known: Vec::new(),
+            carets: None,
             last_frame: None,
         }
     }
@@ -631,8 +642,8 @@ impl Strips {
                 strip.hide();
                 return;
             }
-            Look::Covered(from) => {
-                strip.make_way(from);
+            Look::Covered(from, ink) => {
+                strip.make_way(from, ink);
                 // It may have been on its way there.
                 self.later(hwnd, Task::ReadLate, 220);
                 return;
@@ -710,15 +721,30 @@ impl Strips {
             return;
         };
         strip.caret = Some((inside, Instant::now()));
-        let (raw, inside) = (strip.target.0 as isize, inside.0 as isize);
-        let bar = strip.frame.y..strip.frame.y + height;
-        let line = self.line.clone();
-        let _ = std::thread::Builder::new()
-            .name("mako-title-caret".into())
-            .spawn(move || {
-                let in_bar = caret_top(window(inside)).is_some_and(|y| bar.contains(&y));
-                line.say(Word::Caret(raw, in_bar));
-            });
+        let of = CaretOf {
+            strip: strip.target.0 as isize,
+            inside: inside.0 as isize,
+            bar: strip.frame.y..strip.frame.y + height,
+        };
+        // One thread for all of them: it is asked as someone types, and starting each time would
+        // cost far more than the question. It ends with the strips.
+        let line = &self.line;
+        let carets = self.carets.get_or_insert_with(|| {
+            let (tx, rx) = channel::<CaretOf>();
+            let line = line.clone();
+            let _ = std::thread::Builder::new()
+                .name("mako-title-caret".into())
+                .spawn(move || {
+                    let com = Com::start();
+                    for of in rx {
+                        let top = caret_top(window(of.inside), &com);
+                        let in_bar = top.is_some_and(|y| of.bar.contains(&y));
+                        line.say(Word::Caret(of.strip, in_bar));
+                    }
+                });
+            tx
+        });
+        let _ = carets.send(of);
     }
 
     fn look_changed(&mut self) {

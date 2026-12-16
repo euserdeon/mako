@@ -635,9 +635,16 @@ impl Strip {
 
 impl Strip {
     /// Something of the app's came over the bar, or moved there: the strip makes way for it.
-    pub fn make_way(&mut self, from: i32) {
+    pub fn make_way(&mut self, from: i32, ink: Option<Vec<u32>>) {
         self.tries = 0;
-        if self.over != Some(from) {
+        let mut other = self.over != Some(from);
+        if let (Some(shown), Some(ink)) = (&mut self.shown, ink)
+            && shown.reading.left_ink != ink
+        {
+            shown.reading.left_ink = ink;
+            other = true;
+        }
+        if other {
             self.over = Some(from);
             self.items = None;
             self.repaint();
