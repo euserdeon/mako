@@ -150,7 +150,7 @@ impl AnimKind {
             Self::GenieMinimize | Self::GenieRestore => Duration::from_millis(500),
             Self::ScaleOpen => Duration::from_millis(280),
             Self::ScaleClose => Duration::from_millis(200),
-            Self::ScaleMaximize | Self::ScaleUnmaximize => Duration::from_millis(300),
+            Self::ScaleMaximize | Self::ScaleUnmaximize => Duration::from_millis(280),
             // As long as a close, whose fade it mirrors.
             Self::ScaleActivate => Duration::from_millis(200),
         }
@@ -480,6 +480,16 @@ pub(crate) fn activate_start_rect(window: ScreenRect, maximized: bool) -> Screen
         window.width - 2 * side,
         (h * s0).round() as i32,
     )
+}
+
+/// Mirror of `scale_spring` in `shader.hlsl` (mode 4): critically-damped spring (`omega = 6.2`)
+/// normalized to `[0, 1]`.
+#[cfg(test)]
+fn scale_spring(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    const W: f32 = 6.2;
+    let norm = 1.0 - (1.0 + W) * (-W).exp();
+    (1.0 - (1.0 + W * p) * (-W * p).exp()) / norm
 }
 
 /// What shader mode 5 draws at `progress`: the window's rect (x, y, w, h) and its opacity.
@@ -2263,6 +2273,28 @@ mod tests {
             live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, false, false, Some(dragged)),
             LiveScaleTarget::Retire
         );
+    }
+
+    #[test]
+    fn scale_maximize_spring_launches_smoothly_without_overshoot_or_jumps() {
+        assert_eq!(scale_spring(0.0), 0.0);
+        assert!((scale_spring(1.0) - 1.0).abs() < 1e-6);
+        // Smooth initial acceleration (zero velocity at t=0, no abrupt ease-out slam).
+        assert!(scale_spring(0.10) < 0.20, "launch too abrupt: {}", scale_spring(0.10));
+        // Soft landing into final bounds.
+        assert!(scale_spring(0.90) > 0.98, "landing too abrupt: {}", scale_spring(0.90));
+
+        // Strictly monotonic with bounded step size at 60 Hz (~17 frames over 280 ms).
+        let frames = 17;
+        let mut prev = 0.0f32;
+        for i in 1..=frames {
+            let v = scale_spring(i as f32 / frames as f32);
+            let step = v - prev;
+            assert!(step > 0.0, "must advance monotonically at frame {i}");
+            assert!(v <= 1.0001, "must not overshoot monitor bounds: {v}");
+            assert!(step < 0.16, "frame step too harsh at frame {i}: {step}");
+            prev = v;
+        }
     }
 
     #[test]
