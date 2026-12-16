@@ -567,6 +567,9 @@ pub struct DockPreferences {
     /// A tap of the Windows key opens the launcher in place of Start.
     #[serde(default = "default_true")]
     pub launcher_key: bool,
+    /// Mako's own icons for the apps it has one for, in the Dock, the launcher and `Alt+Tab`.
+    #[serde(default = "default_true")]
+    pub app_icons: bool,
 }
 
 impl DockPreferences {
@@ -659,6 +662,7 @@ impl Default for DockPreferences {
             show_window_switcher: true,
             show_window_tiling: true,
             launcher_key: true,
+            app_icons: true,
         }
     }
 }

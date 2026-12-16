@@ -212,6 +212,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::DesktopDock,
+        control: Some(Control::ToggleAppIcons),
+        title: |t| t.app_icons,
+        extras: &[|t| t.dock, |t| t.launcher, |t| t.window_switcher],
+    },
+    IndexedItem {
+        page: Page::DesktopDock,
         control: Some(Control::ToggleAnimations),
         title: |t| t.window_animations,
         extras: &[|t| t.windows, |t| t.window_animations_hint],

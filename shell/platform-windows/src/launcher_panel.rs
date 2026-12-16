@@ -13,6 +13,7 @@
 //! - `deeds` is what the actions do and where they are, `tiles` draws them.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -132,6 +133,16 @@ type IconKey = (String, u32);
 
 /// The icons already read, kept so that the launcher opens complete the next time.
 static ICONS: LazyLock<Mutex<HashMap<IconKey, Arc<IconBitmap>>>> = LazyLock::new(Mutex::default);
+/// As of which of `app_icons::changes` those are.
+static ICONS_AS_OF: AtomicU32 = AtomicU32::new(0);
+
+/// Forgets the icons kept if apps have others since.
+fn drop_old_icons() {
+    let changes = crate::app_icons::changes();
+    if ICONS_AS_OF.swap(changes, Ordering::Relaxed) != changes {
+        ICONS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+}
 
 /// What the launcher opens with.
 pub struct LauncherOpening {
@@ -362,6 +373,7 @@ impl LauncherPanel {
         (calendar, runtime): (CalendarData, Runtime),
         now: (DateTime, u64),
     ) -> Self {
+        drop_old_icons();
         let scale = opening.dpi_scale.clamp(1.0, 2.5);
         let preferences = opening.preferences.sanitize();
         let mut choice = Choice::of(&preferences);

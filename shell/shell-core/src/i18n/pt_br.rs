@@ -575,6 +575,7 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     animate_opening: "Animar a abertura de aplicativos",
     show_indicators: "Mostrar indicadores de aplicativos abertos",
     show_recents: "Mostrar apps sugeridos e recentes no Dock",
+    app_icons: "Usar os ícones do Mako nos apps que ele conhece",
     windows: "Janelas",
     window_animations: "Animações de janela",
     window_animations_hint: "Transições aceleradas pela GPU enquanto o Mako Shell está aberto",

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **Icons of your own for apps:** `.icns` files (or `.png`) in `%APPDATA%\MakoShell\icons`, or in `icons` beside `mako-shell.exe`, are shown in the Dock, the launcher and `Alt+Tab` in place of the icons of the apps they are named after. `names.txt` beside them gives an app more names (`code = vscode`). *Settings → Desktop & Dock → Use Mako's icons for the apps it knows* turns them off.
 - **Window buttons on the left (beta):** *Settings → Desktop & Dock* can give other apps' windows macOS's traffic lights on the left, the same as Finder's. Off by default; any app can be left out, and turning it off puts everything back. Apps that run as administrator keep their own for now.
 - **Launcher (Windows key):**
   - One tap of the Windows key pours a drop of the Dock's own Liquid Glass out of it and opens it, in a single motion, into the launcher; the drop lets go of the Dock as it settles. Another tap, `Esc`, a click outside or a launch makes it flow back.

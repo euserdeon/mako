@@ -2705,6 +2705,10 @@ mod windows_app {
                     }
                 }
             }
+            if previous_dock.app_icons != appearance.dock.app_icons {
+                platform_windows::app_icons::show(appearance.dock.app_icons);
+                self.ensure_all_icons(true);
+            }
             let theme = dock_theme(appearance, self.os_dark);
             if let DockRole::Main(main) = &mut self.role {
                 // Alarm banners, the System HUD, and the Window Switcher dress as the Dock does.
@@ -5096,6 +5100,7 @@ mod windows_app {
         if let Some(mode) = cli.theme_override {
             appearance.glass.style = GlassMode::fixed(mode);
         }
+        platform_windows::app_icons::show(appearance.dock.app_icons);
         let theme_mode = appearance.glass_mode(os_dark);
         let theme = DockTheme::from_mode(theme_mode)
             .with_overrides(config.icon_size, config.max_magnification)

@@ -1157,6 +1157,7 @@ impl SettingsApp {
             Control::ToggleIndicators => {
                 appearance.dock.show_indicators = !appearance.dock.show_indicators;
             }
+            Control::ToggleAppIcons => appearance.dock.app_icons = !appearance.dock.app_icons,
             Control::ToggleRecents => {
                 appearance.dock.show_recents = !appearance.dock.show_recents;
             }

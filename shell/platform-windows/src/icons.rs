@@ -162,6 +162,10 @@ pub struct Win32IconProvider {
     next_gen: u64,
     in_flight: HashSet<String>,
     loader: Option<AsyncDockIconLoader>,
+    /// The apps whose icon is read again, shown as it was until then, and as of which of
+    /// `app_icons::changes`.
+    stale: HashSet<String>,
+    seen_changes: u32,
 }
 
 impl Default for Win32IconProvider {
@@ -177,6 +181,8 @@ impl Win32IconProvider {
             next_gen: 1,
             in_flight: HashSet::new(),
             loader: None,
+            stale: HashSet::new(),
+            seen_changes: crate::app_icons::changes(),
         }
     }
 
@@ -307,7 +313,24 @@ impl Win32IconProvider {
         desired_size: u32,
     ) -> String {
         let key = app_id.to_ascii_lowercase();
+        let changes = crate::app_icons::changes();
+        if self.seen_changes != changes {
+            self.seen_changes = changes;
+            self.stale = self.cache.keys().cloned().collect();
+        }
         if self.cache.contains_key(&key) {
+            if self.stale.remove(&key)
+                && !app_id.eq_ignore_ascii_case("mako-finder")
+                && let Some(loader) = &self.loader
+            {
+                loader.enqueue(IconJob {
+                    key: key.clone(),
+                    app_id: app_id.to_string(),
+                    exec_path: exec_path.to_string(),
+                    window,
+                    desired_size,
+                });
+            }
             return key;
         }
         if app_id.eq_ignore_ascii_case("mako-finder") {
@@ -391,6 +414,9 @@ fn extract_best_icon_standalone(
 ) -> IconBitmap {
     if app_id.eq_ignore_ascii_case("mako-finder") {
         return generate_mako_finder_icon(desired_size.max(96));
+    }
+    if let Some(bmp) = crate::app_icons::icon_of(exec_path, app_id, desired_size.max(128)) {
+        return bmp;
     }
     let packaged = exec_path.to_ascii_lowercase().contains("\\windowsapps\\");
     if packaged {
@@ -1365,6 +1391,14 @@ pub fn extract_path_icon_bitmap(path: &Path, is_dir: bool, size: u32) -> IconBit
         return downscale_area_premul(generate_mako_folder_icon(target.max(96)), target);
     }
     let path_str = path.to_string_lossy();
+    let is_app = path_str.starts_with("shell:")
+        || path_str.contains("://")
+        || path.extension().is_some_and(|end| {
+            ["exe", "lnk", "url", "appref-ms"].iter().any(|app| end.eq_ignore_ascii_case(app))
+        });
+    if is_app && let Some(bmp) = crate::app_icons::icon_of(&path_str, "", target) {
+        return bmp;
+    }
     let wide = to_wide_null(&path_str);
     if let Ok(factory) = unsafe {
         SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide.as_ptr()), None)

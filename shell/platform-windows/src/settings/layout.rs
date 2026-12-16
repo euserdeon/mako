@@ -247,6 +247,8 @@ pub(super) enum Control {
     ToggleIndicators,
     /// Desktop & Dock → `Show suggested and recent apps in Dock`.
     ToggleRecents,
+    /// Desktop & Dock: Mako's own icons for other apps.
+    ToggleAppIcons,
     Unavailable(Unavailable),
     /// `Position on screen`: Left, Bottom, or Right.
     DockPosition(DockPosition),
@@ -403,6 +405,7 @@ impl Control {
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
             Self::ToggleRecents => (dock.show_recents, false),
+            Self::ToggleAppIcons => (dock.app_icons, false),
             Self::Desktop(control) => return control.toggle_state(&appearance.desktop),
             Self::Unavailable(option) if option.is_switch() => (option.is_on(), true),
             _ => return None,
@@ -1155,6 +1158,7 @@ impl Layout {
                 (Control::ToggleLaunchBounce, t.animate_opening, ""),
                 (Control::ToggleIndicators, t.show_indicators, ""),
                 (Control::ToggleRecents, t.show_recents, ""),
+                (Control::ToggleAppIcons, t.app_icons, ""),
             ] {
                 add_toggle(control, label, subtitle, &mut y);
             }
@@ -2503,6 +2507,7 @@ mod tests {
                 Control::ToggleLaunchBounce,
                 Control::ToggleIndicators,
                 Control::ToggleRecents,
+                Control::ToggleAppIcons,
                 Control::ToggleAnimations,
                 Control::ToggleTopScale,
                 Control::ToggleSystemHud,

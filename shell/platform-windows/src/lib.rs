@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod alerts;
 #[cfg(windows)]
+pub mod app_icons;
+#[cfg(windows)]
 mod app_kit;
 #[cfg(windows)]
 pub mod app_window;

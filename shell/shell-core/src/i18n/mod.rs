@@ -302,6 +302,7 @@ catalog! {
         animate_opening,
         show_indicators,
         show_recents,
+        app_icons,
         windows,
         window_animations,
         window_animations_hint,

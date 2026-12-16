@@ -116,6 +116,9 @@ pub struct DockConfig {
     /// A tap of the Windows key opens the launcher in place of Start.
     #[serde(default = "default_true")]
     pub launcher_key: bool,
+    /// Mako's own icons for the apps it has one for.
+    #[serde(default = "default_true")]
+    pub app_icons: bool,
     /// `Settings → Launcher`: what it shows, in which order, and its look.
     #[serde(default)]
     pub launcher: LauncherPreferences,
@@ -238,6 +241,7 @@ impl DockConfig {
             show_window_switcher: true,
             show_window_tiling: true,
             launcher_key: true,
+            app_icons: true,
             launcher: LauncherPreferences::default(),
             window_buttons: WindowButtonsPreferences::default(),
             dynamic_wallpaper: false,
@@ -357,6 +361,7 @@ impl DockConfig {
                 show_window_switcher: self.show_window_switcher,
                 show_window_tiling: self.show_window_tiling,
                 launcher_key: self.launcher_key,
+                app_icons: self.app_icons,
             }
             .sanitize(),
             menu_bar: self.menu_bar,
@@ -388,6 +393,7 @@ impl DockConfig {
         self.show_window_switcher = dock.show_window_switcher;
         self.show_window_tiling = dock.show_window_tiling;
         self.launcher_key = dock.launcher_key;
+        self.app_icons = dock.app_icons;
         self.menu_bar = appearance.menu_bar;
         self.launcher = appearance.launcher.sanitize();
         self.window_buttons = appearance.window_buttons;
@@ -1352,6 +1358,7 @@ impl DockModel {
             show_window_switcher: true,
             show_window_tiling: true,
             launcher_key: true,
+            app_icons: true,
             launcher: LauncherPreferences::default(),
             window_buttons: WindowButtonsPreferences::default(),
             dynamic_wallpaper: false,
@@ -1387,6 +1394,7 @@ mod tests {
             show_window_switcher: false,
             show_window_tiling: false,
             launcher_key: false,
+            app_icons: false,
         };
         config.set_appearance(appearance, config.theme);
         let saved = DockConfig::from_json_str(&config.to_json_pretty().unwrap()).unwrap();
