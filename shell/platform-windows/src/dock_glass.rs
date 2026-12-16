@@ -7,10 +7,9 @@ use std::time::Instant;
 use shell_core::{AccentColor, DockPosition, DockTheme, IconBitmap, ScreenRect};
 use tidal_glass::math::{Spring1D, Spring2D, SpringParams, Vec2};
 use windows::Win32::Foundation::{E_FAIL, HWND};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+use windows::Win32::Graphics::Direct3D::Fxc::{
+    D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile, D3DCreateBlob,
 };
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile, D3DCreateBlob};
 use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
@@ -20,26 +19,29 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
     D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
     D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SAMPLER_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_BORDER, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
-    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE_ADDRESS_BORDER, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
 use windows::core::{Error, Interface, PCSTR, Result, s};
 
 use crate::dcomp::{DCompContext, DCompWindowSurface};
+use crate::dock_capture::{
+    CROP_SLOTS, CaptureBackend, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture,
+    SharedCrop, intersection,
+};
 use crate::glass_blur::{Backdrop, GlassBlur};
 use crate::glass_menu::gpu::GlassTile;
 use crate::launcher::docks::{Pouring, pouring_on};
-use crate::dock_capture::{
-    CROP_SLOTS, CaptureBackend, CaptureFrame, CapturePace, CaptureSource, CropLock, DockCapture, SharedCrop,
-    intersection,
-};
 use crate::probe_dwm_visual::{capture_log, set_excluded_from_live_preview};
 
 const MAX_CAPTURE_MARGIN: u32 = 24;
@@ -133,8 +135,13 @@ impl Constants {
     ) {
         let glass = theme.glass;
         let blur = theme.soft_dips() * scale;
-        self.geometry = [radius, 0.0, scale, theme.dock_bend() * scale];
-        self.optics = [glass.ior, glass.chromatic_dispersion, blur, theme.tint_level];
+        self.geometry = [radius, 1.0, scale, theme.dock_bend() * scale];
+        self.optics = [
+            glass.ior,
+            glass.chromatic_dispersion,
+            blur,
+            theme.tint_level,
+        ];
         self.lighting = [
             -0.60,
             -0.80,
@@ -160,16 +167,16 @@ impl Constants {
     fn join(&mut self, pouring: &Pouring, origin: [f32; 2]) {
         let shape = |tile: GlassTile| {
             let [x, y] = tile.center;
-            [x - origin[0], y - origin[1], tile.half_size[0], tile.half_size[1]]
+            [
+                x - origin[0],
+                y - origin[1],
+                tile.half_size[0],
+                tile.half_size[1],
+            ]
         };
         self.pour_body = shape(pouring.body);
         self.pour_neck = shape(pouring.neck);
-        self.pour_fx = [
-            pouring.body.radius,
-            pouring.neck.radius,
-            pouring.blend,
-            0.0,
-        ];
+        self.pour_fx = [pouring.body.radius, pouring.neck.radius, pouring.blend, 0.0];
     }
 }
 
@@ -360,7 +367,13 @@ static COMPILED: &[(&str, &str, &str, &[u8])] = include!(concat!(env!("OUT_DIR")
 /// The code of a shader, as it was compiled with the crate.
 fn compiled(name: PCSTR, entry: PCSTR, profile: PCSTR) -> Option<&'static [u8]> {
     // SAFETY: Every caller gives valid, static C strings.
-    let asked = unsafe { [name.to_string().ok()?, entry.to_string().ok()?, profile.to_string().ok()?] };
+    let asked = unsafe {
+        [
+            name.to_string().ok()?,
+            entry.to_string().ok()?,
+            profile.to_string().ok()?,
+        ]
+    };
     COMPILED
         .iter()
         .find(|(name, entry, profile, _)| asked == [*name, *entry, *profile])
@@ -379,7 +392,11 @@ pub(crate) fn compile_source(
         // SAFETY: The new blob is as long as the code copied into it.
         unsafe {
             let blob = D3DCreateBlob(code.len())?;
-            std::ptr::copy_nonoverlapping(code.as_ptr(), blob.GetBufferPointer().cast(), code.len());
+            std::ptr::copy_nonoverlapping(
+                code.as_ptr(),
+                blob.GetBufferPointer().cast(),
+                code.len(),
+            );
             return Ok(blob);
         }
     }
@@ -729,37 +746,32 @@ impl GpuForeground {
         self.drawn_icons.reserve(overlay.icons.len());
 
         for item in overlay.icons {
-            let view = item
-                .bitmap
-                .filter(|b| b.is_valid())
-                .and_then(|bmp| {
-                    let size = (bmp.width, bmp.height);
-                    let ptr = bmp.bgra_premul.as_ptr() as usize;
-                    let needs_upload = self.cache.get(&item.key).is_none_or(|entry| {
-                        entry.generation != item.generation
-                            || entry.size != size
-                            || entry.ptr != ptr
-                    });
-                    if needs_upload {
-                        let srv = Self::upload_icon(device, context, bmp).ok()?;
-                        self.cache.insert(
-                            item.key,
-                            CachedIconTexture {
-                                view: srv.clone(),
-                                size,
-                                ptr,
-                                generation: item.generation,
-                                last_frame: frame,
-                            },
-                        );
-                        Some(srv)
-                    } else if let Some(entry) = self.cache.get_mut(&item.key) {
-                        entry.last_frame = frame;
-                        Some(entry.view.clone())
-                    } else {
-                        None
-                    }
+            let view = item.bitmap.filter(|b| b.is_valid()).and_then(|bmp| {
+                let size = (bmp.width, bmp.height);
+                let ptr = bmp.bgra_premul.as_ptr() as usize;
+                let needs_upload = self.cache.get(&item.key).is_none_or(|entry| {
+                    entry.generation != item.generation || entry.size != size || entry.ptr != ptr
                 });
+                if needs_upload {
+                    let srv = Self::upload_icon(device, context, bmp).ok()?;
+                    self.cache.insert(
+                        item.key,
+                        CachedIconTexture {
+                            view: srv.clone(),
+                            size,
+                            ptr,
+                            generation: item.generation,
+                            last_frame: frame,
+                        },
+                    );
+                    Some(srv)
+                } else if let Some(entry) = self.cache.get_mut(&item.key) {
+                    entry.last_frame = frame;
+                    Some(entry.view.clone())
+                } else {
+                    None
+                }
+            });
             self.drawn_icons.push(DrawnIcon {
                 view,
                 rect: item.rect,
@@ -995,7 +1007,8 @@ impl GpuDockGlass {
                 // Automatic DXGI Desktop Duplication fallback requires WDA_EXCLUDEFROMCAPTURE
                 // to prevent a feedback loop.
                 // SAFETY: `hwnd` belongs to this process.
-                let set_ok = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok();
+                let set_ok =
+                    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok();
                 let mut aff = u32::MAX;
                 unsafe {
                     let _ = GetWindowDisplayAffinity(hwnd, &mut aff);
@@ -1074,8 +1087,7 @@ impl GpuDockGlass {
         }
         self.canvas = canvas;
         let scale = (w.min(h) / 60.0).clamp(0.75, 2.5);
-        let adaptive =
-            theme.mode.is_dynamic() && theme.tint_level > 0.0 && self.capture.is_some();
+        let adaptive = theme.mode.is_dynamic() && theme.tint_level > 0.0 && self.capture.is_some();
         if adaptive && self.luminance.is_none() {
             self.luminance = Some(LuminanceMeter::new(&self.device));
         }
@@ -1089,7 +1101,14 @@ impl GpuDockGlass {
             };
             capture.request(
                 // A wide blur reads further past the glass than its few taps do.
-                dock_capture_rect(canvas, [x, y, w, h], slid, scale, max_blur.max(self.frost.1), position),
+                dock_capture_rect(
+                    canvas,
+                    [x, y, w, h],
+                    slid,
+                    scale,
+                    max_blur.max(self.frost.1),
+                    position,
+                ),
                 (
                     size.0 + MAX_CAPTURE_MARGIN * 2,
                     size.1 + MAX_CAPTURE_MARGIN * 2,
@@ -1099,7 +1118,8 @@ impl GpuDockGlass {
 
         self.constants.pill = [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5];
         self.constants.hover = self.hover.uniform(self.constants.pill);
-        self.constants.wear(theme, radius, scale, adaptive, position);
+        self.constants
+            .wear(theme, radius, scale, adaptive, position);
         self.foreground
             .update_scene(&self.device, &self.context, overlay);
         self.present_latest(false)
@@ -1165,7 +1185,10 @@ impl GpuDockGlass {
     /// How much of what is behind is drawn blurred, and how far that blur reaches.
     fn blurred(&self) -> (f32, f32) {
         let (own, deviation) = self.frost;
-        (own.max(self.pouring.blurred), deviation.max(self.pouring.blur))
+        (
+            own.max(self.pouring.blurred),
+            deviation.max(self.pouring.blur),
+        )
     }
 
     pub(crate) fn needs_animation(&self) -> bool {
@@ -1277,7 +1300,11 @@ impl GpuDockGlass {
             let backdrop = Backdrop {
                 view: &crop.view,
                 size,
-                used: if frame.rotation % 2 == 1 { (used.1, used.0) } else { used },
+                used: if frame.rotation % 2 == 1 {
+                    (used.1, used.0)
+                } else {
+                    used
+                },
                 turn: frame.serial as u32,
             };
             let [across, down] = blur.scale();
@@ -1334,7 +1361,12 @@ impl GpuDockGlass {
             self.context.PSSetShader(&self.program.pixel, None);
             self.context.PSSetShaderResources(
                 0,
-                Some(&[desktop.map(|(_, crop)| crop.view.clone()), None, measured, blurred]),
+                Some(&[
+                    desktop.map(|(_, crop)| crop.view.clone()),
+                    None,
+                    measured,
+                    blurred,
+                ]),
             );
             self.context.Draw(3, 0);
             self.context
@@ -1365,7 +1397,13 @@ pub(crate) fn dock_in_picture(
         sampling: [1.0 / across, 1.0 / down, 0.0, 1.0],
         ..Constants::default()
     };
-    constants.wear(theme, dock.corner_radius, scale, false, DockPosition::Bottom);
+    constants.wear(
+        theme,
+        dock.corner_radius,
+        scale,
+        false,
+        DockPosition::Bottom,
+    );
     constants.join(pouring, [0.0, 0.0]);
     let much = theme.frost().max(pouring.blurred);
     let deviation = (theme.frost_dips() * scale).max(pouring.blur);
@@ -1382,9 +1420,7 @@ pub(crate) fn dock_in_picture(
 
 #[cfg(test)]
 mod tests {
-    use shell_core::{
-        Appearance, GlassMode, GlassParameter, GlassPreset,
-    };
+    use shell_core::{Appearance, GlassMode, GlassParameter, GlassPreset};
 
     use super::*;
     use crate::glass_menu::gpu::tests::HeadlessMenuGpu;
@@ -1402,23 +1438,43 @@ mod tests {
             (s!("dock_glass.hlsl"), s!("dock_quad_vertex"), s!("vs_4_0")),
             (s!("dock_glass.hlsl"), s!("dock_quad_pixel"), s!("ps_4_0")),
             (s!("dock_glass.hlsl"), s!("capture_changed"), s!("ps_4_0")),
-            (s!("menu_bar_glass.hlsl"), s!("menubar_vertex"), s!("vs_4_0")),
+            (
+                s!("menu_bar_glass.hlsl"),
+                s!("menubar_vertex"),
+                s!("vs_4_0"),
+            ),
             (s!("menu_bar_glass.hlsl"), s!("menubar_pixel"), s!("ps_4_0")),
-            (s!("menu_bar_glass.hlsl"), s!("menubar_luma_sample"), s!("ps_4_0")),
+            (
+                s!("menu_bar_glass.hlsl"),
+                s!("menubar_luma_sample"),
+                s!("ps_4_0"),
+            ),
             (s!("win_anim.hlsl"), s!("backdrop_vs"), s!("vs_4_0")),
             (s!("win_anim.hlsl"), s!("backdrop_ps"), s!("ps_4_0")),
             (s!("win_anim.hlsl"), s!("mesh_vs"), s!("vs_4_0")),
             (s!("win_anim.hlsl"), s!("mesh_ps"), s!("ps_4_0")),
             (s!("glass_blur.hlsl"), s!("blur"), s!("ps_4_0")),
             (s!("glass_ink.hlsl"), s!("behind"), s!("ps_4_0")),
-            (s!("wallpaper_composite.hlsl"), s!("composite_vs"), s!("vs_4_0")),
-            (s!("wallpaper_composite.hlsl"), s!("composite_ps"), s!("ps_4_0")),
+            (
+                s!("wallpaper_composite.hlsl"),
+                s!("composite_vs"),
+                s!("vs_4_0"),
+            ),
+            (
+                s!("wallpaper_composite.hlsl"),
+                s!("composite_ps"),
+                s!("ps_4_0"),
+            ),
         ] {
             // With no source to fall back on, only what is compiled already is there.
             let blob = compile_source("", name, entry, profile).expect("compiled with the crate");
             assert_eq!(&blob_bytes(&blob)[..4], b"DXBC");
         }
-        assert!(started.elapsed().as_millis() < 500, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// What macOS 27's Dock makes of what is behind it, measured on captures of its whole screen in
@@ -1426,7 +1482,9 @@ mod tests {
     /// the same for its edge: a line of light above and below, a dark one at the sides, no shadow.
     #[test]
     fn the_dock_is_as_light_as_the_macs() {
-        let Ok(gpu) = HeadlessMenuGpu::new() else { return };
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
         let size = (400u32, 160u32);
         let now = [60.0, 50.0, 280.0, 60.0];
         let dock = crate::launcher::docks::DockGlass {
@@ -1437,8 +1495,19 @@ mod tests {
         };
         let shade = |luma: f32| ((luma * 255.0).round() as u32 * 0x01_0101) | 0xFF00_0000;
         for (theme, measured) in [
-            (DockTheme::light(), [(0.19, 0.30), (0.195, 0.302), (0.66, 0.64), (1.0, 0.898)]),
-            (DockTheme::dark(), [(0.206, 0.222), (0.206, 0.216), (0.556, 0.456), (0.556, 0.457)]),
+            (
+                DockTheme::light(),
+                [(0.19, 0.30), (0.195, 0.302), (0.66, 0.64), (1.0, 0.898)],
+            ),
+            (
+                DockTheme::dark(),
+                [
+                    (0.206, 0.222),
+                    (0.206, 0.216),
+                    (0.556, 0.456),
+                    (0.556, 0.457),
+                ],
+            ),
         ] {
             for (behind, through) in measured {
                 let desktop = vec![shade(behind); (size.0 * size.1) as usize];
@@ -1451,14 +1520,29 @@ mod tests {
                 };
                 let pane = at(200, 80);
                 let told = format!("{:?} over {behind}", theme.mode);
-                assert!((pane - through).abs() < 0.02, "{told}: {pane}, the Mac's {through}");
+                assert!(
+                    (pane - through).abs() < 0.02,
+                    "{told}: {pane}, the Mac's {through}"
+                );
                 let (above, below) = (at(200, 50), at(200, 109));
-                assert!((above - below).abs() < 0.02 && above > pane + 0.06, "{told}: {above} {below} {pane}");
+                assert!(
+                    (above - below).abs() < 0.02 && above > pane + 0.06,
+                    "{told}: {above} {below} {pane}"
+                );
                 let (beside, inside) = (at(59, 80), at(61, 80));
-                assert!(beside < behind * 0.85, "{told}: no dark line beside it ({beside})");
-                assert!((inside - pane).abs() < 0.03, "{told}: light at its side ({inside})");
+                assert!(
+                    beside < behind * 0.85,
+                    "{told}: no dark line beside it ({beside})"
+                );
+                assert!(
+                    (inside - pane).abs() < 0.03,
+                    "{told}: light at its side ({inside})"
+                );
                 for (x, y) in [(200, 46), (200, 113), (54, 80)] {
-                    assert!((at(x, y) - behind).abs() < 0.01, "{told}: a shadow at {x},{y}");
+                    assert!(
+                        (at(x, y) - behind).abs() < 0.01,
+                        "{told}: a shadow at {x},{y}"
+                    );
                 }
             }
         }
@@ -1477,11 +1561,25 @@ mod tests {
         let expanded = [10.0, 88.0, 560.0, 66.0];
         let scale = 1.1;
         let blur = 1.20 * scale;
-        let region = dock_capture_rect(canvas, resting, (0.0, 0.0), scale, blur, DockPosition::Bottom);
+        let region = dock_capture_rect(
+            canvas,
+            resting,
+            (0.0, 0.0),
+            scale,
+            blur,
+            DockPosition::Bottom,
+        );
 
         assert_eq!(
             region,
-            dock_capture_rect(canvas, expanded, (0.0, 0.0), scale, blur, DockPosition::Bottom)
+            dock_capture_rect(
+                canvas,
+                expanded,
+                (0.0, 0.0),
+                scale,
+                blur,
+                DockPosition::Bottom
+            )
         );
         assert!(region.x < canvas.x && region.right() > canvas.right());
         assert!(region.y < canvas.y + 88 && region.bottom() > canvas.y + 154);
@@ -1536,7 +1634,12 @@ mod tests {
     }
 
     /// A Dock of `theme` on a desktop, as pixels: 800 x 110, the glass from 20 to 80 down.
-    fn dock_over(gpu: &HeadlessMenuGpu, program: &Program, theme: &DockTheme, desktop: &[u32]) -> Vec<u32> {
+    fn dock_over(
+        gpu: &HeadlessMenuGpu,
+        program: &Program,
+        theme: &DockTheme,
+        desktop: &[u32],
+    ) -> Vec<u32> {
         let (w, h) = (800u32, 110u32);
         let mut constants = Constants {
             pill: [400.0, 50.0, 380.0, 30.0],
@@ -1573,12 +1676,25 @@ mod tests {
     /// Where the glass bends what is behind it most, it is as blurred as in the middle.
     #[test]
     fn the_blur_reaches_the_edge_of_the_glass() {
-        let Ok(gpu) = HeadlessMenuGpu::new() else { return };
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
         let program = Program::new(gpu.device()).expect("the Dock's shaders");
         let stripes: Vec<u32> = (0..110u32)
-            .flat_map(|y| (0..800).map(move |_| if y / 3 % 2 == 0 { 0xFF00_0000 } else { 0xFFFF_FFFF }))
+            .flat_map(|y| {
+                (0..800).map(move |_| {
+                    if y / 3 % 2 == 0 {
+                        0xFF00_0000
+                    } else {
+                        0xFFFF_FFFF
+                    }
+                })
+            })
             .collect();
-        for mode in [shell_core::DockThemeMode::Light, shell_core::DockThemeMode::Dark] {
+        for mode in [
+            shell_core::DockThemeMode::Light,
+            shell_core::DockThemeMode::Dark,
+        ] {
             for bevel in [10.0, 24.0] {
                 let glass = shell_core::GlassProfile {
                     blur_radius: Some(2.33),
@@ -1617,7 +1733,10 @@ mod tests {
     /// The Settings > Appearance choices and the glass they give.
     fn every_choice() -> Vec<(String, Appearance)> {
         let mut all = Vec::new();
-        for (look, style) in [("Light", GlassMode::LightGlass), ("Dark", GlassMode::DarkGlass)] {
+        for (look, style) in [
+            ("Light", GlassMode::LightGlass),
+            ("Dark", GlassMode::DarkGlass),
+        ] {
             let mut add = |name: String, change: &dyn Fn(&mut Appearance)| {
                 let mut appearance = Appearance::default();
                 appearance.glass.style = style;
@@ -1628,15 +1747,23 @@ mod tests {
             for mode in GlassMode::ALL {
                 add(format!("style {mode:?}"), &|a| a.glass.style = mode);
             }
-            add("colour Blue".into(), &|a| a.glass.tint_color = AccentColor::Blue);
-            add("colour Pink".into(), &|a| a.glass.tint_color = AccentColor::Pink);
+            add("colour Blue".into(), &|a| {
+                a.glass.tint_color = AccentColor::Blue
+            });
+            add("colour Pink".into(), &|a| {
+                a.glass.tint_color = AccentColor::Pink
+            });
             for preset in GlassPreset::ALL {
-                add(format!("preset {preset:?}"), &|a| a.glass = preset.apply(a.glass));
+                add(format!("preset {preset:?}"), &|a| {
+                    a.glass = preset.apply(a.glass)
+                });
             }
             for parameter in GlassParameter::ALL {
                 // Each is kept within its own limits.
                 for (end, value) in [("low", -1.0e3), ("high", 1.0e3)] {
-                    add(format!("{parameter:?} {end}"), &|a| parameter.set_value(&mut a.glass, value));
+                    add(format!("{parameter:?} {end}"), &|a| {
+                        parameter.set_value(&mut a.glass, value)
+                    });
                 }
             }
         }
@@ -1662,13 +1789,20 @@ mod tests {
     /// changes the Dock's glass to see, in light and in dark.
     #[test]
     fn every_glass_slider_shows_on_the_dock() {
-        let Ok(gpu) = HeadlessMenuGpu::new() else { return };
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
         let program = Program::new(gpu.device()).expect("the Dock's shaders");
         let desktop = busy_desktop();
         let all = every_choice();
         let look = |name: &str| {
             let (_, appearance) = all.iter().find(|(own, _)| own == name).expect(name);
-            dock_over(&gpu, &program, &DockTheme::from_appearance(*appearance, false), &desktop)
+            dock_over(
+                &gpu,
+                &program,
+                &DockTheme::from_appearance(*appearance, false),
+                &desktop,
+            )
         };
         let mut weak = Vec::new();
         for look_of in ["Light", "Dark"] {
@@ -1683,7 +1817,13 @@ mod tests {
                 }
             }
             let own = look(&format!("{look_of} default"));
-            for name in ["colour Blue", "colour Pink", "preset Crystal", "preset Frosted", "preset WetIce"] {
+            for name in [
+                "colour Blue",
+                "colour Pink",
+                "preset Crystal",
+                "preset Frosted",
+                "preset WetIce",
+            ] {
                 let by = apart(&own, &look(&format!("{look_of} {name}")));
                 eprintln!("{look_of} {name}: {by:.2}");
                 if by < 0.45 {
@@ -1698,7 +1838,9 @@ mod tests {
     #[test]
     #[ignore = "writes a PNG snapshot for manual review"]
     fn dock_choices_snapshot() {
-        let Some(dir) = std::env::var_os("MAKO_DOCK_SNAPSHOT_DIR") else { return };
+        let Some(dir) = std::env::var_os("MAKO_DOCK_SNAPSHOT_DIR") else {
+            return;
+        };
         let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
         let program = Program::new(gpu.device()).expect("the Dock's shaders");
         let desktop = busy_desktop();
@@ -1797,6 +1939,40 @@ mod tests {
         assert!(
             per_frame_ms < 4.0,
             "120-frame GPU foreground magnification averaged {per_frame_ms:.3} ms/frame (must easily clear 8.33 ms @ 120 Hz)"
+        );
+    }
+
+    #[test]
+    fn dock_pill_corners_use_continuous_squircle_curve() {
+        let Ok(gpu) = HeadlessMenuGpu::new() else {
+            return;
+        };
+        let program = Program::new(gpu.device()).expect("the Dock's shaders");
+        let (w, h) = (320u32, 110u32);
+        let desktop = vec![0xFF_304050; (w * h) as usize];
+        let none = vec![0u32; (w * h) as usize];
+        let theme = DockTheme::from_mode(shell_core::DockThemeMode::Dark);
+        let radius = 18.0_f32;
+        let mut constants = Constants {
+            pill: [160.0, 55.0, 120.0, 30.0],
+            crop: [0.0, 0.0, w as f32, h as f32],
+            sampling: [1.0 / w as f32, 1.0 / h as f32, 0.0, 1.0],
+            ..Constants::default()
+        };
+        constants.wear(&theme, radius, 1.0, false, DockPosition::Bottom);
+        assert_eq!(constants.geometry[1], 1.0, "squircle strength enabled");
+
+        let glass = gpu
+            .render_with(&program, (w, h), &desktop, &none, None, |_| constants)
+            .expect("the Dock's glass");
+        // Point just outside a circular r=18 corner at 45° lies inside the continuous squircle.
+        let circ_inset = radius * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        let x = (160.0 - 120.0 + circ_inset - 0.6).floor() as usize;
+        let y = (55.0 - 30.0 + circ_inset - 0.6).floor() as usize;
+        let alpha = glass[y * w as usize + x] >> 24;
+        assert!(
+            alpha > 200,
+            "expected continuous squircle corner coverage at ({x}, {y}), got alpha={alpha}"
         );
     }
 }
