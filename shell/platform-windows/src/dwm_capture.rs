@@ -794,6 +794,20 @@ pub(crate) fn exclusion_list(
     list
 }
 
+/// Whether `wallpaper_tex` has finished loading for `bounds` and is safe to composite into a
+/// full-screen or work-area GPU snapshot (`CaptureSource::snapshot_rect`).
+const fn snapshot_wallpaper_ready(ready_for: Option<ScreenRect>, bounds: ScreenRect) -> bool {
+    match ready_for {
+        Some(loaded) => {
+            loaded.x == bounds.x
+                && loaded.y == bounds.y
+                && loaded.width == bounds.width
+                && loaded.height == bounds.height
+        }
+        None => false,
+    }
+}
+
 /// How long the overlay's last frame may stay over the crops after its feed ended.
 const FEED_LINGER_MAX: Duration = Duration::from_millis(300);
 
@@ -1327,6 +1341,7 @@ pub(crate) fn dwm_capture_loop(
     let mut active_refresh_epoch: u64 = 0;
     let mut active_wallpaper_epoch: u64 = 0;
     let mut active_wallpaper_bounds: Option<ScreenRect> = None;
+    let mut wallpaper_ready_for: Option<ScreenRect> = None;
     let mut last_refresh_at: Option<Instant> = None;
     let mut last_desktop: Option<CachedDesktop> = None;
     let mut lanes: [CropLane; MAX_CAPTURE_CLIENTS] = std::array::from_fn(|_| CropLane::default());
@@ -1515,6 +1530,9 @@ pub(crate) fn dwm_capture_loop(
             if active_wallpaper_bounds != Some(bounds) || wallpaper_epoch != active_wallpaper_epoch
             {
                 let debounce = active_wallpaper_bounds == Some(bounds);
+                if active_wallpaper_bounds != Some(bounds) {
+                    wallpaper_ready_for = None;
+                }
                 active_wallpaper_bounds = Some(bounds);
                 active_wallpaper_epoch = wallpaper_epoch;
                 wallpaper_loader.request(bounds, wallpaper_epoch, debounce);
@@ -1669,6 +1687,7 @@ pub(crate) fn dwm_capture_loop(
                 create_immutable_bgra_srv(&device, loaded.width, loaded.height, &loaded.pixels_bgra)
         {
             wallpaper_tex = next_wp;
+            wallpaper_ready_for = Some(loaded.bounds);
             wallpaper_changed = true;
         }
 
@@ -1742,7 +1761,13 @@ pub(crate) fn dwm_capture_loop(
                     .map(|(session, cached)| (session.bounds, cached.srv.clone()))
             });
             let result = source_frame.and_then(|(bounds, desktop_srv)| {
-                if snap.rect.is_empty() || intersection(snap.rect, bounds) != snap.rect {
+                // Never composite a full-work-area animation cover over the initial 1x1 solid
+                // placeholder or another monitor's wallpaper; returning `None` lets the caller
+                // fall back to a live desktop snapshot until this monitor's wallpaper finishes.
+                if !snapshot_wallpaper_ready(wallpaper_ready_for, bounds)
+                    || snap.rect.is_empty()
+                    || intersection(snap.rect, bounds) != snap.rect
+                {
                     return None;
                 }
                 let size = (snap.rect.width as u32, snap.rect.height as u32);
@@ -3098,6 +3123,15 @@ mod tests {
                 ((px >> 24) & 0xFF) as u8,
             )
         }
+    }
+
+    #[test]
+    fn gpu_snapshot_requires_decoded_wallpaper_for_matching_monitor() {
+        let mon_a = ScreenRect::new(0, 0, 1920, 1080);
+        let mon_b = ScreenRect::new(1920, 0, 1920, 1080);
+        assert!(!snapshot_wallpaper_ready(None, mon_a));
+        assert!(!snapshot_wallpaper_ready(Some(mon_b), mon_a));
+        assert!(snapshot_wallpaper_ready(Some(mon_a), mon_a));
     }
 
     #[test]
