@@ -8,7 +8,10 @@
 use std::collections::HashMap;
 
 use crate::policy::should_show_in_dock;
-use crate::window::{WindowId, WindowInfo, display_name_from_exe, normalize_app_id};
+use crate::window::{
+    WindowId, WindowInfo, app_windows_all_minimized, app_windows_focused, display_name_from_exe,
+    normalize_app_id, order_app_window_ids, primary_app_window,
+};
 
 /// One application entry shown inside the Liquid Glass `Alt+Tab` switcher capsule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +55,6 @@ impl MruWindowOrder {
         shell_pid: u32,
     ) -> Vec<SwitcherAppEntry> {
         let mut grouped: HashMap<String, Vec<&WindowInfo>> = HashMap::new();
-        let mut focused_app: Option<String> = None;
 
         for win in windows {
             if !should_show_in_dock(win, shell_pid) {
@@ -63,11 +65,13 @@ impl MruWindowOrder {
             } else {
                 normalize_app_id(&win.exe_path, &win.title)
             };
-            if win.is_focused {
-                focused_app = Some(key.clone());
-            }
             grouped.entry(key).or_default().push(win);
         }
+
+        let focused_app = grouped
+            .iter()
+            .find(|(_, wins)| app_windows_focused(wins))
+            .map(|(key, _)| key.clone());
 
         // Prune closed applications while preserving existing MRU order for surviving apps.
         self.order.retain(|id| grouped.contains_key(id));
@@ -89,7 +93,7 @@ impl MruWindowOrder {
             .iter()
             .filter(|(k, _)| !self.order.iter().any(|existing| existing == *k))
             .map(|(k, wins)| {
-                let all_min = wins.iter().all(|w| w.is_minimized);
+                let all_min = app_windows_all_minimized(wins);
                 (all_min, k.clone())
             })
             .collect();
@@ -103,16 +107,10 @@ impl MruWindowOrder {
             let Some(wins) = grouped.remove(key) else {
                 continue;
             };
-            let first = wins[0];
-            let primary = wins
-                .iter()
-                .find(|w| w.is_focused)
-                .or_else(|| wins.iter().find(|w| !w.is_minimized))
-                .copied()
-                .unwrap_or(first);
-            let is_focused = wins.iter().any(|w| w.is_focused);
-            let is_minimized = wins.iter().all(|w| w.is_minimized);
-            let window_ids = wins.iter().map(|w| w.id).collect();
+            let primary = primary_app_window(&wins).unwrap_or(wins[0]);
+            let is_focused = app_windows_focused(&wins);
+            let is_minimized = app_windows_all_minimized(&wins);
+            let window_ids = order_app_window_ids(&wins);
             entries.push(SwitcherAppEntry {
                 app_id: key.clone(),
                 display_name: display_name_from_exe(&primary.exe_path, &primary.title),
@@ -995,5 +993,45 @@ mod tests {
             sw.step(FRAME);
         }
         assert_eq!(sw.drop_slots(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn switcher_selects_minimized_main_window_instead_of_topmost_pip_overlay() {
+        let mut mru = MruWindowOrder::new();
+
+        // VS Code is focused, Chrome has a visible topmost PiP + a minimized main window.
+        let code = mk_win(1, "code", true, false);
+        let mut chrome_pip = mk_win(10, "chrome", false, false);
+        chrome_pip.title = "Picture in picture".into();
+        chrome_pip.is_topmost = true;
+        let chrome_main = mk_win(11, "chrome", false, true);
+
+        let entries = mru.sync_and_build(&[chrome_pip.clone(), code.clone(), chrome_main.clone()], 999);
+        assert_eq!(entries[0].app_id, "code");
+        assert_eq!(entries[1].app_id, "chrome");
+        assert_eq!(entries[1].primary_window, WindowId(11));
+        assert!(entries[1].is_minimized);
+        assert!(!entries[1].is_focused);
+        assert_eq!(entries[1].windows, vec![WindowId(11), WindowId(10)]);
+
+        // Focusing the PiP window does not promote Chrome over VS Code or mark it as open.
+        let mut code_unfocused = code;
+        code_unfocused.is_focused = false;
+        let mut pip_focused = chrome_pip;
+        pip_focused.is_focused = true;
+
+        let after_pip_click = mru.sync_and_build(&[pip_focused, code_unfocused, chrome_main], 999);
+        assert_eq!(after_pip_click[0].app_id, "code");
+        assert_eq!(after_pip_click[1].app_id, "chrome");
+        assert_eq!(after_pip_click[1].primary_window, WindowId(11));
+        assert!(after_pip_click[1].is_minimized);
+        assert!(!after_pip_click[1].is_focused);
+
+        // Alt+Tab selects Chrome (index 1) and commits its minimized main window (11).
+        let mut sw = WindowSwitcherState::new();
+        assert!(sw.open(after_pip_click, false));
+        let chosen = sw.commit().expect("selects Chrome");
+        assert_eq!(chosen.app_id, "chrome");
+        assert_eq!(chosen.primary_window, WindowId(11));
     }
 }

@@ -24,7 +24,7 @@ fn buried(above: impl IntoIterator<Item = bool>) -> bool {
     above.into_iter().any(|topmost| !topmost)
 }
 
-fn is_topmost(hwnd: HWND) -> bool {
+pub(crate) fn is_topmost(hwnd: HWND) -> bool {
     // SAFETY: Plain read.
     unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
