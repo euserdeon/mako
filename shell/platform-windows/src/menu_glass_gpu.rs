@@ -470,7 +470,8 @@ impl MenuMaterial {
                 CardPlace::GoingScrolled => 4.0,
             };
             let radius = card.radius.min(half[0]).min(half[1]);
-            self.card_fx[i] = [radius, card.lift.clamp(0.0, 1.0), turns, face.dyed[i].clamp(0.0, 1.0)];
+            // Below none it is let into the glass instead of lying on it.
+            self.card_fx[i] = [radius, card.lift.clamp(-1.0, 1.0), turns, face.dyed[i].clamp(0.0, 1.0)];
         }
         self
     }

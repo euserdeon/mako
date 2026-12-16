@@ -1338,8 +1338,10 @@ impl LauncherPanel {
             .collect();
         let bar = [Some(self.plan.field), self.plan.tab_bar, Some(self.plan.account), self.plan.power];
         all.extend(bar.into_iter().flatten().map(|r| {
+            // The field is let into the glass: one writes in it. The others lie on it.
+            let lift = if r == self.plan.field { -1.0 } else { 0.0 };
             let r = self.px(r);
-            piece(r, r.h * 0.5, CardPlace::Still)
+            Raised { lift, ..piece(r, r.h * 0.5, CardPlace::Still) }
         }));
         if self.searching() {
             return all;

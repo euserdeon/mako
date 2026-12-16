@@ -318,6 +318,15 @@ float3 edge_light(float3 color, float2 normal, float depth, float much, float ar
     return lerp(color, lit, saturate((lip + spill) * much));
 }
 
+// The light on the edge of a piece of glass lying on the launcher's: brightest along its top, a faint
+// answer along its foot, next to none at its sides. On one `sunken` into the glass, as the search
+// field is, it is the other way round.
+float3 piece_light(float3 color, float2 normal, float depth, float much, float sunken) {
+    float above = saturate(0.5 - normal.y * 4.0);
+    float toward = lerp(above, 1.0 - above, sunken);
+    return edge_light(color, normal, depth, much * lerp(0.45, 1.25, toward), 0.10);
+}
+
 // The fine dark line along a pane, `d` DIPs out from it: on the Dock only at its sides, where no
 // light falls, and all along a menu (`around`).
 float contact(float2 normal, float d, float around) {
@@ -777,7 +786,7 @@ float4 launcher_pixel(float2 p) {
             float2 n;
             float cd = rounded_distance(r, card.zw, fx.x, false, n);
             float in_it = saturate(0.5 - cd) * here;
-            float far = saturate((cd - n.y * 2.5 * dpi) / (12.0 * dpi));
+            float far = saturate((cd - n.y * 3.5 * dpi) / (13.0 * dpi));
             cast = max(cast, (1.0 - far) * (1.0 - far) * here * (0.7 + 0.6 * fx.y));
             if (in_it > 0.0 && in_it >= raised) {
                 raised = in_it;
@@ -809,12 +818,14 @@ float4 launcher_pixel(float2 p) {
         raised_smear += lens_n * bevel_smear(lens_edge, travel, 12.0) * lens;
     }
     float tab = 0.0;
+    float tab_cast = 0.0;
     float tab_depth = 0.0;
     float tab_down = 0.0;
     float2 tab_n = float2(0.0, -1.0);
     float2 tab_lo = min(drop_lead.xy - drop_lead.zw, drop_tail.xy - drop_tail.zw) - 2.0;
     float2 tab_hi = max(drop_lead.xy + drop_lead.zw, drop_tail.xy + drop_tail.zw) + 2.0;
-    if (drop_neck.w > 0.001 && all(still >= tab_lo) && all(still <= tab_hi)) {
+    float tab_reach = 10.0 * dpi;
+    if (drop_neck.w > 0.001 && all(still >= tab_lo - tab_reach) && all(still <= tab_hi + tab_reach)) {
         float td = drop_distance(still);
         float2 e = float2(1.0, 0.0);
         float2 g = float2(
@@ -826,6 +837,8 @@ float4 launcher_pixel(float2 p) {
             td /= max(slope, 1.0);
         }
         tab = drop_neck.w * shown * saturate(0.5 - td);
+        float far = saturate((td - tab_n.y * 2.0 * dpi) / (8.0 * dpi));
+        tab_cast = drop_neck.w * shown * (1.0 - far) * (1.0 - far);
         tab_depth = max(-td, 0.0) / dpi;
         tab_down = saturate((still.y - tab_lo.y) / max(tab_hi.y - tab_lo.y, 1.0));
         float tab_edge = saturate(1.0 - tab_depth / 12.0);
@@ -877,7 +890,8 @@ float4 launcher_pixel(float2 p) {
         glass.rgb += fringe * abs(side) * glass.a
             * (side > 0.0 ? float3(-0.03, 0.01, 0.10) : float3(0.09, 0.01, -0.04));
 
-        // Its pieces are told from it by how light they are: they cast no shadow on it.
+        // Its pieces lie a little above it: a soft shadow, no heavier than it takes to see that.
+        glass.rgb *= 1.0 - lerp(0.10, 0.24, light_text) * cast * (1.0 - raised);
         float dyed = raised * raised_dyed;
         if (dyed > 0.0) {
             float light_there = sampling.w > 0.0 ? light_around(p) : 0.5;
@@ -885,19 +899,26 @@ float4 launcher_pixel(float2 p) {
                 raised_n, raised_down, dyed) * glass.a;
         }
         if (raised > 0.0) {
+            float sunken = saturate(-raised_lift);
             float fill = lerp(0.36, 0.13, light_text) * (1.0 - 0.75 * raised_dyed);
-            fill = lerp(fill, lerp(0.58, 0.34, light_text) * (1.12 - 0.26 * raised_down), raised_lift);
+            fill *= lerp(1.30 - 0.60 * raised_down, 1.05, sunken);
+            fill = lerp(fill, lerp(0.58, 0.34, light_text) * (1.12 - 0.26 * raised_down), saturate(raised_lift));
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * fill);
-            glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), raised_n,
-                raised_depth, 0.85 * dock_light.x, 0.40) * glass.a, raised);
+            // The panel's own shadow falls into what is sunken, from above.
+            float shade = sunken * saturate(-raised_n.y) * exp(-raised_depth / 3.2);
+            glass.rgb *= 1.0 - raised * shade * lerp(0.13, 0.26, light_text);
+            glass.rgb = lerp(glass.rgb, piece_light(glass.rgb / max(glass.a, 0.001), raised_n,
+                raised_depth, dock_light.x, sunken) * glass.a, raised);
             float rim = saturate(1.0 - raised_depth / 1.4) * light * 0.35;
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * saturate(rim));
         }
+        glass.rgb *= 1.0 - lerp(0.12, 0.28, light_text) * tab_cast * raised * (1.0 - tab);
         if (tab > 0.0) {
-            float fill = lerp(0.72, 0.24, light_text);
+            // A lens sliding in the bar: clear, and bright along its top from within.
+            float fill = lerp(0.48, 0.19, light_text) * (1.35 - 0.70 * tab_down);
             glass.rgb = lerp(glass.rgb, glass.aaa, tab * fill);
-            glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), tab_n,
-                tab_depth, 0.85 * dock_light.x, 0.12) * glass.a, tab);
+            glass.rgb = lerp(glass.rgb, piece_light(glass.rgb / max(glass.a, 0.001), tab_n,
+                tab_depth, 1.15 * dock_light.x, 0.0) * glass.a, tab);
         }
         if (lens > 0.0) {
             float down = saturate((p.y - fuse_lens.y) / max(fuse_lens.w * 2.0, 1.0) + 0.5);
