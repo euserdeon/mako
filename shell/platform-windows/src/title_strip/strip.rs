@@ -84,6 +84,9 @@ pub(super) enum Aside {
     /// The app moves a tab: its tabs are seen where it has them, between the lights and what
     /// covers its own buttons.
     Tabs,
+    /// A menu of the app's bar is open: all of the bar is seen where the app has it, but for its
+    /// own buttons.
+    Menu,
     All,
 }
 
@@ -286,7 +289,7 @@ impl Strip {
             Room::Whole => buttons,
         };
         let solid = (cut + self.shift).min(width);
-        let (covered, solid) = if self.aside == Aside::Tabs {
+        let (covered, solid) = if matches!(self.aside, Aside::Tabs | Aside::Menu) {
             (0, self.shift.min(width))
         } else {
             let over = |over: i32| solid.min(over.max(self.shift));
@@ -361,7 +364,8 @@ impl Strip {
         let rim = if zoomed { 0 } else { border_of(self.target) };
         self.outline = Outline::new(rim, !self.squared, self.scale);
         self.painted = shape.width;
-        let (wide, grips) = if self.over.is_some() || self.aside == Aside::Tabs {
+        let own_place = matches!(self.aside, Aside::Tabs | Aside::Menu);
+        let (wide, grips) = if self.over.is_some() || own_place {
             (shape.solid, &[][..])
         } else {
             ((shape.width - shape.own).max(shape.solid), &shown.grips[..])
@@ -511,8 +515,11 @@ impl Strip {
             return false;
         };
         let (x, y) = (self.frame.x, self.frame.y);
-        let common =
-            SWP_NOZORDER | SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+        let common = SWP_NOZORDER | SWP_NOACTIVATE;
+        let shown = |piece: HWND| {
+            let all = self.aside != Aside::Menu;
+            if show && (all || piece == self.patch.hwnd()) { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
+        };
         // SAFETY: Our own windows, moved in one step.
         unsafe {
             let Ok(mut batch) = BeginDeferWindowPos(4) else {
@@ -525,7 +532,8 @@ impl Strip {
                 (self.lights.hwnd(), x, SWP_NOSIZE, 0),
             ];
             for (window, left, flags, width) in places {
-                match DeferWindowPos(batch, window, None, left, y, width, height, common | flags) {
+                let flags = common | flags | shown(window);
+                match DeferWindowPos(batch, window, None, left, y, width, height, flags) {
                     Ok(next) => batch = next,
                     Err(_) => return came_back,
                 }
@@ -807,8 +815,8 @@ impl Strip {
     /// Goes out of the way of the app, or comes back.
     pub fn stand(&mut self, aside: Aside) -> bool {
         let was = std::mem::replace(&mut self.aside, aside);
-        if was == Aside::Tabs && aside == Aside::No {
-            // Its picture is there before what was around the tabs closes over them.
+        if matches!(was, Aside::Tabs | Aside::Menu) && aside == Aside::No {
+            // Its picture is there before what was around it closes over the app's.
             self.place();
             self.reflect(true);
             // SAFETY: Waits for the next frame.

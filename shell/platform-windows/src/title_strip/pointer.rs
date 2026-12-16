@@ -588,7 +588,7 @@ impl Strips {
         self.take_pointer_along(index, -self.strips[index].shift);
         let strip = &mut self.strips[index];
         strip.menu = Some(Instant::now() + MENU_OPENS);
-        strip.stand(Aside::All);
+        strip.stand(Aside::Menu);
         let hwnd = strip.target;
         self.later(hwnd, Task::TakeBack, 40);
     }
