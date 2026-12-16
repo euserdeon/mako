@@ -60,6 +60,8 @@ pub const WM_APP_WINDOWS_READY: u32 = 0x8000 + 10;
 pub const WM_APP_WINDOW_MOVESIZE_START: u32 = 0x8000 + 44;
 /// Posted when an external top-level window finishes interactive drag/resize (`LPARAM = hwnd`).
 pub const WM_APP_WINDOW_MOVESIZE_END: u32 = 0x8000 + 45;
+/// Posted when an external top-level window shows, uncloaks, or restores (`LPARAM = hwnd`).
+pub const WM_APP_WINDOW_SHOWN: u32 = 0x8000 + 58;
 
 const FLAG_STRUCTURAL: u32 = 1 << 0;
 const FLAG_NAMECHANGE: u32 = 1 << 1;
@@ -1241,6 +1243,18 @@ unsafe extern "system" fn win_event_proc(
         }
     }
 
+    if notifies_window_shown(event, flag) {
+        // SAFETY: Lightweight notification carrying only the shown/restored top-level HWND.
+        let _ = unsafe {
+            PostMessageW(
+                Some(target),
+                WM_APP_WINDOW_SHOWN,
+                WPARAM(0),
+                LPARAM(hwnd.0 as isize),
+            )
+        };
+    }
+
     HOOK_PENDING_FLAGS.fetch_or(flag, Ordering::Release);
     let wake_raw = HOOK_WAKE_HANDLE.load(Ordering::Acquire);
     if wake_raw != 0 {
@@ -1273,6 +1287,16 @@ fn event_flags(event: u32) -> u32 {
         EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY => FLAG_STRUCTURAL,
         _ => FLAG_STRUCTURAL | FLAG_VISUAL,
     }
+}
+
+/// Whether a WinEvent indicates a non-taskbar top-level window just appeared on screen
+/// (shown, uncloaked, or restored from minimized) and should be checked against the top bar.
+fn notifies_window_shown(event: u32, flag: u32) -> bool {
+    flag != FLAG_TASKBAR
+        && matches!(
+            event,
+            EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND
+        )
 }
 
 fn list_windows_cached(
@@ -1565,6 +1589,29 @@ mod tests {
             );
             assert_ne!(event_flags(event) & FLAG_VISUAL, 0, "event {event:#x}");
             assert_ne!(event_flags(event) & FLAG_STRUCTURAL, 0, "event {event:#x}");
+        }
+    }
+
+    #[test]
+    fn window_shown_notifications_fire_only_for_non_taskbar_appear_events() {
+        for ev in [
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_UNCLOAKED,
+            EVENT_SYSTEM_MINIMIZEEND,
+        ] {
+            assert!(notifies_window_shown(ev, event_flags(ev)));
+            assert!(!notifies_window_shown(ev, FLAG_TASKBAR));
+        }
+        for ev in [
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_NAMECHANGE,
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZESTART,
+        ] {
+            assert!(!notifies_window_shown(ev, event_flags(ev)));
         }
     }
 

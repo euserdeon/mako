@@ -1758,6 +1758,23 @@ mod windows_app {
             }
         }
 
+        fn top_bar_settle_geometry(
+            &self,
+        ) -> (Vec<(isize, ScreenRect, ScreenRect)>, Vec<ScreenRect>) {
+            let bars = self
+                .top_bar
+                .bars
+                .iter()
+                .map(|b| (b.monitor.hmon_raw, b.monitor.metrics.screen_rect, b.rect))
+                .collect();
+            let monitors = self
+                .monitors
+                .iter()
+                .map(|m| m.metrics.screen_rect)
+                .collect();
+            (bars, monitors)
+        }
+
         fn rebuild_top_bars(&mut self, window: &mut LayeredDockWindow) {
             // The bars belong to the main Dock, on whichever display.
             if !self.is_main() {
@@ -4278,17 +4295,7 @@ mod windows_app {
                 }
                 DockWindowEvent::WindowMoveSizeEnd(hwnd_raw) => {
                     if !self.top_bar.is_empty() {
-                        let bars: Vec<(isize, ScreenRect, ScreenRect)> = self
-                            .top_bar
-                            .bars
-                            .iter()
-                            .map(|b| (b.monitor.hmon_raw, b.monitor.metrics.screen_rect, b.rect))
-                            .collect();
-                        let monitors: Vec<ScreenRect> = self
-                            .monitors
-                            .iter()
-                            .map(|m| m.metrics.screen_rect)
-                            .collect();
+                        let (bars, monitors) = self.top_bar_settle_geometry();
                         if self.window_settle.on_window_released(
                             hwnd_raw,
                             &bars,
@@ -4301,6 +4308,19 @@ mod windows_app {
                     // It may be on another display now.
                     self.track_active_apps();
                     self.update_top_bar_window_context(window);
+                }
+                DockWindowEvent::WindowShown(hwnd_raw) => {
+                    if !self.top_bar.is_empty() {
+                        let (bars, monitors) = self.top_bar_settle_geometry();
+                        if self.window_settle.on_window_appeared(
+                            hwnd_raw,
+                            &bars,
+                            &monitors,
+                            self.shell_pid,
+                        ) {
+                            self.wake_bar_animation(window);
+                        }
+                    }
                 }
                 DockWindowEvent::ClockMinuteTick => {
                     if !self.top_bar.is_empty() {
