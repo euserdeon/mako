@@ -78,6 +78,12 @@ const RESTORE_MIN_POST_CONFIRM_FRAMES: u8 = 3;
 /// captured and crossfaded in over this long: the genie used the frame from the minimize (with
 /// the caption buttons still lit from the click), and the window would snap to its live look.
 const RESTORE_LIVE_CROSSFADE: Duration = Duration::from_millis(110);
+/// Crisp crossfade window for `ScaleMaximize`/`ScaleUnmaximize` when `LiveSecondary` arrives,
+/// keeping double-exposure minimal while ensuring a seamless pixel-exact handoff at the end.
+const SCALE_CROSSFADE: Duration = Duration::from_millis(60);
+/// Progress range over which `ScaleMaximize`/`ScaleUnmaximize` blends `old_tex` into `new_tex`:
+/// launches cleanly as `old_tex`, blends during peak spring velocity, and lands 100% crisp `new_tex`.
+const SCALE_CROSSFADE_MOTION_RANGE: (f32, f32) = (0.22, 0.72);
 /// How long after the window shows the overlay waits for that fresh frame before handing off
 /// without it.
 const RESTORE_LIVE_WAIT: Duration = Duration::from_millis(140);
@@ -386,6 +392,60 @@ pub(crate) fn live_scale_transition_target(
     }
     let backdrop = intersection(rc, monitor);
     LiveScaleTarget::Follow { dst: rc, backdrop }
+}
+
+/// Computes the `[0, 1]` texture blend between `primary_tex` and `secondary_tex`.
+/// For `ScaleMaximize`/`ScaleUnmaximize`, delays blending past the launch phase and caps the
+/// transition to a brisk `SCALE_CROSSFADE` window so mismatched layouts do not ghost across the
+/// full animation while still landing 100% crisp `secondary_tex`.
+fn compute_crossfade_mix(
+    kind: AnimKind,
+    progress: f32,
+    has_secondary: bool,
+    attached_at: Option<Instant>,
+    now: Instant,
+) -> f32 {
+    if !has_secondary {
+        return 0.0;
+    }
+    if matches!(kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize) {
+        let motion_mix = smoothstep(
+            SCALE_CROSSFADE_MOTION_RANGE.0,
+            SCALE_CROSSFADE_MOTION_RANGE.1,
+            progress,
+        );
+        return match attached_at {
+            Some(at) => {
+                let dt = now.saturating_duration_since(at).as_secs_f32();
+                smoothstep(0.0, SCALE_CROSSFADE.as_secs_f32(), dt).min(motion_mix)
+            }
+            None => motion_mix,
+        };
+    }
+    match attached_at {
+        Some(at) => {
+            let dt = now.saturating_duration_since(at).as_secs_f32();
+            smoothstep(0.0, RESTORE_LIVE_CROSSFADE.as_secs_f32(), dt)
+        }
+        None => smoothstep(0.15, 0.85, progress),
+    }
+}
+
+/// Whether a finished (`progress >= 1.0`) `ScaleMaximize`/`ScaleUnmaximize` can retire without
+/// popping: if `LiveSecondary` arrived near the end, holds up to `SCALE_CROSSFADE` so the blend
+/// reaches 1.0 before the overlay hides; never stalls if no secondary texture arrived.
+fn should_retire_scale_transition(
+    progress: f32,
+    secondary_attached_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if progress < 1.0 {
+        return false;
+    }
+    match secondary_attached_at {
+        Some(at) => now.saturating_duration_since(at) >= SCALE_CROSSFADE,
+        None => true,
+    }
 }
 
 /// Pure decision helper for Genie Restore handoff completion (unit-tested deterministically).
@@ -834,16 +894,13 @@ impl GpuAnimPipeline {
         // (as a clamp guard) shifts every sample by up to half a texel toward the centre, which
         // blurs a window drawn at its own size more and more toward its edges; the sampler
         // already clamps, so the edges need no guard.
-        let crossfade_mix = if anim.secondary_tex.is_some() {
-            if let Some(attached_at) = anim.secondary_attached_at {
-                let dt = now.saturating_duration_since(attached_at).as_secs_f32();
-                smoothstep(0.0, 0.11, dt)
-            } else {
-                smoothstep(0.15, 0.85, progress)
-            }
-        } else {
-            0.0
-        };
+        let crossfade_mix = compute_crossfade_mix(
+            anim.kind,
+            progress,
+            anim.secondary_tex.is_some(),
+            anim.secondary_attached_at,
+            now,
+        );
 
         let cb_data = AnimParamsCb {
             viewport: [overlay_bounds.x as f32, overlay_bounds.y as f32, w, h],
@@ -1828,6 +1885,17 @@ impl OverlayRenderer {
                         continue;
                     }
                 }
+            } else if matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize) {
+                if should_retire_scale_transition(progress, anim.secondary_attached_at, now) {
+                    genie_log(&format!(
+                        "genie: {:?} hwnd={:#x} done after {}",
+                        anim.kind,
+                        anim.hwnd,
+                        take_present_stats()
+                    ));
+                    *slot = None;
+                    continue;
+                }
             } else if progress >= 1.0 {
                 genie_log(&format!(
                     "genie: {:?} hwnd={:#x} done after {}",
@@ -2295,6 +2363,55 @@ mod tests {
             assert!(step < 0.16, "frame step too harsh at frame {i}: {step}");
             prev = v;
         }
+    }
+
+    #[test]
+    fn scale_crossfade_avoids_early_ghosting_and_holds_briefly_for_late_secondary() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        // Early secondary attach: stays pure `primary_tex` during launch (p <= 0.22),
+        // blends during peak velocity, and lands 100% crisp `secondary_tex` by p >= 0.72.
+        let early = Some(t0 + ms(20));
+        assert_eq!(
+            compute_crossfade_mix(AnimKind::ScaleMaximize, 0.15, true, early, t0 + ms(45)),
+            0.0
+        );
+        let mid = compute_crossfade_mix(AnimKind::ScaleMaximize, 0.47, true, early, t0 + ms(130));
+        assert!(mid > 0.4 && mid < 0.6, "expected mid-blend at peak velocity, got {mid}");
+        assert_eq!(
+            compute_crossfade_mix(AnimKind::ScaleMaximize, 0.75, true, early, t0 + ms(210)),
+            1.0
+        );
+        // Settled long before p = 1.0 -> retires immediately with zero extra hold.
+        assert!(should_retire_scale_transition(1.0, early, t0 + ms(280)));
+
+        // Late secondary attach (at 250 ms): starts smoothly at 0.0 (no snap), holds at p = 1.0
+        // until the 60 ms crossfade completes, then retires cleanly.
+        let late = Some(t0 + ms(250));
+        assert_eq!(
+            compute_crossfade_mix(AnimKind::ScaleUnmaximize, 0.90, true, late, t0 + ms(250)),
+            0.0
+        );
+        assert!(!should_retire_scale_transition(1.0, late, t0 + ms(280)));
+        assert!(should_retire_scale_transition(1.0, late, t0 + ms(310)));
+        assert_eq!(
+            compute_crossfade_mix(AnimKind::ScaleUnmaximize, 1.0, true, late, t0 + ms(310)),
+            1.0
+        );
+
+        // Missing secondary texture: retires immediately at p = 1.0 (never stalls / 0% idle GPU).
+        assert!(should_retire_scale_transition(1.0, None, t0 + ms(280)));
+
+        // GenieRestore keeps its own 110 ms crossfade unaffected.
+        let restore_mid = compute_crossfade_mix(
+            AnimKind::GenieRestore,
+            1.0,
+            true,
+            Some(t0),
+            t0 + ms(55),
+        );
+        assert!((restore_mid - 0.5).abs() < 0.05, "restore mid={restore_mid}");
     }
 
     #[test]
