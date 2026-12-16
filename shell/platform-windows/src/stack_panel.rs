@@ -616,58 +616,13 @@ impl<'a> StackPanel<'a> {
         rgb: (u8, u8, u8),
         alpha: f32,
     ) {
-        let s = c.scale;
-        let cx = r.cx();
-        let cy = r.cy();
-        match mode {
-            EffectiveStackView::Fan => {
-                // 3 stacked horizontal cards of widening width.
-                for (i, frac) in [0.55_f32, 0.78, 1.0].iter().enumerate() {
-                    let bw = 11.0 * s * frac;
-                    let by = cy - 4.0 * s + i as f32 * 3.2 * s;
-                    c.fill_rounded_rect(
-                        UiRect::new(cx - bw * 0.5, by, bw, 1.8 * s),
-                        0.9 * s,
-                        rgb,
-                        alpha,
-                    );
-                }
-            }
-            EffectiveStackView::Grid => {
-                // 2x2 rounded squares.
-                let sq = 4.2 * s;
-                let gap = 2.0 * s;
-                let ox = cx - sq - gap * 0.5;
-                let oy = cy - sq - gap * 0.5;
-                for row in 0..2 {
-                    for col in 0..2 {
-                        c.fill_rounded_rect(
-                            UiRect::new(
-                                ox + col as f32 * (sq + gap),
-                                oy + row as f32 * (sq + gap),
-                                sq,
-                                sq,
-                            ),
-                            1.1 * s,
-                            rgb,
-                            alpha,
-                        );
-                    }
-                }
-            }
-            EffectiveStackView::List => {
-                // 3 horizontal list lines.
-                for i in 0..3 {
-                    let by = cy - 4.0 * s + i as f32 * 3.6 * s;
-                    c.fill_rounded_rect(
-                        UiRect::new(cx - 5.5 * s, by, 11.0 * s, 1.6 * s),
-                        0.8 * s,
-                        rgb,
-                        alpha,
-                    );
-                }
-            }
-        }
+        use mako_ui::cupertino as set;
+        let icon = match mode {
+            EffectiveStackView::Fan => set::SQUARE_STACK_3D_UP,
+            EffectiveStackView::Grid => set::SQUARE_GRID_2X2,
+            EffectiveStackView::List => set::LIST_BULLET,
+        };
+        c.draw_symbol(icon, r.cx(), r.cy(), 14.0 * c.scale, rgb, alpha);
     }
 
     fn draw_focus_ring(c: &mut PanelCanvas<'_>, r: UiRect, radius: f32) {

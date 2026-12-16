@@ -163,6 +163,65 @@ pub fn draw_mako_eyes(
 }
 
 // ---------------------------------------------------------------------------
+// The Cupertino icons, as the menu bar draws them
+// ---------------------------------------------------------------------------
+
+/// One of the Cupertino icons centred on `(cx, cy)`, its em `em` pixels, each pixel of it as strong as
+/// `part` has it (from its place in the mask and the mask's side).
+#[allow(clippy::too_many_arguments)]
+fn draw_symbol_with(
+    buf: &mut [u32],
+    (bw, bh): (usize, usize),
+    (cx, cy): (f32, f32),
+    em: f32,
+    icon: char,
+    rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+    part: impl Fn(f32, f32) -> f32,
+) {
+    let side = em.ceil() as u32 + 2;
+    let mask = mako_ui::cupertino::mask_at(icon, side, em);
+    let side = side.clamp(6, 256) as i32;
+    let (x0, y0) = ((cx - side as f32 * 0.5).round() as i32, (cy - side as f32 * 0.5).round() as i32);
+    for (i, &a) in mask.iter().enumerate() {
+        let (x, y) = (i as i32 % side, i as i32 / side);
+        let cov = f32::from(a) / 255.0 * part(x as f32 + 0.5, y as f32 + 0.5);
+        if cov <= 0.01 {
+            continue;
+        }
+        if shadow_alpha > 0.01 {
+            plot_ink_pixel(buf, bw, bh, x0 + x, y0 + y + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+        }
+        plot_ink_pixel(buf, bw, bh, x0 + x, y0 + y, cov, rgb, alpha_scale);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_symbol(
+    buf: &mut [u32],
+    size: (usize, usize),
+    at: (f32, f32),
+    em: f32,
+    icon: char,
+    rgb: (u8, u8, u8),
+    alpha_scale: f32,
+    shadow_alpha: f32,
+) {
+    draw_symbol_with(buf, size, at, em, icon, rgb, alpha_scale, shadow_alpha, |_, _| 1.0);
+}
+
+/// How far in from the edges of its square the ink of `mask` is: left, top, right, bottom.
+fn ink_of(mask: &[u8], side: usize) -> (f32, f32, f32, f32) {
+    let (mut x0, mut y0, mut x1, mut y1) = (side, side, 0, 0);
+    for (i, _) in mask.iter().enumerate().filter(|&(_, &a)| a > 40) {
+        let (x, y) = (i % side, i / side);
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+    }
+    (x0 as f32, y0 as f32, x1 as f32, y1 as f32)
+}
+
+// ---------------------------------------------------------------------------
 // 2. Minimalist Horizontal Battery Icon (live fill + charging bolt + critical tint)
 // ---------------------------------------------------------------------------
 
@@ -179,29 +238,8 @@ pub fn draw_battery_icon(
     alpha_scale: f32,
     shadow_alpha: f32,
 ) {
-    let body_w = 21.0 * scale;
-    let body_h = 11.2 * scale;
-    let body_r = 3.1 * scale;
-    let stroke = (1.25 * scale).max(1.0);
-    let nub_w = 1.9 * scale;
-    let nub_h = 4.2 * scale;
-    let cx = x + body_w * 0.5;
-    let cy = y + body_h * 0.5;
-
-    let min_x = (x.floor() as i32 - 2).max(0);
-    let max_x = ((x + body_w + nub_w + 2.0 * scale).ceil() as i32 + 1).min(bw as i32 - 1);
-    let min_y = (y.floor() as i32 - 2).max(0);
-    let max_y = ((y + body_h).ceil() as i32 + 2).min(bh as i32 - 1);
-
-    let fill_pad = stroke + 1.15 * scale;
-    let inner_w = (body_w - fill_pad * 2.0).max(2.0);
-    let inner_h = (body_h - fill_pad * 2.0).max(2.0);
-    let fill_frac = (f32::from(status.percent) / 100.0).clamp(0.06, 1.0);
-    let fill_w = inner_w * fill_frac;
-    let fill_left = x + fill_pad;
-    let fill_cx = fill_left + fill_w * 0.5;
-    let fill_r = (body_r - fill_pad * 0.65).max(1.0 * scale);
-
+    let em = 24.0 * scale;
+    let (cx, cy) = (x + 11.9 * scale, y + 5.6 * scale);
     let fill_rgb = if status.charging {
         (52, 212, 98) // crisp Apple-style green charge fill
     } else if status.is_critical() {
@@ -211,55 +249,29 @@ pub fn draw_battery_icon(
     } else {
         ink_rgb
     };
+    let size = (bw, bh);
+    draw_symbol(buf, size, (cx, cy), em, mako_ui::cupertino::BATTERY_EMPTY, ink_rgb, alpha_scale, shadow_alpha);
 
-    let nub_cx = x + body_w + 0.9 * scale + nub_w * 0.5;
-    let nub_r = 0.85 * scale;
-
-    for py in min_y..=max_y {
-        for px in min_x..=max_x {
-            let fx = px as f32 + 0.5;
-            let fy = py as f32 + 0.5;
-
-            // Outer rounded shell outline
-            let d_outer = sd_rounded_box(fx - cx, fy - cy, body_w * 0.5, body_h * 0.5, body_r);
-            let d_ring = d_outer.abs() - stroke * 0.5;
-            let outline_cov = cov_from_sd(d_ring);
-
-            // Right positive terminal nub
-            let d_nub = sd_rounded_box(fx - nub_cx, fy - cy, nub_w * 0.5, nub_h * 0.5, nub_r);
-            let nub_cov = cov_from_sd(d_nub) * 0.72;
-
-            // Inner charge fill bar
-            let d_fill = sd_rounded_box(fx - fill_cx, fy - cy, fill_w * 0.5, inner_h * 0.5, fill_r);
-            let fill_cov = cov_from_sd(d_fill);
-
-            let shell_cov = (outline_cov * 0.78).max(nub_cov);
-            if shadow_alpha > 0.01 && (shell_cov > 0.01 || fill_cov > 0.01) {
-                let sc = shell_cov.max(fill_cov);
-                plot_ink_pixel(buf, bw, bh, px, py + 1, sc, (0, 0, 0), shadow_alpha * alpha_scale);
-            }
-            if shell_cov > 0.01 {
-                plot_ink_pixel(buf, bw, bh, px, py, shell_cov, ink_rgb, alpha_scale);
-            }
-            if fill_cov > 0.01 {
-                plot_ink_pixel(buf, bw, bh, px, py, fill_cov, fill_rgb, alpha_scale);
-            }
-
-            // Crisp charging lightning bolt overlaid in the center when plugged in
-            if status.charging {
-                let bx = (fx - cx) / scale;
-                let by = (fy - cy) / scale;
-                let d1 = sd_segment(bx, by, 1.3, -3.6, -1.6, 0.2);
-                let d2 = sd_segment(bx, by, -1.6, 0.2, 0.8, 0.2);
-                let d3 = sd_segment(bx, by, 0.8, 0.2, -1.3, 3.6);
-                let bolt_d = d1.min(d2).min(d3) * scale - 0.75 * scale;
-                let bolt_cov = cov_from_sd(bolt_d);
-                if bolt_cov > 0.01 {
-                    let bolt_rgb = (255, 255, 255);
-                    plot_ink_pixel(buf, bw, bh, px, py, bolt_cov, bolt_rgb, alpha_scale);
-                }
-            }
+    // What the full battery has over the empty one is its charge: as much of that as there is.
+    let side = em.ceil() as u32 + 2;
+    let empty = mako_ui::cupertino::mask_at(mako_ui::cupertino::BATTERY_EMPTY, side, em);
+    let full = mako_ui::cupertino::mask_at(mako_ui::cupertino::BATTERY_FULL, side, em);
+    let charge: Vec<u8> = full.iter().zip(&empty).map(|(&f, &e)| f.saturating_sub(e)).collect();
+    let side = side.clamp(6, 256) as usize;
+    let (left, _, right, _) = ink_of(&charge, side);
+    let end = left + (right - left) * (f32::from(status.percent) / 100.0).clamp(0.08, 1.0);
+    let (x0, y0) = ((cx - side as f32 * 0.5).round() as i32, (cy - side as f32 * 0.5).round() as i32);
+    for (i, &a) in charge.iter().enumerate() {
+        let (px, py) = (i % side, i / side);
+        let cov = f32::from(a) / 255.0 * (end - px as f32).clamp(0.0, 1.0);
+        if cov > 0.01 {
+            plot_ink_pixel(buf, bw, bh, x0 + px as i32, y0 + py as i32, cov, fill_rgb, alpha_scale);
         }
+    }
+    if status.charging {
+        // A bolt over it, in the middle of its body (the nub is on the right).
+        let at = (cx - 1.2 * scale, cy);
+        draw_symbol(buf, size, at, 10.5 * scale, mako_ui::cupertino::BOLT_FILL, ink_rgb, alpha_scale, 0.0);
     }
 }
 
@@ -285,134 +297,41 @@ pub fn draw_network_icon(
             draw_ethernet_icon(buf, bw, bh, cx, cy, scale, ink_rgb, alpha_scale, shadow_alpha);
         }
         NetworkKind::Wifi { signal_pct, .. } => {
-            draw_wifi_arcs(
-                buf,
-                bw,
-                bh,
-                cx,
-                cy,
-                scale,
-                *signal_pct,
-                false,
-                ink_rgb,
-                alpha_scale,
-                shadow_alpha,
-            );
+            draw_wifi(buf, (bw, bh), (cx, cy), scale, *signal_pct, ink_rgb, alpha_scale, shadow_alpha);
         }
         NetworkKind::Disconnected => {
-            draw_wifi_arcs(
-                buf,
-                bw,
-                bh,
-                cx,
-                cy,
-                scale,
-                0,
-                true,
-                ink_rgb,
-                alpha_scale,
-                shadow_alpha,
-            );
+            let icon = mako_ui::cupertino::WIFI_SLASH;
+            draw_symbol(buf, (bw, bh), (cx, cy), 16.5 * scale, icon, ink_rgb, alpha_scale * 0.72, shadow_alpha);
         }
     }
 }
 
+/// Wi-Fi as strong as its signal: the dot and the arcs that are out of its reach are faint.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_wifi_arcs(
+pub fn draw_wifi(
     buf: &mut [u32],
-    bw: usize,
-    bh: usize,
-    cx: f32,
-    cy: f32,
+    size: (usize, usize),
+    at: (f32, f32),
     scale: f32,
     signal_pct: u8,
-    offline_slash: bool,
     ink_rgb: (u8, u8, u8),
     alpha_scale: f32,
     shadow_alpha: f32,
 ) {
-    let origin_y = cy + 4.8 * scale;
-    let r_outer = 10.6 * scale;
-    let min_x = (cx - r_outer - 2.0).floor() as i32;
-    let max_x = (cx + r_outer + 2.0).ceil() as i32;
-    let min_y = (origin_y - r_outer - 3.0).floor() as i32;
-    let max_y = (origin_y + 3.0 * scale).ceil() as i32;
-
-    let thick = 1.45 * scale;
-    let radii = [3.6 * scale, 6.8 * scale, 10.0 * scale];
-    let bars_lit = if offline_slash {
-        0u8
-    } else if signal_pct >= 67 {
-        3
-    } else if signal_pct >= 34 {
-        2
-    } else {
-        1
-    };
-
-    for py in min_y.max(0)..=max_y.min(bh as i32 - 1) {
-        for px in min_x.max(0)..=max_x.min(bw as i32 - 1) {
-            let dx = (px as f32 + 0.5) - cx;
-            let dy = (py as f32 + 0.5) - origin_y;
-            let dist = dx.hypot(dy);
-            let mut best_a = 0.0f32;
-
-            // Center dot
-            let dot_d = dist - 1.35 * scale;
-            let dot_cov = cov_from_sd(dot_d);
-            if dot_cov > 0.01 {
-                let op = if offline_slash { 0.38 } else { 1.0 };
-                best_a = best_a.max(dot_cov * op);
-            }
-
-            // Three concentric upward arcs within +/- 44 deg from straight up (-Y)
-            if dy < 0.0 {
-                let angle = dx.abs().atan2(-dy);
-                let max_ang = 0.78f32; // ~44.7 degrees
-                for (idx, &r) in radii.iter().enumerate() {
-                    // Rounded arc cap distance
-                    let d = if angle <= max_ang {
-                        (dist - r).abs() - thick * 0.5
-                    } else {
-                        let ex = r * max_ang.sin();
-                        let ey = -r * max_ang.cos();
-                        (dx.abs() - ex).hypot(dy - ey) - thick * 0.5
-                    };
-                    let cov = cov_from_sd(d);
-                    if cov > 0.01 {
-                        let lit = (idx as u8) < bars_lit;
-                        let op = if offline_slash {
-                            0.34
-                        } else if lit {
-                            1.0
-                        } else {
-                            0.32
-                        };
-                        best_a = best_a.max(cov * op);
-                    }
-                }
-            }
-
-            if offline_slash {
-                let d_slash = sd_segment(
-                    px as f32 + 0.5,
-                    py as f32 + 0.5,
-                    cx - 6.0 * scale,
-                    cy - 5.2 * scale,
-                    cx + 6.0 * scale,
-                    cy + 5.2 * scale,
-                ) - 0.75 * scale;
-                best_a = best_a.max(cov_from_sd(d_slash) * 0.88);
-            }
-
-            if best_a > 0.01 {
-                if shadow_alpha > 0.01 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, best_a, (0, 0, 0), shadow_alpha * alpha_scale);
-                }
-                plot_ink_pixel(buf, bw, bh, px, py, best_a, ink_rgb, alpha_scale);
-            }
-        }
-    }
+    let em = 16.5 * scale;
+    let icon = mako_ui::cupertino::WIFI;
+    let side = em.ceil() as u32 + 2;
+    let (left, top, right, bottom) = ink_of(&mako_ui::cupertino::mask_at(icon, side, em), side as usize);
+    // Its arcs are about the foot of the dot: how far the signal reaches, of how tall it is.
+    let reach = match signal_pct {
+        67.. => 2.0,
+        34..=66 => 0.70,
+        _ => 0.36,
+    } * (bottom - top);
+    let middle = (left + right) * 0.5;
+    draw_symbol_with(buf, size, at, em, icon, ink_rgb, alpha_scale, shadow_alpha, |x, y| {
+        if (x - middle).hypot(y - bottom) <= reach { 1.0 } else { 0.32 }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -482,35 +401,8 @@ pub fn draw_search_icon(
     alpha_scale: f32,
     shadow_alpha: f32,
 ) {
-    let lx = cx - 1.3 * scale;
-    let ly = cy - 1.3 * scale;
-    let r = 4.6 * scale;
-    let stroke = (1.45 * scale).max(1.1);
-    let min_x = (cx - 8.0 * scale).floor() as i32;
-    let max_x = (cx + 8.0 * scale).ceil() as i32;
-    let min_y = (cy - 8.0 * scale).floor() as i32;
-    let max_y = (cy + 8.0 * scale).ceil() as i32;
-
-    let h0x = lx + r * 0.72;
-    let h0y = ly + r * 0.72;
-    let h1x = lx + (r + 4.3 * scale) * 0.72;
-    let h1y = ly + (r + 4.3 * scale) * 0.72;
-
-    for py in min_y.max(0)..=max_y.min(bh as i32 - 1) {
-        for px in min_x.max(0)..=max_x.min(bw as i32 - 1) {
-            let fx = px as f32 + 0.5;
-            let fy = py as f32 + 0.5;
-            let d_ring = ((fx - lx).hypot(fy - ly) - r).abs() - stroke * 0.5;
-            let d_handle = sd_segment(fx, fy, h0x, h0y, h1x, h1y) - stroke * 0.52;
-            let cov = cov_from_sd(d_ring.min(d_handle));
-            if cov > 0.01 {
-                if shadow_alpha > 0.01 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
-                }
-                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
-            }
-        }
-    }
+    let icon = mako_ui::cupertino::SEARCH;
+    draw_symbol(buf, (bw, bh), (cx, cy), 15.5 * scale, icon, ink_rgb, alpha_scale, shadow_alpha);
 }
 
 // ---------------------------------------------------------------------------
@@ -590,38 +482,8 @@ pub fn draw_tray_icon(
     alpha_scale: f32,
     shadow_alpha: f32,
 ) {
-    let half_w = 4.4 * scale;
-    let half_h = 2.4 * scale;
-    let stroke = (1.55 * scale).max(1.1);
-    let half_stroke = stroke * 0.5;
-
-    let min_x = ((cx - half_w - stroke).floor() as i32 - 2).max(0);
-    let max_x = ((cx + half_w + stroke).ceil() as i32 + 2).min(bw as i32 - 1);
-    let min_y = ((cy - half_h - stroke).floor() as i32 - 2).max(0);
-    let max_y = ((cy + half_h + stroke).ceil() as i32 + 2).min(bh as i32 - 1);
-
-    let ax = cx - half_w;
-    let ay = cy + half_h;
-    let tip_x = cx;
-    let tip_y = cy - half_h;
-    let bx = cx + half_w;
-    let by = cy + half_h;
-
-    for py in min_y..=max_y {
-        for px in min_x..=max_x {
-            let x = px as f32 + 0.5;
-            let y = py as f32 + 0.5;
-            let d_l = sd_segment(x, y, ax, ay, tip_x, tip_y) - half_stroke;
-            let d_r = sd_segment(x, y, tip_x, tip_y, bx, by) - half_stroke;
-            let cov = cov_from_sd(d_l.min(d_r));
-            if cov > 0.01 {
-                if shadow_alpha > 0.01 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
-                }
-                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
-            }
-        }
-    }
+    let icon = mako_ui::cupertino::CHEVRON_UP;
+    draw_symbol(buf, (bw, bh), (cx, cy), 13.0 * scale, icon, ink_rgb, alpha_scale, shadow_alpha);
 }
 
 /// Blits an individually pinned System Tray app icon centered at `(cx, cy)` inside `size_px`.
@@ -752,66 +614,9 @@ pub fn draw_live_timer_icon(
     alpha_scale: f32,
     shadow_alpha: f32,
 ) {
-    let s = scale.clamp(0.75, 4.0);
-    let r = 5.0 * s;
-    let stroke = (1.35 * s).max(1.1);
-    let dial_cy = cy + 0.7 * s;
-    let crown_y = dial_cy - r - 1.7 * s;
-    let crown_hw = 2.0 * s;
-
-    let min_x = (cx - r - 3.0 * s).floor() as i32;
-    let max_x = (cx + r + 3.0 * s).ceil() as i32;
-    let min_y = (crown_y - 2.0 * s).floor() as i32;
-    let max_y = (dial_cy + r + 3.0 * s).ceil() as i32;
-
-    for py in min_y..=max_y {
-        for px in min_x..=max_x {
-            let x = px as f32 + 0.5;
-            let y = py as f32 + 0.5;
-            let dx = x - cx;
-            let dy = y - dial_cy;
-
-            let ring_d = (dx.hypot(dy) - r).abs() - stroke * 0.5;
-            let crown_d = sd_segment(x, y, cx - crown_hw, crown_y, cx + crown_hw, crown_y)
-                - stroke * 0.48;
-            let inner_d = if paused {
-                let bar_off = 1.45 * s;
-                let bar_hh = 2.0 * s;
-                let b1 = sd_segment(
-                    x,
-                    y,
-                    cx - bar_off,
-                    dial_cy - bar_hh,
-                    cx - bar_off,
-                    dial_cy + bar_hh,
-                ) - stroke * 0.45;
-                let b2 = sd_segment(
-                    x,
-                    y,
-                    cx + bar_off,
-                    dial_cy - bar_hh,
-                    cx + bar_off,
-                    dial_cy + bar_hh,
-                ) - stroke * 0.45;
-                b1.min(b2)
-            } else {
-                // Crisp 12-to-2 countdown hand inside the dial.
-                let hand = sd_segment(x, y, cx, dial_cy, cx + 2.2 * s, dial_cy - 2.2 * s)
-                    - stroke * 0.45;
-                let center_dot = dx.hypot(dy) - stroke * 0.55;
-                hand.min(center_dot)
-            };
-
-            let d = ring_d.min(crown_d).min(inner_d);
-            let cov = cov_from_sd(d);
-            if cov > 0.002 {
-                if shadow_alpha > 0.005 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha);
-                }
-                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
-            }
-        }
-    }
+    let (icon, em) = if paused { (mako_ui::cupertino::PAUSE_FILL, 13.0) } else { (mako_ui::cupertino::TIMER, 15.5) };
+    let em = em * scale.clamp(0.75, 4.0);
+    draw_symbol(buf, (bw, bh), (cx, cy), em, icon, ink_rgb, alpha_scale, shadow_alpha);
 }
 
 /// Minimalist monochrome calendar card glyph for the Menu Bar upcoming event pill.
@@ -823,51 +628,13 @@ pub fn draw_live_event_icon(
     cx: f32,
     cy: f32,
     scale: f32,
-    in_progress: bool,
     ink_rgb: (u8, u8, u8),
     alpha_scale: f32,
     shadow_alpha: f32,
 ) {
-    let s = scale.clamp(0.75, 4.0);
-    let hw = 5.4 * s;
-    let hh = 5.0 * s;
-    let rad = 2.0 * s;
-    let stroke = (1.3 * s).max(1.1);
-
-    let min_x = (cx - hw - 2.0 * s).floor() as i32;
-    let max_x = (cx + hw + 2.0 * s).ceil() as i32;
-    let min_y = (cy - hh - 2.0 * s).floor() as i32;
-    let max_y = (cy + hh + 2.0 * s).ceil() as i32;
-
-    for py in min_y..=max_y {
-        for px in min_x..=max_x {
-            let x = px as f32 + 0.5;
-            let y = py as f32 + 0.5;
-            let dx = x - cx;
-            let dy = y - cy;
-
-            let box_sd = sd_rounded_box(dx, dy, hw, hh, rad);
-            let border = box_sd.abs() - stroke * 0.5;
-            // Top header bar across the miniature calendar card.
-            let header_bar = if box_sd <= 0.0 && dy <= -hh + 3.0 * s {
-                box_sd.max(dy - (-hh + 3.0 * s))
-            } else {
-                10.0
-            };
-            // Inner dot (larger when the event is happening right now).
-            let dot_r = if in_progress { 2.0 * s } else { 1.35 * s };
-            let dot = dx.hypot(dy - 1.4 * s) - dot_r;
-
-            let d = border.min(header_bar).min(dot);
-            let cov = cov_from_sd(d);
-            if cov > 0.002 {
-                if shadow_alpha > 0.005 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha);
-                }
-                plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
-            }
-        }
-    }
+    let em = 15.5 * scale.clamp(0.75, 4.0);
+    let icon = mako_ui::cupertino::CALENDAR;
+    draw_symbol(buf, (bw, bh), (cx, cy), em, icon, ink_rgb, alpha_scale, shadow_alpha);
 }
 
 /// Analytical SDF 3-bar audio waveform glyph for the Menu Bar Now Playing pill.
@@ -928,6 +695,53 @@ pub fn draw_now_playing_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The menu bar's icons at 100 %, 150 % and 200 %, light on dark and dark on light:
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows bar_icons_snapshot -- --ignored`
+    #[test]
+    #[ignore = "writes PNG snapshots for manual review"]
+    fn bar_icons_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR") else { return };
+        let (w, h) = (860usize, 324usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        let wifi = |signal_pct| NetworkKind::Wifi { ssid: String::new(), signal_pct };
+        for (row, scale) in [1.0f32, 1.5, 2.0].into_iter().enumerate() {
+            for (half, (paper, ink)) in [(0x20_3A6E_u32, (255, 255, 255)), (0xE4_EAF2, (18, 22, 28))].into_iter().enumerate() {
+                let mut buf = vec![0u32; w * h];
+                let y = (row * 2 + half) as f32 * 54.0 + 27.0;
+                let mut x = 30.0;
+                let mut step = || {
+                    x += 25.0 * scale + 6.0;
+                    x - 25.0 * scale
+                };
+                draw_tray_icon(&mut buf, w, h, step(), y, scale, ink, 0.96, 0.0);
+                draw_now_playing_icon(&mut buf, w, h, step(), y, scale, true, ink, 0.98, 0.0);
+                draw_live_timer_icon(&mut buf, w, h, step(), y, scale, false, ink, 0.98, 0.0);
+                draw_live_timer_icon(&mut buf, w, h, step(), y, scale, true, ink, 0.98, 0.0);
+                draw_live_event_icon(&mut buf, w, h, step(), y, scale, ink, 0.98, 0.0);
+                for (percent, charging) in [(100, false), (60, false), (12, false), (45, true)] {
+                    let status = BatteryStatus { present: true, percent, charging, ac_online: charging, ..BatteryStatus::default() };
+                    draw_battery_icon(&mut buf, w, h, step(), y - 5.6 * scale, scale, status, ink, 0.98, 0.0);
+                    step();
+                }
+                for kind in [wifi(90), wifi(50), wifi(10), NetworkKind::Disconnected, NetworkKind::Ethernet] {
+                    draw_network_icon(&mut buf, w, h, step(), y, scale, &kind, ink, 0.98, 0.0);
+                }
+                draw_search_icon(&mut buf, w, h, step(), y, scale, ink, 0.98, 0.0);
+                draw_control_center_icon(&mut buf, w, h, step(), y, scale, ink, 0.98, 0.0);
+                let top = (row * 2 + half) * 54;
+                for i in top * w..(top + 54) * w {
+                    let a = (buf[i] >> 24) as f32 / 255.0;
+                    for (c, shift) in [16, 8, 0].into_iter().enumerate() {
+                        let under = ((paper >> shift) & 0xFF) as f32 * (1.0 - a);
+                        rgb[i * 3 + c] = (under + ((buf[i] >> shift) & 0xFF) as f32) as u8;
+                    }
+                }
+            }
+        }
+        let path = std::path::Path::new(&dir).join("bar-icons.png");
+        std::fs::write(path, crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
+    }
 
     /// The menu bar's eyes at 100 %, 150 % and 200 %, light on dark and dark on light:
     /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows eyes_snapshot -- --ignored`
@@ -1037,7 +851,7 @@ mod tests {
             assert!(buf.iter().any(|&p| (p >> 24) > 128), "live timer icon empty at {scale}x");
 
             buf.fill(0);
-            draw_live_event_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, true, (255, 255, 255), 1.0, 0.2);
+            draw_live_event_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
             assert!(buf.iter().any(|&p| (p >> 24) > 128), "live event icon empty at {scale}x");
 
             buf.fill(0);

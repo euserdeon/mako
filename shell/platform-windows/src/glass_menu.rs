@@ -3503,490 +3503,63 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
 }
 
-/// A gear of eight teeth around a wide hole, about as heavy as the other icons' strokes. Its
-/// outline alone would have the teeth run together at the size of a menu's icons.
-fn gear_distance(x: f32, y: f32, r: f32) -> f32 {
-    const HALF_TOOTH: f32 = std::f32::consts::PI / 8.0;
-    const ROOT: f32 = 0.74;
-    const TIP: f32 = 1.08;
-    const HOLE: f32 = 0.44;
-    // Where a tooth's flank starts and ends, from its middle (0) to the gap's (1).
-    const FLANK: (f32, f32) = (0.30, 0.70);
-
-    let rad = (x * x + y * y).sqrt();
-    let turn = (y.atan2(x) + HALF_TOOTH).rem_euclid(2.0 * HALF_TOOTH) - HALF_TOOTH;
-    let width = FLANK.1 - FLANK.0;
-    let t = ((turn.abs() / HALF_TOOTH - FLANK.0) / width).clamp(0.0, 1.0);
-    let edge = r * (TIP - (TIP - ROOT) * t * t * (3.0 - 2.0 * t));
-    // How steeply the edge falls there: across a flank it is nearer than along the radius.
-    let slope = r * (TIP - ROOT) * 6.0 * t * (1.0 - t) / (width * HALF_TOOTH);
-    let outer = (rad - edge) / (1.0 + (slope / rad.max(1e-3)).powi(2)).sqrt();
-    outer.max(r * HOLE - rad)
-}
-
-/// Pre-rasterizes an SF-Symbol-style vector icon ONCE into a tiny `u8` alpha mask (~324 bytes)
-/// so 120 Hz liquid morph & hover frames blit icons in ~0.004 ms with zero per-frame SDF work!
+/// The alpha mask of a menu row's icon, once for each size; `r` is half as tall as it looks.
 fn rasterize_icon_mask(icon: GlassMenuIcon, r: f32) -> RenderedLabel {
-    let stroke = (r * 0.125).clamp(0.6, 1.15);
-    let side = ((r + stroke + 2.0) * 2.0).ceil().max(12.0) as usize;
-    let cx = side as f32 * 0.5;
-    let cy = side as f32 * 0.5;
-    let mut alpha = vec![0u8; side * side];
-
-    for py in 0..side {
-        let ly = py as f32 + 0.5 - cy;
-        for px in 0..side {
-            let lx = px as f32 + 0.5 - cx;
-            let d = match icon {
-                GlassMenuIcon::None => continue,
-                GlassMenuIcon::Pin => {
-                    let head = dist_to_segment(lx, ly, -r * 0.10, -r * 0.80, r * 0.80, r * 0.10);
-                    let shoulder =
-                        dist_to_segment(lx, ly, -r * 0.55, -r * 0.05, r * 0.05, r * 0.55);
-                    let side1 = dist_to_segment(lx, ly, 0.0, -r * 0.65, -r * 0.40, -r * 0.12);
-                    let side2 = dist_to_segment(lx, ly, r * 0.65, 0.0, r * 0.12, r * 0.40);
-                    let needle = dist_to_segment(lx, ly, -r * 0.25, r * 0.25, -r * 0.82, r * 0.82);
-                    head.min(shoulder).min(side1).min(side2).min(needle) - stroke
-                }
-                GlassMenuIcon::Unpin => {
-                    let head = dist_to_segment(lx, ly, -r * 0.05, -r * 0.75, r * 0.75, r * 0.05);
-                    let needle = dist_to_segment(lx, ly, -r * 0.22, r * 0.22, -r * 0.78, r * 0.78);
-                    let slash = dist_to_segment(lx, ly, -r * 0.80, -r * 0.80, r * 0.80, r * 0.80);
-                    head.min(needle).min(slash) - stroke
-                }
-                GlassMenuIcon::Close => {
-                    let ring = ((lx * lx + ly * ly).sqrt() - r * 0.86).abs() - stroke;
-                    let arm = r * 0.36;
-                    let x1_d = dist_to_segment(lx, ly, -arm, -arm, arm, arm) - stroke;
-                    let x2_d = dist_to_segment(lx, ly, arm, -arm, -arm, arm) - stroke;
-                    ring.min(x1_d).min(x2_d)
-                }
-                GlassMenuIcon::Taskbar => {
-                    let (box_d, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.94, r * 0.74),
-                        r * 0.24,
-                        3.0,
-                    );
-                    let outline = box_d.abs() - stroke;
-                    let dock_line =
-                        dist_to_segment(lx, ly, -r * 0.56, r * 0.36, r * 0.56, r * 0.36)
-                            - stroke * 1.15;
-                    outline.min(dock_line)
-                }
-                GlassMenuIcon::Autostart => {
-                    let ring = ((lx * lx + ly * ly).sqrt() - r * 0.86).abs() - stroke;
-                    let shaft =
-                        dist_to_segment(lx, ly, -r * 0.34, r * 0.34, r * 0.34, -r * 0.34) - stroke;
-                    let tip_h =
-                        dist_to_segment(lx, ly, -r * 0.08, -r * 0.36, r * 0.36, -r * 0.36) - stroke;
-                    let tip_v =
-                        dist_to_segment(lx, ly, r * 0.36, -r * 0.36, r * 0.36, r * 0.08) - stroke;
-                    ring.min(shaft).min(tip_h).min(tip_v)
-                }
-                GlassMenuIcon::Appearance => {
-                    let dist_c = (lx * lx + ly * ly).sqrt();
-                    let ring = (dist_c - r * 0.86).abs() - stroke;
-                    let half_fill = (dist_c - (r * 0.86 - stroke * 0.4)).max(lx);
-                    ring.min(half_fill)
-                }
-                GlassMenuIcon::Quit => {
-                    let dist_c = (lx * lx + ly * ly).sqrt();
-                    let in_gap = ly < -r * 0.25 && lx.abs() < r * 0.42;
-                    let ring = if in_gap {
-                        f32::INFINITY
-                    } else {
-                        (dist_c - r * 0.80).abs() - stroke
-                    };
-                    let stem = dist_to_segment(lx, ly, 0.0, -r * 0.92, 0.0, -r * 0.14) - stroke;
-                    ring.min(stem)
-                }
-                GlassMenuIcon::Open | GlassMenuIcon::Reveal => {
-                    let box_l = dist_to_segment(lx, ly, -r * 0.72, -r * 0.35, -r * 0.72, r * 0.72);
-                    let box_b = dist_to_segment(lx, ly, -r * 0.72, r * 0.72, r * 0.45, r * 0.72);
-                    let shaft = dist_to_segment(lx, ly, -r * 0.12, r * 0.12, r * 0.72, -r * 0.72);
-                    let head1 = dist_to_segment(lx, ly, r * 0.18, -r * 0.72, r * 0.72, -r * 0.72);
-                    let head2 = dist_to_segment(lx, ly, r * 0.72, -r * 0.72, r * 0.72, -r * 0.18);
-                    box_l.min(box_b).min(shaft).min(head1).min(head2) - stroke
-                }
-                GlassMenuIcon::QuickLook => {
-                    let arc_t = dist_to_segment(lx, ly, -r * 0.82, 0.0, 0.0, -r * 0.48)
-                        .min(dist_to_segment(lx, ly, 0.0, -r * 0.48, r * 0.82, 0.0));
-                    let arc_b = dist_to_segment(lx, ly, -r * 0.82, 0.0, 0.0, r * 0.48)
-                        .min(dist_to_segment(lx, ly, 0.0, r * 0.48, r * 0.82, 0.0));
-                    let pupil = (lx * lx + ly * ly).sqrt() - r * 0.24;
-                    arc_t.min(arc_b).min(pupil) - stroke
-                }
-                GlassMenuIcon::NewFolder | GlassMenuIcon::Folder => {
-                    let (box_d, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly + r * 0.08),
-                        Vec2::new(r * 0.86, r * 0.62),
-                        r * 0.20,
-                        3.0,
-                    );
-                    let tab = dist_to_segment(lx, ly, -r * 0.76, -r * 0.62, -r * 0.15, -r * 0.62)
-                        - stroke;
-                    let base = (box_d.abs() - stroke).min(tab);
-                    if icon == GlassMenuIcon::NewFolder {
-                        let ph = dist_to_segment(lx, ly, -r * 0.28, r * 0.08, r * 0.28, r * 0.08)
-                            - stroke;
-                        let pv = dist_to_segment(lx, ly, 0.0, -r * 0.20, 0.0, r * 0.36) - stroke;
-                        base.min(ph).min(pv)
-                    } else {
-                        base
-                    }
-                }
-                GlassMenuIcon::Cut => {
-                    let c1 = (((lx + r * 0.46).powi(2) + (ly - r * 0.44).powi(2)).sqrt()
-                        - r * 0.26)
-                        .abs()
-                        - stroke;
-                    let c2 = (((lx - r * 0.46).powi(2) + (ly - r * 0.44).powi(2)).sqrt()
-                        - r * 0.26)
-                        .abs()
-                        - stroke;
-                    let b1 =
-                        dist_to_segment(lx, ly, -r * 0.30, r * 0.24, r * 0.56, -r * 0.74) - stroke;
-                    let b2 =
-                        dist_to_segment(lx, ly, r * 0.30, r * 0.24, -r * 0.56, -r * 0.74) - stroke;
-                    c1.min(c2).min(b1).min(b2)
-                }
-                GlassMenuIcon::Copy | GlassMenuIcon::File => {
-                    let (front, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx - r * 0.14, ly - r * 0.14),
-                        Vec2::new(r * 0.54, r * 0.66),
-                        r * 0.16,
-                        3.0,
-                    );
-                    let f_out = front.abs() - stroke;
-                    if icon == GlassMenuIcon::Copy {
-                        let b1 = dist_to_segment(lx, ly, -r * 0.66, -r * 0.74, -r * 0.66, r * 0.40)
-                            - stroke;
-                        let b2 = dist_to_segment(lx, ly, -r * 0.66, -r * 0.74, r * 0.24, -r * 0.74)
-                            - stroke;
-                        f_out.min(b1).min(b2)
-                    } else {
-                        f_out
-                    }
-                }
-                GlassMenuIcon::Paste => {
-                    let (board, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly - r * 0.12),
-                        Vec2::new(r * 0.66, r * 0.72),
-                        r * 0.18,
-                        3.0,
-                    );
-                    let clip = dist_to_segment(lx, ly, -r * 0.28, -r * 0.74, r * 0.28, -r * 0.74)
-                        - stroke * 1.3;
-                    (board.abs() - stroke).min(clip)
-                }
-                GlassMenuIcon::Rename => {
-                    let shaft = dist_to_segment(lx, ly, -r * 0.62, r * 0.62, r * 0.56, -r * 0.56)
-                        - stroke * 1.15;
-                    let base =
-                        dist_to_segment(lx, ly, -r * 0.74, r * 0.76, r * 0.74, r * 0.76) - stroke;
-                    shaft.min(base)
-                }
-                GlassMenuIcon::Trash | GlassMenuIcon::Delete => {
-                    let lid =
-                        dist_to_segment(lx, ly, -r * 0.74, -r * 0.52, r * 0.74, -r * 0.52) - stroke;
-                    let left =
-                        dist_to_segment(lx, ly, -r * 0.54, -r * 0.52, -r * 0.44, r * 0.76) - stroke;
-                    let right =
-                        dist_to_segment(lx, ly, r * 0.54, -r * 0.52, r * 0.44, r * 0.76) - stroke;
-                    let bot =
-                        dist_to_segment(lx, ly, -r * 0.44, r * 0.76, r * 0.44, r * 0.76) - stroke;
-                    let handle =
-                        dist_to_segment(lx, ly, -r * 0.24, -r * 0.74, r * 0.24, -r * 0.74) - stroke;
-                    lid.min(left).min(right).min(bot).min(handle)
-                }
-                GlassMenuIcon::Terminal => {
-                    let (frame, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.88, r * 0.70),
-                        r * 0.20,
-                        3.0,
-                    );
-                    let p1 = dist_to_segment(lx, ly, -r * 0.48, -r * 0.24, -r * 0.16, 0.0) - stroke;
-                    let p2 = dist_to_segment(lx, ly, -r * 0.16, 0.0, -r * 0.48, r * 0.24) - stroke;
-                    let under =
-                        dist_to_segment(lx, ly, r * 0.06, r * 0.24, r * 0.46, r * 0.24) - stroke;
-                    (frame.abs() - stroke).min(p1).min(p2).min(under)
-                }
-                GlassMenuIcon::Info => {
-                    let ring = ((lx * lx + ly * ly).sqrt() - r * 0.84).abs() - stroke;
-                    let stem = dist_to_segment(lx, ly, 0.0, -r * 0.12, 0.0, r * 0.46) - stroke;
-                    let dot = ((lx * lx + (ly + r * 0.44).powi(2)).sqrt()) - stroke * 1.1;
-                    ring.min(stem).min(dot)
-                }
-                GlassMenuIcon::Tag => {
-                    let (body, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.78, r * 0.56),
-                        r * 0.22,
-                        3.0,
-                    );
-                    let hole = ((lx + r * 0.34).powi(2) + ly * ly).sqrt() - stroke * 1.25;
-                    (body.abs() - stroke).min(hole)
-                }
-                GlassMenuIcon::NewTab => {
-                    let h = dist_to_segment(lx, ly, -r * 0.62, 0.0, r * 0.62, 0.0) - stroke;
-                    let v = dist_to_segment(lx, ly, 0.0, -r * 0.62, 0.0, r * 0.62) - stroke;
-                    h.min(v)
-                }
-                GlassMenuIcon::Settings => gear_distance(lx, ly, r),
-                GlassMenuIcon::ForceQuit => {
-                    let ring = ((lx * lx + ly * ly).sqrt() - r * 0.82).abs() - stroke;
-                    let bar = dist_to_segment(lx, ly, 0.0, -r * 0.44, 0.0, r * 0.14) - stroke;
-                    let dot = (lx * lx + (ly - r * 0.44).powi(2)).sqrt() - stroke * 1.15;
-                    ring.min(bar).min(dot)
-                }
-                GlassMenuIcon::Sleep => {
-                    let d1 = (lx * lx + ly * ly).sqrt() - r * 0.78;
-                    let d2 = ((lx - r * 0.34).powi(2) + (ly + r * 0.20).powi(2)).sqrt() - r * 0.64;
-                    d1.max(-d2)
-                }
-                GlassMenuIcon::Restart | GlassMenuIcon::Refresh => {
-                    let rad = (lx * lx + ly * ly).sqrt();
-                    let arc = if lx > r * 0.15 && ly < -r * 0.15 {
-                        1e3
-                    } else {
-                        (rad - r * 0.72).abs() - stroke
-                    };
-                    let a1 =
-                        dist_to_segment(lx, ly, r * 0.15, -r * 0.72, r * 0.54, -r * 0.72) - stroke;
-                    let a2 =
-                        dist_to_segment(lx, ly, r * 0.54, -r * 0.72, r * 0.44, -r * 0.34) - stroke;
-                    arc.min(a1).min(a2)
-                }
-                GlassMenuIcon::Shutdown => {
-                    let rad = (lx * lx + ly * ly).sqrt();
-                    let arc = if ly < -r * 0.30 && lx.abs() < r * 0.35 {
-                        1e3
-                    } else {
-                        (rad - r * 0.76).abs() - stroke
-                    };
-                    let stem = dist_to_segment(lx, ly, 0.0, -r * 0.88, 0.0, -r * 0.05) - stroke;
-                    arc.min(stem)
-                }
-                GlassMenuIcon::Lock => {
-                    let (body, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly - r * 0.24),
-                        Vec2::new(r * 0.64, r * 0.48),
-                        r * 0.18,
-                        3.0,
-                    );
-                    let shackle_r =
-                        ((lx * lx + (ly + r * 0.28).powi(2)).sqrt() - r * 0.38).abs() - stroke;
-                    let shackle = if ly > -r * 0.24 { 1e3 } else { shackle_r };
-                    (body.abs() - stroke).min(shackle)
-                }
-                GlassMenuIcon::Hide | GlassMenuIcon::Minimize => {
-                    dist_to_segment(lx, ly, -r * 0.66, r * 0.22, r * 0.66, r * 0.22) - stroke
-                }
-                GlassMenuIcon::ShowAll | GlassMenuIcon::Maximize => {
-                    let (frame, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.76, r * 0.62),
-                        r * 0.18,
-                        3.0,
-                    );
-                    frame.abs() - stroke
-                }
-                GlassMenuIcon::Undo => {
-                    let h =
-                        dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, r * 0.42, -r * 0.18) - stroke;
-                    let a1 = dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, -r * 0.24, -r * 0.56)
-                        - stroke;
-                    let a2 =
-                        dist_to_segment(lx, ly, -r * 0.62, -r * 0.18, -r * 0.24, r * 0.20) - stroke;
-                    let v =
-                        dist_to_segment(lx, ly, r * 0.42, -r * 0.18, r * 0.42, r * 0.52) - stroke;
-                    h.min(a1).min(a2).min(v)
-                }
-                GlassMenuIcon::Redo => {
-                    let h =
-                        dist_to_segment(lx, ly, -r * 0.42, -r * 0.18, r * 0.62, -r * 0.18) - stroke;
-                    let a1 =
-                        dist_to_segment(lx, ly, r * 0.62, -r * 0.18, r * 0.24, -r * 0.56) - stroke;
-                    let a2 =
-                        dist_to_segment(lx, ly, r * 0.62, -r * 0.18, r * 0.24, r * 0.20) - stroke;
-                    let v =
-                        dist_to_segment(lx, ly, -r * 0.42, -r * 0.18, -r * 0.42, r * 0.52) - stroke;
-                    h.min(a1).min(a2).min(v)
-                }
-                GlassMenuIcon::SelectAll => {
-                    let (b, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.74, r * 0.74),
-                        r * 0.18,
-                        3.0,
-                    );
-                    let (inner, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.36, r * 0.36),
-                        r * 0.08,
-                        2.0,
-                    );
-                    (b.abs() - stroke).min(inner)
-                }
-                GlassMenuIcon::Search => {
-                    let ring = (((lx + r * 0.18).powi(2) + (ly + r * 0.18).powi(2)).sqrt()
-                        - r * 0.54)
-                        .abs()
-                        - stroke;
-                    let handle =
-                        dist_to_segment(lx, ly, r * 0.22, r * 0.22, r * 0.78, r * 0.78) - stroke;
-                    ring.min(handle)
-                }
-                GlassMenuIcon::Home => {
-                    let r1 = dist_to_segment(lx, ly, -r * 0.76, -r * 0.05, 0.0, -r * 0.76) - stroke;
-                    let r2 = dist_to_segment(lx, ly, 0.0, -r * 0.76, r * 0.76, -r * 0.05) - stroke;
-                    let l =
-                        dist_to_segment(lx, ly, -r * 0.52, -r * 0.16, -r * 0.52, r * 0.72) - stroke;
-                    let ri =
-                        dist_to_segment(lx, ly, r * 0.52, -r * 0.16, r * 0.52, r * 0.72) - stroke;
-                    let bot =
-                        dist_to_segment(lx, ly, -r * 0.52, r * 0.72, r * 0.52, r * 0.72) - stroke;
-                    r1.min(r2).min(l).min(ri).min(bot)
-                }
-                GlassMenuIcon::Desktop | GlassMenuIcon::Computer => {
-                    let (scr, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly - r * 0.12),
-                        Vec2::new(r * 0.84, r * 0.54),
-                        r * 0.16,
-                        3.0,
-                    );
-                    let stand = dist_to_segment(lx, ly, 0.0, r * 0.42, 0.0, r * 0.78) - stroke;
-                    let base =
-                        dist_to_segment(lx, ly, -r * 0.40, r * 0.78, r * 0.40, r * 0.78) - stroke;
-                    (scr.abs() - stroke).min(stand).min(base)
-                }
-                GlassMenuIcon::Downloads => {
-                    let stem = dist_to_segment(lx, ly, 0.0, -r * 0.76, 0.0, r * 0.34) - stroke;
-                    let a1 = dist_to_segment(lx, ly, -r * 0.38, -r * 0.02, 0.0, r * 0.36) - stroke;
-                    let a2 = dist_to_segment(lx, ly, r * 0.38, -r * 0.02, 0.0, r * 0.36) - stroke;
-                    let tray =
-                        dist_to_segment(lx, ly, -r * 0.68, r * 0.74, r * 0.68, r * 0.74) - stroke;
-                    stem.min(a1).min(a2).min(tray)
-                }
-                GlassMenuIcon::TileLeft => {
-                    let (f, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.84, r * 0.64),
-                        r * 0.18,
-                        3.0,
-                    );
-                    let (left, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx + r * 0.38, ly),
-                        Vec2::new(r * 0.30, r * 0.44),
-                        r * 0.08,
-                        2.0,
-                    );
-                    (f.abs() - stroke).min(left)
-                }
-                GlassMenuIcon::TileRight => {
-                    let (f, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.84, r * 0.64),
-                        r * 0.18,
-                        3.0,
-                    );
-                    let (right, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx - r * 0.38, ly),
-                        Vec2::new(r * 0.30, r * 0.44),
-                        r * 0.08,
-                        2.0,
-                    );
-                    (f.abs() - stroke).min(right)
-                }
-                GlassMenuIcon::Center => {
-                    let (f, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.84, r * 0.64),
-                        r * 0.18,
-                        3.0,
-                    );
-                    let (mid, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.34, r * 0.32),
-                        r * 0.08,
-                        2.0,
-                    );
-                    (f.abs() - stroke).min(mid)
-                }
-                GlassMenuIcon::Help => {
-                    let ring = ((lx * lx + ly * ly).sqrt() - r * 0.84).abs() - stroke;
-                    let top =
-                        dist_to_segment(lx, ly, -r * 0.22, -r * 0.36, r * 0.22, -r * 0.36) - stroke;
-                    let mid = dist_to_segment(lx, ly, r * 0.22, -r * 0.36, 0.0, r * 0.05) - stroke;
-                    let dot = (lx * lx + (ly - r * 0.42).powi(2)).sqrt() - stroke * 1.1;
-                    ring.min(top).min(mid).min(dot)
-                }
-                GlassMenuIcon::ViewIcons => {
-                    let d1 = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx + r * 0.40, ly + r * 0.40),
-                        Vec2::new(r * 0.26, r * 0.26),
-                        r * 0.08,
-                        2.0,
-                    )
-                    .0;
-                    let d2 = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx - r * 0.40, ly + r * 0.40),
-                        Vec2::new(r * 0.26, r * 0.26),
-                        r * 0.08,
-                        2.0,
-                    )
-                    .0;
-                    let d3 = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx + r * 0.40, ly - r * 0.40),
-                        Vec2::new(r * 0.26, r * 0.26),
-                        r * 0.08,
-                        2.0,
-                    )
-                    .0;
-                    let d4 = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx - r * 0.40, ly - r * 0.40),
-                        Vec2::new(r * 0.26, r * 0.26),
-                        r * 0.08,
-                        2.0,
-                    )
-                    .0;
-                    d1.min(d2).min(d3).min(d4)
-                }
-                GlassMenuIcon::ViewList => {
-                    let l1 =
-                        dist_to_segment(lx, ly, -r * 0.68, -r * 0.44, r * 0.68, -r * 0.44) - stroke;
-                    let l2 = dist_to_segment(lx, ly, -r * 0.68, 0.0, r * 0.68, 0.0) - stroke;
-                    let l3 =
-                        dist_to_segment(lx, ly, -r * 0.68, r * 0.44, r * 0.68, r * 0.44) - stroke;
-                    l1.min(l2).min(l3)
-                }
-                GlassMenuIcon::ViewColumns => {
-                    let (f, _) = sdf_rounded_squircle_with_grad(
-                        Vec2::new(lx, ly),
-                        Vec2::new(r * 0.84, r * 0.66),
-                        r * 0.16,
-                        3.0,
-                    );
-                    let c1 =
-                        dist_to_segment(lx, ly, -r * 0.26, -r * 0.60, -r * 0.26, r * 0.60) - stroke;
-                    let c2 =
-                        dist_to_segment(lx, ly, r * 0.26, -r * 0.60, r * 0.26, r * 0.60) - stroke;
-                    (f.abs() - stroke).min(c1).min(c2)
-                }
-            };
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 1e-3 {
-                alpha[py * side + px] = (cov * 255.0 + 0.5) as u8;
-            }
-        }
-    }
-    RenderedLabel {
-        width: side,
-        height: side,
-        alpha,
-    }
+    use mako_ui::cupertino as set;
+    let side = ((r * 1.3 + 3.0) * 2.0).ceil().max(12.0) as usize;
+    let symbol = match icon {
+        GlassMenuIcon::None => return RenderedLabel { width: side, height: side, alpha: vec![0; side * side] },
+        GlassMenuIcon::Pin => set::PIN,
+        GlassMenuIcon::Unpin => set::PIN_SLASH,
+        GlassMenuIcon::Close | GlassMenuIcon::Quit => set::XMARK_CIRCLE,
+        GlassMenuIcon::Taskbar => set::RECTANGLE_DOCK,
+        GlassMenuIcon::Autostart => set::BOLT,
+        GlassMenuIcon::Appearance => set::CIRCLE_LEFTHALF_FILL,
+        GlassMenuIcon::Open => set::ARROW_UP_RIGHT_SQUARE,
+        GlassMenuIcon::QuickLook => set::EYE,
+        GlassMenuIcon::NewFolder => set::FOLDER_BADGE_PLUS,
+        GlassMenuIcon::Cut => set::SCISSORS,
+        GlassMenuIcon::Copy => set::DOC_ON_DOC,
+        GlassMenuIcon::Paste => set::DOC_ON_CLIPBOARD,
+        GlassMenuIcon::Rename => set::PENCIL,
+        GlassMenuIcon::Trash => set::TRASH,
+        GlassMenuIcon::Delete => set::TRASH_SLASH,
+        GlassMenuIcon::Terminal => set::CHEVRON_LEFT_SLASH_CHEVRON_RIGHT,
+        GlassMenuIcon::Reveal => set::VIEWFINDER,
+        GlassMenuIcon::Info => set::INFO_CIRCLE,
+        GlassMenuIcon::Tag => set::TAG,
+        GlassMenuIcon::NewTab => set::PLUS_SQUARE_ON_SQUARE,
+        GlassMenuIcon::Folder => set::FOLDER,
+        GlassMenuIcon::File => set::DOC,
+        GlassMenuIcon::Settings => set::GEAR_ALT,
+        GlassMenuIcon::ForceQuit => set::XMARK_OCTAGON,
+        GlassMenuIcon::Sleep => set::MOON,
+        GlassMenuIcon::Restart | GlassMenuIcon::Refresh => set::ARROW_CLOCKWISE,
+        GlassMenuIcon::Shutdown => set::POWER,
+        GlassMenuIcon::Lock => set::LOCK,
+        GlassMenuIcon::Hide => set::EYE_SLASH,
+        GlassMenuIcon::ShowAll => set::MACWINDOW,
+        GlassMenuIcon::Undo => set::ARROW_UTURN_LEFT,
+        GlassMenuIcon::Redo => set::ARROW_UTURN_RIGHT,
+        GlassMenuIcon::SelectAll => set::CHECKMARK_SQUARE,
+        GlassMenuIcon::Search => set::SEARCH,
+        GlassMenuIcon::Home => set::HOUSE,
+        GlassMenuIcon::Desktop => set::RECTANGLE_DOCK,
+        GlassMenuIcon::Downloads => set::ARROW_DOWN_CIRCLE,
+        GlassMenuIcon::Computer => set::DESKTOPCOMPUTER,
+        GlassMenuIcon::Minimize => set::MINUS_CIRCLE,
+        GlassMenuIcon::Maximize => set::ARROW_UP_LEFT_ARROW_DOWN_RIGHT,
+        // The set names these two after the half that is not filled.
+        GlassMenuIcon::TileLeft => set::SQUARE_RIGHTHALF_FILL,
+        GlassMenuIcon::TileRight => set::SQUARE_LEFTHALF_FILL,
+        GlassMenuIcon::Center => set::SQUARE_SPLIT_2X1,
+        GlassMenuIcon::Help => set::QUESTION_CIRCLE,
+        GlassMenuIcon::ViewIcons => set::SQUARE_GRID_2X2,
+        GlassMenuIcon::ViewList => set::LIST_BULLET,
+        GlassMenuIcon::ViewColumns => set::RECTANGLE_SPLIT_3X1,
+    };
+    let alpha = set::mask_at(symbol, side as u32, r * 2.35);
+    RenderedLabel { width: side, height: side, alpha }
 }
 
 fn rasterize_checkmark_mask(size: f32) -> RenderedLabel {
@@ -4155,23 +3728,54 @@ mod tests {
         (size, crate::launcher::snapshots::over(&desktop, &glass))
     }
 
+    const EVERY_ICON: [GlassMenuIcon; 46] = {
+        use GlassMenuIcon as I;
+        [
+            I::Pin, I::Unpin, I::Close, I::Taskbar, I::Autostart, I::Appearance, I::Open, I::QuickLook, I::NewFolder,
+            I::Cut, I::Copy, I::Paste, I::Rename, I::Trash, I::Delete, I::Terminal, I::Reveal, I::Info, I::Tag,
+            I::NewTab, I::Folder, I::File, I::Settings, I::ForceQuit, I::Sleep, I::Restart, I::Shutdown, I::Lock,
+            I::Hide, I::ShowAll, I::Undo, I::Redo, I::SelectAll, I::Search, I::Home, I::Downloads, I::Computer,
+            I::Minimize, I::Maximize, I::TileLeft, I::TileRight, I::Center, I::Help, I::ViewIcons, I::ViewList,
+            I::ViewColumns,
+        ]
+    };
+
+    /// The menus' icons at 100 % and 200 %:
+    /// `MAKO_PANEL_SNAPSHOT_DIR=<dir> cargo test -p platform-windows menu_icons_snapshot -- --ignored`
     #[test]
-    fn the_settings_icon_is_a_gear_at_every_scale() {
+    #[ignore = "writes a PNG snapshot for manual review"]
+    fn menu_icons_snapshot() {
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR") else { return };
+        let (w, h) = (48 * 12, 48 * 8);
+        let mut rgb = vec![255u8; w * h * 3];
+        for (half, scale) in [1.0f32, 2.0].into_iter().enumerate() {
+            for (i, icon) in EVERY_ICON.into_iter().enumerate() {
+                let mask = rasterize_icon_mask(icon, 6.1 * scale);
+                let (x0, y0) = (i % 12 * 48 + 24 - mask.width / 2, (i / 12 + half * 4) * 48 + 24 - mask.height / 2);
+                for (at, &a) in mask.alpha.iter().enumerate() {
+                    let px = (y0 + at / mask.width) * w + x0 + at % mask.width;
+                    rgb[px * 3..][..3].fill(255 - a);
+                }
+            }
+        }
+        let path = std::path::Path::new(&dir).join("menu-icons.png");
+        std::fs::write(path, crate::test_png::encode_png(w as u32, h as u32, &rgb)).unwrap();
+    }
+
+    /// Every menu icon has ink, is whole at every scale, and only those that mean the same look alike.
+    #[test]
+    fn every_menu_icon_is_drawn_whole() {
+        let all = EVERY_ICON;
         for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
-            let r = 6.1 * scale;
-            let mask = rasterize_icon_mask(GlassMenuIcon::Settings, r);
-            let side = mask.width;
-            let at = |x: usize, y: usize| mask.alpha[y * side + x];
-            assert!(at(side / 2, side / 2) < 40, "its middle is a hole at {scale}");
-            let cut = (0..side).any(|i| at(i, 0).max(at(0, i)).max(at(i, side - 1)).max(at(side - 1, i)) > 0);
-            assert!(!cut, "no tooth is cut at {scale}");
-            // Around the middle of the teeth, it goes in and out of one eight times.
-            let inside = |step: usize| {
-                let angle = (step as f32 + 0.5) / 720.0 * std::f32::consts::TAU;
-                gear_distance(angle.cos() * r * 0.91, angle.sin() * r * 0.91, r) < 0.0
-            };
-            let teeth = (0..720).filter(|&step| inside(step) && !inside((step + 1) % 720)).count();
-            assert_eq!(teeth, 8);
+            let masks = all.map(|icon| rasterize_icon_mask(icon, 6.1 * scale));
+            for (i, (icon, mask)) in all.iter().zip(&masks).enumerate() {
+                let side = mask.width;
+                let at = |x: usize, y: usize| mask.alpha[y * side + x];
+                assert!(mask.alpha.iter().any(|&a| a > 120), "{icon:?} at {scale}");
+                let cut = (0..side).any(|i| at(i, 0).max(at(0, i)).max(at(i, side - 1)).max(at(side - 1, i)) > 0);
+                assert!(!cut, "{icon:?} is cut at {scale}");
+                assert!(masks[..i].iter().all(|other| other.alpha != mask.alpha), "{icon:?} looks like another");
+            }
         }
     }
 

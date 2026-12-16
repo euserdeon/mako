@@ -133,3 +133,5 @@ cargo run --release -p tidal-glass --features demo-app
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE).
+
+The interface's icons are [Cupertino Icons](https://pub.dev/packages/cupertino_icons), © 2016 Vladimir Kharlampidi, under the [MIT License](crates/mako-ui/assets/cupertino/LICENSE).

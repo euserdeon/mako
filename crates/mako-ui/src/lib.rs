@@ -16,6 +16,7 @@
 pub mod bitmap_font;
 pub mod canvas;
 pub mod color;
+pub mod cupertino;
 pub mod geom;
 pub mod glass_surface;
 pub mod icons;

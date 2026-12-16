@@ -36,15 +36,8 @@ pub(crate) enum PanelGlyph {
     Person,
     /// An arrow out of a door.
     Leave,
-    Bolt,
     ChevronLeft,
     ChevronRight,
-    House,
-    /// Four squares: every app.
-    Grid,
-    Page,
-    Clipboard,
-    Timer,
     Stopwatch,
     Calendar,
     Sliders,
@@ -72,8 +65,61 @@ thread_local! {
     static APPEARANCE: RefCell<AppearanceMasks> = RefCell::new(HashMap::new());
 }
 
-/// A white alpha mask (`side * side`, `0..=255`) of `kind`, `side` physical pixels square.
+/// `kind` among the Cupertino icons, which every panel but Control Center draws; `None` where the set
+/// has none like it.
+fn symbol(kind: PanelGlyph) -> Option<char> {
+    use mako_ui::cupertino as set;
+    Some(match kind {
+        PanelGlyph::Wifi => set::WIFI,
+        PanelGlyph::Bluetooth => set::BLUETOOTH,
+        PanelGlyph::Moon => set::MOON_FILL,
+        PanelGlyph::BellSlash => set::BELL_SLASH_FILL,
+        PanelGlyph::Sun => set::SUN_MAX_FILL,
+        PanelGlyph::Speaker => set::SPEAKER_2_FILL,
+        PanelGlyph::SpeakerMuted => set::SPEAKER_SLASH_FILL,
+        PanelGlyph::Play => set::PLAY_FILL,
+        PanelGlyph::Pause => set::PAUSE_FILL,
+        PanelGlyph::Forward => set::FORWARD_FILL,
+        PanelGlyph::Backward => set::BACKWARD_FILL,
+        PanelGlyph::Note => set::MUSIC_NOTE,
+        PanelGlyph::Power => set::POWER,
+        PanelGlyph::Lock => set::LOCK_FILL,
+        PanelGlyph::Restart => set::ARROW_CLOCKWISE,
+        PanelGlyph::Person => set::PERSON_FILL,
+        PanelGlyph::ChevronLeft => set::CHEVRON_LEFT,
+        PanelGlyph::ChevronRight => set::CHEVRON_RIGHT,
+        PanelGlyph::Stopwatch => set::STOPWATCH,
+        PanelGlyph::Calendar => set::CALENDAR,
+        PanelGlyph::Sliders => set::SLIDER_HORIZONTAL_3,
+        PanelGlyph::Output | PanelGlyph::Ethernet | PanelGlyph::Leave => return None,
+    })
+}
+
+thread_local! {
+    /// The Cupertino masks already drawn on this thread, by icon and size.
+    static SYMBOLS: RefCell<HashMap<(char, u32), Mask>> = RefCell::new(HashMap::new());
+}
+
+/// The mask of one of the Cupertino icons, `side` pixels square.
+pub(crate) fn symbol_mask(icon: char, side: u32) -> Mask {
+    SYMBOLS.with(|masks| {
+        let mut masks = masks.borrow_mut();
+        if masks.len() >= MASKS_KEPT && !masks.contains_key(&(icon, side)) {
+            masks.clear();
+        }
+        let drawn = || mako_ui::cupertino::mask_at(icon, side, side as f32).into();
+        masks.entry((icon, side)).or_insert_with(drawn).clone()
+    })
+}
+
+/// `kind` as every panel but Control Center has it: from the Cupertino icons, where they have it.
 pub(crate) fn mask(kind: PanelGlyph, side: u32) -> Mask {
+    symbol(kind).map_or_else(|| own_mask(kind, side), |icon| symbol_mask(icon, side.clamp(6, 128)))
+}
+
+/// Mako's own drawing of `kind`, as Control Center has it: a white alpha mask (`side * side`,
+/// `0..=255`), `side` physical pixels square.
+pub(crate) fn own_mask(kind: PanelGlyph, side: u32) -> Mask {
     MASKS.with(|masks| {
         if let Some(mask) = masks.borrow().get(&(kind, side)) {
             return mask.clone();
@@ -224,47 +270,12 @@ fn distance(kind: PanelGlyph, x: f32, y: f32, stroke: f32) -> f32 {
                 .min(segment(x, y, 0.54, 0.28, 0.82, 0.0));
             door.min(arrow - stroke * 0.62)
         }
-        PanelGlyph::Bolt => {
-            polygon(
-                x,
-                y,
-                &[(0.20, -0.90), (-0.52, 0.14), (-0.04, 0.14), (-0.20, 0.90), (0.52, -0.16), (0.04, -0.16)],
-            ) - 0.03
-        }
         PanelGlyph::ChevronLeft => segment(x, y, 0.22, -0.52, -0.28, 0.0)
             .min(segment(x, y, -0.28, 0.0, 0.22, 0.52))
             - stroke * 0.70,
         PanelGlyph::ChevronRight => segment(x, y, -0.22, -0.52, 0.28, 0.0)
             .min(segment(x, y, 0.28, 0.0, -0.22, 0.52))
             - stroke * 0.70,
-        PanelGlyph::House => polygon(x, y, &[(0.0, -0.74), (0.78, -0.04), (-0.78, -0.04)])
-            .min(rounded_box(x, y - 0.30, 0.52, 0.40, 0.06))
-            .max(-rounded_box(x, y - 0.46, 0.15, 0.26, 0.05))
-            - 0.04,
-        PanelGlyph::Grid => {
-            rounded_box(x.abs() - 0.40, y.abs() - 0.40, 0.28, 0.28, 0.10)
-        }
-        PanelGlyph::Page => {
-            let sheet = rounded_box(x, y, 0.54, 0.74, 0.16);
-            let lines = segment(x, y, -0.24, -0.02, 0.24, -0.02)
-                .min(segment(x, y, -0.24, 0.32, 0.10, 0.32))
-                - stroke * 0.55;
-            sheet.max(-lines).max(-polygon(x, y, &[(0.18, -0.80), (0.60, -0.80), (0.60, -0.36)]))
-        }
-        PanelGlyph::Clipboard => {
-            let lines = segment(x, y, -0.22, 0.10, 0.22, 0.10)
-                .min(segment(x, y, -0.22, 0.42, 0.10, 0.42))
-                - stroke * 0.55;
-            let clip = rounded_box(x, y + 0.60, 0.26, 0.17, 0.08);
-            rounded_box(x, y - 0.08, 0.56, 0.70, 0.16)
-                .max(-lines)
-                .max(-(clip - stroke * 0.7))
-                .min(clip)
-        }
-        PanelGlyph::Timer => ring(x, y, 0.70, stroke * 0.66).min(
-            segment(x, y, 0.0, 0.0, 0.0, -0.42).min(segment(x, y, 0.0, 0.0, 0.28, 0.16))
-                - stroke * 0.62,
-        ),
         PanelGlyph::Stopwatch => ring(x, y - 0.14, 0.60, stroke * 0.66)
             .min(segment(x, y, 0.0, 0.14, 0.22, -0.12) - stroke * 0.62)
             .min(rounded_box(x, y + 0.74, 0.20, 0.09, 0.05))
@@ -378,7 +389,7 @@ fn waves(x: f32, y: f32, stroke: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const ALL: [PanelGlyph; 30] = [
+    const ALL: [PanelGlyph; 24] = [
         PanelGlyph::Wifi,
         PanelGlyph::Bluetooth,
         PanelGlyph::Moon,
@@ -395,17 +406,11 @@ mod tests {
         PanelGlyph::Ethernet,
         PanelGlyph::Power,
         PanelGlyph::Lock,
-        PanelGlyph::Bolt,
         PanelGlyph::Restart,
         PanelGlyph::Person,
         PanelGlyph::Leave,
         PanelGlyph::ChevronLeft,
         PanelGlyph::ChevronRight,
-        PanelGlyph::House,
-        PanelGlyph::Grid,
-        PanelGlyph::Page,
-        PanelGlyph::Clipboard,
-        PanelGlyph::Timer,
         PanelGlyph::Stopwatch,
         PanelGlyph::Calendar,
         PanelGlyph::Sliders,
@@ -416,8 +421,8 @@ mod tests {
         for glyph in ALL {
             for side in [15, 21, 24, 32] {
                 let fresh = rasterize(side, |x, y, stroke| distance(glyph, x, y, stroke));
-                let first = mask(glyph, side);
-                let again = mask(glyph, side);
+                let first = own_mask(glyph, side);
+                let again = own_mask(glyph, side);
                 assert!(first[..] == fresh[..], "{glyph:?} at {side}");
                 assert!(
                     Rc::ptr_eq(&first, &again),
@@ -429,7 +434,7 @@ mod tests {
         for side in 6..=128 {
             let fresh = rasterize(side, |x, y, stroke| distance(PanelGlyph::Sun, x, y, stroke));
             assert!(
-                mask(PanelGlyph::Sun, side)[..] == fresh[..],
+                own_mask(PanelGlyph::Sun, side)[..] == fresh[..],
                 "sun at {side}"
             );
         }
@@ -447,7 +452,7 @@ mod tests {
     #[test]
     fn every_glyph_draws_a_visible_mark_inside_its_box() {
         for glyph in ALL {
-            let m = mask(glyph, 24);
+            let m = own_mask(glyph, 24);
             let inked = m.iter().filter(|&&a| a > 128).count();
             assert!(inked > 12, "{glyph:?} is visually empty ({inked} px)");
             assert!(inked < 24 * 24 * 3 / 4, "{glyph:?} fills its whole box");
@@ -465,7 +470,7 @@ mod tests {
         for side in [16, 24, 48] {
             for (night, glyph) in [(0.0, PanelGlyph::Sun), (1.0, PanelGlyph::Moon)] {
                 let morph = appearance_mask(side, night);
-                let fixed = mask(glyph, side);
+                let fixed = own_mask(glyph, side);
                 let worst = morph
                     .iter()
                     .zip(fixed.iter())
@@ -523,6 +528,17 @@ mod tests {
         }
     }
 
+    /// Control Center keeps Mako's own drawings; everything else has the Cupertino icons, each once.
+    #[test]
+    fn the_panels_have_the_cupertino_icons_and_control_center_its_own() {
+        for glyph in ALL {
+            let shown = mask(glyph, 20);
+            assert!(shown.iter().filter(|&&a| a > 128).count() > 8, "{glyph:?}");
+            assert_eq!(shown[..] == own_mask(glyph, 20)[..], symbol(glyph).is_none(), "{glyph:?}");
+            assert!(Rc::ptr_eq(&shown, &mask(glyph, 20)), "{glyph:?} is drawn twice");
+        }
+    }
+
     #[test]
     fn a_polygon_is_negative_inside_and_positive_outside() {
         let square = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
@@ -532,8 +548,8 @@ mod tests {
 
     #[test]
     fn backward_mirrors_forward() {
-        let f = mask(PanelGlyph::Forward, 20);
-        let b = mask(PanelGlyph::Backward, 20);
+        let f = own_mask(PanelGlyph::Forward, 20);
+        let b = own_mask(PanelGlyph::Backward, 20);
         for y in 0..20 {
             for x in 0..20 {
                 assert_eq!(f[y * 20 + x], b[y * 20 + (19 - x)]);

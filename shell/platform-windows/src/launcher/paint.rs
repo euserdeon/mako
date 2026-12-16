@@ -295,13 +295,20 @@ fn when(opened_ms: u64, (now, now_ms): (DateTime, u64), lang: Language, use_24h:
     }
 }
 
-const fn tab_glyph(tab: LauncherTab) -> PanelGlyph {
-    match tab {
-        LauncherTab::Home => PanelGlyph::House,
-        LauncherTab::Apps => PanelGlyph::Grid,
-        LauncherTab::Files => PanelGlyph::Page,
-        LauncherTab::Actions => PanelGlyph::Bolt,
-        LauncherTab::Clipboard => PanelGlyph::Clipboard,
+/// A tab's icon: filled while it is the chosen one, and else in lines, as fine as the rest.
+const fn tab_symbol(tab: LauncherTab, chosen: bool) -> char {
+    use mako_ui::cupertino as set;
+    match (tab, chosen) {
+        (LauncherTab::Home, true) => set::HOUSE_FILL,
+        (LauncherTab::Home, false) => set::HOUSE,
+        (LauncherTab::Apps, true) => set::SQUARE_GRID_2X2_FILL,
+        (LauncherTab::Apps, false) => set::SQUARE_GRID_2X2,
+        (LauncherTab::Files, true) => set::DOC_FILL,
+        (LauncherTab::Files, false) => set::DOC,
+        (LauncherTab::Actions, true) => set::BOLT_FILL,
+        (LauncherTab::Actions, false) => set::BOLT,
+        (LauncherTab::Clipboard, true) => set::DOC_ON_CLIPBOARD_FILL,
+        (LauncherTab::Clipboard, false) => set::DOC_ON_CLIPBOARD,
     }
 }
 
@@ -824,13 +831,19 @@ impl LauncherPanel {
         for &(tab, r) in &self.plan.tabs {
             let r = self.px(r);
             let chosen = !self.searching() && self.page == Page::Tab(tab);
-            let alpha = if chosen { 1.0 } else { 0.62 };
-            c.draw_glyph(tab_glyph(tab), r.cx(), r.cy(), 22.0 * s, ink, alpha);
+            // The chosen one in the accent colour, its glass left clear, as in macOS's tab bars.
+            let accent = c.accent_rgb();
+            let (rgb, alpha) = match (chosen, c.dark) {
+                (true, false) => (accent, 1.0),
+                (true, true) => (mix_rgb(accent, WHITE, 0.50), 1.0),
+                (false, _) => (ink, 0.58),
+            };
+            c.draw_symbol(tab_symbol(tab, chosen), r.cx(), r.cy(), 21.0 * s, rgb, alpha);
         }
         self.draw_account(c);
         if let Some(power) = self.plan.power {
             let r = self.px(power);
-            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 20.0 * s, ink, 0.85);
+            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 21.0 * s, ink, 0.80);
         }
     }
 

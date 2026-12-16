@@ -77,7 +77,7 @@ use crate::glass_menu::{
 use crate::display_clock::DisplayClock;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_icons::{
-    blend_over, draw_battery_icon, mako_logo, draw_search_icon, draw_wifi_arcs,
+    blend_over, draw_battery_icon, mako_logo, draw_search_icon, draw_wifi,
     plot_ink_pixel, premul_argb, sd_rounded_box,
 };
 use crate::menu_bar_window::BarScrubTarget;
@@ -656,7 +656,7 @@ impl<'a> PanelCanvas<'a> {
         );
     }
 
-    /// A procedural glyph (`panel_glyphs`) `size` pixels square, centered on `(cx, cy)`.
+    /// A glyph (`panel_glyphs`) `size` pixels square, centered on `(cx, cy)`.
     fn draw_glyph(
         &mut self,
         kind: PanelGlyph,
@@ -668,6 +668,26 @@ impl<'a> PanelCanvas<'a> {
     ) {
         let side = size.round().max(6.0) as u32;
         self.draw_mask(&panel_glyphs::mask(kind, side), side, cx, cy, rgb, alpha);
+    }
+
+    /// One of the Cupertino icons, `size` pixels square, centered on `(cx, cy)`.
+    fn draw_symbol(&mut self, icon: char, cx: f32, cy: f32, size: f32, rgb: (u8, u8, u8), alpha: f32) {
+        let side = size.round().max(6.0) as u32;
+        self.draw_mask(&panel_glyphs::symbol_mask(icon, side), side, cx, cy, rgb, alpha);
+    }
+
+    /// The same as Control Center draws it: Mako's own.
+    fn draw_own_glyph(
+        &mut self,
+        kind: PanelGlyph,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+    ) {
+        let side = size.round().max(6.0) as u32;
+        self.draw_mask(&panel_glyphs::own_mask(kind, side), side, cx, cy, rgb, alpha);
     }
 
     /// A glyph's alpha mask, `side` pixels square, centered on `cx`, `cy`.
@@ -3003,15 +3023,12 @@ impl GlassPanelController for NetworkPanel {
                     if net.connected { c.accent_rgb() } else { c.hover_rgb() },
                     if net.connected { 0.92 } else { 0.14 },
                 );
-                draw_wifi_arcs(
+                draw_wifi(
                     c.buf,
-                    c.w,
-                    c.h,
-                    c.ox + badge_cx,
-                    c.oy + badge_cy,
-                    s * 0.68,
+                    (c.w, c.h),
+                    (c.ox + badge_cx, c.oy + badge_cy),
+                    s * 0.86,
                     net.signal_pct,
-                    false,
                     if net.connected { (255, 255, 255) } else { c.text_rgb() },
                     0.96,
                     0.0,
@@ -3833,7 +3850,7 @@ impl ControlCenterPanel {
         let ink = mix_rgb(c.text_rgb(), tint, m.on.value);
         let size = 21.0 * s * pop;
         match glyph {
-            ToggleGlyph::Symbol(glyph) => c.draw_glyph(glyph, cx, cy, size, ink, 1.0),
+            ToggleGlyph::Symbol(glyph) => c.draw_own_glyph(glyph, cx, cy, size, ink, 1.0),
             ToggleGlyph::Appearance => {
                 let side = size.round().max(6.0) as u32;
                 let mask = panel_glyphs::appearance_mask(side, self.night.value);
@@ -3893,7 +3910,7 @@ impl ControlCenterPanel {
             None => {
                 let a = if c.dark { 0.12 } else { 0.55 };
                 c.fill_rounded_rect(art, 11.0 * s, (255, 255, 255), a);
-                c.draw_glyph(
+                c.draw_own_glyph(
                     PanelGlyph::Note,
                     art.cx(),
                     art.cy(),
@@ -3958,7 +3975,7 @@ impl ControlCenterPanel {
             } else {
                 (c.muted_rgb(), 0.6)
             };
-            c.draw_glyph(glyph, b.cx(), b.cy(), size * s * squish, rgb, alpha);
+            c.draw_own_glyph(glyph, b.cx(), b.cy(), size * s * squish, rgb, alpha);
         }
     }
 
@@ -3989,7 +4006,7 @@ impl ControlCenterPanel {
         let track = self.bright_track();
         let icon_a = if enabled { 0.85 } else { 0.4 };
         let ink = c.text_rgb();
-        c.draw_glyph(
+        c.draw_own_glyph(
             PanelGlyph::Sun,
             r.x + 26.0 * s,
             track.cy(),
@@ -3997,7 +4014,7 @@ impl ControlCenterPanel {
             ink,
             icon_a,
         );
-        c.draw_glyph(
+        c.draw_own_glyph(
             PanelGlyph::Sun,
             r.right() - 26.0 * s,
             track.cy(),
@@ -4067,7 +4084,7 @@ impl ControlCenterPanel {
         };
         let ink = c.text_rgb();
         let size = 16.0 * s * (1.0 - 0.12 * m.press.value);
-        c.draw_glyph(speaker, mute.cx(), mute.cy(), size, ink, 0.85);
+        c.draw_own_glyph(speaker, mute.cx(), mute.cy(), size, ink, 0.85);
         c.draw_thin_slider(
             self.vol_track(),
             self.volume_shown.value,
@@ -4081,7 +4098,7 @@ impl ControlCenterPanel {
         let radius = output.w * 0.5 * squish;
         c.draw_glass_disc(output.cx(), output.cy(), radius, 0.0, m.hover.value);
         let size = 19.0 * s * squish;
-        c.draw_glyph(PanelGlyph::Output, output.cx(), output.cy(), size, ink, 0.9);
+        c.draw_own_glyph(PanelGlyph::Output, output.cx(), output.cy(), size, ink, 0.9);
     }
 }
 
@@ -6716,16 +6733,6 @@ fn draw_result_badge(
     is_sel: bool,
 ) {
     let s = c.scale;
-    let badge = match item.kind {
-        SpotlightItemKind::Calculator => "=",
-        SpotlightItemKind::Converter => "⇄",
-        SpotlightItemKind::OpenWindow => "❏",
-        SpotlightItemKind::App => "◈",
-        SpotlightItemKind::Folder => "▣",
-        SpotlightItemKind::RecentFile => "▤",
-        // Drawn below.
-        _ => "",
-    };
     let (badge_bg, badge_bg_alpha, badge_fg) = if is_sel {
         ((255, 255, 255), 0.24, (255, 255, 255))
     } else if let Some(rgb) = item.accent_rgb {
@@ -6748,27 +6755,22 @@ fn draw_result_badge(
         }
     };
     c.fill_circle(bcx, bcy, 13.0 * s, badge_bg, badge_bg_alpha);
-    // No font of the interface has these signs.
-    let glyph = match item.kind {
-        SpotlightItemKind::Action => Some(PanelGlyph::Bolt),
-        SpotlightItemKind::Setting => Some(PanelGlyph::Sliders),
-        SpotlightItemKind::Clipboard => Some(PanelGlyph::Clipboard),
-        SpotlightItemKind::Timer | SpotlightItemKind::Alarm => Some(PanelGlyph::Timer),
-        SpotlightItemKind::CalendarEvent => Some(PanelGlyph::Calendar),
-        _ => None,
+    use mako_ui::cupertino as set;
+    let icon = match item.kind {
+        SpotlightItemKind::Action => set::BOLT_FILL,
+        SpotlightItemKind::Setting => set::SLIDER_HORIZONTAL_3,
+        SpotlightItemKind::Clipboard => set::DOC_ON_CLIPBOARD_FILL,
+        SpotlightItemKind::Timer => set::TIMER,
+        SpotlightItemKind::Alarm => set::ALARM,
+        SpotlightItemKind::CalendarEvent => set::CALENDAR,
+        SpotlightItemKind::Calculator => set::EQUAL,
+        SpotlightItemKind::Converter => set::ARROW_RIGHT_ARROW_LEFT,
+        SpotlightItemKind::OpenWindow => set::MACWINDOW,
+        SpotlightItemKind::App => set::SQUARE_GRID_2X2_FILL,
+        SpotlightItemKind::Folder => set::FOLDER,
+        SpotlightItemKind::RecentFile => set::DOC_FILL,
     };
-    if let Some(glyph) = glyph {
-        c.draw_glyph(glyph, bcx, bcy, 14.0 * s, badge_fg, 0.96);
-        return;
-    }
-    c.draw_text(
-        badge,
-        UiRect::new(bcx - 10.0 * s, bcy - 10.0 * s, 20.0 * s, 20.0 * s),
-        FontRole::Semibold,
-        TextAlign::Center,
-        badge_fg,
-        0.96,
-    );
+    c.draw_symbol(icon, bcx, bcy, 14.0 * s, badge_fg, 0.96);
 }
 
 impl SpotlightPanel {

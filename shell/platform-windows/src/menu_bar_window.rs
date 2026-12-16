@@ -1328,7 +1328,6 @@ impl MonitorMenuBar {
                                 icon_cx,
                                 cy,
                                 s,
-                                kind == MenuBarLiveKind::EventInProgress,
                                 ink_rgb,
                                 0.98,
                                 shadow_alpha,

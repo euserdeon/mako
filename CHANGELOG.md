@@ -87,10 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Changed
 
-- **Menus:** the icon of *Mako Settings…* and of the desktop's *Show View Options* is a gear with eight teeth, legible at every display scale, instead of two circles that looked like a crosshair.
+- **Icons:** Finder, the menu bar and its panels, menus, Spotlight, the launcher, Settings and Calendar use [Cupertino Icons](https://pub.dev/packages/cupertino_icons), in the style of Apple's symbols. Control Center keeps its own.
 
 ### Fixed
 
+- **Spotlight:** apps, folders, files and windows have an icon where there was an empty box.
 - **Desktop and window animations:** the wallpaper no longer jumps a few pixels and the desktop's icons no longer vanish for a moment as an app or Settings opens (#59). The copy of the screen an animation is drawn over now cuts a "Fill" wallpaper where Windows does, and has the desktop's icons and the windows behind in it.
 
 ### Licensing

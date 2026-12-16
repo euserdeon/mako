@@ -159,7 +159,7 @@ impl MacIconAtlas {
         let sz = size.clamp(8, 64);
         self.sidebar_masks
             .entry((kind, sz))
-            .or_insert_with(|| crate::sidebar_glyphs::mask(kind, sz))
+            .or_insert_with(|| sidebar_symbol(kind, sz))
     }
 
     pub fn toolbar_mask(&mut self, kind: ToolbarIconKind, size: u32) -> &[u8] {
@@ -168,6 +168,27 @@ impl MacIconAtlas {
             .entry((kind, sz))
             .or_insert_with(|| mako_ui::icons::render_toolbar_glyph(kind, sz))
     }
+}
+
+/// The sidebar's icon for `kind`: one of Cupertino's, or Mako's own where that set has none.
+fn sidebar_symbol(kind: SidebarIconKind, size: u32) -> Vec<u8> {
+    use mako_ui::cupertino as icon;
+    let symbol = match kind {
+        SidebarIconKind::Recents => icon::CLOCK,
+        SidebarIconKind::Applications => icon::SQUARE_GRID_2X2,
+        SidebarIconKind::Desktop => icon::RECTANGLE_DOCK,
+        SidebarIconKind::Documents => icon::DOC,
+        SidebarIconKind::Downloads => icon::ARROW_DOWN_CIRCLE,
+        SidebarIconKind::Pictures => icon::PHOTO,
+        SidebarIconKind::Music => icon::MUSIC_NOTE,
+        SidebarIconKind::Videos => icon::FILM,
+        SidebarIconKind::Home => icon::HOUSE,
+        SidebarIconKind::OneDrive => icon::CLOUD,
+        SidebarIconKind::ThisPc => icon::DESKTOPCOMPUTER,
+        SidebarIconKind::Drive | SidebarIconKind::TagDot(_) => return crate::sidebar_glyphs::mask(kind, size),
+    };
+    // The sidebar gives an icon its square and no margin.
+    icon::mask_at(symbol, size, size as f32 * 1.08)
 }
 
 /// Renders an authentic macOS blue folder icon with top-left tab, dual-stop cyan-blue gradient,
