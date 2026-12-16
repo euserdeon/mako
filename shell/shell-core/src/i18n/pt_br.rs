@@ -473,6 +473,8 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     general_autostart_hint: "Abre o Mako Shell automaticamente ao entrar no Windows",
     general_replace_taskbar: "Substituir a barra de tarefas",
     general_replace_taskbar_hint: "Oculta a barra de tarefas do Windows enquanto o Mako roda",
+    general_run_as_admin: "Executar o Mako como administrador",
+    general_run_as_admin_hint: "Alcança apps de administrador, mas o Dock não recebe arquivos",
     general_profile: "Perfil e Recuperação",
     general_profile_row: "Perfil de vidro e ajustes",
     general_profile_hint: "Salve ou carregue seu perfil do Mako",

@@ -25,6 +25,9 @@ mod windows_app {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::Context;
+    use platform_windows::elevation::{
+        can_elevate, is_elevated, start_as_user, start_elevated, stay_within_reach,
+    };
     use platform_windows::dock_edge::{
         CoverWatch, EdgeTrigger, edge_strip, full_screen_window, pointer_near_edge, windows_cover,
     };
@@ -573,6 +576,7 @@ mod windows_app {
         /// Wakes this Dock's loop for a request.
         wake: DockWakeHandle,
         sentinel: SentinelGuard,
+        run_as_admin: bool,
         smoke_test_ms: Option<u64>,
         /// Window shadows are off while the shell runs; dropping this puts them back.
         window_shadows: Option<WindowShadowGuard>,
@@ -1373,6 +1377,20 @@ mod windows_app {
                         return;
                     }
                 }
+            }
+        }
+
+        /// Mako runs as administrator from now on, or no longer: it starts anew for that, and it
+        /// is the new one that asks for the user's consent.
+        fn set_run_as_admin(&mut self, enabled: bool, window: &mut LayeredDockWindow) {
+            let DockRole::Main(main) = &mut self.role else {
+                return;
+            };
+            main.run_as_admin = enabled;
+            self.save_config();
+            if if enabled { can_elevate() } else { is_elevated() } {
+                START_ANEW.store(true, Ordering::Release);
+                self.shutdown_before_exit(window);
             }
         }
 
@@ -2697,6 +2715,7 @@ mod windows_app {
             cfg.set_appearance(self.appearance, mode);
             cfg.pinned_tray_items = self.pinned_tray_keys.clone();
             if let DockRole::Main(main) = &self.role {
+                cfg.run_as_admin = main.run_as_admin;
                 cfg.dynamic_wallpaper = main.dynamic_wallpaper;
                 cfg.light_wallpaper = main.light_wallpaper.clone();
                 cfg.dark_wallpaper = main.dark_wallpaper.clone();
@@ -4653,6 +4672,7 @@ mod windows_app {
                     // never touch the Dock's Liquid Glass theme.
                     let mut preview = None;
                     let mut set_replace_taskbar = None;
+                    let mut set_run_as_admin = None;
                     let mut set_dynamic_wallpaper = None;
                     let mut set_desktop = None;
                     let mut calendar = false;
@@ -4668,6 +4688,9 @@ mod windows_app {
                             }
                             FinderMessage::SetReplaceTaskbar { enabled } => {
                                 set_replace_taskbar = Some(enabled);
+                            }
+                            FinderMessage::SetRunAsAdmin { enabled } => {
+                                set_run_as_admin = Some(enabled);
                             }
                             FinderMessage::SetDynamicWallpaper {
                                 enabled,
@@ -4744,6 +4767,9 @@ mod windows_app {
                         && enabled != self.replace_taskbar
                     {
                         self.toggle_replace_taskbar(window);
+                    }
+                    if let Some(enabled) = set_run_as_admin {
+                        self.set_run_as_admin(enabled, window);
                     }
                     if let Some((enabled, light_path, dark_path)) = set_dynamic_wallpaper {
                         let now_dark = self.appearance.interface.dark(self.os_dark);
@@ -5119,7 +5145,27 @@ mod windows_app {
         }
     }
 
+    /// This Mako is to be followed by another one once it has put everything back.
+    static START_ANEW: AtomicBool = AtomicBool::new(false);
+
     pub fn run() -> anyhow::Result<()> {
+        run_shell()?;
+        if START_ANEW.load(Ordering::Acquire) {
+            start_as_user(&std::env::args().skip(1).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    /// `None` when Mako runs already.
+    fn only_instance() -> anyhow::Result<Option<SingleInstanceGuard>> {
+        match SingleInstanceGuard::acquire() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(PortError::AlreadyRunning) => Ok(None),
+            Err(e) => Err(e).context("failed to acquire single-instance mutex"),
+        }
+    }
+
+    fn run_shell() -> anyhow::Result<()> {
         // 1. Per-Monitor v2 DPI awareness before any Win32 window or monitor queries.
         enable_per_monitor_v2();
 
@@ -5129,10 +5175,8 @@ mod windows_app {
         }
 
         // 2. Single-instance mutex (clean exit if already running).
-        let _single_instance = match SingleInstanceGuard::acquire() {
-            Ok(guard) => guard,
-            Err(PortError::AlreadyRunning) => return Ok(()),
-            Err(e) => return Err(e).context("failed to acquire single-instance mutex"),
+        let Some(mut single_instance) = only_instance()? else {
+            return Ok(());
         };
 
         let config_path = cli.config_path.unwrap_or_else(default_config_path);
@@ -5140,6 +5184,20 @@ mod windows_app {
         let config_existed = config_path.exists();
         let mut config = DockConfig::load_or_create(&config_path)
             .with_context(|| format!("failed to load dock config at {}", config_path.display()))?;
+        if config.run_as_admin && can_elevate() && cli.smoke_test_ms.is_none() {
+            // The one that takes over finds nobody here.
+            drop(single_instance);
+            if start_elevated(&std::env::args().skip(1).collect::<Vec<_>>()) {
+                return Ok(());
+            }
+            // Not allowed to: then as any app, until the next start.
+            let Some(guard) = only_instance()? else {
+                return Ok(());
+            };
+            single_instance = guard;
+        }
+        let _single_instance = single_instance;
+        stay_within_reach();
         if !config_existed
             && config.stacks.is_empty()
             && let Some(downloads) = default_downloads_folder()
@@ -5353,6 +5411,7 @@ mod windows_app {
             wake: window.ipc_wake_handle(),
             sentinel: SentinelGuard::spawn(),
             smoke_test_ms: cli.smoke_test_ms,
+            run_as_admin: config.run_as_admin,
             window_shadows: Some(window_shadows),
             desktop: cli
                 .smoke_test_ms

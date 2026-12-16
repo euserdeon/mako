@@ -66,6 +66,12 @@ const INDEX: &[IndexedItem] = &[
     },
     IndexedItem {
         page: Page::General,
+        control: Some(Control::GeneralRunAsAdmin),
+        title: |t| t.general_run_as_admin,
+        extras: &[|t| t.general_startup, |t| t.general_run_as_admin_hint],
+    },
+    IndexedItem {
+        page: Page::General,
         control: Some(Control::GeneralExportProfile),
         title: |t| t.general_export,
         extras: &[|t| t.general_profile, |t| t.general_profile_row, |t| t.general_profile_hint],

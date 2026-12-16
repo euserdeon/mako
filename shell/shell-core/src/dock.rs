@@ -62,6 +62,9 @@ pub struct DockConfig {
     pub reserve_appbar: bool,
     #[serde(default = "default_replace_taskbar")]
     pub replace_taskbar: bool,
+    /// `Settings → General → Run as administrator`.
+    #[serde(default)]
+    pub run_as_admin: bool,
     #[serde(default = "default_true")]
     pub animate_launch: bool,
     #[serde(default = "default_true")]
@@ -251,6 +254,7 @@ impl DockConfig {
             edge_gap: DockPreferences::EDGE_GAP,
             reserve_appbar: false,
             replace_taskbar: default_replace_taskbar(),
+            run_as_admin: false,
             animate_launch: true,
             show_indicators: true,
             show_recents: false,
@@ -1387,6 +1391,7 @@ impl DockModel {
             edge_gap: DockPreferences::EDGE_GAP,
             reserve_appbar,
             replace_taskbar,
+            run_as_admin: false,
             animate_launch: true,
             show_indicators: true,
             show_recents: self.show_recents,

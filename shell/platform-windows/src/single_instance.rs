@@ -1,5 +1,5 @@
 use shell_ports::PortError;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::PCWSTR;
 
@@ -21,6 +21,10 @@ impl SingleInstanceGuard {
         let wide = to_wide_null(mutex_name);
         // SAFETY: `wide` is a valid NUL-terminated UTF-16 mutex name.
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.map_err(|e| {
+            // It is there, of a Mako that runs as administrator.
+            if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                return PortError::AlreadyRunning;
+            }
             PortError::OsError {
                 op: "CreateMutexW",
                 message: e.to_string(),

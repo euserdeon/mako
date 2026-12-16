@@ -67,6 +67,10 @@ pub enum FinderMessage {
     SetReplaceTaskbar {
         enabled: bool,
     },
+    /// Whether Mako runs as administrator, from Settings -> General. It starts anew to do so.
+    SetRunAsAdmin {
+        enabled: bool,
+    },
     /// Dynamic Light/Dark desktop wallpaper preferences from Settings -> Wallpaper.
     SetDynamicWallpaper {
         enabled: bool,

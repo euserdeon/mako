@@ -825,6 +825,17 @@ fn launch_through_shell(
     args: &[String],
     trace: Option<DockLaunchTrace>,
 ) -> Result<(), PortError> {
+    if crate::elevation::is_elevated() {
+        if let Some(trace) = trace {
+            trace.record(format_args!("method=Explorer target={exec:?} argc={}", args.len()));
+        }
+        return crate::elevation::open_as_user(exec, &shell_parameters(exec, args)).map_err(
+            |err| PortError::LaunchFailed {
+                exec: exec.to_string(),
+                message: format!("through Explorer: {err}"),
+            },
+        );
+    }
     let wide_exec = to_wide_null(exec);
     let wide_args = (!args.is_empty()).then(|| to_wide_null(&shell_parameters(exec, args)));
     let mut info = SHELLEXECUTEINFOW {
@@ -873,7 +884,7 @@ fn launch_through_shell(
 }
 
 /// Encodes the `dock.json` argument vector for Windows' argv parser.
-fn shell_parameters(exec: &str, args: &[String]) -> String {
+pub(crate) fn shell_parameters(exec: &str, args: &[String]) -> String {
     let name = exec.rsplit(['\\', '/']).next().unwrap_or(exec);
     if name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd") {
         // cmd parses /C and /K as shell commands, not as a Windows argv vector.

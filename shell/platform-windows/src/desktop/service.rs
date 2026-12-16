@@ -1,9 +1,10 @@
 //! The Dock's side of the desktop: starts `mako-desktop.exe` while the desktop is on, tells it
 //! what changes, and starts it again when it fails.
 
+use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -149,7 +150,7 @@ impl Keeper {
             crate::shell_diag("desktop: gave up after it failed several times");
             return;
         }
-        let Some(mut child) = spawn(&self.config) else {
+        let Some(wait) = spawn(&self.config) else {
             crate::shell_diag("desktop: mako-desktop.exe did not start");
             return;
         };
@@ -158,7 +159,7 @@ impl Keeper {
         let _ = std::thread::Builder::new()
             .name("mako-desktop-wait".into())
             .spawn(move || {
-                let _ = child.wait();
+                wait();
                 let _ = orders.send(Order::Gone);
             });
         // `dock.json` is written a moment after a change, so it may not say yet what is chosen.
@@ -191,19 +192,29 @@ fn tell(message: &DesktopMessage) {
     }
 }
 
-fn spawn(config: &Path) -> Option<Child> {
+/// Starts the desktop, and gives what waits until it is gone.
+fn spawn(config: &Path) -> Option<Box<dyn FnOnce() + Send>> {
     let exe = std::env::current_exe()
         .ok()?
         .with_file_name("mako-desktop.exe");
-    Command::new(exe)
-        .arg("--parent")
-        .arg(std::process::id().to_string())
-        .arg("--config")
-        .arg(config)
-        .arg("--on")
+    let args: [OsString; 5] = [
+        "--parent".into(),
+        std::process::id().to_string().into(),
+        "--config".into(),
+        config.into(),
+        "--on".into(),
+    ];
+    // Files are dragged to and from it, which Windows allows between equals only.
+    if crate::elevation::is_elevated() {
+        let process = crate::elevation::spawn_as_user(&exe, &args)?;
+        return Some(Box::new(move || process.wait()));
+    }
+    let mut child = Command::new(exe)
+        .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .ok()
+        .ok()?;
+    Some(Box::new(move || drop(child.wait())))
 }
 
 /// Has `shell-recovery.exe` show Explorer's icons again when this process dies, however it does.

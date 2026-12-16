@@ -267,6 +267,8 @@ pub fn run_settings_app() -> Result<(), PortError> {
     let initial_general = GeneralState {
         autostart: is_autostart_enabled(),
         replace_taskbar: loaded_config.replace_taskbar,
+        run_as_admin: loaded_config.run_as_admin,
+        may_be_admin: crate::elevation::is_elevated() || crate::elevation::can_elevate(),
         recovery_ready: is_recovery_watchdog_present(),
         wallpaper_fit,
         dynamic_wallpaper: loaded_config.dynamic_wallpaper,
@@ -493,6 +495,8 @@ impl SettingsApp {
                 general: GeneralState {
                     autostart: false,
                     replace_taskbar: false,
+                    run_as_admin: false,
+                    may_be_admin: true,
                     recovery_ready: true,
                     wallpaper_fit: shell_core::WallpaperFit::Fill,
                     dynamic_wallpaper: false,
@@ -995,6 +999,33 @@ impl SettingsApp {
                 }
                 return;
             }
+            Control::GeneralRunAsAdmin => {
+                if !self.view.general.may_be_admin {
+                    return;
+                }
+                let next = !self.view.general.run_as_admin;
+                self.view.general.run_as_admin = next;
+                self.mark_control(Some(control));
+                if self.os_side_effects {
+                    let config_path = self.config_path.clone();
+                    let _ = thread::Builder::new()
+                        .name("mako-settings-admin".into())
+                        .spawn(move || {
+                            let pipe = default_dock_pipe_name();
+                            if send_finder_message(
+                                &pipe,
+                                &FinderMessage::SetRunAsAdmin { enabled: next },
+                            )
+                            .is_err()
+                                && let Ok(mut cfg) = DockConfig::load_or_create(&config_path)
+                            {
+                                cfg.run_as_admin = next;
+                                let _ = cfg.save(&config_path);
+                            }
+                        });
+                }
+                return;
+            }
             Control::GeneralReplaceTaskbar => {
                 let next = !self.view.general.replace_taskbar;
                 self.view.general.replace_taskbar = next;
@@ -1131,6 +1162,7 @@ impl SettingsApp {
         self.change(|appearance| match control {
             Control::GeneralAutostart
             | Control::GeneralReplaceTaskbar
+            | Control::GeneralRunAsAdmin
             | Control::GeneralExportProfile
             | Control::GeneralImportProfile
             | Control::WallpaperBrowse
@@ -2539,6 +2571,8 @@ mod tests {
             let general = GeneralState {
                 autostart: true,
                 replace_taskbar: true,
+                run_as_admin: false,
+                may_be_admin: true,
                 recovery_ready: true,
                 wallpaper_fit: shell_core::WallpaperFit::Fill,
                 dynamic_wallpaper: true,
@@ -3488,6 +3522,13 @@ mod tests {
 
         app.activate(Control::GeneralReplaceTaskbar);
         assert!(app.view.general.replace_taskbar);
+        app.activate(Control::GeneralRunAsAdmin);
+        assert!(app.view.general.run_as_admin);
+        // An account that cannot be an administrator's has nothing to switch on.
+        app.view.general.run_as_admin = false;
+        app.view.general.may_be_admin = false;
+        app.activate(Control::GeneralRunAsAdmin);
+        assert!(!app.view.general.run_as_admin);
         assert!(app.needs_frame(false));
         let share = run_and_check(&mut app, "toggle replace taskbar");
         assert!(share < 0.25, "toggling replace taskbar drew {share} of the window");

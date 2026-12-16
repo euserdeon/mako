@@ -230,7 +230,7 @@ fn format_sid(authority: [u8; 6], sub_authorities: &[u32]) -> String {
 }
 
 /// Queries the current process user's Windows SID string (e.g. `S-1-5-21-...-1001`).
-fn current_user_sid_string() -> Option<String> {
+pub(crate) fn current_user_sid_string() -> Option<String> {
     let mut raw_token = HANDLE::default();
     // SAFETY: Opens read-only query token for the current process.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }.ok()?;

@@ -200,6 +200,8 @@ catalog! {
         general_autostart_hint,
         general_replace_taskbar,
         general_replace_taskbar_hint,
+        general_run_as_admin,
+        general_run_as_admin_hint,
         general_profile,
         general_profile_row,
         general_profile_hint,

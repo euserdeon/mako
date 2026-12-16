@@ -284,6 +284,7 @@ pub(super) enum Control {
     GeneralAutostart,
     /// General → `Replace Windows taskbar`.
     GeneralReplaceTaskbar,
+    GeneralRunAsAdmin,
     /// General → `Export…` glass & settings profile.
     GeneralExportProfile,
     /// General → `Import…` glass & settings profile.
@@ -344,6 +345,9 @@ pub(super) use mako_ui::widgets::chrome::NavButton;
 pub(super) struct GeneralState {
     pub autostart: bool,
     pub replace_taskbar: bool,
+    pub run_as_admin: bool,
+    /// Whether this account can be an administrator's at all.
+    pub may_be_admin: bool,
     pub recovery_ready: bool,
     pub wallpaper_fit: WallpaperFit,
     pub dynamic_wallpaper: bool,
@@ -368,6 +372,7 @@ impl Control {
         Some(match self {
             Self::GeneralAutostart => (general.autostart, false),
             Self::GeneralReplaceTaskbar => (general.replace_taskbar, false),
+            Self::GeneralRunAsAdmin => (general.run_as_admin, !general.may_be_admin),
             Self::ToggleAnimations => (anims.enabled, false),
             Self::MenuBarShow => (bar.enabled, false),
             // Only a bar that shows its battery can print the percentage beside it.
@@ -1341,6 +1346,13 @@ impl Layout {
                 Control::GeneralReplaceTaskbar,
                 t.general_replace_taskbar,
                 t.general_replace_taskbar_hint,
+                true,
+                &mut y,
+            );
+            gen_toggle(
+                Control::GeneralRunAsAdmin,
+                t.general_run_as_admin,
+                t.general_run_as_admin_hint,
                 true,
                 &mut y,
             );

@@ -2459,6 +2459,13 @@ pub fn sign_out() {
 }
 
 pub fn open_shell_target(target: &str) {
+    if crate::elevation::is_elevated() {
+        let target = target.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("mako-open-target".into())
+            .spawn(move || crate::elevation::open_as_user(&target, ""));
+        return;
+    }
     let wide = to_wide_null(target);
     // SAFETY: Standard `ShellExecuteW` open verb on user-requested URI, app, or file path.
     unsafe {

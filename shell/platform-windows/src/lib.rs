@@ -41,6 +41,8 @@ mod dwm_capture;
 #[cfg(windows)]
 pub mod ecosystem;
 #[cfg(windows)]
+pub mod elevation;
+#[cfg(windows)]
 pub mod finder_fonts;
 #[cfg(windows)]
 pub mod finder_fs;
