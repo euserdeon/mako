@@ -998,6 +998,61 @@ fn refresh_dt(elapsed: f32, period: f32, carry: &mut f32) -> f32 {
     dt.min(0.05)
 }
 
+/// What paces the switcher's frames, next to the input its thread waits for.
+struct FrameWait {
+    timer: Option<HighResTimer>,
+    /// The timer, while it is set for the next frame. Input that comes before it leaves it as it
+    /// is: set again each time the mouse moves, it would never go off.
+    set: Option<HANDLE>,
+}
+
+impl FrameWait {
+    fn new() -> Self {
+        Self {
+            timer: HighResTimer::new(),
+            set: None,
+        }
+    }
+
+    /// Waits for input or, while it is `animating`, for the next frame: for `paced`
+    /// (`SwitcherWindow::frame_handle`), or for a timer of one `period` where there is neither a
+    /// swap chain nor a clock to wait for. Returns whether a frame is due.
+    fn wait(&mut self, animating: bool, paced: Option<HANDLE>, period: Duration) -> bool {
+        let frame = if !animating {
+            None
+        } else if paced.is_some() {
+            paced
+        } else {
+            if self.set.is_none() {
+                self.set = self.timer.as_ref().and_then(|timer| timer.arm(period));
+            }
+            self.set
+        };
+        let handles: Vec<HANDLE> = frame.into_iter().collect();
+        let timeout = match (animating, handles.is_empty()) {
+            (false, _) => INFINITE,
+            (true, true) => period.as_millis().max(1) as u32,
+            (true, false) => FRAME_STALL.as_millis() as u32,
+        };
+        // SAFETY: Parks at 0.00% CPU when hidden or settled; wakes immediately on Alt+Tab or mouse.
+        let woke = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        // Input alone wakes the loop without drawing: a frame drawn between two refreshes takes
+        // the next one's place, and the motion skips. But with both there Windows names only the
+        // input, so the frame is asked for by itself.
+        let due = !animating
+            || woke == WAIT_OBJECT_0
+            || woke == WAIT_TIMEOUT
+            // SAFETY: A live handle (`paced`, or this timer), looked at without waiting.
+            || frame.is_none_or(|frame| unsafe { WaitForSingleObject(frame, 0) } == WAIT_OBJECT_0);
+        if due {
+            self.set = None;
+        }
+        due
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_switcher_thread(
     commands: Receiver<Command>,
@@ -1027,41 +1082,27 @@ fn run_switcher_thread(
         action_tx,
         dock_wake,
     );
-    let frames = HighResTimer::new();
+    run_switcher_loop(&mut rt, &commands);
+}
+
+/// Runs the switcher until it is told to quit.
+fn run_switcher_loop(rt: &mut SwitcherRuntime, commands: &Receiver<Command>) {
+    let service_hwnd = rt.service_hwnd;
+    let mut frames = FrameWait::new();
     let mut last = Instant::now();
     let mut carry = 0.0;
 
     loop {
         let animating = rt.state.is_animating() || rt.dirty;
-        // A frame for each refresh of the display it is on; a timer only where there is neither
-        // a swap chain nor a clock to wait for.
+        // A frame for each refresh of the display it is on, and never longer than `FRAME_STALL`
+        // without one.
         let paced = if animating {
             rt.window.as_ref().and_then(SwitcherWindow::frame_handle)
         } else {
             None
         };
-        let frame = paced.or_else(|| {
-            animating
-                .then(|| frames.as_ref().and_then(|timer| timer.arm(rt.period)))
-                .flatten()
-        });
-        let handles: Vec<HANDLE> = frame.into_iter().collect();
-        let timeout = match (animating, handles.is_empty()) {
-            (false, _) => INFINITE,
-            (true, true) => rt.period.as_millis().max(1) as u32,
-            (true, false) => FRAME_STALL.as_millis() as u32,
-        };
-        // SAFETY: Parks at 0.00% CPU when hidden or settled; wakes immediately on Alt+Tab or mouse.
-        let woke = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        // Input alone wakes the loop without drawing: a frame drawn between two refreshes takes
-        // the next one's place, and the motion skips. Never longer than `FRAME_STALL` without one.
-        let frame_due = !animating
-            || handles.is_empty()
-            || woke == WAIT_OBJECT_0
-            || woke == WAIT_TIMEOUT
-            || last.elapsed() >= FRAME_STALL;
+        let frame_due =
+            frames.wait(animating, paced, rt.period) || last.elapsed() >= FRAME_STALL;
 
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -1162,7 +1203,49 @@ fn run_switcher_thread(
 
 #[cfg(test)]
 mod tests {
-    use super::{PointerEvent, PointerRest, refresh_dt};
+    use super::{FrameWait, PointerEvent, PointerRest, refresh_dt};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW, WM_APP,
+    };
+
+    /// Turns of the switcher's loop until a frame is due, with input waiting at each of them, as
+    /// a moving mouse has it. `None` when none is in half a second.
+    fn turns_until_a_frame(frames: &mut FrameWait, paced: Option<super::HANDLE>) -> Option<u32> {
+        let start = Instant::now();
+        let mut turns = 0;
+        let mut msg = MSG::default();
+        while start.elapsed() < Duration::from_millis(500) {
+            turns += 1;
+            // SAFETY: This thread's own queue, emptied again at every turn.
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
+                let _ = PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0));
+            }
+            if frames.wait(true, paced, Duration::from_millis(8)) {
+                return Some(turns);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_mouse_that_never_stops_holds_no_frame_back() {
+        // The timer's frame comes however often the mouse wakes the loop before it.
+        let mut frames = FrameWait::new();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let turns = turns_until_a_frame(&mut frames, None);
+            assert!(turns.is_some(), "the mouse put the frame off each time it moved");
+            assert!(start.elapsed() >= Duration::from_millis(7), "drawn for the mouse alone");
+        }
+        // So does the display's own: due at the same time as input, it is not passed over.
+        let refresh = crate::dwm_capture::WakeEvent::new().unwrap();
+        refresh.signal();
+        assert_eq!(turns_until_a_frame(&mut frames, Some(refresh.handle())), Some(1));
+    }
 
     #[test]
     fn the_pointer_does_nothing_until_it_is_moved_and_leaves_the_keys_choice_alone() {

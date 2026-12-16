@@ -93,6 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 ### Fixed
 
 - **Spotlight:** apps, folders, files and windows have an icon where there was an empty box.
+- **`Alt+Tab` with the mouse:** the highlight is where the pointer is as soon as it is where `Tab` goes. Passing over several apps quickly, it trailed well behind; and where the plain glass stands in for the Dock's, it was drawn at only 20 frames a second while the mouse moved.
 - **Desktop and window animations:** the wallpaper no longer jumps a few pixels and the desktop's icons no longer vanish for a moment as an app or Settings opens (#59). The copy of the screen an animation is drawn over now cuts a "Fill" wallpaper where Windows does, and has the desktop's icons and the windows behind in it.
 
 ### Licensing
