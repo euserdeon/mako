@@ -918,6 +918,7 @@ fn worker_main(
                 WindowMove::Moved(hwnd) => foreground_maximize_change(hwnd),
                 WindowMove::DragStarted(hwnd) => foreground_drag_change(hwnd, true),
                 WindowMove::DragEnded(hwnd) => foreground_drag_change(hwnd, false),
+                WindowMove::Caret(_) => None,
             };
             if let Some(change) = change {
                 caption::push(&queue, &wake, WorkerCmd::Heard(change));
@@ -1868,7 +1869,7 @@ fn finish_cache_refresh_now(
     };
     let device = renderer.dcomp().device().clone();
     let context = renderer.dcomp().immediate_context().clone();
-    if let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) {
+    if let Ok(tex) = copy_window_frame_to_gpu(&device, &context, raw, &frame, win_rc, ext_rc) {
         let now = Instant::now();
         cache.insert(
             raw,
@@ -1944,7 +1945,7 @@ fn capture_shown_window(
                 let _ = frame.Close();
                 continue;
             }
-            let Ok(tex) = copy_window_frame_to_gpu(&device, &context, &frame, win_rc, ext_rc) else {
+            let Ok(tex) = copy_window_frame_to_gpu(&device, &context, raw, &frame, win_rc, ext_rc) else {
                 let _ = frame.Close();
                 continue;
             };
@@ -2987,7 +2988,7 @@ fn poll_in_flight_captures(
                 if let Some(session) = &cap.win_session {
                     if let Some(frame) = session.try_take_frame() {
                         if let Ok(tex) =
-                            copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
+                            copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
                         {
                             cache.insert(
                                 *hwnd,
@@ -3021,7 +3022,7 @@ fn poll_in_flight_captures(
                 if let Some(session) = &cap.win_session {
                     if let Some(frame) = session.try_take_frame() {
                         if let Ok(tex) =
-                            copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
+                            copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
                         {
                             let cached_rc = extended_frame_bounds(HWND(*hwnd as *mut c_void))
                                 .filter(|r| (r.width, r.height) == (ext_rc.width, ext_rc.height))
@@ -3060,7 +3061,7 @@ fn poll_in_flight_captures(
                 if let Some(session) = &cap.win_session {
                     if let Some(frame) = session.try_take_frame() {
                         let fresh =
-                            copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
+                            copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
                                 .ok();
                         let (tex_opt, is_fresh) = match fresh {
                             Some(t) => (Some(t), true),
@@ -3135,7 +3136,7 @@ fn poll_in_flight_captures(
                 if let Some(session) = &cap.win_session {
                     if let Some(frame) = session.try_take_frame() {
                         if let Ok(tex) =
-                            copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
+                            copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
                         {
                             cache.insert(
                                 *hwnd,

@@ -635,7 +635,7 @@ impl LiveWindowCapture {
             }
             SaveLookAction::Copy => {
                 if let Ok(texture) =
-                    copy_window_frame_to_gpu(device, context, &look.frame, look.win_rc, look.ext_rc)
+                    copy_window_frame_to_gpu(device, context, self.hwnd, &look.frame, look.win_rc, look.ext_rc)
                 {
                     let now = Instant::now();
                     cache.insert(
@@ -917,6 +917,7 @@ impl CoverageProbe {
 pub(crate) fn copy_window_frame_to_gpu(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
+    hwnd: isize,
     frame: &Direct3D11CaptureFrame,
     win_rc: ScreenRect,
     ext_rc: ScreenRect,
@@ -968,6 +969,7 @@ pub(crate) fn copy_window_frame_to_gpu(
         device.CreateTexture2D(&out_desc, None, Some(&mut dst_tex))?;
         let dst_tex = dst_tex.ok_or(E_FAIL)?;
         context.CopySubresourceRegion(&dst_tex, 0, 0, 0, 0, &src_tex, 0, Some(&crop));
+        crate::title_strip::dress(context, hwnd, &dst_tex, &src_tex, &crop);
         device.CreateShaderResourceView(&dst_tex, None, Some(&mut srv))?;
         let srv = srv.ok_or(E_FAIL)?;
         context.GenerateMips(&srv);

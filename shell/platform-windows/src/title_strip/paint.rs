@@ -22,15 +22,44 @@ const CORNER: f32 = 8.0;
 /// Barely there: nothing one can see, but the pointer stops on it.
 const HANDLE: u32 = 0x0100_0000;
 
-/// An ink column, from the top down, over `width`, with one corner of the window rounded.
-pub(super) fn band(ink: &[u32], width: i32, corner: Option<Side>, scale: f32) -> Vec<u32> {
+/// What stays uncovered of a window's outline, in pixels: the line around it, and the square each
+/// of its round corners is in. Windows draws both better than anything laid over them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Outline {
+    pub rim: i32,
+    pub corner: i32,
+}
+
+impl Outline {
+    pub fn new(rim: i32, round: bool, scale: f32) -> Self {
+        let corner = if round { (CORNER * scale).ceil() as i32 } else { 0 };
+        Self { rim, corner }
+    }
+
+    fn uncover(self, pixels: &mut [u32], width: i32, height: i32, side: Side) {
+        for y in 0..height {
+            let reach = if y < self.rim {
+                width
+            } else if y < self.corner {
+                self.corner.max(self.rim)
+            } else {
+                self.rim
+            };
+            let reach = reach.clamp(0, width);
+            let row = y * width;
+            let from = if side == Side::Left { row } else { row + width - reach };
+            pixels[from as usize..(from + reach) as usize].fill(0);
+        }
+    }
+}
+
+/// An ink column, from the top down, over `width`, up to the right end of the window.
+pub(super) fn band(ink: &[u32], width: i32, outline: Outline) -> Vec<u32> {
     let mut pixels: Vec<u32> = ink
         .iter()
         .flat_map(|ink| std::iter::repeat_n(*ink, width.max(0) as usize))
         .collect();
-    if let Some(side) = corner {
-        round_top(&mut pixels, width, ink.len() as i32, side, CORNER * scale);
-    }
+    outline.uncover(&mut pixels, width, ink.len() as i32, Side::Right);
     pixels
 }
 
@@ -53,6 +82,15 @@ fn round_top(pixels: &mut [u32], width: i32, height: i32, side: Side, radius: f3
     }
 }
 
+/// A premultiplied pixel over an opaque one.
+pub(super) fn over(pixel: u32, under: u32) -> u32 {
+    let left = 255 - (pixel >> 24);
+    let channel = |shift: u32| {
+        (((pixel >> shift) & 255) + (((under >> shift) & 255) * left + 127) / 255).min(255) << shift
+    };
+    0xFF00_0000 | channel(0) | channel(8) | channel(16)
+}
+
 /// A premultiplied pixel at `cover` of its strength.
 fn faded(pixel: u32, cover: f32) -> u32 {
     [0, 8, 16, 24]
@@ -71,8 +109,7 @@ pub(super) fn ground(
     width: i32,
     solid: i32,
     grips: &[(i32, i32)],
-    rounded: bool,
-    scale: f32,
+    outline: Outline,
 ) -> Vec<u32> {
     let mut pixels = vec![0u32; (width * ink.len() as i32).max(0) as usize];
     for (y, ink) in ink.iter().enumerate() {
@@ -83,15 +120,7 @@ pub(super) fn ground(
             row[from as usize..to as usize].fill(HANDLE);
         }
     }
-    if rounded {
-        round_top(
-            &mut pixels,
-            width,
-            ink.len() as i32,
-            Side::Left,
-            CORNER * scale,
-        );
-    }
+    outline.uncover(&mut pixels, width, ink.len() as i32, Side::Left);
     pixels
 }
 
@@ -245,25 +274,33 @@ mod tests {
 
     #[test]
     fn the_ground_covers_its_end_and_is_held_by_the_free_bar_only() {
-        let pixels = ground(&[0xFF20_2020; 30], 400, 120, &[(150, 300)], true, 1.0);
+        let outline = Outline::new(1, true, 1.0);
+        let pixels = ground(&[0xFF20_2020; 30], 400, 120, &[(150, 300)], outline);
         let at = |x: usize, y: usize| pixels[y * 400 + x];
         assert_eq!(at(60, 15), 0xFF20_2020);
         assert_eq!(at(130, 15), 0, "the app's own, untouched");
         assert_eq!(at(200, 15) >> 24, 1, "held, and cannot be seen");
         assert_eq!(at(350, 15), 0);
-        assert_eq!(at(0, 0), 0, "a corner of the window is round");
-        assert_eq!(at(0, 20), 0xFF20_2020);
+        assert_eq!((at(0, 0), at(7, 7)), (0, 0), "the round corner is the window's own");
+        assert_eq!((at(60, 0), at(0, 20)), (0, 0), "and so is the line around it");
+        assert_eq!((at(60, 1), at(1, 20), at(8, 7)), (0xFF20_2020, 0xFF20_2020, 0xFF20_2020));
     }
 
     #[test]
-    fn the_patch_is_round_on_the_right() {
-        let pixels = band(&[0xFFFF_FFFF; 30], 100, Some(Side::Right), 1.0);
-        assert_eq!((pixels[0], pixels[99]), (0xFFFF_FFFF, 0));
-        let square = band(&[0xFFFF_FFFF; 30], 100, None, 1.0);
-        assert_eq!(
-            square[99], 0xFFFF_FFFF,
-            "a maximized window has no round corners"
-        );
+    fn the_patch_leaves_the_outline_on_the_right() {
+        let pixels = band(&[0xFFFF_FFFF; 30], 100, Outline::new(1, true, 1.0));
+        let at = |x: usize, y: usize| pixels[y * 100 + x];
+        assert_eq!((at(0, 1), at(99, 1), at(92, 7), at(99, 20)), (0xFFFF_FFFF, 0, 0, 0));
+        assert_eq!((at(91, 7), at(98, 20)), (0xFFFF_FFFF, 0xFFFF_FFFF));
+        let full = band(&[0xFFFF_FFFF; 30], 100, Outline::new(0, false, 1.0));
+        assert!(full.iter().all(|pixel| *pixel == 0xFFFF_FFFF), "maximized it has none");
+    }
+
+    #[test]
+    fn a_light_lies_over_the_bar() {
+        assert_eq!(over(0, 0xFF12_3456), 0xFF12_3456);
+        assert_eq!(over(0xFFAB_CDEF, 0xFF12_3456), 0xFFAB_CDEF);
+        assert_eq!(over(0x8040_4040, 0xFF80_8080), 0xFF80_8080);
     }
 
     #[test]

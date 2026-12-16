@@ -8,12 +8,17 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsHungAppWindow, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST,
+    GWL_STYLE, GetWindowLongW, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsHungAppWindow, OBJID_CARET,
+    SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
+use windows::core::Interface;
 
-use super::read::{Picture, Reading, Told, read};
+use super::read::{Picture, Reading, Told, across, has_own_lights, read};
 use crate::gdi_dib::DibSurface;
 use crate::window_query::{frame_rect, window_rect};
 
@@ -29,8 +34,61 @@ pub(super) struct Probe {
     pub reading: Reading,
     /// Windows draws this bar, not the app.
     pub standard: bool,
+    /// Windows or the app said where its buttons are: they were not only seen.
+    pub told: bool,
     /// Free stretches of the bar that drag the window, from its left end.
     pub grips: Vec<(i32, i32)>,
+}
+
+/// What is shown now, to be kept where the new look says nearly the same.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Shown {
+    pub cut: i32,
+    pub middle: i32,
+    pub height: i32,
+    pub across: Option<i32>,
+}
+
+/// What one look at a window came to.
+#[derive(Debug)]
+pub(super) enum Look {
+    /// Nothing to see yet, or no buttons to put on the left.
+    Nothing,
+    /// The app has its buttons on the left already: it is left alone.
+    Own,
+    Bar(Box<Probe>),
+    /// Something of the app's came over the bar, from here to the right: a palette, a search.
+    Covered(i32),
+}
+
+/// How far down the screen the text cursor in `hwnd` is. Waits for the app.
+pub(super) fn caret_top(hwnd: HWND) -> Option<i32> {
+    struct Com(bool);
+    impl Drop for Com {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Pairs with the start below, on the same thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    // SAFETY: Plain reads, through an object released before COM ends on this thread.
+    unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return None;
+        }
+        let _com = Com(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        let mut found = std::ptr::null_mut();
+        let id = OBJID_CARET.0 as u32;
+        AccessibleObjectFromWindow(hwnd, id, &IAccessible::IID, &mut found).ok()?;
+        let caret = (!found.is_null()).then(|| IAccessible::from_raw(found))?;
+        let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+        let whole = VARIANT::from(0i32);
+        caret
+            .accLocation(&mut x, &mut y, &mut w, &mut h, &whole)
+            .ok()?;
+        (h > 0).then_some(y + h / 2)
+    }
 }
 
 /// What `hwnd` says is at a place of the screen. `None` when it does not answer in time, or is
@@ -105,6 +163,9 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
     let by_windows = (bounds.right - bounds.left > px(40.0) && bounds.bottom > bounds.top)
         .then(|| (window.x + bounds.left - frame.x, bounds.bottom - bounds.top));
 
+    // SAFETY: Plain read.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let many = style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) != 0;
     let mut client = POINT::default();
     // SAFETY: Plain read.
     let _ = unsafe { ClientToScreen(hwnd, &mut client) };
@@ -113,6 +174,7 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
             buttons: Some(by_windows?),
             exact: false,
             standard: true,
+            many,
         });
     }
 
@@ -140,6 +202,7 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
                 buttons: Some((left, bottom)),
                 exact: true,
                 standard: false,
+                many,
             });
         }
     }
@@ -147,12 +210,16 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
         buttons: by_windows,
         exact: false,
         standard: false,
+        many,
     })
 }
 
-/// Looks at the bar of `hwnd`. `shown` is how much of it is moved now, kept if it still fits.
-/// `None` when there is nothing to put on the left, or no way to see it.
-pub(super) fn probe(hwnd: HWND, shift: i32, scale: f32, shown: Option<i32>) -> Option<Probe> {
+/// Looks at the bar of `hwnd`. What is `shown` of it now is kept if it still fits.
+pub(super) fn look(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Look {
+    look_at(hwnd, shift, scale, shown).unwrap_or(Look::Nothing)
+}
+
+fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<Look> {
     // SAFETY: Plain read.
     if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
         return None;
@@ -160,6 +227,15 @@ pub(super) fn probe(hwnd: HWND, shift: i32, scale: f32, shown: Option<i32>) -> O
     let (window, frame) = (window_rect(hwnd)?, frame_rect(hwnd)?);
     let told = told(hwnd, window, frame, scale)?;
     let picture = picture(hwnd, window, frame, (140.0 * scale).round() as i32)?;
+    if !told.standard && has_own_lights(&picture, scale) {
+        return Some(Look::Own);
+    }
+    if let Some(shown) = shown.filter(|_| !told.standard)
+        && let Some(from) = across(&picture, shown.height, scale)
+        && shown.across.is_none_or(|known| (known - from).abs() > 2)
+    {
+        return Some(Look::Covered(from));
+    }
     let row = frame.y
         + told
             .buttons
@@ -170,7 +246,15 @@ pub(super) fn probe(hwnd: HWND, shift: i32, scale: f32, shown: Option<i32>) -> O
         }
         hit(hwnd, frame.x + x, row).map(drags)
     };
-    let reading = read(&picture, told, shift, scale, shown, dragged)?;
+    let kept = shown.map(|shown| shown.cut);
+    let mut reading = read(&picture, told, shift, scale, kept, dragged)?;
+    // Another title in a tab has its middle a pixel off: the lights do not hop for that.
+    if let Some(shown) = shown
+        && shown.height == reading.height
+        && (shown.middle - reading.middle).abs() <= 2
+    {
+        reading.middle = shown.middle;
+    }
     let free_from = reading.cut() + shift;
     let grips = reading
         .plain()
@@ -183,10 +267,77 @@ pub(super) fn probe(hwnd: HWND, shift: i32, scale: f32, shown: Option<i32>) -> O
                     .all(|&x| dragged(x) == Some(true))
         })
         .collect();
-    Some(Probe {
+    Some(Look::Bar(Box::new(Probe {
         frame,
         reading,
         standard: told.standard,
+        told: told.standard || told.exact,
         grips,
-    })
+    })))
+}
+
+/// What the probe found in words, and the bar before and after in one picture.
+#[cfg(test)]
+pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, Vec<u8>) {
+    use super::paint;
+
+    let (window, frame) = (window_rect(hwnd).unwrap(), frame_rect(hwnd).unwrap());
+    let told = told(hwnd, window, frame, scale);
+    let before = picture(hwnd, window, frame, 60).unwrap();
+    let (w, h) = (before.width, before.height);
+    let mut after = before.pixels.clone();
+    let look = look(hwnd, shift, scale, None);
+    let other = format!("{look:?}").chars().take(20).collect::<String>();
+    let probe = if let Look::Bar(probe) = look { Some(probe) } else { None };
+    let words = probe.as_ref().map_or_else(
+        || format!("nothing: {other}, told {told:?}"),
+        |probe| {
+            let r = &probe.reading;
+            format!(
+                "{}x{} middle {} buttons {} room {:?} across {:?} told {told:?}",
+                r.width, r.height, r.middle, r.buttons, r.room, r.across
+            )
+        },
+    );
+    if let Some(probe) = &probe {
+        let r = &probe.reading;
+        let cut = r.cut();
+        let lights = paint::lights(
+            (shift, r.height),
+            &paint::lights_layout(r.middle, scale),
+            &mako_chrome::WindowChromeState::new(mako_chrome::WindowCapabilities {
+                closable: true,
+                minimizable: true,
+                maximizable: true,
+                resizable: true,
+            }),
+            &mako_chrome::ChromeAnimation::default().snapshot(),
+            paint::is_dark(&r.left_ink),
+            &mut mako_chrome::TrafficLightRasterCache::new(),
+        );
+        for y in 0..r.height.min(h) {
+            let row = (y * w) as usize;
+            for x in r.buttons.max(cut + shift)..w {
+                after[row + x as usize] = r.right_ink[y as usize];
+            }
+            for x in 0..(cut + shift).min(w) {
+                after[row + x as usize] = r.left_ink[y as usize];
+            }
+            for x in 2..cut.min(w - shift) {
+                after[row + (x + shift) as usize] = before.pixels[row + x as usize];
+            }
+            for x in 0..shift {
+                let light = lights[(y * shift + x) as usize];
+                let under = &mut after[row + x as usize];
+                let left = 255 - (light >> 24);
+                *under = [0, 8, 16]
+                    .map(|at| (((light >> at) & 255) + ((*under >> at) & 255) * left / 255).min(255) << at)
+                    .iter()
+                    .sum();
+            }
+        }
+    }
+    let all = before.pixels.iter().chain(&after);
+    let rgb = all.flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    (words, w, h * 2, rgb)
 }

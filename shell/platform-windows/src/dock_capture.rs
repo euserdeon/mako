@@ -736,6 +736,7 @@ impl State {
             return false;
         }
         match what {
+            WindowMove::Caret(_) => false,
             WindowMove::DragStarted(hwnd) => {
                 self.dragged = Some(hwnd.0 as isize);
                 true

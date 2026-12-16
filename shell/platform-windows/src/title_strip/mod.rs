@@ -15,6 +15,7 @@
 //! runs on threads of its own, so an app that hangs holds up neither Mako nor other apps. With
 //! nothing moving the thread sleeps.
 
+mod dress;
 mod items;
 mod paint;
 mod pointer;
@@ -39,17 +40,20 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GWL_STYLE, GetWindowLongW,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GA_ROOT, GA_ROOTOWNER,
+    GWL_STYLE, GetAncestor, GetWindowLongW,
     IsIconic, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW,
     PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_NULL, WM_QUIT, WS_CHILD,
+    WINEVENT_SKIPOWNPROCESS, WM_NULL, WM_QUIT, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 use windows::core::BOOL;
 
+pub(crate) use self::dress::dress;
 use self::items::Item;
 use self::pointer::Held;
-use self::probe::{Probe, probe};
+use self::probe::{Look, Probe, Shown, caret_top, look};
+use self::read::Reading;
 use self::strip::{Opened, Part, Strip};
 use self::surface::{Seen, Surface, take_seen};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
@@ -58,13 +62,17 @@ use crate::tracker::window_exe_path;
 use crate::window::DockWakeHandle;
 use crate::window_moves::{WindowMove, WindowMoves};
 use crate::window_query::{
-    alive, is_app_window, is_cloaked, is_own_window, window_pid, window_rect,
+    alive, class_name, is_app_window, is_cloaked, is_own_window, window_pid, window_rect,
 };
 
 /// How long after a press a menu still comes from it.
 const MENU_AFTER: Duration = Duration::from_millis(1200);
 /// Two readings have to agree; this many may not before it waits for the next change.
 const MOST_READS: u8 = 14;
+/// How many apps' bars are remembered.
+const MOST_KNOWN: usize = 48;
+/// The least between two questions about the text cursor of one app.
+const CARET_EVERY: Duration = Duration::from_millis(150);
 
 /// What the Dock does for a window, as it has the animations for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +90,9 @@ pub struct TitleStripLook {
 
 enum Word {
     Apply(WindowButtonsPreferences, TitleStripLook),
-    Probed(isize, Option<Box<Probe>>),
+    Looked(isize, Look),
+    /// Whether the app's text cursor is in its bar.
+    Caret(isize, bool),
     Listed(isize, Vec<Item>),
     /// Pressed through UI Automation, or not, at a place of the screen.
     Pressed(isize, bool, POINT),
@@ -261,6 +271,19 @@ enum Task {
     /// Takes the strip back once a gesture given to the app is over.
     TakeBack,
     Tip,
+    /// Asks where the text cursor of the app is.
+    Caret,
+}
+
+/// The bar of an app as it was the last time, for its next window to have the lights at once.
+struct Known {
+    app: AppExe,
+    class: String,
+    scale: f32,
+    /// Which of minimizing and zooming it can.
+    style: u32,
+    reading: Reading,
+    standard: bool,
 }
 
 struct Strips {
@@ -282,6 +305,7 @@ struct Strips {
     displays: Vec<MonitorEntry>,
     history: TileHistory,
     lights: TrafficLightRasterCache,
+    known: Vec<Known>,
     last_frame: Option<Instant>,
 }
 
@@ -311,26 +335,31 @@ impl Strips {
             displays: all_monitors_metrics(),
             history: TileHistory::default(),
             lights: TrafficLightRasterCache::new(),
+            known: Vec::new(),
             last_frame: None,
         }
     }
 
     fn run(mut self, words: &Receiver<Word>) {
-        let moved: Arc<Mutex<Vec<isize>>> = Arc::default();
+        // The window, and whether it is its text cursor that moved.
+        let moved: Arc<Mutex<Vec<(isize, bool)>>> = Arc::default();
         let _moves = {
             let (moved, thread) = (Arc::clone(&moved), self.line.thread);
             WindowMoves::watch(move |what| {
-                let (WindowMove::Moved(hwnd) | WindowMove::DragEnded(hwnd)) = what else {
-                    return;
+                let what = match what {
+                    WindowMove::Moved(hwnd) | WindowMove::DragEnded(hwnd) => {
+                        (hwnd.0 as isize, false)
+                    }
+                    WindowMove::Caret(hwnd) => (hwnd.0 as isize, true),
+                    WindowMove::DragStarted(_) => return,
                 };
                 let Ok(mut moved) = moved.lock() else {
                     return;
                 };
                 // Only the first wakes it: the rest are read together.
                 let first = moved.is_empty();
-                let raw = hwnd.0 as isize;
-                if !moved.contains(&raw) {
-                    moved.push(raw);
+                if !moved.contains(&what) {
+                    moved.push(what);
                 }
                 if first {
                     wake(thread);
@@ -365,8 +394,12 @@ impl Strips {
                 self.notice(event);
             }
             let went = moved.lock().map(|mut moved| std::mem::take(&mut *moved));
-            for raw in went.unwrap_or_default() {
-                self.follow(window(raw));
+            for (raw, caret) in went.unwrap_or_default() {
+                if caret {
+                    self.caret_moved(window(raw));
+                } else {
+                    self.follow(window(raw));
+                }
             }
             for seen in take_seen() {
                 match seen {
@@ -421,8 +454,60 @@ impl Strips {
         }
         if let Some(strip) = Strip::new(hwnd, window_pid(hwnd)) {
             self.strips.push(strip);
-            self.later(hwnd, Task::Read, 60);
+            let index = self.strips.len() - 1;
+            self.show_as_known(index);
+            self.read(index);
+            // A new window may draw itself late.
+            self.later(hwnd, Task::ReadLate, 400);
         }
+    }
+
+    /// Puts the lights on a new window as they were on the last one of its app: it has them from
+    /// its first moment, and what is read of it meanwhile sets them right.
+    fn show_as_known(&mut self, index: usize) {
+        let strip = &self.strips[index];
+        let hwnd = strip.target;
+        let (app, class, style) = (app_of(hwnd), class_name(hwnd), boxes_of(hwnd));
+        let known = self.known.iter().find(|known| {
+            Some(known.app) == app
+                && known.class == class
+                && known.style == style
+                && (known.scale - strip.scale).abs() < 0.01
+                && known.reading.suits(strip.frame.width, strip.shift)
+        });
+        let Some(known) = known else {
+            return;
+        };
+        let probe = Probe {
+            frame: strip.frame,
+            reading: known.reading.clone(),
+            standard: known.standard,
+            told: false,
+            grips: Vec::new(),
+        };
+        let strip = &mut self.strips[index];
+        strip.adopt(probe);
+        strip.stack(true);
+    }
+
+    fn remember(&mut self, index: usize) {
+        let strip = &self.strips[index];
+        let (Some(shown), Some(app)) = (&strip.shown, app_of(strip.target)) else {
+            return;
+        };
+        let known = Known {
+            app,
+            class: class_name(strip.target),
+            scale: strip.scale,
+            style: boxes_of(strip.target),
+            reading: shown.reading.clone(),
+            standard: shown.standard,
+        };
+        self.known.retain(|other| {
+            (other.app, &other.class, other.style) != (known.app, &known.class, known.style)
+        });
+        self.known.insert(0, known);
+        self.known.truncate(MOST_KNOWN);
     }
 
     fn forget(&mut self, hwnd: HWND) {
@@ -459,7 +544,18 @@ impl Strips {
                     self.look_around();
                 }
             }
-            Word::Probed(raw, probe) => self.probed(window(raw), probe.map(|probe| *probe)),
+            Word::Looked(raw, look) => self.looked(window(raw), look),
+            Word::Caret(raw, in_bar) => {
+                if let Some(index) = self.index(window(raw)) {
+                    let strip = &mut self.strips[index];
+                    let was = std::mem::replace(&mut strip.typing_in_bar, in_bar);
+                    if was != in_bar || strip.over.is_some() {
+                        self.read(index);
+                        // What opens or closes may take a moment to.
+                        self.later(window(raw), Task::Read, 140);
+                    }
+                }
+            }
             Word::Listed(raw, items) => {
                 if let Some(index) = self.index(window(raw)) {
                     self.strips[index].listing = false;
@@ -498,20 +594,24 @@ impl Strips {
         }
         strip.reading = true;
         let (raw, shift, scale) = (strip.target.0 as isize, strip.shift, strip.scale);
-        let shown = strip.shown.as_ref().map(|shown| shown.reading.cut());
+        let shown = strip.shown.as_ref().map(|shown| Shown {
+            cut: shown.reading.cut(),
+            middle: shown.reading.middle,
+            height: shown.reading.height,
+            across: shown.reading.across,
+        });
         let line = self.line.clone();
         let spawned = std::thread::Builder::new()
             .name("mako-title-read".into())
             .spawn(move || {
-                let probe = probe(window(raw), shift, scale, shown);
-                line.say(Word::Probed(raw, probe.map(Box::new)));
+                line.say(Word::Looked(raw, look(window(raw), shift, scale, shown)));
             });
         if spawned.is_err() {
             self.strips[index].reading = false;
         }
     }
 
-    fn probed(&mut self, hwnd: HWND, probe: Option<Probe>) {
+    fn looked(&mut self, hwnd: HWND, look: Look) {
         let Some(index) = self.index(hwnd) else {
             return;
         };
@@ -521,6 +621,23 @@ impl Strips {
         strip.stack(false);
         strip.tries = strip.tries.saturating_add(1);
         let tries = strip.tries;
+        let probe = match look {
+            Look::Bar(probe) => Some(*probe),
+            Look::Nothing => None,
+            Look::Own => {
+                strip.pending = None;
+                strip.shown = None;
+                strip.over = None;
+                strip.hide();
+                return;
+            }
+            Look::Covered(from) => {
+                strip.make_way(from);
+                // It may have been on its way there.
+                self.later(hwnd, Task::ReadLate, 220);
+                return;
+            }
+        };
         let Some(probe) = probe else {
             // Nothing to see yet, or its buttons went away for good.
             strip.pending = None;
@@ -540,20 +657,68 @@ impl Strips {
                 .as_ref()
                 .is_some_and(|other| other.reading.same_shape(&probe.reading))
         };
+        // What Windows or the app itself says of the buttons needs no second look to be believed,
+        // and so the lights are there as soon as the window is.
+        let sure = strip.shown.is_none() && probe.told;
         if like(&strip.shown) {
             strip.refresh(probe);
-        } else if like(&strip.pending) {
+            self.remember(index);
+        } else if sure || like(&strip.pending) {
             strip.adopt(probe);
             strip.stack(true);
             self.later(hwnd, Task::Renew, 260);
+            if sure {
+                self.later(hwnd, Task::Read, 60);
+            } else {
+                self.remember(index);
+            }
         } else {
             strip.pending = Some(probe);
             if tries < MOST_READS {
-                self.later(hwnd, Task::Read, 90);
+                self.later(hwnd, Task::Read, 50);
             } else {
                 strip.tries = 0;
             }
         }
+    }
+
+    /// The text cursor of an app moved: it may be in something that just opened over the bar, or
+    /// have left it. Only the place of the cursor is asked for, and not for every letter typed.
+    fn caret_moved(&mut self, inside: HWND) {
+        // SAFETY: Plain read.
+        let hwnd = unsafe { GetAncestor(inside, GA_ROOT) };
+        let Some(index) = self.index(hwnd) else {
+            return;
+        };
+        let strip = &mut self.strips[index];
+        if strip.hidden || strip.shown.as_ref().is_none_or(|shown| shown.standard) {
+            return;
+        }
+        let last = strip.caret.map(|(_, at)| at);
+        if last.is_none_or(|last| last.elapsed() >= CARET_EVERY) {
+            strip.caret = Some((inside, Instant::now()));
+            self.ask_caret(index);
+        } else {
+            strip.caret = last.map(|last| (inside, last));
+            self.later(hwnd, Task::Caret, CARET_EVERY.as_millis() as u64);
+        }
+    }
+
+    fn ask_caret(&mut self, index: usize) {
+        let strip = &mut self.strips[index];
+        let (Some((inside, _)), Some((height, _))) = (strip.caret, strip.bar()) else {
+            return;
+        };
+        strip.caret = Some((inside, Instant::now()));
+        let (raw, inside) = (strip.target.0 as isize, inside.0 as isize);
+        let bar = strip.frame.y..strip.frame.y + height;
+        let line = self.line.clone();
+        let _ = std::thread::Builder::new()
+            .name("mako-title-caret".into())
+            .spawn(move || {
+                let in_bar = caret_top(window(inside)).is_some_and(|y| bar.contains(&y));
+                line.say(Word::Caret(raw, in_bar));
+            });
     }
 
     fn look_changed(&mut self) {
@@ -593,6 +758,7 @@ impl Strips {
                     self.turned(hwnd);
                 } else {
                     self.popup(hwnd);
+                    self.go_under(hwnd);
                     self.consider(hwnd);
                 }
             }
@@ -670,6 +836,32 @@ impl Strips {
         }
     }
 
+    /// A bubble or a small window the app put over its own bar stays over the strip too.
+    fn go_under(&self, hwnd: HWND) {
+        let Some(rect) = window_rect(hwnd).filter(|rect| rect.width > 30 && rect.height > 20) else {
+            return;
+        };
+        let pid = window_pid(hwnd);
+        let over = |strip: &&Strip| {
+            strip.pid == pid
+                && !strip.hidden
+                && strip.bar().is_some_and(|(height, _)| {
+                    let frame = strip.frame;
+                    rect.x < frame.right()
+                        && rect.right() > frame.x
+                        && rect.y < frame.y + height
+                        && rect.bottom() > frame.y
+                })
+        };
+        // SAFETY: Plain reads.
+        let owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+        for strip in self.strips.iter().filter(over) {
+            if owner == strip.target && hwnd != strip.target {
+                strip.go_under(hwnd);
+            }
+        }
+    }
+
     /// A menu the app opened for a press on the moved piece: it opens where that was, so it is
     /// put under what was pressed, as often as the app puts it back.
     fn popup(&mut self, hwnd: HWND) {
@@ -725,6 +917,7 @@ impl Strips {
                 Task::Renew => self.strips[index].reflect(true),
                 Task::TakeBack => self.take_back(hwnd),
                 Task::Tip => self.show_tip(),
+                Task::Caret => self.ask_caret(index),
             }
         }
     }
@@ -787,6 +980,13 @@ fn top_level_windows() -> Vec<HWND> {
 /// The program of a window: for a packaged app, the app rather than the frame around it.
 pub(crate) fn app_of(hwnd: HWND) -> Option<AppExe> {
     AppExe::new(&window_exe_path(hwnd)?)
+}
+
+/// Whether the window can be minimized and zoomed.
+fn boxes_of(hwnd: HWND) -> u32 {
+    // SAFETY: Plain read.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)
 }
 
 fn window(raw: isize) -> HWND {
@@ -869,5 +1069,26 @@ mod tests {
             let _ = unsafe { PostMessageW(Some(window(id.0 as isize)), WM_SYSCOMMAND, what, none) };
         }
         drop(service);
+    }
+
+    /// The bars of some windows as they are and as they would be, one under the other, without
+    /// putting anything on the screen: `MAKO_STRIP_WINDOWS` is a list of handles in hexadecimal,
+    /// `MAKO_STRIP_PREVIEW` the folder for the pictures.
+    #[test]
+    #[ignore = "reads the windows of other apps"]
+    fn title_strip_preview() {
+        crate::dpi::enable_per_monitor_v2();
+        let to = std::path::PathBuf::from(std::env::var_os("MAKO_STRIP_PREVIEW").unwrap());
+        for name in std::env::var("MAKO_STRIP_WINDOWS").unwrap().split(',') {
+            let hwnd = window(isize::from_str_radix(name.trim(), 16).unwrap());
+            let shift = paint::ROOM as i32;
+            let (reading, width, height, rgb) = probe::preview(hwnd, shift, 1.0);
+            println!("{name} {reading}");
+            std::fs::write(
+                to.join(format!("{}.png", name.trim())),
+                crate::test_png::encode_png(width as u32, height as u32, &rgb),
+            )
+            .unwrap();
+        }
     }
 }

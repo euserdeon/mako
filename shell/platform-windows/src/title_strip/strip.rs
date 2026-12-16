@@ -8,6 +8,7 @@ use mako_chrome::{
 };
 use shell_core::{MonitorMetrics, ScreenRect};
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Dwm::{DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GA_ROOTOWNER, GW_HWNDFIRST,
@@ -18,8 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::items::Item;
-use super::paint::{self, ROOM, Side};
+use super::dress::{self, Dress};
+use super::paint::{self, Outline, ROOM};
 use super::probe::Probe;
+use super::read::Room;
 use super::surface::{Kind, Mirror, Surface};
 use crate::dpi::monitor_metrics_at;
 use crate::window_query::{class_name, frame_rect, is_cloaked, window_rect};
@@ -54,6 +57,18 @@ pub(super) enum Part {
     Bar,
 }
 
+/// The places along the bar, in pixels from its left end.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    height: i32,
+    width: i32,
+    cut: i32,
+    /// Where the lights and what moved after them end.
+    solid: i32,
+    /// How wide the patch over the window's own buttons is, at the right end.
+    own: i32,
+}
+
 pub(super) struct Strip {
     pub target: HWND,
     pub pid: u32,
@@ -63,6 +78,12 @@ pub(super) struct Strip {
     pub shift: i32,
     pub frame: ScreenRect,
     pub shown: Option<Probe>,
+    /// Where something of the app's that lies over the bar starts: the strip ends there.
+    pub over: Option<i32>,
+    /// Whether the app's text cursor is in the bar, and when it was last asked for, with the
+    /// window inside the app that has it.
+    pub typing_in_bar: bool,
+    pub caret: Option<(HWND, Instant)>,
     /// The last reading, shown once another agrees: an app half way through drawing itself
     /// after a resize gives one that does not last.
     pub pending: Option<Probe>,
@@ -79,6 +100,9 @@ pub(super) struct Strip {
     pub layout: TrafficLightsLayout,
     dark: bool,
     squared: bool,
+    outline: Outline,
+    /// The width of the window all this was painted for.
+    painted: i32,
     ground: Surface,
     moved: Surface,
     patch: Surface,
@@ -111,6 +135,9 @@ impl Strip {
             shift: (ROOM * scale).round() as i32,
             frame,
             shown: None,
+            over: None,
+            typing_in_bar: false,
+            caret: None,
             pending: None,
             tries: 0,
             reading: false,
@@ -124,6 +151,8 @@ impl Strip {
             layout: paint::lights_layout(16, scale),
             dark: true,
             squared: false,
+            outline: Outline { rim: 0, corner: 0 },
+            painted: 0,
             ground: Surface::new(Kind::Painted)?,
             patch: Surface::new(Kind::Painted)?,
             lights: Surface::new(Kind::Painted)?,
@@ -170,8 +199,30 @@ impl Strip {
 
     /// How tall the bar is, and how much of it moved.
     pub fn bar(&self) -> Option<(i32, i32)> {
+        let shape = self.shape()?;
+        Some((shape.height, shape.cut))
+    }
+
+    /// What was read of the bar, at the width the window has by now.
+    fn shape(&self) -> Option<Shape> {
         let reading = &self.shown.as_ref()?.reading;
-        Some((reading.height, reading.cut()))
+        let width = self.frame.width;
+        let buttons = (width - (reading.width - reading.buttons)).max(0);
+        let cut = match reading.room {
+            Room::Free => 0,
+            Room::Piece(cut) => cut.min(buttons),
+            Room::Whole => buttons,
+        };
+        let solid = (cut + self.shift).min(width);
+        Some(Shape {
+            height: reading.height,
+            width,
+            cut,
+            own: (width - buttons.max(solid)).max(1),
+            solid: self
+                .over
+                .map_or(solid, |over| solid.min(over.max(self.shift))),
+        })
     }
 
     /// The moved piece as the app has it, on the screen.
@@ -184,6 +235,7 @@ impl Strip {
     pub fn adopt(&mut self, probe: Probe) {
         let old = self.shown.replace(probe);
         self.pending = None;
+        self.over = None;
         self.items = None;
         self.tries = 0;
         let first = old.is_none();
@@ -201,8 +253,15 @@ impl Strip {
                 && shown.reading.right_ink == probe.reading.right_ink
                 && shown.grips == probe.grips
                 && shown.reading.plain() == probe.reading.plain()
+                && shown.reading.across == probe.reading.across
         });
-        if !same {
+        if self.over.take().is_some() {
+            // What lay over the bar is gone.
+            self.shown = Some(probe);
+            self.items = None;
+            self.repaint();
+            self.place();
+        } else if !same {
             self.items = None;
             self.shown = Some(probe);
             self.repaint();
@@ -213,29 +272,26 @@ impl Strip {
         let Some(shown) = &self.shown else {
             return;
         };
+        let Some(shape) = self.shape() else {
+            return;
+        };
         let reading = &shown.reading;
-        let (height, cut) = (reading.height, reading.cut());
         // SAFETY: Plain reads.
-        self.squared =
-            unsafe { IsZoomed(self.target).as_bool() || IsWindowArranged(self.target).as_bool() };
-        let solid = (cut + self.shift).min(reading.width);
-        let wide = reading.buttons.max(solid).min(reading.width);
-        let ground = paint::ground(
-            &reading.left_ink,
-            wide,
-            solid,
-            &shown.grips,
-            !self.squared,
-            self.scale,
-        );
-        self.ground.paint(&ground, wide, height);
-        let patch = (reading.width - wide).max(1);
-        let corner = (!self.squared).then_some(Side::Right);
-        self.patch.paint(
-            &paint::band(&reading.right_ink, patch, corner, self.scale),
-            patch,
-            height,
-        );
+        let zoomed = unsafe { IsZoomed(self.target) }.as_bool();
+        // SAFETY: As above.
+        self.squared = zoomed || unsafe { IsWindowArranged(self.target) }.as_bool();
+        let rim = if zoomed { 0 } else { border_of(self.target) };
+        self.outline = Outline::new(rim, !self.squared, self.scale);
+        self.painted = shape.width;
+        let (wide, grips) = if self.over.is_some() {
+            (shape.solid, &[][..])
+        } else {
+            ((shape.width - shape.own).max(shape.solid), &shown.grips[..])
+        };
+        let ground = paint::ground(&reading.left_ink, wide, shape.solid, grips, self.outline);
+        self.ground.paint(&ground, wide, shape.height);
+        let patch = paint::band(&reading.right_ink, shape.own, self.outline);
+        self.patch.paint(&patch, shape.own, shape.height);
         self.dark = paint::is_dark(&reading.left_ink);
         self.layout = paint::lights_layout(reading.middle, self.scale);
         self.paint_lights(&mut TrafficLightRasterCache::new());
@@ -255,6 +311,35 @@ impl Strip {
             cache,
         );
         self.lights.paint(&pixels, size.0, size.1);
+        self.wear(pixels);
+    }
+
+    /// Tells the animations what the window looks like with this over it.
+    fn wear(&self, mut lights: Vec<u32>) {
+        let (Some(shown), Some(shape)) = (&self.shown, self.shape()) else {
+            return;
+        };
+        for (n, pixel) in lights.iter_mut().enumerate() {
+            let ink = shown.reading.left_ink[n / self.shift as usize];
+            *pixel = paint::over(*pixel, ink);
+        }
+        let dress = Dress {
+            height: shape.height,
+            shift: self.shift,
+            cut: shape.cut,
+            edge: self.edge(),
+            buttons: shape.own,
+            rim: self.outline.rim,
+            corner: self.outline.corner,
+            lights,
+            ink: shown.reading.right_ink.clone(),
+        };
+        dress::wear(self.target.0 as isize, dress);
+    }
+
+    /// The first pixels of the bar are the edge of the window: they do not move.
+    fn edge(&self) -> i32 {
+        (2.0 * self.scale).round() as i32
     }
 
     /// Draws the piece of the app's bar where it moved to.
@@ -262,7 +347,9 @@ impl Strip {
         let Some(shown) = &self.shown else {
             return;
         };
-        let (cut, height) = (shown.reading.cut(), shown.reading.height);
+        let Some(Shape { cut, height, .. }) = self.shape() else {
+            return;
+        };
         if cut <= 0 {
             self.mirror = None;
             return;
@@ -279,15 +366,14 @@ impl Strip {
         let Some((x, y)) = corner else {
             return;
         };
-        // The first pixels are the edge of the window.
-        let edge = (2.0 * self.scale).round() as i32;
+        let (edge, rim) = (self.edge(), self.outline.rim);
         let from = ScreenRect::new(
             self.frame.x - x + edge,
-            self.frame.y - y,
+            self.frame.y - y + rim,
             cut - edge,
-            height,
+            height - rim,
         );
-        let to = ScreenRect::new(self.shift + edge, 0, cut - edge, height);
+        let to = ScreenRect::new(self.shift + edge, rim, cut - edge, height - rim);
         let whole = shown.standard;
         match &mut self.mirror {
             Some(mirror) if anew => mirror.renew(from, to, whole),
@@ -326,12 +412,23 @@ impl Strip {
             && !self.fills_the_screen();
         let came_back = self.hidden && show;
         self.hidden = !show;
-        let Some((height, cut)) = self.bar() else {
+        if self.fills_the_screen() || self.shown.is_none() {
+            dress::take_off(self.target.0 as isize);
+        }
+        // Of another width than it was painted for, it would end short of the window or past it.
+        if show && self.painted != self.frame.width {
+            self.repaint();
+            self.reflect(false);
+        }
+        let Some(Shape {
+            height,
+            solid,
+            own: patch,
+            ..
+        }) = self.shape()
+        else {
             return false;
         };
-        let reading = &self.shown.as_ref().expect("has a bar").reading;
-        let solid = (cut + self.shift).min(self.frame.width);
-        let patch = (reading.width - reading.buttons.max(solid)).max(1);
         let (x, y) = (self.frame.x, self.frame.y);
         let common =
             SWP_NOZORDER | SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
@@ -425,7 +522,9 @@ impl Strip {
         // SAFETY: Plain read.
         let pinned =
             unsafe { GetWindowLongW(self.target, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
-        let top = pinned || self.in_front();
+        // With a dialog of the app's in front, the strip stays under it, with its window.
+        // SAFETY: Plain read.
+        let top = pinned || unsafe { GetForegroundWindow() } == self.target;
         if !force && self.on_top == Some(top) && self.is_over(top) {
             return;
         }
@@ -506,6 +605,7 @@ impl Strip {
         self.scale = scale;
         self.shift = (ROOM * scale).round() as i32;
         self.shown = None;
+        self.over = None;
         self.mirror = None;
         self.hide();
         true
@@ -513,6 +613,7 @@ impl Strip {
 
     pub fn hide(&mut self) {
         self.hidden = true;
+        dress::take_off(self.target.0 as isize);
         for surface in [&self.ground, &self.moved, &self.patch, &self.lights] {
             surface.hide();
         }
@@ -530,6 +631,40 @@ impl Strip {
     pub fn retarget(&mut self) {
         self.anim.sync_targets(&self.chrome);
     }
+}
+
+impl Strip {
+    /// Something of the app's came over the bar, or moved there: the strip makes way for it.
+    pub fn make_way(&mut self, from: i32) {
+        self.tries = 0;
+        if self.over != Some(from) {
+            self.over = Some(from);
+            self.items = None;
+            self.repaint();
+            self.place();
+        }
+    }
+}
+
+impl Drop for Strip {
+    fn drop(&mut self) {
+        dress::take_off(self.target.0 as isize);
+    }
+}
+
+/// How thick the line Windows draws around a window is, in pixels.
+fn border_of(hwnd: HWND) -> i32 {
+    let mut thick = 0u32;
+    // SAFETY: Reads one number about the window.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+            (&raw mut thick).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if read.is_ok() { thick.min(4) as i32 } else { 1 }
 }
 
 /// When the last forwarded press was, and where the menus it opened were put.
