@@ -119,6 +119,21 @@ impl SnapshotCache {
         self.entries.get(&hwnd)
     }
 
+    /// Updates a cached snapshot's screen position when the window moved without changing size.
+    pub(crate) fn update_bounds_if_same_size(&mut self, hwnd: isize, ext_rc: ScreenRect) -> bool {
+        let Some(entry) = self.entries.get_mut(&hwnd) else {
+            return false;
+        };
+        if (entry.extended_bounds.width, entry.extended_bounds.height) == (ext_rc.width, ext_rc.height)
+            && entry.extended_bounds != ext_rc
+        {
+            entry.extended_bounds = ext_rc;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The window still looks like its snapshot, if that is the one of it at `ext_rc`.
     fn confirm(&mut self, hwnd: isize, ext_rc: ScreenRect) -> bool {
         let Some(entry) = self.entries.get_mut(&hwnd).filter(|entry| entry.extended_bounds == ext_rc)
@@ -317,6 +332,42 @@ struct LiveLook<F> {
     ext_rc: ScreenRect,
     /// Already in the snapshot cache.
     saved: bool,
+    /// The window moved since `saved` became true, so `cache` still has its old position.
+    moved_since_save: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveLookAction {
+    /// Cache already holds this exact snapshot; just refresh its timestamp.
+    Confirm,
+    /// Cache already holds a newer snapshot of another size; discard this stale look.
+    Skip,
+    /// Copy the held frame into the snapshot cache.
+    Copy,
+}
+
+fn should_save_live_look(
+    look_saved: bool,
+    moved_since_save: bool,
+    look_ext: ScreenRect,
+    resized_at: Option<Instant>,
+    cached: Option<(ScreenRect, Instant)>,
+) -> SaveLookAction {
+    let same_dims = |a: ScreenRect, b: ScreenRect| (a.width, a.height) == (b.width, b.height);
+    if look_saved && !moved_since_save {
+        return match cached {
+            Some((c_ext, _)) if c_ext == look_ext => SaveLookAction::Confirm,
+            Some((c_ext, _)) if !same_dims(c_ext, look_ext) => SaveLookAction::Skip,
+            _ => SaveLookAction::Copy,
+        };
+    }
+    if let (Some(at), Some((c_ext, c_captured_at))) = (resized_at, cached)
+        && !same_dims(c_ext, look_ext)
+        && c_captured_at >= at
+    {
+        return SaveLookAction::Skip;
+    }
+    SaveLookAction::Copy
 }
 
 /// What the frame callback of a live capture and the worker share. `F` is the frame.
@@ -370,6 +421,7 @@ impl<F> LiveState<F> {
                 win_rc,
                 ext_rc,
                 saved: false,
+                moved_since_save: false,
             };
             self.look.replace(look).map(|old| old.frame)
         };
@@ -388,10 +440,23 @@ impl<F> LiveState<F> {
         if let Some(look) = &mut self.look
             && same(look.win_rc, win_rc)
             && same(look.ext_rc, ext_rc)
+            && (look.win_rc != win_rc || look.ext_rc != ext_rc)
         {
             look.win_rc = win_rc;
             look.ext_rc = ext_rc;
+            if look.saved {
+                look.moved_since_save = true;
+            }
         }
+    }
+
+    /// Drops the held look if its dimensions no longer match `rect` (e.g. after `MaximizeChanged`
+    /// consumed it or `LiveSecondary` cached the new size).
+    fn discard_look_of_other_size(&mut self, rect: ScreenRect) -> Option<F> {
+        let mismatch = self.look.as_ref().is_some_and(|look| {
+            (look.ext_rc.width, look.ext_rc.height) != (rect.width, rect.height)
+        });
+        mismatch.then(|| self.look.take().map(|look| look.frame)).flatten()
     }
 }
 
@@ -514,6 +579,18 @@ impl LiveWindowCapture {
         }
     }
 
+    /// Discards the held frame if its dimensions differ from `rect`, closing it outside the lock.
+    pub(crate) fn discard_look_of_other_size(&self, rect: ScreenRect) {
+        let spare = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.discard_look_of_other_size(rect));
+        if let Some(frame) = spare {
+            let _ = frame.Close();
+        }
+    }
+
     /// Clears what `due` told of, and gives the window's new size if it was resized: this
     /// capture sees no more of it then, and another has to start. (New buffers for this one
     /// would do, but a window that is still then sends no frame into them.)
@@ -531,28 +608,53 @@ impl LiveWindowCapture {
         cache: &mut SnapshotCache,
     ) -> bool {
         // Taken out, as the callback must not wait for the copy; a newer one stays instead.
-        let Some(mut look) = self.state.lock().ok().and_then(|mut state| state.look.take()) else {
+        let Some((mut look, resized_at)) = self.state.lock().ok().and_then(|mut state| {
+            let resized_at = state.resized.map(|(_, at)| at);
+            Some((state.look.take()?, resized_at))
+        }) else {
             return false;
         };
+        let cached = cache
+            .peek(self.hwnd)
+            .map(|snap| (snap.extended_bounds, snap.captured_at));
+        let action = should_save_live_look(
+            look.saved,
+            look.moved_since_save,
+            look.ext_rc,
+            resized_at,
+            cached,
+        );
         let mut changed = false;
-        if !(look.saved && cache.confirm(self.hwnd, look.ext_rc))
-            && let Ok(texture) =
-                copy_window_frame_to_gpu(device, context, &look.frame, look.win_rc, look.ext_rc)
-        {
-            let now = Instant::now();
-            cache.insert(
-                self.hwnd,
-                CachedSnapshot {
-                    texture,
-                    extended_bounds: look.ext_rc,
-                    // SAFETY: Read-only window state query.
-                    is_minimized: unsafe { IsIconic(HWND(self.hwnd as *mut c_void)) }.as_bool(),
-                    captured_at: now,
-                    last_used_at: now,
-                },
-            );
-            look.saved = true;
-            changed = true;
+        match action {
+            SaveLookAction::Confirm => {
+                let _ = cache.confirm(self.hwnd, look.ext_rc);
+            }
+            SaveLookAction::Skip => {
+                let _ = look.frame.Close();
+                return false;
+            }
+            SaveLookAction::Copy => {
+                if let Ok(texture) =
+                    copy_window_frame_to_gpu(device, context, &look.frame, look.win_rc, look.ext_rc)
+                {
+                    let now = Instant::now();
+                    cache.insert(
+                        self.hwnd,
+                        CachedSnapshot {
+                            texture,
+                            extended_bounds: look.ext_rc,
+                            // SAFETY: Read-only window state query.
+                            is_minimized: unsafe { IsIconic(HWND(self.hwnd as *mut c_void)) }
+                                .as_bool(),
+                            captured_at: now,
+                            last_used_at: now,
+                        },
+                    );
+                    look.saved = true;
+                    look.moved_since_save = false;
+                    changed = true;
+                }
+            }
         }
         let spare = match self.state.lock() {
             Ok(mut state) if state.look.is_none() => {
@@ -633,8 +735,13 @@ fn create_capture_item_for_window(hwnd: HWND) -> windows::core::Result<GraphicsC
     Ok(unsafe { GraphicsCaptureItem::from_raw(item_raw) })
 }
 
+/// Maximum per-axis pixel tolerance between WGC `ContentSize` and queried Win32 bounds (DPI rounding).
+const WGC_SIZE_TOLERANCE_PX: u32 = 2;
+
 /// Computes exact GPU crop box inside the WGC texture to strip any invisible Win11 shadow border
 /// (`GetWindowRect` vs `DWMWA_EXTENDED_FRAME_BOUNDS`) and any `tex_desc > ContentSize` padding.
+/// Returns `None` if the frame was truncated by an undersized pool buffer or its `ContentSize`
+/// diverged from the expected window bounds (e.g. maximized/restored mid-capture).
 pub(crate) fn compute_window_crop_box(
     tex_w: u32,
     tex_h: u32,
@@ -643,26 +750,41 @@ pub(crate) fn compute_window_crop_box(
     win_rc: ScreenRect,
     ext_rc: ScreenRect,
 ) -> Option<D3D11_BOX> {
-    let cw = content_w.min(tex_w);
-    let ch = content_h.min(tex_h);
-    if cw == 0 || ch == 0 {
+    if content_w == 0 || content_h == 0 || content_w > tex_w || content_h > tex_h {
+        return None;
+    }
+    if win_rc.width <= 0 || win_rc.height <= 0 || ext_rc.width <= 0 || ext_rc.height <= 0 {
         return None;
     }
 
-    let (crop_l, crop_t, crop_r, crop_b) =
-        if win_rc.width > 0 && ext_rc.width > 0 && cw >= (win_rc.width as u32).saturating_sub(2) {
-            let l = (ext_rc.x - win_rc.x).max(0) as u32;
-            let t = (ext_rc.y - win_rc.y).max(0) as u32;
-            let r = l.saturating_add(ext_rc.width as u32).min(cw);
-            let b = t.saturating_add(ext_rc.height as u32).min(ch);
-            if r > l && b > t {
-                (l, t, r, b)
-            } else {
-                (0, 0, cw, ch)
-            }
+    let (win_w, win_h) = (win_rc.width as u32, win_rc.height as u32);
+    let (ext_w, ext_h) = (ext_rc.width as u32, ext_rc.height as u32);
+    let min_w = win_w.min(ext_w).saturating_sub(WGC_SIZE_TOLERANCE_PX);
+    let max_w = win_w.max(ext_w).saturating_add(WGC_SIZE_TOLERANCE_PX);
+    let min_h = win_h.min(ext_h).saturating_sub(WGC_SIZE_TOLERANCE_PX);
+    let max_h = win_h.max(ext_h).saturating_add(WGC_SIZE_TOLERANCE_PX);
+    if !(min_w..=max_w).contains(&content_w) || !(min_h..=max_h).contains(&content_h) {
+        return None;
+    }
+
+    let matches_win = content_w.abs_diff(win_w) <= WGC_SIZE_TOLERANCE_PX
+        && content_h.abs_diff(win_h) <= WGC_SIZE_TOLERANCE_PX;
+    let matches_ext = content_w.abs_diff(ext_w) <= WGC_SIZE_TOLERANCE_PX
+        && content_h.abs_diff(ext_h) <= WGC_SIZE_TOLERANCE_PX;
+
+    let (crop_l, crop_t, crop_r, crop_b) = if matches_win && !matches_ext {
+        let l = (ext_rc.x - win_rc.x).max(0) as u32;
+        let t = (ext_rc.y - win_rc.y).max(0) as u32;
+        let r = l.saturating_add(ext_w).min(content_w);
+        let b = t.saturating_add(ext_h).min(content_h);
+        if r > l && b > t {
+            (l, t, r, b)
         } else {
-            (0, 0, cw, ch)
-        };
+            (0, 0, content_w, content_h)
+        }
+    } else {
+        (0, 0, content_w, content_h)
+    };
 
     if crop_r <= crop_l || crop_b <= crop_t {
         return None;
@@ -1706,6 +1828,26 @@ mod tests {
     }
 
     #[test]
+    fn crop_box_rejects_frames_resized_or_truncated_mid_capture() {
+        let restored_win = ScreenRect::new(93, 100, 914, 787);
+        let restored_ext = ScreenRect::new(100, 100, 900, 780);
+        let max_win = ScreenRect::new(-8, -8, 1936, 1056);
+        let max_ext = ScreenRect::new(0, 0, 1920, 1040);
+
+        // Window maximized before frame arrived: must not slice the top-left 900x780 corner.
+        assert!(compute_window_crop_box(1920, 1040, 1920, 1040, restored_win, restored_ext).is_none());
+        // Window restored before frame arrived: must not accept a smaller frame as maximized.
+        assert!(compute_window_crop_box(914, 787, 914, 787, max_win, max_ext).is_none());
+        // Undersized pool buffer truncated the maximized frame.
+        assert!(compute_window_crop_box(914, 787, 1920, 1040, max_win, max_ext).is_none());
+        // Vertical-only resize divergence.
+        assert!(compute_window_crop_box(900, 1040, 900, 1040, restored_win, restored_ext).is_none());
+        // Legitimate maximized window with Win11 invisible resize border still crops cleanly.
+        let max_box = compute_window_crop_box(1936, 1056, 1936, 1056, max_win, max_ext).unwrap();
+        assert_eq!((max_box.left, max_box.top, max_box.right, max_box.bottom), (8, 8, 1928, 1048));
+    }
+
+    #[test]
     fn coverage_probe_reuses_single_16x16_staging_texture_and_distinguishes_empty_vs_drawn() {
         let Some((device, context)) = crate::dcomp::DCompContext::create_hardware(None) else {
             return;
@@ -1814,12 +1956,62 @@ mod tests {
     fn a_live_look_follows_the_window_only_while_it_is_of_the_same_size() {
         let mut state = LiveState::new(size(600, 400));
         state.offer((), size(600, 400), rects(0, 600, 400), Instant::now());
+        state.look.as_mut().unwrap().saved = true;
         let (win, ext) = rects(50, 600, 400).unwrap();
         state.moved(win, ext);
         assert_eq!(state.look.as_ref().unwrap().ext_rc.x, 50);
+        assert!(state.look.as_ref().unwrap().moved_since_save);
         let (win, ext) = rects(80, 900, 700).unwrap();
         state.moved(win, ext);
         assert_eq!(state.look.as_ref().unwrap().ext_rc.x, 50);
+    }
+
+    #[test]
+    fn stale_live_look_never_overwrites_newer_snapshot_of_another_size() {
+        let now = Instant::now();
+        let restored = ScreenRect::new(100, 100, 900, 700);
+        let restored_moved = ScreenRect::new(260, 120, 900, 700);
+        let maximized = ScreenRect::new(0, 0, 1920, 1040);
+
+        // Already saved and unchanged, cache matches -> Confirm (no copy).
+        assert_eq!(
+            should_save_live_look(true, false, restored, None, Some((restored, now))),
+            SaveLookAction::Confirm
+        );
+        // Already saved, but LiveSecondary replaced cache with maximized size -> Skip!
+        assert_eq!(
+            should_save_live_look(true, false, restored, None, Some((maximized, now))),
+            SaveLookAction::Skip
+        );
+        // Unsaved look after a resize, while cache already holds a post-resize snapshot -> Skip!
+        let resized_at = now;
+        let secondary_at = now + Duration::from_millis(25);
+        assert_eq!(
+            should_save_live_look(false, false, restored, Some(resized_at), Some((maximized, secondary_at))),
+            SaveLookAction::Skip
+        );
+        // Already saved, then window moved (same size) -> Copy to refresh cached position.
+        assert_eq!(
+            should_save_live_look(true, true, restored_moved, None, Some((restored, now))),
+            SaveLookAction::Copy
+        );
+        // Already saved, cache was cleared -> Copy back into cache.
+        assert_eq!(
+            should_save_live_look(true, false, restored, None, None),
+            SaveLookAction::Copy
+        );
+    }
+
+    #[test]
+    fn discard_look_of_other_size_drops_only_mismatched_dimensions() {
+        let mut state = LiveState::new(size(600, 400));
+        state.offer(42, size(600, 400), rects(0, 600, 400), Instant::now());
+        // Same size (even at another position): keep the frame.
+        assert_eq!(state.discard_look_of_other_size(ScreenRect::new(100, 100, 600, 400)), None);
+        assert!(state.look.is_some());
+        // Different size (e.g. maximized): discard and return frame for closing.
+        assert_eq!(state.discard_look_of_other_size(ScreenRect::new(0, 0, 1920, 1040)), Some(42));
+        assert!(state.look.is_none());
     }
 
     /// `cargo test -p platform-windows --lib live_capture_of_a_window -- --ignored --nocapture`
