@@ -23,7 +23,8 @@ use super::{
 use crate::recycle_bin::{TrashStatus, query_recycle_bin};
 use crate::system_status::query_control_center_state;
 
-pub(super) const CARD_RADIUS: f32 = 26.0;
+/// Even with the panel's own corner, which it lies `INSET` in from.
+pub(super) const CARD_RADIUS: f32 = super::CORNER - super::INSET;
 
 const BLUE: Rgb = (10, 132, 255);
 const INDIGO: Rgb = (94, 92, 230);

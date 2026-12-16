@@ -68,7 +68,7 @@ mod tiles;
 use deeds::Deed;
 use files::{FileKind, FileLook, FileReader};
 use paint::{Baked, width};
-use plan::{CHIPS_H, Choice, Grid, HEADER_H, Plan, dock_below, place};
+use plan::{CHIPS_H, Choice, Grid, HEADER_H, INSET, Plan, dock_below, place};
 use side::{Part, Side};
 
 /// The raised drop gliding to what is pointed at.
@@ -428,7 +428,14 @@ impl LauncherPanel {
                 .filter(move |(_, item)| item.kind == kind)
                 .map(|(i, _)| i)
         };
-        let apps: Vec<usize> = of_kind(SpotlightItemKind::App).collect();
+        // One of each: an app's 32 bit twin is left to the search.
+        let names: HashSet<String> =
+            of_kind(SpotlightItemKind::App).map(|i| fold_latin_lower(&catalog[i].title)).collect();
+        let twin = |i: &usize| {
+            let name = fold_latin_lower(&catalog[*i].title);
+            name.strip_suffix("(x86)").is_some_and(|own| names.contains(own.trim_end()))
+        };
+        let apps: Vec<usize> = of_kind(SpotlightItemKind::App).filter(|i| !twin(i)).collect();
         let mut used: Vec<(f32, usize)> = apps
             .iter()
             .map(|&i| (self.usage.of(&catalog[i].target, &catalog[i].title), i))
@@ -1245,7 +1252,8 @@ impl LauncherPanel {
                 ..piece(r, radius, CardPlace::Still)
             })
             .collect();
-        let bar = [Some(self.plan.field), self.plan.tab_bar, self.plan.power];
+        // Not the power button: it is no place to go to, and stands back from those that are.
+        let bar = [Some(self.plan.field), self.plan.tab_bar];
         all.extend(bar.into_iter().flatten().map(|r| {
             let r = self.px(r);
             piece(r, r.h * 0.5, CardPlace::Still)

@@ -2719,6 +2719,7 @@ fn collect_apps_folder_entries(
         // Listed already or not: its counts of use are kept under this id.
         crate::launcher::usage::app_is_named(aumid_trimmed, trimmed);
         if seen_targets.contains(&target_key) || !seen_titles.insert(lower) {
+            spell_as_the_app(out, trimmed);
             continue;
         }
         seen_targets.insert(target_key);
@@ -2728,6 +2729,21 @@ fn collect_apps_folder_entries(
             subtitle: subtitle.to_string(),
             target: format!(r"shell:AppsFolder\{aumid_trimmed}"),
         });
+    }
+}
+
+/// An app already in the list under the same name is written as the installed one writes it: a
+/// shortcut made by hand may be called "Chatgpt".
+fn spell_as_the_app(items: &mut [SpotlightItem], name: &str) {
+    let key = normalized_app_title_key(name);
+    let capitals = |text: &str| text.chars().filter(|letter| letter.is_uppercase()).count();
+    let listed = items
+        .iter_mut()
+        .find(|item| item.kind == SpotlightItemKind::App && normalized_app_title_key(&item.title) == key);
+    if let Some(item) = listed
+        && capitals(name) > capitals(&item.title)
+    {
+        item.title = name.to_string();
     }
 }
 

@@ -3,6 +3,7 @@
 //! it can take its time (a drive asleep, a large picture).
 
 use std::collections::HashMap;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -10,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use shell_core::IconBitmap;
 use windows::Win32::Foundation::SIZE;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
@@ -33,6 +35,52 @@ pub(super) struct FileLook {
     pub picture: Arc<IconBitmap>,
     /// `picture` is what is in the file, not its icon.
     pub thumbnail: bool,
+    /// Of a folder: the newest files in it, at most four.
+    pub inside: Vec<Inside>,
+}
+
+/// A file in a folder: what is in it, or else its icon.
+#[derive(Clone)]
+pub(super) struct Inside {
+    pub picture: Arc<IconBitmap>,
+    pub thumbnail: bool,
+}
+
+/// The newest files of `folder`, those with something to show first. Not all of a very large one is
+/// looked through, and no file is opened for more than its thumbnail.
+pub(super) fn newest_in(folder: &Path, side: u32) -> Vec<Inside> {
+    const READ: usize = 600;
+    const TRIED: usize = 8;
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .take(READ)
+        .filter_map(|entry| {
+            let data = entry.metadata().ok()?;
+            let hidden = data.file_attributes() & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0;
+            (data.is_file() && !hidden).then(|| (data.modified().unwrap_or(UNIX_EPOCH), entry.path()))
+        })
+        .collect();
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
+    files.truncate(TRIED);
+    let (mut seen, mut plain) = (Vec::new(), Vec::new());
+    for (_, path) in &files {
+        match thumbnail(path, side) {
+            Some(picture) => seen.push(Inside { picture: Arc::new(picture), thumbnail: true }),
+            None => plain.push(path),
+        }
+        if seen.len() == 4 {
+            break;
+        }
+    }
+    let left = 4 - seen.len();
+    seen.extend(plain.into_iter().take(left).map(|path| Inside {
+        picture: Arc::new(extract_path_icon_bitmap(path, false, side.min(64))),
+        thumbnail: false,
+    }));
+    seen
 }
 
 static LOOKS: LazyLock<Mutex<HashMap<(String, u32), FileLook>>> = LazyLock::new(Mutex::default);
@@ -91,9 +139,11 @@ fn look_at(link: &str, side: u32) -> FileLook {
     let shown = target.as_deref().unwrap_or(path);
     let folder = shown.is_dir();
     let picture = (!folder).then(|| thumbnail(shown, side)).flatten();
+    let inside = if folder { newest_in(shown, side) } else { Vec::new() };
     FileLook {
         folder,
         opened_ms,
+        inside,
         thumbnail: picture.is_some(),
         picture: Arc::new(
             picture.unwrap_or_else(|| extract_path_icon_bitmap(shown, folder, side.min(96))),

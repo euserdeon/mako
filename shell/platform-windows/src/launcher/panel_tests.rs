@@ -1080,6 +1080,15 @@ fn photo(w: u32, h: u32, seed: usize) -> IconBitmap {
     IconBitmap::new(w, h, pixels)
 }
 
+/// The files of a folder, each with a picture of its own or only an icon.
+fn inside(thumbnails: &[bool]) -> Vec<files::Inside> {
+    let file = |(i, &thumbnail): (usize, &bool)| {
+        let picture = if thumbnail { photo(320, 200, i + 4) } else { (*painted(64, i + 5)).clone() };
+        files::Inside { picture: Arc::new(picture), thumbnail }
+    };
+    thumbnails.iter().enumerate().map(file).collect()
+}
+
 /// Pictures for everything, as the workers would have brought them.
 fn dress(panel: &mut LauncherPanel) {
     let s = panel.scale;
@@ -1095,6 +1104,7 @@ fn dress(panel: &mut LauncherPanel) {
         opened_ms: 0,
         picture: Arc::new(photo(640, 360, 1)),
         thumbnail: true,
+        inside: Vec::new(),
     };
     panel.looks.insert("wallpaper".to_owned(), wallpaper);
     panel.side.trash = Some(crate::recycle_bin::TrashStatus {
@@ -1110,10 +1120,16 @@ fn dress(panel: &mut LauncherPanel) {
             (*painted(96, nth + 3)).clone()
         };
         let look = FileLook {
-            folder: panel.catalog[i].title == "Projetos",
+            folder: ["Projetos", "Vídeos", "Downloads"].contains(&panel.catalog[i].title.as_str()),
             opened_ms: panel.now.1 - nth as u64 * 9 * 3_600_000,
             picture: Arc::new(picture),
             thumbnail,
+            inside: match panel.catalog[i].title.as_str() {
+                "Vídeos" => inside(&[true, true, true, true]),
+                "Downloads" => inside(&[true, true, false]),
+                "Projetos" => inside(&[false, false]),
+                _ => Vec::new(),
+            },
         };
         panel.looks.insert(panel.catalog[i].target.clone(), look);
     }
@@ -1351,6 +1367,101 @@ fn glass_family_snapshot() {
             write_png(&dir.join(format!("family-{look}-{kind}.png")), size, &out);
             let (size, out) = crate::glass_menu::menu_picture(&gpu, &theme, &|size| desktop(kind, size));
             write_png(&dir.join(format!("family-menu-{look}-{kind}.png")), size, &out);
+        }
+    }
+}
+
+/// The search field is along the top and around the panel's corner evenly, the tabs are in the middle
+/// at the bottom, and the power button is far from them.
+#[test]
+fn the_search_is_on_top_and_the_power_button_far_from_the_tabs() {
+    for size in LauncherSize::ALL {
+        let p = panel_with(LauncherPreferences { size, ..LauncherPreferences::default() });
+        let plan = &p.plan;
+        let (tabs, power) = (plan.tab_bar.unwrap(), plan.power.unwrap());
+        assert_eq!((plan.field.x, plan.field.y), (INSET, INSET));
+        assert_eq!(plan.field.h * 0.5 + INSET, CORNER, "both round about one point");
+        assert!(plan.field.bottom() < plan.page.y && plan.page.bottom() < tabs.y, "{size:?}");
+        assert!((tabs.cx() - plan.w * 0.5).abs() <= 1.0 && tabs.bottom() <= plan.h - INSET + 0.5);
+        assert!(tabs.y - power.bottom() > 200.0, "{size:?}");
+    }
+}
+
+/// The folder's newest files are shown, its hidden ones never.
+#[test]
+fn a_folder_shows_its_newest_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("mako-inside-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    assert!(files::newest_in(&dir, 64).is_empty(), "a folder is no file");
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).attributes(2).open(dir.join("hidden.txt")).unwrap();
+    assert!(files::newest_in(&dir, 64).is_empty());
+    for i in 0..6 {
+        std::fs::write(dir.join(format!("{i}.txt")), "mako").unwrap();
+    }
+    let inside = files::newest_in(&dir, 64).len();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(inside, 4);
+}
+
+/// An app's 32 bit twin is not on the pages, only in the search.
+#[test]
+fn an_app_and_its_twin_are_one() {
+    let mut opening = opening(DISPLAY, 1.0, Language::PtBr);
+    let names = ["Windows PowerShell", "Windows PowerShell (x86)", "Outro (x86)"];
+    opening.catalog = names
+        .map(|name| SpotlightItem {
+            kind: SpotlightItemKind::App,
+            title: name.into(),
+            subtitle: String::new(),
+            target: name.into(),
+        })
+        .into();
+    let p = panel_for(&opening, DockSide::Bottom);
+    let shown: Vec<&str> = p.apps.iter().map(|&i| p.catalog[i].title.as_str()).collect();
+    assert_eq!(shown, ["Outro (x86)", "Windows PowerShell"]);
+    assert_eq!(p.most_used.len(), 2);
+}
+
+/// The launcher with long names, an app and its 32 bit twin, and folders among the files, with the
+/// column and without: `MAKO_LAUNCHER_SNAPSHOT_DIR=<dir> cargo test -p platform-windows launcher_home_snapshot -- --ignored`
+#[test]
+#[ignore = "writes PNG snapshots for manual review"]
+fn launcher_home_snapshot() {
+    let Some(dir) = snapshot_dir() else { return };
+    let gpu = HeadlessMenuGpu::new().expect("headless D3D11 device");
+    let item = |kind, title: &str| SpotlightItem {
+        kind,
+        title: title.into(),
+        subtitle: title.into(),
+        target: format!("C:\\{title}"),
+    };
+    let apps = [
+        "Explorador de Arquivos", "ChatGPT", "Visual Studio Code", "Windows PowerShell",
+        "Windows PowerShell (x86)", "Steam", "Spotify", "Discord", "Firefox", "Blender",
+        "Adobe Photoshop 2026", "Terminal", "OBS Studio", "Calculadora", "Ferramenta de Captura", "Word",
+        "Excel", "Docker Desktop", "Notion", "GitKraken",
+    ];
+    let files = ["Vídeos", "foto-viagem.png", "Downloads", "render-final.mp4", "Projetos", "notas.txt"];
+    let catalog: Arc<[SpotlightItem]> = apps
+        .iter()
+        .map(|name| item(SpotlightItemKind::App, name))
+        .chain(files.iter().map(|name| item(SpotlightItemKind::RecentFile, name)))
+        .collect();
+    for (look, theme) in [("light", DockTheme::light()), ("dark", DockTheme::dark())] {
+        for column in [false, true] {
+            for kind in [0, 2, 3] {
+                let mut opening = opening(DISPLAY, 1.0, Language::PtBr);
+                opening.catalog = Arc::clone(&catalog);
+                opening.preferences.show_column = column;
+                let mut p = panel_for(&opening, DockSide::Bottom);
+                p.side.mode = theme.mode;
+                p.side.play(side::playing(Some(photo(300, 300, 0))));
+                settle(&mut p);
+                let (size, out) = shoot(&gpu, &mut p, &theme, kind);
+                let name = if column { "column" } else { "plain" };
+                write_png(&dir.join(format!("home-{look}-{name}-{kind}.png")), size, &out);
+            }
         }
     }
 }

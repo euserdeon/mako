@@ -576,7 +576,7 @@ float text_ink(Texture2D<float4> picture, float2 at, bool light_text) {
 // not a card, so its edges have something to stand out from: the lists inside the windows are the
 // same (`draw_open_list`). Control Center's pieces are thinner (`TILES_FLOOR`).
 static const float3 MENU_FLOOR = float3(0.77, 0.21, 0.85);
-static const float3 SHEET_FLOOR = float3(0.75, 0.23, 1.05);
+static const float3 SHEET_FLOOR = float3(0.62, 0.34, 1.25);
 static const float3 TILES_FLOOR = float3(0.58, 0.28, 1.0);
 float3 within_reach(float3 color, bool light_text, float3 floor_of) {
     float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
@@ -877,7 +877,7 @@ float4 launcher_pixel(float2 p) {
         glass.rgb += fringe * abs(side) * glass.a
             * (side > 0.0 ? float3(-0.03, 0.01, 0.10) : float3(0.09, 0.01, -0.04));
 
-        glass.rgb *= 1.0 - lerp(0.085, 0.20, light_text) * cast * (1.0 - raised);
+        // Its pieces are told from it by how light they are: they cast no shadow on it.
         float dyed = raised * raised_dyed;
         if (dyed > 0.0) {
             float light_there = sampling.w > 0.0 ? light_around(p) : 0.5;
@@ -885,16 +885,16 @@ float4 launcher_pixel(float2 p) {
                 raised_n, raised_down, dyed) * glass.a;
         }
         if (raised > 0.0) {
-            float fill = lerp(0.10, 0.06, light_text) * (1.5 - 1.0 * raised_down) * (1.0 - 0.55 * raised_dyed);
+            float fill = lerp(0.36, 0.13, light_text) * (1.0 - 0.75 * raised_dyed);
             fill = lerp(fill, lerp(0.58, 0.34, light_text) * (1.12 - 0.26 * raised_down), raised_lift);
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * fill);
             glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), raised_n,
-                raised_depth, 0.85 * dock_light.x, 0.12) * glass.a, raised);
+                raised_depth, 0.85 * dock_light.x, 0.40) * glass.a, raised);
             float rim = saturate(1.0 - raised_depth / 1.4) * light * 0.35;
             glass.rgb = lerp(glass.rgb, glass.aaa, raised * saturate(rim));
         }
         if (tab > 0.0) {
-            float fill = lerp(0.46, 0.18, light_text) * (1.12 - 0.26 * tab_down);
+            float fill = lerp(0.72, 0.24, light_text);
             glass.rgb = lerp(glass.rgb, glass.aaa, tab * fill);
             glass.rgb = lerp(glass.rgb, edge_light(glass.rgb / max(glass.a, 0.001), tab_n,
                 tab_depth, 0.85 * dock_light.x, 0.12) * glass.a, tab);

@@ -10,10 +10,10 @@ use shell_core::{
     format_wall_time, ui_strings,
 };
 
-use super::files::{FileKind, FileLook};
-use super::plan::{CHIP_H, Grid};
+use super::files::{FileKind, FileLook, Inside};
+use super::plan::{CHIP_H, Grid, INSET};
 use super::{
-    Control, LauncherPanel, Page, PanelCanvas, PanelGlyph, PowerAction, TextAlign,
+    CORNER, Control, LauncherPanel, Page, PanelCanvas, PanelGlyph, PowerAction, TextAlign,
     UiRect, draw_result_badge, draw_search_icon, mix_rgb, prebake_rounded_bitmap,
 };
 use crate::ui_text::{self, Align, TextStyle};
@@ -179,6 +179,50 @@ pub(super) fn covering(picture: &IconBitmap, size: (usize, usize), radius: f32) 
         size,
         pixels: prebake_rounded_bitmap(&cut, w, h, radius),
     }
+}
+
+/// Up to four files of a folder on one card, parted by hairlines: one fills it, two share it, and the
+/// first of three has a half of its own. A file with no picture of its own shows its icon.
+fn side_by_side(files: &[Inside], size: (usize, usize), radius: f32, scale: f32) -> Baked {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let gap = (2.0 * scale).round() as usize;
+    let (left, upper) = (w.saturating_sub(gap) / 2, h.saturating_sub(gap) / 2);
+    let (x1, y1) = (left + gap, upper + gap);
+    let (right, lower) = (w.saturating_sub(x1), h.saturating_sub(y1));
+    let places: &[(usize, usize, usize, usize)] = match files.len() {
+        0 => &[],
+        1 => &[(0, 0, w, h)],
+        2 => &[(0, 0, left, h), (x1, 0, right, h)],
+        3 => &[(0, 0, left, h), (x1, 0, right, upper), (x1, y1, right, lower)],
+        _ => &[(0, 0, left, upper), (x1, 0, right, upper), (0, y1, left, lower), (x1, y1, right, lower)],
+    };
+    let mut pixels = vec![0u32; w * h];
+    for (file, &(x, y, pw, ph)) in files.iter().zip(places) {
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+        let (cut, at, part) = if file.thumbnail {
+            (covering(&file.picture, (pw, ph), 0.0), (x, y), (pw, ph))
+        } else {
+            for row in y..y + ph {
+                pixels[row * w + x..][..pw].fill(0xFFEE_F0F4);
+            }
+            let side = ((pw.min(ph) as f32) * 0.62) as usize;
+            let at = (x + (pw - side) / 2, y + (ph - side) / 2);
+            (covering(&file.picture, (side, side), 0.0), at, (side, side))
+        };
+        for row in 0..part.1 {
+            for col in 0..part.0 {
+                let top = cut.pixels[row * part.0 + col];
+                let under = &mut pixels[(at.1 + row) * w + at.0 + col];
+                let rest = 255 - (top >> 24);
+                let mix = |shift: u32| ((top >> shift) & 0xFF) + ((*under >> shift) & 0xFF) * rest / 255;
+                *under = mix(24).min(255) << 24 | mix(16).min(255) << 16 | mix(8).min(255) << 8 | mix(0).min(255);
+            }
+        }
+    }
+    let whole = IconBitmap::new(w as u32, h as u32, pixels);
+    Baked { size, pixels: prebake_rounded_bitmap(&whole, w, h, radius) }
 }
 
 /// A card of Mako's own colours run into each other, dark enough for white text.
@@ -357,9 +401,13 @@ impl LauncherPanel {
         let icon = self.plan.app_icon;
         let cy = cell.y + (9.0 + icon * 0.5) * s;
         self.draw_icon(c, (&item.target, false), (cell.cx(), cy), icon);
-        let y = cell.y + (icon + 14.0) * s;
-        let name = UiRect::new(cell.x + 6.0 * s, y, cell.w - 12.0 * s, 18.0 * s);
-        write(c, &item.title, name, (false, 12.0), TextAlign::Center, c.text_rgb(), 0.94);
+        let y = cell.y + (icon + 13.0) * s;
+        let (font, h) = ((false, 12.0), 15.0 * s);
+        let room = cell.w - 14.0 * s;
+        for (i, line) in lines_of(&item.title, font, s, room, 2).iter().enumerate() {
+            let name = UiRect::new(cell.x + 7.0 * s, y + i as f32 * h, room, h);
+            write(c, line, name, font, TextAlign::Center, c.text_rgb(), 0.94);
+        }
     }
 
     /// A file as a card: what is in it, its name and when it was opened.
@@ -367,7 +415,7 @@ impl LauncherPanel {
         let s = self.scale;
         let catalog = Arc::clone(&self.catalog);
         let item = &catalog[at];
-        let pad = 6.0 * s;
+        let pad = 4.0 * s;
         let words = 40.0 * s;
         let top = UiRect::new(
             cell.x + pad,
@@ -375,19 +423,30 @@ impl LauncherPanel {
             cell.w - 2.0 * pad,
             cell.h - 2.0 * pad - words,
         );
-        let radius = 16.0 * s;
+        // Even with the panel's own corner, as far in from it as these lie.
+        let radius = (CORNER - INSET - 4.0) * s;
         let look = self.look_of(&item.target);
         match &look {
-            Some(look) if look.thumbnail => {
+            Some(look) if look.thumbnail || !look.inside.is_empty() => {
                 let size = (top.w.round() as usize, top.h.round() as usize);
                 let kept = self.covers.remove(&item.target);
                 let baked = kept
                     .filter(|kept| kept.size == size)
-                    .unwrap_or_else(|| covering(&look.picture, size, radius));
+                    .unwrap_or_else(|| match look.inside.as_slice() {
+                        [] => covering(&look.picture, size, radius),
+                        inside => side_by_side(inside, size, radius, s),
+                    });
                 c.blit_premul_rect(&baked.pixels, size.0, size.1, top);
                 self.covers.insert(item.target.clone(), baked);
                 let rim = if c.dark { (WHITE, 0.14) } else { ((20, 26, 38), 0.10) };
                 c.stroke_rounded_rect(top, radius, s, rim.0, rim.1);
+                if look.folder && look.picture.is_valid() {
+                    // What it is, over what is in it.
+                    let side = (26.0 * s).round();
+                    let icon = covering(&look.picture, (side as usize, side as usize), 0.0);
+                    let at = UiRect::new(top.x + 8.0 * s, top.bottom() - side - 6.0 * s, side, side);
+                    c.blit_premul_rect(&icon.pixels, side as usize, side as usize, at);
+                }
             }
             _ => {
                 c.fill_rounded_rect(top, radius, c.hover_rgb(), if c.dark { 0.09 } else { 0.06 });
@@ -739,7 +798,7 @@ impl LauncherPanel {
         }
         if let Some(power) = self.plan.power {
             let r = self.px(power);
-            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 21.0 * s, ink, 0.9);
+            c.draw_glyph(PanelGlyph::Power, r.cx(), r.cy(), 19.0 * s, ink, 0.62);
         }
     }
 
@@ -755,7 +814,8 @@ impl LauncherPanel {
         let w = (width(name, (true, 12.0), s) + 24.0 * s).round();
         let most = self.plan.w * s - 10.0 * s - w;
         let x = (over.cx() - w * 0.5).min(most).round();
-        let y = self.px(self.plan.field).y - 32.0 * s;
+        // Over what it names, or under what is along the top.
+        let y = if over.y > self.page_rect().y { over.y - 32.0 * s } else { over.bottom() + 6.0 * s };
         Some((UiRect::new(x, y.round(), w, 26.0 * s), name))
     }
 
