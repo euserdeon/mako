@@ -1569,6 +1569,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         }
     }
 
@@ -1808,6 +1809,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         };
         model.sync_windows(std::slice::from_ref(&running), 1);
         assert!(model.has_separator());
@@ -1850,6 +1852,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         };
         let wins = vec![mk_win(1, "alpha"), mk_win(2, "beta"), mk_win(3, "gamma")];
         model.sync_windows(&wins, 999);
@@ -2032,6 +2035,7 @@ mod tests {
                 is_cloaked: false,
                 is_no_activate: false,
                 is_bare_popup: false,
+                is_topmost: false,
                 has_owner: false,
             }
         };
@@ -2103,6 +2107,7 @@ mod tests {
             has_owner: false,
             is_no_activate: false,
             is_bare_popup: false,
+            is_topmost: false,
         };
 
         let a = win(1, "alpha", r"C:\Apps\Alpha.exe", "Alpha");

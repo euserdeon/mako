@@ -1348,6 +1348,7 @@ fn inspect_window_cached(
     let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
     let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
     let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+    let is_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
     let is_bare_popup = is_floating_widget(style, ex_style);
 
     let mut class_buf = [0u16; 128];
@@ -1432,6 +1433,7 @@ fn inspect_window_cached(
         has_owner,
         is_no_activate,
         is_bare_popup,
+        is_topmost,
     })
 }
 
