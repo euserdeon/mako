@@ -70,11 +70,11 @@ pub fn plot_ink_pixel(
 
 #[inline]
 pub fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
-    let qx = px.abs() - bx + r;
-    let qy = py.abs() - by + r;
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    ox.hypot(oy) + qx.max(qy).min(0.0) - r
+    tidal_glass::math::sdf_continuous_rect(
+        tidal_glass::math::Vec2::new(px, py),
+        tidal_glass::math::Vec2::new(bx, by),
+        r,
+    )
 }
 
 #[inline]
@@ -145,7 +145,10 @@ pub fn draw_mako_eyes(
         open.min(arch - 2.5)
     };
     let (x0, y0) = (x.floor() as i32 - 1, y.floor() as i32 - 1);
-    let (x1, y1) = ((x + wide).ceil() as i32 + 1, (y + wide * EYES_TALL).ceil() as i32 + 1);
+    let (x1, y1) = (
+        (x + wide).ceil() as i32 + 1,
+        (y + wide * EYES_TALL).ceil() as i32 + 1,
+    );
     for py in y0..=y1 {
         for px in x0..=x1 {
             let u = (px as f32 + 0.5 - x) / unit + LEFT;
@@ -155,7 +158,16 @@ pub fn draw_mako_eyes(
                 continue;
             }
             if shadow_alpha > 0.01 {
-                plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                plot_ink_pixel(
+                    buf,
+                    bw,
+                    bh,
+                    px,
+                    py + 1,
+                    cov,
+                    (0, 0, 0),
+                    shadow_alpha * alpha_scale,
+                );
             }
             plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha_scale);
         }
@@ -294,7 +306,17 @@ pub fn draw_network_icon(
 ) {
     match kind {
         NetworkKind::Ethernet => {
-            draw_ethernet_icon(buf, bw, bh, cx, cy, scale, ink_rgb, alpha_scale, shadow_alpha);
+            draw_ethernet_icon(
+                buf,
+                bw,
+                bh,
+                cx,
+                cy,
+                scale,
+                ink_rgb,
+                alpha_scale,
+                shadow_alpha,
+            );
         }
         NetworkKind::Wifi { signal_pct, .. } => {
             draw_wifi(buf, (bw, bh), (cx, cy), scale, *signal_pct, ink_rgb, alpha_scale, shadow_alpha);
@@ -358,7 +380,8 @@ fn draw_ethernet_icon(
         for px in min_x.max(0)..=max_x.min(bw as i32 - 1) {
             let fx = px as f32 + 0.5;
             let fy = py as f32 + 0.5;
-            let d_box = sd_rounded_box(fx - cx, fy - cy, half_w, half_h, 2.2 * scale).abs() - stroke * 0.5;
+            let d_box =
+                sd_rounded_box(fx - cx, fy - cy, half_w, half_h, 2.2 * scale).abs() - stroke * 0.5;
             let mut cov = cov_from_sd(d_box);
             // Three little pin ticks inside the top of the RJ45 jack
             for pin in [-2.6f32, 0.0, 2.6] {
@@ -373,11 +396,26 @@ fn draw_ethernet_icon(
                 cov = cov.max(cov_from_sd(d_pin));
             }
             // Bottom notch connector
-            let d_notch = sd_rounded_box(fx - cx, fy - (cy + 2.8 * scale), 2.5 * scale, 1.4 * scale, 0.6 * scale);
+            let d_notch = sd_rounded_box(
+                fx - cx,
+                fy - (cy + 2.8 * scale),
+                2.5 * scale,
+                1.4 * scale,
+                0.6 * scale,
+            );
             cov = cov.max(cov_from_sd(d_notch));
             if cov > 0.01 {
                 if shadow_alpha > 0.01 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                    plot_ink_pixel(
+                        buf,
+                        bw,
+                        bh,
+                        px,
+                        py + 1,
+                        cov,
+                        (0, 0, 0),
+                        shadow_alpha * alpha_scale,
+                    );
                 }
                 plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
             }
@@ -457,7 +495,16 @@ pub fn draw_control_center_icon(
             let cov = top_cov.max(bot_cov);
             if cov > 0.01 {
                 if shadow_alpha > 0.01 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                    plot_ink_pixel(
+                        buf,
+                        bw,
+                        bh,
+                        px,
+                        py + 1,
+                        cov,
+                        (0, 0, 0),
+                        shadow_alpha * alpha_scale,
+                    );
                 }
                 plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
             }
@@ -586,13 +633,21 @@ pub fn blit_tray_pin_icon(
                 half * 0.42,
             );
             let ring_cov = cov_from_sd(d.abs() - stroke * 0.5);
-            let dot_cov = cov_from_sd(
-                (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - half * 0.34,
-            );
+            let dot_cov =
+                cov_from_sd((px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy) - half * 0.34);
             let cov = ring_cov.max(dot_cov);
             if cov > 0.01 {
                 if shadow_alpha > 0.01 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha_scale);
+                    plot_ink_pixel(
+                        buf,
+                        bw,
+                        bh,
+                        px,
+                        py + 1,
+                        cov,
+                        (0, 0, 0),
+                        shadow_alpha * alpha_scale,
+                    );
                 }
                 plot_ink_pixel(buf, bw, bh, px, py, cov, ink_rgb, alpha_scale);
             }
@@ -684,7 +739,16 @@ pub fn draw_now_playing_icon(
             let cov = cov_from_sd(d);
             if cov > 0.002 {
                 if shadow_alpha > 0.005 {
-                    plot_ink_pixel(buf, bw, bh, px, py + 1, cov, (0, 0, 0), shadow_alpha * alpha);
+                    plot_ink_pixel(
+                        buf,
+                        bw,
+                        bh,
+                        px,
+                        py + 1,
+                        cov,
+                        (0, 0, 0),
+                        shadow_alpha * alpha,
+                    );
                 }
                 plot_ink_pixel(buf, bw, bh, px, py, cov, rgb, alpha);
             }
@@ -748,10 +812,15 @@ mod tests {
     #[test]
     #[ignore = "writes PNG snapshots for manual review"]
     fn eyes_snapshot() {
-        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR") else { return };
+        let Some(dir) = std::env::var_os("MAKO_PANEL_SNAPSHOT_DIR") else {
+            return;
+        };
         let (w, h) = (220usize, 112usize);
         let mut rgb = vec![0u8; w * h * 3];
-        for (row, (paper, ink)) in [(0x20_3A6E_u32, (255, 255, 255)), (0xE4_EAF2, (18, 22, 28))].into_iter().enumerate() {
+        for (row, (paper, ink)) in [(0x20_3A6E_u32, (255, 255, 255)), (0xE4_EAF2, (18, 22, 28))]
+            .into_iter()
+            .enumerate()
+        {
             let mut buf = vec![0u32; w * h];
             let mut x = 12.0;
             for s in [1.0f32, 1.5, 2.0] {
@@ -810,7 +879,10 @@ mod tests {
                 1.0,
                 0.2,
             );
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "battery icon empty at {scale}x");
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 128),
+                "battery icon empty at {scale}x"
+            );
 
             buf.fill(0);
             draw_network_icon(
@@ -828,35 +900,119 @@ mod tests {
                 1.0,
                 0.2,
             );
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "wifi icon empty at {scale}x");
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 128),
+                "wifi icon empty at {scale}x"
+            );
 
             buf.fill(0);
-            draw_search_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "search icon empty at {scale}x");
+            draw_search_icon(
+                &mut buf,
+                bw,
+                bh,
+                20.0 * scale,
+                16.0 * scale,
+                scale,
+                (255, 255, 255),
+                1.0,
+                0.2,
+            );
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 128),
+                "search icon empty at {scale}x"
+            );
 
             buf.fill(0);
-            draw_control_center_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "control center icon empty at {scale}x");
+            draw_control_center_icon(
+                &mut buf,
+                bw,
+                bh,
+                20.0 * scale,
+                16.0 * scale,
+                scale,
+                (255, 255, 255),
+                1.0,
+                0.2,
+            );
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 128),
+                "control center icon empty at {scale}x"
+            );
 
             buf.fill(0);
-            draw_tray_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "tray icon empty at {scale}x");
+            draw_tray_icon(
+                &mut buf,
+                bw,
+                bh,
+                20.0 * scale,
+                16.0 * scale,
+                scale,
+                (255, 255, 255),
+                1.0,
+                0.2,
+            );
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 128),
+                "tray icon empty at {scale}x"
+            );
 
             buf.fill(0);
-            blit_tray_pin_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, 16.0 * scale, None, (255, 255, 255), 1.0, 0.2);
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "tray pin fallback empty at {scale}x");
+            blit_tray_pin_icon(
+                &mut buf,
+                bw,
+                bh,
+                20.0 * scale,
+                16.0 * scale,
+                16.0 * scale,
+                None,
+                (255, 255, 255),
+                1.0,
+                0.2,
+            );
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 128),
+                "tray pin fallback empty at {scale}x"
+            );
 
             buf.fill(0);
-            draw_live_timer_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, false, (255, 255, 255), 1.0, 0.2);
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "live timer icon empty at {scale}x");
+            draw_live_timer_icon(
+                &mut buf,
+                bw,
+                bh,
+                20.0 * scale,
+                16.0 * scale,
+                scale,
+                false,
+                (255, 255, 255),
+                1.0,
+                0.2,
+            );
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 128),
+                "live timer icon empty at {scale}x"
+            );
 
             buf.fill(0);
             draw_live_event_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, (255, 255, 255), 1.0, 0.2);
             assert!(buf.iter().any(|&p| (p >> 24) > 128), "live event icon empty at {scale}x");
 
             buf.fill(0);
-            draw_now_playing_icon(&mut buf, bw, bh, 20.0 * scale, 16.0 * scale, scale, true, (255, 255, 255), 1.0, 0.2);
-            assert!(buf.iter().any(|&p| (p >> 24) > 128), "now playing icon empty at {scale}x");
+            draw_now_playing_icon(
+                &mut buf,
+                bw,
+                bh,
+                20.0 * scale,
+                16.0 * scale,
+                scale,
+                true,
+                (255, 255, 255),
+                1.0,
+                0.2,
+            );
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 128),
+                "now playing icon empty at {scale}x"
+            );
         }
     }
 }

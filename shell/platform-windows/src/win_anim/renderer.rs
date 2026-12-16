@@ -1271,6 +1271,10 @@ impl OverlayRenderer {
         if cancelled {
             self.last_present_static = false;
         }
+        // Nothing may come after it (the window is minimized by then, or full screen).
+        if cancelled && !self.has_active() {
+            self.hide_overlay();
+        }
         cancelled
     }
 

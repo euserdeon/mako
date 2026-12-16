@@ -241,6 +241,7 @@ impl SettingsShadow {
 struct Shade {
     body: RectF,
     radius: f32,
+    corner_span: f32,
     ambient: f32,
     contact: f32,
     ambient_sigma: f32,
@@ -261,6 +262,10 @@ impl Shade {
             (false, true) => (0.30, 0.09),
             (false, false) => (0.14, 0.05),
         };
+        let corner_span = tidal_glass::math::continuous_corner_span(
+            tidal_glass::math::Vec2::new(look.width as f32 * 0.5, look.height as f32 * 0.5),
+            look.radius,
+        );
         Self {
             body: RectF::new(
                 margin as f32,
@@ -269,6 +274,7 @@ impl Shade {
                 look.height as f32,
             ),
             radius: look.radius,
+            corner_span,
             ambient,
             contact,
             ambient_sigma: 14.0 * s,
@@ -302,7 +308,7 @@ impl Shade {
     fn rows_past(&self, fy: f32) -> [f32; 3] {
         let (centre, height) = (self.body.center_y(), self.body.height);
         [fy, fy - self.ambient_drop, fy - self.contact_drop]
-            .map(|y| overhang(y, centre, height, self.radius))
+            .map(|y| overhang(y, centre, height, self.corner_span))
     }
 }
 
@@ -335,11 +341,11 @@ fn render_into(pixels: &mut [u32], stride: usize, look: Look, margin: i32, w: i3
             px as f32 + 0.5,
             shade.body.center_x(),
             shade.body.width,
-            shade.radius,
+            shade.corner_span,
         ) <= 0.0
     };
     let (left, right) = match (0..w).find(|&px| between(px)) {
-        Some(first) if shade.radius >= 0.5 => {
+        Some(first) if shade.corner_span >= 0.5 => {
             let last = (first..w).rfind(|&px| between(px)).unwrap_or(first);
             (first, last + 1)
         }
@@ -399,10 +405,11 @@ impl Drop for SettingsShadow {
 }
 
 fn rounded_rect_distance(px: f32, py: f32, rect: RectF, radius: f32) -> f32 {
-    let qx = overhang(px, rect.center_x(), rect.width, radius);
-    let qy = overhang(py, rect.center_y(), rect.height, radius);
-    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius
+    tidal_glass::math::sdf_continuous_rect(
+        tidal_glass::math::Vec2::new(px - rect.center_x(), py - rect.center_y()),
+        tidal_glass::math::Vec2::new(rect.width * 0.5, rect.height * 0.5),
+        radius,
+    )
 }
 
 /// How far `p` is past the straight part of a side `span` long about `centre`: above zero, it

@@ -866,7 +866,7 @@ fn generate_mako_finder_icon(size: u32) -> IconBitmap {
     let s = size as f32;
     let half = s * 0.44;
     let rad = s * 0.20;
-    let inner = half - rad;
+    let half_vec = tidal_glass::math::Vec2::new(half, half);
     let center = s * 0.5;
     let mut pixels = vec![0u32; (size * size) as usize];
 
@@ -896,13 +896,11 @@ fn generate_mako_finder_icon(size: u32) -> IconBitmap {
         ];
         for x in 0..size {
             let fx = x as f32 + 0.5;
-            let qx = (fx - center).abs() - inner;
-            let qy = (fy - center).abs() - inner;
-            let d = if qx > 0.0 && qy > 0.0 {
-                (qx * qx + qy * qy).sqrt() - rad
-            } else {
-                qx.max(qy) - rad
-            };
+            let d = tidal_glass::math::sdf_continuous_rect(
+                tidal_glass::math::Vec2::new(fx - center, fy - center),
+                half_vec,
+                rad,
+            );
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov <= 1e-3 {
                 continue;
@@ -976,13 +974,19 @@ pub(crate) fn generate_mako_trash_icon(size: u32, full: bool) -> IconBitmap {
             let mut acc = [0.0_f32; 4]; // premultiplied (r, g, b, a)
 
             // 1. Back rim + dark inner well ellipse at the mouth of the basket.
-            let well_d = (((nx / top_rx).powi(2) + ((ny - top_y) / rim_ry).powi(2)).sqrt() - 1.0)
-                * rim_ry;
+            let well_d =
+                (((nx / top_rx).powi(2) + ((ny - top_y) / rim_ry).powi(2)).sqrt() - 1.0) * rim_ry;
             let well_cov = (0.5 - well_d / px_scale).clamp(0.0, 1.0);
             if well_cov > 1e-3 {
                 let depth = ((ny - (top_y - rim_ry)) / (2.0 * rim_ry)).clamp(0.0, 1.0);
                 let lum = 0.24 + 0.22 * (1.0 - depth) - 0.08 * (nx / top_rx).abs();
-                blend_over(&mut acc, lum * 0.96, lum * 0.98, lum * 1.02, well_cov * 0.96);
+                blend_over(
+                    &mut acc,
+                    lum * 0.96,
+                    lum * 0.98,
+                    lum * 1.02,
+                    well_cov * 0.96,
+                );
             }
 
             // 2. When full, draw layered crumpled paper tucked inside and peeking above the rim.
@@ -998,16 +1002,17 @@ pub(crate) fn generate_mako_trash_icon(size: u32, full: bool) -> IconBitmap {
                     let dx = (nx - cx) / rx;
                     let dy = (ny - cy) / ry;
                     let angle = dy.atan2(dx);
-                    let crinkle = 1.0 + 0.09 * (angle * 3.0 + cx * 5.0).sin()
+                    let crinkle = 1.0
+                        + 0.09 * (angle * 3.0 + cx * 5.0).sin()
                         + 0.05 * (angle * 5.0 - cy * 4.0).cos();
                     let d = ((dx * dx + dy * dy).sqrt() - crinkle) * rx.min(ry);
                     let cov = (0.5 - d / px_scale).clamp(0.0, 1.0);
                     if cov > 1e-3 && ny <= top_y + 0.30 {
                         // Subtle paper fold lighting (bright upper-left, soft cool crease lower-right).
-                        let fold = (0.5 + 0.5 * ((nx * 9.0 + ny * 7.0 + cx * 4.0).sin()))
-                            .clamp(0.0, 1.0);
-                        let shade = (base_lum - 0.12 * dy.clamp(-0.5, 1.0) - 0.08 * fold)
-                            .clamp(0.68, 0.99);
+                        let fold =
+                            (0.5 + 0.5 * ((nx * 9.0 + ny * 7.0 + cx * 4.0).sin())).clamp(0.0, 1.0);
+                        let shade =
+                            (base_lum - 0.12 * dy.clamp(-0.5, 1.0) - 0.08 * fold).clamp(0.68, 0.99);
                         let rim_dark = (1.0 - (-d / (px_scale * 2.5)).clamp(0.0, 1.0)) * 0.14;
                         let r = (shade - rim_dark).clamp(0.0, 1.0);
                         let g = (shade - rim_dark * 0.96).clamp(0.0, 1.0);
@@ -1021,8 +1026,16 @@ pub(crate) fn generate_mako_trash_icon(size: u32, full: bool) -> IconBitmap {
             let vt = ((ny - top_y) / (bot_y - top_y)).clamp(0.0, 1.0);
             let half_w = top_rx + (bot_rx - top_rx) * vt;
             // Front lip arc along top of body, rounded ellipse along bottom of body.
-            let front_top_y = top_y + rim_ry * (1.0 - (nx / top_rx).clamp(-1.0, 1.0).powi(2)).max(0.0).sqrt();
-            let front_bot_y = bot_y + bot_ry * (1.0 - (nx / bot_rx).clamp(-1.0, 1.0).powi(2)).max(0.0).sqrt();
+            let front_top_y = top_y
+                + rim_ry
+                    * (1.0 - (nx / top_rx).clamp(-1.0, 1.0).powi(2))
+                        .max(0.0)
+                        .sqrt();
+            let front_bot_y = bot_y
+                + bot_ry
+                    * (1.0 - (nx / bot_rx).clamp(-1.0, 1.0).powi(2))
+                        .max(0.0)
+                        .sqrt();
             let d_side = nx.abs() - half_w;
             let d_top = front_top_y - ny;
             let d_bot = ny - front_bot_y;
@@ -1069,7 +1082,13 @@ pub(crate) fn generate_mako_trash_icon(size: u32, full: bool) -> IconBitmap {
                     let highlight = if is_front { 0.96 } else { 0.80 };
                     let side_shade = (1.0 - 0.18 * (nx / top_rx).abs()).clamp(0.7, 1.0);
                     let lum = (highlight * side_shade).clamp(0.0, 1.0);
-                    blend_over(&mut acc, lum * 0.97, lum * 0.99, (lum * 1.02).min(1.0), rim_cov);
+                    blend_over(
+                        &mut acc,
+                        lum * 0.97,
+                        lum * 0.99,
+                        (lum * 1.02).min(1.0),
+                        rim_cov,
+                    );
                 }
             }
 
@@ -1089,11 +1108,11 @@ pub(crate) fn generate_mako_trash_icon(size: u32, full: bool) -> IconBitmap {
 
 #[inline]
 fn sd_rounded_box_2d(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hx - r).max(0.0);
-    let qy = (py - cy).abs() - (hy - r).max(0.0);
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let inside = qx.max(qy).min(0.0);
-    outside + inside - r
+    tidal_glass::math::sdf_continuous_rect(
+        tidal_glass::math::Vec2::new(px - cx, py - cy),
+        tidal_glass::math::Vec2::new(hx, hy),
+        r,
+    )
 }
 
 #[inline]
@@ -1440,7 +1459,7 @@ fn generate_monogram_icon(label: &str, size: u32) -> IconBitmap {
     let s = size as f32;
     let half = s * 0.44;
     let rad = s * 0.18;
-    let inner = half - rad;
+    let half_vec = tidal_glass::math::Vec2::new(half, half);
     let center = s * 0.5;
 
     for y in 0..size {
@@ -1451,13 +1470,11 @@ fn generate_monogram_icon(label: &str, size: u32) -> IconBitmap {
         let b_c = top[2] + (bot[2] - top[2]) * vt;
         for x in 0..size {
             let fx = x as f32 + 0.5;
-            let qx = (fx - center).abs() - inner;
-            let qy = (fy - center).abs() - inner;
-            let d = if qx > 0.0 && qy > 0.0 {
-                (qx * qx + qy * qy).sqrt() - rad
-            } else {
-                qx.max(qy) - rad
-            };
+            let d = tidal_glass::math::sdf_continuous_rect(
+                tidal_glass::math::Vec2::new(fx - center, fy - center),
+                half_vec,
+                rad,
+            );
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov > 1e-3 {
                 let a = (cov * 255.0 + 0.5) as u32;
@@ -1585,7 +1602,10 @@ mod tests {
             .zip(&full.bgra_premul)
             .filter(|(a, b)| a != b)
             .count();
-        assert!(diff_px > 250, "empty and full trash icons must differ clearly: {diff_px}");
+        assert!(
+            diff_px > 250,
+            "empty and full trash icons must differ clearly: {diff_px}"
+        );
     }
 
     #[test]

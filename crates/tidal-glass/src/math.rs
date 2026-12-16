@@ -138,6 +138,188 @@ pub fn sanitize_f32(value: f32, default: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+/// Corner reach multiplier for Apple-style continuous squircle corners.
+///
+/// A quartic superellipse (`|x/R|^4 + |y/R|^4 = 1`) meets each straight edge with zero curvature
+/// (`G3` continuity), making corners fuller than a circular arc of the same radius. Extending the
+/// corner span by `1.35x` (clamped to `min(half_x, half_y)`) preserves the expected visual corner
+/// depth while providing the gradual continuous lead-in from straight sides.
+pub const CONTINUOUS_CORNER_SPAN: f32 = 1.35;
+
+/// Smoothly blends from a continuous squircle (`1.0`) for rounded rectangles down to an exact
+/// circular arc (`0.0`) as `corner_radius` approaches `min(half_x, half_y)`.
+///
+/// This keeps full capsules, circular knobs, traffic lights, and liquid launch droplets perfectly
+/// round while giving windows, cards, buttons, menus, tiles, and the Dock continuous corners.
+#[inline]
+pub fn continuous_corner_mix(half_size: Vec2, corner_radius: f32) -> f32 {
+    let min_half = half_size.x.min(half_size.y);
+    if min_half <= 0.0 || corner_radius <= 0.0 {
+        return 0.0;
+    }
+    let r = corner_radius.min(min_half);
+    let round_ratio = r / min_half;
+    let t = ((round_ratio - 0.72) / (0.94 - 0.72)).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Effective corner span along each axis for a continuous rounded rectangle.
+///
+/// Points with `|x| <= half_size.x - span` or `|y| <= half_size.y - span` lie strictly in the
+/// flat straight-edge regions where the SDF depends on a single axis.
+#[inline]
+pub fn continuous_corner_span(half_size: Vec2, corner_radius: f32) -> f32 {
+    let min_half = half_size.x.min(half_size.y).max(0.0);
+    let r = corner_radius.clamp(0.0, min_half);
+    if r <= 0.0 {
+        return 0.0;
+    }
+    let mix = continuous_corner_mix(half_size, r);
+    (r * (1.0 + (CONTINUOUS_CORNER_SPAN - 1.0) * mix)).min(min_half)
+}
+
+/// Signed distance field and outward unit normal for a continuous squircle rounded rectangle.
+///
+/// Automatically transitions from a `G3`-continuous quartic superellipse corner (`n = 4`) on
+/// rounded rectangles to an exact circular arc (`n = 2`) on capsules and circles so full pills
+/// never look boxy. Works accurately at any positive size, including sub-pixel radii.
+#[inline]
+pub fn sdf_continuous_rect_with_grad(p: Vec2, half_size: Vec2, corner_radius: f32) -> (f32, Vec2) {
+    let a = half_size.x.max(0.0);
+    let b = half_size.y.max(0.0);
+    let half = Vec2::new(a, b);
+    let mix = continuous_corner_mix(half, corner_radius);
+    let r = continuous_corner_span(half, corner_radius);
+
+    let qx = p.x.abs() - (a - r);
+    let qy = p.y.abs() - (b - r);
+    let sx = if p.x < 0.0 { -1.0 } else { 1.0 };
+    let sy = if p.y < 0.0 { -1.0 } else { 1.0 };
+
+    if qx <= 0.0 || qy <= 0.0 {
+        return if qx > qy {
+            (qx - r, Vec2::new(sx, 0.0))
+        } else {
+            (qy - r, Vec2::new(0.0, sy))
+        };
+    }
+
+    let dist2 = (qx * qx + qy * qy).sqrt();
+    let inv2 = dist2.max(1e-6).recip();
+    let n2x = qx * inv2;
+    let n2y = qy * inv2;
+    let d2 = dist2 - r;
+
+    if r <= 1e-4 || mix <= 1e-4 {
+        return (d2, Vec2::new(sx * n2x, sy * n2y));
+    }
+
+    let qx2 = qx * qx;
+    let qy2 = qy * qy;
+    let sum4 = qx2 * qx2 + qy2 * qy2;
+    let s2 = sum4.sqrt();
+    let dist4 = s2.sqrt();
+    let inv_d3 = (s2 * dist4).max(1e-12).recip();
+    let gx = qx * qx2 * inv_d3;
+    let gy = qy * qy2 * inv_d3;
+    let slope = (gx * gx + gy * gy).sqrt().max(1e-6);
+    let inv_slope = slope.recip();
+    let n4x = gx * inv_slope;
+    let n4y = gy * inv_slope;
+    let d4 = (dist4 - r) * inv_slope;
+
+    if mix >= 1.0 - 1e-4 {
+        return (d4, Vec2::new(sx * n4x, sy * n4y));
+    }
+
+    let nx = n2x + (n4x - n2x) * mix;
+    let ny = n2y + (n4y - n2y) * mix;
+    let n_inv = (nx * nx + ny * ny).sqrt().max(1e-6).recip();
+    let d = d2 + (d4 - d2) * mix;
+    (d, Vec2::new(sx * nx * n_inv, sy * ny * n_inv))
+}
+
+/// Signed distance for a continuous squircle rounded rectangle (negative inside, `0` on edge).
+#[inline]
+pub fn sdf_continuous_rect(p: Vec2, half_size: Vec2, corner_radius: f32) -> f32 {
+    sdf_continuous_rect_with_grad(p, half_size, corner_radius).0
+}
+
+/// Exact horizontal half-extent of a continuous rounded rectangle at vertical offset `dy >= 0`
+/// from its center. Returns `0.0` when `dy > half_y`.
+#[inline]
+pub fn continuous_corner_half_span(half_x: f32, half_y: f32, corner_radius: f32, dy: f32) -> f32 {
+    let hx = half_x.max(0.0);
+    let hy = half_y.max(0.0);
+    let dy = dy.abs();
+    if dy > hy {
+        return 0.0;
+    }
+    let half = Vec2::new(hx, hy);
+    let mix = continuous_corner_mix(half, corner_radius);
+    let r = continuous_corner_span(half, corner_radius);
+    let qy = (dy - (hy - r)).max(0.0);
+    if qy <= 0.0 || r <= 1e-4 {
+        return hx;
+    }
+    if qy >= r {
+        return (hx - r).max(0.0);
+    }
+    let qx2 = (r * r - qy * qy).max(0.0).sqrt();
+    if mix <= 1e-4 {
+        return (hx - r) + qx2;
+    }
+    let r2 = r * r;
+    let qy2 = qy * qy;
+    let qx4 = (r2 * r2 - qy2 * qy2).max(0.0).sqrt().sqrt();
+    if mix >= 1.0 - 1e-4 {
+        return (hx - r) + qx4;
+    }
+    // Refine the blended zero-crossing with two Newton steps so hit masks match the SDF.
+    let mut x = (hx - r) + qx2 + (qx4 - qx2) * mix;
+    for _ in 0..2 {
+        let (d, g) = sdf_continuous_rect_with_grad(Vec2::new(x, dy), half, corner_radius);
+        if g.x.abs() > 1e-4 {
+            x = (x - d / g.x).clamp((hx - r).max(0.0), hx);
+        }
+    }
+    x
+}
+
+/// Point `(qx, qy)` on the first-quadrant corner curve (offset from the inner corner origin
+/// `(half_x - span, half_y - span)`) at parameter `t` in `0.0..=1.0`, sweeping from `(span, 0)`
+/// at `t = 0` to `(0, span)` at `t = 1`.
+#[inline]
+pub fn continuous_corner_point(half_size: Vec2, corner_radius: f32, t: f32) -> Vec2 {
+    let t = t.clamp(0.0, 1.0);
+    let r = continuous_corner_span(half_size, corner_radius);
+    if r <= 1e-4 {
+        return Vec2::ZERO;
+    }
+    let mix = continuous_corner_mix(half_size, corner_radius);
+    let theta = t * std::f32::consts::FRAC_PI_2;
+    let (sin_t, cos_t) = theta.sin_cos();
+    let p2 = Vec2::new(r * cos_t, r * sin_t);
+    if mix <= 1e-4 {
+        return p2;
+    }
+    let p4 = Vec2::new(r * cos_t.max(0.0).sqrt(), r * sin_t.max(0.0).sqrt());
+    if mix >= 1.0 - 1e-4 {
+        return p4;
+    }
+    let mut q = Vec2::new(p2.x + (p4.x - p2.x) * mix, p2.y + (p4.y - p2.y) * mix);
+    let inner = Vec2::new((half_size.x - r).max(0.0), (half_size.y - r).max(0.0));
+    for _ in 0..2 {
+        let (d, g) = sdf_continuous_rect_with_grad(
+            Vec2::new(inner.x + q.x, inner.y + q.y),
+            half_size,
+            corner_radius,
+        );
+        q = Vec2::new((q.x - d * g.x).clamp(0.0, r), (q.y - d * g.y).clamp(0.0, r));
+    }
+    q
+}
+
 /// Signed distance field and exact unit outward gradient for an Apple-style continuous
 /// rounded squircle (flat straight edges + superellipse corners of radius `corner_radius`).
 #[inline]
@@ -530,11 +712,92 @@ mod tests {
         s.set_target(f32::NAN);
         assert_eq!(s.target, 10.0);
         s.set_target(50.0);
-        let v = s.step(999.0, SpringParams {
-            stiffness: 2000.0,
-            damping: 10.0,
-        });
+        let v = s.step(
+            999.0,
+            SpringParams {
+                stiffness: 2000.0,
+                damping: 10.0,
+            },
+        );
         assert!(v.is_finite());
+    }
+
+    #[test]
+    fn continuous_rect_is_squircle_for_rounded_rects_and_exact_circle_for_capsules() {
+        // Standard card/window corner (`round_ratio` well below 0.72): full continuous squircle.
+        let card = Vec2::new(100.0, 60.0);
+        let r = 16.0;
+        assert!((continuous_corner_mix(card, r) - 1.0).abs() < 1e-5);
+        let span = continuous_corner_span(card, r);
+        assert!((span - r * CONTINUOUS_CORNER_SPAN).abs() < 1e-4);
+
+        // Straight cardinal edges have exact 0 distance and unit normals.
+        let (dx, gx) = sdf_continuous_rect_with_grad(Vec2::new(card.x, 0.0), card, r);
+        assert!(dx.abs() < 1e-5 && (gx.x - 1.0).abs() < 1e-5 && gx.y.abs() < 1e-5);
+        let (dy, gy) = sdf_continuous_rect_with_grad(Vec2::new(0.0, -card.y), card, r);
+        assert!(dy.abs() < 1e-5 && gy.x.abs() < 1e-5 && (gy.y + 1.0).abs() < 1e-5);
+
+        // At the 45-degree corner diagonal, a continuous squircle extends further toward the box
+        // vertex than a circular arc of radius `r`, giving a softer transition from the sides.
+        let inset = r * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        let diag_circ = Vec2::new(card.x - inset, card.y - inset);
+        let (d_sq, g_sq) = sdf_continuous_rect_with_grad(diag_circ, card, r);
+        assert!(d_sq < -0.5, "squircle should be fuller at 45°: d={d_sq}");
+        assert!((g_sq.length() - 1.0).abs() < 1e-4, "unit normal: {g_sq:?}");
+
+        // Full capsule (`r == half_y`) stays an exact semicircular pill (`mix == 0`).
+        let pill = Vec2::new(40.0, 14.0);
+        assert_eq!(continuous_corner_mix(pill, 14.0), 0.0);
+        assert_eq!(continuous_corner_span(pill, 14.0), 14.0);
+        let pill_diag = Vec2::new(
+            (40.0 - 14.0) + 14.0 * std::f32::consts::FRAC_1_SQRT_2,
+            14.0 * std::f32::consts::FRAC_1_SQRT_2,
+        );
+        assert!(sdf_continuous_rect(pill_diag, pill, 14.0).abs() < 1e-4);
+
+        // Full circle (`half_x == half_y == r`) stays an exact circle.
+        let circle = Vec2::new(12.0, 12.0);
+        assert_eq!(continuous_corner_mix(circle, 12.0), 0.0);
+        let c_diag = Vec2::new(
+            12.0 * std::f32::consts::FRAC_1_SQRT_2,
+            12.0 * std::f32::consts::FRAC_1_SQRT_2,
+        );
+        assert!(sdf_continuous_rect(c_diag, circle, 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn continuous_corner_half_span_and_curve_points_lie_on_sdf_zero_level() {
+        let cases = [
+            (Vec2::new(120.0, 40.0), 16.0),  // card / Dock pill (mix = 1)
+            (Vec2::new(80.0, 24.0), 20.0),   // transition zone (0 < mix < 1)
+            (Vec2::new(50.0, 14.0), 14.0),   // full capsule (mix = 0)
+            (Vec2::new(400.0, 300.0), 26.0), // Golden Gate window (mix = 1)
+        ];
+        for (half, r) in cases {
+            let span = continuous_corner_span(half, r);
+            let inner = Vec2::new(half.x - span, half.y - span);
+            for i in 0..=16 {
+                let t = i as f32 / 16.0;
+                let c = continuous_corner_point(half, r, t);
+                let pt = Vec2::new(inner.x + c.x, inner.y + c.y);
+                let d = sdf_continuous_rect(pt, half, r);
+                assert!(
+                    d.abs() < 1e-2,
+                    "curve point off zero level for half={half:?} r={r} t={t}: d={d}"
+                );
+            }
+            for step in 0..=20 {
+                let dy = half.y * (step as f32 / 20.0);
+                let hx = continuous_corner_half_span(half.x, half.y, r, dy);
+                if dy < half.y - 1e-3 {
+                    let d = sdf_continuous_rect(Vec2::new(hx, dy), half, r);
+                    assert!(
+                        d.abs() < 1e-2,
+                        "half_span off zero level for half={half:?} r={r} dy={dy}: hx={hx}, d={d}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

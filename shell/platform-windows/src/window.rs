@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, ClientToScreen,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, ExtCreateRegion,
     GetDC, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, OffsetRgn,
-    RDH_RECTANGLES, RGNDATA, RGNDATAHEADER, ReleaseDC, ScreenToClient, SelectObject, SetWindowRgn, ValidateRect,
+    RDH_RECTANGLES, RGNDATA, RGNDATAHEADER, ReleaseDC, ScreenToClient, SelectObject, SetWindowRgn,
+    ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -32,24 +33,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer,
-    LWA_ALPHA, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW,
-    SPI_SETDESKPATTERN, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_CANCELMODE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA,
+    LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterShellHookWindow, RegisterWindowMessageW, SPI_SETDESKPATTERN, SPI_SETDESKWALLPAPER,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WINDOW_EX_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
-use crate::launcher::win_key::WM_APP_LAUNCHER_KEY;
 use crate::appbar::{AppBarNotice, WM_APP_APPBAR_CALLBACK};
 use crate::dcomp::{DCompContext, DCompWindowSurface};
 use crate::display_clock::Refreshes;
@@ -63,6 +62,7 @@ use crate::glass_menu::{
 use crate::glass_panels::{PanelOutcome, show_stack_panel};
 use crate::hotkey::{EMERGENCY_HOTKEY_ID, SPOTLIGHT_HOTKEY_ID};
 use crate::icons::WM_APP_ICON_READY;
+use crate::launcher::win_key::WM_APP_LAUNCHER_KEY;
 use crate::live_backdrop::WM_APP_LIVE_FRAME;
 use crate::menu_bar_controller::{
     TopBarEffect, TopBarModalJob, WM_APP_MENUBAR_SET_ACTIVE, WM_APP_MENUBAR_SET_THEME,
@@ -75,8 +75,9 @@ use crate::menu_bar_window::{
 use crate::recycle_bin::{WM_APP_TRASH_NOTIFY, WM_APP_TRASH_READY};
 use crate::system_status::WM_APP_STATUS_READY;
 use crate::tiling::tile_action_from_hotkey_id;
-use crate::tracker::{app_to_return_to,
+use crate::tracker::{
     WM_APP_WINDOW_MOVESIZE_END, WM_APP_WINDOW_MOVESIZE_START, WM_APP_WINDOWS_READY,
+    app_to_return_to,
 };
 
 /// The class of both of a Dock's windows: the one it is drawn in and the one it is pressed in.
@@ -680,7 +681,7 @@ impl DockHitRegion {
         ]);
     }
 
-    /// Analytically builds the exact exponent-3 squircle pill + extra rects hit region
+    /// Analytically builds the exact continuous squircle pill + extra rects hit region
     /// without scanning any CPU framebuffer pixels (~3 microseconds).
     fn prepare_analytical(
         &mut self,
@@ -711,12 +712,7 @@ impl DockHitRegion {
             let fy = y as f32 + 0.5;
             let dy = (fy - cy).abs();
             if dy <= hy {
-                let qy = (dy - (hy - r)).max(0.0);
-                let half_span = if qy <= 0.0 {
-                    hx
-                } else {
-                    (hx - r) + (r * r - qy * qy).max(0.0).sqrt()
-                };
+                let half_span = tidal_glass::math::continuous_corner_half_span(hx, hy, r, dy);
                 let x0 = (cx - half_span).floor().clamp(0.0, w as f32) as i32;
                 let x1 = (cx + half_span).ceil().clamp(0.0, w as f32) as i32;
                 if x0 < x1 {
@@ -1138,7 +1134,9 @@ impl LayeredDockWindow {
     }
 
     pub fn capture_source(&self) -> Option<CaptureSource> {
-        self.gpu_glass.as_deref().and_then(GpuDockGlass::capture_source)
+        self.gpu_glass
+            .as_deref()
+            .and_then(GpuDockGlass::capture_source)
     }
 
     pub fn schedule_clock_timer(&self, ms: u32) {
@@ -2203,7 +2201,9 @@ impl PendingContextMenu {
             CMD_EMPTY_TRASH => Some(ContextMenuAction::EmptyTrash),
             CMD_ADD_FOLDER => Some(ContextMenuAction::AddFolderToDock),
             CMD_STACK_SORT_NAME => Some(ContextMenuAction::StackSort(StackSortBy::Name)),
-            CMD_STACK_SORT_MODIFIED => Some(ContextMenuAction::StackSort(StackSortBy::DateModified)),
+            CMD_STACK_SORT_MODIFIED => {
+                Some(ContextMenuAction::StackSort(StackSortBy::DateModified))
+            }
             CMD_STACK_SORT_CREATED => Some(ContextMenuAction::StackSort(StackSortBy::DateCreated)),
             CMD_STACK_SORT_KIND => Some(ContextMenuAction::StackSort(StackSortBy::Kind)),
             CMD_STACK_DISPLAY_FOLDER => {
@@ -2628,7 +2628,8 @@ unsafe extern "system" fn dock_wnd_proc(
             if ctx.window.drag_active {
                 // SAFETY: Read-only key state query so Escape cancels even when the Dock did not
                 // activate (e.g. dragging the currently active app's icon).
-                let esc_down = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
+                let esc_down =
+                    (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
                 if esc_down {
                     cancel_active_drag(ctx, true);
                 } else {
@@ -2914,8 +2915,7 @@ unsafe extern "system" fn dock_wnd_proc(
             return LRESULT(0);
         }
         crate::system_tray::WM_APP_TRAY_READY => {
-            ctx.handler
-                .on_event(ctx.window, DockWindowEvent::TrayReady);
+            ctx.handler.on_event(ctx.window, DockWindowEvent::TrayReady);
             return LRESULT(0);
         }
         WM_APP_ANIM_VSYNC => {

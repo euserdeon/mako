@@ -119,27 +119,49 @@ float capture_changed(float4 position : SV_Position) : SV_Target {
     return 0.0;
 }
 
-// Round corners (`geometry.y` 0), as on the Win32 input mask.
-float pill_distance(float2 p, out float2 normal) {
-    float radius = min(geometry.x, min(pill.z, pill.w));
-    float2 q = abs(p) - pill.zw + radius;
-    float2 corner = max(q, 0.0);
+// Continuous squircle corners (`geometry.y` 1 = quartic superellipse with 1.35x corner reach,
+// relaxing smoothly to circular arcs on full capsules/circles), matching the Win32 input mask.
+float continuous_rect_distance(
+    float2 p,
+    float2 half_size,
+    float radius,
+    float strength,
+    out float2 normal
+) {
+    float min_half = max(min(half_size.x, half_size.y), 1.0);
+    float r0 = clamp(radius, 0.0, min_half);
+    float round_ratio = r0 / min_half;
+    float sq_mix = (1.0 - smoothstep(0.72, 0.94, round_ratio)) * saturate(strength);
+    float r = min(r0 * (1.0 + 0.35 * sq_mix), min_half);
+    float2 q = abs(p) - half_size + r;
+    float2 sign_p = step(0.0, p) * 2.0 - 1.0;
     if (min(q.x, q.y) <= 0.0) {
         // Deeper than the corners reach it faces each side a little near the line between them:
         // a wide bevel gets that far, and would show a crease there.
         float turn = max(-max(q.x, q.y), 0.0) * 1.5 + 0.5;
         float across = saturate(0.5 + (q.x - q.y) / (2.0 * turn));
-        normal = normalize(float2(across, 1.0 - across)) * (step(0.0, p) * 2.0 - 1.0);
-        return max(q.x, q.y) - radius;
+        normal = normalize(float2(across, 1.0 - across)) * sign_p;
+        return max(q.x, q.y) - r;
     }
-    float length2 = length(corner);
-    float length3 = pow(dot(corner * corner, corner), 1.0 / 3.0);
-    float corner_length = lerp(length2, length3, geometry.y);
-    normal = normalize(corner * lerp(1.0, corner / max(length3, 0.001), geometry.y))
-        * (step(0.0, p) * 2.0 - 1.0);
-    // Scale the implicit distance by the local gradient for uniform antialiasing.
-    float gradient = length(lerp(corner / length2, corner * corner / (length3 * length3), geometry.y));
-    return (corner_length - radius) / gradient;
+    float dist2 = length(q);
+    float2 norm2 = q / dist2 * sign_p;
+    float d2 = dist2 - r;
+    if (r <= 0.0001 || sq_mix <= 0.001) {
+        normal = norm2;
+        return d2;
+    }
+    float2 q2 = q * q;
+    float dist4 = sqrt(sqrt(dot(q2, q2)));
+    float2 gradient = q * q2 / max(dist4 * dist4 * dist4, 1e-6);
+    float slope = max(length(gradient), 1e-6);
+    float2 norm4 = gradient * sign_p / slope;
+    float d4 = (dist4 - r) / slope;
+    normal = normalize(lerp(norm2, norm4, sq_mix));
+    return lerp(d2, d4, sq_mix);
+}
+
+float pill_distance(float2 p, out float2 normal) {
+    return continuous_rect_distance(p, pill.zw, geometry.x, geometry.y, normal);
 }
 
 float liquid_distance(float2 p, out float2 normal) {
@@ -202,15 +224,7 @@ float liquid_distance(float2 p, out float2 normal) {
 }
 
 float round_distance(float2 p, float2 half_size, float radius, out float2 normal) {
-    float2 q = abs(p) - half_size + radius;
-    float2 sign_p = step(0.0, p) * 2.0 - 1.0;
-    if (min(q.x, q.y) <= 0.0) {
-        normal = sign_p * (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
-        return max(q.x, q.y) - radius;
-    }
-    float len = length(q);
-    normal = q / len * sign_p;
-    return len - radius;
+    return continuous_rect_distance(p, half_size, radius, 1.0, normal);
 }
 
 float join_distance(float d1, float2 n1, float d2, float2 n2, float k, out float2 normal) {

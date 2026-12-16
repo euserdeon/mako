@@ -1,6 +1,9 @@
 use shell_core::{DockTheme, DockThemeMode, IconBitmap};
 use shell_ui::{DockRenderScene, RectF, TooltipLayout};
-use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
+use tidal_glass::math::{
+    ColorRgb, Vec2, continuous_corner_span, sdf_continuous_rect_with_grad,
+    sdf_rounded_squircle_with_grad,
+};
 use tidal_glass::tidal_glass::{
     BakedGlassLayer, GlassShape, TidalGlass, TidalGlassParams, blend_premul_over, pack_premul_argb,
     render_squircle_mask_band,
@@ -8,13 +11,14 @@ use tidal_glass::tidal_glass::{
 
 use crate::font::{draw_text_premul, measure_text_width};
 
-const PILL_EXPONENT: f32 = 3.0;
+const PILL_EXPONENT: f32 = 4.0;
 
 fn dock_pill_shape(scene: &DockRenderScene) -> GlassShape {
+    let half = Vec2::new(scene.pill_rect.width * 0.5, scene.pill_rect.height * 0.5);
     GlassShape::rounded(
         Vec2::new(scene.pill_rect.center_x(), scene.pill_rect.center_y()),
-        Vec2::new(scene.pill_rect.width * 0.5, scene.pill_rect.height * 0.5),
-        scene.pill_corner_radius,
+        half,
+        continuous_corner_span(half, scene.pill_corner_radius),
         PILL_EXPONENT,
     )
 }
@@ -83,7 +87,10 @@ impl TidalGlassDockRenderer {
     ) {
         let w = scene.canvas_width as usize;
         let h = scene.canvas_height as usize;
-        if !w.checked_mul(h).is_some_and(|n| n != 0 && n <= mask.len() && n <= overlay.len()) {
+        if !w
+            .checked_mul(h)
+            .is_some_and(|n| n != 0 && n <= mask.len() && n <= overlay.len())
+        {
             return;
         }
         let shape = dock_pill_shape(scene);
@@ -117,14 +124,18 @@ impl TidalGlassDockRenderer {
     ) {
         if backdrop_bgra.first().is_none_or(|pixel| pixel >> 24 == 0) {
             let (w, h) = (scene.canvas_width as usize, scene.canvas_height as usize);
-            let Some(total) = w.checked_mul(h).filter(|&n| n != 0 && n <= dst_premul_bgra.len()) else {
+            let Some(total) = w
+                .checked_mul(h)
+                .filter(|&n| n != 0 && n <= dst_premul_bgra.len())
+            else {
                 return;
             };
             let shape = dock_pill_shape(scene);
             self.apply_theme_params(theme, 0.0);
             self.invalidate_overlay();
             self.overlay_buf.resize(total, 0);
-            self.glass.render_chrome_overlay_layer(&mut self.overlay_buf, w, h, shape);
+            self.glass
+                .render_chrome_overlay_layer(&mut self.overlay_buf, w, h, shape);
             render_squircle_mask_band(dst_premul_bgra, w, h, shape);
             let [r, g, b, opacity] = theme.dock_glass_tint();
             let tint = ColorRgb::new(r, g, b);
@@ -134,7 +145,13 @@ impl TidalGlassDockRenderer {
                 *pixel = blend_premul_over(base, chrome);
             }
             draw_foreground_overlay(
-                dst_premul_bgra, w, h, scene, theme, icons.iter().copied().map(Some), false,
+                dst_premul_bgra,
+                w,
+                h,
+                scene,
+                theme,
+                icons.iter().copied().map(Some),
+                false,
             );
             return;
         }
@@ -277,7 +294,13 @@ impl TidalGlassDockRenderer {
                 }
                 self.overlay_buf[..total].fill(0);
                 draw_foreground_overlay(
-                    &mut self.overlay_buf, w, h, scene, theme, icons.iter().copied().map(Some), true,
+                    &mut self.overlay_buf,
+                    w,
+                    h,
+                    scene,
+                    theme,
+                    icons.iter().copied().map(Some),
+                    true,
                 );
 
                 // Compute tight bounding box of non-zero overlay pixels for ultra-fast compositing.
@@ -316,7 +339,13 @@ impl TidalGlassDockRenderer {
             }
         } else {
             draw_foreground_overlay(
-                dst_premul_bgra, w, h, scene, theme, icons.iter().copied().map(Some), true,
+                dst_premul_bgra,
+                w,
+                h,
+                scene,
+                theme,
+                icons.iter().copied().map(Some),
+                true,
             );
         }
     }
@@ -365,7 +394,15 @@ fn draw_foreground_overlay<'a>(
         }
         if slot.is_running && theme.show_indicators {
             let (dx, dy) = slot.dot_center;
-            draw_aa_circle(dst, w, h, dx, dy + 0.5, theme.dot_radius + 0.75, 0x54_000000);
+            draw_aa_circle(
+                dst,
+                w,
+                h,
+                dx,
+                dy + 0.5,
+                theme.dot_radius + 0.75,
+                0x54_000000,
+            );
             let dot_argb = if slot.is_focused {
                 theme.dot_active_argb
             } else {
@@ -445,12 +482,30 @@ pub fn generate_fallback_icon(label: &str, size: u32) -> IconBitmap {
         hash = hash.wrapping_mul(16777619);
     }
     let palette: [(ColorRgb, ColorRgb); 6] = [
-        (ColorRgb::new(0.24, 0.54, 0.96), ColorRgb::new(0.14, 0.34, 0.80)),
-        (ColorRgb::new(0.20, 0.74, 0.56), ColorRgb::new(0.10, 0.52, 0.42)),
-        (ColorRgb::new(0.92, 0.48, 0.24), ColorRgb::new(0.76, 0.28, 0.16)),
-        (ColorRgb::new(0.56, 0.38, 0.92), ColorRgb::new(0.36, 0.22, 0.74)),
-        (ColorRgb::new(0.88, 0.30, 0.52), ColorRgb::new(0.68, 0.16, 0.38)),
-        (ColorRgb::new(0.28, 0.66, 0.82), ColorRgb::new(0.16, 0.44, 0.64)),
+        (
+            ColorRgb::new(0.24, 0.54, 0.96),
+            ColorRgb::new(0.14, 0.34, 0.80),
+        ),
+        (
+            ColorRgb::new(0.20, 0.74, 0.56),
+            ColorRgb::new(0.10, 0.52, 0.42),
+        ),
+        (
+            ColorRgb::new(0.92, 0.48, 0.24),
+            ColorRgb::new(0.76, 0.28, 0.16),
+        ),
+        (
+            ColorRgb::new(0.56, 0.38, 0.92),
+            ColorRgb::new(0.36, 0.22, 0.74),
+        ),
+        (
+            ColorRgb::new(0.88, 0.30, 0.52),
+            ColorRgb::new(0.68, 0.16, 0.38),
+        ),
+        (
+            ColorRgb::new(0.28, 0.66, 0.82),
+            ColorRgb::new(0.16, 0.44, 0.64),
+        ),
     ];
     let (top_col, bot_col) = palette[(hash as usize) % palette.len()];
 
@@ -466,15 +521,15 @@ pub fn generate_fallback_icon(label: &str, size: u32) -> IconBitmap {
         let grad_col = top_col.lerp(bot_col, vt);
         for x in 0..size {
             let fx = x as f32 + 0.5;
-            let (d, _) = sdf_rounded_squircle_with_grad(
-                Vec2::new(fx - cx, fy - cy),
-                half,
-                corner_r,
-                4.0,
-            );
+            let (d, _) =
+                sdf_rounded_squircle_with_grad(Vec2::new(fx - cx, fy - cy), half, corner_r, 4.0);
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov > 1e-3 {
-                let rim = if d > -2.0 { (1.0 - (-d) * 0.5).clamp(0.0, 1.0) * 0.28 } else { 0.0 };
+                let rim = if d > -2.0 {
+                    (1.0 - (-d) * 0.5).clamp(0.0, 1.0) * 0.28
+                } else {
+                    0.0
+                };
                 let col = grad_col.lerp(ColorRgb::WHITE, rim);
                 pixels[(y * size + x) as usize] = pack_premul_argb(col, cov);
             }
@@ -570,6 +625,8 @@ fn draw_pill_hairline_rim(
         DockThemeMode::Dark | DockThemeMode::DynamicDark => (0.28_f32, 0.10_f32, 0.28_f32),
     };
 
+    let span = continuous_corner_span(half, corner_radius);
+    let _ = exponent;
     for y in y0..y1 {
         let fy = y as f32 + 0.5;
         let vt = ((fy - pill_rect.y) / pill_rect.height.max(1.0)).clamp(0.0, 1.0);
@@ -579,15 +636,11 @@ fn draw_pill_hairline_rim(
             // Quick interior reject: skip interior pixels far from the 2px rim band!
             let dx = (fx - cx).abs();
             let dy = (fy - cy).abs();
-            if dx < half.x - corner_radius.max(3.0) && dy < half.y - 3.0 {
+            if dx < half.x - span.max(3.0) && dy < half.y - 3.0 {
                 continue;
             }
-            let (d, _) = sdf_rounded_squircle_with_grad(
-                Vec2::new(fx - cx, fy - cy),
-                half,
-                corner_radius,
-                exponent,
-            );
+            let (d, _) =
+                sdf_continuous_rect_with_grad(Vec2::new(fx - cx, fy - cy), half, corner_radius);
             // Crisp 1px inner specular glass edge at d in [-1.6, 0.0].
             if d > -1.7 && d < 0.25 {
                 let ring = (1.0 - ((d + 0.72).abs() / 0.85)).clamp(0.0, 1.0);
@@ -876,13 +929,7 @@ fn draw_aa_circle(dst: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, radius:
     }
 }
 
-fn draw_tooltip(
-    dst: &mut [u32],
-    w: usize,
-    h: usize,
-    tip: &TooltipLayout,
-    theme: &DockTheme,
-) {
+fn draw_tooltip(dst: &mut [u32], w: usize, h: usize, tip: &TooltipLayout, theme: &DockTheme) {
     if tip.alpha <= 0.01 {
         return;
     }
@@ -907,12 +954,8 @@ fn draw_tooltip(
         let fy = y as f32 + 0.5;
         for x in x0..x1 {
             let fx = x as f32 + 0.5;
-            let (d, _) = sdf_rounded_squircle_with_grad(
-                Vec2::new(fx - cx, fy - cy),
-                half,
-                corner_r,
-                4.0,
-            );
+            let (d, _) =
+                sdf_rounded_squircle_with_grad(Vec2::new(fx - cx, fy - cy), half, corner_r, 4.0);
             let idx = y * w + x;
             if d > 0.5 {
                 let sh_t = (1.0 - (d / 7.0)).clamp(0.0, 1.0);
@@ -967,10 +1010,27 @@ mod tests {
         let model = DockModel::from_config(&cfg);
         let theme = DockTheme::light();
         let mut ui = DockUiState::new();
-        let (cw, ch) =
-            DockUiState::required_canvas_size(model.items().len(), model.has_separator(), &theme, 1920);
-        ui.step(1.0 / 60.0, model.items(), model.pinned_count(), model.has_separator(), &theme, (cw, ch));
-        let scene = ui.build_scene(model.items(), model.pinned_count(), model.has_separator(), &theme, (cw, ch));
+        let (cw, ch) = DockUiState::required_canvas_size(
+            model.items().len(),
+            model.has_separator(),
+            &theme,
+            1920,
+        );
+        ui.step(
+            1.0 / 60.0,
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            (cw, ch),
+        );
+        let scene = ui.build_scene(
+            model.items(),
+            model.pinned_count(),
+            model.has_separator(),
+            &theme,
+            (cw, ch),
+        );
 
         let icons_owned: Vec<IconBitmap> = model
             .items()
@@ -1012,11 +1072,26 @@ mod tests {
                 1920,
             );
             for _ in 0..90 {
-                ui.step(1.0 / 60.0, model.items(), model.pinned_count(), false, &theme, (cw, ch));
+                ui.step(
+                    1.0 / 60.0,
+                    model.items(),
+                    model.pinned_count(),
+                    false,
+                    &theme,
+                    (cw, ch),
+                );
             }
             let rest = ui.build_scene(model.items(), model.pinned_count(), false, &theme, (cw, ch));
             let c = (rest.icons[0].rect.center_x(), rest.icons[0].rect.center_y());
-            assert!(ui.begin_drag(0, c, model.items(), model.pinned_count(), false, &theme, (cw, ch)));
+            assert!(ui.begin_drag(
+                0,
+                c,
+                model.items(),
+                model.pinned_count(),
+                false,
+                &theme,
+                (cw, ch)
+            ));
             ui.update_drag(
                 (c.0, rest.pill_rect.y - theme.base_icon_size * 1.6),
                 model.items(),
@@ -1026,9 +1101,17 @@ mod tests {
                 (cw, ch),
             );
             for _ in 0..120 {
-                ui.step(1.0 / 60.0, model.items(), model.pinned_count(), false, &theme, (cw, ch));
+                ui.step(
+                    1.0 / 60.0,
+                    model.items(),
+                    model.pinned_count(),
+                    false,
+                    &theme,
+                    (cw, ch),
+                );
             }
-            let scene = ui.build_scene(model.items(), model.pinned_count(), false, &theme, (cw, ch));
+            let scene =
+                ui.build_scene(model.items(), model.pinned_count(), false, &theme, (cw, ch));
             let dragged = scene.icons.last().expect("dragged icon last");
             assert!(dragged.is_dragged && dragged.opacity < 0.6);
 
@@ -1037,12 +1120,15 @@ mod tests {
             TidalGlassDockRenderer::render_gpu_layers(
                 &scene,
                 &theme,
-                scene.icons.iter().map(|slot| icons_owned.get(slot.item_index)),
+                scene
+                    .icons
+                    .iter()
+                    .map(|slot| icons_owned.get(slot.item_index)),
                 &mut mask,
                 &mut overlay,
             );
-            let px = overlay[dragged.rect.center_y() as usize * cw as usize
-                + dragged.rect.center_x() as usize];
+            let px = overlay
+                [dragged.rect.center_y() as usize * cw as usize + dragged.rect.center_x() as usize];
             let alpha = (px >> 24) & 0xFF;
             assert!(
                 alpha > 80 && alpha < 175,

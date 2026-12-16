@@ -57,33 +57,33 @@ float2 side_normal(float2 q) {
 }
 
 float rounded_distance(float2 p, float2 half_size, float radius, bool squircle, out float2 normal) {
-    float2 q = abs(p) - half_size + radius;
+    float min_half = max(min(half_size.x, half_size.y), 1.0);
+    float r0 = clamp(radius, 0.0, min_half);
+    // Automatically morph from a true spherical water drop / capsule (exponent 2) when radius
+    // approaches the half-size into a crisp continuous exponent-4 squircle (with 1.35x lead-in
+    // span) as the droplet blooms into a card or menu.
+    float round_ratio = r0 / min_half;
+    float sq_mix = squircle ? (1.0 - smoothstep(0.72, 0.94, round_ratio)) : 0.0;
+    float r = min(r0 * (1.0 + 0.35 * sq_mix), min_half);
+    float2 q = abs(p) - half_size + r;
     float2 sign_p = step(0.0, p) * 2.0 - 1.0;
     if (min(q.x, q.y) <= 0.0) {
         normal = side_normal(q) * sign_p;
-        return max(q.x, q.y) - radius;
+        return max(q.x, q.y) - r;
     }
     float dist2 = length(q);
     float2 norm2 = q / dist2 * sign_p;
-    float d2 = dist2 - radius;
-    if (!squircle) {
-        normal = norm2;
-        return d2;
-    }
-    // Automatically morph from a true spherical water drop (exponent 2) when radius fills the
-    // half-size into a crisp exponent-4 squircle as the droplet blooms into the menu card.
-    float round_ratio = radius / max(min(half_size.x, half_size.y), 1.0);
-    float sq_mix = 1.0 - smoothstep(0.58, 0.92, round_ratio);
-    if (sq_mix <= 0.001) {
+    float d2 = dist2 - r;
+    if (r <= 0.0001 || sq_mix <= 0.001) {
         normal = norm2;
         return d2;
     }
     float2 q2 = q * q;
     float dist4 = sqrt(sqrt(dot(q2, q2)));
-    float2 gradient = q * q2 / (dist4 * dist4 * dist4);
-    float slope = length(gradient);
+    float2 gradient = q * q2 / max(dist4 * dist4 * dist4, 1e-6);
+    float slope = max(length(gradient), 1e-6);
     float2 norm4 = gradient * sign_p / slope;
-    float d4 = (dist4 - radius) / slope;
+    float d4 = (dist4 - r) / slope;
     normal = normalize(lerp(norm2, norm4, sq_mix));
     return lerp(d2, d4, sq_mix);
 }
@@ -116,8 +116,8 @@ float smin_with_normal(
 // 3) the horizontal Dock top edge (`y >= dock_lip_y`) merged via `k_dock` so a true concave
 //    capillary meniscus pulls tangentially out of the Dock without any separate floating oval.
 float menu_distance(float2 p, out float2 normal) {
-    // Round corners, as the selection's inside them: the two run side by side.
-    float d = rounded_distance(p - body.xy, body.zw, geometry.y, false, normal);
+    // Continuous squircle corners, matched by the concentric hover selection inside.
+    float d = rounded_distance(p - body.xy, body.zw, geometry.y, true, normal);
     if (bead.z > 0.15) {
         float2 offset = p - bead.xy;
         float len = max(length(offset), 0.0001);
@@ -364,7 +364,7 @@ float3 dock_tinted(float3 refracted, bool dark, float level) {
 
 // The Dock's outline: straight sides and round corners.
 float dock_outline(float2 p, float2 half_size, float radius, out float2 normal) {
-    return rounded_distance(p, half_size, radius, false, normal);
+    return rounded_distance(p, half_size, radius, true, normal);
 }
 
 // Which way a piece of glass (centre and half size `piece`) bends what is seen through it at `p`,
@@ -784,7 +784,7 @@ float4 launcher_pixel(float2 p) {
                 continue;
             }
             float2 n;
-            float cd = rounded_distance(r, card.zw, fx.x, false, n);
+            float cd = rounded_distance(r, card.zw, fx.x, true, n);
             float in_it = saturate(0.5 - cd) * here;
             float far = saturate((cd - n.y * 3.5 * dpi) / (13.0 * dpi));
             cast = max(cast, (1.0 - far) * (1.0 - far) * here * (0.7 + 0.6 * fx.y));
@@ -810,7 +810,7 @@ float4 launcher_pixel(float2 p) {
     float2 lens_n = float2(0.0, -1.0);
     if (fuse_lens_fx.y > 0.001 && all(abs(p - fuse_lens.xy) < fuse_lens.zw + 1.0)) {
         float lens_d = rounded_distance(
-            p - fuse_lens.xy, fuse_lens.zw, fuse_lens_fx.x, false, lens_n);
+            p - fuse_lens.xy, fuse_lens.zw, fuse_lens_fx.x, true, lens_n);
         lens = fuse_lens_fx.y * saturate(0.5 - lens_d);
         lens_depth = max(-lens_d, 0.0) / dpi;
         float lens_edge = saturate(1.0 - lens_depth / 12.0);
@@ -991,7 +991,7 @@ float4 menu_pixel(float4 position : SV_Position) : SV_Target {
     float highlight = 0.0;
     if (lighting.w > 0.001 && all(abs(p - hover.xy) < hover.zw + 0.5)) {
         float2 hover_normal;
-        float hd = rounded_distance(p - hover.xy, hover.zw, lighting.z, false, hover_normal);
+        float hd = rounded_distance(p - hover.xy, hover.zw, lighting.z, true, hover_normal);
         highlight = lighting.w * saturate(0.5 - hd);
     }
 

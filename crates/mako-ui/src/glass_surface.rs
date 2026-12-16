@@ -10,13 +10,7 @@ use crate::sdf::rounded_rect_sdf;
 
 /// Liquid Glass capsule drawn from the window's own pixels under it: a blur, a lens that pulls
 /// the surroundings in along the bevel, a tint and a light rim.
-pub fn glass_capsule(
-    canvas: &mut Canvas<'_>,
-    rect: RectF,
-    s: f32,
-    glass: GlassProfile,
-    tint: u32,
-) {
+pub fn glass_capsule(canvas: &mut Canvas<'_>, rect: RectF, s: f32, glass: GlassProfile, tint: u32) {
     glass_panel(canvas, rect, rect.height * 0.5, s, glass, tint);
 }
 
@@ -72,7 +66,11 @@ fn toned(tint: u32, glass: GlassProfile) -> u32 {
     };
     let parts = [16, 8, 0].map(|shift| ((tint >> shift) & 0xFF) as f32);
     let dark = 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2] < 128.0;
-    let mode = if dark { DockThemeMode::Dark } else { DockThemeMode::Light };
+    let mode = if dark {
+        DockThemeMode::Dark
+    } else {
+        DockThemeMode::Light
+    };
     let default = mode.default_tint_level();
     let alpha = (tint >> 24) as f32;
     let alpha = if tone <= default {
@@ -175,6 +173,10 @@ impl Frost {
         // alone: the same sums as below with no pull and no light, so the same pixel, sooner.
         let (cx, cy) = (rect.center_x(), rect.center_y());
         let (half_w, half_h) = (rect.width * 0.5, rect.height * 0.5);
+        let span = tidal_glass::math::continuous_corner_span(
+            tidal_glass::math::Vec2::new(half_w, half_h),
+            radius,
+        );
         let deep = bevel.max(0.5) + 1.0;
         let keep = 1.0 - tint_a;
         let shade = |c: &mut [f32; 4]| {
@@ -187,10 +189,10 @@ impl Frost {
             let py = y as f32 + 0.5;
             let dy = (py - cy).abs();
             // Clear of the corners' rounding on this row, how far from the middle stays deep.
-            let reach = if dy <= half_h - radius - 1.0 {
+            let reach = if dy <= half_h - span - 1.0 {
                 half_w - deep
             } else {
-                half_w - (radius + 1.0).max(deep)
+                half_w - (span + 1.0).max(deep)
             };
             // The deep run of this row, `[deep_x0, deep_x1)`, inside the bounds.
             let (deep_x0, deep_x1) = if dy <= half_h - deep && reach >= 0.0 {
@@ -245,9 +247,8 @@ impl Frost {
 }
 
 /// The thin rim of light along the edge of glass drawn by [`glass_panel`], `top` along the top
-/// fading to `bottom` along the bottom. It follows exactly the glass's own outline (the
-/// renderer's rim follows a squircle, which leaves a capsule's ends and a circle's rim off the
-/// glass's edge).
+/// fading to `bottom` along the bottom. It follows the same continuous squircle outline (and exact
+/// circular arcs on capsules and circles) as the glass surface itself.
 pub fn glass_rim(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, top: u32, bottom: u32) {
     let bounds = RenderClip::from_rect_f(RectF::new(
         rect.x - 1.5,
@@ -260,8 +261,12 @@ pub fn glass_rim(canvas: &mut Canvas<'_>, rect: RectF, radius: f32, top: u32, bo
         return;
     }
     let radius = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
+    let span = tidal_glass::math::continuous_corner_span(
+        tidal_glass::math::Vec2::new(rect.width * 0.5, rect.height * 0.5),
+        radius,
+    );
     // Inside this, a pixel is further than the rim's width from the edge.
-    let (keep_x, keep_y) = (rect.width * 0.5 - radius.max(3.0), rect.height * 0.5 - 3.0);
+    let (keep_x, keep_y) = (rect.width * 0.5 - span.max(3.0), rect.height * 0.5 - 3.0);
     for y in bounds.y0..bounds.y1 {
         let py = y as f32 + 0.5;
         let color = mix_argb(top, bottom, (py - rect.y) / rect.height);
@@ -698,14 +703,20 @@ mod tests {
     #[test]
     fn a_pane_of_glass_follows_the_tone() {
         let alpha = |tint: u32, tone: Option<f32>| {
-            let glass = GlassProfile { tint_level: tone, ..GlassProfile::default() };
+            let glass = GlassProfile {
+                tint_level: tone,
+                ..GlassProfile::default()
+            };
             super::toned(tint, glass) >> 24
         };
         for (tint, default) in [(0xB4_FAFAFC, 0.12), (0xB8_2C2C30, 0.055)] {
             assert_eq!(alpha(tint, None), tint >> 24);
             assert_eq!(alpha(tint, Some(default)), tint >> 24);
             let steps = [0.01, default, 0.3, 0.6, 1.0].map(|tone| alpha(tint, Some(tone)));
-            assert!(steps.windows(2).all(|two| two[1] > two[0] + 10), "{steps:?}");
+            assert!(
+                steps.windows(2).all(|two| two[1] > two[0] + 10),
+                "{steps:?}"
+            );
             assert!(steps[0] > 70 && steps[4] == 255, "{steps:?}");
         }
     }

@@ -9,24 +9,27 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
 };
-use windows::Graphics::SizeInt32;
+use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl, SizeInt32};
 use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBackdropBrush, CompositionBitmapInterpolationMode, CompositionDrawingSurface,
     CompositionEffectBrush, CompositionEffectSourceParameter, CompositionGraphicsDevice,
-    CompositionMaskBrush, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual,
-    SpriteVisual,
+    CompositionMaskBrush, CompositionPath, CompositionPathGeometry,
+    CompositionRoundedRectangleGeometry, CompositionStretch, CompositionSurfaceBrush, Compositor,
+    ContainerVisual, SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_BORDER_MODE_HARD, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_BORDER_MODE_HARD, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Composite, CLSID_D2D1Flood, CLSID_D2D1GammaTransfer, CLSID_D2D1GaussianBlur,
-    CLSID_D2D1Saturation, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
+    CLSID_D2D1Saturation, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
+    D2D1CreateFactory, ID2D1Factory, ID2D1Geometry,
 };
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
@@ -36,7 +39,8 @@ use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
-    GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING, IGeometrySource2DInterop, IGeometrySource2DInterop_Impl,
+    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
 };
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
@@ -182,11 +186,28 @@ pub struct HostBackdrop {
     _apartment: RoInitGuard,
     size: SizeInt32,
     material: Material,
-    /// Rounded clip on the root (backdrop and content together) for macOS-sized corners.
-    corner: Option<(
-        windows::UI::Composition::CompositionRoundedRectangleGeometry,
-        f32,
-    )>,
+    /// Continuous squircle clip on the root (backdrop and content together) for macOS-sized corners.
+    corner: Option<WindowCornerClip>,
+}
+
+enum WindowCornerClip {
+    SquirclePath {
+        factory: ID2D1Factory,
+        geometry: CompositionPathGeometry,
+        radius: f32,
+    },
+    RoundedFallback {
+        geometry: CompositionRoundedRectangleGeometry,
+        radius: f32,
+    },
+}
+
+impl WindowCornerClip {
+    fn radius(&self) -> f32 {
+        match self {
+            Self::SquirclePath { radius, .. } | Self::RoundedFallback { radius, .. } => *radius,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -309,15 +330,27 @@ impl HostBackdrop {
     pub(crate) fn set_window_theme(&mut self, dark_mode: bool, settings: bool) -> Result<()> {
         let transparent = self.settings.enabled();
         let blur = self.material.blur;
-        self.update_material(Self::window_material(dark_mode, transparent, settings, blur))
+        self.update_material(Self::window_material(
+            dark_mode,
+            transparent,
+            settings,
+            blur,
+        ))
     }
 
     /// Blurs what is behind a window as much as the Blur setting asks for.
     pub(crate) fn set_window_blur(&mut self, glass: GlassProfile, dark_mode: bool) -> Result<()> {
-        let mode = if dark_mode { DockThemeMode::Dark } else { DockThemeMode::Light };
+        let mode = if dark_mode {
+            DockThemeMode::Dark
+        } else {
+            DockThemeMode::Light
+        };
         // In whole pixels: every other blur is a brush of its own.
         let blur = glass.blurred(mode, WINDOW_BLUR).round();
-        self.update_material(Material { blur, ..self.material })
+        self.update_material(Material {
+            blur,
+            ..self.material
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -454,8 +487,22 @@ impl HostBackdrop {
         let visual_size = Vector2::new(size.Width as f32, size.Height as f32);
         self.backdrop_visual.SetSize(self.glass_size(size))?;
         self.overlay_visual.SetSize(visual_size)?;
-        if let Some((geometry, _)) = &self.corner {
-            geometry.SetSize(visual_size)?;
+        match &self.corner {
+            Some(WindowCornerClip::SquirclePath {
+                factory,
+                geometry,
+                radius,
+            }) => {
+                if let Ok(path) =
+                    build_squircle_path(factory, visual_size.x, visual_size.y, *radius)
+                {
+                    geometry.SetPath(&path)?;
+                }
+            }
+            Some(WindowCornerClip::RoundedFallback { geometry, .. }) => {
+                geometry.SetSize(visual_size)?;
+            }
+            None => {}
         }
         Ok(())
     }
@@ -480,11 +527,12 @@ impl HostBackdrop {
         Ok(())
     }
 
-    /// Clips the whole window (backdrop and content) to a rounded rectangle of `radius`
-    /// physical pixels, or removes the clip at 0. The compositor antialiases the edge.
+    /// Clips the whole window (backdrop and content) to a continuous squircle of `radius`
+    /// physical pixels, or removes the clip at 0. Falls back to WinRT rounded-rectangle clip if
+    /// Direct2D path creation is unavailable.
     pub(crate) fn set_corner_radius(&mut self, radius: f32) -> Result<()> {
         let radius = radius.max(0.0);
-        if self.corner.as_ref().map_or(0.0, |(_, r)| *r) == radius {
+        if self.corner.as_ref().map_or(0.0, WindowCornerClip::radius) == radius {
             return Ok(());
         }
         if radius == 0.0 {
@@ -492,21 +540,50 @@ impl HostBackdrop {
             self.corner = None;
             return Ok(());
         }
-        let geometry = match self.corner.take() {
-            Some((geometry, _)) => geometry,
-            None => {
-                let geometry = self.compositor.CreateRoundedRectangleGeometry()?;
-                geometry.SetSize(Vector2::new(
-                    self.size.Width as f32,
-                    self.size.Height as f32,
-                ))?;
-                let clip = self.compositor.CreateGeometricClipWithGeometry(&geometry)?;
-                self.root.SetClip(&clip)?;
-                geometry
+        let width = self.size.Width as f32;
+        let height = self.size.Height as f32;
+        match self.corner.take() {
+            Some(WindowCornerClip::SquirclePath {
+                factory, geometry, ..
+            }) => {
+                let path = build_squircle_path(&factory, width, height, radius)?;
+                geometry.SetPath(&path)?;
+                self.corner = Some(WindowCornerClip::SquirclePath {
+                    factory,
+                    geometry,
+                    radius,
+                });
+                return Ok(());
             }
-        };
+            Some(WindowCornerClip::RoundedFallback { geometry, .. }) => {
+                geometry.SetCornerRadius(Vector2::new(radius, radius))?;
+                self.corner = Some(WindowCornerClip::RoundedFallback { geometry, radius });
+                return Ok(());
+            }
+            None => {}
+        }
+        if let Ok((factory, path)) = create_d2d_factory().and_then(|factory| {
+            Ok((
+                factory.clone(),
+                build_squircle_path(&factory, width, height, radius)?,
+            ))
+        }) && let Ok(geometry) = self.compositor.CreatePathGeometryWithPath(&path)
+            && let Ok(clip) = self.compositor.CreateGeometricClipWithGeometry(&geometry)
+        {
+            self.root.SetClip(&clip)?;
+            self.corner = Some(WindowCornerClip::SquirclePath {
+                factory,
+                geometry,
+                radius,
+            });
+            return Ok(());
+        }
+        let geometry = self.compositor.CreateRoundedRectangleGeometry()?;
+        geometry.SetSize(Vector2::new(width, height))?;
         geometry.SetCornerRadius(Vector2::new(radius, radius))?;
-        self.corner = Some((geometry, radius));
+        let clip = self.compositor.CreateGeometricClipWithGeometry(&geometry)?;
+        self.root.SetClip(&clip)?;
+        self.corner = Some(WindowCornerClip::RoundedFallback { geometry, radius });
         Ok(())
     }
 
@@ -938,5 +1015,126 @@ impl IGraphicsEffectD2D1Interop_Impl for CompositorEffect_Impl {
             EffectSource::Backdrop(parameter) => parameter.cast(),
             EffectSource::Effect(effect) => Ok(effect.to_interface()),
         }
+    }
+}
+
+const SQUIRCLE_CORNER_SEGMENTS: usize = 16;
+
+/// Clockwise outline points for a continuous squircle window of `width × height` with `radius`,
+/// sampled from `tidal_glass::math::continuous_corner_point` so the compositor clip matches the
+/// drop shadow SDF to sub-pixel precision.
+fn squircle_outline_points(width: f32, height: f32, radius: f32) -> Vec<[f32; 2]> {
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let half = tidal_glass::math::Vec2::new(w * 0.5, h * 0.5);
+    let span = tidal_glass::math::continuous_corner_span(half, radius);
+    if span <= 1e-3 {
+        return vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+    }
+    let mut pts = Vec::with_capacity((SQUIRCLE_CORNER_SEGMENTS + 1) * 4);
+    let n = SQUIRCLE_CORNER_SEGMENTS as f32;
+
+    // Top-right: (w - span, 0) -> (w, span)
+    for i in 0..=SQUIRCLE_CORNER_SEGMENTS {
+        let q = tidal_glass::math::continuous_corner_point(half, radius, 1.0 - i as f32 / n);
+        pts.push([w - span + q.x, span - q.y]);
+    }
+    // Bottom-right: (w, h - span) -> (w - span, h)
+    for i in 0..=SQUIRCLE_CORNER_SEGMENTS {
+        let q = tidal_glass::math::continuous_corner_point(half, radius, i as f32 / n);
+        pts.push([w - span + q.x, h - span + q.y]);
+    }
+    // Bottom-left: (span, h) -> (0, h - span)
+    for i in 0..=SQUIRCLE_CORNER_SEGMENTS {
+        let q = tidal_glass::math::continuous_corner_point(half, radius, 1.0 - i as f32 / n);
+        pts.push([span - q.x, h - span + q.y]);
+    }
+    // Top-left: (0, span) -> (span, 0)
+    for i in 0..=SQUIRCLE_CORNER_SEGMENTS {
+        let q = tidal_glass::math::continuous_corner_point(half, radius, i as f32 / n);
+        pts.push([span - q.x, span - q.y]);
+    }
+    pts
+}
+
+fn create_d2d_factory() -> Result<ID2D1Factory> {
+    // SAFETY: Creates a thread-local single-threaded Direct2D factory for geometry paths only.
+    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+}
+
+fn build_squircle_path(
+    factory: &ID2D1Factory,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> Result<CompositionPath> {
+    let pts = squircle_outline_points(width, height, radius);
+    // SAFETY: `factory` is a valid STA Direct2D factory; `sink` is balanced with `EndFigure` and `Close`.
+    let path_geometry = unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        let first = pts[0];
+        sink.BeginFigure(Vector2::new(first[0], first[1]), D2D1_FIGURE_BEGIN_FILLED);
+        let rest: Vec<Vector2> = pts[1..].iter().map(|&[x, y]| Vector2::new(x, y)).collect();
+        sink.AddLines(&rest);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        path
+    };
+    let source = ComObject::new(D2DGeometrySource {
+        geometry: path_geometry.cast()?,
+    });
+    CompositionPath::Create(&source.to_interface::<IGeometrySource2D>())
+}
+
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct D2DGeometrySource {
+    geometry: ID2D1Geometry,
+}
+
+impl IGeometrySource2D_Impl for D2DGeometrySource_Impl {}
+
+impl IGeometrySource2DInterop_Impl for D2DGeometrySource_Impl {
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
+        Ok(self.geometry.clone())
+    }
+
+    fn TryGetGeometryUsingFactory(
+        &self,
+        _factory: windows::core::Ref<'_, ID2D1Factory>,
+    ) -> Result<ID2D1Geometry> {
+        Ok(self.geometry.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn squircle_window_outline_lies_on_continuous_sdf_zero_level() {
+        let (w, h, r) = (800.0_f32, 600.0_f32, 26.0_f32);
+        let half = tidal_glass::math::Vec2::new(w * 0.5, h * 0.5);
+        let pts = squircle_outline_points(w, h, r);
+        assert_eq!(pts.len(), (SQUIRCLE_CORNER_SEGMENTS + 1) * 4);
+        for [x, y] in pts {
+            assert!((0.0..=w).contains(&x), "x out of bounds: {x}");
+            assert!((0.0..=h).contains(&y), "y out of bounds: {y}");
+            let d = tidal_glass::math::sdf_continuous_rect(
+                tidal_glass::math::Vec2::new(x - half.x, y - half.y),
+                half,
+                r,
+            );
+            assert!(d.abs() < 1e-2, "outline point ({x}, {y}) off SDF: d={d}");
+        }
+    }
+
+    #[test]
+    fn direct2d_squircle_path_wraps_into_winrt_composition_path() {
+        let _ro = RoInitGuard::new().expect("RoInitialize STA");
+        let factory = create_d2d_factory().expect("Direct2D factory");
+        let path = build_squircle_path(&factory, 800.0, 600.0, 26.0)
+            .expect("CompositionPath from continuous squircle Direct2D geometry");
+        drop(path);
     }
 }
