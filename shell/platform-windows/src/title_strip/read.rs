@@ -681,10 +681,29 @@ fn end_of_bar(
         ends.iter().all(other)
     });
     let smooth = first(buttons).or_else(|| first(half));
-    match (smooth, below) {
+    let end = match (smooth, below) {
         (Some(smooth), Some(below)) => smooth.min(below),
         (smooth, below) => smooth.or(below).unwrap_or(height),
-    }
+    };
+    panels_begin(picture, least, end, buttons).unwrap_or(end)
+}
+
+/// Where the panels below the bar begin, before its `end`: most of the bar's own colour gives way to
+/// another at one row. They may start a little way in, so nothing changes at the ends of the bar;
+/// and what is under a tab is the bar again.
+fn panels_begin(picture: &Picture, from: i32, end: i32, buttons: i32) -> Option<i32> {
+    let (left, right) = (7, buttons - 7);
+    // A row sooner is only how the edge is drawn.
+    (from.max(6)..end - 1).find(|&y| {
+        let gives_way = |&x: &i32| {
+            let (bar, over) = (picture.at(x, 3), picture.at(x, y - 1));
+            y + 2 < picture.height
+                && difference(over, bar) <= 6
+                && difference(picture.at(x, y), over) > 4
+                && difference(picture.at(x, y + 2), bar) > 12
+        };
+        (left..right).filter(gives_way).count() as i32 * 2 > right - left
+    })
 }
 
 /// A column with nothing but the bar behind the window's own buttons. One is taken from each
@@ -1168,6 +1187,21 @@ mod tests {
         assert_eq!((now.tint.len(), now.tint[700] & 0xFF_FFFF), (1400, 0x181030));
         assert_eq!((now.left_ink[16] & 0xFF_FFFF, now.right_ink[16] & 0xFF_FFFF), (0x181030, 0x181030));
         assert_eq!(now.width, 1400);
+    }
+
+    #[test]
+    fn a_bar_ends_where_the_panels_below_it_begin_a_little_way_in() {
+        // Buttons in the middle of 58 rows, over panels with round corners from the 55th on.
+        let mut draw = Draw::bar(1400, 140);
+        draw.fill(12, 55, 298, 140, 0x2A2A2F);
+        draw.fill(315, 55, 1400, 140, 0x070708);
+        let draw = draw.words(30, 200, 29).buttons(29, 38, 10);
+        assert_eq!(look(&draw, SILENT).height, 55);
+        // Under tabs it is the bar again.
+        let mut draw = Draw::bar(1400, 44);
+        draw.fill(10, 6, 1200, 38, 0x404448);
+        let draw = draw.words(30, 200, 22).buttons(22, 46, 10);
+        assert_eq!(look(&draw, SILENT).height, 44);
     }
 
     #[test]

@@ -36,6 +36,44 @@ const KNOWN_FOR: Duration = Duration::from_secs(20);
 pub(super) struct Item {
     pub rect: ScreenRect,
     pub name: String,
+    /// One of several to choose between, as tabs are.
+    pub tab: bool,
+}
+
+/// What a drag of something in the bar is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dragged {
+    /// The window: the only tab there is, or the bar.
+    Window,
+    /// A tab among others, for the app to move: where it is in the bar, if that is known.
+    Tab(Option<ScreenRect>),
+    /// A button: it only misses its press.
+    Nothing,
+}
+
+/// What is dragged from a place of the bar. `tabs` is how many there were when last counted.
+pub(super) fn dragged(items: Option<&[Item]>, tabs: usize, x: i32, y: i32) -> Dragged {
+    let Some(items) = items else {
+        return if tabs > 1 { Dragged::Tab(None) } else { Dragged::Window };
+    };
+    match item_at(items, x, y) {
+        None => Dragged::Window,
+        Some(item) if !item.tab => Dragged::Nothing,
+        Some(_) if count_tabs(items) < 2 => Dragged::Window,
+        Some(item) => Dragged::Tab(Some(item.rect)),
+    }
+}
+
+pub(super) fn count_tabs(items: &[Item]) -> usize {
+    items.iter().filter(|item| item.tab).count()
+}
+
+/// Where to take hold of a tab, for an app to drag it: as near as can be to `x`, where the pointer
+/// is, past what is `covered` at the left end and clear of the cross that closes it.
+pub(super) fn hold_of(tab: ScreenRect, covered: i32, x: i32, scale: f32) -> Option<i32> {
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let (from, to) = ((tab.x + px(8.0)).max(covered + px(4.0)), tab.right() - px(40.0));
+    (from <= to).then(|| x.clamp(from, to))
 }
 
 /// The smallest of `items` at a place of the bar.
@@ -152,6 +190,9 @@ fn find(
             let cache = uia.CreateCacheRequest().ok()?;
             cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
             cache.AddProperty(UIA_NamePropertyId).ok()?;
+            cache
+                .AddProperty(UIA_IsSelectionItemPatternAvailablePropertyId)
+                .ok()?;
             for window in windows_at(hwnd, bar) {
                 let Ok(root) = uia.ElementFromHandle(window) else {
                     continue;
@@ -174,8 +215,11 @@ fn find(
                             .CachedName()
                             .map(|n| String::from_utf16_lossy(&n))
                             .unwrap_or_default();
+                        let tab = element
+                            .GetCachedPropertyValue(UIA_IsSelectionItemPatternAvailablePropertyId)
+                            .is_ok_and(|value| bool::try_from(&value).unwrap_or(false));
                         (rect.x < bar.width && is_one_thing(rect, bar.height, scale))
-                            .then_some((Item { rect, name }, element))
+                            .then_some((Item { rect, name, tab }, element))
                     })
                     .collect();
                 if !found.is_empty() {
@@ -320,7 +364,32 @@ mod tests {
         Item {
             rect: ScreenRect::new(x, 4, width, 30),
             name: name.to_string(),
+            tab: name == "tab",
         }
+    }
+
+    #[test]
+    fn the_only_tab_drags_the_window_and_one_of_several_is_the_apps() {
+        let one = [item(0, 240, "tab"), item(210, 24, "close"), item(240, 30, "new")];
+        assert_eq!(dragged(Some(&one), 1, 100, 18), Dragged::Window);
+        assert_eq!(dragged(Some(&one), 1, 600, 18), Dragged::Window, "the bar");
+        assert_eq!(dragged(Some(&one), 1, 215, 18), Dragged::Nothing);
+        assert_eq!(dragged(Some(&one), 1, 250, 18), Dragged::Nothing);
+        let two = [item(0, 240, "tab"), item(240, 240, "tab")];
+        assert_eq!(dragged(Some(&two), 2, 300, 18), Dragged::Tab(Some(two[1].rect)));
+        // Not looked at since the last change.
+        assert_eq!(dragged(None, 2, 300, 18), Dragged::Tab(None));
+        assert_eq!(dragged(None, 1, 300, 18), Dragged::Window);
+        assert_eq!(dragged(None, 0, 300, 18), Dragged::Window);
+    }
+
+    #[test]
+    fn a_tab_is_taken_hold_of_where_the_pointer_is() {
+        let tab = ScreenRect::new(8, 8, 240, 32);
+        assert_eq!(hold_of(tab, 70, 150, 1.0), Some(150));
+        assert_eq!(hold_of(tab, 70, 72, 1.0), Some(74), "past the lights");
+        assert_eq!(hold_of(tab, 70, 300, 1.0), Some(208), "clear of its cross");
+        assert_eq!(hold_of(ScreenRect::new(8, 8, 60, 32), 70, 40, 1.0), None);
     }
 
     #[test]

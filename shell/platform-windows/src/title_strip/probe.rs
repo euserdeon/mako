@@ -158,6 +158,12 @@ fn picture(hwnd: HWND, window: ScreenRect, frame: ScreenRect, height: i32) -> Op
     })
 }
 
+/// Where a bar that Windows draws ends: at the app's own content, which is never the strip's to
+/// cover, or at the end of its buttons when a menu is in between.
+fn end_of_standard(buttons: i32, content: i32, near: i32) -> i32 {
+    if content - buttons <= near { content } else { buttons }
+}
+
 /// What the window and Windows say of its buttons.
 fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option<Told> {
     let px = |dip: f32| (dip * scale).round() as i32;
@@ -172,7 +178,11 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
         )
     };
     let by_windows = (bounds.right - bounds.left > px(40.0) && bounds.bottom > bounds.top)
-        .then(|| (window.x + bounds.left - frame.x, bounds.bottom - bounds.top));
+        .then(|| {
+            // From the edge of the window, which is off the screen when it is maximized.
+            let (left, bottom) = (window.x + bounds.left, window.y + bounds.bottom);
+            (left - frame.x, bottom - frame.y)
+        });
 
     // SAFETY: Plain read.
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
@@ -181,8 +191,9 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
     // SAFETY: Plain read.
     let _ = unsafe { ClientToScreen(hwnd, &mut client) };
     if client.y - frame.y >= px(20.0) {
+        let (left, bottom) = by_windows?;
         return Some(Told {
-            buttons: Some(by_windows?),
+            buttons: Some((left, end_of_standard(bottom, client.y - frame.y, px(4.0)))),
             exact: false,
             standard: true,
             many,
@@ -357,4 +368,17 @@ pub(super) fn preview(hwnd: HWND, shift: i32, scale: f32) -> (String, i32, i32, 
     let all = before.pixels.iter().chain(&after);
     let rgb = all.flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
     (words, w, h * 2, rgb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_standard_bar_ends_at_what_is_the_apps() {
+        assert_eq!(end_of_standard(22, 23, 4), 23, "maximized");
+        assert_eq!(end_of_standard(30, 31, 4), 31);
+        assert_eq!(end_of_standard(30, 23, 4), 23, "never over the app");
+        assert_eq!(end_of_standard(30, 51, 4), 30, "a menu is below it");
+    }
 }

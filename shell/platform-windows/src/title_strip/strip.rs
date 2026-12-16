@@ -8,7 +8,7 @@ use mako_chrome::{
 };
 use shell_core::{MonitorMetrics, ScreenRect};
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Dwm::{DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GA_ROOTOWNER, GW_HWNDFIRST,
@@ -77,6 +77,16 @@ struct Shape {
     own: i32,
 }
 
+/// How far a strip is out of the way of the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Aside {
+    No,
+    /// The app moves a tab: its tabs are seen where it has them, between the lights and what
+    /// covers its own buttons.
+    Tabs,
+    All,
+}
+
 pub(super) struct Strip {
     pub target: HWND,
     pub pid: u32,
@@ -108,10 +118,14 @@ pub(super) struct Strip {
     pub items: Option<Vec<Item>>,
     pub listing: bool,
     /// Out of the way while a gesture is the app's own.
-    pub aside: bool,
+    pub aside: Aside,
+    /// How many tabs there were when last counted.
+    pub tabs: usize,
     pub hidden: bool,
     /// Windows let it go nowhere but over the windows in front of its own: it is not to be seen.
     stuck: bool,
+    /// How wide the patch over the window's own buttons was painted.
+    patched: i32,
     on_top: Option<bool>,
     pub chrome: WindowChromeState,
     pub anim: ChromeAnimation,
@@ -165,9 +179,11 @@ impl Strip {
             watched_until: Instant::now(),
             items: None,
             listing: false,
-            aside: false,
+            aside: Aside::No,
+            tabs: 0,
             hidden: true,
             stuck: false,
+            patched: 1,
             on_top: None,
             chrome,
             anim: ChromeAnimation::from_state(&chrome),
@@ -267,14 +283,18 @@ impl Strip {
             Room::Whole => buttons,
         };
         let solid = (cut + self.shift).min(width);
+        let (covered, solid) = if self.aside == Aside::Tabs {
+            (0, self.shift.min(width))
+        } else {
+            let over = |over: i32| solid.min(over.max(self.shift));
+            (solid, self.over.map_or(solid, over))
+        };
         Some(Shape {
             height: reading.height,
             width,
             cut,
-            own: (width - buttons.max(solid)).max(1),
-            solid: self
-                .over
-                .map_or(solid, |over| solid.min(over.max(self.shift))),
+            own: (width - buttons.max(covered)).max(1),
+            solid,
         })
     }
 
@@ -337,7 +357,7 @@ impl Strip {
         let rim = if zoomed { 0 } else { border_of(self.target) };
         self.outline = Outline::new(rim, !self.squared, self.scale);
         self.painted = shape.width;
-        let (wide, grips) = if self.over.is_some() {
+        let (wide, grips) = if self.over.is_some() || self.aside == Aside::Tabs {
             (shape.solid, &[][..])
         } else {
             ((shape.width - shape.own).max(shape.solid), &shown.grips[..])
@@ -348,6 +368,7 @@ impl Strip {
         self.ground.paint(&ground, wide, shape.height);
         let patch = paint::band(&reading.right_ink, shape.own, self.outline);
         self.patch.paint(&patch, shape.own, shape.height);
+        self.patched = shape.own;
         self.dark = paint::is_dark(&reading.left_ink);
         self.layout = paint::lights_layout(reading.middle, self.scale);
         self.paint_lights(&mut TrafficLightRasterCache::new());
@@ -462,7 +483,7 @@ impl Strip {
         let seen =
             unsafe { IsWindowVisible(self.target).as_bool() && !IsIconic(self.target).as_bool() };
         let show = seen
-            && !self.aside
+            && self.aside != Aside::All
             && !self.stuck
             && self.shown.is_some()
             && !is_cloaked(self.target)
@@ -480,7 +501,6 @@ impl Strip {
         let Some(Shape {
             height,
             solid,
-            own: patch,
             ..
         }) = self.shape()
         else {
@@ -497,7 +517,7 @@ impl Strip {
             let places = [
                 (self.ground.hwnd(), x, SWP_NOSIZE, 0),
                 (self.moved.hwnd(), x, SET_WINDOW_POS_FLAGS(0), solid),
-                (self.patch.hwnd(), self.frame.right() - patch, SWP_NOSIZE, 0),
+                (self.patch.hwnd(), self.frame.right() - self.patched, SWP_NOSIZE, 0),
                 (self.lights.hwnd(), x, SWP_NOSIZE, 0),
             ];
             for (window, left, flags, width) in places {
@@ -778,6 +798,22 @@ impl Strip {
         {
             self.repaint();
         }
+    }
+
+    /// Goes out of the way of the app, or comes back.
+    pub fn stand(&mut self, aside: Aside) -> bool {
+        let was = std::mem::replace(&mut self.aside, aside);
+        if was == Aside::Tabs && aside == Aside::No {
+            // Its picture is there before what was around the tabs closes over them.
+            self.place();
+            self.reflect(true);
+            // SAFETY: Waits for the next frame.
+            let _ = unsafe { DwmFlush() };
+        }
+        if was != aside {
+            self.repaint();
+        }
+        self.place()
     }
 
     /// Not to be seen until the window has changed its place.

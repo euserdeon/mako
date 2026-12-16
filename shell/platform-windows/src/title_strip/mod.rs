@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GA_ROOT, GA_ROOTOWNER,
-    GWL_STYLE, GetAncestor, GetWindowLongW,
+    GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindowLongW,
     IsIconic, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW,
     PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT,
@@ -55,7 +55,7 @@ use self::items::{Answer, Ask, Item};
 use self::pointer::Held;
 use self::probe::{Com, Look, Probe, Shown, caret_top, look};
 use self::read::Reading;
-use self::strip::{A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
+use self::strip::{Aside, A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
 use self::surface::{Seen, Surface, take_seen};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::msg_wait::join_answering_messages;
@@ -307,7 +307,10 @@ enum Task {
     Read,
     /// Reads again whatever `Read` found: some apps draw themselves late.
     ReadLate,
+    /// Looks again at which strips are in front: Windows may tell of a new window in front while
+    /// the one before still is. For all of them, as the new one may have no strip.
     Order,
+    OrderLate,
     Renew,
     /// Takes the strip back once a gesture given to the app is over.
     TakeBack,
@@ -338,6 +341,8 @@ struct Known {
 }
 
 struct Strips {
+    /// The window in front when the strips were last put in order.
+    front: HWND,
     preferences: WindowButtonsPreferences,
     look: TitleStripLook,
     line: Line,
@@ -382,6 +387,7 @@ impl Strips {
             strips: Vec::new(),
             due: Vec::new(),
             held: Held::Nothing,
+            front: HWND::default(),
             over: None,
             opened: Opened::default(),
             glow: None,
@@ -466,6 +472,7 @@ impl Strips {
                     Seen::Look => self.look_changed(),
                 }
             }
+            self.check_front();
             self.run_due();
             self.animate();
         }
@@ -630,6 +637,7 @@ impl Strips {
             Word::Items(Answer::Listed(raw, items)) => {
                 if let Some(index) = self.index(window(raw)) {
                     self.strips[index].listing = false;
+                    self.strips[index].tabs = items::count_tabs(&items);
                     self.strips[index].items = Some(items);
                 }
             }
@@ -669,7 +677,7 @@ impl Strips {
         // SAFETY: Plain reads.
         let away =
             unsafe { IsIconic(strip.target).as_bool() || !IsWindowVisible(strip.target).as_bool() };
-        if strip.reading || strip.aside || away {
+        if strip.reading || strip.aside != Aside::No || away {
             return;
         }
         strip.reading = true;
@@ -859,23 +867,9 @@ impl Strips {
         match event {
             Event::Front(hwnd) => {
                 self.consider(hwnd);
-                let mut turned = Vec::new();
-                for strip in &mut self.strips {
-                    let front = strip.in_front();
-                    if strip.chrome.on_focus_changed(front) {
-                        strip.show_kept_look();
-                        strip.retarget();
-                        turned.push(strip.target);
-                    }
-                    strip.stack(false);
-                }
-                // A bar has other colours in front and behind, and some fade from one to the
-                // other.
-                for hwnd in turned {
-                    self.later(hwnd, Task::Read, 100);
-                    self.later(hwnd, Task::ReadLate, 450);
-                }
-                self.later(hwnd, Task::Order, 200);
+                self.in_order();
+                self.later(HWND::default(), Task::Order, 200);
+                self.later(HWND::default(), Task::OrderLate, 1000);
             }
             Event::Shown(hwnd) => {
                 if self.index(hwnd).is_some() {
@@ -913,12 +907,44 @@ impl Strips {
         }
     }
 
+    /// Every strip goes where its window is, in front or behind, and looks like it.
+    fn in_order(&mut self) {
+        // SAFETY: Plain read.
+        self.front = unsafe { GetForegroundWindow() };
+        let mut turned = Vec::new();
+        for strip in &mut self.strips {
+            let front = strip.in_front();
+            if strip.chrome.on_focus_changed(front) {
+                strip.show_kept_look();
+                strip.retarget();
+                turned.push(strip.target);
+            }
+            strip.stack(false);
+        }
+        // A bar has other colours in front and behind, and some fade from one to the other.
+        for hwnd in turned {
+            self.later(hwnd, Task::Read, 100);
+            self.later(hwnd, Task::ReadLate, 450);
+        }
+    }
+
+    /// Another window is in front, and nothing told of it.
+    fn check_front(&mut self) {
+        // SAFETY: Plain read.
+        let front = unsafe { GetForegroundWindow() };
+        if front != self.front && !front.is_invalid() && !is_own_window(front) {
+            self.notice(Event::Front(front));
+        }
+    }
+
     /// The window was minimized, hidden, shown or restored.
     fn turned(&mut self, hwnd: HWND) {
         let Some(index) = self.index(hwnd) else {
             return;
         };
         let strip = &mut self.strips[index];
+        // Back on the screen, an app may take long to draw itself.
+        strip.stir(if strip.shown.is_some() { A_CHANGE } else { NEW_WINDOW });
         if strip.place() {
             self.came_back(index);
         }
@@ -1042,12 +1068,16 @@ impl Strips {
         let (ready, rest): (Vec<_>, Vec<_>) = self.due.drain(..).partition(|(at, ..)| *at <= now);
         self.due = rest;
         for (_, hwnd, task) in ready {
+            if matches!(task, Task::Order | Task::OrderLate) {
+                self.in_order();
+                continue;
+            }
             let Some(index) = self.index(hwnd) else {
                 continue;
             };
             match task {
                 Task::Read | Task::ReadLate => self.read(index),
-                Task::Order => self.strips[index].stack(false),
+                Task::Order | Task::OrderLate => {}
                 Task::Renew => self.strips[index].reflect(true),
                 Task::TakeBack => self.take_back(hwnd),
                 Task::Tip => self.show_tip(),

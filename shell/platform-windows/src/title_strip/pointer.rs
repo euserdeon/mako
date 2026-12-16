@@ -5,6 +5,7 @@ use std::sync::mpsc::SendError;
 use std::time::{Duration, Instant};
 
 use mako_chrome::{ChromeAction, TrafficLightKind};
+use shell_core::ScreenRect;
 use shell_core::tiling::{TileAction, compute_tile_rect};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -21,10 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCOMMAND,
 };
 
-use super::items::{self, Ask, Item, item_at};
+use super::items::{self, Ask, Dragged, Item, item_at};
 use super::paint;
 use super::probe::{drags, hit};
-use super::strip::{Opened, Part, Reach};
+use super::strip::{Aside, Opened, Part, Reach};
 use super::surface::{Kind, Pointer, Surface};
 use super::{Strips, Task, TitleStripAction, Word, id_of, window};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
@@ -54,6 +55,10 @@ pub(super) enum Held {
 
 impl Strips {
     pub(super) fn pointer(&mut self, pointer: Pointer) {
+        #[cfg(test)]
+        if !matches!(pointer.message, WM_MOUSELEAVE | WM_CAPTURECHANGED) {
+            POINTED.set(pointer.at);
+        }
         if let Held::Window { strip, last, snap } = self.held {
             self.drag(strip, last, snap, pointer.message);
             return;
@@ -236,7 +241,7 @@ impl Strips {
                 && reach == Reach::Automation
                 && (pointer.at.x - from.x).abs() + (pointer.at.y - from.y).abs() > DRAG_PX
             {
-                return self.give_drag(hwnd, from);
+                return self.drag_item(index, from, pointer.surface);
             }
             if reach == Reach::Messages {
                 forward(hwnd, pointer, app);
@@ -325,6 +330,23 @@ impl Strips {
     }
 
     // ---- Dragging the window ------------------------------------------------------------
+
+    /// The press on something of the app's went on as a drag.
+    fn drag_item(&mut self, index: usize, from: POINT, surface: HWND) {
+        let strip = &self.strips[index];
+        let hwnd = strip.target;
+        let (x, y) = (from.x - strip.frame.x - strip.shift, from.y - strip.frame.y);
+        match items::dragged(strip.items.as_deref(), strip.tabs, x, y) {
+            Dragged::Window => {
+                self.begin_drag(hwnd, surface);
+                if let Held::Window { last, .. } = &mut self.held {
+                    *last = from;
+                }
+            }
+            Dragged::Tab(tab) => self.give_drag(hwnd, from, tab),
+            Dragged::Nothing => self.held = Held::Nothing,
+        }
+    }
 
     fn begin_drag(&mut self, hwnd: HWND, surface: HWND) {
         // SAFETY: Our own window follows the press wherever it goes.
@@ -454,31 +476,36 @@ impl Strips {
 
     // ---- Giving the app the real pointer ------------------------------------------------
 
-    /// Moves the strip out of the way and the pointer to where the app has what is under it,
-    /// and the drag goes on as the app's own.
-    fn give_drag(&mut self, hwnd: HWND, from: POINT) {
+    /// Makes the press again on the tab where the app has it, and the drag goes on as the app's
+    /// own. The pointer stays where it is if that is on the tab too.
+    fn give_drag(&mut self, hwnd: HWND, from: POINT, tab: Option<ScreenRect>) {
         let Some(index) = self.index(hwnd) else {
             return;
         };
         self.held = Held::Nothing;
         self.light(None);
+        let strip = &mut self.strips[index];
+        let (left, shift) = (strip.frame.x, strip.shift);
+        let hold = tab.and_then(|tab| items::hold_of(tab, shift, from.x - left, strip.scale));
+        strip.stand(if hold.is_some() { Aside::Tabs } else { Aside::All });
         // The pointer of whoever runs the tests is theirs.
         if cfg!(test) {
-            println!("would move the pointer");
-            return;
+            println!("would move the pointer: {hold:?}");
+            return self.later(hwnd, Task::TakeBack, 1500);
         }
-        let shift = self.strips[index].shift;
         let now = cursor();
-        self.strips[index].aside = true;
-        self.strips[index].place();
+        let (press, then) = match hold {
+            Some(x) => (left + x, now.x),
+            None => (from.x - shift, now.x - shift),
+        };
         // SAFETY: The user's own press, made again where it belongs.
         unsafe {
             mouse(MOUSEEVENTF_LEFTUP);
-            let _ = SetCursorPos(from.x - shift, from.y);
+            let _ = SetCursorPos(press, from.y);
             std::thread::sleep(Duration::from_millis(15));
             mouse(MOUSEEVENTF_LEFTDOWN);
             std::thread::sleep(Duration::from_millis(15));
-            let _ = SetCursorPos(now.x - shift, now.y);
+            let _ = SetCursorPos(then, now.y);
         }
         self.later(hwnd, Task::TakeBack, 40);
     }
@@ -500,8 +527,7 @@ impl Strips {
         }
         let shift = self.strips[index].shift;
         let now = cursor();
-        self.strips[index].aside = true;
-        self.strips[index].place();
+        self.strips[index].stand(Aside::All);
         // SAFETY: The user's own click, made again where it belongs.
         unsafe {
             let _ = SetCursorPos(at.x - shift, at.y);
@@ -522,8 +548,7 @@ impl Strips {
         let Some(index) = self.index(hwnd) else {
             return;
         };
-        self.strips[index].aside = false;
-        if self.strips[index].place() {
+        if self.strips[index].stand(Aside::No) {
             self.came_back(index);
         }
         self.look_again(hwnd);
@@ -630,10 +655,20 @@ pub(super) fn toggle_zoom(hwnd: HWND) {
     post(hwnd, WM_SYSCOMMAND, command as usize, 0);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests drag with messages, and leave the real pointer alone.
+    static POINTED: std::cell::Cell<POINT> = std::cell::Cell::default();
+}
+
 fn cursor() -> POINT {
     let mut at = POINT::default();
     // SAFETY: Plain read.
     let _ = unsafe { GetCursorPos(&mut at) };
+    #[cfg(test)]
+    {
+        at = POINTED.get();
+    }
     at
 }
 
