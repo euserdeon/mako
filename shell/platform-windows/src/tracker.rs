@@ -109,13 +109,21 @@ const IGNORED_CLASS_NAMES: &[&str] = &[
     "MakoGlassMenu",
     "MakoDwmCaptureHost",
     "#32768",
-    "#32770",
     "DropDown",
     "SysShadow",
     "tooltips_class32",
     "MSCTFIME UI",
     "IME",
 ];
+
+/// The class of Windows' own dialogs.
+const DIALOG_CLASS: &str = "#32770";
+
+/// Whether a window with an owner is only a part of it. An owner that does not show leaves its
+/// window to stand for the app, but not its dialogs, which the Windows taskbar does not list either.
+fn is_held_by_owner(class_name: &str, owner_visible: bool) -> bool {
+    owner_visible || class_name == DIALOG_CLASS
+}
 
 /// Pure eligibility predicate used before expensive DWM / `OpenProcess` calls.
 /// Preserves the `WS_EX_APPWINDOW` override from `shell-core/src/policy.rs:90-95`.
@@ -1359,9 +1367,10 @@ fn inspect_window_cached(
     let cls_len = unsafe { GetClassNameW(hwnd, &mut class_buf) }.max(0) as usize;
     let class_name = String::from_utf16_lossy(&class_buf[..cls_len]);
 
-    // Only treat a window as "owned" when its owner is actually visible.
-    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }
-        .is_ok_and(|owner| !owner.is_invalid() && unsafe { IsWindowVisible(owner) }.as_bool());
+    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| {
+        !owner.is_invalid()
+            && is_held_by_owner(&class_name, unsafe { IsWindowVisible(owner) }.as_bool())
+    });
 
     if should_skip_before_expensive_queries(
         &class_name,
@@ -1696,6 +1705,33 @@ mod tests {
         assert!(!should_skip_before_expensive_queries(
             "Notepad", false, false, false, false, false
         ));
+    }
+
+    #[test]
+    fn a_dialog_of_its_own_is_an_app_and_one_of_another_window_is_not() {
+        let skipped = |app_window, tool_window, owned| {
+            should_skip_before_expensive_queries(
+                DIALOG_CLASS,
+                app_window,
+                tool_window,
+                false,
+                false,
+                owned,
+            )
+        };
+        // The main window of an installer is often a plain dialog.
+        assert!(!skipped(false, false, false));
+        assert!(!skipped(true, false, true), "asks for a button of its own");
+        assert!(skipped(false, false, true));
+        assert!(skipped(false, true, false));
+    }
+
+    #[test]
+    fn a_hidden_owner_holds_back_only_dialogs() {
+        assert!(is_held_by_owner("AnyApp", true));
+        assert!(!is_held_by_owner("AnyApp", false));
+        assert!(is_held_by_owner(DIALOG_CLASS, true));
+        assert!(is_held_by_owner(DIALOG_CLASS, false));
     }
 
     #[test]

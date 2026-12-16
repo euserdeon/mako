@@ -20,7 +20,9 @@ use crate::menu_bar::MenuBarConfig;
 use crate::policy::should_show_in_dock;
 use crate::stack::{PinnedStack, StackDisplayAs, StackSortBy, StackViewMode};
 use crate::theme::DockThemeMode;
-use crate::window::{WindowId, WindowInfo, display_name_from_exe, normalize_app_id};
+use crate::window::{
+    WindowId, WindowInfo, display_name_from_exe, normalize_app_id, runs_from_temp,
+};
 
 /// A user-pinned application entry persisted in `dock.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1078,6 +1080,7 @@ impl DockModel {
             if !prev.pinned
                 && prev.is_running()
                 && !prev.exec.trim().is_empty()
+                && !runs_from_temp(&prev.exec)
                 && !grouped.contains_key(&prev.app_id)
                 && !self
                     .pinned
@@ -2229,6 +2232,19 @@ mod tests {
         assert_eq!(recents, vec!["delta", "gamma", "beta"]);
         assert_eq!(model.items().iter().filter(|i| i.is_recent).count(), 3);
         assert!(model.has_separator());
+
+        // An installer unpacked to the temporary folder is in the Dock while it is open, and is
+        // not remembered: its file goes with it.
+        let mut setup = win(5, "setup.tmp", r"C:\Users\me\Temp\is-1.tmp\setup.tmp", "Setup");
+        setup.class_name = "#32770".to_string();
+        setup.is_app_window = false;
+        model.sync_windows(&[setup], 1);
+        let item = &model.items()[model.index_of("setup.tmp").unwrap()];
+        assert!(item.is_running() && !item.is_recent);
+        assert_eq!(item.display_name, "Setup");
+        model.sync_windows(&[], 1);
+        assert!(model.index_of("setup.tmp").is_none());
+        assert_eq!(model.recent_apps().len(), 3);
 
         // Toggling show_recents off hides them without wiping the remembered list.
         assert!(model.set_show_recents(false, &[], 1));

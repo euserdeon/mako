@@ -16,7 +16,6 @@ const IGNORED_CLASS_NAMES: &[&str] = &[
     // Classic Win32 & Windows 11 XAML context menus, flyouts, dropdowns, and tooltips:
     "#32768",
     "#32769",
-    "#32770",
     "Xaml_WindowedPopupClass",
     "Microsoft.UI.Content.PopupWindowSiteBridge",
     "Windows.UI.Input.InputSite.WindowClass",
@@ -52,7 +51,8 @@ const IGNORED_APP_IDS: &[&str] = &[
 ///
 /// Mirrors Windows taskbar eligibility rules while excluding cloaked UWP/VirtualDesktop
 /// windows, toolbars, context menus (`#32768`, `Xaml_WindowedPopupClass`), shell overlays,
-/// bare popups, owned dialogs, and the shell process itself.
+/// bare popups, owned dialogs, and the shell process itself. A dialog (`#32770`) with no owner
+/// is an app's window like any other: the main window of many installers is one.
 pub fn should_show_in_dock(win: &WindowInfo, shell_pid: u32) -> bool {
     if win.pid == shell_pid {
         return false;
@@ -157,6 +157,35 @@ mod tests {
             (
                 "classic Win32 right-click menu #32768 excluded",
                 |w| w.class_name = "#32768".to_string(),
+                false,
+            ),
+            (
+                "dialog of its own, as an installer's, included",
+                |w| w.class_name = "#32770".to_string(),
+                true,
+            ),
+            (
+                "dialog of another window excluded",
+                |w| {
+                    w.class_name = "#32770".to_string();
+                    w.has_owner = true;
+                },
+                false,
+            ),
+            (
+                "dialog drawn as a palette excluded",
+                |w| {
+                    w.class_name = "#32770".to_string();
+                    w.is_tool_window = true;
+                },
+                false,
+            ),
+            (
+                "Explorer's own dialogs excluded",
+                |w| {
+                    w.class_name = "#32770".to_string();
+                    w.app_id = "explorer".to_string();
+                },
                 false,
             ),
             (
