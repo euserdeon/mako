@@ -53,7 +53,7 @@ use windows::core::BOOL;
 pub(crate) use self::dress::dress;
 use self::items::{Answer, Ask, Item};
 use self::pointer::Held;
-use self::probe::{Com, Look, Probe, Shown, caret_top, look};
+use self::probe::{wait_for, Com, Look, Probe, Shown, caret_top, look};
 use self::read::Reading;
 use self::strip::{Aside, A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
 use self::surface::{Seen, Surface, take_seen};
@@ -97,7 +97,8 @@ pub struct TitleStripLook {
 
 enum Word {
     Apply(WindowButtonsPreferences, TitleStripLook),
-    Looked(isize, Look),
+    /// And whether the app was busy before it could be looked at; with no look, it still is.
+    Looked(isize, Option<(Look, bool)>),
     /// The picture of the window is over it: it may be maximized or restored.
     ZoomNow(isize),
     /// Whether the app's text cursor is in its bar.
@@ -362,6 +363,8 @@ struct Strips {
     history: TileHistory,
     lights: TrafficLightRasterCache,
     known: Vec<Known>,
+    /// Apps whose bar is left as it is, with the class of the window.
+    alone: Vec<(AppExe, String)>,
     /// To the thread that asks apps where their text cursor is, once one was asked.
     carets: Option<Sender<CaretOf>>,
     /// To the thread that asks them what is in their bar, and where the last press was.
@@ -398,6 +401,7 @@ impl Strips {
             history: TileHistory::default(),
             lights: TrafficLightRasterCache::new(),
             known: Vec::new(),
+            alone: Vec::new(),
             carets: None,
             asks: None,
             pressed_at: POINT::default(),
@@ -558,6 +562,21 @@ impl Strips {
         strip.stack(true);
     }
 
+    fn leave_alone(&mut self, index: usize) {
+        if !self.is_left_alone(index)
+            && let Some(app) = app_of(self.strips[index].target)
+        {
+            self.alone.push((app, class_name(self.strips[index].target)));
+        }
+    }
+
+    /// Whether the bar of the last window like this one was the app's own to keep.
+    fn is_left_alone(&self, index: usize) -> bool {
+        let hwnd = self.strips[index].target;
+        let (app, class) = (app_of(hwnd), class_name(hwnd));
+        self.alone.iter().any(|(of, name)| Some(*of) == app && *name == class)
+    }
+
     fn remember(&mut self, index: usize) {
         let strip = &self.strips[index];
         let (Some(shown), Some(app)) = (&strip.shown, app_of(strip.target)) else {
@@ -572,6 +591,8 @@ impl Strips {
             standard: shown.standard,
             looks: strip.looks.clone(),
         };
+        self.alone
+            .retain(|(app, class)| (*app, class) != (known.app, &known.class));
         self.known.retain(|other| {
             (other.app, &other.class, other.style) != (known.app, &known.class, known.style)
         });
@@ -580,9 +601,7 @@ impl Strips {
     }
 
     fn forget(&mut self, hwnd: HWND) {
-        if self.lit.as_ref().is_some_and(|(of, _)| *of == hwnd) {
-            self.light(None);
-        }
+        self.unlight(hwnd);
         if let Some(index) = self.index(hwnd) {
             self.strips.remove(index);
             self.history.forget(id_of(hwnd));
@@ -613,7 +632,20 @@ impl Strips {
                     self.look_around();
                 }
             }
-            Word::Looked(raw, look) => self.looked(window(raw), look),
+            Word::Looked(raw, Some((look, busy))) => {
+                if let Some(index) = self.index(window(raw)).filter(|_| busy) {
+                    // It is only starting: what it shows now may not be all of it.
+                    let strip = &mut self.strips[index];
+                    strip.tries = 0;
+                    strip.stir(if strip.shown.is_some() { A_CHANGE } else { NEW_WINDOW });
+                }
+                self.looked(window(raw), look);
+            }
+            Word::Looked(raw, None) => {
+                if let Some(index) = self.index(window(raw)) {
+                    self.strips[index].reading = false;
+                }
+            }
             Word::ZoomNow(raw) => {
                 // It is there again as soon as the window has its new place, under the picture;
                 // until then it would be left where the window no longer is.
@@ -664,6 +696,8 @@ impl Strips {
 
     /// After something that may have changed the bar.
     fn look_again(&mut self, hwnd: HWND) {
+        // What was pressed may have moved everything in the bar.
+        self.unlight(hwnd);
         if let Some(index) = self.index(hwnd) {
             self.strips[index].items = None;
             self.strips[index].stir(A_CHANGE);
@@ -693,7 +727,9 @@ impl Strips {
         let spawned = std::thread::Builder::new()
             .name("mako-title-read".into())
             .spawn(move || {
-                line.say(Word::Looked(raw, look(window(raw), shift, scale, shown)));
+                let seen = wait_for(window(raw))
+                    .map(|busy| (look(window(raw), shift, scale, shown), busy));
+                line.say(Word::Looked(raw, seen));
             });
         if spawned.is_err() {
             self.strips[index].reading = false;
@@ -735,6 +771,8 @@ impl Strips {
             Look::Bar(probe) => Some(*probe),
             Look::Nothing => None,
             Look::Own => {
+                self.leave_alone(index);
+                let strip = &mut self.strips[index];
                 strip.pending = None;
                 strip.shown = None;
                 strip.over = None;
@@ -762,6 +800,11 @@ impl Strips {
             }
             return;
         };
+        // The last one of this app had its own after all, once it was drawn: no lights that go again.
+        if strip.shown.is_none() && !strip.settled() && self.is_left_alone(index) {
+            return;
+        }
+        let strip = &mut self.strips[index];
         let like = |other: &Option<Probe>| {
             other
                 .as_ref()
@@ -787,6 +830,7 @@ impl Strips {
         } else if sure || like(&strip.pending) {
             strip.adopt(probe);
             strip.stack(true);
+            self.unlight(hwnd);
             self.later(hwnd, Task::Renew, 260);
         } else {
             strip.pending = Some(probe);
@@ -948,8 +992,8 @@ impl Strips {
         if strip.place() {
             self.came_back(index);
         }
-        if self.strips[index].hidden && self.lit.as_ref().is_some_and(|(of, _)| *of == hwnd) {
-            self.light(None);
+        if self.strips[index].hidden {
+            self.unlight(hwnd);
         }
         self.later(hwnd, Task::Read, 80);
     }
@@ -987,6 +1031,9 @@ impl Strips {
             strip.stack(false);
         }
         let now = self.strips[index].frame;
+        if before != now {
+            self.unlight(hwnd);
+        }
         if (before.width, before.height) != (now.width, now.height) {
             self.later(hwnd, Task::Read, 40);
             self.later(hwnd, Task::ReadLate, 900);

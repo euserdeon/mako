@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GA_ROOTOWNER, GW_HWNDFIRST,
     GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindow,
-    GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsIconic, IsWindowArranged, IsWindowVisible,
+    GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowArranged, IsWindowVisible,
     IsZoomed, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::items::Item;
 use super::dress::{self, Dress};
 use super::paint::{self, Outline, ROOM};
-use super::probe::Probe;
+use super::probe::{Probe, answers};
 use super::read::{Reading, Room};
 use super::surface::{Kind, Mirror, Surface};
 use crate::dpi::monitor_metrics_at;
@@ -45,7 +45,7 @@ pub(super) enum Reach {
 }
 
 impl Reach {
-    fn of(class: &str) -> Self {
+    pub fn of(class: &str) -> Self {
         let takes = ["Chrome_WidgetWin", "Mozilla"];
         if takes.iter().any(|known| class.starts_with(known)) {
             Self::Messages
@@ -721,8 +721,8 @@ impl Strip {
     /// the window under the strip.
     fn settle_from_below(&self) -> bool {
         let layers = self.layers();
-        // SAFETY: Plain read: one that does not answer would hold this thread up.
-        if unsafe { IsHungAppWindow(self.target) }.as_bool()
+        // One that does not answer would hold this thread up.
+        if !answers(self.target)
             || !Self::follow_each_other(self.target, layers)
         {
             return false;

@@ -223,6 +223,10 @@ impl Surface {
 
     /// Tells when the pointer goes away.
     pub fn watch_leave(&self) {
+        // Tests point with messages: the pointer itself is elsewhere, and would leave at once.
+        if cfg!(test) {
+            return;
+        }
         let mut event = TRACKMOUSEEVENT {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE,

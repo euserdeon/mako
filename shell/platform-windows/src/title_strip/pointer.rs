@@ -349,6 +349,7 @@ impl Strips {
     }
 
     fn begin_drag(&mut self, hwnd: HWND, surface: HWND) {
+        self.light(None);
         // SAFETY: Our own window follows the press wherever it goes.
         unsafe { SetCapture(surface) };
         self.displays = all_monitors_metrics();
@@ -560,6 +561,12 @@ impl Strips {
         let strip = &mut self.strips[index];
         let hwnd = strip.target;
         let Some(items) = &strip.items else {
+            // Until it is known again what is there, only what the pointer is still on stays lit.
+            let still = |(of, item): &(HWND, Item)| *of == hwnd && item.rect.contains(x, y);
+            if !self.lit.as_ref().is_some_and(still) {
+                self.light(None);
+            }
+            let strip = &mut self.strips[index];
             if strip.listing || !strip.at_rest() {
                 return;
             }
@@ -575,6 +582,13 @@ impl Strips {
         };
         let item = item_at(items, x, y).cloned();
         self.light(item.map(|item| (hwnd, item)));
+    }
+
+    /// Nothing of a window is lit any more: it moved, or what is in its bar did.
+    pub(super) fn unlight(&mut self, hwnd: HWND) {
+        if self.lit.as_ref().is_some_and(|(of, _)| *of == hwnd) {
+            self.light(None);
+        }
     }
 
     /// Lights up what the pointer is on: the app cannot, as for it the pointer is elsewhere.

@@ -3,8 +3,12 @@
 //! It waits for the app, so it runs on a thread of its own: an app that hangs holds up that
 //! thread and nothing else.
 
+use std::time::{Duration, Instant};
+
 use shell_core::ScreenRect;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
@@ -12,18 +16,21 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetWindowLongW, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsHungAppWindow, OBJID_CARET,
+    GWL_STYLE, GetWindowLongW, HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMENU, HTMINBUTTON, HTTOP, IsHungAppWindow, OBJID_CARET,
     SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    SMTO_BLOCK, SendMessageTimeoutW, WM_NCHITTEST, WM_NULL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 use windows::core::Interface;
 
 use super::read::{Picture, Reading, Room, Told, across, has_own_lights, left_ink, read};
 use crate::gdi_dib::DibSurface;
-use crate::window_query::{frame_rect, window_rect};
+use super::strip::Reach;
+use crate::window_query::{alive, class_name, frame_rect, window_rect};
 
 /// How long one answer is waited for.
 const ANSWER_MS: u32 = 120;
+/// How long an app may be busy, as it starts or works on something, and still be waited for.
+const BUSY_FOR: Duration = Duration::from_secs(120);
 /// Draws what the window composes on the GPU too (`PW_RENDERFULLCONTENT`).
 const FULL_CONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
@@ -236,6 +243,53 @@ fn told(hwnd: HWND, window: ScreenRect, frame: ScreenRect, scale: f32) -> Option
     })
 }
 
+/// Whether an app takes messages right now.
+pub(super) fn answers(hwnd: HWND) -> bool {
+    let mut answer = 0usize;
+    let (nothing, flags) = ((WPARAM(0), LPARAM(0)), SMTO_ABORTIFHUNG | SMTO_BLOCK);
+    // SAFETY: A bounded question with no pointers but the answer's.
+    let sent = unsafe {
+        SendMessageTimeoutW(hwnd, WM_NULL, nothing.0, nothing.1, flags, 60, Some(&mut answer))
+    };
+    sent.0 != 0
+}
+
+/// Waits for an app that is busy, as one that is starting is, until it answers again. `None` when it
+/// does not for long, or is gone; otherwise whether there was anything to wait for.
+pub(super) fn wait_for(hwnd: HWND) -> Option<bool> {
+    let until = Instant::now() + BUSY_FOR;
+    for turn in 0.. {
+        let mut answer = 0usize;
+        let timeout = if turn == 0 { ANSWER_MS } else { 1000 };
+        // SAFETY: A bounded question with no pointers but the answer's. It is waited for also when
+        // Windows takes the app for hung, in a thread with nothing else to do.
+        let sent = unsafe {
+            let (message, flags) = (WM_NULL, SMTO_BLOCK);
+            SendMessageTimeoutW(hwnd, message, WPARAM(0), LPARAM(0), flags, timeout, Some(&mut answer))
+        };
+        if sent.0 != 0 {
+            return Some(turn > 0);
+        }
+        // SAFETY: Reads why.
+        let refused = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        if refused || !alive(hwnd) || Instant::now() > until {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether the app has a menu of its own drawn in its bar, as far as `to`. It opens under the real
+/// pointer and follows it from one name to the next, where the app has them: moved, it would be
+/// another name that the pointer is on.
+fn has_menu(hwnd: HWND, frame: ScreenRect, row: i32, to: i32, scale: f32) -> bool {
+    let step = (14.0 * scale).round().max(1.0) as usize;
+    (0..to)
+        .step_by(step)
+        .map_while(|x| hit(hwnd, frame.x + x, row))
+        .any(|what| what == HTMENU)
+}
+
 /// Looks at the bar of `hwnd`. What is `shown` of it now is kept if it still fits.
 pub(super) fn look(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Look {
     look_at(hwnd, shift, scale, shown).unwrap_or(Look::Nothing)
@@ -263,6 +317,12 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         + told
             .buttons
             .map_or((16.0 * scale) as i32, |(_, bottom)| bottom / 2);
+    if !told.standard && Reach::of(&class_name(hwnd)) == Reach::Automation {
+        let to = told.buttons.map_or(frame.width, |(left, _)| left);
+        if has_menu(hwnd, frame, row, to.min((520.0 * scale) as i32), scale) {
+            return Some(Look::Own);
+        }
+    }
     let dragged = |x: i32| {
         if told.standard {
             return Some(true);

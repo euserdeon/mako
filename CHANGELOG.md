@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
   - The bar ends where the panels below it begin, also when those start a little way in, as in Antigravity.
   - The lights and what covers the window's own buttons no longer reach over the content of a maximized window with a standard bar, such as Roblox's.
   - The lights of the app before no longer stay over the next one when Windows is late to tell which is in front, as with one brought back from being minimized.
+  - The highlight of what the pointer is on goes away when the window is dragged or what was pressed moves the bar, instead of staying behind in the air.
+  - An app with a menu in its title bar that only follows the real pointer, such as VEGAS Pro, keeps its own buttons: with its bar moved, a press on one name of the menu opened another.
+  - An app that is busy as it opens is waited for, and one that stops answering for a while keeps its lights.
   - Maximizing and restoring from the green light is animated with the lights on, and shows the app only once it has drawn itself at its new size.
   - The lights of an app that went behind one that runs as administrator go behind it too, instead of staying over it; and a window that is always on top keeps its lights when it is maximized.
 - **Mako as administrator:** *Settings → General → Run Mako as administrator* (off by default) lets it reach the windows of apps that run as one: their bars, their place and their traffic lights. Windows asks for consent each time Mako starts. What is opened from the Dock and the launcher still runs as you, not as administrator, and so do Finder, Settings and the desktop. Windows lets no files be dragged to the Dock meanwhile.
