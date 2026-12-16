@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use shell_core::{MonitorMetrics, ScreenRect, WallpaperFit};
@@ -123,6 +124,7 @@ pub(crate) struct WallpaperSpec {
     pub(crate) fingerprint: WallpaperFingerprint,
 }
 
+#[derive(Clone)]
 pub(crate) struct DecodedWallpaper {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -1034,6 +1036,39 @@ fn render_source_with_plan(
     }
 }
 
+impl WallpaperFingerprint {
+    /// What its pixels depend on: displays of one size show the same part of the picture, unless
+    /// it goes on from one display to the next.
+    fn picture(&self) -> Self {
+        let mut picture = self.clone();
+        if !matches!(self.position, WallpaperPosition::Span | WallpaperPosition::Tile) {
+            (picture.bounds.x, picture.bounds.y) = (0, 0);
+            picture.virtual_screen = ScreenRect { x: 0, y: 0, width: 0, height: 0 };
+        }
+        picture
+    }
+}
+
+/// The last picture decoded and what it is of.
+static LAST_PICTURE: Mutex<Option<(WallpaperFingerprint, DecodedWallpaper)>> = Mutex::new(None);
+
+/// The glass, the animations and the bar of every display want the same picture as Mako starts. A
+/// large one takes seconds and hundreds of megabytes: one decodes it, the others wait for it.
+fn decode_once(spec: &WallpaperSpec, bg_bgra: u32) -> Result<DecodedWallpaper, WallpaperDecodeError> {
+    let wanted = spec.fingerprint.picture();
+    let mut last = LAST_PICTURE.lock().unwrap_or_else(PoisonError::into_inner);
+    // Without its date and size a file may have changed under the same name.
+    if wanted.file_meta.is_some()
+        && let Some((of, picture)) = last.as_ref()
+        && *of == wanted
+    {
+        return Ok(picture.clone());
+    }
+    let picture = decode_image_file_bgra(&spec.fingerprint.path, spec, bg_bgra)?;
+    *last = Some((wanted, picture.clone()));
+    Ok(picture)
+}
+
 /// Decodes the wallpaper for `spec` into opaque `BGRA` pixels (`1x1` for Solid Color or full monitor).
 ///
 /// - Case 1 (`path == ""`): returns a `1x1` Solid Color texture immediately (never reads `TranscodedWallpaper`).
@@ -1053,7 +1088,7 @@ pub(crate) fn decode_monitor_wallpaper_bgra(
         });
     }
 
-    match decode_image_file_bgra(&spec.fingerprint.path, spec, bg_bgra) {
+    match decode_once(spec, bg_bgra) {
         Ok(img) => Ok(img),
         Err(WallpaperDecodeError::TransientIo(msg)) => Err(WallpaperDecodeError::TransientIo(msg)),
         Err(WallpaperDecodeError::Permanent(err)) => {
@@ -1273,6 +1308,22 @@ pub fn apply_wallpaper_fit(fit: WallpaperFit) -> Result<(), PortError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_of_one_size_share_a_picture_unless_it_goes_across_them() {
+        let of = |x: i32, position| WallpaperFingerprint {
+            bounds: ScreenRect { x, y: 0, width: 1920, height: 1080 },
+            path: "a.jpg".into(),
+            file_meta: Some((1, 2)),
+            position,
+            bg_colorref: 0,
+            virtual_screen: ScreenRect { x: -1920, y: 0, width: 3840, height: 1080 },
+        };
+        assert_eq!(of(0, WallpaperPosition::Fill).picture(), of(-1920, WallpaperPosition::Fill).picture());
+        assert_ne!(of(0, WallpaperPosition::Fill).picture(), of(0, WallpaperPosition::Fit).picture());
+        assert_ne!(of(0, WallpaperPosition::Span).picture(), of(-1920, WallpaperPosition::Span).picture());
+        assert_ne!(of(0, WallpaperPosition::Tile).picture(), of(-1920, WallpaperPosition::Tile).picture());
+    }
 
     #[test]
     fn colorref_converts_bgr_to_opaque_bgra() {
