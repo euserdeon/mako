@@ -113,6 +113,7 @@ pub mod taskbar;
 #[cfg(windows)]
 pub mod tiling;
 
+#[cfg(windows)]
 mod title_strip;
 #[cfg(all(test, windows))]
 mod finder_snapshot;
@@ -140,6 +141,7 @@ mod z_order;
 #[cfg(windows)]
 pub use alerts::{AlertLook, AlertService};
 
+#[cfg(windows)]
 pub use title_strip::{zoom_now, TitleStripAction, TitleStripLook, TitleStripService};
 #[cfg(windows)]
 pub use app_kit::wallpaper::WallpaperProbe;
