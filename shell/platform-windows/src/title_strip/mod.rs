@@ -15,6 +15,7 @@
 //! runs on threads of its own, so an app that hangs holds up neither Mako nor other apps. With
 //! nothing moving the thread sleeps.
 
+mod along;
 mod dress;
 mod items;
 mod known;
@@ -717,7 +718,7 @@ impl Strips {
         // SAFETY: Plain reads.
         let away =
             unsafe { IsIconic(strip.target).as_bool() || !IsWindowVisible(strip.target).as_bool() };
-        if strip.reading || strip.aside != Aside::No || away {
+        if strip.reading || strip.aside != Aside::No || strip.menu.is_some() || away {
             return;
         }
         strip.reading = true;

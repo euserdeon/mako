@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 
+use super::along::Along;
 use super::items::Item;
 use super::dress::{self, Dress};
 use super::paint::{self, Outline, ROOM};
@@ -124,6 +125,8 @@ pub(super) struct Strip {
     pub aside: Aside,
     /// Out of the way for a menu of the app's, until it closes; it may be about to open until then.
     pub menu: Option<Instant>,
+    /// Takes the pointer to where the app has what it is on, while that menu is open.
+    pub along: Option<Along>,
     /// How many tabs there were when last counted.
     pub tabs: usize,
     pub hidden: bool,
@@ -149,7 +152,7 @@ pub(super) struct Strip {
     mirror: Option<Mirror>,
 }
 
-fn metrics(frame: ScreenRect) -> MonitorMetrics {
+pub(super) fn metrics(frame: ScreenRect) -> MonitorMetrics {
     monitor_metrics_at(frame)
 }
 
@@ -188,6 +191,7 @@ impl Strip {
             listing: false,
             aside: Aside::No,
             menu: None,
+            along: None,
             tabs: 0,
             hidden: true,
             stuck: false,

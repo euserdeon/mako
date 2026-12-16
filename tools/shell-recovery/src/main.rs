@@ -38,8 +38,8 @@ fn main() {
     use windows::Win32::UI::Shell::{ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
     use windows::Win32::UI::WindowsAndMessaging::{
         ANIMATIONINFO, FindWindowExW, FindWindowW, GetWindowRect, HWND_MESSAGE, PostMessageW,
-        SPI_SETANIMATION, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, SW_SHOWNA,
-        ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,
+        SPI_SETANIMATION, SPI_SETCURSORS, SPI_SETDROPSHADOW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_SHOW, SW_SHOWNA,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, ShowWindowAsync, SystemParametersInfoW, WM_CLOSE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -167,6 +167,19 @@ fn main() {
                 SPIF_SENDCHANGE,
             )
         };
+    }
+
+    /// Mako Shell draws the arrow aside while it shows a menu of another app's title bar.
+    fn restore_pointers() {
+        // SAFETY: Reads the pointers again from the user's settings.
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETCURSORS,
+                0,
+                None,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
     }
 
     /// Turns Windows' window shadows back on for this session (Mako Shell turns them off).
@@ -313,6 +326,7 @@ fn main() {
                 WaitForSingleObject(proc_h.0, INFINITE);
             }
         }
+        restore_pointers();
         if let Some(state) = taskbar_state {
             restore_taskbar_state(state);
         }

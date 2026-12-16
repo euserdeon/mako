@@ -17,15 +17,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HTMENU, HTSYSMENU, HWND_TOPMOST, IsZoomed, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos,
+    SC_MINIMIZE, SC_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursorPos,
     SetForegroundWindow, SetWindowPos, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND,
 };
 
+use super::along::Along;
 use super::items::{self, Ask, Dragged, Item, item_at};
 use super::paint;
 use super::probe::{drags, hangs_from_bar, hit, in_menu};
-use super::strip::{Aside, Opened, Part, Reach, Strip};
+use super::strip::{Aside, Opened, Part, Reach, Strip, metrics};
 use super::surface::{Kind, Pointer, Surface};
 use super::{Strips, Task, TitleStripAction, Word, id_of, window};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
@@ -551,9 +552,10 @@ impl Strips {
         self.later(hwnd, Task::TakeBack, 60);
     }
 
-    /// Opens a menu of the app's bar, pressed at `at`, where the app has its name. The bar goes back
-    /// there for as long as it is open, and the pointer with it: it stays on the same name, and
-    /// goes to the ones beside it as it would.
+    /// Opens a menu of the app's bar, pressed at `at`, where the app has its name. It is put under
+    /// the name as that is shown, and the pointer is where the app has it, as far as the app can
+    /// tell. Where that cannot be, the bar goes back to where the app has it for as long as the
+    /// menu is open, and the pointer with it.
     fn open_menu(&mut self, index: usize, at: POINT) {
         let hwnd = self.strips[index].target;
         self.held = Held::Nothing;
@@ -578,18 +580,36 @@ impl Strips {
                     hangs_from_bar(rect, strip.frame, height, strip.scale)
                 })
         };
-        if let Some(index) = self.strips.iter().position(of_bar) {
+        let Some(index) = self.strips.iter().position(of_bar) else {
+            return;
+        };
+        if self.strips[index].menu.is_none() {
             self.stand_for_menu(index);
+        }
+        if let Some(rect) = rect.filter(|_| self.strips[index].along.is_some()) {
+            let strip = &self.strips[index];
+            let most = metrics(strip.frame).screen_rect.right() - rect.width;
+            let x = (rect.x + strip.shift).min(most.max(rect.x));
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            // SAFETY: A menu that is up for a moment; only its place changes.
+            let _ = unsafe { SetWindowPos(menu, None, x, rect.y, 0, 0, flags) };
         }
     }
 
     fn stand_for_menu(&mut self, index: usize) {
         self.light(None);
-        self.take_pointer_along(index, -self.strips[index].shift);
         let strip = &mut self.strips[index];
-        strip.menu = Some(Instant::now() + MENU_OPENS);
-        strip.stand(Aside::Menu);
         let hwnd = strip.target;
+        strip.menu = Some(Instant::now() + MENU_OPENS);
+        // The arrow would be drawn in another size on a display that is scaled.
+        let bar = strip.piece().filter(|_| (strip.scale - 1.0).abs() < 0.01);
+        // Its menus reach a few pixels into the bar.
+        let bar = bar.map(|bar| ScreenRect::new(bar.x, bar.y, bar.width, bar.height - 5));
+        strip.along = bar.and_then(|bar| Along::start(bar, strip.shift));
+        if strip.along.is_none() {
+            self.take_pointer_along(index, -self.strips[index].shift);
+            self.strips[index].stand(Aside::Menu);
+        }
         self.later(hwnd, Task::TakeBack, 40);
     }
 
@@ -629,6 +649,9 @@ impl Strips {
                 return self.later(hwnd, Task::TakeBack, 40);
             }
             self.strips[index].menu = None;
+            if self.strips[index].along.take().is_some() {
+                return self.look_again(hwnd);
+            }
             self.take_pointer_along(index, self.strips[index].shift);
         }
         if self.strips[index].stand(Aside::No) {
