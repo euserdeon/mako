@@ -4284,10 +4284,17 @@ mod windows_app {
                             .iter()
                             .map(|b| (b.monitor.hmon_raw, b.monitor.metrics.screen_rect, b.rect))
                             .collect();
-                        if self
-                            .window_settle
-                            .on_window_released(hwnd_raw, &bars, self.shell_pid)
-                        {
+                        let monitors: Vec<ScreenRect> = self
+                            .monitors
+                            .iter()
+                            .map(|m| m.metrics.screen_rect)
+                            .collect();
+                        if self.window_settle.on_window_released(
+                            hwnd_raw,
+                            &bars,
+                            &monitors,
+                            self.shell_pid,
+                        ) {
                             self.wake_bar_animation(window);
                         }
                     }

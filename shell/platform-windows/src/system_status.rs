@@ -101,11 +101,11 @@ use windows::Win32::UI::Shell::{
     KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    WS_CAPTION, WS_THICKFRAME,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 use windows::core::{BOOL, GUID, Interface, PCWSTR, w};
 
@@ -2149,6 +2149,146 @@ pub fn snap_window_id(id: WindowId, mode: WindowSnapMode) {
 // silky 120 Hz cubic ease-out slide down to flush below the top menu bar on release)
 // ---------------------------------------------------------------------------
 
+const TOP_SETTLE_IGNORED_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "MakoDesktopWindow",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "EdgeUiInputTopWndClass",
+    "ApplicationManager_ImmersiveShellWindow",
+    "ApplicationManager_DesktopShellWindow",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "XamlExplorerHostIslandWindow",
+    "#32768",
+    "DropDown",
+    "SysShadow",
+    "tooltips_class32",
+    "MSCTFIME UI",
+    "IME",
+];
+
+#[derive(Clone, Copy, Debug)]
+struct TopSettleWindowProps<'a> {
+    pid: u32,
+    shell_pid: u32,
+    class_name: &'a str,
+    style: u32,
+    ex_style: u32,
+    has_owner: bool,
+    is_cloaked: bool,
+    win_rect: ScreenRect,
+    ext_rect: ScreenRect,
+    screen_rect: ScreenRect,
+    from_user_drag: bool,
+}
+
+fn is_top_settle_eligible(p: TopSettleWindowProps<'_>) -> bool {
+    if p.pid == 0 || p.pid == p.shell_pid || p.is_cloaked {
+        return false;
+    }
+    if (p.style & WS_CHILD.0) != 0 {
+        return false;
+    }
+    if TOP_SETTLE_IGNORED_CLASSES
+        .iter()
+        .any(|cls| p.class_name.eq_ignore_ascii_case(cls))
+    {
+        return false;
+    }
+    if p.win_rect.width < 120 || p.win_rect.height < 80 {
+        return false;
+    }
+    // Never touch fullscreen windows (games, fullscreen video, F11 browsers).
+    let covers_screen = p.ext_rect.x <= p.screen_rect.x + 2
+        && p.ext_rect.y <= p.screen_rect.y + 2
+        && p.ext_rect.right() >= p.screen_rect.right() - 2
+        && p.ext_rect.bottom() >= p.screen_rect.bottom() - 2;
+    if covers_screen {
+        return false;
+    }
+    if !p.from_user_drag {
+        let lower_cls = p.class_name.to_ascii_lowercase();
+        if lower_cls.contains("popup")
+            || lower_cls.contains("tooltip")
+            || lower_cls.contains("menu")
+        {
+            return false;
+        }
+        let is_app = (p.ex_style & WS_EX_APPWINDOW.0) != 0;
+        let is_tool = (p.ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        let is_no_activate = (p.ex_style & WS_EX_NOACTIVATE.0) != 0;
+        let is_transparent = (p.ex_style & WS_EX_TRANSPARENT.0) != 0;
+        let is_topmost = (p.ex_style & WS_EX_TOPMOST.0) != 0;
+        if is_no_activate || is_transparent || (is_tool && !is_app) {
+            return false;
+        }
+        let has_caption = (p.style & WS_CAPTION.0) == WS_CAPTION.0;
+        let has_frame = (p.style & WS_THICKFRAME.0) != 0;
+        // Leave captionless topmost overlays (Video PiP, HUDs, OSDs, floating widgets) untouched.
+        if is_topmost && !has_caption {
+            return false;
+        }
+        // Only reposition windows that have a draggable title bar (including owned captioned
+        // dialogs like Open/Save) or unowned resizable custom-chrome app windows.
+        if !has_caption && !(has_frame && !p.has_owner) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the outer `SetWindowPos` Y coordinate that places a window flush below `bar_rect`,
+/// or `None` when the window is already clear of the top bar, off-monitor, or has its title bar
+/// reachable on another monitor stacked above `screen_rect`.
+fn compute_top_bar_settle_y(
+    win_rect: ScreenRect,
+    ext_rect: ScreenRect,
+    screen_rect: ScreenRect,
+    bar_rect: ScreenRect,
+    all_monitors: &[ScreenRect],
+) -> Option<i32> {
+    let top_inset = (ext_rect.y - win_rect.y).clamp(0, 24);
+    let visible_top = win_rect.y + top_inset;
+    let visible_bottom = ext_rect.bottom();
+    let visible_left = ext_rect.x;
+    let visible_right = ext_rect.right();
+    let bar_bottom = bar_rect.bottom();
+
+    if visible_top >= bar_bottom {
+        return None;
+    }
+    // Ignore completely off-screen / parked windows (e.g. Win32 `-32000, -32000` parking).
+    if visible_bottom <= screen_rect.y
+        || visible_right <= screen_rect.x
+        || visible_left >= screen_rect.right()
+    {
+        return None;
+    }
+    // On vertically stacked monitors, if the title bar is actually reachable on a monitor above
+    // `screen_rect`, do not pull the window down onto the lower monitor.
+    if visible_top < screen_rect.y
+        && all_monitors.iter().any(|mon| {
+            *mon != screen_rect
+                && visible_top >= mon.y
+                && visible_top < mon.bottom()
+                && visible_right > mon.x
+                && visible_left < mon.right()
+        })
+    {
+        return None;
+    }
+
+    let target_y = bar_bottom - top_inset;
+    ((target_y - win_rect.y).abs() > 1).then_some(target_y)
+}
+
+fn rect_to_screen_rect(rc: RECT) -> ScreenRect {
+    ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+}
+
 struct TopSettleAnim {
     hwnd: HWND,
     x: i32,
@@ -2189,12 +2329,14 @@ impl WindowTopSettleAnimator {
     }
 
     /// Inspects a window right after `EVENT_SYSTEM_MOVESIZEEND`. If its visible top edge ended
-    /// up tucked underneath a monitor's top menu bar, starts a smooth ease-out slide down to
-    /// `bar_rect.bottom()` and returns `true` so the caller wakes the VSync pacer.
+    /// up tucked underneath a monitor's top menu bar (or above the monitor top edge with no
+    /// display stacked above), starts a smooth ease-out slide down to `bar_rect.bottom()` and
+    /// returns `true` so the caller wakes the VSync pacer.
     pub fn on_window_released(
         &mut self,
         hwnd_raw: isize,
         bars: &[(isize, ScreenRect, ScreenRect)],
+        all_monitors: &[ScreenRect],
         shell_pid: u32,
     ) -> bool {
         self.active = None;
@@ -2213,35 +2355,15 @@ impl WindowTopSettleAnimator {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || pid == shell_pid {
-                return false;
-            }
             let mut cls_buf = [0u16; 64];
             let cls_len = GetClassNameW(hwnd, &mut cls_buf).max(0) as usize;
             let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
-            if matches!(
-                cls.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "MakoDesktopWindow"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "Windows.UI.Core.CoreWindow"
-                    | "EdgeUiInputTopWndClass"
-                    | "ApplicationManager_ImmersiveShellWindow"
-            ) {
-                return false;
-            }
 
             let mut win_rc = RECT::default();
             if GetWindowRect(hwnd, &mut win_rc).is_err() {
                 return false;
             }
-            let w = win_rc.right - win_rc.left;
-            let h = win_rc.bottom - win_rc.top;
-            if w < 120 || h < 80 {
-                return false;
-            }
+            let win_rect = rect_to_screen_rect(win_rc);
 
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let Some(&(_, screen_rect, bar_rect)) =
@@ -2250,17 +2372,18 @@ impl WindowTopSettleAnimator {
                 return false;
             };
 
-            // Never touch fullscreen windows.
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-            let has_frame = (style & WS_THICKFRAME.0) != 0;
-            let covers_screen = win_rc.left <= screen_rect.x + 2
-                && win_rc.top <= screen_rect.y + 2
-                && win_rc.right >= screen_rect.right() - 2
-                && win_rc.bottom >= screen_rect.bottom() - 2;
-            if covers_screen && (!has_caption || !has_frame) {
-                return false;
-            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+            let mut cloaked = 0u32;
+            let is_cloaked = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0;
 
             // Use DWM extended frame bounds so invisible resize shadows never create a gap or clip.
             let mut ext_rc = win_rc;
@@ -2270,28 +2393,41 @@ impl WindowTopSettleAnimator {
                 (&mut ext_rc as *mut RECT).cast::<c_void>(),
                 std::mem::size_of::<RECT>() as u32,
             );
-            let top_inset = (ext_rc.top - win_rc.top).clamp(0, 24);
-            let visible_top = win_rc.top + top_inset;
-            let bar_bottom = bar_rect.bottom();
+            let ext_rect = rect_to_screen_rect(ext_rc);
 
-            // Only settle when the visible top edge actually overlaps the top menu bar strip
-            // (or was pushed slightly above the monitor top edge on this monitor).
-            if visible_top >= bar_bottom || visible_top < screen_rect.y - 64 {
+            if !is_top_settle_eligible(TopSettleWindowProps {
+                pid,
+                shell_pid,
+                class_name: &cls,
+                style,
+                ex_style,
+                has_owner,
+                is_cloaked,
+                win_rect,
+                ext_rect,
+                screen_rect,
+                from_user_drag: true,
+            }) {
                 return false;
             }
 
-            let target_y = bar_bottom - top_inset;
-            let dist = (target_y - win_rc.top).abs();
-            if dist <= 1 {
+            let Some(target_y) = compute_top_bar_settle_y(
+                win_rect,
+                ext_rect,
+                screen_rect,
+                bar_rect,
+                all_monitors,
+            ) else {
                 return false;
-            }
+            };
+            let dist = (target_y - win_rect.y).abs();
             let duration_secs = (0.14 + (dist as f32 / 140.0).clamp(0.0, 0.08)).clamp(0.14, 0.22);
             self.active = Some(TopSettleAnim {
                 hwnd,
-                x: win_rc.left,
-                start_y: win_rc.top,
+                x: win_rect.x,
+                start_y: win_rect.y,
                 target_y,
-                last_applied_y: win_rc.top,
+                last_applied_y: win_rect.y,
                 started_at: Instant::now(),
                 duration_secs,
             });
@@ -3177,5 +3313,133 @@ mod tests {
         let both = [monitor(7, false), monitor(5, true)];
         assert_eq!([7, 5, 9].map(|hmon| bar_of_display(&both, hmon)), [0, 1, 1]);
         assert_eq!([7, 5].map(|hmon| bar_of_display(&both[1..], hmon)), [0, 0]);
+    }
+
+    #[test]
+    fn top_bar_settle_y_handles_under_bar_far_above_top_offscreen_and_stacked_monitors() {
+        let primary = ScreenRect::new(0, 0, 1920, 1080);
+        let bar = ScreenRect::new(0, 0, 1920, 28);
+        let side_monitor = ScreenRect::new(1920, 0, 1920, 1080);
+        let upper_monitor = ScreenRect::new(0, -1080, 1920, 1080);
+
+        // Already below top bar: untouched.
+        let ok = ScreenRect::new(100, 40, 800, 600);
+        assert_eq!(compute_top_bar_settle_y(ok, ok, primary, bar, &[primary]), None);
+
+        // Flush at y=0 (tucked behind bar) with 4px DWM top shadow inset -> moves to 28 - 4 = 24.
+        let outer = ScreenRect::new(100, -4, 800, 604);
+        let ext = ScreenRect::new(100, 0, 800, 600);
+        assert_eq!(
+            compute_top_bar_settle_y(outer, ext, primary, bar, &[primary]),
+            Some(24)
+        );
+
+        // Opened far above monitor top edge (previously skipped by the -64px cutoff): pulled down.
+        let far_up = ScreenRect::new(200, -180, 900, 700);
+        assert_eq!(
+            compute_top_bar_settle_y(far_up, far_up, primary, bar, &[primary, side_monitor]),
+            Some(28)
+        );
+
+        // Completely parked off-screen at (-32000, -32000): ignored.
+        let parked = ScreenRect::new(-32000, -32000, 800, 600);
+        assert_eq!(
+            compute_top_bar_settle_y(parked, parked, primary, bar, &[primary]),
+            None
+        );
+
+        // Vertically stacked monitors: title bar sitting on upper monitor is NOT yanked down.
+        let straddling = ScreenRect::new(200, -180, 900, 700);
+        assert_eq!(
+            compute_top_bar_settle_y(
+                straddling,
+                straddling,
+                primary,
+                bar,
+                &[primary, upper_monitor]
+            ),
+            None
+        );
+
+        // Vertically stacked monitors: window tucked under lower bar (y=8) IS settled.
+        let under_lower = ScreenRect::new(200, 8, 900, 700);
+        assert_eq!(
+            compute_top_bar_settle_y(
+                under_lower,
+                under_lower,
+                primary,
+                bar,
+                &[primary, upper_monitor]
+            ),
+            Some(28)
+        );
+    }
+
+    #[test]
+    fn top_bar_settle_eligibility_allows_app_windows_and_skips_overlays_and_fullscreen() {
+        let screen = ScreenRect::new(0, 0, 1920, 1080);
+        let normal_rect = ScreenRect::new(100, 0, 900, 650);
+        let base = TopSettleWindowProps {
+            pid: 4242,
+            shell_pid: 999,
+            class_name: "Chrome_WidgetWin_1",
+            style: WS_CAPTION.0 | WS_THICKFRAME.0,
+            ex_style: 0,
+            has_owner: false,
+            is_cloaked: false,
+            win_rect: normal_rect,
+            ext_rect: normal_rect,
+            screen_rect: screen,
+            from_user_drag: false,
+        };
+        assert!(is_top_settle_eligible(base));
+        // Owned captioned dialog (Open/Save/Settings) is eligible.
+        assert!(is_top_settle_eligible(TopSettleWindowProps {
+            class_name: "#32770",
+            has_owner: true,
+            ..base
+        }));
+        // Borderless unowned resizable app window is eligible.
+        assert!(is_top_settle_eligible(TopSettleWindowProps {
+            style: WS_THICKFRAME.0,
+            ..base
+        }));
+        // Fullscreen game or F11 browser (even with caption/frame) is never touched.
+        assert!(!is_top_settle_eligible(TopSettleWindowProps {
+            win_rect: screen,
+            ext_rect: screen,
+            ..base
+        }));
+        // Splash screen / captionless unresizable popup is skipped.
+        assert!(!is_top_settle_eligible(TopSettleWindowProps {
+            style: 0,
+            ..base
+        }));
+        // Tool windows, no-activate popups, click-through overlays, and captionless topmost PiP are skipped.
+        assert!(!is_top_settle_eligible(TopSettleWindowProps {
+            ex_style: WS_EX_TOOLWINDOW.0,
+            ..base
+        }));
+        assert!(!is_top_settle_eligible(TopSettleWindowProps {
+            ex_style: WS_EX_NOACTIVATE.0,
+            ..base
+        }));
+        assert!(!is_top_settle_eligible(TopSettleWindowProps {
+            ex_style: WS_EX_TRANSPARENT.0,
+            ..base
+        }));
+        assert!(!is_top_settle_eligible(TopSettleWindowProps {
+            style: WS_THICKFRAME.0,
+            ex_style: WS_EX_TOPMOST.0,
+            ..base
+        }));
+        assert!(!is_top_settle_eligible(TopSettleWindowProps {
+            class_name: "Xaml_WindowedPopupClass",
+            ..base
+        }));
+        assert!(!is_top_settle_eligible(TopSettleWindowProps {
+            is_cloaked: true,
+            ..base
+        }));
     }
 }
