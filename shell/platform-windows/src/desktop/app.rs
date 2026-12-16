@@ -463,6 +463,10 @@ impl App {
                 // The space the bars leave, the theme: both come as this one message.
                 self.set_timer(TIMER_DISPLAYS, 120);
                 self.read_theme();
+                // And another wallpaper, which the glass of the menus shows.
+                if let Some(Some(capture)) = self.menu_capture.get() {
+                    capture.request_wallpaper_refresh();
+                }
                 Vec::new()
             }
             Input::DevicesChanged => {

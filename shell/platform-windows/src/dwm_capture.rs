@@ -1351,6 +1351,10 @@ pub(crate) fn dwm_capture_loop(
     let mut active_transient: Vec<isize> = Vec::new();
     let mut active_refresh_epoch: u64 = 0;
     let mut active_wallpaper_epoch: u64 = 0;
+    // Counts what was asked of the loader, which looks again at each new one.
+    let mut wallpaper_asks: u64 = 0;
+    // The capture rested since it last looked at the wallpaper, and nobody told it of a new one.
+    let mut rested = false;
     let mut active_wallpaper_bounds: Option<ScreenRect> = None;
     let mut wallpaper_ready_for: Option<ScreenRect> = None;
     let mut last_refresh_at: Option<Instant> = None;
@@ -1541,20 +1545,40 @@ pub(crate) fn dwm_capture_loop(
             &left_out,
         );
 
-        if let Some(primary) = requests.into_iter().flatten().next()
-            && let Some((_, output)) = output_for(adapter, primary.requested)
-        {
-            let bounds = output.bounds;
-            if active_wallpaper_bounds != Some(bounds) || wallpaper_epoch != active_wallpaper_epoch
+        let output = requests
+            .into_iter()
+            .flatten()
+            .next()
+            .and_then(|primary| output_for(adapter, primary.requested))
+            .map(|(_, output)| output);
+        rested |= rests_unused && output.is_none();
+        // At rest it keeps the wallpaper of the last display at hand, at first of the main one: a
+        // menu's glass would be empty for as long as a large picture takes.
+        let wallpaper_of = output.as_ref().map(|output| output.bounds).or_else(|| {
+            rests_unused.then(|| {
+                active_wallpaper_bounds
+                    .unwrap_or_else(|| crate::dpi::primary_monitor_metrics().screen_rect)
+            })
+        });
+        if let Some(bounds) = wallpaper_of {
+            let looks_again = rested && output.is_some();
+            if active_wallpaper_bounds != Some(bounds)
+                || wallpaper_epoch != active_wallpaper_epoch
+                || looks_again
             {
-                let debounce = active_wallpaper_bounds == Some(bounds);
+                let debounce = active_wallpaper_bounds == Some(bounds) && !looks_again;
                 if active_wallpaper_bounds != Some(bounds) {
                     wallpaper_ready_for = None;
                 }
                 active_wallpaper_bounds = Some(bounds);
                 active_wallpaper_epoch = wallpaper_epoch;
-                wallpaper_loader.request(bounds, wallpaper_epoch, debounce);
+                wallpaper_asks += 1;
+                wallpaper_loader.request(bounds, wallpaper_asks, debounce);
+                rested &= !looks_again;
             }
+        }
+        if let Some(output) = output {
+            let bounds = output.bounds;
             let need_new_session = wgc.as_ref().is_none_or(|s| s.bounds != bounds);
             let refresh_cooldown_ok =
                 last_refresh_at.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(120));
@@ -3201,6 +3225,55 @@ mod tests {
             }
             drop(crop);
             std::thread::sleep(Duration::from_millis(if round < 3 { 900 } else { 5 }));
+        }
+    }
+
+    /// The glass of the first menu has the wallpaper behind it from its first frame on, also on a
+    /// display that is not the main one: `cargo test --release -p platform-windows --lib the_first_menu_has -- --ignored --nocapture`
+    #[test]
+    #[ignore = "captures a bit of the second display"]
+    fn the_first_menu_has_the_wallpaper_behind_it() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+        let ctx = crate::dcomp::DCompContext::new().unwrap();
+        let (device, context) = (ctx.device(), ctx.immediate_context());
+        let source =
+            crate::dock_capture::CaptureSource::for_menus(crate::dock_capture::menu_adapter(&ctx).unwrap()).unwrap();
+        pump(std::env::var("MAKO_WAIT_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(2000));
+        for entry in crate::dpi::all_monitors_metrics().into_iter().filter(|entry| !entry.is_primary) {
+            let display = entry.metrics.screen_rect;
+            // Where no window but the desktop's shows.
+            let bare = |x: i32, y: i32| {
+                // SAFETY: Plain reads.
+                let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+                matches!(crate::window_query::class_name(root).as_str(), "Progman" | "WorkerW" | "MakoDesktopWindow")
+            };
+            let spot = (0..display.height / 80)
+                .flat_map(|row| (0..display.width / 80).map(move |column| (column, row)))
+                .map(|(column, row)| (display.x + column * 80 + 40, display.y + row * 80 + 40))
+                .find(|&(x, y)| bare(x, y));
+            let Some((x, y)) = spot else {
+                println!("menu: the display at x={} is all covered", display.x);
+                continue;
+            };
+            let roi = ScreenRect::new(x - 8, y - 8, 16, 16);
+            let crop = source.subscribe(HWND::default()).unwrap();
+            let asked = Instant::now();
+            crop.request(roi, (16, 16));
+            let (mut first, mut last) = (None, None);
+            while asked.elapsed() < Duration::from_millis(1500) {
+                crop.with_frame(true, |frame| {
+                    if let Some(frame) = frame {
+                        let (w, h) = (frame.region.width as u32, frame.region.height as u32);
+                        last = Some(read_center_rgb(device, context, &frame.crop, w, h));
+                        first.get_or_insert((asked.elapsed(), last));
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (after, first) = first.unwrap();
+            println!("menu: at x={}: first frame after {after:?}, {first:?}, and at last {last:?}", display.x);
+            assert_eq!(first, last);
         }
     }
 
