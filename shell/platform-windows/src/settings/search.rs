@@ -246,6 +246,12 @@ const INDEX: &[IndexedItem] = &[
         title: |t| t.window_tiling,
         extras: &[|t| t.system_overlays, |t| t.window_tiling_hint],
     },
+    IndexedItem {
+        page: Page::DesktopDock,
+        control: Some(Control::ToggleWindowButtons),
+        title: |t| t.window_buttons_left,
+        extras: &[|t| t.window_buttons, |t| t.window_buttons_left_hint],
+    },
     // Launcher
     IndexedItem {
         page: Page::Launcher,

@@ -1395,6 +1395,33 @@ impl Scene {
         }
     }
 
+    /// A small capsule with a word after a title, where there is room for it.
+    fn draw_badge(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        word: &str,
+        x: f32,
+        line: RectF,
+        palette: &Palette,
+        s: f32,
+    ) {
+        let size = (9.5 * s).round();
+        let width = self.text.measure_width(word, FontFace::Semibold, size) + 12.0 * s;
+        if x + width > line.right() {
+            return;
+        }
+        let height = (15.0 * s).round();
+        let capsule = RectF::new(
+            x.round(),
+            (line.center_y() - height * 0.5).round(),
+            width.round(),
+            height,
+        );
+        canvas.fill_rounded_rect(capsule, height * 0.5, with_alpha(palette.blue, 0.18));
+        self.text
+            .draw_text_centered(canvas, word, capsule, FontFace::Semibold, size, palette.blue);
+    }
+
     fn draw_toggle_row(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -1444,6 +1471,19 @@ impl Scene {
             (13.0 * s).round(),
             title_color,
         );
+        if row.control == Control::ToggleWindowButtons {
+            let label_w = self
+                .text
+                .measure_width(row.label, FontFace::Regular, (13.0 * s).round());
+            self.draw_badge(
+                canvas,
+                super::strings_for(&view.appearance).beta,
+                title_rect.x + label_w + 7.0 * s,
+                title_rect,
+                palette,
+                s,
+            );
+        }
         if !row.subtitle.is_empty() {
             self.text.draw_text_in_rect(
                 canvas,

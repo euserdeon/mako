@@ -1,0 +1,649 @@
+//! What the pointer does on the strips: presses the lights, drags the window and reaches what
+//! the app has in its bar.
+
+use std::time::{Duration, Instant};
+
+use mako_chrome::ChromeAction;
+use shell_core::tiling::{TileAction, compute_tile_rect};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, ReleaseCapture,
+    SendInput, SetCapture, VK_LBUTTON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, HTSYSMENU, HWND_TOPMOST, IsZoomed, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos,
+    SetForegroundWindow, SetWindowPos, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCOMMAND,
+};
+
+use super::items::{self, Item, item_at};
+use super::paint;
+use super::probe::{drags, hit};
+use super::strip::{Opened, Part, Reach};
+use super::surface::{Kind, Pointer, Surface};
+use super::{Strips, Task, TitleStripAction, Word, id_of, window};
+use crate::dpi::{MonitorEntry, all_monitors_metrics};
+use crate::tiling::{draw_tile_preview_frame, execute_tile_action};
+use crate::window_query::frame_rect;
+
+/// Asks a window for its system menu, at a place of the screen.
+const WM_POPUPSYSTEMMENU: u32 = 0x0313;
+/// A press that goes further than this is a drag.
+const DRAG_PX: i32 = 6;
+/// How long the pointer rests before the name of what it is on shows, in milliseconds.
+const TIP_AFTER_MS: u64 = 650;
+
+/// What the pressed button of the mouse is doing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Held {
+    Nothing,
+    Light(HWND),
+    /// On something of the app's, that may turn into a drag of it.
+    Item(HWND, POINT),
+    Window {
+        strip: HWND,
+        last: POINT,
+        snap: Option<TileAction>,
+    },
+}
+
+impl Strips {
+    pub(super) fn pointer(&mut self, pointer: Pointer) {
+        if let Held::Window { strip, last, snap } = self.held {
+            self.drag(strip, last, snap, pointer.message);
+            return;
+        }
+        let under = self
+            .strips
+            .iter()
+            .enumerate()
+            .find_map(|(n, strip)| Some((n, strip.part(pointer.surface)?)));
+        let Some((index, part)) = under else {
+            return;
+        };
+        let hwnd = self.strips[index].target;
+        match pointer.message {
+            WM_MOUSELEAVE => return self.left(index, part),
+            WM_CAPTURECHANGED => {
+                if matches!(self.held, Held::Light(of) if of == hwnd) {
+                    self.held = Held::Nothing;
+                    self.strips[index].chrome.on_pointer_leave();
+                    self.strips[index].retarget();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.over != Some((hwnd, part)) {
+            self.over = Some((hwnd, part));
+            // What is there may have changed with nothing to tell of it.
+            if part == Part::Moved {
+                self.strips[index].items = None;
+            }
+            self.strips[index].surface(part).watch_leave();
+        }
+        match part {
+            Part::Lights => self.on_lights(index, pointer),
+            Part::Moved => self.on_moved(index, pointer),
+            Part::Bar => self.on_bar(index, part, pointer),
+        }
+    }
+
+    fn left(&mut self, index: usize, part: Part) {
+        let strip = &mut self.strips[index];
+        let hwnd = strip.target;
+        if self.over == Some((hwnd, part)) {
+            self.over = None;
+        }
+        match part {
+            Part::Lights => {
+                if strip.chrome.pressed.is_none() && strip.chrome.on_pointer_leave() {
+                    strip.retarget();
+                }
+            }
+            Part::Moved => {
+                if strip.reach == Reach::Messages {
+                    post(hwnd, WM_MOUSELEAVE, 0, 0);
+                }
+                self.light(None);
+            }
+            Part::Bar => {}
+        }
+    }
+
+    fn on_lights(&mut self, index: usize, pointer: Pointer) {
+        let strip = &mut self.strips[index];
+        let hwnd = strip.target;
+        let x = (pointer.at.x - strip.frame.x) as f32;
+        let y = (pointer.at.y - strip.frame.y) as f32;
+        let layout = strip.layout;
+        match pointer.message {
+            WM_MOUSEMOVE => {
+                let changed = strip.chrome.on_pointer_move(&layout, x, y);
+                if changed {
+                    strip.retarget();
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                strip.chrome.on_pointer_down(&layout, x, y);
+                if strip.chrome.pressed.is_none() {
+                    if !layout.contains_group(x, y) {
+                        self.on_bar(index, Part::Lights, pointer);
+                    }
+                    return;
+                }
+                strip.retarget();
+                // SAFETY: Our own window follows the press wherever it goes.
+                unsafe { SetCapture(strip.surface(Part::Lights).hwnd()) };
+                self.held = Held::Light(hwnd);
+            }
+            WM_LBUTTONUP => {
+                let update = strip.chrome.on_pointer_up(&layout, x, y);
+                strip.retarget();
+                self.held = Held::Nothing;
+                // SAFETY: Ends what `SetCapture` began.
+                let _ = unsafe { ReleaseCapture() };
+                if let Some(action) = update.action {
+                    self.act(hwnd, action);
+                }
+            }
+            WM_RBUTTONUP => system_menu(hwnd),
+            _ => {}
+        }
+    }
+
+    fn act(&mut self, hwnd: HWND, action: ChromeAction) {
+        let (ask, command) = match action {
+            ChromeAction::ToggleMaximize => {
+                // SAFETY: Plain read.
+                let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+                let command = if zoomed { SC_RESTORE } else { SC_MAXIMIZE };
+                return post(hwnd, WM_SYSCOMMAND, command as usize, 0);
+            }
+            ChromeAction::Minimize => (TitleStripAction::Minimize(id_of(hwnd)), SC_MINIMIZE),
+            ChromeAction::Close => (TitleStripAction::Close(id_of(hwnd)), SC_CLOSE),
+        };
+        if self.actions.send(ask).is_ok() {
+            self.dock.wake();
+        } else {
+            post(hwnd, WM_SYSCOMMAND, command as usize, 0);
+        }
+    }
+
+    /// Whether a place of the moved piece is the bar itself: it drags the window.
+    fn is_bar(&self, index: usize, x: i32, y: i32) -> bool {
+        let strip = &self.strips[index];
+        let Some(shown) = &strip.shown else {
+            return true;
+        };
+        match hit(strip.target, strip.frame.x + x, strip.frame.y + y) {
+            None => true,
+            Some(HTSYSMENU) => false,
+            Some(_) if shown.standard => true,
+            Some(what) if drags(what) => true,
+            // It says nothing of its bar: what is empty and cannot be pressed is bar.
+            Some(_) if strip.reach == Reach::Automation => {
+                let pressed = strip.items.as_ref().and_then(|items| item_at(items, x, y));
+                pressed.is_none() && shown.reading.is_plain(x)
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn on_moved(&mut self, index: usize, pointer: Pointer) {
+        let strip = &self.strips[index];
+        let (hwnd, reach) = (strip.target, strip.reach);
+        let x = pointer.at.x - strip.frame.x - strip.shift;
+        let y = pointer.at.y - strip.frame.y;
+        let app = POINT {
+            x: strip.frame.x + x,
+            y: pointer.at.y,
+        };
+        if pointer.message == WM_MOUSEMOVE {
+            if let Held::Item(of, from) = self.held
+                && of == hwnd
+                && reach == Reach::Automation
+                && (pointer.at.x - from.x).abs() + (pointer.at.y - from.y).abs() > DRAG_PX
+            {
+                return self.give_drag(hwnd, from);
+            }
+            if reach == Reach::Messages {
+                forward(hwnd, pointer, app);
+            }
+            return self.hover(index, x, y);
+        }
+        if x < 0 || self.is_bar(index, x, y) {
+            return self.on_bar(index, Part::Moved, pointer);
+        }
+        self.hide_tip();
+        if matches!(pointer.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            self.held = Held::Item(hwnd, pointer.at);
+            // SAFETY: The user pressed on this app's bar.
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        self.opened = Opened {
+            at: Some(Instant::now()),
+            strip: Some(hwnd),
+            placed: Vec::new(),
+        };
+        if hit(hwnd, app.x, app.y) == Some(HTSYSMENU) {
+            // The icon of a standard bar: its menu, and it closes the window when pressed twice.
+            match pointer.message {
+                WM_LBUTTONDBLCLK => post(hwnd, WM_SYSCOMMAND, SC_CLOSE as usize, 0),
+                WM_LBUTTONUP | WM_RBUTTONUP => system_menu(hwnd),
+                _ => return,
+            }
+            self.held = Held::Nothing;
+            return;
+        }
+        match (reach, pointer.message) {
+            (Reach::Messages, _) => forward(hwnd, pointer, app),
+            (Reach::Automation, WM_LBUTTONUP) => {
+                if matches!(self.held, Held::Item(of, _) if of == hwnd) {
+                    self.press(index, x, y, pointer.at);
+                }
+            }
+            (Reach::Automation, WM_RBUTTONUP) => self.give_click(hwnd, pointer.at, true),
+            _ => {}
+        }
+        if matches!(pointer.message, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
+            self.held = Held::Nothing;
+            self.look_again(hwnd);
+        }
+    }
+
+    /// Presses something of an app that only listens to the real pointer.
+    fn press(&mut self, index: usize, x: i32, y: i32, at: POINT) {
+        let strip = &self.strips[index];
+        let Some(piece) = strip.piece() else {
+            return;
+        };
+        let (raw, scale, line) = (strip.target.0 as isize, strip.scale, self.line.clone());
+        let spawned = std::thread::Builder::new()
+            .name("mako-title-press".into())
+            .spawn(move || {
+                let done = items::press(window(raw), piece, scale, x, y);
+                line.say(Word::Pressed(raw, done, at));
+            });
+        if spawned.is_err() {
+            self.give_click(window(raw), at, false);
+        }
+    }
+
+    fn on_bar(&mut self, index: usize, part: Part, pointer: Pointer) {
+        let hwnd = self.strips[index].target;
+        match pointer.message {
+            WM_LBUTTONDOWN => {
+                self.hide_tip();
+                // SAFETY: The user pressed on this app's bar.
+                let _ = unsafe { SetForegroundWindow(hwnd) };
+                self.begin_drag(hwnd, pointer.surface);
+            }
+            WM_LBUTTONDBLCLK if self.strips[index].chrome.capabilities.maximizable => {
+                self.act(hwnd, ChromeAction::ToggleMaximize);
+            }
+            WM_RBUTTONUP => system_menu(hwnd),
+            WM_MOUSEMOVE if part == Part::Bar => self.light(None),
+            _ => {}
+        }
+    }
+
+    // ---- Dragging the window ------------------------------------------------------------
+
+    fn begin_drag(&mut self, hwnd: HWND, surface: HWND) {
+        // SAFETY: Our own window follows the press wherever it goes.
+        unsafe { SetCapture(surface) };
+        self.displays = all_monitors_metrics();
+        self.held = Held::Window {
+            strip: hwnd,
+            last: cursor(),
+            snap: None,
+        };
+    }
+
+    /// A maximized window that is dragged comes off the edge, under the pointer.
+    fn come_off(&mut self, index: usize) {
+        let strip = &self.strips[index];
+        let (hwnd, full, at) = (strip.target, strip.frame, cursor());
+        let along = (at.x - full.x) as f32 / full.width.max(1) as f32;
+        post(hwnd, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+        let until = Instant::now() + Duration::from_millis(400);
+        // SAFETY: Plain read.
+        while unsafe { IsZoomed(hwnd) }.as_bool() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let strip = &mut self.strips[index];
+        if let Some(frame) = frame_rect(hwnd) {
+            strip.frame = frame;
+            let x = at.x - (frame.width as f32 * along) as i32;
+            strip.move_by(x - frame.x, full.y - frame.y);
+        }
+        strip.place();
+        strip.repaint();
+        self.later(hwnd, Task::Read, 40);
+    }
+
+    fn drag(&mut self, hwnd: HWND, last: POINT, snap: Option<TileAction>, message: u32) {
+        let Some(index) = self.index(hwnd) else {
+            self.held = Held::Nothing;
+            self.preview = None;
+            return;
+        };
+        match message {
+            WM_MOUSEMOVE => {
+                let at = cursor();
+                let (dx, dy) = (at.x - last.x, at.y - last.y);
+                if (dx, dy) == (0, 0) {
+                    return;
+                }
+                // SAFETY: Plain read.
+                if unsafe { IsZoomed(hwnd) }.as_bool() {
+                    if dx.abs() + dy.abs() <= DRAG_PX {
+                        return;
+                    }
+                    self.come_off(index);
+                } else {
+                    self.strips[index].move_by(dx, dy);
+                }
+                let next = self.snap_for(index, at);
+                if next != snap {
+                    self.show_preview(hwnd, next, at);
+                }
+                self.held = Held::Window {
+                    strip: hwnd,
+                    last: at,
+                    snap: next,
+                };
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                self.held = Held::Nothing;
+                self.preview = None;
+                // SAFETY: Ends what `SetCapture` began.
+                let _ = unsafe { ReleaseCapture() };
+                if let Some(action) = snap.filter(|_| message == WM_LBUTTONUP) {
+                    let pid = std::process::id();
+                    execute_tile_action(action, &self.displays, &mut self.history, pid);
+                }
+                self.follow(hwnd);
+                self.later(hwnd, Task::Read, 60);
+            }
+            _ => {}
+        }
+    }
+
+    fn display_at(&self, at: POINT) -> Option<&MonitorEntry> {
+        self.displays
+            .iter()
+            .find(|display| display.metrics.screen_rect.contains(at.x, at.y))
+    }
+
+    fn snap_for(&self, index: usize, at: POINT) -> Option<TileAction> {
+        let display = self.display_at(at)?.metrics;
+        self.strips[index]
+            .chrome
+            .capabilities
+            .maximizable
+            .then(|| paint::snap_at(display.screen_rect, display.work_area, at.x, at.y))?
+    }
+
+    fn show_preview(&mut self, hwnd: HWND, snap: Option<TileAction>, at: POINT) {
+        let (Some(action), Some(display)) = (snap, self.display_at(at)) else {
+            self.preview = None;
+            return;
+        };
+        let metrics = display.metrics;
+        let gap = (8.0 * metrics.dpi_scale.clamp(1.0, 2.5)).round() as i32;
+        let now = frame_rect(hwnd).unwrap_or(metrics.work_area);
+        let to = match action {
+            TileAction::Maximize => metrics.work_area,
+            _ => compute_tile_rect(action, metrics.work_area, now, gap),
+        };
+        let mut pixels = vec![0u32; (to.width * to.height).max(0) as usize];
+        let size = (to.width as usize, to.height as usize);
+        draw_tile_preview_frame(
+            &mut pixels,
+            size.0,
+            size.1,
+            self.look.dark,
+            self.look.accent,
+        );
+        if self.preview.is_none() {
+            self.preview = Surface::new(Kind::Label);
+        }
+        if let Some(preview) = &self.preview {
+            preview.paint(&pixels, to.width, to.height);
+            show_at(preview, to.x, to.y);
+        }
+    }
+
+    // ---- Giving the app the real pointer ------------------------------------------------
+
+    /// Moves the strip out of the way and the pointer to where the app has what is under it,
+    /// and the drag goes on as the app's own.
+    fn give_drag(&mut self, hwnd: HWND, from: POINT) {
+        let Some(index) = self.index(hwnd) else {
+            return;
+        };
+        self.held = Held::Nothing;
+        self.light(None);
+        let shift = self.strips[index].shift;
+        let now = cursor();
+        self.strips[index].aside = true;
+        self.strips[index].place();
+        // SAFETY: The user's own press, made again where it belongs.
+        unsafe {
+            mouse(MOUSEEVENTF_LEFTUP);
+            let _ = SetCursorPos(from.x - shift, from.y);
+            std::thread::sleep(Duration::from_millis(15));
+            mouse(MOUSEEVENTF_LEFTDOWN);
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = SetCursorPos(now.x - shift, now.y);
+        }
+        self.later(hwnd, Task::TakeBack, 40);
+    }
+
+    /// A click where the app has what is at `at`, and the pointer back.
+    pub(super) fn give_click(&mut self, hwnd: HWND, at: POINT, right: bool) {
+        let Some(index) = self.index(hwnd) else {
+            return;
+        };
+        let (down, up) = if right {
+            (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+        } else {
+            (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+        };
+        let shift = self.strips[index].shift;
+        let now = cursor();
+        self.strips[index].aside = true;
+        self.strips[index].place();
+        // SAFETY: The user's own click, made again where it belongs.
+        unsafe {
+            let _ = SetCursorPos(at.x - shift, at.y);
+            mouse(down);
+            mouse(up);
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = SetCursorPos(now.x, now.y);
+        }
+        self.later(hwnd, Task::TakeBack, 60);
+    }
+
+    /// Puts the strip back once no button is held.
+    pub(super) fn take_back(&mut self, hwnd: HWND) {
+        // SAFETY: Plain read.
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
+            return self.later(hwnd, Task::TakeBack, 40);
+        }
+        let Some(index) = self.index(hwnd) else {
+            return;
+        };
+        self.strips[index].aside = false;
+        if self.strips[index].place() {
+            self.came_back(index);
+        }
+        self.look_again(hwnd);
+    }
+
+    // ---- What the pointer is on ---------------------------------------------------------
+
+    fn hover(&mut self, index: usize, x: i32, y: i32) {
+        let strip = &mut self.strips[index];
+        let hwnd = strip.target;
+        let Some(items) = &strip.items else {
+            if strip.listing {
+                return;
+            }
+            let Some(piece) = strip.piece() else {
+                return;
+            };
+            strip.listing = true;
+            let (raw, scale, line) = (hwnd.0 as isize, strip.scale, self.line.clone());
+            let spawned = std::thread::Builder::new()
+                .name("mako-title-items".into())
+                .spawn(move || line.say(Word::Listed(raw, items::list(window(raw), piece, scale))));
+            if spawned.is_err() {
+                self.strips[index].listing = false;
+            }
+            return;
+        };
+        let item = item_at(items, x, y).cloned();
+        self.light(item.map(|item| (hwnd, item)));
+    }
+
+    /// Lights up what the pointer is on: the app cannot, as for it the pointer is elsewhere.
+    pub(super) fn light(&mut self, what: Option<(HWND, Item)>) {
+        if what == self.lit {
+            return;
+        }
+        self.lit = what;
+        self.hide_tip();
+        if let Some(glow) = &self.glow {
+            glow.hide();
+        }
+        let Some((hwnd, item)) = self.lit.clone() else {
+            return;
+        };
+        let Some(strip) = self.index(hwnd).map(|index| &self.strips[index]) else {
+            return;
+        };
+        let Some((height, cut)) = strip.bar() else {
+            return;
+        };
+        let (left, right) = (item.rect.x.max(0), item.rect.right().min(cut));
+        let (top, bottom) = (item.rect.y.max(1), item.rect.bottom().min(height));
+        if right - left < 4 || bottom - top < 4 {
+            return;
+        }
+        let pixels = paint::glow(right - left, bottom - top, strip.is_dark(), strip.scale);
+        let place = (strip.frame.x + strip.shift + left, strip.frame.y + top);
+        if self.glow.is_none() {
+            self.glow = Surface::new(Kind::Label);
+        }
+        if let Some(glow) = &self.glow {
+            glow.paint(&pixels, right - left, bottom - top);
+            show_at(glow, place.0, place.1);
+        }
+        self.later(hwnd, Task::Tip, TIP_AFTER_MS);
+    }
+
+    pub(super) fn show_tip(&mut self) {
+        let Some((hwnd, item)) = &self.lit else {
+            return;
+        };
+        let name = item.name.trim();
+        let Some(strip) = self.index(*hwnd).map(|index| &self.strips[index]) else {
+            return;
+        };
+        let Some((height, _)) = strip.bar().filter(|_| !name.is_empty() && !strip.hidden) else {
+            return;
+        };
+        let (pixels, width, tall) = paint::tip(name, strip.is_dark(), strip.scale);
+        let x = strip.frame.x + strip.shift + item.rect.x.max(0);
+        let y = strip.frame.y + height + (6.0 * strip.scale) as i32;
+        let x = self.display_at(POINT { x, y }).map_or(x, |display| {
+            x.min(display.metrics.screen_rect.right() - width - 4)
+        });
+        if self.tip.is_none() {
+            self.tip = Surface::new(Kind::Label);
+        }
+        if let Some(tip) = &self.tip {
+            tip.paint(&pixels, width, tall);
+            show_at(tip, x, y);
+        }
+    }
+
+    fn hide_tip(&mut self) {
+        if let Some(tip) = &self.tip {
+            tip.hide();
+        }
+        self.due.retain(|(.., task)| *task != Task::Tip);
+    }
+}
+
+fn cursor() -> POINT {
+    let mut at = POINT::default();
+    // SAFETY: Plain read.
+    let _ = unsafe { GetCursorPos(&mut at) };
+    at
+}
+
+fn post(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
+    // SAFETY: No pointers; the app takes it when it gets to it.
+    let _ = unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), LPARAM(lparam)) };
+}
+
+fn packed(at: POINT) -> isize {
+    (((at.y as u32 & 0xFFFF) << 16) | (at.x as u32 & 0xFFFF)) as i32 as isize
+}
+
+/// Passes a mouse message on, for a place of the screen the app has it at.
+fn forward(hwnd: HWND, pointer: Pointer, at: POINT) {
+    let mut inside = at;
+    // SAFETY: Plain conversion.
+    let _ = unsafe { ScreenToClient(hwnd, &mut inside) };
+    post(hwnd, pointer.message, pointer.held, packed(inside));
+}
+
+fn system_menu(hwnd: HWND) {
+    // SAFETY: The menu needs its window in front to close when the user clicks elsewhere.
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    post(hwnd, WM_POPUPSYSTEMMENU, 0, packed(cursor()));
+}
+
+/// # Safety
+///
+/// Sends the user's own button again: the caller put the pointer where it goes.
+unsafe fn mouse(flags: MOUSE_EVENT_FLAGS) {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: One well-formed event.
+    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+}
+
+fn show_at(surface: &Surface, x: i32, y: i32) {
+    let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    // SAFETY: Our own window.
+    let _ = unsafe { SetWindowPos(surface.hwnd(), Some(HWND_TOPMOST), x, y, 0, 0, flags) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_left_of_the_main_display_survives_the_message() {
+        let there = packed(POINT { x: -1850, y: 120 });
+        assert_eq!(there as u16 as i16, -1850);
+        assert_eq!((there >> 16) as u16 as i16, 120);
+    }
+}

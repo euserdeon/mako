@@ -636,6 +636,11 @@ pub const SETTINGS: SettingsStrings = SettingsStrings {
     launcher_reset_hint: "Tabs, cards and look as they came",
     window_tiling: "Window Tiling shortcuts (Ctrl+Alt)",
     window_tiling_hint: "Snap windows to halves, thirds, quarters, or across displays with glass preview",
+    window_buttons: "Window buttons",
+    window_buttons_left: "Traffic lights on the left in other apps",
+    window_buttons_left_hint: "Mako's close, minimize and zoom in place of each window's own buttons",
+    window_buttons_apps: "Use in these apps",
+    beta: "Beta",
     // Menu Bar pane.
     show_menu_bar: "Show menu bar",
     show_menu_bar_hint: "App menus, status and Control Center along the top of the screen",

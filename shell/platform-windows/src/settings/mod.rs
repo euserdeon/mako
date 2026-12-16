@@ -21,7 +21,7 @@ use mako_ui::Canvas;
 use mako_ui::geom::inflate;
 use mako_ui::widgets::sidebar::SidebarRows;
 use shell_core::i18n::{SettingsStrings, settings_strings};
-use shell_core::{Appearance, DockConfig, GlassProfile, LauncherPreferences, ScreenRect};
+use shell_core::{AppExe, Appearance, DockConfig, GlassProfile, LauncherPreferences, ScreenRect};
 use shell_ipc::{
     FinderMessage, IpcError, SettingsMessage, default_dock_pipe_name, send_finder_message,
 };
@@ -243,6 +243,17 @@ fn save_appearance(config_path: &Path, appearance: Appearance) {
 }
 
 /// What Settings says with `appearance`'s language.
+/// The apps in `open` and `left_out`, each once, by name.
+fn listed_apps(
+    open: impl IntoIterator<Item = AppExe>,
+    left_out: impl Iterator<Item = AppExe>,
+) -> Vec<AppExe> {
+    let mut apps: Vec<AppExe> = open.into_iter().chain(left_out).collect();
+    apps.sort_by_cached_key(|app| (app.label().to_lowercase(), *app));
+    apps.dedup();
+    apps
+}
+
 fn strings_for(appearance: &Appearance) -> &'static SettingsStrings {
     settings_strings(appearance.menu_bar.language.resolve(system_ui_language()))
 }
@@ -418,6 +429,8 @@ struct SettingsApp {
     /// Panes the toolbar's `< >` pill can return to.
     history: PageHistory,
     layout: Layout,
+    /// The apps that have a switch of their own under `Window buttons`.
+    window_apps: Vec<AppExe>,
     size: (u32, u32, f32),
     frame: Vec<u32>,
     damage: Damage,
@@ -471,6 +484,7 @@ impl SettingsApp {
             scene: Scene::new(&Win32FontSource.load_ui_fonts()),
             page: Page::default(),
             history: PageHistory::default(),
+            window_apps: Vec::new(),
             layout: Layout::new(size.0, size.1, size.2, 0.0, Page::default(), strings_for(&appearance)),
             view: View {
                 appearance,
@@ -1180,6 +1194,14 @@ impl SettingsApp {
             Control::LauncherTab(at, tab) => appearance.launcher.put_tab(usize::from(at), tab),
             Control::LauncherCard(at, card) => appearance.launcher.put_card(usize::from(at), card),
             Control::ResetLauncher => appearance.launcher = LauncherPreferences::default(),
+            Control::ToggleWindowButtons => {
+                let buttons = &mut appearance.window_buttons;
+                buttons.on_the_left = !buttons.on_the_left;
+            }
+            Control::WindowButtonsIn(app) => {
+                let left_out = &mut appearance.window_buttons.left_out;
+                left_out.set(app, !left_out.contains(app));
+            }
             Control::ToggleWindowTiling => {
                 appearance.dock.show_window_tiling = !appearance.dock.show_window_tiling;
             }
@@ -1270,6 +1292,7 @@ impl SettingsApp {
         self.knob = KnobPhysics::default();
         self.switch = SwitchPhysics::default();
         self.scroll_goal = scroll;
+        self.refresh_window_apps();
         self.update_layout(scroll);
         self.sync_nav();
         self.damage = Damage::FULL;
@@ -1324,13 +1347,14 @@ impl SettingsApp {
 
     fn update_layout(&mut self, scroll: f32) {
         let (w, h, dpi) = self.size;
-        self.layout = Layout::new(
+        self.layout = Layout::with_apps(
             w,
             h,
             dpi,
             scroll,
             self.page,
             strings_for(&self.view.appearance),
+            &self.window_apps,
         );
         self.scroll_goal = self.scroll_goal.min(self.layout.max_scroll);
         self.fit_popups();
@@ -1341,8 +1365,26 @@ impl SettingsApp {
             .fit_popups(&mut self.layout, &self.view.appearance, self.view.general);
     }
 
+    /// Lists the apps that have a window now, and those that were left out, for the switches
+    /// of `Window buttons`.
+    fn refresh_window_apps(&mut self) {
+        if !self.os_side_effects || self.page != Page::DesktopDock {
+            return;
+        }
+        let left_out = self.view.appearance.window_buttons.left_out;
+        let apps = listed_apps(crate::title_strip::open_apps(), left_out.iter());
+        if apps != self.window_apps {
+            self.window_apps = apps;
+            self.update_layout(self.layout.scroll);
+            self.damage = Damage::FULL;
+        }
+    }
+
     fn set_focused(&mut self, focused: bool) {
         self.view.focused = focused;
+        if focused {
+            self.refresh_window_apps();
+        }
         let changed = self.view.lights.state.on_focus_changed(focused);
         self.lights_changed(changed);
     }
@@ -2425,20 +2467,56 @@ mod tests {
                 false,
                 Page::Desktop,
             ),
+            (
+                "window-buttons-light",
+                shell_core::InterfaceTheme::Light,
+                1.0,
+                930.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "window-buttons-dark@2x",
+                shell_core::InterfaceTheme::Dark,
+                2.0,
+                930.0,
+                false,
+                Page::DesktopDock,
+            ),
+            (
+                "window-buttons-off-dark",
+                shell_core::InterfaceTheme::Dark,
+                1.0,
+                930.0,
+                false,
+                Page::DesktopDock,
+            ),
         ] {
+            let window_buttons = name.starts_with("window-buttons-");
+            let apps: Vec<AppExe> = ["notepad.exe", "code.exe", "firefox.exe", "explorer.exe"]
+                .into_iter()
+                .filter(|_| window_buttons)
+                .filter_map(AppExe::new)
+                .collect();
             let (w, h) = if name.ends_with("maximized") {
                 (1920, 1052)
             } else {
                 ((782.0 * scale) as u32, (720.0 * scale) as u32)
             };
-            let mut layout = Layout::new(w, h, scale, 0.0, page, strings);
-            layout = Layout::new(w, h, scale, scroll.min(layout.max_scroll), page, strings);
+            let mut layout = Layout::with_apps(w, h, scale, 0.0, page, strings, &apps);
+            let scroll = scroll.min(layout.max_scroll);
+            layout = Layout::with_apps(w, h, scale, scroll, page, strings, &apps);
             let mut appearance = Appearance {
                 interface,
                 ..Appearance::default()
             };
             appearance.menu_bar.language = lang.into();
             appearance.desktop.enabled = !name.starts_with("desktop-off");
+            appearance.window_buttons.on_the_left =
+                window_buttons && !name.starts_with("window-buttons-off");
+            if let Some(app) = apps.get(2) {
+                appearance.window_buttons.left_out.set(*app, true);
+            }
             // The dock "sliding" shots also catch a switch mid-flip (glass), a hovered off
             // switch and live history on the toolbar pill.
             let dock_motion = sliding && page == Page::DesktopDock;
@@ -3074,6 +3152,12 @@ mod tests {
         assert!(share < 0.25, "toggling switcher drew {share} of the window");
         assert!(!app.needs_frame(false), "settled to 0% idle");
 
+        app.activate(Control::ToggleWindowButtons);
+        assert!(app.view.appearance.window_buttons.on_the_left, "off until asked for");
+        assert!(app.needs_frame(false));
+        run_and_check(&mut app, "toggle window buttons");
+        assert!(!app.needs_frame(false), "settled to 0% idle");
+
         app.activate(Control::ToggleLauncherKey);
         assert!(!app.view.appearance.dock.launcher_key);
         assert!(app.needs_frame(false));
@@ -3144,6 +3228,39 @@ mod tests {
 
         app.activate(Control::ResetLauncher);
         assert_eq!(app.view.appearance.launcher, LauncherPreferences::default());
+    }
+
+    #[test]
+    fn each_app_is_listed_once_by_name_and_switched_on_its_own() {
+        let app_of = |name: &str| AppExe::new(name).unwrap();
+        let open = ["notepad.exe", "code.exe", "notepad.exe"].map(app_of);
+        let apps = listed_apps(open, [app_of("gone.exe")].into_iter());
+        let names: Vec<_> = apps.iter().map(|app| app.as_str()).collect();
+        assert_eq!(names, ["gone.exe", "notepad.exe", "code.exe"], "by the name people know");
+
+        let mut app = offscreen_app(Page::DesktopDock);
+        app.window_apps = apps;
+        app.scroll_goal = f32::MAX;
+        app.update_layout(f32::MAX);
+        app.sidebar.snap(&app.layout);
+        app.view.focused = true;
+        app.damage = Damage::FULL;
+        let code = Control::WindowButtonsIn(app_of("code.exe"));
+        let controls: Vec<_> = app.layout.controls.iter().map(|(control, _)| *control).collect();
+        assert!(controls.contains(&code), "reached by pointer and keyboard");
+
+        let state = |app: &SettingsApp| code.toggle_state(&app.view.appearance).unwrap();
+        assert_eq!(state(&app), (true, true), "dimmed while the lights are off");
+        run_and_check(&mut app, "as it opens");
+        app.activate(Control::ToggleWindowButtons);
+        assert_eq!(state(&app), (true, false));
+        run_and_check(&mut app, "the apps light up with the switch they depend on");
+        app.activate(code);
+        assert_eq!(state(&app), (false, false));
+        let notepad = Control::WindowButtonsIn(app_of("notepad.exe"));
+        assert_eq!(notepad.toggle_state(&app.view.appearance), Some((true, false)));
+        app.activate(code);
+        assert_eq!(state(&app), (true, false));
     }
 
     #[test]

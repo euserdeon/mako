@@ -1,7 +1,7 @@
 use mako_chrome::{TrafficLightMetrics, TrafficLightSide, TrafficLightsLayout};
 use shell_core::i18n::SettingsStrings;
 use shell_core::{
-    AccentColor, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
+    AccentColor, AppExe, Appearance, BatteryDisplayMode, DockAppsScope, DockDisplays, DockHideMode,
     DockPosition, DockPreferences, GlassMode, GlassParameter, GlassPreset, InterfaceTheme,
     LAUNCHER_PLACES, Language, LanguagePreference, LauncherCard, LauncherSize, LauncherTab,
     MenuBarEventMode, SpotlightHotkey, TrayDisplayMode, WallpaperFit,
@@ -236,6 +236,10 @@ pub(super) enum Control {
     ToggleWindowSwitcher,
     /// Desktop & Dock → `Window tiling shortcuts`.
     ToggleWindowTiling,
+    /// Mako's traffic lights on other apps' windows.
+    ToggleWindowButtons,
+    /// Whether one app gets them.
+    WindowButtonsIn(AppExe),
     /// The button that opens a row's list. The choices in it are controls of their own.
     Popup(Popup),
     Minimize(MinimizeEffect),
@@ -391,6 +395,11 @@ impl Control {
             }
             Self::ToggleLauncherColumn => (launcher.show_column, false),
             Self::ToggleWindowTiling => (dock.show_window_tiling, false),
+            Self::ToggleWindowButtons => (appearance.window_buttons.on_the_left, false),
+            Self::WindowButtonsIn(app) => (
+                !appearance.window_buttons.left_out.contains(app),
+                !appearance.window_buttons.on_the_left,
+            ),
             Self::ToggleLaunchBounce => (dock.animate_launch, false),
             Self::ToggleIndicators => (dock.show_indicators, false),
             Self::ToggleRecents => (dock.show_recents, false),
@@ -452,6 +461,7 @@ pub(super) enum CardKind {
     Material,
     Dock,
     Windows,
+    WindowButtons,
     SystemOverlays,
     MenuBar,
     MenuBarControls,
@@ -722,6 +732,19 @@ impl Layout {
         scroll: f32,
         page: Page,
         t: &'static SettingsStrings,
+    ) -> Self {
+        Self::with_apps(width, height, scale, scroll, page, t, &[])
+    }
+
+    /// With a switch for each of `apps` where Settings lists them.
+    pub fn with_apps(
+        width: u32,
+        height: u32,
+        scale: f32,
+        scroll: f32,
+        page: Page,
+        t: &'static SettingsStrings,
+        apps: &[AppExe],
     ) -> Self {
         let w = width as f32 / scale;
         let h = height as f32 / scale;
@@ -1171,6 +1194,45 @@ impl Layout {
                 CardKind::Windows,
                 RectF::new(content_x, windows_top, card_w, y - windows_top),
             ));
+
+            y += 16.0;
+            sections.push((t.window_buttons, RectF::new(content_x, y, card_w, 18.0)));
+            y += 24.0;
+            toggles.push(ToggleRow {
+                control: Control::ToggleWindowButtons,
+                label: t.window_buttons_left,
+                subtitle: t.window_buttons_left_hint,
+                rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT_WITH_SUBTITLE),
+                divider: false,
+                enabled: true,
+            });
+            let buttons_h = TOGGLE_ROW_HEIGHT_WITH_SUBTITLE + 6.0;
+            cards.push((
+                CardKind::WindowButtons,
+                RectF::new(content_x, y, card_w, buttons_h),
+            ));
+            y += buttons_h;
+            if !apps.is_empty() {
+                y += 12.0;
+                sections.push((t.window_buttons_apps, RectF::new(content_x, y, card_w, 18.0)));
+                y += 24.0;
+                let apps_top = y;
+                for (index, app) in apps.iter().enumerate() {
+                    toggles.push(ToggleRow {
+                        control: Control::WindowButtonsIn(*app),
+                        label: app.label(),
+                        subtitle: "",
+                        rect: RectF::new(inner_x, y, inner_w, TOGGLE_ROW_HEIGHT),
+                        divider: index > 0,
+                        enabled: true,
+                    });
+                    y += TOGGLE_ROW_HEIGHT;
+                }
+                cards.push((
+                    CardKind::WindowButtons,
+                    RectF::new(content_x, apps_top, card_w, y - apps_top),
+                ));
+            }
 
             y += 16.0;
             sections.push((t.system_overlays, RectF::new(content_x, y, card_w, 18.0)));
@@ -2447,6 +2509,7 @@ mod tests {
                 Control::ToggleMediaHud,
                 Control::ToggleWindowSwitcher,
                 Control::ToggleWindowTiling,
+                Control::ToggleWindowButtons,
             ] {
                 assert!(controls.contains(&wanted), "{wanted:?} is interactive");
             }

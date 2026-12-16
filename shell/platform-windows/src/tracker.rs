@@ -1428,6 +1428,21 @@ fn inspect_window_cached(
     })
 }
 
+/// The program of a window. The windows of packaged apps belong to one host for all of them,
+/// so for those it is the program of the app inside.
+pub(crate) fn window_exe_path(hwnd: HWND) -> Option<String> {
+    let path = query_process_exe_path(crate::window_query::window_pid(hwnd))?;
+    if !path.to_ascii_lowercase().ends_with("applicationframehost.exe") {
+        return Some(path);
+    }
+    let core = windows::core::w!("Windows.UI.Core.CoreWindow");
+    // SAFETY: Reads the first child of that class, if any.
+    let inside = unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowExW(Some(hwnd), None, core, None) }.ok();
+    inside
+        .and_then(|core| query_process_exe_path(crate::window_query::window_pid(core)))
+        .or(Some(path))
+}
+
 fn query_process_exe_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;

@@ -393,7 +393,7 @@ fn ensure_preview_class() -> bool {
     })
 }
 
-fn draw_tile_preview_frame(
+pub(crate) fn draw_tile_preview_frame(
     pixels: &mut [u32],
     w: usize,
     h: usize,

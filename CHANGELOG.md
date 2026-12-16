@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ### Added
 
+- **Window buttons on the left (beta):** *Settings → Desktop & Dock* can give other apps' windows macOS's traffic lights on the left, the same as Finder's. Off by default; any app can be left out, and turning it off puts everything back. Apps that run as administrator keep their own for now.
 - **Launcher (Windows key):**
   - One tap of the Windows key pours a drop of the Dock's own Liquid Glass out of it and opens it, in a single motion, into the launcher; the drop lets go of the Dock as it settles. Another tap, `Esc`, a click outside or a launch makes it flow back.
   - Tabs along its bottom: *Home* (most used apps and recent files with their thumbnails), *Apps* (all of them, by kind), *Files* and *Actions*, a board of live tiles (a timer dial, the wallpaper, screen capture, the appearance, Do Not Disturb, downloads, the Dock, the Trash); *Clipboard* can be added in Settings. Typing searches at once, as in Spotlight.

@@ -1,0 +1,312 @@
+//! The windows Mako lays over another app's title bar, and what the pointer does on them.
+//!
+//! They belong to Mako alone. The app's window is never their owner: Windows would join the
+//! input of both, and a hitch in Mako would hold back the app's clicks.
+
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+use shell_core::ScreenRect;
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush,
+    DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties,
+};
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, LoadCursorW,
+    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::w;
+
+use crate::gdi_dib::DibSurface;
+
+/// Something that happened to one of these windows, handled after its message returned.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Seen {
+    Pointer(Pointer),
+    /// Colours, theme or displays changed.
+    Look,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Pointer {
+    pub surface: HWND,
+    /// The mouse message, `WM_MOUSELEAVE` or `WM_CAPTURECHANGED`.
+    pub message: u32,
+    /// Where, on the screen.
+    pub at: POINT,
+    /// The buttons and keys held, as the message had them.
+    pub held: usize,
+}
+
+thread_local! {
+    static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn take_seen() -> Vec<Seen> {
+    SEEN.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+}
+
+fn push(what: Seen) {
+    SEEN.with(|seen| {
+        if let Ok(mut seen) = seen.try_borrow_mut() {
+            seen.push(what);
+        }
+    });
+}
+
+unsafe extern "system" fn wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        // A press here leaves the app in charge of who is in front.
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
+        | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
+            let mut at = POINT {
+                x: i32::from(lparam.0 as u16 as i16),
+                y: i32::from((lparam.0 >> 16) as u16 as i16),
+            };
+            // SAFETY: Plain conversion for our own window.
+            let _ = unsafe { ClientToScreen(hwnd, &mut at) };
+            push(Seen::Pointer(Pointer {
+                surface: hwnd,
+                message,
+                at,
+                held: wparam.0,
+            }));
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE | WM_CAPTURECHANGED => {
+            let at = POINT::default();
+            push(Seen::Pointer(Pointer {
+                surface: hwnd,
+                message,
+                at,
+                held: 0,
+            }));
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE => push(Seen::Look),
+        _ => {}
+    }
+    // SAFETY: The default for everything else.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// Painted by Mako. The pointer goes through where nothing is painted.
+    Painted,
+    /// Painted, and the pointer always goes through.
+    Label,
+    /// Shows a live piece of another window.
+    Mirror,
+}
+
+/// One of those windows.
+pub(super) struct Surface(HWND);
+
+impl Surface {
+    pub fn new(kind: Kind) -> Option<Self> {
+        static CLASS: OnceLock<bool> = OnceLock::new();
+        let class = w!("MakoTitleStrip");
+        // SAFETY: Our own module, class and window, destroyed when dropped on this thread.
+        unsafe {
+            let module: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+            let registered = *CLASS.get_or_init(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: module,
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc) != 0
+            });
+            if !registered {
+                return None;
+            }
+            let look: WINDOW_EX_STYLE = match kind {
+                Kind::Painted => WS_EX_LAYERED,
+                Kind::Label => WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                Kind::Mirror => WS_EX_NOREDIRECTIONBITMAP,
+            };
+            let style = look | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let hwnd = CreateWindowExW(
+                style,
+                class,
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(module),
+                None,
+            )
+            .ok()?;
+            let off = BOOL_TRUE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const off).cast(),
+                size_of_val(&off) as u32,
+            );
+            Some(Self(hwnd))
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.0
+    }
+
+    pub fn hide(&self) {
+        // SAFETY: Our own window.
+        let _ = unsafe { ShowWindow(self.0, SW_HIDE) };
+    }
+
+    /// Paints it with premultiplied pixels, at the size they have.
+    pub fn paint(&self, pixels: &[u32], width: i32, height: i32) {
+        if width <= 0 || height <= 0 || pixels.len() < (width * height) as usize {
+            return;
+        }
+        let Ok(mut dib) = DibSurface::new(width as u32, height as u32) else {
+            return;
+        };
+        let count = (width * height) as usize;
+        dib.pixels_mut()[..count].copy_from_slice(&pixels[..count]);
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: Our own window and a bitmap alive through the call.
+        let _ = unsafe {
+            UpdateLayeredWindow(
+                self.0,
+                None,
+                None,
+                Some(&size),
+                Some(dib.mem_dc()),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        };
+    }
+
+    /// Tells when the pointer goes away.
+    pub fn watch_leave(&self) {
+        let mut event = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.0,
+            dwHoverTime: 0,
+        };
+        // SAFETY: Our own window.
+        let _ = unsafe { TrackMouseEvent(&mut event) };
+    }
+}
+
+const BOOL_TRUE: i32 = 1;
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // SAFETY: Made by this thread and destroyed once.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// A live piece of another app's window, shown in a [`Kind::Mirror`]. Windows draws it, so it
+/// costs Mako no frame.
+pub(super) struct Mirror {
+    host: HWND,
+    source: HWND,
+    id: isize,
+    /// Alternates, so that asking for the same thing again still draws it again.
+    odd: bool,
+}
+
+impl Mirror {
+    pub fn new(host: HWND, source: HWND) -> Option<Self> {
+        // SAFETY: Two live windows; unregistered when dropped.
+        let id = unsafe { DwmRegisterThumbnail(host, source) }.ok()?;
+        Some(Self {
+            host,
+            source,
+            id,
+            odd: false,
+        })
+    }
+
+    /// Shows `from` of the source at `to` of the host. `whole` counts `from` from the corner of
+    /// the window with its frame, rather than from its contents.
+    pub fn show(&mut self, from: ScreenRect, to: ScreenRect, whole: bool) {
+        let rect = |r: ScreenRect| RECT {
+            left: r.x,
+            top: r.y,
+            right: r.right(),
+            bottom: r.bottom(),
+        };
+        self.odd = !self.odd;
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_RECTSOURCE
+                | DWM_TNP_OPACITY
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: rect(to),
+            rcSource: rect(from),
+            opacity: if self.odd { 255 } else { 254 },
+            fVisible: true.into(),
+            fSourceClientAreaOnly: (!whole).into(),
+        };
+        // SAFETY: A registration of ours.
+        let _ = unsafe { DwmUpdateThumbnailProperties(self.id, &properties) };
+    }
+
+    /// Makes it anew: Windows at times stops drawing one after its window was resized. The old
+    /// one goes once the new one is up, so nothing blinks.
+    pub fn renew(&mut self, from: ScreenRect, to: ScreenRect, whole: bool) {
+        let Some(mut fresh) = Self::new(self.host, self.source) else {
+            return;
+        };
+        fresh.show(from, to, whole);
+        // SAFETY: Waits for the next frame.
+        let _ = unsafe { DwmFlush() };
+        *self = fresh;
+    }
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        // SAFETY: Registered by us, once.
+        let _ = unsafe { DwmUnregisterThumbnail(self.id) };
+    }
+}

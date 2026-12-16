@@ -21,6 +21,7 @@ pub mod theme;
 pub mod tiling;
 pub mod tray_filter;
 pub mod window;
+pub mod window_buttons;
 
 pub mod appearance;
 pub mod calendar;
@@ -86,6 +87,7 @@ pub use stack::{
 pub use switcher::{MruWindowOrder, SwitcherAppEntry, SwitcherPhase, WindowSwitcherState};
 pub use theme::{DockTheme, DockThemeMode};
 pub use tiling::{TileAction, TileHistory, compute_cross_monitor_rect, compute_tile_rect};
+pub use window_buttons::{AppExe, AppsLeftOut, WindowButtonsPreferences};
 pub use window::{
     IconBitmap, MonitorMetrics, ScreenRect, WindowId, WindowInfo, display_name_from_exe,
     normalize_app_id,

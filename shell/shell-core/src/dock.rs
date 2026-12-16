@@ -15,6 +15,7 @@ use crate::display::{DockAppsScope, DockDisplays, DockPosition};
 use crate::dock_visibility::DockHideMode;
 use crate::error::CoreError;
 use crate::launcher::LauncherPreferences;
+use crate::window_buttons::WindowButtonsPreferences;
 use crate::menu_bar::MenuBarConfig;
 use crate::policy::should_show_in_dock;
 use crate::stack::{PinnedStack, StackDisplayAs, StackSortBy, StackViewMode};
@@ -118,6 +119,9 @@ pub struct DockConfig {
     /// `Settings → Launcher`: what it shows, in which order, and its look.
     #[serde(default)]
     pub launcher: LauncherPreferences,
+    /// Where the buttons of other apps' windows are.
+    #[serde(default)]
+    pub window_buttons: WindowButtonsPreferences,
     /// Automatically swap Windows desktop wallpaper when switching between Light and Dark themes.
     #[serde(default)]
     pub dynamic_wallpaper: bool,
@@ -235,6 +239,7 @@ impl DockConfig {
             show_window_tiling: true,
             launcher_key: true,
             launcher: LauncherPreferences::default(),
+            window_buttons: WindowButtonsPreferences::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,
@@ -357,6 +362,7 @@ impl DockConfig {
             menu_bar: self.menu_bar,
             launcher: self.launcher.sanitize(),
             desktop: self.desktop.sanitize(),
+            window_buttons: self.window_buttons,
         }
     }
 
@@ -384,6 +390,7 @@ impl DockConfig {
         self.launcher_key = dock.launcher_key;
         self.menu_bar = appearance.menu_bar;
         self.launcher = appearance.launcher.sanitize();
+        self.window_buttons = appearance.window_buttons;
         self.desktop = appearance.desktop.sanitize();
         self.theme = mode;
         self.tint_level = appearance.glass.tint_level;
@@ -1346,6 +1353,7 @@ impl DockModel {
             show_window_tiling: true,
             launcher_key: true,
             launcher: LauncherPreferences::default(),
+            window_buttons: WindowButtonsPreferences::default(),
             dynamic_wallpaper: false,
             light_wallpaper: None,
             dark_wallpaper: None,

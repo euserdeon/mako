@@ -680,6 +680,9 @@ pub struct Appearance {
     /// Settings → Desktop.
     #[serde(default)]
     pub desktop: crate::desktop::DesktopPreferences,
+    /// Where the buttons of other apps' windows are.
+    #[serde(default)]
+    pub window_buttons: crate::window_buttons::WindowButtonsPreferences,
 }
 
 impl Appearance {
@@ -746,6 +749,9 @@ mod tests {
         custom.launcher.put_tab(0, None);
         custom.launcher.blur_around = true;
         custom.desktop.use_stacks = true;
+        custom.window_buttons.on_the_left = true;
+        let app = crate::AppExe::new("notepad.exe").unwrap();
+        custom.window_buttons.left_out.set(app, true);
 
         let json = custom.to_profile_json().unwrap();
         let imported = Appearance::from_profile_json(&json).unwrap();

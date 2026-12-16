@@ -363,6 +363,11 @@ catalog! {
         launcher_reset_hint,
         window_tiling,
         window_tiling_hint,
+        window_buttons,
+        window_buttons_left,
+        window_buttons_left_hint,
+        window_buttons_apps,
+        beta,
         // Menu Bar pane.
         show_menu_bar,
         show_menu_bar_hint,

@@ -45,7 +45,7 @@ mod windows_app {
         SystemStatusWorker, TaskbarReplacementGuard, TilingHotkeysGuard,
         TopBarEffect, TopBarModalJob, TopMenuBarHost, TraySyncSlot, Win32AppBarHost,
         Win32IconProvider, Win32MenuStylerGuard, Win32WindowTracker, WinEventHookGuard,
-        WindowAnimator, WindowShadowGuard, WindowSwitcherService, WindowTopSettleAnimator,
+        WindowAnimator, WindowShadowGuard, TitleStripAction, TitleStripLook, TitleStripService, WindowSwitcherService, WindowTopSettleAnimator,
         all_monitors_metrics, apply_desktop_wallpaper,
         default_downloads_folder, display_metrics, display_rect_of_window, displays, share_dock_config_path,
         displays_changed, enable_per_monitor_v2, end_process_after, execute_tile_action, is_active_window,
@@ -534,6 +534,11 @@ mod windows_app {
         switcher: Option<WindowSwitcherService>,
         /// Actions emitted by the Window Switcher thread for the Dock's Genie/focus pipeline.
         switcher_actions: Receiver<SwitcherAction>,
+        /// The traffic lights on the left of other apps' windows, while on in Settings.
+        title_strips: Option<TitleStripService>,
+        /// What they ask to be minimized or closed, and how a new one asks.
+        strip_actions: Receiver<TitleStripAction>,
+        strip_tx: Sender<TitleStripAction>,
         /// Global `Ctrl+Alt+...` window tiling hotkeys (RAII, unregistered live when disabled).
         tiling_hotkeys: Option<TilingHotkeysGuard>,
         /// Opens the launcher with a tap of the Windows key, while it is on in Settings.
@@ -679,6 +684,13 @@ mod windows_app {
     }
 
     /// The Dock's look for these settings.
+    fn strip_look(appearance: Appearance, os_dark: bool) -> TitleStripLook {
+        TitleStripLook {
+            dark: appearance.interface.dark(os_dark),
+            accent: appearance.accent,
+        }
+    }
+
     fn dock_theme(appearance: Appearance, os_dark: bool) -> DockTheme {
         DockTheme::from_appearance(appearance, os_dark)
     }
@@ -2032,6 +2044,23 @@ mod windows_app {
             }
         }
 
+        /// A window minimized or closed with the lights Mako put on it goes as one minimized or
+        /// closed in the Dock.
+        fn handle_strip_action(&mut self, action: TitleStripAction) {
+            match action {
+                TitleStripAction::Close(win) => self.close_window(win),
+                TitleStripAction::Minimize(win) => {
+                    let icon = self
+                        .windows
+                        .iter()
+                        .find(|window| window.id == win)
+                        .and_then(|window| self.model.index_of(&window.app_id))
+                        .map_or_else(|| self.glass_screen_rect(), |idx| self.icon_screen_rect(idx));
+                    self.minimize_into(win, icon);
+                }
+            }
+        }
+
         fn handle_switcher_action(&mut self, action: SwitcherAction) {
             let icon_rect_for = |app: &Self, app_id: &str| {
                 app.model
@@ -2096,6 +2125,8 @@ mod windows_app {
             }
             // The Windows key is Start's again at once.
             main.launcher_key = None;
+            // Every window has its own buttons back.
+            main.title_strips = None;
             main.window_animator.shutdown();
             main.switcher = None;
             main.hud = None;
@@ -2654,6 +2685,7 @@ mod windows_app {
             let previous_mode = self.theme.mode;
             let previous_hide = self.appearance.dock.hide_mode;
             let previous_dock = self.appearance.dock;
+            let previous_buttons = self.appearance.window_buttons;
             if self.appearance != appearance {
                 let spoken = |of: &Appearance| of.menu_bar.language.resolve(self.system_lang);
                 let language = spoken(&appearance);
@@ -2719,6 +2751,18 @@ mod windows_app {
                     } else {
                         None
                     };
+                }
+                if previous_buttons.on_the_left == appearance.window_buttons.on_the_left {
+                    if let Some(strips) = main.title_strips.as_ref().filter(|_| appearance_changed) {
+                        strips.apply(appearance.window_buttons, strip_look(appearance, self.os_dark));
+                    }
+                } else {
+                    main.title_strips = TitleStripService::start(
+                        appearance.window_buttons,
+                        strip_look(appearance, self.os_dark),
+                        main.strip_tx.clone(),
+                        main.wake,
+                    );
                 }
                 main.menu_styler.set_dark_mode(now_dark);
                 if previous_dark != now_dark && main.dynamic_wallpaper {
@@ -4556,6 +4600,8 @@ mod windows_app {
                     let mut calendar = false;
                     let switcher_actions: Vec<SwitcherAction> =
                         main.switcher_actions.try_iter().collect();
+                    let strip_actions: Vec<TitleStripAction> =
+                        main.strip_actions.try_iter().collect();
                     let media_update = main.media_watch.as_ref().and_then(MediaWatcher::take);
                     while let Ok(message) = main.ipc_rx.try_recv() {
                         match message {
@@ -4668,6 +4714,9 @@ mod windows_app {
                     }
                     for action in switcher_actions {
                         self.handle_switcher_action(action);
+                    }
+                    for action in strip_actions {
+                        self.handle_strip_action(action);
                     }
                     self.handle_requests(window);
                 }
@@ -5165,6 +5214,7 @@ mod windows_app {
 
         let (request_tx, requests) = mpsc::channel();
         let (switcher_tx, switcher_actions) = mpsc::channel();
+        let (strip_tx, strip_actions) = mpsc::channel();
         let trash_monitor = Some(AsyncTrashMonitor::start(window.hwnd()));
         let main = MainServices {
             window_animator,
@@ -5198,6 +5248,20 @@ mod windows_app {
                 window.ipc_wake_handle(),
             ),
             switcher_actions,
+            title_strips: cli
+                .smoke_test_ms
+                .is_none()
+                .then(|| {
+                    TitleStripService::start(
+                        appearance.window_buttons,
+                        strip_look(appearance, os_dark),
+                        strip_tx.clone(),
+                        window.ipc_wake_handle(),
+                    )
+                })
+                .flatten(),
+            strip_actions,
+            strip_tx,
             tiling_hotkeys: appearance
                 .dock
                 .show_window_tiling
