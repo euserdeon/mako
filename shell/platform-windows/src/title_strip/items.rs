@@ -2,6 +2,9 @@
 //! and its name, to light it up under the pointer, and pressing it in apps that take no mouse
 //! messages. Runs on a thread of its own, as it waits for the app.
 
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
 use shell_core::ScreenRect;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{
@@ -25,6 +28,8 @@ use crate::window_query::window_rect;
 
 /// How long the app may take to answer.
 const ANSWER_MS: u32 = 1500;
+/// How long what was found is taken for what is there, without asking for all of it again.
+const KNOWN_FOR: Duration = Duration::from_secs(20);
 
 /// Something in the bar that can be pressed, from the bar's top left corner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,36 +188,97 @@ fn find(
     search().unwrap_or_default()
 }
 
-/// What is in `bar`, the part of the bar of `hwnd` that is moved.
-pub(super) fn list(hwnd: HWND, bar: ScreenRect, scale: f32) -> Vec<Item> {
-    let Some(_com) = Com::enter() else {
-        return Vec::new();
-    };
-    automation()
-        .map(|uia| {
-            find(&uia, hwnd, bar, scale)
-                .into_iter()
-                .map(|(item, _)| item)
-                .collect()
-        })
-        .unwrap_or_default()
+/// What was found in the bar of a window, and when.
+struct Found {
+    hwnd: isize,
+    bar: ScreenRect,
+    at: Instant,
+    items: Vec<(Item, IUIAutomationElement)>,
 }
 
-/// Presses what is at a place of `bar`. `false` when nothing there can be pressed this way.
-pub(super) fn press(hwnd: HWND, bar: ScreenRect, scale: f32, x: i32, y: i32) -> bool {
+impl Found {
+    /// The smallest thing at a place of the bar, if it is still where it was found.
+    fn at(&self, x: i32, y: i32) -> Option<&IUIAutomationElement> {
+        let (item, element) = self
+            .items
+            .iter()
+            .filter(|(item, _)| item.rect.contains(x, y))
+            .min_by_key(|(item, _)| i64::from(item.rect.width) * i64::from(item.rect.height))?;
+        // SAFETY: A COM call on a live element.
+        let now = unsafe { element.CurrentBoundingRectangle() }.ok()?;
+        let same = (now.left - self.bar.x - item.rect.x).abs() <= 2
+            && (now.right - self.bar.x - item.rect.right()).abs() <= 2;
+        same.then_some(element)
+    }
+}
+
+/// Something to find out about the bar of an app, or to do in it.
+pub(super) enum Ask {
+    /// Lists what is in `bar`, the part of the bar of a window that is moved.
+    List(isize, ScreenRect, f32),
+    /// Presses what is at a place of it.
+    Press(isize, ScreenRect, f32, i32, i32),
+}
+
+/// Tells what came of it: what is there, or whether something was pressed.
+pub(super) enum Answer {
+    Listed(isize, Vec<Item>),
+    Pressed(isize, bool),
+}
+
+/// The thread that asks apps through UI Automation, for all of them. Finding things takes an app a
+/// third of a second: what was found as the pointer came is at hand when it presses.
+pub(super) fn start(answer: impl Fn(Answer) + Send + 'static) -> Sender<Ask> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("mako-title-items".into())
+        .spawn(move || serve(&rx, &answer));
+    tx
+}
+
+fn serve(asked: &Receiver<Ask>, answer: &impl Fn(Answer)) {
     let Some(_com) = Com::enter() else {
-        return false;
+        return;
     };
-    let Some(uia) = automation() else {
-        return false;
-    };
-    let found = find(&uia, hwnd, bar, scale);
-    let size = |item: &Item| i64::from(item.rect.width) * i64::from(item.rect.height);
-    let pressed = found
-        .iter()
-        .filter(|(item, _)| item.rect.contains(x, y))
-        .min_by_key(|(item, _)| size(item));
-    pressed.is_some_and(|(_, element)| act(element))
+    let mut uia: Option<IUIAutomation> = None;
+    let mut last: Option<Found> = None;
+    for ask in asked {
+        if uia.is_none() {
+            uia = automation();
+        }
+        let look = |hwnd: isize, bar: ScreenRect, scale: f32| Found {
+            hwnd,
+            bar,
+            at: Instant::now(),
+            items: uia
+                .as_ref()
+                .map(|uia| find(uia, HWND(hwnd as *mut _), bar, scale))
+                .unwrap_or_default(),
+        };
+        match ask {
+            Ask::List(hwnd, bar, scale) => {
+                let found = look(hwnd, bar, scale);
+                let items = found.items.iter().map(|(item, _)| item.clone()).collect();
+                last = Some(found);
+                answer(Answer::Listed(hwnd, items));
+            }
+            Ask::Press(hwnd, bar, scale, x, y) => {
+                let known = last
+                    .as_ref()
+                    .filter(|found| found.hwnd == hwnd && found.bar == bar)
+                    .filter(|found| found.at.elapsed() < KNOWN_FOR)
+                    .and_then(|found| found.at(x, y))
+                    .is_some_and(act);
+                let done = known || {
+                    let found = look(hwnd, bar, scale);
+                    let done = found.at(x, y).is_some_and(act);
+                    last = Some(found);
+                    done
+                };
+                answer(Answer::Pressed(hwnd, done));
+            }
+        }
+    }
 }
 
 fn act(element: &IUIAutomationElement) -> bool {

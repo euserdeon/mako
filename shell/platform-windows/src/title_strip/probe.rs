@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Interface;
 
-use super::read::{Picture, Reading, Told, across, has_own_lights, left_ink, read};
+use super::read::{Picture, Reading, Room, Told, across, has_own_lights, left_ink, read};
 use crate::gdi_dib::DibSurface;
 use crate::window_query::{frame_rect, window_rect};
 
@@ -47,6 +47,7 @@ pub(super) struct Shown {
     pub middle: i32,
     pub height: i32,
     pub across: Option<i32>,
+    pub tabs: bool,
 }
 
 /// What one look at a window came to.
@@ -265,6 +266,11 @@ fn look_at(hwnd: HWND, shift: i32, scale: f32, shown: Option<Shown>) -> Option<L
         && (shown.middle - reading.middle).abs() <= 2
     {
         reading.middle = shown.middle;
+    }
+    // The crosses of narrow tabs go: it is a bar with tabs all the same.
+    if shown.is_some_and(|shown| shown.tabs) && !reading.is_blank() {
+        reading.tabs = true;
+        reading.room = Room::Whole;
     }
     let free_from = reading.cut() + shift;
     let grips = reading

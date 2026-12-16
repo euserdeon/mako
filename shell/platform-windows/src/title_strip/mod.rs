@@ -25,6 +25,7 @@ mod strip;
 mod surface;
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -50,11 +51,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 pub(crate) use self::dress::dress;
-use self::items::Item;
+use self::items::{Answer, Ask, Item};
 use self::pointer::Held;
 use self::probe::{Com, Look, Probe, Shown, caret_top, look};
 use self::read::Reading;
-use self::strip::{Opened, Part, Strip};
+use self::strip::{A_CHANGE, NEW_WINDOW, Opened, Part, Strip};
 use self::surface::{Seen, Surface, take_seen};
 use crate::dpi::{MonitorEntry, all_monitors_metrics};
 use crate::msg_wait::join_answering_messages;
@@ -69,6 +70,8 @@ use crate::window_query::{
 const MENU_AFTER: Duration = Duration::from_millis(1200);
 /// Two readings have to agree; this many may not before it waits for the next change.
 const MOST_READS: u8 = 14;
+/// How long a bar with tabs is left alone after something happened in it.
+const TABS_SETTLE_MS: u64 = 1200;
 /// How many apps' bars are remembered.
 const MOST_KNOWN: usize = 48;
 /// The least between two questions about the text cursor of one app.
@@ -79,6 +82,10 @@ const CARET_EVERY: Duration = Duration::from_millis(250);
 pub enum TitleStripAction {
     Minimize(WindowId),
     Close(WindowId),
+    /// Maximize it or restore it, whichever it is not: `zoom_now` does it.
+    Zoom(WindowId),
+    /// A light of it was pressed: what is about to happen may be animated.
+    Press(WindowId),
 }
 
 /// How the snap preview is tinted.
@@ -91,12 +98,40 @@ pub struct TitleStripLook {
 enum Word {
     Apply(WindowButtonsPreferences, TitleStripLook),
     Looked(isize, Look),
+    /// The picture of the window is over it: it may be maximized or restored.
+    ZoomNow(isize),
     /// Whether the app's text cursor is in its bar.
     Caret(isize, bool),
-    Listed(isize, Vec<Item>),
-    /// Pressed through UI Automation, or not, at a place of the screen.
-    Pressed(isize, bool, POINT),
+    /// What came of something asked through UI Automation.
+    Items(Answer),
     Stop,
+}
+
+/// To the thread of the strips, while there is one.
+static STRIPS: Mutex<Option<Line>> = Mutex::new(None);
+
+/// Maximizes a window, or restores it, with its strip out of the way until it is done. Called with
+/// the picture of the window over it, or when there is no animation.
+pub fn zoom_now(win: WindowId) {
+    let raw = win.0 as isize;
+    let line = STRIPS.lock().ok().and_then(|line| line.clone());
+    match line {
+        Some(line) => line.say(Word::ZoomNow(raw)),
+        None => pointer::toggle_zoom(window(raw)),
+    }
+}
+
+/// The window the animations are drawn on, while it shows.
+static ANIMATION: AtomicIsize = AtomicIsize::new(0);
+
+/// The animations are drawn over everything on `overlay` from now on, or no more.
+pub(crate) fn set_animation_over(overlay: Option<HWND>) {
+    let raw = overlay.map_or(0, |overlay| overlay.0 as isize);
+    ANIMATION.store(raw, Ordering::Release);
+}
+
+fn animation_over() -> HWND {
+    window(ANIMATION.load(Ordering::Acquire))
 }
 
 /// Sends to the thread of the strips and wakes it.
@@ -161,6 +196,9 @@ impl TitleStripService {
             tx,
             thread: id_rx.recv().ok()?,
         };
+        if let Ok(mut strips) = STRIPS.lock() {
+            *strips = Some(line.clone());
+        }
         Some(Self {
             line,
             thread: Some(thread),
@@ -175,6 +213,9 @@ impl TitleStripService {
 
 impl Drop for TitleStripService {
     fn drop(&mut self) {
+        if let Ok(mut strips) = STRIPS.lock() {
+            *strips = None;
+        }
         self.line.say(Word::Stop);
         if let Some(thread) = self.thread.take() {
             join_answering_messages(thread, Instant::now() + Duration::from_secs(2));
@@ -292,6 +333,8 @@ struct Known {
     style: u32,
     reading: Reading,
     standard: bool,
+    /// Behind other windows, and in front.
+    looks: [Option<Reading>; 2],
 }
 
 struct Strips {
@@ -316,6 +359,9 @@ struct Strips {
     known: Vec<Known>,
     /// To the thread that asks apps where their text cursor is, once one was asked.
     carets: Option<Sender<CaretOf>>,
+    /// To the thread that asks them what is in their bar, and where the last press was.
+    asks: Option<Sender<Ask>>,
+    pressed_at: POINT,
     last_frame: Option<Instant>,
 }
 
@@ -347,6 +393,8 @@ impl Strips {
             lights: TrafficLightRasterCache::new(),
             known: Vec::new(),
             carets: None,
+            asks: None,
+            pressed_at: POINT::default(),
             last_frame: None,
         }
     }
@@ -467,9 +515,8 @@ impl Strips {
             self.strips.push(strip);
             let index = self.strips.len() - 1;
             self.show_as_known(index);
+            self.strips[index].stir(NEW_WINDOW);
             self.read(index);
-            // A new window may draw itself late.
-            self.later(hwnd, Task::ReadLate, 400);
         }
     }
 
@@ -496,8 +543,11 @@ impl Strips {
             told: false,
             grips: Vec::new(),
         };
+        let looks = known.looks.clone();
         let strip = &mut self.strips[index];
+        strip.looks = looks;
         strip.adopt(probe);
+        strip.show_kept_look();
         strip.stack(true);
     }
 
@@ -513,6 +563,7 @@ impl Strips {
             style: boxes_of(strip.target),
             reading: shown.reading.clone(),
             standard: shown.standard,
+            looks: strip.looks.clone(),
         };
         self.known.retain(|other| {
             (other.app, &other.class, other.style) != (known.app, &known.class, known.style)
@@ -556,6 +607,15 @@ impl Strips {
                 }
             }
             Word::Looked(raw, look) => self.looked(window(raw), look),
+            Word::ZoomNow(raw) => {
+                // It is there again as soon as the window has its new place, under the picture;
+                // until then it would be left where the window no longer is.
+                if let Some(index) = self.index(window(raw)) {
+                    self.strips[index].step_out();
+                    self.later(window(raw), Task::TakeBack, 500);
+                }
+                pointer::toggle_zoom(window(raw));
+            }
             Word::Caret(raw, in_bar) => {
                 if let Some(index) = self.index(window(raw)) {
                     let strip = &mut self.strips[index];
@@ -567,15 +627,15 @@ impl Strips {
                     }
                 }
             }
-            Word::Listed(raw, items) => {
+            Word::Items(Answer::Listed(raw, items)) => {
                 if let Some(index) = self.index(window(raw)) {
                     self.strips[index].listing = false;
                     self.strips[index].items = Some(items);
                 }
             }
-            Word::Pressed(raw, done, at) => {
+            Word::Items(Answer::Pressed(raw, done)) => {
                 if !done {
-                    self.give_click(window(raw), at, false);
+                    self.give_click(window(raw), self.pressed_at, false);
                 }
                 self.look_again(window(raw));
             }
@@ -585,12 +645,21 @@ impl Strips {
 
     // ---- Reading the bar ----------------------------------------------------------------
 
+    /// Looks at a bar in which something happened. Every look holds up the app for a frame or two, so
+    /// one with tabs, all of which is shown as the app draws it, is looked at once that is over.
+    fn look_after(&mut self, index: usize, ms: u64) {
+        let strip = &self.strips[index];
+        let tabs = strip.shown.as_ref().is_some_and(|shown| shown.reading.tabs);
+        let (hwnd, ms) = (strip.target, if tabs { TABS_SETTLE_MS } else { ms });
+        self.later(hwnd, Task::Read, ms);
+    }
+
     /// After something that may have changed the bar.
     fn look_again(&mut self, hwnd: HWND) {
         if let Some(index) = self.index(hwnd) {
             self.strips[index].items = None;
-            self.later(hwnd, Task::Read, 120);
-            self.later(hwnd, Task::ReadLate, 600);
+            self.strips[index].stir(A_CHANGE);
+            self.look_after(index, 40);
             self.later(hwnd, Task::Renew, 650);
         }
     }
@@ -610,6 +679,7 @@ impl Strips {
             middle: shown.reading.middle,
             height: shown.reading.height,
             across: shown.reading.across,
+            tabs: shown.reading.tabs,
         });
         let line = self.line.clone();
         let spawned = std::thread::Builder::new()
@@ -622,7 +692,28 @@ impl Strips {
         }
     }
 
+    /// What a look came to, and when the next one is: one that comes after what was drawn late
+    /// is the one that counts.
     fn looked(&mut self, hwnd: HWND, look: Look) {
+        let own = matches!(look, Look::Own);
+        self.take_look(hwnd, look);
+        if let Some(index) = self.index(hwnd).filter(|_| !own)
+            && let Some(wait) = self.strips[index].next_look()
+        {
+            let wait = wait.as_millis() as u64;
+            // A second look at something new comes sooner.
+            let soon = self.due.iter().any(|(at, other, task)| {
+                *other == hwnd
+                    && *task == Task::Read
+                    && *at <= Instant::now() + Duration::from_millis(wait)
+            });
+            if !soon {
+                self.later(hwnd, Task::Read, wait);
+            }
+        }
+    }
+
+    fn take_look(&mut self, hwnd: HWND, look: Look) {
         let Some(index) = self.index(hwnd) else {
             return;
         };
@@ -668,21 +759,27 @@ impl Strips {
                 .as_ref()
                 .is_some_and(|other| other.reading.same_shape(&probe.reading))
         };
+        // An app that has not drawn its bar yet, where it is known what will be there.
+        if !strip.settled()
+            && probe.reading.is_blank()
+            && strip.shown.as_ref().is_some_and(|shown| !shown.reading.is_blank())
+        {
+            strip.pending = None;
+            return;
+        }
         // What Windows or the app itself says of the buttons needs no second look to be believed,
         // and so the lights are there as soon as the window is.
         let sure = strip.shown.is_none() && probe.told;
         if like(&strip.shown) {
             strip.refresh(probe);
-            self.remember(index);
+            strip.keep_look();
+            if strip.settled() {
+                self.remember(index);
+            }
         } else if sure || like(&strip.pending) {
             strip.adopt(probe);
             strip.stack(true);
             self.later(hwnd, Task::Renew, 260);
-            if sure {
-                self.later(hwnd, Task::Read, 60);
-            } else {
-                self.remember(index);
-            }
         } else {
             strip.pending = Some(probe);
             if tries < MOST_READS {
@@ -766,6 +863,7 @@ impl Strips {
                 for strip in &mut self.strips {
                     let front = strip.in_front();
                     if strip.chrome.on_focus_changed(front) {
+                        strip.show_kept_look();
                         strip.retarget();
                         turned.push(strip.target);
                     }
@@ -797,8 +895,15 @@ impl Strips {
             }
             Event::Renamed(hwnd) => {
                 if let Some(index) = self.index(hwnd) {
-                    self.strips[index].items = None;
-                    self.later(hwnd, Task::Read, 250);
+                    let strip = &mut self.strips[index];
+                    strip.items = None;
+                    // A tab may have come or gone. A title that counts seconds is no such thing.
+                    if strip.stirred.elapsed() > A_CHANGE * 2 {
+                        strip.stir(A_CHANGE);
+                        self.look_after(index, 40);
+                    } else {
+                        self.look_after(index, 250);
+                    }
                 }
             }
             Event::Turned(hwnd) => {
@@ -859,6 +964,9 @@ impl Strips {
         if (before.width, before.height) != (now.width, now.height) {
             self.later(hwnd, Task::Read, 40);
             self.later(hwnd, Task::ReadLate, 900);
+        } else if (before.x, before.y) != (now.x, now.y) {
+            // The desktop seen through its bar is another one there.
+            self.later(hwnd, Task::ReadLate, 200);
         }
     }
 
@@ -973,7 +1081,8 @@ impl Strips {
 fn wants(preferences: &WindowButtonsPreferences, app: AppExe) -> bool {
     // Mako's own apps draw them already.
     preferences.on_the_left
-        && !app.as_str().starts_with("mako-")
+        // But for a browser under this name, which the tests open for Mako itself to leave alone.
+        && (!app.as_str().starts_with("mako-") || cfg!(test) && app.as_str() == "mako-chrome.exe")
         && !preferences.left_out.contains(app)
 }
 
@@ -1080,6 +1189,13 @@ mod tests {
             dark: true,
             accent: AccentColor::Blue,
         };
+        // With the animations of the windows, as in the Dock.
+        let animator = std::env::var_os("MAKO_STRIP_ANIMATE").map(|_| {
+            let settings = shell_core::WindowAnimationSettings::default();
+            let mut animator = crate::win_anim::WindowAnimator::new(Default::default());
+            animator.apply_settings(settings);
+            animator
+        });
         let (actions, asked) = channel();
         let service = TitleStripService::start(preferences, look, actions, DockWakeHandle(0));
         assert!(service.is_some());
@@ -1089,6 +1205,19 @@ mod tests {
             let (id, command) = match action {
                 TitleStripAction::Minimize(id) => (id, SC_MINIMIZE),
                 TitleStripAction::Close(id) => (id, SC_CLOSE),
+                TitleStripAction::Press(id) => {
+                    if let Some(animator) = &animator {
+                        animator.window_pressed(id);
+                    }
+                    continue;
+                }
+                TitleStripAction::Zoom(id) => {
+                    match &animator {
+                        Some(animator) => animator.start_zoom(id, Box::new(move || zoom_now(id))),
+                        None => zoom_now(id),
+                    }
+                    continue;
+                }
             };
             let (what, none) = (WPARAM(command as usize), LPARAM(0));
             // SAFETY: What the Dock would do, without its animation.

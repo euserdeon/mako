@@ -2075,6 +2075,18 @@ mod windows_app {
         fn handle_strip_action(&mut self, action: TitleStripAction) {
             match action {
                 TitleStripAction::Close(win) => self.close_window(win),
+                TitleStripAction::Zoom(win) => {
+                    let zoom = Box::new(move || platform_windows::zoom_now(win));
+                    match &self.role {
+                        DockRole::Main(main) => main.window_animator.start_zoom(win, zoom),
+                        DockRole::Other(_) => zoom(),
+                    }
+                }
+                TitleStripAction::Press(win) => {
+                    if let DockRole::Main(main) = &self.role {
+                        main.window_animator.window_pressed(win);
+                    }
+                }
                 TitleStripAction::Minimize(win) => {
                     let app = self.windows.iter().find(|window| window.id == win);
                     // Into the Dock of the display it is on, when that has one.

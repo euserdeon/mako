@@ -81,6 +81,9 @@ const RESTORE_LIVE_CROSSFADE: Duration = Duration::from_millis(110);
 /// Crisp crossfade window for `ScaleMaximize`/`ScaleUnmaximize` when `LiveSecondary` arrives,
 /// keeping double-exposure minimal while ensuring a seamless pixel-exact handoff at the end.
 const SCALE_CROSSFADE: Duration = Duration::from_millis(60);
+/// How long after it started a window that was maximized or restored is covered for its live
+/// picture to come, which is taken once the app had time to draw itself.
+const SCALE_LIVE_WAIT: Duration = Duration::from_millis(450);
 /// Progress range over which `ScaleMaximize`/`ScaleUnmaximize` blends `old_tex` into `new_tex`:
 /// launches cleanly as `old_tex`, blends during peak spring velocity, and lands 100% crisp `new_tex`.
 const SCALE_CROSSFADE_MOTION_RANGE: (f32, f32) = (0.22, 0.72);
@@ -281,6 +284,9 @@ pub(crate) enum HoldWatch {
     /// An app opened from the Dock: a copy of the screen covers where its window will show,
     /// until the worker swaps in the window growing in (or the deadline passes).
     Launch,
+    /// The window is maximized or restored under its picture (`ScaleMaximize`,
+    /// `ScaleUnmaximize`), which goes there once it is.
+    Zoom,
 }
 
 /// Frame 0 held over a window until it acts (see [`ActiveAnimation::hold`]).
@@ -341,6 +347,8 @@ pub(crate) struct RenderFrameReport {
     /// Restored windows that just showed under the overlay: capture a fresh frame of each.
     pub(crate) confirmed_restores: Vec<isize>,
     pub(crate) completed_closes: Vec<isize>,
+    /// Windows just maximized or restored under their picture.
+    pub(crate) zoomed: Vec<isize>,
     /// The Dock icons that windows are going into or coming out of now.
     pub(crate) dock_icons: Vec<ScreenRect>,
 }
@@ -436,6 +444,7 @@ fn compute_crossfade_mix(
 /// reaches 1.0 before the overlay hides; never stalls if no secondary texture arrived.
 fn should_retire_scale_transition(
     progress: f32,
+    started_at: Instant,
     secondary_attached_at: Option<Instant>,
     now: Instant,
 ) -> bool {
@@ -444,7 +453,8 @@ fn should_retire_scale_transition(
     }
     match secondary_attached_at {
         Some(at) => now.saturating_duration_since(at) >= SCALE_CROSSFADE,
-        None => true,
+        // The app may still be drawing itself at its new size under the picture.
+        None => now.saturating_duration_since(started_at) >= SCALE_LIVE_WAIT,
     }
 }
 
@@ -1745,8 +1755,32 @@ impl OverlayRenderer {
                 }
             }
 
+            // 1b. A window zoomed under its picture: nothing moves until the app has done it.
+            if let Some(hold) = anim.hold.filter(|hold| hold.watch == HoldWatch::Zoom) {
+                let hwnd = HWND(anim.hwnd as *mut c_void);
+                // SAFETY: Read-only state queries.
+                let (there, zoomed) = unsafe {
+                    let there = IsWindow(Some(hwnd)).as_bool()
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool();
+                    (there, IsZoomed(hwnd).as_bool())
+                };
+                if there && zoomed == (anim.kind == AnimKind::ScaleMaximize) {
+                    anim.hold = None;
+                    state_changed = true;
+                    report.zoomed.push(anim.hwnd);
+                } else if !there || now >= hold.deadline {
+                    genie_log(&format!("genie: zoom of hwnd={:#x} dropped: it stayed", anim.hwnd));
+                    *slot = None;
+                    state_changed = true;
+                    continue;
+                }
+                anim.started = true;
+                anim.started_at = now;
+            }
+
             // 1b'. A caption-button animation waits on frame 0 until the window really goes.
-            if let Some(hold) = anim.hold {
+            if let Some(hold) = anim.hold.filter(|hold| hold.watch != HoldWatch::Zoom) {
                 let hwnd = HWND(anim.hwnd as *mut c_void);
                 // SAFETY: Read-only state queries.
                 let alive = unsafe { IsWindow(Some(hwnd)) }.as_bool();
@@ -1795,7 +1829,9 @@ impl OverlayRenderer {
 
             // 1b''. Retarget `ScaleMaximize`/`ScaleUnmaximize` live to the real window's current
             // bounds so dragging a freshly unmaximized window follows the pointer with zero teleport.
-            if matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize) {
+            if matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize)
+                && anim.hold.is_none()
+            {
                 let hwnd = HWND(anim.hwnd as *mut c_void);
                 // SAFETY: Read-only live state queries on the animating HWND.
                 let alive_visible = unsafe {
@@ -1907,7 +1943,8 @@ impl OverlayRenderer {
                     }
                 }
             } else if matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize) {
-                if should_retire_scale_transition(progress, anim.secondary_attached_at, now) {
+                let (started, attached) = (anim.started_at, anim.secondary_attached_at);
+                if should_retire_scale_transition(progress, started, attached, now) {
                     genie_log(&format!(
                         "genie: {:?} hwnd={:#x} done after {}",
                         anim.kind,
@@ -2059,6 +2096,7 @@ impl OverlayRenderer {
     /// can never fall behind normal app windows, then tucks it right behind the Docks that show
     /// on its displays.
     fn show_overlay_in_z_order(&mut self, bounds: ScreenRect) {
+        crate::title_strip::set_animation_over(Some(self.overlay_hwnd));
         // SAFETY: Positions click-through overlay without stealing activation.
         unsafe {
             let _ = SetWindowPos(
@@ -2100,6 +2138,7 @@ impl OverlayRenderer {
             }
             // SAFETY: Hides overlay so MPO and DWM bypass it with 0% overhead at rest.
             let _ = unsafe { ShowWindow(self.overlay_hwnd, SW_HIDE) };
+            crate::title_strip::set_animation_over(None);
             self.visible = false;
             self.hidden_at = Some(Instant::now());
         }
@@ -2405,7 +2444,7 @@ mod tests {
             1.0
         );
         // Settled long before p = 1.0 -> retires immediately with zero extra hold.
-        assert!(should_retire_scale_transition(1.0, early, t0 + ms(280)));
+        assert!(should_retire_scale_transition(1.0, t0, early, t0 + ms(280)));
 
         // Late secondary attach (at 250 ms): starts smoothly at 0.0 (no snap), holds at p = 1.0
         // until the 60 ms crossfade completes, then retires cleanly.
@@ -2414,15 +2453,16 @@ mod tests {
             compute_crossfade_mix(AnimKind::ScaleUnmaximize, 0.90, true, late, t0 + ms(250)),
             0.0
         );
-        assert!(!should_retire_scale_transition(1.0, late, t0 + ms(280)));
-        assert!(should_retire_scale_transition(1.0, late, t0 + ms(310)));
+        assert!(!should_retire_scale_transition(1.0, t0, late, t0 + ms(280)));
+        assert!(should_retire_scale_transition(1.0, t0, late, t0 + ms(310)));
         assert_eq!(
             compute_crossfade_mix(AnimKind::ScaleUnmaximize, 1.0, true, late, t0 + ms(310)),
             1.0
         );
 
         // Missing secondary texture: retires immediately at p = 1.0 (never stalls / 0% idle GPU).
-        assert!(should_retire_scale_transition(1.0, None, t0 + ms(280)));
+        assert!(!should_retire_scale_transition(1.0, t0, None, t0 + ms(280)), "its live picture may come");
+        assert!(should_retire_scale_transition(1.0, t0, None, t0 + ms(450)));
 
         // GenieRestore keeps its own 110 ms crossfade unaffected.
         let restore_mid = compute_crossfade_mix(

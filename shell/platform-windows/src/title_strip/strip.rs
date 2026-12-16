@@ -1,6 +1,6 @@
 //! The traffic lights over one window, and all that goes with them.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mako_chrome::{
     ChromeAnimation, TrafficLightRasterCache, TrafficLightsLayout, WindowCapabilities,
@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GA_ROOTOWNER, GW_HWNDFIRST,
     GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetForegroundWindow, GetWindow,
-    GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowArranged, IsWindowVisible,
-    IsZoomed, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsIconic, IsWindowArranged, IsWindowVisible,
+    IsZoomed, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 
@@ -22,10 +23,17 @@ use super::items::Item;
 use super::dress::{self, Dress};
 use super::paint::{self, Outline, ROOM};
 use super::probe::Probe;
-use super::read::Room;
+use super::read::{Reading, Room};
 use super::surface::{Kind, Mirror, Surface};
 use crate::dpi::monitor_metrics_at;
 use crate::window_query::{class_name, frame_rect, is_cloaked, window_rect};
+
+/// How long a new window may take to draw its bar, and one in use to change it.
+pub(super) const NEW_WINDOW: Duration = Duration::from_secs(8);
+pub(super) const A_CHANGE: Duration = Duration::from_millis(2500);
+
+/// How long after something happened in a bar it counts as at rest.
+const AT_REST: Duration = Duration::from_millis(900);
 
 /// How an app is told of a press on the piece that moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +86,8 @@ pub(super) struct Strip {
     pub shift: i32,
     pub frame: ScreenRect,
     pub shown: Option<Probe>,
+    /// What the bar looked like the last time with the window behind others, and in front.
+    pub looks: [Option<Reading>; 2],
     /// Where something of the app's that lies over the bar starts: the strip ends there.
     pub over: Option<i32>,
     /// Whether the app's text cursor is in the bar, and when it was last asked for, with the
@@ -89,11 +99,19 @@ pub(super) struct Strip {
     pub pending: Option<Probe>,
     pub tries: u8,
     pub reading: bool,
+    /// When something last happened that may change the bar, and until when it is looked at for
+    /// that: apps draw in their own time, and nothing tells when they have.
+    pub stirred: Instant,
+    /// When one of its lights was pressed, until what it does is done.
+    pub pressed_at: Option<Instant>,
+    pub watched_until: Instant,
     pub items: Option<Vec<Item>>,
     pub listing: bool,
     /// Out of the way while a gesture is the app's own.
     pub aside: bool,
     pub hidden: bool,
+    /// Windows let it go nowhere but over the windows in front of its own: it is not to be seen.
+    stuck: bool,
     on_top: Option<bool>,
     pub chrome: WindowChromeState,
     pub anim: ChromeAnimation,
@@ -135,16 +153,21 @@ impl Strip {
             shift: (ROOM * scale).round() as i32,
             frame,
             shown: None,
+            looks: [None, None],
             over: None,
             typing_in_bar: false,
             caret: None,
             pending: None,
             tries: 0,
             reading: false,
+            stirred: Instant::now(),
+            pressed_at: None,
+            watched_until: Instant::now(),
             items: None,
             listing: false,
             aside: false,
             hidden: true,
+            stuck: false,
             on_top: None,
             chrome,
             anim: ChromeAnimation::from_state(&chrome),
@@ -162,6 +185,36 @@ impl Strip {
         strip.chrome.focused = strip.in_front();
         strip.anim = ChromeAnimation::from_state(&strip.chrome);
         Some(strip)
+    }
+
+    /// Something happened that may change the bar, from now on and for a while.
+    pub fn stir(&mut self, watch: Duration) {
+        let now = Instant::now();
+        self.stirred = now;
+        self.watched_until = self.watched_until.max(now + watch);
+    }
+
+    /// How long until the bar is to be looked at again: soon after it was stirred, then ever less
+    /// often, and no more once it had time to settle.
+    pub fn next_look(&self) -> Option<Duration> {
+        let now = Instant::now();
+        // All of a bar with tabs is moved whatever happens in it: only its colours can change.
+        let tabs = self.shown.as_ref().is_some_and(|shown| shown.reading.tabs);
+        if tabs && now < self.watched_until {
+            return Some(self.watched_until - now);
+        }
+        (now < self.watched_until).then(|| look_after(now - self.stirred))
+    }
+
+    /// Whether nothing has happened to the bar for a while: an app that is asked what is in it stops
+    /// drawing to answer.
+    pub fn at_rest(&self) -> bool {
+        self.stirred.elapsed() > AT_REST
+    }
+
+    /// Whether the bar had time to become what it is going to be.
+    pub fn settled(&self) -> bool {
+        Instant::now() >= self.watched_until
     }
 
     /// Whether the app is the one in use: its window or one it opened.
@@ -250,6 +303,7 @@ impl Strip {
         self.tries = 0;
         let same = self.shown.as_ref().is_some_and(|shown| {
             shown.reading.left_ink == probe.reading.left_ink
+                && shown.reading.is_of_the_tint_of(&probe.reading)
                 && shown.reading.right_ink == probe.reading.right_ink
                 && shown.grips == probe.grips
                 && shown.reading.plain() == probe.reading.plain()
@@ -288,7 +342,9 @@ impl Strip {
         } else {
             ((shape.width - shape.own).max(shape.solid), &shown.grips[..])
         };
-        let ground = paint::ground(&reading.left_ink, wide, shape.solid, grips, self.outline);
+        let tint = (&reading.tint[..], self.shift + self.edge());
+        let ground =
+            paint::ground(&reading.left_ink, tint, wide, shape.solid, grips, self.outline);
         self.ground.paint(&ground, wide, shape.height);
         let patch = paint::band(&reading.right_ink, shape.own, self.outline);
         self.patch.paint(&patch, shape.own, shape.height);
@@ -407,6 +463,7 @@ impl Strip {
             unsafe { IsWindowVisible(self.target).as_bool() && !IsIconic(self.target).as_bool() };
         let show = seen
             && !self.aside
+            && !self.stuck
             && self.shown.is_some()
             && !is_cloaked(self.target)
             && !self.fills_the_screen();
@@ -516,7 +573,7 @@ impl Strip {
     /// a press on the app brings the app to the front and nothing tells; behind others it is
     /// right above its own.
     pub fn stack(&mut self, force: bool) {
-        if self.hidden {
+        if self.hidden && !self.stuck {
             return;
         }
         // SAFETY: Plain read.
@@ -525,44 +582,97 @@ impl Strip {
         // With a dialog of the app's in front, the strip stays under it, with its window.
         // SAFETY: Plain read.
         let top = pinned || unsafe { GetForegroundWindow() } == self.target;
-        if !force && self.on_top == Some(top) && self.is_over(top) {
+        if !force && !self.stuck && self.on_top == Some(top) && self.is_over(top) {
             return;
         }
         self.on_top = Some(top);
+        let mut refused = false;
         for _ in 0..3 {
             if top {
                 self.raise();
             } else {
-                self.settle_behind();
+                refused = !self.settle_behind();
             }
             if self.is_over(top) {
-                return;
+                refused = false;
+                break;
+            }
+        }
+        if refused != self.stuck {
+            self.stuck = refused;
+            if refused {
+                self.step_out();
+            } else if self.place() {
+                self.reflect(true);
             }
         }
     }
 
-    fn restack(window: HWND, after: HWND) {
+    /// `false` when Windows does not let it: `after` is a window of an app that runs as
+    /// administrator.
+    fn restack(window: HWND, after: HWND) -> bool {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         // SAFETY: Only the order of our own windows changes.
-        let _ = unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, flags) };
+        unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, flags) }.is_ok()
     }
 
+    /// Puts the strip among the windows that are always on top, under all but one of them: over
+    /// its own window whatever comes forward, and under the Dock or a video that floats.
     fn raise(&self) {
-        let [lights, patch, moved, ground] = self.layers();
-        // Windows may put the first window it is asked to raise at the bottom of those always
-        // on top, and the next ones at the top. So one goes first that is placed again below.
-        for window in [ground, lights] {
-            Self::restack(window, HWND_NOTOPMOST);
-            Self::restack(window, HWND_TOPMOST);
+        let layers = self.layers();
+        let mut on_top = Vec::new();
+        let mut over_target = None;
+        // SAFETY: Reads of the z-order, which those windows come first in.
+        let mut at = unsafe { GetWindow(self.target, GW_HWNDFIRST) };
+        while let Ok(window) = at
+            && is_top(window)
+        {
+            // An app's window that is always on top: right above it.
+            if window == self.target {
+                over_target = Some(on_top.last().copied());
+                break;
+            }
+            if !layers.contains(&window) {
+                on_top.push(window);
+            }
+            // SAFETY: As above.
+            at = unsafe { GetWindow(window, GW_HWNDNEXT) };
         }
-        let mut above = lights;
-        for window in [patch, moved, ground] {
+        let anchor =
+            over_target.unwrap_or_else(|| anchor(&on_top, super::animation_over()));
+        // Windows takes one that is put after the last of them out of their number, and the place
+        // it gives to one that asks to be on top depends on who is in front: so it goes between two.
+        let mut above = match anchor {
+            Some(anchor) => anchor,
+            None => {
+                for window in [layers[3], layers[0]] {
+                    Self::ask_for_top(window);
+                }
+                layers[0]
+            }
+        };
+        for window in layers {
+            if window == above {
+                continue;
+            }
             Self::restack(window, above);
+            if is_top(above) && !is_top(window) {
+                Self::ask_for_top(window);
+                Self::restack(window, above);
+            }
             above = window;
         }
     }
 
-    fn settle_behind(&self) {
+    /// One that Windows took from the top of its own accord does not go back when asked to, until
+    /// it was asked to leave.
+    fn ask_for_top(window: HWND) {
+        Self::restack(window, HWND_NOTOPMOST);
+        Self::restack(window, HWND_TOPMOST);
+    }
+
+    /// Puts the strip right over its window, with that behind others. `false` when it could not be.
+    fn settle_behind(&self) -> bool {
         let layers = self.layers();
         for window in layers {
             // SAFETY: Plain read.
@@ -575,16 +685,35 @@ impl Strip {
         let mut above = unsafe { GetWindow(self.target, GW_HWNDPREV) };
         while let Ok(window) = above {
             if !layers.contains(&window) {
-                let mut after = window;
-                for layer in layers {
-                    Self::restack(layer, after);
-                    after = layer;
-                }
-                return;
+                return Self::follow_each_other(window, layers) || self.settle_from_below();
             }
             // SAFETY: As above.
             above = unsafe { GetWindow(window, GW_HWNDPREV) };
         }
+        true
+    }
+
+    fn follow_each_other(mut after: HWND, layers: [HWND; 4]) -> bool {
+        layers.into_iter().all(|layer| Self::restack(layer, std::mem::replace(&mut after, layer)))
+    }
+
+    /// The same without a word of the window in front: the strip goes right under its window, and
+    /// the window under the strip.
+    fn settle_from_below(&self) -> bool {
+        let layers = self.layers();
+        // SAFETY: Plain read: one that does not answer would hold this thread up.
+        if unsafe { IsHungAppWindow(self.target) }.as_bool()
+            || !Self::follow_each_other(self.target, layers)
+        {
+            return false;
+        }
+        let flags = SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOACTIVATE
+            | SWP_NOOWNERZORDER
+            | SWP_NOSENDCHANGING;
+        // SAFETY: The window stays where it is, between the same windows of others.
+        unsafe { SetWindowPos(self.target, Some(layers[3]), 0, 0, 0, 0, flags) }.is_ok()
     }
 
     /// Puts the strip under a menu the app opened.
@@ -634,6 +763,31 @@ impl Strip {
 }
 
 impl Strip {
+    /// Keeps how the bar looks now, for the next time the window is in front, or behind, as it is.
+    pub fn keep_look(&mut self) {
+        let now = self.shown.as_ref().map(|shown| shown.reading.clone());
+        self.looks[usize::from(self.chrome.focused)] = now;
+    }
+
+    /// The window came to the front, or went behind others: its bar has the colours it had then,
+    /// at once, as the app draws it so before it can be looked at.
+    pub fn show_kept_look(&mut self) {
+        let kept = &self.looks[usize::from(self.chrome.focused)];
+        if let (Some(shown), Some(kept)) = (&mut self.shown, kept)
+            && shown.reading.take_colours_of(kept)
+        {
+            self.repaint();
+        }
+    }
+
+    /// Not to be seen until the window has changed its place.
+    pub fn step_out(&mut self) {
+        for surface in [&self.ground, &self.moved, &self.patch, &self.lights] {
+            surface.hide();
+        }
+        self.hidden = true;
+    }
+
     /// Something of the app's came over the bar, or moved there: the strip makes way for it.
     pub fn make_way(&mut self, from: i32, ink: Option<Vec<u32>>) {
         self.tries = 0;
@@ -657,6 +811,27 @@ impl Drop for Strip {
     fn drop(&mut self) {
         dress::take_off(self.target.0 as isize);
     }
+}
+
+fn is_top(window: HWND) -> bool {
+    // SAFETY: Plain read.
+    unsafe { GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+/// Which of the windows always `on_top`, the first one over the rest, a strip goes right after: the
+/// last but one. While a window is animated its picture is on `overlay`: never over that, as the
+/// strip lies where the window comes to rest, and is seen once the picture goes.
+fn anchor(on_top: &[HWND], overlay: HWND) -> Option<HWND> {
+    match on_top {
+        [.., last] if *last == overlay => Some(*last),
+        [.., before, _] => Some(*before),
+        _ => None,
+    }
+}
+
+/// The wait before the next look at a bar that was stirred `ago`.
+fn look_after(ago: Duration) -> Duration {
+    ago.clamp(Duration::from_millis(40), Duration::from_millis(1500))
 }
 
 /// How thick the line Windows draws around a window is, in pixels.
@@ -685,6 +860,35 @@ pub(super) struct Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_strip_goes_between_two_windows_on_top_and_never_over_an_animation() {
+        let window = |n: isize| HWND(n as *mut _);
+        let none = HWND::default();
+        let tops = [window(1), window(2), window(3)];
+        assert_eq!(anchor(&tops, none), Some(window(2)));
+        assert_eq!(anchor(&tops, window(2)), Some(window(2)), "right under the picture");
+        assert_eq!(anchor(&tops, window(3)), Some(window(3)));
+        assert_eq!(anchor(&tops, window(1)), Some(window(2)));
+        assert_eq!(anchor(&tops[..1], none), None);
+        assert_eq!(anchor(&[], none), None);
+    }
+
+    #[test]
+    fn a_stirred_bar_is_looked_at_often_at_first_and_then_seldom() {
+        let mut at = Duration::ZERO;
+        let mut looks = Vec::new();
+        while at < NEW_WINDOW {
+            at += look_after(at);
+            looks.push(at);
+        }
+        // Each look has the app's window drawn once more.
+        assert!(looks.len() <= 12, "{}", looks.len());
+        let within = |ms| looks.iter().filter(|at| at.as_millis() <= ms).count();
+        assert!(within(200) >= 3 && within(1000) >= 5, "{looks:?}");
+        // What is drawn at any moment is seen before long.
+        assert!(looks.windows(2).all(|two| two[1] - two[0] <= Duration::from_millis(1500)));
+    }
 
     #[test]
     fn only_apps_known_to_take_messages_get_them() {

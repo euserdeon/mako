@@ -1,9 +1,10 @@
 //! What the pointer does on the strips: presses the lights, drags the window and reaches what
 //! the app has in its bar.
 
+use std::sync::mpsc::SendError;
 use std::time::{Duration, Instant};
 
-use mako_chrome::ChromeAction;
+use mako_chrome::{ChromeAction, TrafficLightKind};
 use shell_core::tiling::{TileAction, compute_tile_rect};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SYSCOMMAND,
 };
 
-use super::items::{self, Item, item_at};
+use super::items::{self, Ask, Item, item_at};
 use super::paint;
 use super::probe::{drags, hit};
 use super::strip::{Opened, Part, Reach};
@@ -137,9 +138,18 @@ impl Strips {
                     return;
                 }
                 strip.retarget();
+                strip.pressed_at = Some(Instant::now());
+                let zooms = strip.chrome.pressed == Some(TrafficLightKind::Maximize);
                 // SAFETY: Our own window follows the press wherever it goes.
                 unsafe { SetCapture(strip.surface(Part::Lights).hwnd()) };
                 self.held = Held::Light(hwnd);
+                // A test leaves whoever is in front there.
+                if zooms && !cfg!(test) {
+                    // As a press on its own button does: only the window in front is animated.
+                    // SAFETY: The user pressed on this app's bar.
+                    let _ = unsafe { SetForegroundWindow(hwnd) };
+                }
+                self.announce(hwnd);
             }
             WM_LBUTTONUP => {
                 let update = strip.chrome.on_pointer_up(&layout, x, y);
@@ -156,13 +166,30 @@ impl Strips {
         }
     }
 
+    /// Tells the animations that a window is about to change, as a press on its own buttons does.
+    fn announce(&self, hwnd: HWND) {
+        if self.actions.send(TitleStripAction::Press(id_of(hwnd))).is_ok() {
+            self.dock.wake();
+        }
+    }
+
+    /// Asks for a window to be maximized, or restored, with its animation.
+    pub(super) fn zoom(&mut self, hwnd: HWND) {
+        if self.actions.send(TitleStripAction::Zoom(id_of(hwnd))).is_ok() {
+            self.dock.wake();
+        } else {
+            toggle_zoom(hwnd);
+        }
+    }
+
     fn act(&mut self, hwnd: HWND, action: ChromeAction) {
         let (ask, command) = match action {
             ChromeAction::ToggleMaximize => {
-                // SAFETY: Plain read.
-                let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
-                let command = if zoomed { SC_RESTORE } else { SC_MAXIMIZE };
-                return post(hwnd, WM_SYSCOMMAND, command as usize, 0);
+                let pressed = self.index(hwnd).and_then(|index| self.strips[index].pressed_at.take());
+                if pressed.is_none() {
+                    self.announce(hwnd);
+                }
+                return self.zoom(hwnd);
             }
             ChromeAction::Minimize => (TitleStripAction::Minimize(id_of(hwnd)), SC_MINIMIZE),
             ChromeAction::Close => (TitleStripAction::Close(id_of(hwnd)), SC_CLOSE),
@@ -256,20 +283,25 @@ impl Strips {
         }
     }
 
+    fn ask_items(&mut self, ask: Ask) -> Result<(), SendError<Ask>> {
+        let line = &self.line;
+        let asks = self.asks.get_or_insert_with(|| {
+            let line = line.clone();
+            items::start(move |answer| line.say(Word::Items(answer)))
+        });
+        asks.send(ask)
+    }
+
     /// Presses something of an app that only listens to the real pointer.
     fn press(&mut self, index: usize, x: i32, y: i32, at: POINT) {
         let strip = &self.strips[index];
         let Some(piece) = strip.piece() else {
             return;
         };
-        let (raw, scale, line) = (strip.target.0 as isize, strip.scale, self.line.clone());
-        let spawned = std::thread::Builder::new()
-            .name("mako-title-press".into())
-            .spawn(move || {
-                let done = items::press(window(raw), piece, scale, x, y);
-                line.say(Word::Pressed(raw, done, at));
-            });
-        if spawned.is_err() {
+        let raw = strip.target.0 as isize;
+        let ask = Ask::Press(raw, piece, strip.scale, x, y);
+        self.pressed_at = at;
+        if self.ask_items(ask).is_err() {
             self.give_click(window(raw), at, false);
         }
     }
@@ -430,6 +462,11 @@ impl Strips {
         };
         self.held = Held::Nothing;
         self.light(None);
+        // The pointer of whoever runs the tests is theirs.
+        if cfg!(test) {
+            println!("would move the pointer");
+            return;
+        }
         let shift = self.strips[index].shift;
         let now = cursor();
         self.strips[index].aside = true;
@@ -456,6 +493,11 @@ impl Strips {
         } else {
             (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
         };
+        // The pointer of whoever runs the tests is theirs.
+        if cfg!(test) {
+            println!("would move the pointer");
+            return;
+        }
         let shift = self.strips[index].shift;
         let now = cursor();
         self.strips[index].aside = true;
@@ -493,18 +535,15 @@ impl Strips {
         let strip = &mut self.strips[index];
         let hwnd = strip.target;
         let Some(items) = &strip.items else {
-            if strip.listing {
+            if strip.listing || !strip.at_rest() {
                 return;
             }
             let Some(piece) = strip.piece() else {
                 return;
             };
             strip.listing = true;
-            let (raw, scale, line) = (hwnd.0 as isize, strip.scale, self.line.clone());
-            let spawned = std::thread::Builder::new()
-                .name("mako-title-items".into())
-                .spawn(move || line.say(Word::Listed(raw, items::list(window(raw), piece, scale))));
-            if spawned.is_err() {
+            let ask = Ask::List(hwnd.0 as isize, piece, strip.scale);
+            if self.ask_items(ask).is_err() {
                 self.strips[index].listing = false;
             }
             return;
@@ -581,6 +620,14 @@ impl Strips {
         }
         self.due.retain(|(.., task)| *task != Task::Tip);
     }
+}
+
+/// Maximizes the window, or restores it, at once.
+pub(super) fn toggle_zoom(hwnd: HWND) {
+    // SAFETY: Plain read.
+    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    let command = if zoomed { SC_RESTORE } else { SC_MAXIMIZE };
+    post(hwnd, WM_SYSCOMMAND, command as usize, 0);
 }
 
 fn cursor() -> POINT {

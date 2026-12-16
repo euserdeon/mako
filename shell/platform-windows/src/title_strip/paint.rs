@@ -104,8 +104,12 @@ fn faded(pixel: u32, cover: f32) -> u32 {
 
 /// What goes under the lights and the moved piece, `solid` wide, and then the free stretches
 /// of the bar, which are only there to be dragged.
+///
+/// `ink` is the bar at its left end, from the top down; `tint` is what it has in each column, for
+/// what comes after `lights`: a bar that lets the desktop through has another colour there.
 pub(super) fn ground(
     ink: &[u32],
+    (tint, lights): (&[u32], i32),
     width: i32,
     solid: i32,
     grips: &[(i32, i32)],
@@ -114,7 +118,13 @@ pub(super) fn ground(
     let mut pixels = vec![0u32; (width * ink.len() as i32).max(0) as usize];
     for (y, ink) in ink.iter().enumerate() {
         let row = &mut pixels[y * width as usize..(y + 1) * width as usize];
-        row[..solid.clamp(0, width) as usize].fill(*ink);
+        let solid_end = solid.clamp(0, width) as usize;
+        row[..solid_end].fill(*ink);
+        let start = tint.first().copied().unwrap_or(*ink);
+        let after = row.iter_mut().zip(tint).take(solid_end);
+        for (pixel, tint) in after.skip(lights.max(0) as usize) {
+            *pixel = moved_on(*ink, start, *tint);
+        }
         for &(from, to) in grips {
             let (from, to) = (from.clamp(solid, width), to.clamp(solid, width));
             row[from as usize..to as usize].fill(HANDLE);
@@ -122,6 +132,15 @@ pub(super) fn ground(
     }
     outline.uncover(&mut pixels, width, ink.len() as i32, Side::Left);
     pixels
+}
+
+/// `ink`, as far from itself as `to` is from `from`.
+fn moved_on(ink: u32, from: u32, to: u32) -> u32 {
+    let channel = |shift: u32| {
+        let of = |ink: u32| ((ink >> shift) & 255) as i32;
+        ((of(ink) + of(to) - of(from)).clamp(0, 255) as u32) << shift
+    };
+    0xFF00_0000 | channel(0) | channel(8) | channel(16)
 }
 
 pub(super) fn lights_layout(middle: i32, scale: f32) -> TrafficLightsLayout {
@@ -275,7 +294,8 @@ mod tests {
     #[test]
     fn the_ground_covers_its_end_and_is_held_by_the_free_bar_only() {
         let outline = Outline::new(1, true, 1.0);
-        let pixels = ground(&[0xFF20_2020; 30], 400, 120, &[(150, 300)], outline);
+        let tint = [0xFF20_2020; 400];
+        let pixels = ground(&[0xFF20_2020; 30], (&tint, 70), 400, 120, &[(150, 300)], outline);
         let at = |x: usize, y: usize| pixels[y * 400 + x];
         assert_eq!(at(60, 15), 0xFF20_2020);
         assert_eq!(at(130, 15), 0, "the app's own, untouched");
@@ -294,6 +314,15 @@ mod tests {
         assert_eq!((at(91, 7), at(98, 20)), (0xFFFF_FFFF, 0xFFFF_FFFF));
         let full = band(&[0xFFFF_FFFF; 30], 100, Outline::new(0, false, 1.0));
         assert!(full.iter().all(|pixel| *pixel == 0xFFFF_FFFF), "maximized it has none");
+    }
+
+    #[test]
+    fn the_ground_has_the_colour_of_the_bar_at_each_place_after_the_lights() {
+        let tint: Vec<u32> = (0..400).map(|x| 0xFF20_2020 + x / 10).collect();
+        let outline = Outline::new(0, false, 1.0);
+        let pixels = ground(&[0xFF20_2020; 30], (&tint, 70), 400, 300, &[], outline);
+        assert_eq!((pixels[10], pixels[60]), (0xFF20_2020, 0xFF20_2020));
+        assert_eq!(pixels[250], 0xFF20_2020 + 25);
     }
 
     #[test]

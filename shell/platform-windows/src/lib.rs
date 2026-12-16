@@ -138,7 +138,7 @@ mod z_order;
 #[cfg(windows)]
 pub use alerts::{AlertLook, AlertService};
 
-pub use title_strip::{TitleStripAction, TitleStripLook, TitleStripService};
+pub use title_strip::{zoom_now, TitleStripAction, TitleStripLook, TitleStripService};
 #[cfg(windows)]
 pub use app_kit::wallpaper::WallpaperProbe;
 #[cfg(windows)]

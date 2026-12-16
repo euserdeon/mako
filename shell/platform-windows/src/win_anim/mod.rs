@@ -77,8 +77,16 @@ const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(120);
 const PREWARM_BACKDROP_MAX_AGE: Duration = Duration::from_secs(4);
 const DRAG_UNMAXIMIZE_DURATION: Duration = Duration::from_millis(200);
 const DOCK_MINIMIZE_CAPTURE_TIMEOUT: Duration = Duration::from_millis(120);
-/// Hard cap waiting for a settled desktop backdrop on maximize (`BACKDROP_SETTLE` + margin).
-const MAXIMIZE_BACKDROP_TIMEOUT: Duration = Duration::from_millis(150);
+/// How long an app may take to be maximized or restored under its picture.
+const ZOOM_ANSWER: Duration = Duration::from_millis(400);
+/// How long after it was maximized or restored an app is taken for having drawn itself: Explorer
+/// shows its parts at their old places and black between them until then. The picture it fades into
+/// is from after that.
+const NEW_SIZE_SETTLE: Duration = Duration::from_millis(230);
+/// How long a window waits to be maximized for what its animation needs, which is asked for as
+/// the button goes down: a click takes most of it.
+const ZOOM_WAIT: Duration = Duration::from_millis(220);
+
 const DOCK_MINIMIZE_DEDUP_TTL: Duration = Duration::from_millis(550);
 const RESTORE_MAXIMIZE_SUPPRESS_TTL: Duration = Duration::from_millis(900);
 const PROVISIONAL_CLOSE_WINDOW: Duration = Duration::from_millis(40);
@@ -562,6 +570,12 @@ enum WorkerCmd {
         button: caption::CaptionButton,
         ack: caption::Ack,
     },
+    /// Maximize or restore a window, whichever it is not: `on_zoom` does it, under the picture of
+    /// the window as it is, or right away when there is nothing to animate.
+    Zoom {
+        hwnd: isize,
+        on_zoom: Box<dyn FnOnce() + Send>,
+    },
     /// What another thread heard of a window, taken with the hook events of the same cycle.
     Heard(HookEvent),
     Shutdown,
@@ -644,6 +658,29 @@ impl WindowAnimator {
                 worker.shutdown();
             }
             self.sys_anim_guard.restore();
+        }
+    }
+
+    /// Maximizes a window, or restores it, with its animation: `on_zoom` is what does it.
+    pub fn start_zoom(&self, win_id: WindowId, on_zoom: Box<dyn FnOnce() + Send>) {
+        match &self.worker {
+            Some(worker) => worker.send(WorkerCmd::Zoom {
+                hwnd: win_id.0 as isize,
+                on_zoom,
+            }),
+            None => on_zoom(),
+        }
+    }
+
+    /// The mouse went down on a button Mako put on a window: as on a button of its own, what an
+    /// animation needs is made ready.
+    pub fn window_pressed(&self, win_id: WindowId) {
+        if let Some(worker) = &self.worker {
+            worker.send(WorkerCmd::CaptionArm {
+                hwnd: win_id.0 as isize,
+                hit: 0,
+                button: None,
+            });
         }
     }
 
@@ -818,6 +855,8 @@ enum CapturePurpose {
         hwnd: isize,
         win_rc: ScreenRect,
         ext_rc: ScreenRect,
+        /// How long the app has to draw itself at its new size before it is taken.
+        settle: Duration,
         deadline: Instant,
     },
     DockMinimize {
@@ -832,16 +871,6 @@ enum CapturePurpose {
         win_rc: ScreenRect,
         ext_rc: ScreenRect,
         on_close: Option<Box<dyn FnOnce() + Send>>,
-    },
-    /// Waits ONLY for excluded-window backdrop (when not already pre-warmed via titlebar click),
-    /// then immediately starts ScaleMaximize with `old_tex` + backdrop and hot-swaps `new_tex` live.
-    MaximizeAwaitBackdrop {
-        hwnd: isize,
-        old_rc: ScreenRect,
-        new_rc: ScreenRect,
-        old_tex: GpuTexture,
-        monitor_bounds: ScreenRect,
-        deadline: Instant,
     },
     BackdropOnly {
         monitor_bounds: ScreenRect,
@@ -939,6 +968,7 @@ fn worker_main(
     let mut in_flight: Vec<InFlightCapture> = Vec::with_capacity(6);
     let mut deferred_fg_capture: Option<(isize, Instant)> = None;
     let mut live: Option<LiveWindowCapture> = None;
+    let mut zooming: Option<Zooming> = None;
     let mut recently_dock_minimized: HashMap<isize, Instant> = HashMap::new();
     let mut recently_restored: HashMap<isize, Instant> = HashMap::new();
     let mut active_fg_hwnd: isize = 0;
@@ -1067,6 +1097,12 @@ fn worker_main(
                     capture_log(&format!(
                         "genie: caption press hwnd={raw:#x} hit={hit} button={button:?}"
                     ));
+                    // A new window may not have been one to follow as it came to the front.
+                    let hwnd = HWND(raw as *mut c_void);
+                    // SAFETY: Plain read.
+                    if unsafe { GetForegroundWindow() } == hwnd {
+                        hooks.track_foreground(hwnd);
+                    }
                     if (settings.genie_active() || settings.top_scale_active())
                         && registry
                             .refresh_if_eligible(HWND(raw as *mut c_void))
@@ -1074,6 +1110,10 @@ fn worker_main(
                     {
                         if live_look(live.as_ref()) != Some(raw) {
                             schedule_cache_refresh(raw, &winrt_device, &wake, &mut registry, &mut in_flight);
+                        } else if let Some(cap) = &live {
+                            // As it is before anything happens to it: once it is maximized the
+                            // only look there is would be of another size.
+                            save_live_look(cap, &mut cache, &cached_hwnds, &renderer);
                         }
                         if let Some(button) = button {
                             prewarm_caption(raw, button, settings, &targets, &registry, &mut renderer);
@@ -1095,6 +1135,16 @@ fn worker_main(
                                 );
                             }
                         }
+                    }
+                }
+                WorkerCmd::Zoom { hwnd: raw, on_zoom } => {
+                    if let Some(cap) = live.as_ref().filter(|cap| cap.hwnd == raw) {
+                        save_live_look(cap, &mut cache, &cached_hwnds, &renderer);
+                    }
+                    // One asked for before is not left out.
+                    let until = Instant::now() + ZOOM_WAIT;
+                    if let Some(before) = zooming.replace(Zooming { raw, on_zoom, until }) {
+                        (before.on_zoom)();
                     }
                 }
                 WorkerCmd::CaptionRelease {
@@ -1386,6 +1436,25 @@ fn worker_main(
             &mut force_immediate_frame,
         );
 
+        // 6b. A window to be maximized or restored, as soon as there is what to show over it.
+        if let Some(Zooming { raw, on_zoom, until }) = zooming.take() {
+            let ready = zoom_under_picture(raw, settings, &mut cache, &mut backdrop_cap, &mut renderer);
+            match ready {
+                ZoomPicture::Shown(at) => {
+                    on_zoom();
+                    next_frame_at = Some(at + frame_period);
+                    force_immediate_frame = false;
+                }
+                ZoomPicture::Waits if Instant::now() < until => {
+                    zooming = Some(Zooming { raw, on_zoom, until });
+                }
+                ZoomPicture::Waits | ZoomPicture::Never => {
+                    capture_log(&format!("genie: zoom of hwnd={raw:#x} not animated"));
+                    on_zoom();
+                }
+            }
+        }
+
         // 7. Render active animations strictly locked to `frame_period` (120.0 / 144.0 Hz),
         //    with immediate Frame 0 kickoff whenever a new animation starts.
         if renderer.has_active() {
@@ -1414,7 +1483,21 @@ fn worker_main(
                 // fade in before the handoff (the genie showed the frame from the minimize).
                 for raw in report.confirmed_restores {
                     if let Some(ext) = extended_frame_bounds(HWND(raw as *mut c_void)) {
-                        schedule_live_secondary_capture(raw, ext, &winrt_device, &wake, &mut in_flight);
+                        schedule_live_secondary_capture(raw, ext, Duration::ZERO, &winrt_device, &wake, &mut in_flight);
+                    }
+                }
+                for raw in report.zoomed {
+                    if let Some(ext) = extended_frame_bounds(HWND(raw as *mut c_void)) {
+                        if let Some(meta) = registry.get_mut(raw) {
+                            meta.extended_bounds = ext;
+                            // SAFETY: Read-only window state query.
+                            meta.is_maximized =
+                                unsafe { IsZoomed(HWND(raw as *mut c_void)) }.as_bool();
+                        }
+                        if let Some(cap) = live.as_ref().filter(|cap| cap.hwnd == raw) {
+                            cap.discard_look_of_other_size(ext);
+                        }
+                        schedule_live_secondary_capture(raw, ext, NEW_SIZE_SETTLE, &winrt_device, &wake, &mut in_flight);
                     }
                 }
                 for raw in report.completed_closes {
@@ -1466,7 +1549,11 @@ fn worker_main(
             &renderer,
             &in_flight,
             deferred_fg_capture,
-            live.as_ref().and_then(LiveWindowCapture::due),
+            if zooming.is_some() {
+                Some(Instant::now() + Duration::from_millis(8))
+            } else {
+                live.as_ref().and_then(LiveWindowCapture::due)
+            },
         );
     }
     drop(live);
@@ -1575,13 +1662,17 @@ fn wait_next_cycle(
         for cap in in_flight {
             let due = match &cap.purpose {
                 CapturePurpose::BackdropOnly { deadline, .. }
-                | CapturePurpose::MaximizeAwaitBackdrop { deadline, .. }
                 | CapturePurpose::OpenAwaitBackdrop { deadline, .. } => {
                     // Wake when the capture has settled, to take the frame it holds.
                     settled_capture_wakeup(cap.win_session.as_ref().map(|s| s.started_at), now, *deadline)
                 }
-                CapturePurpose::OpenLiveBackdrop { until: deadline, .. }
-                | CapturePurpose::LiveSecondary { deadline, .. } => *deadline,
+                CapturePurpose::LiveSecondary { settle, deadline, .. } => cap
+                    .win_session
+                    .as_ref()
+                    .map(|session| session.started_at + *settle)
+                    .filter(|at| *at > now)
+                    .unwrap_or(*deadline),
+                CapturePurpose::OpenLiveBackdrop { until: deadline, .. } => *deadline,
                 CapturePurpose::DockMinimize { .. } | CapturePurpose::DockClose { .. } => {
                     now + Duration::from_millis(8)
                 }
@@ -1604,6 +1695,95 @@ fn wait_next_cycle(
             MWMO_INPUTAVAILABLE,
         );
     }
+}
+
+/// Shows the picture of a window as it is, in its place, for it to be maximized or restored under.
+fn zoom_under_picture(
+    raw: isize,
+    settings: WindowAnimationSettings,
+    cache: &mut SnapshotCache,
+    backdrop_cap: &mut Option<BackdropCapturer>,
+    renderer: &mut OverlayRenderer,
+) -> ZoomPicture {
+    let hwnd = HWND(raw as *mut c_void);
+    // SAFETY: Read-only state queries.
+    let (there, zoomed) = unsafe {
+        let there = IsWindow(Some(hwnd)).as_bool() && !IsIconic(hwnd).as_bool();
+        // One that is always on top would be over its own picture.
+        let on_top = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        (there && !on_top, IsZoomed(hwnd).as_bool())
+    };
+    if !there || !settings.top_scale_active() || renderer.has_active_for(raw) {
+        return ZoomPicture::Never;
+    }
+    let Some(now_at) = extended_frame_bounds(hwnd) else {
+        return ZoomPicture::Never;
+    };
+    let monitor = monitor_bounds_for_hwnd(hwnd);
+    let picture = cache.get(raw).filter(|snap| {
+        let was = snap.extended_bounds;
+        (was.width, was.height) == (now_at.width, now_at.height)
+    });
+    // What is behind the window has to be there for it to grow over: it is maximized already then.
+    let backdrop = backdrop_cap
+        .as_mut()
+        .and_then(|bc| bc.take_recent_backdrop(monitor, Some(raw), PREWARM_BACKDROP_MAX_AGE));
+    let Some(picture) = picture.filter(|_| backdrop.is_some()) else {
+        return ZoomPicture::Waits;
+    };
+    let kind = if zoomed {
+        AnimKind::ScaleUnmaximize
+    } else {
+        AnimKind::ScaleMaximize
+    };
+    let now = Instant::now();
+    let shown = renderer.present_frame_zero_and_flush(ActiveAnimation {
+        hwnd: raw,
+        kind,
+        started: false,
+        started_at: now,
+        duration: kind.duration(),
+        monitor_bounds: monitor,
+        src_rect: now_at,
+        dst_rect: now_at,
+        primary_tex: picture.texture,
+        secondary_tex: None,
+        secondary_attached_at: None,
+        backdrop_rect: if backdrop.is_some() { monitor } else { ScreenRect::default() },
+        backdrop_tex: backdrop,
+        glass_patch: None,
+        activation: None,
+        on_restore: None,
+        restore_fired: false,
+        restore_signal: None,
+        restore_confirmed_at: None,
+        restore_confirmed_frames: 0,
+        restore_deadline: None,
+        provisional_close_until: None,
+        needs_close_cleanup: false,
+        hold: Some(Hold {
+            watch: HoldWatch::Zoom,
+            bounds: now_at,
+            deadline: now + ZOOM_ANSWER,
+        }),
+    });
+    shown.map_or(ZoomPicture::Never, ZoomPicture::Shown)
+}
+
+/// A window to be maximized or restored, waiting for what its animation needs.
+struct Zooming {
+    raw: isize,
+    on_zoom: Box<dyn FnOnce() + Send>,
+    until: Instant,
+}
+
+/// What came of covering a window with its picture.
+enum ZoomPicture {
+    Shown(Instant),
+    /// The picture, or what is behind the window, is not here yet.
+    Waits,
+    /// There is nothing to animate.
+    Never,
 }
 
 /// Unified atomic Dock Minimize launch (B7): presents Frame 0, waits for GPU + `DwmFlush()`,
@@ -2514,10 +2694,6 @@ fn handle_hook_event(
             if !settings.top_scale_active() {
                 return;
             }
-            // Drop any stale pending maximize backdrop for this window on a state flip.
-            in_flight.retain(|c| {
-                !matches!(c.purpose, CapturePurpose::MaximizeAwaitBackdrop { hwnd, .. } if hwnd == raw)
-            });
             // Allow rapid maximize <-> unmaximize reversal to replace the opposite animation
             // while still suppressing spurious maximize flips during GenieRestore.
             let opposite = if maximized {
@@ -2547,6 +2723,9 @@ fn handle_hook_event(
                 return;
             }
             let Some(old_snap) = cache.get(raw) else {
+                capture_log(&format!(
+                    "genie: hwnd={raw:#x} maximized={maximized} not animated: no picture of it yet"
+                ));
                 schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
                 return;
             };
@@ -2559,6 +2738,9 @@ fn handle_hook_event(
                 meta.is_maximized = maximized;
             }
             if old_rc == new_rc || old_rc.is_empty() {
+                capture_log(&format!(
+                    "genie: hwnd={raw:#x} maximized={maximized} not animated: {old_rc:?} to {new_rc:?}"
+                ));
                 return;
             }
 
@@ -2598,7 +2780,7 @@ fn handle_hook_event(
                     hold: None,
                 });
                 *force_immediate_frame = true;
-                schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
+                schedule_live_secondary_capture(raw, new_rc, NEW_SIZE_SETTLE, winrt_device, wake, in_flight);
                 if !had_backdrop {
                     prewarm_maximize_backdrop(
                         raw,
@@ -2650,25 +2832,13 @@ fn handle_hook_event(
                     hold: None,
                 });
                 *force_immediate_frame = true;
-                schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
+                schedule_live_secondary_capture(raw, new_rc, NEW_SIZE_SETTLE, winrt_device, wake, in_flight);
             } else {
-                // Keyboard maximize (`Win+Up`): wait ONLY for 1-frame backdrop (~22ms), then start morph.
-                let excluded = [hwnd, renderer.overlay_hwnd()];
-                if let Some(session) = bc.start_capture(winrt_device, monitor, &excluded, wake) {
-                    in_flight.push(InFlightCapture {
-                        win_session: Some(session),
-                        purpose: CapturePurpose::MaximizeAwaitBackdrop {
-                            hwnd: raw,
-                            old_rc,
-                            new_rc,
-                            old_tex: old_snap.texture,
-                            monitor_bounds: monitor,
-                            deadline: now + MAXIMIZE_BACKDROP_TIMEOUT,
-                        },
-                    });
-                } else {
-                    schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
-                }
+                // Taken unawares (a shortcut, another program): what is behind the window takes
+                // until long after it was seen maximized to be had, and to go back then to how it
+                // was only to grow again is worse than no animation.
+                capture_log(&format!("genie: hwnd={raw:#x} maximized unawares: not animated"));
+                schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
             }
         }
     }
@@ -2752,20 +2922,22 @@ fn resolve_maximize_src_rect(
 fn schedule_live_secondary_capture(
     raw: isize,
     ext_rc: ScreenRect,
+    settle: Duration,
     winrt_device: &IDirect3DDevice,
     wake: &Arc<WakeEvent>,
     in_flight: &mut Vec<InFlightCapture>,
 ) {
     let hwnd = HWND(raw as *mut c_void);
     let win_rc = raw_window_rect(hwnd).unwrap_or(ext_rc);
-    if let Ok(session) = PendingWgcSession::start_for_window(winrt_device, hwnd, wake) {
+    if let Ok(session) = PendingWgcSession::start_for_settling_window(winrt_device, hwnd, wake) {
         in_flight.push(InFlightCapture {
             win_session: Some(session),
             purpose: CapturePurpose::LiveSecondary {
                 hwnd: raw,
                 win_rc,
                 ext_rc,
-                deadline: Instant::now() + Duration::from_millis(160),
+                settle,
+                deadline: Instant::now() + settle.max(Duration::from_millis(100)) + Duration::from_millis(60),
             },
         });
     }
@@ -2945,7 +3117,6 @@ fn poll_in_flight_captures(
 ) {
     let device = renderer.dcomp().device().clone();
     let context = renderer.dcomp().immediate_context().clone();
-    let mut deferred_secondary: Vec<(isize, ScreenRect)> = Vec::new();
     let mut deferred_open: Vec<(isize, ScreenRect, ScreenRect, GpuTexture, Instant)> = Vec::new();
 
     let mut idx = 0;
@@ -3017,10 +3188,11 @@ fn poll_in_flight_captures(
                 hwnd,
                 win_rc,
                 ext_rc,
+                settle,
                 deadline,
             } => {
                 if let Some(session) = &cap.win_session {
-                    if let Some(frame) = session.try_take_frame() {
+                    if let Some(frame) = session.take_settled_frame(*settle) {
                         if let Ok(tex) =
                             copy_window_frame_to_gpu(&device, &context, *hwnd, &frame, *win_rc, *ext_rc)
                         {
@@ -3171,69 +3343,6 @@ fn poll_in_flight_captures(
                     done = true;
                 }
             }
-            CapturePurpose::MaximizeAwaitBackdrop {
-                hwnd,
-                old_rc,
-                new_rc,
-                old_tex,
-                monitor_bounds,
-                deadline,
-            } => {
-                if let Some(session) = &cap.win_session
-                    && let Some(frame) = session.take_settled_frame(BACKDROP_SETTLE)
-                {
-                    let win = HWND(*hwnd as *mut c_void);
-                    // SAFETY: Read-only window state verification before launching delayed maximize.
-                    let still_maximized = unsafe {
-                        IsWindow(Some(win)).as_bool()
-                            && !IsIconic(win).as_bool()
-                            && IsZoomed(win).as_bool()
-                    };
-                    if still_maximized
-                        && let Some(bc) = backdrop_cap.as_mut()
-                        && let Some(btex) = bc.finish_capture(
-                            &device,
-                            &context,
-                            &frame,
-                            *monitor_bounds,
-                            Some(*hwnd),
-                        )
-                    {
-                        renderer.push_animation(ActiveAnimation {
-                            hwnd: *hwnd,
-                            kind: AnimKind::ScaleMaximize,
-                            started: false,
-                            started_at: now,
-                            duration: AnimKind::ScaleMaximize.duration(),
-                            monitor_bounds: *monitor_bounds,
-                            src_rect: *old_rc,
-                            dst_rect: *new_rc,
-                            primary_tex: old_tex.clone(),
-                            secondary_tex: None,
-                            secondary_attached_at: None,
-                            backdrop_tex: Some(btex),
-                            backdrop_rect: *new_rc,
-                            glass_patch: None,
-                            activation: None,
-                            on_restore: None,
-                            restore_fired: false,
-                            restore_signal: None,
-                            restore_confirmed_at: None,
-                            restore_confirmed_frames: 0,
-                            restore_deadline: None,
-                            provisional_close_until: None,
-                            needs_close_cleanup: false,
-                            hold: None,
-                        });
-                        *force_immediate_frame = true;
-                        deferred_secondary.push((*hwnd, *new_rc));
-                    }
-                    done = true;
-                } else if now >= *deadline {
-                    deferred_secondary.push((*hwnd, *new_rc));
-                    done = true;
-                }
-            }
             CapturePurpose::OpenAwaitBackdrop {
                 hwnd,
                 ext_rc,
@@ -3291,13 +3400,10 @@ fn poll_in_flight_captures(
         }
     }
 
-    for (raw, new_rc) in deferred_secondary {
-        schedule_live_secondary_capture(raw, new_rc, winrt_device, wake, in_flight);
-    }
     for (raw, ext_rc, monitor, btex, shown_at) in deferred_open {
         if start_open_animation(raw, ext_rc, monitor, btex, shown_at, wake, in_flight, cache, cached_hwnds, renderer) {
             *force_immediate_frame = true;
-            schedule_live_secondary_capture(raw, ext_rc, winrt_device, wake, in_flight);
+            schedule_live_secondary_capture(raw, ext_rc, Duration::ZERO, winrt_device, wake, in_flight);
         } else {
             in_flight.retain(
                 |c| !matches!(c.purpose, CapturePurpose::OpenLiveBackdrop { hwnd, .. } if hwnd == raw),
@@ -3883,10 +3989,9 @@ mod tests {
     }
 
     #[test]
-    fn maximize_backdrop_waits_for_settle_before_timeout() {
-        assert!(MAXIMIZE_BACKDROP_TIMEOUT > BACKDROP_SETTLE);
+    fn a_backdrop_is_waited_for_until_it_settles_and_then_until_its_deadline() {
         let t0 = Instant::now();
-        let deadline = t0 + MAXIMIZE_BACKDROP_TIMEOUT;
+        let deadline = t0 + BACKDROP_SETTLE * 2;
         // Before settle completes, wake exactly when `BACKDROP_SETTLE` elapses.
         assert_eq!(
             settled_capture_wakeup(Some(t0), t0 + Duration::from_millis(20), deadline),

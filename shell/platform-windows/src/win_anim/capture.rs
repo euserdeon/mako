@@ -232,6 +232,17 @@ impl PendingWgcSession {
         Self::start_for_item(winrt_device, &item, 1, wake)
     }
 
+    /// Of a window whose frame is taken with `take_settled_frame`: with room for one buffer only,
+    /// the first frame held would keep every newer one out.
+    pub(crate) fn start_for_settling_window(
+        winrt_device: &IDirect3DDevice,
+        hwnd: HWND,
+        wake: &Arc<WakeEvent>,
+    ) -> windows::core::Result<Self> {
+        let item = create_capture_item_for_window(hwnd)?;
+        Self::start_for_item(winrt_device, &item, 2, wake)
+    }
+
     pub(crate) fn start_for_visual(
         winrt_device: &IDirect3DDevice,
         visual: &Visual,
