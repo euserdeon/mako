@@ -29,11 +29,10 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, WM_NCHITTEST,
-    WNDCLASSW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_NCHITTEST, WNDCLASSW,
+    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, s, w};
 
@@ -353,6 +352,40 @@ fn restore_live_frame_settled(
         // Not shown yet: only the safety deadline can end it.
         (None, None) => true,
     }
+}
+
+/// Outcome of checking the live window during an active `ScaleMaximize` or `ScaleUnmaximize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveScaleTarget {
+    /// Keep animating toward `(dst, backdrop)` on the current monitor.
+    Follow { dst: ScreenRect, backdrop: ScreenRect },
+    /// The window disappeared, reversed its maximize state, or moved onto another monitor.
+    Retire,
+}
+
+/// Computes the live target & backdrop rects for an in-flight `ScaleMaximize`/`ScaleUnmaximize`
+/// so dragging a freshly unmaximized window retargets continuously instead of teleporting at end.
+pub(crate) fn live_scale_transition_target(
+    kind: AnimKind,
+    monitor: ScreenRect,
+    alive_visible: bool,
+    zoomed: bool,
+    live_bounds: Option<ScreenRect>,
+) -> LiveScaleTarget {
+    let expected_zoomed = kind == AnimKind::ScaleMaximize;
+    if !alive_visible || zoomed != expected_zoomed {
+        return LiveScaleTarget::Retire;
+    }
+    let Some(rc) = live_bounds.filter(|r| !r.is_empty()) else {
+        return LiveScaleTarget::Retire;
+    };
+    let cx = rc.x + rc.width / 2;
+    let cy = rc.y + rc.height / 2;
+    if !monitor.contains(cx, cy) {
+        return LiveScaleTarget::Retire;
+    }
+    let backdrop = intersection(rc, monitor);
+    LiveScaleTarget::Follow { dst: rc, backdrop }
 }
 
 /// Pure decision helper for Genie Restore handoff completion (unit-tested deterministically).
@@ -1141,6 +1174,22 @@ impl OverlayRenderer {
             .any(|a| a.hwnd == hwnd && a.kind == kind)
     }
 
+    /// Cancels any active animation of `kind` for `hwnd` (e.g. an in-flight `ScaleUnmaximize` when
+    /// the user snaps the window right back to maximized).
+    pub(crate) fn cancel_kind_for(&mut self, hwnd: isize, kind: AnimKind) -> bool {
+        let mut cancelled = false;
+        for slot in &mut self.anims {
+            if slot.as_ref().is_some_and(|a| a.hwnd == hwnd && a.kind == kind) {
+                *slot = None;
+                cancelled = true;
+            }
+        }
+        if cancelled {
+            self.last_present_static = false;
+        }
+        cancelled
+    }
+
     /// B5: Promotes an already-running provisional `ScaleClose` when `EVENT_OBJECT_DESTROY` arrives,
     /// marking `needs_close_cleanup = false` so `Destroy` cleans `registry`/`cache` once with zero double-pop.
     pub(crate) fn promote_provisional_close(&mut self, hwnd: isize) -> bool {
@@ -1656,6 +1705,45 @@ impl OverlayRenderer {
                 anim.started_at = now;
             }
 
+            // 1b''. Retarget `ScaleMaximize`/`ScaleUnmaximize` live to the real window's current
+            // bounds so dragging a freshly unmaximized window follows the pointer with zero teleport.
+            if matches!(anim.kind, AnimKind::ScaleMaximize | AnimKind::ScaleUnmaximize) {
+                let hwnd = HWND(anim.hwnd as *mut c_void);
+                // SAFETY: Read-only live state queries on the animating HWND.
+                let alive_visible = unsafe {
+                    IsWindow(Some(hwnd)).as_bool()
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool()
+                } && !is_window_cloaked(hwnd);
+                // SAFETY: Read-only maximized state query when window is alive.
+                let zoomed = alive_visible && unsafe { IsZoomed(hwnd) }.as_bool();
+                let live_bounds = if alive_visible {
+                    extended_frame_bounds(hwnd)
+                } else {
+                    None
+                };
+                match live_scale_transition_target(
+                    anim.kind,
+                    anim.monitor_bounds,
+                    alive_visible,
+                    zoomed,
+                    live_bounds,
+                ) {
+                    LiveScaleTarget::Follow { dst, backdrop } => {
+                        if anim.dst_rect != dst || anim.backdrop_rect != backdrop {
+                            anim.dst_rect = dst;
+                            anim.backdrop_rect = backdrop;
+                            state_changed = true;
+                        }
+                    }
+                    LiveScaleTarget::Retire => {
+                        *slot = None;
+                        state_changed = true;
+                        continue;
+                    }
+                }
+            }
+
             // 1c. Anchor `started_at = now` on the very first actually drawn frame (Frame 0 = 0.0).
             if !anim.started {
                 anim.started = true;
@@ -2131,6 +2219,50 @@ mod tests {
         // A maximized window moves less.
         let maxed = activate_start_rect(window, true);
         assert!(maxed.width > start.width);
+    }
+
+    #[test]
+    fn live_scale_transition_retargets_on_same_monitor_and_retires_on_state_or_monitor_change() {
+        let monitor = ScreenRect::new(0, 0, 1920, 1080);
+        let dragged = ScreenRect::new(900, 120, 800, 600);
+        let edge_drag = ScreenRect::new(1400, 120, 800, 600);
+        let other_monitor = ScreenRect::new(1980, 120, 800, 600);
+
+        // Dragged within the monitor: follows exact bounds and clips backdrop to monitor.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, true, false, Some(dragged)),
+            LiveScaleTarget::Follow {
+                dst: dragged,
+                backdrop: dragged,
+            }
+        );
+        // Dragged partially past the right edge (center still on monitor): follows and clips backdrop.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, true, false, Some(edge_drag)),
+            LiveScaleTarget::Follow {
+                dst: edge_drag,
+                backdrop: ScreenRect::new(1400, 120, 520, 600),
+            }
+        );
+        // Dragged onto another monitor: retires cleanly instead of clipping across displays.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, true, false, Some(other_monitor)),
+            LiveScaleTarget::Retire
+        );
+        // Re-maximized mid-unmaximize: retires immediately.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, true, true, Some(monitor)),
+            LiveScaleTarget::Retire
+        );
+        // Unmaximized mid-maximize or hidden/minimized: retires immediately.
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleMaximize, monitor, true, false, Some(dragged)),
+            LiveScaleTarget::Retire
+        );
+        assert_eq!(
+            live_scale_transition_target(AnimKind::ScaleUnmaximize, monitor, false, false, Some(dragged)),
+            LiveScaleTarget::Retire
+        );
     }
 
     #[test]

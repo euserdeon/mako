@@ -2512,6 +2512,18 @@ fn handle_hook_event(
             if !settings.top_scale_active() {
                 return;
             }
+            // Drop any stale pending maximize backdrop for this window on a state flip.
+            in_flight.retain(|c| {
+                !matches!(c.purpose, CapturePurpose::MaximizeAwaitBackdrop { hwnd, .. } if hwnd == raw)
+            });
+            // Allow rapid maximize <-> unmaximize reversal to replace the opposite animation
+            // while still suppressing spurious maximize flips during GenieRestore.
+            let opposite = if maximized {
+                AnimKind::ScaleUnmaximize
+            } else {
+                AnimKind::ScaleMaximize
+            };
+            let _ = renderer.cancel_kind_for(raw, opposite);
             // Suppress spurious maximize transition right after restoring a maximized window from Genie.
             if renderer.has_active_for(raw)
                 || recently_restored
@@ -2980,19 +2992,22 @@ fn poll_in_flight_captures(
                         if let Ok(tex) =
                             copy_window_frame_to_gpu(&device, &context, &frame, *win_rc, *ext_rc)
                         {
+                            let cached_rc = extended_frame_bounds(HWND(*hwnd as *mut c_void))
+                                .filter(|r| (r.width, r.height) == (ext_rc.width, ext_rc.height))
+                                .unwrap_or(*ext_rc);
                             renderer.attach_secondary_tex(*hwnd, tex.clone(), now);
                             cache.insert(
                                 *hwnd,
                                 CachedSnapshot {
                                     texture: tex,
-                                    extended_bounds: *ext_rc,
+                                    extended_bounds: cached_rc,
                                     is_minimized: false,
                                     captured_at: now,
                                     last_used_at: now,
                                 },
                             );
                             if let Some(live_cap) = live.filter(|c| c.hwnd == *hwnd) {
-                                live_cap.discard_look_of_other_size(*ext_rc);
+                                live_cap.discard_look_of_other_size(cached_rc);
                             }
                             sync_cached_hwnd_set(cached_hwnds, cache);
                         }
@@ -3135,7 +3150,15 @@ fn poll_in_flight_captures(
                 if let Some(session) = &cap.win_session
                     && let Some(frame) = session.take_settled_frame(BACKDROP_SETTLE)
                 {
-                    if let Some(bc) = backdrop_cap.as_mut()
+                    let win = HWND(*hwnd as *mut c_void);
+                    // SAFETY: Read-only window state verification before launching delayed maximize.
+                    let still_maximized = unsafe {
+                        IsWindow(Some(win)).as_bool()
+                            && !IsIconic(win).as_bool()
+                            && IsZoomed(win).as_bool()
+                    };
+                    if still_maximized
+                        && let Some(bc) = backdrop_cap.as_mut()
                         && let Some(btex) = bc.finish_capture(
                             &device,
                             &context,
