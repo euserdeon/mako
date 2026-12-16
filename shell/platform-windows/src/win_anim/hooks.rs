@@ -54,6 +54,7 @@ const IGNORED_CLASSES: &[&str] = &[
 pub(crate) enum HookEvent {
     Foreground(isize),
     CaptureStart(isize),
+    MoveSizeStart(isize),
     MoveSizeEnd(isize),
     MinimizeStart(isize),
     MinimizeEnd(isize),
@@ -66,6 +67,7 @@ pub(crate) enum HookEvent {
         hwnd: isize,
         maximized: bool,
         prev_bounds: Option<ScreenRect>,
+        dragging: bool,
     },
 }
 
@@ -80,6 +82,7 @@ static FG_STATE: Mutex<ForegroundState> = Mutex::new(ForegroundState::empty());
 struct ForegroundState {
     hwnd: isize,
     maximized: bool,
+    dragging: bool,
     last_bounds: Option<ScreenRect>,
 }
 
@@ -88,6 +91,7 @@ impl ForegroundState {
         Self {
             hwnd: 0,
             maximized: false,
+            dragging: false,
             last_bounds: None,
         }
     }
@@ -95,11 +99,24 @@ impl ForegroundState {
     fn track(&mut self, hwnd: isize, maximized: bool, bounds: Option<ScreenRect>) {
         self.hwnd = hwnd;
         self.maximized = maximized;
+        self.dragging = false;
         self.last_bounds = bounds.filter(|r| !r.is_empty());
     }
 
     fn clear(&mut self) {
         *self = Self::empty();
+    }
+
+    /// Tracks `EVENT_SYSTEM_MOVESIZESTART` / `EVENT_SYSTEM_MOVESIZEEND` on the foreground window.
+    fn observe_drag(&mut self, hwnd: isize, started: bool, bounds: Option<ScreenRect>) -> Option<HookEvent> {
+        if hwnd == 0 || hwnd != self.hwnd {
+            return None;
+        }
+        self.dragging = started;
+        if let Some(rc) = bounds.filter(|r| !r.is_empty()) {
+            self.last_bounds = Some(rc);
+        }
+        started.then_some(HookEvent::MoveSizeStart(hwnd))
     }
 
     /// Records the foreground window's latest bounds across moves/drags and emits
@@ -116,6 +133,7 @@ impl ForegroundState {
         let valid_bounds = bounds.filter(|r| !r.is_empty());
         if maximized != self.maximized {
             let prev_bounds = self.last_bounds;
+            let dragging = self.dragging;
             self.maximized = maximized;
             if let Some(rc) = valid_bounds {
                 self.last_bounds = Some(rc);
@@ -124,6 +142,7 @@ impl ForegroundState {
                 hwnd,
                 maximized,
                 prev_bounds,
+                dragging,
             })
         } else {
             if let Some(rc) = valid_bounds {
@@ -179,6 +198,20 @@ unsafe extern "system" fn sparse_win_event_proc(
         _ => return,
     };
     push_hook_event(ev);
+}
+
+/// Tracks drag start/end on the foreground window (`WindowMove::DragStarted`/`DragEnded`).
+/// Called on the thread of `WindowMoves`.
+pub(crate) fn foreground_drag_change(hwnd: HWND, started: bool) -> Option<HookEvent> {
+    let raw = hwnd.0 as isize;
+    if raw == 0 || raw != FG_HWND.load(Ordering::Acquire) {
+        return None;
+    }
+    let bounds = extended_frame_bounds(hwnd);
+    FG_STATE
+        .lock()
+        .ok()
+        .and_then(|mut state| state.observe_drag(raw, started, bounds))
 }
 
 /// Whether the window that just moved is the foreground one, newly maximized or restored: then
@@ -455,7 +488,7 @@ impl KnownWindowRegistry {
         }
         // SAFETY: Read-only per-window DPI query.
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-        let titlebar_h = (48.0 * dpi).round() as i32;
+        let titlebar_h = (56.0 * dpi).round() as i32;
         let in_titlebar =
             pt.x >= ext.x && pt.x <= ext.right() && pt.y >= ext.y && pt.y <= ext.y + titlebar_h;
         if in_titlebar {
@@ -619,17 +652,26 @@ mod tests {
                 hwnd: 0x10,
                 maximized: true,
                 prev_bounds,
+                dragging: false,
             }) => assert_eq!(prev_bounds, Some(dragged)),
             other => panic!("unexpected event: {other:?}"),
         }
-        // Unmaximizing emits the maximized bounds as `prev_bounds`.
+        // Dragging down from maximized sets `dragging: true` on `MaximizeChanged`.
+        assert!(matches!(
+            fg.observe_drag(0x10, true, Some(maximized)),
+            Some(HookEvent::MoveSizeStart(0x10))
+        ));
         match fg.observe_move(0x10, false, Some(restored)) {
             Some(HookEvent::MaximizeChanged {
                 hwnd: 0x10,
                 maximized: false,
                 prev_bounds,
+                dragging: true,
             }) => assert_eq!(prev_bounds, Some(maximized)),
             other => panic!("unexpected event: {other:?}"),
         }
+        // Ending drag clears `dragging` and emits no extra event.
+        assert!(fg.observe_drag(0x10, false, Some(restored)).is_none());
+        assert!(!fg.dragging);
     }
 }

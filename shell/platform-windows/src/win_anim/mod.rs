@@ -64,8 +64,8 @@ use capture::{
     rects_on_screen, screen_crop_to_gpu,
 };
 use hooks::{
-    AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events, foreground_maximize_change,
-    push_hook_event,
+    AnimWinEventHooks, HookEvent, KnownWindowRegistry, drain_hook_events, foreground_drag_change,
+    foreground_maximize_change, push_hook_event,
 };
 use renderer::{
     ActivationToken, ActiveAnimation, AnimKind, GlassPatch, Hold, HoldWatch, MAX_OVERLAY_HEIGHT,
@@ -73,7 +73,8 @@ use renderer::{
 };
 
 const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(120);
-const PREWARM_BACKDROP_MAX_AGE: Duration = Duration::from_millis(750);
+/// Keep a pre-warmed excluded-window backdrop valid across multi-second titlebar drags to Snap.
+const PREWARM_BACKDROP_MAX_AGE: Duration = Duration::from_secs(4);
 const DOCK_MINIMIZE_CAPTURE_TIMEOUT: Duration = Duration::from_millis(120);
 /// Hard cap waiting for a settled desktop backdrop on maximize (`BACKDROP_SETTLE` + margin).
 const MAXIMIZE_BACKDROP_TIMEOUT: Duration = Duration::from_millis(150);
@@ -912,9 +913,12 @@ fn worker_main(
     let _moves = WindowMoves::watch({
         let (queue, wake) = (Arc::clone(&queue), Arc::clone(&wake));
         move |what| {
-            if let WindowMove::Moved(hwnd) = what
-                && let Some(change) = foreground_maximize_change(hwnd)
-            {
+            let change = match what {
+                WindowMove::Moved(hwnd) => foreground_maximize_change(hwnd),
+                WindowMove::DragStarted(hwnd) => foreground_drag_change(hwnd, true),
+                WindowMove::DragEnded(hwnd) => foreground_drag_change(hwnd, false),
+            };
+            if let Some(change) = change {
                 caption::push(&queue, &wake, WorkerCmd::Heard(change));
             }
         }
@@ -1071,6 +1075,23 @@ fn worker_main(
                         }
                         if let Some(button) = button {
                             prewarm_caption(raw, button, settings, &targets, &registry, &mut renderer);
+                        } else if let Some(ext_rc) =
+                            extended_frame_bounds(HWND(raw as *mut c_void))
+                        {
+                            let monitor = monitor_bounds_for_rect(ext_rc);
+                            if !is_fullscreen_or_game(HWND(raw as *mut c_void), ext_rc, monitor) {
+                                renderer.prewarm_surface(monitor);
+                                prewarm_maximize_backdrop(
+                                    raw,
+                                    monitor,
+                                    settings,
+                                    &mut backdrop_cap,
+                                    &winrt_device,
+                                    &wake,
+                                    &renderer,
+                                    &mut in_flight,
+                                );
+                            }
                         }
                     }
                 }
@@ -2251,25 +2272,38 @@ fn handle_hook_event(
             if needs_win {
                 schedule_cache_refresh(raw, winrt_device, wake, registry, in_flight);
             }
-            // Pre-warm excluded-window backdrop for 0 ms zero-flash Maximize.
-            if settings.top_scale_active()
-                && let Some(bc) = backdrop_cap.as_mut()
-                && bc
-                    .take_recent_backdrop(monitor, Some(raw), Duration::from_millis(350))
-                    .is_none()
-            {
-                let excluded = [hwnd, renderer.overlay_hwnd()];
-                if let Some(session) = bc.start_capture(winrt_device, monitor, &excluded, wake) {
-                    in_flight.push(InFlightCapture {
-                        win_session: Some(session),
-                        purpose: CapturePurpose::BackdropOnly {
-                            monitor_bounds: monitor,
-                            excluded_hwnd: Some(raw),
-                            deadline: Instant::now() + BACKDROP_SETTLE + Duration::from_millis(100),
-                        },
-                    });
-                }
+            // Pre-warm excluded-window backdrop for 0 ms zero-flash Maximize/Unmaximize.
+            prewarm_maximize_backdrop(
+                raw,
+                monitor,
+                settings,
+                backdrop_cap,
+                winrt_device,
+                wake,
+                renderer,
+                in_flight,
+            );
+        }
+        HookEvent::MoveSizeStart(raw) => {
+            let hwnd = HWND(raw as *mut c_void);
+            let Some(ext_rc) = extended_frame_bounds(hwnd) else {
+                return;
+            };
+            let monitor = monitor_bounds_for_hwnd(hwnd);
+            if is_fullscreen_or_game(hwnd, ext_rc, monitor) {
+                return;
             }
+            renderer.prewarm_surface(monitor);
+            prewarm_maximize_backdrop(
+                raw,
+                monitor,
+                settings,
+                backdrop_cap,
+                winrt_device,
+                wake,
+                renderer,
+                in_flight,
+            );
         }
         HookEvent::MoveSizeEnd(raw) => {
             let hwnd = HWND(raw as *mut c_void);
@@ -2473,6 +2507,7 @@ fn handle_hook_event(
             hwnd: raw,
             maximized,
             prev_bounds,
+            dragging: _,
         } => {
             if !settings.top_scale_active() {
                 return;
@@ -2605,6 +2640,57 @@ fn handle_hook_event(
                 }
             }
         }
+    }
+}
+
+/// Starts a single deduplicated excluded-window backdrop capture for `raw` on `monitor` so
+/// imminent Maximize/Unmaximize transitions (button click, drag tear-off, or Snap) start at 0 ms.
+#[allow(clippy::too_many_arguments)]
+fn prewarm_maximize_backdrop(
+    raw: isize,
+    monitor: ScreenRect,
+    settings: WindowAnimationSettings,
+    backdrop_cap: &mut Option<BackdropCapturer>,
+    winrt_device: &IDirect3DDevice,
+    wake: &Arc<WakeEvent>,
+    renderer: &OverlayRenderer,
+    in_flight: &mut Vec<InFlightCapture>,
+) {
+    if !settings.top_scale_active() {
+        return;
+    }
+    let already_in_flight = in_flight.iter().any(|cap| {
+        matches!(
+            cap.purpose,
+            CapturePurpose::BackdropOnly {
+                monitor_bounds,
+                excluded_hwnd: Some(hwnd),
+                ..
+            } if monitor_bounds == monitor && hwnd == raw
+        )
+    });
+    if already_in_flight {
+        return;
+    }
+    let Some(bc) = backdrop_cap.as_mut() else {
+        return;
+    };
+    if bc
+        .take_recent_backdrop(monitor, Some(raw), Duration::from_millis(350))
+        .is_some()
+    {
+        return;
+    }
+    let excluded = [HWND(raw as *mut c_void), renderer.overlay_hwnd()];
+    if let Some(session) = bc.start_capture(winrt_device, monitor, &excluded, wake) {
+        in_flight.push(InFlightCapture {
+            win_session: Some(session),
+            purpose: CapturePurpose::BackdropOnly {
+                monitor_bounds: monitor,
+                excluded_hwnd: Some(raw),
+                deadline: Instant::now() + BACKDROP_SETTLE + Duration::from_millis(100),
+            },
+        });
     }
 }
 
