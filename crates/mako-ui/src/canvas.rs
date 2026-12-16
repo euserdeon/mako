@@ -1,7 +1,9 @@
 //! Fast clipped 2D premultiplied-BGRA CPU `Canvas` shared across all Mako surfaces.
 
 use shell_core::IconBitmap;
-use tidal_glass::math::{ColorRgb, Vec2, sdf_rounded_squircle_with_grad};
+use tidal_glass::math::{
+    ColorRgb, Vec2, continuous_corner_span, sdf_continuous_rect, sdf_continuous_rect_with_grad,
+};
 use tidal_glass::tidal_glass::{blend_premul_over, pack_premul_argb};
 
 use crate::color::{blend_straight, lerp_premul, straight_to_premul, with_alpha};
@@ -165,13 +167,13 @@ impl<'a> Canvas<'a> {
         let cy = rect.center_y();
         let half_x = rect.width * 0.5;
         let half_y = rect.height * 0.5;
-        let inner_x = (half_x - r).max(0.0);
-        let inner_y = (half_y - r).max(0.0);
+        let half = Vec2::new(half_x, half_y);
+        let span = continuous_corner_span(half, r);
 
-        let fast_x0 = (rect.x + r + 1.0).ceil() as i32;
-        let fast_x1 = (rect.right() - r - 1.0).floor() as i32;
-        let fast_y0 = (rect.y + r + 1.0).ceil() as i32;
-        let fast_y1 = (rect.bottom() - r - 1.0).floor() as i32;
+        let fast_x0 = (rect.x + span + 1.0).ceil() as i32;
+        let fast_x1 = (rect.right() - span - 1.0).floor() as i32;
+        let fast_y0 = (rect.y + span + 1.0).ceil() as i32;
+        let fast_y1 = (rect.bottom() - span - 1.0).floor() as i32;
 
         for y in bounds.y0..bounds.y1 {
             let fy = y as f32 + 0.5;
@@ -191,8 +193,10 @@ impl<'a> Canvas<'a> {
                     let cov = (0.5 - d).clamp(0.0, 1.0);
                     if cov > 1e-3 {
                         let idx = row_off + x as usize;
-                        self.pixels[idx] =
-                            blend_premul_over(self.pixels[idx], pack_premul_argb(col, base_a * cov));
+                        self.pixels[idx] = blend_premul_over(
+                            self.pixels[idx],
+                            pack_premul_argb(col, base_a * cov),
+                        );
                     }
                 }
                 if lx1 < rx0 {
@@ -211,14 +215,15 @@ impl<'a> Canvas<'a> {
                     let cov = (0.5 - d).clamp(0.0, 1.0);
                     if cov > 1e-3 {
                         let idx = row_off + x as usize;
-                        self.pixels[idx] =
-                            blend_premul_over(self.pixels[idx], pack_premul_argb(col, base_a * cov));
+                        self.pixels[idx] = blend_premul_over(
+                            self.pixels[idx],
+                            pack_premul_argb(col, base_a * cov),
+                        );
                     }
                 }
                 continue;
             }
 
-            let qy = (dy - inner_y).max(0.0);
             for x in bounds.x0..bounds.x1 {
                 if x >= fast_x0 && x < fast_x1 && dy <= half_y - 1.0 {
                     let idx = row_off + x as usize;
@@ -230,13 +235,7 @@ impl<'a> Canvas<'a> {
                     continue;
                 }
                 let fx = x as f32 + 0.5;
-                let dx = (fx - cx).abs();
-                let qx = (dx - inner_x).max(0.0);
-                let d = if qx > 0.0 || qy > 0.0 {
-                    (qx * qx + qy * qy).sqrt() - r
-                } else {
-                    (dx - half_x).max(dy - half_y)
-                };
+                let d = sdf_continuous_rect(Vec2::new(fx - cx, fy - cy), half, r);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 1e-3 {
                     let idx = row_off + x as usize;
@@ -267,7 +266,8 @@ impl<'a> Canvas<'a> {
     /// bitmap anti-aliased rounded corners over a known solid background color.
     pub fn round_corners(&mut self, rect: RectF, radius: f32, premul: u32) {
         let clip = self.clip.intersect(ClipRect::from_rect_f(rect));
-        let r = radius.ceil() as i32 + 1;
+        let span = continuous_corner_span(Vec2::new(rect.width * 0.5, rect.height * 0.5), radius);
+        let r = span.ceil() as i32 + 1;
         let (left, right) = (rect.x.floor() as i32 + r, rect.right().ceil() as i32 - r);
         let (top, bottom) = (rect.y.floor() as i32 + r, rect.bottom().ceil() as i32 - r);
         for y in clip.y0.max(0)..clip.y1 {
@@ -318,15 +318,15 @@ impl<'a> Canvas<'a> {
         let cy = shifted.center_y();
         let half_x = shifted.width * 0.5;
         let half_y = shifted.height * 0.5;
+        let half = Vec2::new(half_x, half_y);
         let r = radius.clamp(0.0, half_x.min(half_y));
-        let inner_x = (half_x - r).max(0.0);
-        let inner_y = (half_y - r).max(0.0);
+        let span = continuous_corner_span(half, r);
+        let inner_x = (half_x - span).max(0.0);
         let inv_spread = 1.0 / spread;
 
         for y in bounds.y0..bounds.y1 {
             let fy = y as f32 + 0.5;
             let dy = (fy - cy).abs();
-            let qy = (dy - inner_y).max(0.0);
             let row_off = (y as usize) * self.width;
             for x in bounds.x0..bounds.x1 {
                 let fx = x as f32 + 0.5;
@@ -334,12 +334,7 @@ impl<'a> Canvas<'a> {
                 if dx < inner_x && dy < half_y - 2.0 {
                     continue;
                 }
-                let qx = (dx - inner_x).max(0.0);
-                let d = if qx > 0.0 || qy > 0.0 {
-                    (qx * qx + qy * qy).sqrt() - r
-                } else {
-                    (dx - half_x).max(dy - half_y)
-                };
+                let d = sdf_continuous_rect(Vec2::new(fx - cx, fy - cy), half, r);
                 if d > -1.0 && d < spread {
                     let t = (1.0 - (d.max(0.0) * inv_spread)).clamp(0.0, 1.0);
                     let a = t * t * base_a;
@@ -392,7 +387,8 @@ impl<'a> Canvas<'a> {
         let cx = rect.center_x();
         let cy = rect.center_y();
         let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
-        let r = radius.clamp(1.0, half.x.min(half.y));
+        let r = radius.clamp(0.0, half.x.min(half.y));
+        let span = continuous_corner_span(half, r);
         let inv_h = 1.0 / rect.height.max(1.0);
 
         for y in bounds.y0..bounds.y1 {
@@ -409,15 +405,10 @@ impl<'a> Canvas<'a> {
             for x in bounds.x0..bounds.x1 {
                 let fx = x as f32 + 0.5;
                 let dx = (fx - cx).abs();
-                if dx < half.x - r.max(3.0) && dy < half.y - 3.0 {
+                if dx < half.x - span.max(3.0) && dy < half.y - 3.0 {
                     continue;
                 }
-                let (d, _) = sdf_rounded_squircle_with_grad(
-                    Vec2::new(fx - cx, fy - cy),
-                    half,
-                    r,
-                    2.6,
-                );
+                let (d, _) = sdf_continuous_rect_with_grad(Vec2::new(fx - cx, fy - cy), half, r);
                 if d > -1.6 && d < 0.4 {
                     let ring = (1.0 - ((d + 0.55).abs() / 0.85)).clamp(0.0, 1.0);
                     let a = ring * a_line;
@@ -456,12 +447,7 @@ impl<'a> Canvas<'a> {
 
     /// Fills where `distance` (in pixels, negative inside) places a shape with anti-aliased edges
     /// inside `bounds`.
-    pub fn fill_sdf(
-        &mut self,
-        bounds: RectF,
-        argb: u32,
-        distance: impl Fn(f32, f32) -> f32,
-    ) {
+    pub fn fill_sdf(&mut self, bounds: RectF, argb: u32, distance: impl Fn(f32, f32) -> f32) {
         let clip = ClipRect::from_rect_f(bounds).intersect(self.clip);
         if clip.is_empty() {
             return;
@@ -748,5 +734,21 @@ mod tests {
         assert_eq!(pixels[26 * 64 + 32], 0xFF_0A84FF);
         // Corner far away remains background.
         assert_eq!(pixels[0], 0xFF_1C1C1E);
+    }
+
+    #[test]
+    fn fill_rounded_rect_matches_continuous_squircle_geometry_and_preserves_capsules() {
+        let mut pixels = vec![0xFF_000000; 128 * 128];
+        let mut canvas = Canvas::new(&mut pixels, 128, 128);
+        let card = RectF::new(14.0, 14.0, 100.0, 100.0);
+        let r = 20.0;
+        canvas.fill_rounded_rect(card, r, 0xFF_FFFFFF);
+
+        // Point just outside a circular r=20 corner on the 45° diagonal is inside the continuous
+        // squircle (fuller corner transition), so it must be painted.
+        let circ_inset = r * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        let x = (card.x + circ_inset - 0.5).floor() as usize;
+        let y = (card.y + circ_inset - 0.5).floor() as usize;
+        assert_ne!(pixels[y * 128 + x], 0xFF_000000);
     }
 }

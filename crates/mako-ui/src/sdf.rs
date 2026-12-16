@@ -3,26 +3,21 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use tidal_glass::math::{Vec2, sdf_continuous_rect, sdf_continuous_rect_with_grad};
+
 use crate::geom::RectF;
 
-/// Signed distance from `(px, py)` to a rounded rectangle (negative inside) with the outward
-/// unit normal of the nearest edge.
+/// Signed distance from `(px, py)` to a continuous squircle rounded rectangle (negative inside)
+/// with the outward unit normal of the nearest edge. Full capsules and circles automatically keep
+/// exact circular arcs.
 #[inline]
 pub fn rounded_rect_sdf(px: f32, py: f32, rect: RectF, radius: f32) -> (f32, f32, f32) {
-    let (dx, dy) = (px - rect.center_x(), py - rect.center_y());
-    let qx = dx.abs() - (rect.width * 0.5 - radius);
-    let qy = dy.abs() - (rect.height * 0.5 - radius);
-    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
-    let outside = (ox * ox + oy * oy).sqrt();
-    let distance = outside + qx.max(qy).min(0.0) - radius;
-    let (nx, ny) = if outside > 1e-4 {
-        (ox / outside, oy / outside)
-    } else if qx > qy {
-        (1.0, 0.0)
-    } else {
-        (0.0, 1.0)
-    };
-    (distance, nx.copysign(dx), ny.copysign(dy))
+    let (distance, normal) = sdf_continuous_rect_with_grad(
+        Vec2::new(px - rect.center_x(), py - rect.center_y()),
+        Vec2::new(rect.width * 0.5, rect.height * 0.5),
+        radius,
+    );
+    (distance, normal.x, normal.y)
 }
 
 /// Rasterizes a white alpha mask, `size` pixels a side (`8..=64`), from `distance(x, y, stroke)`:
@@ -69,12 +64,10 @@ pub fn ring(x: f32, y: f32, radius: f32, stroke: f32) -> f32 {
     ((x * x + y * y).sqrt() - radius).abs() - stroke
 }
 
-/// Signed distance to a centered rounded box.
+/// Signed distance to a centered continuous squircle rounded box.
 #[inline]
 pub fn rounded_box(x: f32, y: f32, half_x: f32, half_y: f32, radius: f32) -> f32 {
-    let qx = x.abs() - half_x + radius;
-    let qy = y.abs() - half_y + radius;
-    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius
+    sdf_continuous_rect(Vec2::new(x, y), Vec2::new(half_x, half_y), radius)
 }
 
 /// Signed distance to a centered rounded box outline.
