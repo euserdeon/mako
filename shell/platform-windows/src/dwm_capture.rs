@@ -2393,6 +2393,14 @@ mod tests {
         }
     }
 
+    /// Held by a test for as long as it has windows on the screen and looks at them: two captures at
+    /// once hold each other up, and one would see what the other shows.
+    fn the_screen() -> std::sync::MutexGuard<'static, ()> {
+        static SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // A test that failed leaves nothing behind that matters to the next.
+        SCREEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Top-left corner of the monitor the live test draws on: a secondary monitor when there
     /// is one, so a fullscreen game or video on the primary cannot cover the test windows.
     fn test_monitor_origin() -> (i32, i32) {
@@ -2433,6 +2441,7 @@ mod tests {
 
     #[test]
     fn dwm_visual_capture_keeps_wda_none_excludes_dock_and_menu_updates_live_and_idles_zero() {
+        let _screen = the_screen();
         // Physical pixels everywhere, so the windows and the ROIs agree on any monitor scale.
         // SAFETY: Only this test thread's DPI context changes; the harness thread ends with it.
         unsafe {
@@ -3051,6 +3060,7 @@ mod tests {
     /// once the animation's last frame left the Dock it flashed the app before until the next build.
     #[test]
     fn an_app_that_comes_up_late_never_leaves_the_one_before_in_the_glass() {
+        let _screen = the_screen();
         use windows::Win32::UI::WindowsAndMessaging::{
             GWLP_USERDATA, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW,
             SetWindowPos,
@@ -3198,6 +3208,7 @@ mod tests {
     #[test]
     #[ignore = "captures a display"]
     fn a_menu_capture_rests_and_comes_back() {
+        let _screen = the_screen();
         let Some(at) = std::env::var("MAKO_CAPTURE_AT").ok() else { return };
         let (x, y) = at.split_once(',').unwrap();
         let roi = ScreenRect::new(x.parse().unwrap(), y.parse().unwrap(), 260, 320);
@@ -3233,6 +3244,7 @@ mod tests {
     #[test]
     #[ignore = "captures a bit of the second display"]
     fn the_first_menu_has_the_wallpaper_behind_it() {
+        let _screen = the_screen();
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
         let ctx = crate::dcomp::DCompContext::new().unwrap();
@@ -3282,6 +3294,7 @@ mod tests {
     /// DLLs under windows-rs' cached `GraphicsCaptureItem` factory and the next start faulted.
     #[test]
     fn restarting_dwm_visual_capture_in_one_process() {
+        let _screen = the_screen();
         let roi = ScreenRect::new(400, 0, 160, 120);
         let Some(adapter) = adapter_for_rect(roi) else {
             return;
