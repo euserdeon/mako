@@ -75,7 +75,8 @@ use renderer::{
 const FOREGROUND_SETTLE_DELAY: Duration = Duration::from_millis(120);
 const PREWARM_BACKDROP_MAX_AGE: Duration = Duration::from_millis(750);
 const DOCK_MINIMIZE_CAPTURE_TIMEOUT: Duration = Duration::from_millis(120);
-const MAXIMIZE_BACKDROP_TIMEOUT: Duration = Duration::from_millis(90);
+/// Hard cap waiting for a settled desktop backdrop on maximize (`BACKDROP_SETTLE` + margin).
+const MAXIMIZE_BACKDROP_TIMEOUT: Duration = Duration::from_millis(150);
 const DOCK_MINIMIZE_DEDUP_TTL: Duration = Duration::from_millis(550);
 const RESTORE_MAXIMIZE_SUPPRESS_TTL: Duration = Duration::from_millis(900);
 const PROVISIONAL_CLOSE_WINDOW: Duration = Duration::from_millis(40);
@@ -1499,6 +1500,14 @@ fn pump_messages() {
     });
 }
 
+/// Next wakeup for a desktop backdrop capture waiting for `BACKDROP_SETTLE`.
+fn settled_capture_wakeup(started_at: Option<Instant>, now: Instant, deadline: Instant) -> Instant {
+    match started_at.map(|at| at + BACKDROP_SETTLE) {
+        Some(at) if at > now => at.min(deadline),
+        _ => deadline,
+    }
+}
+
 fn wait_next_cycle(
     wake: &WakeEvent,
     pace_timer: Option<&HighResTimer>,
@@ -1543,16 +1552,12 @@ fn wait_next_cycle(
         for cap in in_flight {
             let due = match &cap.purpose {
                 CapturePurpose::BackdropOnly { deadline, .. }
+                | CapturePurpose::MaximizeAwaitBackdrop { deadline, .. }
                 | CapturePurpose::OpenAwaitBackdrop { deadline, .. } => {
                     // Wake when the capture has settled, to take the frame it holds.
-                    let settled = cap.win_session.as_ref().map(|s| s.started_at + BACKDROP_SETTLE);
-                    match settled {
-                        Some(at) if at > now => at.min(*deadline),
-                        _ => *deadline,
-                    }
+                    settled_capture_wakeup(cap.win_session.as_ref().map(|s| s.started_at), now, *deadline)
                 }
-                CapturePurpose::MaximizeAwaitBackdrop { deadline, .. }
-                | CapturePurpose::OpenLiveBackdrop { until: deadline, .. }
+                CapturePurpose::OpenLiveBackdrop { until: deadline, .. }
                 | CapturePurpose::LiveSecondary { deadline, .. } => *deadline,
                 CapturePurpose::DockMinimize { .. } | CapturePurpose::DockClose { .. } => {
                     now + Duration::from_millis(8)
@@ -3042,7 +3047,7 @@ fn poll_in_flight_captures(
                 deadline,
             } => {
                 if let Some(session) = &cap.win_session
-                    && let Some(frame) = session.try_take_frame()
+                    && let Some(frame) = session.take_settled_frame(BACKDROP_SETTLE)
                 {
                     if let Some(bc) = backdrop_cap.as_mut()
                         && let Some(btex) = bc.finish_capture(
@@ -3734,6 +3739,23 @@ mod tests {
         assert_eq!(resolve_maximize_src_rect(stale, Some(maximized), maximized), stale);
         assert_eq!(resolve_maximize_src_rect(stale, None, maximized), stale);
         assert_eq!(resolve_maximize_src_rect(stale, Some(ScreenRect::default()), maximized), stale);
+    }
+
+    #[test]
+    fn maximize_backdrop_waits_for_settle_before_timeout() {
+        assert!(MAXIMIZE_BACKDROP_TIMEOUT > BACKDROP_SETTLE);
+        let t0 = Instant::now();
+        let deadline = t0 + MAXIMIZE_BACKDROP_TIMEOUT;
+        // Before settle completes, wake exactly when `BACKDROP_SETTLE` elapses.
+        assert_eq!(
+            settled_capture_wakeup(Some(t0), t0 + Duration::from_millis(20), deadline),
+            t0 + BACKDROP_SETTLE
+        );
+        // Once settled, fall back to the hard deadline.
+        assert_eq!(
+            settled_capture_wakeup(Some(t0), t0 + BACKDROP_SETTLE, deadline),
+            deadline
+        );
     }
 }
 
