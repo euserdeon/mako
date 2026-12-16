@@ -9,7 +9,7 @@
 //! - Active app tracking, top-edge touching / fullscreen probe, window tiling & shortcuts
 //! - System info, power actions, clipboard copy, and Spotlight search index
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
@@ -2289,6 +2289,10 @@ fn rect_to_screen_rect(rc: RECT) -> ScreenRect {
     ScreenRect::new(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
 }
 
+const AUTO_SETTLE_COOLDOWN: Duration = Duration::from_secs(2);
+const NEWLY_SHOWN_WATCH_TTL: Duration = Duration::from_millis(1500);
+const MAX_WATCHED_NEWLY_SHOWN: usize = 16;
+
 struct TopSettleAnim {
     hwnd: HWND,
     x: i32,
@@ -2297,13 +2301,21 @@ struct TopSettleAnim {
     last_applied_y: i32,
     started_at: Instant,
     duration_secs: f32,
+    /// `true` after an interactive drag release (yields immediately if the user presses LMB again);
+    /// `false` for automatic show/open settles so a click that opened a window does not abort it.
+    cancel_on_lbutton: bool,
 }
 
-/// Smoothly glides normal top-level windows out from underneath the top menu bar ONLY AFTER
-/// the user releases the drag (`EVENT_SYSTEM_MOVESIZEEND`), keeping drags 100% native & flicker-free.
+/// Smoothly glides normal top-level windows out from underneath the top menu bar after a user drag
+/// release (`EVENT_SYSTEM_MOVESIZEEND`), when a window opens/restores under or above the top bar,
+/// or when existing windows are swept on startup/display changes. Never interferes mid-drag and
+/// settles cleanly to 0% CPU/GPU at idle.
 #[derive(Default)]
 pub struct WindowTopSettleAnimator {
-    active: Option<TopSettleAnim>,
+    anims: Vec<TopSettleAnim>,
+    dragging_hwnd: Option<isize>,
+    recent_auto_settles: HashMap<isize, Instant>,
+    newly_shown: Vec<(isize, Instant)>,
 }
 
 impl WindowTopSettleAnimator {
@@ -2312,20 +2324,55 @@ impl WindowTopSettleAnimator {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.active.is_some()
+        !self.anims.is_empty()
     }
 
-    /// Immediately cancels an in-flight settle if the user grabs/drags a window again.
+    pub fn has_pending_newly_shown(&self) -> bool {
+        !self.newly_shown.is_empty()
+    }
+
+    /// Immediately cancels an in-flight settle if the user grabs/drags a window again, and marks
+    /// `hwnd_raw` as actively dragged so automatic triggers do not interfere until release.
     pub fn cancel_for(&mut self, hwnd_raw: isize) {
-        if let Some(anim) = &self.active
-            && (hwnd_raw == 0 || anim.hwnd.0 as isize == hwnd_raw)
-        {
-            self.active = None;
+        if hwnd_raw == 0 {
+            self.anims.clear();
+            self.dragging_hwnd = None;
+            self.newly_shown.clear();
+            return;
         }
+        self.dragging_hwnd = Some(hwnd_raw);
+        self.anims.retain(|anim| anim.hwnd.0 as isize != hwnd_raw);
+        self.newly_shown.retain(|&(raw, _)| raw != hwnd_raw);
     }
 
     pub fn cancel_all(&mut self) {
-        self.active = None;
+        self.anims.clear();
+        self.dragging_hwnd = None;
+        self.newly_shown.clear();
+    }
+
+    fn prune_state(&mut self, now: Instant) {
+        self.recent_auto_settles
+            .retain(|_, at| now.saturating_duration_since(*at) < AUTO_SETTLE_COOLDOWN);
+        self.newly_shown
+            .retain(|&(_, at)| now.saturating_duration_since(at) < NEWLY_SHOWN_WATCH_TTL);
+    }
+
+    fn is_auto_blocked(&self, hwnd_raw: isize, now: Instant) -> bool {
+        self.dragging_hwnd == Some(hwnd_raw)
+            || self.anims.iter().any(|a| a.hwnd.0 as isize == hwnd_raw)
+            || self
+                .recent_auto_settles
+                .get(&hwnd_raw)
+                .is_some_and(|at| now.saturating_duration_since(*at) < AUTO_SETTLE_COOLDOWN)
+    }
+
+    fn watch_newly_shown(&mut self, hwnd_raw: isize, now: Instant) {
+        self.newly_shown.retain(|&(raw, _)| raw != hwnd_raw);
+        if self.newly_shown.len() >= MAX_WATCHED_NEWLY_SHOWN {
+            self.newly_shown.remove(0);
+        }
+        self.newly_shown.push((hwnd_raw, now));
     }
 
     /// Inspects a window right after `EVENT_SYSTEM_MOVESIZEEND`. If its visible top edge ended
@@ -2339,12 +2386,121 @@ impl WindowTopSettleAnimator {
         all_monitors: &[ScreenRect],
         shell_pid: u32,
     ) -> bool {
-        self.active = None;
+        if self.dragging_hwnd == Some(hwnd_raw) {
+            self.dragging_hwnd = None;
+        }
+        self.newly_shown.retain(|&(raw, _)| raw != hwnd_raw);
+        self.recent_auto_settles.remove(&hwnd_raw);
+        self.anims.retain(|anim| anim.hwnd.0 as isize != hwnd_raw);
+        self.try_start_settle(hwnd_raw, bars, all_monitors, shell_pid, true)
+    }
+
+    /// Inspects a window right after it shows, uncloaks, or restores from minimized.
+    ///
+    /// If it is already trapped under/above a top menu bar, starts settling it immediately.
+    /// Otherwise watches it briefly (`NEWLY_SHOWN_WATCH_TTL`) so apps that show first and restore
+    /// saved coordinates shortly after via `SetWindowPos` are caught by [`Self::recheck_newly_shown`].
+    pub fn on_window_appeared(
+        &mut self,
+        hwnd_raw: isize,
+        bars: &[(isize, ScreenRect, ScreenRect)],
+        all_monitors: &[ScreenRect],
+        shell_pid: u32,
+    ) -> bool {
+        if hwnd_raw == 0 || bars.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        self.prune_state(now);
+        if self.is_auto_blocked(hwnd_raw, now) {
+            return false;
+        }
+        if self.try_start_settle(hwnd_raw, bars, all_monitors, shell_pid, false) {
+            self.recent_auto_settles.insert(hwnd_raw, now);
+            self.newly_shown.retain(|&(raw, _)| raw != hwnd_raw);
+            true
+        } else {
+            self.watch_newly_shown(hwnd_raw, now);
+            false
+        }
+    }
+
+    /// Re-checks recently shown windows when a programmatic move or window-list refresh arrives,
+    /// catching apps (e.g. Electron/Chromium/Qt) that restore saved bounds shortly after showing.
+    pub fn recheck_newly_shown(
+        &mut self,
+        bars: &[(isize, ScreenRect, ScreenRect)],
+        all_monitors: &[ScreenRect],
+        shell_pid: u32,
+    ) -> bool {
+        if self.newly_shown.is_empty() || bars.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        self.prune_state(now);
+        let watched: Vec<isize> = self.newly_shown.iter().map(|&(raw, _)| raw).collect();
+        let mut started_any = false;
+        let mut settled_now = Vec::new();
+        for hwnd_raw in watched {
+            if self.is_auto_blocked(hwnd_raw, now) {
+                continue;
+            }
+            if self.try_start_settle(hwnd_raw, bars, all_monitors, shell_pid, false) {
+                self.recent_auto_settles.insert(hwnd_raw, now);
+                settled_now.push(hwnd_raw);
+                started_any = true;
+            }
+        }
+        if !settled_now.is_empty() {
+            self.newly_shown.retain(|&(raw, _)| !settled_now.contains(&raw));
+        }
+        started_any
+    }
+
+    /// Sweeps already-open windows (e.g. on Mako startup, enabling the top menu bar, or display
+    /// layout changes) and glides any trapped windows below their monitor's top bar.
+    pub fn settle_open_windows(
+        &mut self,
+        windows: &[WindowInfo],
+        bars: &[(isize, ScreenRect, ScreenRect)],
+        all_monitors: &[ScreenRect],
+        shell_pid: u32,
+    ) -> bool {
+        if bars.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        self.prune_state(now);
+        let mut started_any = false;
+        for win in windows {
+            if !win.is_visible || win.is_minimized || win.is_cloaked || win.pid == shell_pid {
+                continue;
+            }
+            let hwnd_raw = win.id.0 as isize;
+            if self.is_auto_blocked(hwnd_raw, now) {
+                continue;
+            }
+            if self.try_start_settle(hwnd_raw, bars, all_monitors, shell_pid, false) {
+                self.recent_auto_settles.insert(hwnd_raw, now);
+                started_any = true;
+            }
+        }
+        started_any
+    }
+
+    fn try_start_settle(
+        &mut self,
+        hwnd_raw: isize,
+        bars: &[(isize, ScreenRect, ScreenRect)],
+        all_monitors: &[ScreenRect],
+        shell_pid: u32,
+        from_user_drag: bool,
+    ) -> bool {
         if hwnd_raw == 0 || bars.is_empty() {
             return false;
         }
         let hwnd = HWND(hwnd_raw as *mut c_void);
-        // SAFETY: Read-only Win32 window state queries on the released HWND.
+        // SAFETY: Read-only Win32 window state queries on the candidate HWND.
         unsafe {
             if !IsWindow(Some(hwnd)).as_bool()
                 || !IsWindowVisible(hwnd).as_bool()
@@ -2406,7 +2562,7 @@ impl WindowTopSettleAnimator {
                 win_rect,
                 ext_rect,
                 screen_rect,
-                from_user_drag: true,
+                from_user_drag,
             }) {
                 return false;
             }
@@ -2422,7 +2578,8 @@ impl WindowTopSettleAnimator {
             };
             let dist = (target_y - win_rect.y).abs();
             let duration_secs = (0.14 + (dist as f32 / 140.0).clamp(0.0, 0.08)).clamp(0.14, 0.22);
-            self.active = Some(TopSettleAnim {
+            self.anims.retain(|a| a.hwnd != hwnd);
+            self.anims.push(TopSettleAnim {
                 hwnd,
                 x: win_rect.x,
                 start_y: win_rect.y,
@@ -2430,60 +2587,63 @@ impl WindowTopSettleAnimator {
                 last_applied_y: win_rect.y,
                 started_at: Instant::now(),
                 duration_secs,
+                cancel_on_lbutton: from_user_drag,
             });
             true
         }
     }
 
-    /// Advances the settle glide by one VSync frame using non-blocking `SWP_ASYNCWINDOWPOS`.
+    /// Advances all active settle glides by one VSync frame using non-blocking `SWP_ASYNCWINDOWPOS`.
     pub fn step(&mut self) -> bool {
-        let Some(anim) = &mut self.active else {
-            return false;
-        };
-        // Immediately yield if the user presses the mouse button again.
-        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
-            self.active = None;
+        if self.anims.is_empty() {
             return false;
         }
-        unsafe {
-            if !IsWindow(Some(anim.hwnd)).as_bool()
-                || !IsWindowVisible(anim.hwnd).as_bool()
-                || IsIconic(anim.hwnd).as_bool()
-                || IsZoomed(anim.hwnd).as_bool()
-            {
-                self.active = None;
+        let lbutton_down = self.anims.iter().any(|a| a.cancel_on_lbutton)
+            && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0;
+
+        self.anims.retain_mut(|anim| {
+            if anim.cancel_on_lbutton && lbutton_down {
                 return false;
             }
-        }
+            // SAFETY: Read-only Win32 liveness/state checks on the animating HWND.
+            unsafe {
+                if !IsWindow(Some(anim.hwnd)).as_bool()
+                    || !IsWindowVisible(anim.hwnd).as_bool()
+                    || IsIconic(anim.hwnd).as_bool()
+                    || IsZoomed(anim.hwnd).as_bool()
+                {
+                    return false;
+                }
+            }
 
-        let t = (anim.started_at.elapsed().as_secs_f32() / anim.duration_secs).clamp(0.0, 1.0);
-        // Smooth cubic ease-out: snappy launch, gentle magnetic arrival right below the top bar.
-        let inv = 1.0 - t;
-        let ease = 1.0 - inv * inv * inv;
-        let next_y = anim.start_y + ((anim.target_y - anim.start_y) as f32 * ease).round() as i32;
+            let t =
+                (anim.started_at.elapsed().as_secs_f32() / anim.duration_secs).clamp(0.0, 1.0);
+            // Smooth cubic ease-out: snappy launch, gentle magnetic arrival right below the top bar.
+            let inv = 1.0 - t;
+            let ease = 1.0 - inv * inv * inv;
+            let next_y =
+                anim.start_y + ((anim.target_y - anim.start_y) as f32 * ease).round() as i32;
 
-        if next_y != anim.last_applied_y {
-            // SAFETY: Non-blocking `SWP_ASYNCWINDOWPOS` guarantees Mako can NEVER stall on a busy app.
-            let _ = unsafe {
-                SetWindowPos(
-                    anim.hwnd,
-                    None,
-                    anim.x,
-                    next_y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                )
-            };
-            anim.last_applied_y = next_y;
-        }
+            if next_y != anim.last_applied_y {
+                // SAFETY: Non-blocking `SWP_ASYNCWINDOWPOS` guarantees Mako can NEVER stall on a busy app.
+                let _ = unsafe {
+                    SetWindowPos(
+                        anim.hwnd,
+                        None,
+                        anim.x,
+                        next_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    )
+                };
+                anim.last_applied_y = next_y;
+            }
 
-        if t >= 1.0 {
-            self.active = None;
-            false
-        } else {
-            true
-        }
+            t < 1.0
+        });
+
+        !self.anims.is_empty()
     }
 }
 
@@ -3441,5 +3601,35 @@ mod tests {
             is_cloaked: true,
             ..base
         }));
+    }
+
+    #[test]
+    fn top_settle_animator_tracks_drag_guard_cooldown_and_newly_shown_watch_ttl() {
+        let mut anim = WindowTopSettleAnimator::new();
+        let now = Instant::now();
+
+        // Watching newly shown windows deduplicates and caps the queue.
+        for raw in 1..=20 {
+            anim.watch_newly_shown(raw, now);
+        }
+        assert!(anim.has_pending_newly_shown());
+        assert_eq!(anim.newly_shown.len(), MAX_WATCHED_NEWLY_SHOWN);
+        assert_eq!(anim.newly_shown.last().map(|&(r, _)| r), Some(20));
+
+        // Starting a drag on hwnd 20 blocks auto-settle and removes it from newly_shown.
+        anim.cancel_for(20);
+        assert!(anim.is_auto_blocked(20, now));
+        assert!(!anim.newly_shown.iter().any(|&(r, _)| r == 20));
+
+        // Cooldown blocks repeated auto-settles until expired.
+        anim.recent_auto_settles.insert(99, now);
+        assert!(anim.is_auto_blocked(99, now));
+        assert!(!anim.is_auto_blocked(99, now + AUTO_SETTLE_COOLDOWN));
+
+        // Pruning drops expired watch entries and cooldowns cleanly (0% idle cost).
+        anim.prune_state(now + AUTO_SETTLE_COOLDOWN);
+        assert!(!anim.has_pending_newly_shown());
+        assert!(anim.recent_auto_settles.is_empty());
+        assert!(!anim.is_animating());
     }
 }
